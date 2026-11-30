@@ -264,6 +264,21 @@ impl Document {
         Some(t.layout.transformed(&f))
     }
 
+    /// How many letters of a text on a path its path is too short for, so
+    /// aren't drawn or exported (#539). 0 for plain text.
+    #[must_use]
+    pub fn text_left_out(&self, id: EntityId) -> usize {
+        let Some((t, _, _)) = self.text(id) else {
+            return 0;
+        };
+        let Some(p) = t.path.as_deref() else {
+            return 0;
+        };
+        crate::path_text::path(self, &p.curves, p.flip).map_or(0, |(pts, closed)| {
+            crate::path_text::left_out(p, t.align, t.tracking, &pts, closed)
+        })
+    }
+
     /// The alignment guide of a text on a path, in document mm
     /// ([`crate::path_text::guide`], #416). `None` for plain text, whose
     /// guide is its baseline from the anchor, or a broken path.

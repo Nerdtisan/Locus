@@ -3,7 +3,7 @@
 //!
 //! The tool binds **existing** text to a path: click a text, then click a
 //! line, arc, circle, shape outline or Bézier (its connected chain is the
-//! path). That is one command (§11): the text's own data gains a
+//! path; Alt takes just that curve, #539). That is one command (§11): the text's own data gains a
 //! [`TextPath`], so the text stays one re-editable entity (#222) whose
 //! glyphs follow the path, also when the path changes.
 //!
@@ -15,7 +15,7 @@ use crate::render::Frame;
 use crate::state::AppState;
 use egui::{PointerButton, Rect};
 use locus_doc::path_text::{self, PathSide, TextPath};
-use locus_doc::{Command, EntityId, Geom};
+use locus_doc::{Command, Document, EntityId, Geom};
 use locus_geom::Vec2;
 
 /// The tool's picks and the options a new binding takes.
@@ -25,12 +25,27 @@ pub struct PathTextDraft {
     pub text: Option<EntityId>,
     pub side: PathSide,
     pub flip: bool,
+    /// The curves a click would take now, highlighted on the canvas.
+    pub hover: Vec<EntityId>,
+}
+
+/// A warning for text its path is too short for (#539).
+pub(crate) fn too_long(doc: &Document, text: EntityId) -> Option<String> {
+    let n = doc.text_left_out(text);
+    (n > 0).then(|| {
+        format!(
+            "The text is longer than its path: {n} {} left out. \
+             Make the text smaller or the path longer.",
+            if n == 1 { "letter is" } else { "letters are" }
+        )
+    })
 }
 
 impl PathTextDraft {
     /// A fresh run: the text already selected, if one is.
     pub fn begin(&mut self, text: Option<EntityId>) {
         self.text = text;
+        self.hover.clear();
     }
 }
 
@@ -74,15 +89,27 @@ impl AppState {
         })
     }
 
-    /// Bind the picked text to the chain through `curve` (one undo step).
-    pub(crate) fn bind_text_to_path(&mut self, curve: EntityId) -> bool {
+    /// The path a click on `curve` takes: its connected chain, or `alone`
+    /// just the curve.
+    fn path_curves(&self, curve: EntityId, alone: bool) -> Vec<EntityId> {
+        let doc = self.doc.sketcher.document();
+        let chain = path_text::chain_through(doc, curve);
+        if alone || chain.is_empty() {
+            vec![curve]
+        } else {
+            chain
+        }
+    }
+
+    /// Bind the picked text to the chain through `curve`, or to just the
+    /// curve when `alone` (one undo step).
+    pub(crate) fn bind_text_to_path(&mut self, curve: EntityId, alone: bool) -> bool {
         let Some(text) = self.tools.path_text.text else {
             self.doc.notice = Some("Click the text first".to_owned());
             return false;
         };
         let doc = self.doc.sketcher.document();
-        let chain = locus_doc::offset::chain_through(doc, curve);
-        let curves = if chain.is_empty() { vec![curve] } else { chain };
+        let curves = self.path_curves(curve, alone);
         if let Err(e) = path_text::path(doc, &curves, self.tools.path_text.flip) {
             self.doc.notice = Some(e.to_string());
             return false;
@@ -99,6 +126,7 @@ impl AppState {
                 self.tools.path_text.text = None;
                 self.selection.items.set_all([text]);
                 self.set_tool(crate::tools::Tool::Select);
+                self.doc.notice = too_long(self.doc.sketcher.document(), text);
                 true
             }
             Ok(_) => false,
@@ -156,6 +184,11 @@ impl AppState {
                 ) && doc.driven_by(*id).is_none()
             }
         });
+        let alone = ui.input(|i| i.modifiers.alt);
+        self.tools.path_text.hover = match target {
+            Some(c) if !want_text => self.path_curves(c, alone),
+            _ => Vec::new(),
+        };
         self.selection.hover = target;
         if resp.hovered() {
             ui.ctx().set_cursor_icon(if target.is_some() {
@@ -174,7 +207,7 @@ impl AppState {
                 self.doc.notice = None;
             }
             (Some(c), false) => {
-                self.bind_text_to_path(c);
+                self.bind_text_to_path(c, alone);
             }
             (None, true) => self.doc.notice = Some("Click a text to put on a path".to_owned()),
             (None, false) => {
@@ -182,6 +215,23 @@ impl AppState {
                     Some("Click a line, arc, circle, shape or Bézier for the path".to_owned());
             }
         }
+    }
+
+    /// The whole path under the pointer, before it is clicked (#539).
+    pub(crate) fn draw_path_pick(&self, frame: &Frame<'_>) {
+        let picked = &self.tools.path_text.hover;
+        if picked.is_empty() {
+            return;
+        }
+        let shapes: Vec<_> = self
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| picked.contains(&i.id))
+            .map(|i| i.shape)
+            .collect();
+        frame.draw_preview(&shapes);
     }
 
     /// Start sliding bound text along its path from `at` (a drag on it).
@@ -312,7 +362,8 @@ impl AppState {
                 ui.weak(if d.text.is_none() {
                     "Click a text on the canvas."
                 } else {
-                    "Click a line, arc, circle, shape or Bézier for it to follow."
+                    "Click a line, arc, circle, shape or Bézier for it to follow. \
+                     Joined curves are one path; Alt+click takes just one curve."
                 });
                 ui.weak("Then drag the text to slide it along the path.");
                 cancel = super::dialog::close_footer(ui);
@@ -332,7 +383,6 @@ mod tests {
     use crate::settings::Units;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
-    use locus_doc::Document;
     use locus_text::{Align, BundledFont, BundledProvider, FontRef};
 
     /// A 100 mm line along y = 0 and a text placed at (−50, 50).
@@ -401,9 +451,9 @@ mod tests {
         let (mut c, text, line) = ready();
         let straight = xs(&c, text);
         c.set_modify(Modify::TextOnPath);
-        assert!(!c.bind_text_to_path(line), "no text picked yet");
+        assert!(!c.bind_text_to_path(line, false), "no text picked yet");
         c.tools.path_text.text = Some(text);
-        assert!(c.bind_text_to_path(line));
+        assert!(c.bind_text_to_path(line, false));
         assert_eq!(c.undo_label(), Some("Text on path"));
         assert_eq!(c.tool(), Tool::Select);
         let (min_x, top) = xs(&c, text);
@@ -420,7 +470,7 @@ mod tests {
         let (mut c, text, line) = ready();
         c.set_modify(Modify::TextOnPath);
         c.tools.path_text.text = Some(text);
-        assert!(c.bind_text_to_path(line));
+        assert!(c.bind_text_to_path(line, false));
         let (before, _) = xs(&c, text);
         // Grab at x = 5 and move 30 mm along (and off) the line.
         assert!(c.begin_drag(text, Vec2::new(5.0, 1.0)));
@@ -452,7 +502,7 @@ mod tests {
         let (mut c, text, line) = ready();
         c.set_modify(Modify::TextOnPath);
         c.tools.path_text.text = Some(text);
-        assert!(c.bind_text_to_path(line));
+        assert!(c.bind_text_to_path(line, false));
         let slide = c
             .text_path_command(text, "Slide text along path", |t| {
                 t.path.as_mut().unwrap().offset = 20.0;
@@ -493,7 +543,7 @@ mod tests {
         let (mut c, text, line) = ready();
         c.set_modify(Modify::TextOnPath);
         c.tools.path_text.text = Some(text);
-        assert!(c.bind_text_to_path(line));
+        assert!(c.bind_text_to_path(line, false));
         let (stored, anchor, dir) = c
             .document()
             .text(text)
@@ -574,7 +624,7 @@ mod tests {
         };
         c.set_modify(Modify::TextOnPath);
         c.tools.path_text.text = Some(text);
-        assert!(c.bind_text_to_path(line));
+        assert!(c.bind_text_to_path(line, false));
         assert!(!shown(&c, baseline) && !shown(&c, anchor), "parked");
         let g = guide(&c);
         assert!(
@@ -597,6 +647,60 @@ mod tests {
         // Detach: the baseline is back where the text was placed.
         assert!(c.detach_text(text));
         assert!(shown(&c, baseline) && shown(&c, anchor));
+    }
+
+    /// Regression (#539, the owner's file): picking any of three joined
+    /// Béziers, all construction, binds the text to all three; Alt takes
+    /// just one, and then says the text doesn't fit.
+    #[test]
+    fn a_construction_bezier_chain_is_one_path() {
+        let (mut c, text, _) = ready();
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, construction, geom| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction,
+                geom,
+                style: Default::default(),
+            }));
+            id
+        };
+        let p: Vec<_> = (0..10)
+            .map(|i| {
+                let pos = Vec2::new(f64::from(i) * 4.0, 100.0 + f64::from(i % 3));
+                add(&mut c, false, Geom::Point { pos })
+            })
+            .collect();
+        let curves: Vec<_> = (0..3)
+            .map(|i| {
+                add(
+                    &mut c,
+                    true,
+                    Geom::Bezier {
+                        start: p[i * 3],
+                        start_ctrl: p[i * 3 + 1],
+                        end_ctrl: p[i * 3 + 2],
+                        end: p[i * 3 + 3],
+                    },
+                )
+            })
+            .collect();
+        for pick in &curves {
+            c.set_modify(Modify::TextOnPath);
+            c.tools.path_text.text = Some(text);
+            assert!(c.bind_text_to_path(*pick, false), "{:?}", c.doc.notice);
+            let bound = &c.document().text(text).unwrap().0.path;
+            assert_eq!(bound.as_ref().unwrap().curves, curves);
+            assert_eq!(c.doc.notice, None, "it fits");
+        }
+        c.set_modify(Modify::TextOnPath);
+        c.tools.path_text.text = Some(text);
+        assert!(c.bind_text_to_path(curves[1], true));
+        let bound = &c.document().text(text).unwrap().0.path;
+        assert_eq!(bound.as_ref().unwrap().curves, vec![curves[1]]);
+        let why = c.doc.notice.clone().expect("too long for one curve");
+        assert!(why.contains("longer than its path"), "{why}");
     }
 
     /// Regression (#473): after a text went on a path, the Text tool
