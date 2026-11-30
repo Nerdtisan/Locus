@@ -13,8 +13,7 @@ use crate::state::AppState;
 use locus_stroke::{MAX_SIDE_FACTOR, MAX_WIDTH_POINTS, WidthPoint, WidthProfile};
 
 /// What each drag does, under the fields.
-const HINT: &str =
-    "Drag a handle across the path for the width, along it to move the point. Alt: one side.";
+const HINT: &str = "Drag a handle across the path for the width, along it to move the point. Ctrl: only slide the point. Alt: one side.";
 
 /// The width the panel's field shows for `pt` on a stroke `width` mm wide:
 /// the whole width, or one side's reach.
