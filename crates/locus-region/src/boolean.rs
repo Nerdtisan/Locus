@@ -57,7 +57,9 @@ pub fn boolean(a: &Area, b: &Area, op: BoolOp) -> Area {
         let seg = e.edge.seg;
         let m = seg.at(0.5);
         let reach = PROBE.min(seg.length() * 0.1);
-        let probe = (0.5 * near.distance(i, m, reach)).clamp(MIN_PROBE, reach);
+        // Not `clamp`: an edge under 10 nm has a reach below MIN_PROBE, and
+        // `clamp` panics on an empty range.
+        let probe = (0.5 * near.distance(i, m, reach)).min(reach).max(MIN_PROBE);
         let n = seg.tangent(0.5).perp() * probe;
         let inside = |q: Vec2| op.keep(fa.contains(q), fb.contains(q));
         let (left, right) = (inside(m + n), inside(m - n));

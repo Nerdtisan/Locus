@@ -127,7 +127,11 @@ fn style_strategy() -> impl Strategy<Value = LineStyle> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    // 200 cases, or PROPTEST_CASES for a longer run.
+    #![proptest_config(match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => ProptestConfig::default(),
+        None => ProptestConfig::with_cases(200),
+    })]
     #[test]
     fn expansion_is_total_and_bounded(
         parts in prop::collection::vec(seg_strategy(), 1..6),
@@ -199,47 +203,111 @@ fn nib_style(angle: f64, roundness: f64, size: f64) -> LineStyle {
     }
 }
 
+/// #430: the nib at the path's end touches the band's side almost
+/// tangentially. `circle_circle` folded their two crossings into one point
+/// off the side, and the union lost the whole outline.
 #[test]
-fn zz_stress() {
-    let mut s = 12345u64;
-    let mut r = move || {
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut bad = 0;
-    for _ in 0..30000 {
-        let n = 1 + (r() * 5.0) as usize;
-        let parts: Vec<(bool, f64, f64, f64)> = (0..n)
-            .map(|_| (r() < 0.7, 0.2 + r() * r() * 12.0, (r() - 0.5) * 6.2, (r() - 0.5) * 6.0))
-            .collect();
-        let (an, ro, si) = ((r() - 0.5) * 6.4, 0.02 + r() * 0.97, 0.05 + r() * 8.0);
-        let st = nib_style(an, ro, si);
-        let chain = build(&parts, false);
-        let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
+fn near_tangent_nib_unions_keep_their_loops() {
+    type Case = (&'static [(bool, f64, f64, f64)], (f64, f64, f64));
+    let cases: [Case; 4] = [
+        // CI, #550.
+        (
+            &[
+                (true, 0.2, 3.039128556169326, -1.8075402134455287),
+                (
+                    true,
+                    3.1567055994565507,
+                    2.7104532675629436,
+                    -1.7242931858790533,
+                ),
+            ],
+            (-2.43063213108445, 0.8148353603232723, 2.7727064475250245),
+        ),
+        (
+            &[(
+                true,
+                3.9295214680118606,
+                -0.10341210470185862,
+                1.6911992130344595,
+            )],
+            (1.4693239514297702, 0.9746218626363113, 2.6726754678990465),
+        ),
+        (
+            &[
+                (
+                    true,
+                    1.8913970812626333,
+                    0.8868656507767753,
+                    -2.072397791008242,
+                ),
+                (
+                    true,
+                    1.7015363386778628,
+                    -1.8518177294526084,
+                    1.889008272703891,
+                ),
+            ],
+            (-2.6756649331444047, 0.6923425162570839, 1.4287669136034788),
+        ),
+        (
+            &[
+                (
+                    false,
+                    9.890166167133353,
+                    -2.947450394320578,
+                    1.8338431403872144,
+                ),
+                (
+                    true,
+                    1.2103697025416367,
+                    -3.0318061073694635,
+                    -0.3470430018751185,
+                ),
+                (
+                    false,
+                    6.985981634877984,
+                    1.7913501124877438,
+                    1.158703004099965,
+                ),
+            ],
+            (1.9951559393718854, 0.8571812124806233, 5.60288230658115),
+        ),
+    ];
+    for (parts, (angle, roundness, size)) in cases {
+        let st = nib_style(angle, roundness, size);
         let n = st.nib().unwrap();
-        let nibs = PI * n.a * n.b;
-        if a < nibs * 0.99 - 1e-3 {
-            bad += 1;
-            if bad <= 12 {
-                println!("BAD {a} < {nibs} ({parts:?}, {an}, {ro}, {si})");
-            }
-        }
+        let chain = build(parts, false);
+        let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
+        assert!(a > PI * n.a * n.b, "{parts:?}: {a}");
     }
-    println!("BADCOUNT {bad}");
 }
 
+/// An edge a few nanometres short made the probe's range empty and `clamp`
+/// panicked (found by the fuzz test, 2026-11-30).
 #[test]
-fn zz_one() {
-    let st = nib_style(1.4693239514297702, 0.9746218626363113, 2.6726754678990465);
+fn sub_nanometre_edges_do_not_panic() {
     let chain = build(
-        &[(true, 3.9295214680118606, -0.10341210470185862, 1.6911992130344595)],
-        false,
+        &[
+            (true, 10.216822935485764, 0.0, 0.8429411104006913),
+            (
+                true,
+                8.9211705382268,
+                0.3593420699522853,
+                -0.45883722782749004,
+            ),
+            (false, 11.419039399309442, -2.4128368564321296, 0.0),
+        ],
+        true,
     );
-    println!("CHAIN {:?} nib {:?}", chain.segs, st.nib());
-    let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
-    println!("AREA {a}");
+    let style = LineStyle {
+        cap: Cap::Butt,
+        extra: vec![StrokeLayer {
+            offset: 2.5680158859085553,
+            width: 0.1,
+            ..StrokeLayer::default()
+        }],
+        ..LineStyle::default()
+    };
+    let a = expand(&chain, 0.05, &style, &Limits::default()).unwrap();
+    assert!(a.area() > 0.0);
 }

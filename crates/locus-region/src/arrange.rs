@@ -108,10 +108,13 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
     let h = c.distance(foot);
     if h > r + SNAP {
         Vec::new()
-    } else if h >= r - SNAP {
-        vec![foot]
     } else {
-        let k = (r * r - h * h).sqrt();
+        // Two crossings are one only when they coincide (see circle_circle).
+        let k2 = r * r - h * h;
+        if k2 <= SNAP * SNAP {
+            return vec![foot];
+        }
+        let k = k2.sqrt();
         vec![foot - u * k, foot + u * k]
     }
 }
@@ -124,11 +127,12 @@ fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
     let u = (c1 - c0) / d;
     let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
     let h2 = r0 * r0 - a * a;
-    // A crossing whose lens is shallower than SNAP is a tangency: one point.
-    // Measured on the smaller circle, whichever comes first: on the larger
-    // one two crossings well apart would merge into a point that may lie
-    // past the end of either piece, and the crossing is lost (#430).
-    if h2 <= 2.0 * SNAP * r0.min(r1) {
+    // Two crossings are one only when they coincide within SNAP. A lens can be
+    // shallower than SNAP and still microns long: merging its ends into the
+    // middle gives a point that may lie past the end of either piece, and
+    // then the crossing is lost and with it a whole loop (#430). The lens's
+    // two sides are the same edge to the arrangement, which keeps one.
+    if h2 <= SNAP * SNAP {
         return vec![c0 + u * (r0 * a.signum())];
     }
     let h = h2.sqrt();
