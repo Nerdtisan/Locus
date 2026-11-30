@@ -124,7 +124,7 @@ impl Modify {
                 "Text on path: click a text, then a line, arc, circle, shape or Bézier; drag the text to slide it along"
             }
             (Modify::Width, _) => {
-                "Width tool: drag an edge handle to change the width (Alt: one side), drag along to move, click the edge to add a point, Delete removes"
+                "Width tool: drag an edge handle to change the width (Alt, or the panel's Sides: one side), drag along to move, click the edge to add a point, Delete removes"
             }
             (Modify::Calibrate, _) => {
                 "Calibrate: click two points on a reference, type the real distance between them, then Enter"

@@ -45,6 +45,27 @@ pub(crate) enum Side {
     Right,
 }
 
+/// Which sides of the stroke a drag or a typed width changes (#524).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Sides {
+    /// Both sides together, kept equal. Alt on a drag changes one side.
+    #[default]
+    Both,
+    Left,
+    Right,
+}
+
+impl Sides {
+    /// Are `side`'s handles shown and grabbed?
+    pub(crate) fn has(self, side: Side) -> bool {
+        match self {
+            Sides::Both => true,
+            Sides::Left => side == Side::Left,
+            Sides::Right => side == Side::Right,
+        }
+    }
+}
+
 /// What a drag of a handle changes, decided once it has moved a few points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Axis {
@@ -197,10 +218,10 @@ pub(crate) struct WidthTarget {
     map: PathMap,
     chain: Chain,
     /// Stroke width, mm; the factors are × half of it.
-    width: f64,
+    pub(crate) width: f64,
     line: LineStyle,
     /// The committed profile (plain when the object has none).
-    profile: WidthProfile,
+    pub(crate) profile: WidthProfile,
     /// Its outline, world triangles.
     tris: Vec<[Vec2; 3]>,
 }
@@ -219,7 +240,9 @@ struct Drag {
 #[derive(Default)]
 pub(crate) struct WidthDraft {
     target: Option<WidthTarget>,
-    focus: Option<usize>,
+    pub(crate) focus: Option<usize>,
+    /// The panel's Sides switch; kept while the app runs.
+    pub(crate) sides: Sides,
     drag: Option<Drag>,
     /// The dragged profile and its outline, until release.
     live: Option<(WidthProfile, Vec<[Vec2; 3]>)>,
@@ -232,7 +255,18 @@ pub(crate) struct WidthDraft {
 
 impl WidthDraft {
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            sides: self.sides,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn target(&self) -> Option<&WidthTarget> {
+        self.target.as_ref()
+    }
+
+    pub(crate) fn dragging(&self) -> bool {
+        self.drag.is_some()
     }
 
     pub(crate) fn set_target(&mut self, t: Option<WidthTarget>) {
@@ -240,7 +274,7 @@ impl WidthDraft {
     }
 
     /// The profile shown now: the drag's, or the committed one.
-    fn shown(&self) -> Option<(&WidthProfile, &[[Vec2; 3]])> {
+    pub(crate) fn shown(&self) -> Option<(&WidthProfile, &[[Vec2; 3]])> {
         match (&self.live, &self.target) {
             (Some((p, t)), _) => Some((p, t)),
             (None, Some(t)) => Some((&t.profile, &t.tris)),
@@ -409,7 +443,7 @@ impl AppState {
     /// Keep the target current: rebuilt when the scene or the selection
     /// changed (an undo, a commit), and the tool left when nothing suitable
     /// remains.
-    fn width_sync(&mut self) {
+    pub(crate) fn width_sync(&mut self) {
         let sel: Vec<EntityId> = self.selection.items.iter().collect();
         let fresh = self
             .tools
@@ -436,7 +470,7 @@ impl AppState {
     }
 
     /// Commit `p` as one undo step on every entity of the chain.
-    fn width_commit(&mut self, p: WidthProfile) -> bool {
+    pub(crate) fn width_commit(&mut self, p: WidthProfile) -> bool {
         let Some(t) = self.tools.width.target.as_ref() else {
             return false;
         };
@@ -484,6 +518,7 @@ impl AppState {
     }
 
     /// Handle positions of `profile`: point index, side, world position.
+    /// Only the sides the Sides switch edits (#524).
     fn width_handles(&self, profile: &WidthProfile) -> Vec<(usize, Side, Vec2)> {
         let Some(t) = self.tools.width.target.as_ref() else {
             return Vec::new();
@@ -495,12 +530,11 @@ impl AppState {
                 continue;
             };
             let n = tan.perp();
-            out.push((i, Side::Left, handle_pos(p, n, pt.left, half, Side::Left)));
-            out.push((
-                i,
-                Side::Right,
-                handle_pos(p, n, pt.right, half, Side::Right),
-            ));
+            for (side, f) in [(Side::Left, pt.left), (Side::Right, pt.right)] {
+                if self.tools.width.sides.has(side) {
+                    out.push((i, side, handle_pos(p, n, f, half, side)));
+                }
+            }
         }
         out
     }
@@ -539,7 +573,8 @@ impl AppState {
     }
 
     /// The drag at world point `w`: the preview follows; nothing commits.
-    /// `alt` changes only the grabbed side.
+    /// `alt` changes only the grabbed side, as the Sides switch's Left and
+    /// Right do (#524).
     pub(crate) fn width_drag_to(&mut self, w: Vec2, alt: bool) {
         let per_mm = self.view.camera.pt_per_mm;
         let (Some(d), Some(t)) = (
@@ -567,7 +602,7 @@ impl AppState {
                 d.side,
                 (w - at).dot(tan.perp()),
                 t.width / 2.0,
-                alt,
+                alt || self.tools.width.sides != Sides::Both,
             ),
             Some(Axis::Along) => t
                 .map
@@ -647,7 +682,7 @@ impl AppState {
     }
 
     /// Tab: focus the next (or with `back` the previous) point.
-    fn width_cycle_focus(&mut self, back: bool) {
+    pub(crate) fn width_cycle_focus(&mut self, back: bool) {
         let n = self
             .tools
             .width
@@ -774,9 +809,10 @@ impl AppState {
         let s = |w: Vec2| frame.view.to_screen(w, frame.rect);
         let hs = self.width_handles(shown);
         let line = egui::Stroke::new(1.0, pal.selected);
-        for pair in hs.chunks(2) {
-            if let [(_, _, l), (_, _, r)] = pair {
-                frame.painter.line_segment([s(*l), s(*r)], line);
+        // Each handle is joined to its point on the path.
+        for (i, _, w) in &hs {
+            if let Some((at, _)) = shown.points.get(*i).and_then(|pt| t.map.at(pt.t)) {
+                frame.painter.line_segment([s(at), s(*w)], line);
             }
         }
         let focus = self.tools.width.focus;
@@ -1112,6 +1148,30 @@ mod tests {
         c.width_drag_to(Vec2::new(15.0, 1.0), false);
         assert!(!c.width_release());
         assert_eq!(c.doc.sketcher.document(), &before);
+    }
+
+    /// #524: the Sides switch makes a drag change one side without Alt, and
+    /// hides the other side's handles.
+    #[test]
+    fn the_sides_switch_edits_one_side() {
+        let (mut c, id) = line_tool();
+        assert!(c.width_click(Vec2::new(10.0, 0.5)));
+        c.width_sync();
+        c.tools.width.sides = Sides::Right;
+        let hs = c.width_handles(&three());
+        assert_eq!(hs.len(), 3);
+        assert!(hs.iter().all(|(_, s, _)| *s == Side::Right));
+        c.width_begin_drag(1, Side::Right, Vec2::new(10.0, -0.5));
+        c.width_drag_to(Vec2::new(10.0, -1.0), false);
+        assert!(c.width_release());
+        c.width_sync();
+        assert_eq!(
+            profile_of(&c, id).unwrap().points[1],
+            WidthPoint::new(0.5, 1.0, 2.0)
+        );
+        // Leaving the tool keeps the switch.
+        c.tools.width.reset();
+        assert_eq!(c.tools.width.sides, Sides::Right);
     }
 
     #[test]
