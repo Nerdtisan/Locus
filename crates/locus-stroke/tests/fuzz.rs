@@ -180,3 +180,66 @@ proptest! {
         prop_assert!(tris.iter().flatten().all(|p| p.is_finite()));
     }
 }
+
+fn nib_style(angle: f64, roundness: f64, size: f64) -> LineStyle {
+    let mut u = BrushUse::new(1);
+    u.resolved = Some(std::sync::Arc::new(Brush {
+        name: String::new(),
+        uid: 0,
+        kind: BrushKind::Calligraphic {
+            angle,
+            roundness,
+            size,
+            variation: Variation::Fixed,
+        },
+    }));
+    LineStyle {
+        brush: Some(u),
+        ..LineStyle::default()
+    }
+}
+
+#[test]
+fn zz_stress() {
+    let mut s = 12345u64;
+    let mut r = move || {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut bad = 0;
+    for _ in 0..30000 {
+        let n = 1 + (r() * 5.0) as usize;
+        let parts: Vec<(bool, f64, f64, f64)> = (0..n)
+            .map(|_| (r() < 0.7, 0.2 + r() * r() * 12.0, (r() - 0.5) * 6.2, (r() - 0.5) * 6.0))
+            .collect();
+        let (an, ro, si) = ((r() - 0.5) * 6.4, 0.02 + r() * 0.97, 0.05 + r() * 8.0);
+        let st = nib_style(an, ro, si);
+        let chain = build(&parts, false);
+        let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
+        let n = st.nib().unwrap();
+        let nibs = PI * n.a * n.b;
+        if a < nibs * 0.99 - 1e-3 {
+            bad += 1;
+            if bad <= 12 {
+                println!("BAD {a} < {nibs} ({parts:?}, {an}, {ro}, {si})");
+            }
+        }
+    }
+    println!("BADCOUNT {bad}");
+}
+
+#[test]
+fn zz_one() {
+    let st = nib_style(1.4693239514297702, 0.9746218626363113, 2.6726754678990465);
+    let chain = build(
+        &[(true, 3.9295214680118606, -0.10341210470185862, 1.6911992130344595)],
+        false,
+    );
+    println!("CHAIN {:?} nib {:?}", chain.segs, st.nib());
+    let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
+    println!("AREA {a}");
+}
