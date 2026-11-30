@@ -41,6 +41,8 @@ mod width_tool;
 
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
+#[cfg(test)]
+pub(crate) use machine::preview_model;
 pub(crate) use machine::{MachinePath, legend, paths as machine_paths};
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
