@@ -472,7 +472,10 @@ fn a_calligraphic_stroke_exports_as_its_filled_outline() {
         .reduce(locus_geom::Aabb::union)
         .unwrap();
     assert!(page.contains(bb.min, 1e-6) && page.contains(bb.max, 1e-6));
-    assert!(bb.min.x < -1.0 && bb.max.x > 41.0, "the nib at each end: {bb:?}");
+    assert!(
+        bb.min.x < -1.0 && bb.max.x > 41.0,
+        "the nib at each end: {bb:?}"
+    );
     assert!(!locus_export::to_pdf_model(&model).is_empty());
 
     let (mut ed, layer, id) = s_bezier(Operation::Cut(Default::default()));
