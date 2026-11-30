@@ -311,3 +311,37 @@ fn sub_nanometre_edges_do_not_panic() {
     let a = expand(&chain, 0.05, &style, &Limits::default()).unwrap();
     assert!(a.area() > 0.0);
 }
+
+/// Two joints of one boolean's result sat 1.077 µm apart, over SNAP, so the
+/// next boolean lost the outer loop and kept its hole: a negative area.
+#[test]
+fn results_stay_closed_through_a_second_boolean() {
+    let chain = build(
+        &[
+            (true, 0.2, -1.9881563463491796, 0.918607035192563),
+            (false, 11.726290729998237, 0.6574465996128567, 0.0),
+            (false, 15.166216087866307, -1.8648670581886562, 0.0),
+        ],
+        true,
+    );
+    let style = LineStyle {
+        extra: vec![StrokeLayer {
+            offset: -2.8693575172206924,
+            width: 0.1,
+            ..StrokeLayer::default()
+        }],
+        ..nib_style(
+            -0.6140913348065126,
+            0.002199447526506281,
+            0.3950988415674348,
+        )
+    };
+    let lim = Limits::default();
+    let both = expand(&chain, 0.05, &style, &lim).unwrap().area();
+    let alone = LineStyle {
+        extra: Vec::new(),
+        ..style
+    };
+    let nib = expand(&chain, 0.05, &alone, &lim).unwrap().area();
+    assert!(both > nib, "{both} {nib}");
+}

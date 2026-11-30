@@ -6,8 +6,8 @@
 //! the left), trace them into loops and merge pieces on one line or circle.
 //! Arcs stay arcs; no flattening, no refit.
 
-use crate::arrange::{GEdge, arrange, in_dir, merge_carriers, out_dir};
-use crate::seg::{Area, Edge, Loop};
+use crate::arrange::{GEdge, SNAP, arrange, in_dir, merge_carriers, out_dir};
+use crate::seg::{Area, Edge, Loop, Seg};
 use locus_geom::{Aabb, EXPORT_TOL, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -383,12 +383,67 @@ fn trace(kept: &[GEdge]) -> Vec<Loop> {
             cur = nx;
         }
         if closed {
-            loops.push(Loop {
-                edges: merge_carriers(edges, false),
-            });
+            let mut edges = merge_carriers(edges, false);
+            weld(&mut edges);
+            loops.push(Loop { edges });
         }
     }
     loops
+}
+
+/// Makes a loop's edges meet exactly. Each edge ends within [`SNAP`] of the
+/// vertex it shares with the next, so two neighbours can end up to 2 × SNAP
+/// apart. Fed to another boolean, a gap over SNAP is two vertices: the loop
+/// is open there and is lost (#430). Moving an end that far keeps the
+/// boundary within the tolerance every operand already has.
+fn weld(edges: &mut [Edge]) {
+    let n = edges.len();
+    if n < 2 {
+        return;
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (Some(e), Some(f)) = (edges.get(i).copied(), edges.get(j).copied()) else {
+            continue;
+        };
+        let (end, start) = (e.seg.end(), f.seg.start());
+        // A real gap is not a joint: leave it as it is.
+        if end == start || end.distance(start) > 4.0 * SNAP {
+            continue;
+        }
+        let (at, seg) = match (e.seg, f.seg) {
+            (Seg::Line { a, .. }, _) => (i, Some(Seg::Line { a, b: start })),
+            (_, Seg::Line { b, .. }) => (j, Some(Seg::Line { a: end, b })),
+            (_, arc) => (j, arc_from(end, arc)),
+        };
+        if let (Some(seg), Some(x)) = (seg, edges.get_mut(at)) {
+            x.seg = seg;
+        }
+    }
+}
+
+/// `arc` started at `start` instead, with the same end and sweep. `None`
+/// when its ends are too close to fix the circle (a whole turn).
+fn arc_from(start: Vec2, arc: Seg) -> Option<Seg> {
+    let Seg::Arc { sweep, .. } = arc else {
+        return None;
+    };
+    let end = arc.end();
+    let chord = end - start;
+    let s = (sweep * 0.5).sin();
+    if chord.length() < 100.0 * SNAP || s.abs() < 1e-9 {
+        return None;
+    }
+    // The centre is left of the chord for a CCW arc under a half turn.
+    let center = start.lerp(end, 0.5) + chord.perp() * (0.5 * (sweep * 0.5).cos() / s);
+    let r = start - center;
+    let seg = Seg::Arc {
+        center,
+        radius: r.length(),
+        start: r.angle(),
+        sweep,
+    };
+    (center.is_finite() && seg.end().distance(end) <= SNAP).then_some(seg)
 }
 
 #[cfg(test)]
