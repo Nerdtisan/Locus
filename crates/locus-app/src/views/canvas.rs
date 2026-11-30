@@ -22,6 +22,7 @@ pub(crate) mod calibrate_tool;
 mod corner_dialog;
 mod corner_handle;
 pub(crate) mod dialog;
+mod gradient_handles;
 pub(crate) mod images;
 mod machine;
 mod manipulator;
@@ -42,6 +43,7 @@ mod width_tool;
 
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
+pub(crate) use gradient_handles::GradientDrag;
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{MachinePath, legend, paths as machine_paths};
@@ -329,8 +331,10 @@ impl AppState {
                 self.refresh_corner_resize(m, settings.units);
             }
         } else if self.tool() == Tool::Select {
-            // An existing offset's arrow takes its drags first (#444).
-            if !self.offset_edit_pointer(ui, &resp, rect) {
+            // A gradient's handles (#436) and an existing offset's arrow
+            // (#444) take their drags first.
+            if !self.gradient_pointer(ui, &resp, rect) && !self.offset_edit_pointer(ui, &resp, rect)
+            {
                 self.offset_note_click(&resp, rect);
                 self.pick_and_select(ui, &resp, rect, settings.units, true);
             }
@@ -435,6 +439,7 @@ impl AppState {
             self.draw_path_pick(&frame);
         }
         self.draw_slide(&frame);
+        self.draw_gradient_handles(&frame);
         if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {
             draw_rubber_band(&painter, start, now);
         }

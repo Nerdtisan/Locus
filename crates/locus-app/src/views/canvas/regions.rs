@@ -294,7 +294,11 @@ impl AppState {
     )> {
         let f = self.resolved_fill(&r.key)?;
         f.painted()?;
-        let g = *f.gradient?;
+        // While a handle is dragged, the gradient it makes (#436).
+        let g = match self.gradient_preview(&r.key) {
+            Some(g) => g.clone(),
+            None => *f.gradient?,
+        };
         let frame = locus_doc::gradient::region_frame(r, &g)?;
         Some((g, frame, f.opacity))
     }
