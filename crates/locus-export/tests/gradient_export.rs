@@ -192,3 +192,241 @@ fn png_paints_the_gradient_across_the_region() {
     assert!(left.blue() > 200 && left.red() < 120, "{left:?}");
     assert!(right.red() > left.red() + 80, "{left:?} → {right:?}");
 }
+
+/// #436: the machine hatch. Lines in the dark are close, none in the white;
+/// the model is made for `op`, with `machine` profile or none.
+mod hatch {
+    use super::*;
+    use locus_doc::gradient::GradientMachine;
+    use locus_doc::{EngraveMode, EngraveParams, LayerProps, Operation};
+    use locus_export::profile::{MachineKind, MachineProfile};
+    use locus_export::{ExportModel, Shape, prepare_for, to_dxf_model};
+
+    fn hatched() -> Gradient {
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.5,
+            max_spacing: 4.0,
+            angle: 90.0,
+        };
+        g
+    }
+
+    fn with_operation(g: Gradient, op: Operation) -> Document {
+        let mut ed = Editor::new(doc(g));
+        ed.apply(&Command::SetLayerProps {
+            id: Document::default_layer(),
+            props: LayerProps {
+                operation: Some(op),
+                ..LayerProps::default()
+            },
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    fn plotter() -> MachineProfile {
+        let mut p = locus_export::profile::find("lightburn", &[]).unwrap();
+        p.machine = MachineKind::Plotter;
+        p.bed = None;
+        p
+    }
+
+    /// Open straight paths: the hatch lines' x positions.
+    fn xs(m: &ExportModel) -> Vec<f64> {
+        m.layers[0]
+            .paths
+            .iter()
+            .filter(|p| !p.closed && p.segs.len() == 1)
+            .filter_map(|p| match p.segs[0].shape {
+                Shape::Line(l) => Some(l.a.x),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plotters_draw_the_gradient_as_lines_by_darkness() {
+        let d = with_operation(hatched(), Operation::Draw);
+        // Without a plotter it stays a fill.
+        let plain = prepare(&d, false).model;
+        assert_eq!(plain.fills.len(), 1);
+        assert!(xs(&plain).is_empty());
+        let m = prepare_for(&d, false, Some(&plotter())).model;
+        assert!(m.fills.is_empty(), "lines in its place");
+        let x = xs(&m);
+        // Vertical lines 0.5 mm apart in a 40 mm box: dense on the dark
+        // left, sparse on the right, none at the white end.
+        let count = |lo: f64, hi: f64| x.iter().filter(|v| **v > lo && **v < hi).count();
+        assert!(count(0.0, 8.0) >= 7, "{}", count(0.0, 8.0));
+        assert!(count(0.0, 10.0) > 2 * count(20.0, 30.0));
+        assert!(count(20.0, 30.0) > count(32.0, 39.0).max(1));
+        assert_eq!(count(39.9, 40.1), 0);
+        // Deterministic.
+        assert_eq!(m, prepare_for(&d, false, Some(&plotter())).model);
+    }
+
+    #[test]
+    fn dxf_draws_the_lines_and_svg_keeps_the_gradient() {
+        let d = with_operation(hatched(), Operation::Draw);
+        let m = prepare(&d, false).model;
+        let lines = |b: &[u8]| String::from_utf8_lossy(b).matches("\nLINE").count();
+        let dxf = to_dxf_model(&m);
+        let none =
+            to_dxf_model(&prepare(&with_operation(blue_to_white(), Operation::Draw), false).model);
+        assert_eq!(lines(&none), 4, "the rectangle only");
+        assert!(lines(&dxf) > 20, "{}", lines(&dxf));
+        let svg = String::from_utf8(to_svg_model(&m)).unwrap();
+        assert!(svg.contains("linearGradient"));
+        let plain = with_operation(blue_to_white(), Operation::Draw);
+        let plain = String::from_utf8(to_svg_model(&prepare(&plain, false).model)).unwrap();
+        assert_eq!(svg.matches("<path").count(), plain.matches("<path").count());
+    }
+
+    #[test]
+    fn engrave_hatches_the_gradient_in_place_of_its_fill() {
+        let op = |mode| {
+            Operation::Engrave(EngraveParams {
+                mode,
+                hatch_spacing: 0.5,
+                hatch_angle: 90.0,
+                ..EngraveParams::default()
+            })
+        };
+        let uniform = prepare(
+            &with_operation(blue_to_white(), op(EngraveMode::Fill)),
+            false,
+        )
+        .model;
+        let n = xs(&uniform).len();
+        assert!(n > 70, "{n}");
+        let m = prepare(&with_operation(hatched(), op(EngraveMode::Fill)), false).model;
+        let k = xs(&m).len();
+        assert!(k > 10 && k < n * 3 / 4, "{k} of {n}: thinned by lightness");
+        // Line mode fills nothing; offset fill leaves the region to its hatch.
+        let line = prepare(&with_operation(hatched(), op(EngraveMode::Line)), false).model;
+        assert!(xs(&line).is_empty());
+        let rings = prepare(
+            &with_operation(hatched(), op(EngraveMode::OffsetFill)),
+            false,
+        )
+        .model;
+        assert_eq!(xs(&rings).len(), k);
+        assert!(rings.layers[0].paths.iter().all(|p| !p.closed), "no rings");
+    }
+
+    /// Cut and Score ignore it, and a hostile spacing makes no hatch.
+    #[test]
+    fn other_layers_ignore_it_and_the_limits_hold() {
+        for op in [
+            Operation::Score,
+            Operation::Cut(locus_doc::CutParams::default()),
+        ] {
+            let m = prepare_for(&with_operation(hatched(), op), false, Some(&plotter())).model;
+            assert!(xs(&m).is_empty() && m.fills.is_empty());
+        }
+        let mut g = hatched();
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 1e-6,
+            max_spacing: 1.0,
+            angle: 0.0,
+        };
+        let d = with_operation(g, Operation::Draw);
+        assert!(xs(&prepare_for(&d, false, Some(&plotter())).model).is_empty());
+    }
+}
+
+/// #436: Expand to bands and to hatch.
+mod expand {
+    use super::*;
+    use locus_doc::Sketcher;
+    use locus_doc::gradient::GradientMachine;
+    use locus_export::gradient_expand::{ExpandGradient, expand_gradient};
+
+    fn key(d: &Document) -> locus_region::RegionKey {
+        locus_doc::regions::regions(d)[0].key.clone()
+    }
+
+    /// The same sketch and fills (IDs used up by an undone step stay used).
+    fn same(a: &Document, b: &Document) -> bool {
+        a.entities() == b.entities() && a.region_fills() == b.region_fills()
+    }
+
+    /// Every kind: the bands cover the region exactly, in one undo step, and
+    /// none keeps a gradient.
+    #[test]
+    fn bands_divide_the_region() {
+        for kind in [
+            GradientKind::Linear,
+            GradientKind::Radial,
+            GradientKind::Elliptical { ratio: 0.5 },
+            GradientKind::Conic,
+        ] {
+            let mut g = blue_to_white();
+            g.kind = kind;
+            if kind != GradientKind::Linear {
+                g.from = Vec2::new(0.5, 0.5);
+                g.to = Vec2::new(1.0, 0.5);
+            }
+            let d = doc(g);
+            let mut sk = Sketcher::new(d.clone());
+            let cmd = expand_gradient(&d, &key(&d), ExpandGradient::Bands(4)).unwrap();
+            sk.apply(&cmd).unwrap();
+            let fills: Vec<_> = sk.region_fills().to_vec();
+            assert!(sk.regions().len() >= 4, "{kind:?}: {}", sk.regions().len());
+            let area: f64 = sk
+                .regions()
+                .iter()
+                .zip(&fills)
+                .filter(|(_, f)| f.as_ref().is_some_and(|f| f.painted().is_some()))
+                .map(|(r, _)| r.area())
+                .sum();
+            assert!((area - 800.0).abs() < 1e-3, "{kind:?}: {area}");
+            assert!(fills.iter().flatten().all(|f| f.gradient.is_none()));
+            let mut colours: Vec<_> = fills.iter().flatten().filter_map(|f| f.painted()).collect();
+            colours.sort_unstable();
+            colours.dedup();
+            assert_eq!(colours.len(), 4, "{kind:?}");
+            sk.undo().unwrap();
+            assert!(same(sk.document(), &d), "{kind:?}: one undo step");
+        }
+    }
+
+    #[test]
+    fn hatch_becomes_plain_lines() {
+        let mut g = blue_to_white();
+        let d = doc(g.clone());
+        assert!(expand_gradient(&d, &key(&d), ExpandGradient::Hatch).is_err());
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 1.0,
+            max_spacing: 5.0,
+            angle: 45.0,
+        };
+        let d = doc(g);
+        let mut sk = Sketcher::new(d.clone());
+        let before = sk.document().entities().iter().count();
+        sk.apply(&expand_gradient(&d, &key(&d), ExpandGradient::Hatch).unwrap())
+            .unwrap();
+        assert!(sk.document().entities().iter().count() > before + 20);
+        assert!(
+            sk.region_fills()
+                .iter()
+                .flatten()
+                .all(|f| f.gradient.is_none())
+        );
+        sk.undo().unwrap();
+        assert!(same(sk.document(), &d));
+    }
+
+    #[test]
+    fn what_cannot_be_expanded_says_why() {
+        let d = doc(blue_to_white());
+        let k = key(&d);
+        for n in [0, 1, 65] {
+            assert!(expand_gradient(&d, &k, ExpandGradient::Bands(n)).is_err());
+        }
+        let mut gone = k.clone();
+        gone.index = 9;
+        assert!(expand_gradient(&d, &gone, ExpandGradient::Bands(4)).is_err());
+    }
+}

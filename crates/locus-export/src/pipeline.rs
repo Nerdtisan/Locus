@@ -231,6 +231,9 @@ pub struct ExportLayer {
     /// #455): never written, kept so a preview can show where the fill is
     /// (#531: a narrow fill's hatch thins to nothing when zoomed out).
     pub edges: Vec<ExportPath>,
+    /// Engrave layers: regions whose gradient is hatched (#436), until the
+    /// operation uses them.
+    pub gradient_areas: Vec<crate::gradient_hatch::GradientArea>,
 }
 
 impl ExportLayer {
@@ -248,6 +251,7 @@ impl ExportLayer {
             styles: BTreeMap::new(),
             stroke_styles: StrokeStyles::default(),
             edges: Vec::new(),
+            gradient_areas: Vec::new(),
         }
     }
 
@@ -452,6 +456,9 @@ pub struct ExportFill {
     pub opacity: f64,
     /// A gradient instead of `colour` (#436), with its frame on the page.
     pub gradient: Option<(locus_doc::gradient::Gradient, locus_doc::gradient::Frame)>,
+    /// The gradient as lines, when it asks for that on machines (#436): what
+    /// pen plotters, DXF and plugin writers draw in its place.
+    pub hatch: Vec<ExportPath>,
 }
 
 /// Everything the exporters need, layers in export order.
@@ -568,6 +575,10 @@ impl ExportModel {
     #[must_use]
     pub fn dashes_as_paths(&self, corners_only: bool) -> ExportModel {
         let mut m = self.with_extra_strokes();
+        if !corners_only {
+            // These writers have no fills, so a hatched gradient is lines.
+            m.hatch_fills();
+        }
         for l in &mut m.layers {
             if !l.uses_object_style() {
                 continue;
@@ -589,6 +600,29 @@ impl ExportModel {
             l.paths = out;
         }
         m
+    }
+
+    /// Draw every hatched gradient's lines (#436) as paths of its layer,
+    /// before the layer's own, in place of the fill.
+    pub fn hatch_fills(&mut self) {
+        for f in &mut self.fills {
+            let Some(l) = self.layers.iter_mut().find(|l| l.id == f.layer) else {
+                continue;
+            };
+            let mut lines = std::mem::take(&mut f.hatch);
+            // Plain lines in the object's pen: no dashes or extra strokes.
+            for p in &mut lines {
+                p.paint = Some(Paint {
+                    line: LineStyle::default(),
+                    ..l.paint(p)
+                });
+            }
+            f.gradient = f.gradient.take().filter(|_| lines.is_empty());
+            f.opacity = if lines.is_empty() { f.opacity } else { 0.0 };
+            lines.append(&mut l.paths);
+            l.paths = lines;
+        }
+        self.fills.retain(|f| f.opacity > 0.0);
     }
 
     /// This model with every Draw-layer path's extra strokes (#429) added as
@@ -628,7 +662,7 @@ impl ExportModel {
         for seg in self
             .fills
             .iter_mut()
-            .flat_map(|f| f.paths.iter_mut())
+            .flat_map(|f| f.paths.iter_mut().chain(f.hatch.iter_mut()))
             .flat_map(|p| p.segs.iter_mut())
         {
             seg.shape = translated(seg.shape, d);
@@ -722,7 +756,7 @@ pub fn collect(doc: &Document) -> ExportModel {
         }
     }
 
-    let layers: Vec<ExportLayer> = layers
+    let mut layers: Vec<ExportLayer> = layers
         .into_iter()
         .filter_map(|(mut l, segs)| {
             l.paths = l.chain(segs);
@@ -736,7 +770,7 @@ pub fn collect(doc: &Document) -> ExportModel {
             (!l.paths.is_empty() || !l.degenerate.is_empty()).then_some(l)
         })
         .collect();
-    let fills = collect_fills(doc, &layers);
+    let fills = collect_fills(doc, &mut layers);
     ExportModel {
         layers,
         fills,
@@ -1093,7 +1127,10 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
 /// layers write no fills: their software reads every path as a cut, and
 /// fills stay visual (SPEC §7). Regions are per layer and resolved by the
 /// same function as the canvas, with the stored colour and opacity (#457).
-fn collect_fills(doc: &Document, layers: &[ExportLayer]) -> Vec<ExportFill> {
+///
+/// A gradient that asks for hatch on machines (#436) also gets its lines: on
+/// the fill of a Draw layer, or as an area of an Engrave layer.
+fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> {
     if doc.region_fills().is_empty() {
         return Vec::new();
     }
@@ -1106,9 +1143,32 @@ fn collect_fills(doc: &Document, layers: &[ExportLayer]) -> Vec<ExportFill> {
             let fill = fill?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, &r)?;
-            layers
-                .iter()
-                .find(|l| l.id == layer && l.uses_object_style())?;
+            let l = layers.iter_mut().find(|l| l.id == layer)?;
+            let hatch = fill
+                .gradient
+                .as_deref()
+                .filter(|g| {
+                    matches!(
+                        g.machine,
+                        locus_doc::gradient::GradientMachine::Hatch { .. }
+                    )
+                })
+                .and_then(|g| {
+                    let f = locus_doc::gradient::region_frame(&r, g)?;
+                    Some(crate::gradient_hatch::hatch(&r, g, &f, fill.opacity))
+                });
+            if matches!(l.operation, Operation::Engrave(_)) {
+                if let Some(hatch) = hatch {
+                    l.gradient_areas.push(crate::gradient_hatch::GradientArea {
+                        loops: crate::gradient_hatch::area_of(&r).loops,
+                        hatch,
+                    });
+                }
+                return None;
+            }
+            if !l.uses_object_style() {
+                return None;
+            }
             let mut paths: Vec<ExportPath> = loop_path(&r.outer).into_iter().collect();
             paths.extend(r.holes.iter().filter_map(loop_path));
             let gradient = fill
@@ -1121,6 +1181,7 @@ fn collect_fills(doc: &Document, layers: &[ExportLayer]) -> Vec<ExportFill> {
                 colour,
                 opacity: fill.opacity.clamp(0.0, 1.0),
                 gradient,
+                hatch: hatch.unwrap_or_default(),
             })
         })
         .collect()
