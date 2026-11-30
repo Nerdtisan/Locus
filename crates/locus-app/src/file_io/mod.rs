@@ -128,6 +128,8 @@ pub struct FileIo {
     notice: Option<String>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
+    /// A large image waiting for "Import downsampled" (#533).
+    large_image: Option<LargeImage>,
     pending: Option<Action>,
     /// The open pre-export panel (SPEC §8 Validation, #128).
     export: Option<ExportPanel>,
@@ -165,6 +167,7 @@ impl FileIo {
             error: None,
             notice: None,
             reference_notice: None,
+            large_image: None,
             pending: None,
             export: None,
             export_each_layer: false,
@@ -526,22 +529,64 @@ impl FileIo {
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let limit = locus_import::MAX_INPUT_BYTES;
+        // The larger of the two limits: the importer checks each kind's own.
+        let limit = locus_import::raster::MAX_IMPORT_IMAGE_BYTES;
         let mut bytes = Vec::new();
         let read = std::fs::File::open(&path)
             .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes));
         if read.is_err() {
             self.error = Some("Could not read the file.".to_owned());
         } else if bytes.len() > limit {
-            self.error = Some("The file is too large to import.".to_owned());
+            self.error = Some(format!(
+                "The file is larger than {} MB, too large to import.",
+                limit / (1024 * 1024)
+            ));
         } else {
-            self.add_reference(canvas, &name, &bytes);
+            self.take_reference(canvas, name, bytes);
         }
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn begin_import_reference(&mut self, _canvas: &mut AppState, kind: Insert) {
         self.web.pick_reference(kind.accept());
+    }
+
+    /// Import `bytes`, or ask first when the document would keep a smaller
+    /// copy of an image (#533).
+    fn take_reference(&mut self, canvas: &mut AppState, name: String, bytes: Vec<u8>) {
+        match locus_import::raster::plan(&bytes) {
+            Ok(plan) if plan.downsampled.is_some() => {
+                self.large_image = Some(LargeImage { name, bytes, plan });
+            }
+            // Anything else, damage included, is the importer's to report.
+            _ => self.add_reference(canvas, &name, &bytes),
+        }
+    }
+
+    /// "Import downsampled?" for a large image (#533).
+    fn large_image_dialog(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        let Some(img) = &self.large_image else {
+            return;
+        };
+        let (mut import, mut cancel) = (false, false);
+        let text = large_image_text(&img.plan, img.bytes.len());
+        crate::dialog::Dialog::new("Large image")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    import = ui.button("Import downsampled").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if import && let Some(img) = self.large_image.take() {
+            self.add_reference(canvas, &img.name, &img.bytes);
+        } else if cancel {
+            self.large_image = None;
+        }
     }
 
     /// Parses `bytes` and applies the import as one undo step. Failures are
@@ -1086,7 +1131,7 @@ impl FileIo {
                 web::Msg::Picked(Ok(None)) => {}
                 web::Msg::Picked(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedReference(Ok(Some((name, bytes)))) => {
-                    self.add_reference(canvas, &name, &bytes);
+                    self.take_reference(canvas, name, bytes);
                 }
                 web::Msg::PickedReference(Ok(None)) => {}
                 web::Msg::PickedProfile(Ok(Some((_, text)))) => {
@@ -1166,6 +1211,7 @@ impl FileIo {
                     }
                 });
         }
+        self.large_image_dialog(ctx, canvas);
         if let Some(msg) = self.reference_notice.clone() {
             crate::dialog::Dialog::new("Reference imported")
                 .collapsible(false)
@@ -1191,6 +1237,28 @@ impl FileIo {
                 });
         }
     }
+}
+
+/// An image past the document's limits, not imported yet (#533).
+#[derive(Debug)]
+struct LargeImage {
+    name: String,
+    bytes: Vec<u8>,
+    plan: locus_import::raster::ImportPlan,
+}
+
+/// Why a large image is imported smaller, and what that changes.
+fn large_image_text(plan: &locus_import::raster::ImportPlan, file_bytes: usize) -> String {
+    let (w, h) = plan.size;
+    let (dw, dh) = plan.downsampled.unwrap_or(plan.size);
+    format!(
+        "This image is {w} × {h} pixels ({:.1} megapixels, {:.1} MB), more than a document keeps \
+         whole (16 384 pixels a side, 64 megapixels, 32 MB).\n\n\
+         It can be imported as a copy of up to {dw} × {dh} pixels. Its real size, Calibrate and \
+         Auto trace work as for any image; the original file isn't stored in the document.",
+        f64::from(w) * f64::from(h) / 1e6,
+        file_bytes as f64 / (1024.0 * 1024.0),
+    )
 }
 
 /// Open pre-export panel.

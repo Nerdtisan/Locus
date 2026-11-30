@@ -15,6 +15,7 @@
 //! `wasm32-unknown-unknown`.
 
 mod affine;
+mod downsample;
 mod dxf;
 pub mod raster;
 mod svg;
@@ -97,8 +98,27 @@ pub enum ImportError {
     BinaryDxf,
     #[error("only SVG, ASCII DXF, PNG and JPEG files can be imported")]
     UnknownFormat,
-    #[error("the image is damaged, or larger than 16 384 pixels a side or 64 megapixels")]
+    #[error("the image is damaged and can't be read")]
     BadImage,
+    /// Its size, and that the size is the problem (#533).
+    #[error(
+        "the image is {width} × {height} pixels ({} megapixels). Images can be up to {} pixels a side and {} megapixels: make it smaller first",
+        u64::from(*width) * u64::from(*height) / 1_000_000,
+        raster::MAX_IMPORT_SIDE,
+        megapixels
+    )]
+    ImageTooBig {
+        width: u32,
+        height: u32,
+        megapixels: u64,
+    },
+    #[error("the image file is larger than {} MB", raster::MAX_IMPORT_IMAGE_BYTES / (1024 * 1024))]
+    ImageFileTooLarge,
+    #[error(
+        "the image is {width} × {height} pixels and interlaced, which only works up to {} megapixels: save it without interlacing",
+        locus_doc::image::MAX_IMAGE_PIXELS / 1_000_000
+    )]
+    Interlaced { width: u32, height: u32 },
     #[error("{0}")]
     Document(String),
     #[error("the file has no drawable geometry")]
@@ -160,14 +180,25 @@ pub fn reference_command_at(
     bytes: &[u8],
     centre: locus_geom::Vec2,
 ) -> Result<(locus_doc::command::Command, Vec<String>), ImportError> {
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(ImportError::TooLarge);
-    }
     if locus_doc::image::ImageFormat::sniff(bytes).is_some() {
         let image = raster::reference_image(bytes, centre)?;
+        let mut warnings =
+            vec!["The image is placed at 96 dpi: use Calibrate to set its real scale.".to_owned()];
+        let (w, h) = (image.width_px, image.height_px);
+        if let Ok(plan) = raster::plan(bytes)
+            && plan.downsampled.is_some()
+        {
+            let (sw, sh) = plan.size;
+            warnings.push(format!(
+                "The image is {sw} × {sh} pixels, so the document keeps a {w} × {h} copy of it. \
+                 Its real size is the same; the original file isn't kept."
+            ));
+        }
         let cmd = image_command(doc, &layer_name(file_name), image);
-        let warning = "The image is placed at 96 dpi: use Calibrate to set its real scale.";
-        return Ok((cmd, vec![warning.to_owned()]));
+        return Ok((cmd, warnings));
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ImportError::TooLarge);
     }
     let imported = match detect(file_name, bytes).ok_or(ImportError::UnknownFormat)? {
         Format::Svg => import_svg(bytes)?,
