@@ -15,6 +15,8 @@ workspace = true
 locus-geom.workspace = true
 locus-doc.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# The version `image` uses, for reading a large PNG row by row (#533).
+png = "0.18"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 thiserror.workspace = true
 

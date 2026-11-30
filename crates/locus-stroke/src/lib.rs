@@ -23,14 +23,20 @@
 // Tests may unwrap; library code may not (CLAUDE.md, Code Style).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod brush;
 mod chain;
 mod dash;
 mod measure;
 mod multi;
+mod nib;
 mod profile;
 mod style;
 mod vary;
 
+pub use brush::{
+    Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE, MIN_BRUSH_SCALE,
+    MIN_NIB_SIZE, Nib, Variation,
+};
 pub use chain::{Chain, chains};
 pub use dash::{CORNER_TURN, Dash, DashAlign, MAX_DASH_LEN, MAX_DASH_PAIRS, dashes};
 pub use measure::PathMap;
@@ -339,6 +345,10 @@ pub fn expand(
         }
         return Ok(boolean(&Area { loops }, &Area::default(), BoolOp::Union));
     }
+    // A calligraphic brush (#430): the nib's sweep, whatever the width.
+    if let Some(n) = style.nib() {
+        return Ok(nib::clean(chain, &n, EXPORT_TOL, limits)?.area);
+    }
     // A width profile (#426): the cleaned variable-width outline, centred.
     if let Some(prof) = style.varying() {
         let mut areas = Vec::new();
@@ -440,6 +450,9 @@ pub fn outline(
         }
         return Ok(out);
     }
+    if let Some(n) = style.nib() {
+        return Ok(vary::map_back(&nib::clean(chain, &n, tol, limits)?, tol));
+    }
     let Some(prof) = style.varying() else {
         return Ok(Outline::from_area(&expand(chain, width, style, limits)?));
     };
@@ -468,6 +481,9 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
                     .filter_map(|c| bounds(c, ls.width, &ls.line))
             })
             .reduce(Aabb::union);
+    }
+    if let Some(n) = style.nib() {
+        return nib::bounds(chain, &n);
     }
     let w = if width.is_finite() {
         width.max(0.0)
@@ -555,6 +571,10 @@ pub fn mesh(
             }
         }
         return Ok(());
+    }
+    if let Some(n) = style.nib() {
+        let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
+        return nib::mesh(chain, &n, tol, limits, out);
     }
     if let Some(prof) = style.varying() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };

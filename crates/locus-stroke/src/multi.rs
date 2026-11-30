@@ -183,6 +183,7 @@ pub fn layer_strokes(
                 dash: l.dash,
                 extra: Vec::new(),
                 profile: None,
+                brush: None,
             },
             colour: l.colour,
             pen: l.pen,

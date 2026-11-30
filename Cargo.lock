@@ -2282,6 +2282,7 @@ dependencies = [
  "locus-doc",
  "locus-export",
  "locus-geom",
+ "png 0.18.1",
  "proptest",
  "roxmltree",
  "thiserror 2.0.21",

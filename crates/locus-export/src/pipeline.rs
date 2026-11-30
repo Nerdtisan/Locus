@@ -382,7 +382,7 @@ impl ExportLayer {
         // The extra strokes are paths of their own
         // ([`Self::with_extra_strokes`]): this is the object's own stroke.
         p.line.extra.clear();
-        if p.line.varying().is_some() {
+        if p.line.shaped() {
             return outline_curves(path, p.width, &p.line);
         }
         if !path.closed || p.line.align == Align::Centre {
@@ -580,7 +580,7 @@ impl ExportModel {
                 let split = line
                     .dash
                     .is_some_and(|d| !corners_only || d.align == locus_stroke::DashAlign::Corners)
-                    && !(corners_only && line.varying().is_some());
+                    && !(corners_only && line.shaped());
                 match split.then(|| l.dash_paths(&p)).flatten() {
                     Some(ds) => out.extend(ds),
                     None => out.push(p),
@@ -794,7 +794,7 @@ pub fn apply_stroke_styles(model: &mut ExportModel) {
 /// dashes included, each with its part of the profile), one open path per
 /// dash, or the outline of a plain stroke.
 fn own_stroke(path: &ExportPath, width: f64, line: &LineStyle) -> Option<Vec<ExportPath>> {
-    if line.dash.is_some() && line.varying().is_none() {
+    if line.dash.is_some() && !line.shaped() {
         dash_runs(path, line)
     } else {
         outline_paths(path, width, line)
@@ -840,7 +840,7 @@ fn styled_strokes(path: &ExportPath, st: &Style) -> Option<Vec<ExportPath>> {
                 closed: c.closed,
                 paint: None,
             };
-            let runs = if ls.line.varying().is_some() {
+            let runs = if ls.line.shaped() {
                 own_stroke(&p, ls.width, &ls.line)
             } else {
                 dash_runs(&p, &ls.line)

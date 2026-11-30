@@ -5,11 +5,17 @@
 //! and corners) or type X / Y from the machine origin. Each placement is one
 //! undoable `SetPlacement`, saved with the document and used by export. The
 //! export dialog shows the same bed view ([`placement_ui`]).
+//!
+//! The bed view has its own zoom and pan (#529), with the main canvas's
+//! controls (design §3.1): the wheel or a pinch zooms about the pointer,
+//! middle-drag or Space + drag pans; Fit bed and Fit job are below it. It is
+//! view state only, never part of the document (§11).
 
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
+use crate::view::View;
 use crate::views::canvas::MachinePath;
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use locus_doc::{Command, OperationKind};
 use locus_export::profile::{Bed, Origin};
 use locus_geom::{Aabb, Vec2};
@@ -25,6 +31,109 @@ pub struct BedView {
     drag: Option<(Vec2, Vec2)>,
     /// X / Y typed or dragged but not yet committed (one undo step per edit).
     pending: Option<Vec2>,
+    /// The bed and the view of it once zoomed or panned; `None` fits the
+    /// whole bed, also as the pane is resized. Another bed starts fitted.
+    view: Option<(Vec2, View)>,
+    /// Where the bed was last drawn, for the Fit buttons.
+    rect: Option<Rect>,
+}
+
+/// How far the view zooms: out to a quarter of, and in to 400 times, the
+/// whole bed (a 400 mm bed down to a millimetre across).
+const ZOOM_OUT: f64 = 0.25;
+const ZOOM_IN: f64 = 400.0;
+
+/// The view with the whole bed in it.
+fn fit_bed(bed: &Bed, rect: Rect) -> View {
+    let margin = 10.0;
+    let scale = (f64::from(rect.width() - 2.0 * margin) / bed.width_mm)
+        .min(f64::from(rect.height() - 2.0 * margin) / bed.height_mm);
+    View {
+        center: Vec2::new(bed.width_mm / 2.0, bed.height_mm / 2.0),
+        pt_per_mm: scale.max(f64::MIN_POSITIVE),
+    }
+}
+
+impl BedView {
+    /// The view of `bed` drawn in `rect`.
+    fn current(&self, bed: &Bed, rect: Rect) -> View {
+        match self.view {
+            Some((size, v)) if size == Vec2::new(bed.width_mm, bed.height_mm) => v,
+            _ => fit_bed(bed, rect),
+        }
+    }
+
+    /// Show `v`, kept within the zoom range and with some of the bed or of
+    /// the job at `bounds` in sight, so neither can be lost.
+    fn show(&mut self, bed: &Bed, bounds: Option<Aabb>, rect: Rect, mut v: View) {
+        let fit = fit_bed(bed, rect).pt_per_mm;
+        v.pt_per_mm = v.pt_per_mm.clamp(fit * ZOOM_OUT, fit * ZOOM_IN);
+        let size = Vec2::new(bed.width_mm, bed.height_mm);
+        let on_bed = Aabb::from_points(Vec2::ZERO, size);
+        let all = bounds.map_or(on_bed, |b| b.union(on_bed));
+        v.center = Vec2::new(
+            v.center.x.clamp(all.min.x, all.max.x),
+            v.center.y.clamp(all.min.y, all.max.y),
+        );
+        self.view = Some((size, v));
+    }
+
+    /// Zoom by `factor`, keeping the point under `at` where it is.
+    fn zoom(&mut self, bed: &Bed, bounds: Option<Aabb>, rect: Rect, at: Pos2, factor: f64) {
+        let fit = fit_bed(bed, rect).pt_per_mm;
+        let mut v = self.current(bed, rect);
+        // Clamped first, so zooming at either limit doesn't pan.
+        let to = (v.pt_per_mm * factor).clamp(fit * ZOOM_OUT, fit * ZOOM_IN);
+        v.zoom_about(at, to / v.pt_per_mm, rect);
+        self.show(bed, bounds, rect, v);
+    }
+
+    /// The zoom as a percentage: 100 % shows the whole bed.
+    fn percent(&self, bed: &Bed, rect: Rect) -> f64 {
+        100.0 * self.current(bed, rect).pt_per_mm / fit_bed(bed, rect).pt_per_mm
+    }
+
+    /// Pointer input that moves the view. Returns whether a pan has the
+    /// pointer, so the job isn't dragged too.
+    fn navigate(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        bed: &Bed,
+        bounds: Option<Aabb>,
+        rect: Rect,
+    ) -> bool {
+        if let Some(g) = ui.input(|i| i.multi_touch())
+            && rect.contains(g.center_pos)
+        {
+            let mut v = self.current(bed, rect);
+            v.pan_points(g.translation_delta);
+            self.show(bed, bounds, rect, v);
+            self.zoom(bed, bounds, rect, g.center_pos, f64::from(g.zoom_delta));
+            return true;
+        }
+        if let Some(at) = resp.hover_pos() {
+            // Taken from the pane's scrolling, as the canvas takes it.
+            let (scroll, zoom) = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                i.smooth_scroll_delta.y = 0.0;
+                (s, i.zoom_delta())
+            });
+            let factor = f64::from(zoom) * (f64::from(scroll) * 0.0025).exp();
+            if factor != 1.0 {
+                self.zoom(bed, bounds, rect, at, factor);
+            }
+        }
+        let space = ui.input(|i| i.key_down(egui::Key::Space));
+        let panning = resp.dragged_by(PointerButton::Middle)
+            || (space && self.drag.is_none() && resp.dragged_by(PointerButton::Primary));
+        if panning {
+            let mut v = self.current(bed, rect);
+            v.pan_points(resp.drag_delta());
+            self.show(bed, bounds, rect, v);
+        }
+        panning || (space && self.drag.is_none())
+    }
 }
 
 /// The pane's state: its bed view.
@@ -165,30 +274,38 @@ fn len_drag(ui: &mut Ui, mm: &mut f64, units: Units) -> egui::Response {
     r
 }
 
+/// The width of a path's true-width band here, in points, or `None`: shown
+/// only while **Stroke width** is on (#532), as on the canvas (#511), and
+/// when it is wide enough to see.
+pub(crate) fn bed_band(p: &MachinePath, scale: f64, widths: bool) -> Option<f32> {
+    let px = p.band * scale;
+    #[allow(clippy::cast_possible_truncation)]
+    (widths && px >= 1.0).then_some(px as f32)
+}
+
 /// The bed at true proportion with the job on it, draggable. `paths` are
 /// the machine paths as placed (bed coordinates), `offset` the placement
-/// they were made with. Returns the offset to commit when a drag ends.
+/// they were made with, `widths` whether Stroke width is on. Returns the
+/// offset to commit when a drag ends.
 fn bed_canvas(
     ui: &mut Ui,
     st: &mut BedView,
     bed: &Bed,
     paths: &[MachinePath],
     offset: Vec2,
+    widths: bool,
     max_h: f32,
 ) -> Option<Vec2> {
     let dark = ui.visuals().dark_mode;
     let w = ui.available_width().max(120.0);
     let h = (w * (bed.height_mm / bed.width_mm) as f32).clamp(80.0, max_h.max(80.0));
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
-    let margin = 10.0;
-    let scale = ((rect.width() - 2.0 * margin) as f64 / bed.width_mm)
-        .min((rect.height() - 2.0 * margin) as f64 / bed.height_mm);
-    let centre = rect.center();
-    let mid = Vec2::new(bed.width_mm / 2.0, bed.height_mm / 2.0);
-    let to = |p: Vec2| -> Pos2 {
-        let q = (p - mid) * scale;
-        Pos2::new(centre.x + q.x as f32, centre.y - q.y as f32)
-    };
+    st.rect = Some(rect);
+    let bounds = job_bounds(paths);
+    let panning = st.navigate(ui, &resp, bed, bounds, rect);
+    let view = st.current(bed, rect);
+    let scale = view.pt_per_mm;
+    let to = |p: Vec2| view.to_screen(p, rect);
     let painter = ui.painter_at(rect);
     let bed_rect = Rect::from_two_pos(to(Vec2::ZERO), to(Vec2::new(bed.width_mm, bed.height_mm)));
     let (fill, grid, edge) = if dark {
@@ -205,25 +322,22 @@ fn bed_canvas(
         )
     };
     painter.rect_filled(bed_rect, 2.0, fill);
-    // A 10 mm grid when it is at least 6 points apart, else 50 mm.
-    let step = if 10.0 * scale >= 6.0 { 10.0 } else { 50.0 };
-    let mut x = step;
-    while x < bed.width_mm {
-        painter.vline(
-            to(Vec2::new(x, 0.0)).x,
-            bed_rect.y_range(),
-            Stroke::new(1.0, grid),
-        );
-        x += step;
+    // The finest grid at least 6 points apart; only the lines in view.
+    let step = [1.0, 10.0, 50.0]
+        .into_iter()
+        .find(|s| s * scale >= 6.0)
+        .unwrap_or(50.0);
+    let (lo, hi) = (
+        view.to_world(rect.left_bottom(), rect),
+        view.to_world(rect.right_top(), rect),
+    );
+    for x in grid_lines(lo.x, hi.x, bed.width_mm, step) {
+        let x = to(Vec2::new(x, 0.0)).x;
+        painter.vline(x, bed_rect.y_range(), Stroke::new(1.0, grid));
     }
-    let mut y = step;
-    while y < bed.height_mm {
-        painter.hline(
-            bed_rect.x_range(),
-            to(Vec2::new(0.0, y)).y,
-            Stroke::new(1.0, grid),
-        );
-        y += step;
+    for y in grid_lines(lo.y, hi.y, bed.height_mm, step) {
+        let y = to(Vec2::new(0.0, y)).y;
+        painter.hline(bed_rect.x_range(), y, Stroke::new(1.0, grid));
     }
     painter.rect_stroke(
         bed_rect,
@@ -238,16 +352,20 @@ fn bed_canvas(
     );
 
     // The drag: the design follows the pointer, snapping to the bed.
-    let bounds = job_bounds(paths);
     let visual = visual_bounds(paths);
     let tol = SNAP_PT / scale;
-    if resp.drag_started() && bounds.is_some() {
+    if resp.drag_started_by(PointerButton::Primary) && bounds.is_some() && !panning {
         st.drag = Some((offset, Vec2::ZERO));
     }
     let mut guides = (None, None);
     let mut shift = Vec2::ZERO;
     if let (Some((start, travel)), Some(b)) = (st.drag.as_mut(), bounds) {
-        let d = resp.drag_delta();
+        // A pan with the middle button moves the view, not the job.
+        let d = if resp.dragged_by(PointerButton::Primary) {
+            resp.drag_delta()
+        } else {
+            egui::Vec2::ZERO
+        };
         *travel += Vec2::new(f64::from(d.x), -f64::from(d.y)) / scale;
         let want = *start + *travel - offset;
         let (snapped, gx, gy) = snap(b, want, bed, tol);
@@ -260,21 +378,30 @@ fn bed_canvas(
     {
         commit = Some(offset + shift);
     }
-    if resp.hovered() && bounds.is_some() {
-        ui.ctx().set_cursor_icon(if st.drag.is_some() {
-            egui::CursorIcon::Grabbing
-        } else {
-            egui::CursorIcon::Grab
-        });
+    if resp.hovered() && (bounds.is_some() || panning) {
+        ui.ctx()
+            .set_cursor_icon(if st.drag.is_some() || (panning && resp.dragged()) {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
     }
 
     for p in paths.iter().filter(|p| p.shown_at(scale)) {
         let c = crate::views::op_chip::colour(p.kind, dark);
         let pts: Vec<Pos2> = p.points.iter().map(|q| to(*q + shift)).collect();
-        if p.band * scale >= 1.0 {
+        if let Some(band) = bed_band(p, scale, widths) {
             painter.add(egui::Shape::line(
                 pts.clone(),
-                Stroke::new((p.band * scale) as f32, c.gamma_multiply(0.3)),
+                Stroke::new(band, c.gamma_multiply(0.3)),
+            ));
+        }
+        // The halo of a path that follows its styled strokes, as on the
+        // canvas (the legend's note is about both).
+        if p.styled {
+            painter.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(5.0, c.gamma_multiply(0.25)),
             ));
         }
         // Faint engrave fill (#455): its spacing reads, fills show through.
@@ -303,6 +430,9 @@ fn bed_canvas(
             (r.right_bottom(), r.left_bottom()),
             (r.left_bottom(), r.left_top()),
         ] {
+            let Some((a, b)) = in_view(a, b, rect) else {
+                continue;
+            };
             painter.add(egui::Shape::dashed_line(
                 &[a, b],
                 Stroke::new(1.0, colour),
@@ -329,6 +459,75 @@ fn bed_canvas(
     commit
 }
 
+/// The grid lines of a bed `size` mm across between `lo` and `hi`, `step`
+/// apart, without its edges.
+fn grid_lines(lo: f64, hi: f64, size: f64, step: f64) -> impl Iterator<Item = f64> {
+    let first = (lo / step).floor().max(1.0);
+    let last = (hi / step).ceil().min((size / step).ceil() - 1.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = if last >= first {
+        (last - first) as usize + 1
+    } else {
+        0
+    };
+    (0..n).map(move |i| (first + i as f64) * step)
+}
+
+/// The part of a horizontal or vertical line near `rect`: a zoomed-in
+/// frame is far longer than the pane, and is dashed piece by piece.
+fn in_view(a: Pos2, b: Pos2, rect: Rect) -> Option<(Pos2, Pos2)> {
+    let near = rect.expand(16.0);
+    let span = Rect::from_two_pos(a, b);
+    if !near.intersects(span) {
+        return None;
+    }
+    let clamp = |p: Pos2| {
+        Pos2::new(
+            p.x.clamp(near.left(), near.right()),
+            p.y.clamp(near.top(), near.bottom()),
+        )
+    };
+    Some((clamp(a), clamp(b)))
+}
+
+/// The bed view's own controls (#529): zoom out, the zoom, zoom in, Fit bed
+/// and Fit job.
+fn zoom_row(ui: &mut Ui, st: &mut BedView, bed: &Bed, paths: &[MachinePath]) {
+    let Some(rect) = st.rect else {
+        return;
+    };
+    let bounds = job_bounds(paths);
+    ui.horizontal(|ui| {
+        let hint = "Or the wheel over the bed; middle-drag or Space + drag pans";
+        if ui.small_button("−").on_hover_text(hint).clicked() {
+            st.zoom(bed, bounds, rect, rect.center(), 1.0 / 1.25);
+        }
+        ui.monospace(format!("{:.0}%", st.percent(bed, rect)))
+            .on_hover_text("100% shows the whole bed");
+        if ui.small_button("+").on_hover_text(hint).clicked() {
+            st.zoom(bed, bounds, rect, rect.center(), 1.25);
+        }
+        if ui
+            .small_button("Fit bed")
+            .on_hover_text("Show the whole bed")
+            .clicked()
+        {
+            st.view = None;
+        }
+        let job = visual_bounds(paths);
+        if ui
+            .add_enabled(job.is_some(), egui::Button::new("Fit job").small())
+            .on_hover_text("Show the job as large as it fits")
+            .clicked()
+            && let Some(b) = job
+        {
+            let mut v = st.current(bed, rect);
+            v.fit(b.min, b.max, rect);
+            st.show(bed, bounds, rect, v);
+        }
+    });
+}
+
 /// The bed view, the job's X / Y, Centre / To origin / Unplace and the fit
 /// message: shared by the pane and the export dialog. Every change is one
 /// `SetPlacement`; returns `true` when the document changed.
@@ -344,9 +543,11 @@ pub fn placement_ui(
     max_h: f32,
 ) -> bool {
     let mut next: Option<Option<Vec2>> = None;
-    if let Some(o) = bed_canvas(ui, st, bed, paths, offset, max_h) {
+    let widths = app.stroke_preview();
+    if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, max_h) {
         next = Some(Some(o));
     }
+    zoom_row(ui, st, bed, paths);
     let bounds = job_bounds(paths);
     match bounds {
         None => {
@@ -478,7 +679,7 @@ impl MachinePanel {
                         &bed,
                         &paths,
                         offset,
-                        ui.available_height().max(160.0) - 90.0,
+                        ui.available_height().max(160.0) - 114.0,
                     );
                 }
             }
@@ -614,6 +815,72 @@ mod tests {
         }
     }
 
+    /// Regression (#532): with Stroke width off the pane draws no bands,
+    /// whatever the layer's operation and Stroke styles. Only the canvas
+    /// overlay checked the toggle (#511).
+    #[test]
+    fn the_pane_follows_the_stroke_width_toggle() {
+        use locus_doc::{CutParams, Editor, Geom, LayerProps, Operation, StrokeStyles, Style};
+        for op in [
+            Operation::Draw,
+            Operation::Cut(CutParams {
+                kerf_width: 2.0,
+                ..CutParams::default()
+            }),
+        ] {
+            for styles in [StrokeStyles::Centreline, StrokeStyles::Styled] {
+                let mut ed = Editor::new(locus_doc::Document::new());
+                let layer = locus_doc::Document::default_layer();
+                ed.apply(&Command::SetLayerProps {
+                    id: layer,
+                    props: LayerProps {
+                        operation: Some(op),
+                        stroke_styles: Some(styles),
+                        ..LayerProps::default()
+                    },
+                })
+                .unwrap();
+                let mut add = |geom, style| {
+                    ed.apply(&Command::AddEntity {
+                        layer,
+                        construction: false,
+                        geom,
+                        style,
+                    })
+                    .unwrap()
+                    .entities[0]
+                };
+                let mut pt = |x| {
+                    add(
+                        Geom::Point {
+                            pos: Vec2::new(x, 0.0),
+                        },
+                        Style::default(),
+                    )
+                };
+                let (start, end) = (pt(0.0), pt(200.0));
+                // The owner's line: 3 mm wide with an extra stroke.
+                let mut style = Style {
+                    width: 3.0,
+                    ..Style::default()
+                };
+                style.line.extra = vec![locus_doc::StrokeLayer {
+                    offset: 9.0,
+                    ..locus_doc::StrokeLayer::default()
+                }];
+                add(Geom::Line { start, end }, style);
+                let model = crate::views::canvas::preview_model(ed.document(), None);
+                let ps = crate::views::canvas::machine_paths(&model);
+                assert!(ps.iter().any(|p| p.band > 1.0), "{op:?} {styles:?}");
+                assert!(
+                    ps.iter().all(|p| bed_band(p, 4.0, false).is_none()),
+                    "{op:?} {styles:?}: no band with the toggle off"
+                );
+                assert!(ps.iter().any(|p| bed_band(p, 4.0, true).is_some()));
+            }
+        }
+    }
+
     #[test]
     fn fit_warnings_say_what_is_wrong() {
         let bed = bed(Origin::TopLeft);
@@ -640,6 +907,162 @@ mod tests {
             past.contains("12.500 mm") && past.contains("right"),
             "{past}"
         );
+    }
+
+    /// One frame of the bed view in egui, 300 × 400 points.
+    struct Bench {
+        ctx: egui::Context,
+        st: BedView,
+        bed: Bed,
+        paths: Vec<MachinePath>,
+        t: f64,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                st: BedView::default(),
+                bed: bed(Origin::BottomLeft),
+                paths: vec![MachinePath {
+                    points: vec![Vec2::new(40.0, 40.0), Vec2::new(90.0, 60.0)],
+                    kind: OperationKind::Draw,
+                    hatch: false,
+                    band: 0.3,
+                    row: None,
+                    styled: false,
+                }],
+                t: 0.0,
+            }
+        }
+
+        /// Runs a frame; the offset a job drag committed, if one ended.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Option<Vec2> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 400.0))),
+                time: Some(self.t),
+                events,
+                ..egui::RawInput::default()
+            };
+            self.t += 0.05;
+            let (st, bed, paths) = (&mut self.st, &self.bed, &self.paths);
+            let mut out = None;
+            let _ = self.ctx.run_ui(input, |ui| {
+                out = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, 300.0);
+            });
+            out
+        }
+
+        fn rect(&self) -> Rect {
+            self.st.rect.unwrap()
+        }
+
+        fn drag(&mut self, button: PointerButton, from: Pos2, by: egui::Vec2) -> Option<Vec2> {
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(from)]);
+            self.frame(vec![press(from, true)]);
+            for i in 1..=4 {
+                let at = from + by * (i as f32 / 4.0);
+                self.frame(vec![egui::Event::PointerMoved(at)]);
+            }
+            let done = self.frame(vec![press(from + by, false)]);
+            done.or(self.frame(Vec::new()))
+        }
+    }
+
+    /// #529: zooming keeps the point under the pointer and stays in range;
+    /// Fit bed is 100 %; another bed starts fitted.
+    #[test]
+    fn the_bed_view_zooms_about_the_pointer() {
+        let mut b = Bench::new();
+        b.frame(Vec::new());
+        let (rect, bed) = (b.rect(), b.bed);
+        assert!((b.st.percent(&bed, rect) - 100.0).abs() < 1e-9);
+        let at = rect.center() + vec2(40.0, -25.0);
+        let under = b.st.current(&bed, rect).to_world(at, rect);
+        b.st.zoom(&bed, None, rect, at, 8.0);
+        assert!((b.st.percent(&bed, rect) - 800.0).abs() < 1e-6);
+        let now = b.st.current(&bed, rect).to_world(at, rect);
+        assert!(now.distance(under) < 1e-9, "{under:?} → {now:?}");
+        b.st.zoom(&bed, None, rect, at, 1e9);
+        assert!((b.st.percent(&bed, rect) - 100.0 * ZOOM_IN).abs() < 1e-3);
+        b.frame(Vec::new());
+        b.st.zoom(&bed, None, rect, at, 1e-9);
+        assert!((b.st.percent(&bed, rect) - 100.0 * ZOOM_OUT).abs() < 1e-6);
+        let mut other = bed;
+        other.width_mm = 900.0;
+        assert_eq!(b.st.current(&other, rect), fit_bed(&other, rect));
+        // The wheel over the bed does the same.
+        b.st.view = None;
+        b.frame(vec![egui::Event::PointerMoved(at)]);
+        b.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..10 {
+            b.frame(Vec::new());
+        }
+        assert!(b.st.percent(&bed, rect) > 105.0);
+        let now = b.st.current(&bed, rect).to_world(at, rect);
+        assert!(now.distance(under) < 1e-3, "{under:?} → {now:?}");
+    }
+
+    /// #529: a middle drag pans and leaves the job; a plain drag places the
+    /// job by the distance dragged, at any zoom (#443).
+    #[test]
+    fn panning_moves_the_view_and_dragging_the_job() {
+        for zoom in [1.0, 5.0] {
+            let mut b = Bench::new();
+            b.frame(Vec::new());
+            let (rect, bed) = (b.rect(), b.bed);
+            b.st.zoom(&bed, None, rect, rect.center(), zoom);
+            let before = b.st.current(&bed, rect);
+            let by = vec2(-20.0, 16.0);
+            let moved = b.drag(PointerButton::Middle, rect.center(), by);
+            assert_eq!(moved, None, "the job stays");
+            let after = b.st.current(&bed, rect);
+            let want = Vec2::new(20.0, 16.0) * (1.0 / before.pt_per_mm);
+            assert!(
+                (after.center - before.center).distance(want) < 1e-3,
+                "{:?}",
+                after.center - before.center
+            );
+            assert_eq!(after.pt_per_mm, before.pt_per_mm);
+            // Far from every snap line: the job moves with the pointer.
+            let moved = b
+                .drag(PointerButton::Primary, rect.center(), vec2(24.0, -18.0))
+                .unwrap();
+            let want = Vec2::new(24.0, 18.0) * (1.0 / after.pt_per_mm);
+            assert!(
+                moved.distance(want) <= 2.0 * SNAP_PT / after.pt_per_mm,
+                "{moved:?} {want:?}"
+            );
+            assert_eq!(b.st.current(&bed, rect), after, "the view stays");
+        }
+    }
+
+    #[test]
+    fn only_the_grid_and_frame_in_view_are_drawn() {
+        assert_eq!(
+            grid_lines(-5.0, 35.0, 40.0, 10.0).collect::<Vec<_>>(),
+            [10.0, 20.0, 30.0]
+        );
+        assert_eq!(
+            grid_lines(101.5, 103.0, 1000.0, 1.0).collect::<Vec<_>>(),
+            [101.0, 102.0, 103.0]
+        );
+        assert_eq!(grid_lines(60.0, 90.0, 40.0, 10.0).count(), 0);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let (a, b) = in_view(Pos2::new(-1e6, 50.0), Pos2::new(1e6, 50.0), rect).unwrap();
+        assert!(b.x - a.x < 200.0);
+        assert!(in_view(Pos2::new(-1e6, 500.0), Pos2::new(1e6, 500.0), rect).is_none());
     }
 
     /// The pane's placement is one undoable command, and the preview follows.
