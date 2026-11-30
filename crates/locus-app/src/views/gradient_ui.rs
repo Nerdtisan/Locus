@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The gradient editor under the Inspector's region Fill fields (#436, M6
+//! design §6): Type, Rotate with shape, Reverse, Angle, Ratio and the
+//! stops. With several regions selected, what they share is shown, the rest
+//! reads "—", and an edit changes **only that part** of each region's own
+//! gradient ([`GradientPatch`]).
+
+use egui::{DragValue, Ui};
+use locus_doc::gradient::{Gradient, GradientKind, MAX_STOPS, Stop};
+use locus_doc::region_fill::RegionFill;
+use locus_geom::Vec2;
+
+/// The gradient types, with no gradient as Solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Type {
+    Solid,
+    Linear,
+    Radial,
+    Elliptical,
+    Conic,
+}
+
+impl Type {
+    fn of(g: Option<&Gradient>) -> Self {
+        match g.map(|g| g.kind) {
+            None => Type::Solid,
+            Some(GradientKind::Linear) => Type::Linear,
+            Some(GradientKind::Radial) => Type::Radial,
+            Some(GradientKind::Elliptical { .. }) => Type::Elliptical,
+            Some(GradientKind::Conic) => Type::Conic,
+        }
+    }
+}
+
+/// An edit of the parts of a gradient that changed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct GradientPatch {
+    kind: Option<Type>,
+    rotate: Option<bool>,
+    /// The direction, degrees, in the frame.
+    angle: Option<f64>,
+    ratio: Option<f64>,
+    stops: Option<Vec<Stop>>,
+    /// Swap the ends, after the stops.
+    reverse: bool,
+}
+
+impl GradientPatch {
+    /// Back to a solid colour.
+    fn is_solid(&self) -> bool {
+        self.kind == Some(Type::Solid)
+    }
+
+    /// `g` (or a new gradient from `base`) with this edit; `None` is solid.
+    pub(crate) fn apply(&self, g: Option<&Gradient>, base: [u8; 3]) -> Option<Gradient> {
+        if self.is_solid() {
+            return None;
+        }
+        let was = Type::of(g);
+        // Only choosing a type makes a solid region a gradient.
+        let mut out = match g {
+            Some(g) => g.clone(),
+            None if self.kind.is_some() => Gradient::linear_from(base),
+            None => return None,
+        };
+        if let Some(t) = self.kind {
+            out.kind = match t {
+                Type::Radial => GradientKind::Radial,
+                Type::Elliptical => match out.kind {
+                    GradientKind::Elliptical { ratio } => GradientKind::Elliptical { ratio },
+                    _ => GradientKind::Elliptical { ratio: 0.6 },
+                },
+                Type::Conic => GradientKind::Conic,
+                Type::Solid | Type::Linear => GradientKind::Linear,
+            };
+            // Round kinds start from the middle.
+            if t != Type::Linear && matches!(was, Type::Solid | Type::Linear) {
+                out.from = Vec2::new(0.5, 0.5);
+                out.to = Vec2::new(1.0, 0.5);
+            }
+        }
+        if let Some(r) = self.rotate {
+            out.rotate_with_shape = r;
+        }
+        if let Some(deg) = self.angle {
+            set_angle(&mut out, deg);
+        }
+        if let (Some(r), GradientKind::Elliptical { ratio }) = (self.ratio, &mut out.kind) {
+            *ratio = r.clamp(0.01, 1.0);
+        }
+        if let Some(s) = &self.stops {
+            out.stops.clone_from(s);
+        }
+        if self.reverse {
+            for s in &mut out.stops {
+                s.pos = 1.0 - s.pos;
+            }
+            out.stops.reverse();
+        }
+        Some(out)
+    }
+
+    /// Keep what was edited before and add this frame's edits.
+    pub(crate) fn merge(&mut self, e: GradientPatch) {
+        if e.is_solid() || self.is_solid() && e.kind.is_some() {
+            *self = e;
+            return;
+        }
+        self.kind = e.kind.or(self.kind);
+        self.rotate = e.rotate.or(self.rotate);
+        self.angle = e.angle.or(self.angle);
+        self.ratio = e.ratio.or(self.ratio);
+        if e.stops.is_some() {
+            // The stops shown already had the reversal.
+            self.stops = e.stops;
+            self.reverse = e.reverse;
+        } else {
+            self.reverse ^= e.reverse;
+        }
+    }
+}
+
+fn angle_of(g: &Gradient) -> f64 {
+    let d = g.to - g.from;
+    d.y.atan2(d.x).to_degrees()
+}
+
+/// Turn `from` → `to` to `deg`: about their middle when linear, else about
+/// the centre.
+fn set_angle(g: &mut Gradient, deg: f64) {
+    let d = g.to - g.from;
+    let u = Vec2::from_angle(deg.to_radians());
+    if matches!(g.kind, GradientKind::Linear) {
+        let mid = g.from.lerp(g.to, 0.5);
+        let half = d.length() / 2.0;
+        g.from = mid - u * half;
+        g.to = mid + u * half;
+    } else {
+        g.to = g.from + u * d.length();
+    }
+}
+
+/// A new stop at `pos` along `g`, in the colour there; `false` when full.
+pub(crate) fn insert_stop(g: &mut Gradient, pos: f64) -> bool {
+    if g.stops.len() >= MAX_STOPS {
+        return false;
+    }
+    let pos = pos.clamp(0.0, 1.0);
+    let (c, opacity) = g.colour(pos);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let colour = c.map(|v| v.round().clamp(0.0, 255.0) as u8);
+    let at = g.stops.partition_point(|s| s.pos <= pos);
+    g.stops.insert(
+        at,
+        Stop {
+            pos,
+            colour,
+            opacity,
+        },
+    );
+    true
+}
+
+/// The value all of `v` share, if they do.
+fn same<T: PartialEq>(mut v: impl Iterator<Item = T>) -> Option<T> {
+    let first = v.next()?;
+    v.all(|x| x == first).then_some(first)
+}
+
+fn differ(ui: &mut Ui) {
+    ui.weak("—")
+        .on_hover_text("The selected regions differ: editing this sets it on all of them");
+}
+
+/// The fields for the selected regions' fills. Returns this frame's edit.
+/// Nothing is shown while none of them is filled.
+pub(crate) fn fields(
+    ui: &mut Ui,
+    shown: &[Option<RegionFill>],
+    fallback: [u8; 3],
+) -> Option<GradientPatch> {
+    let first = shown.iter().flatten().find(|f| f.painted().is_some())?;
+    let base = first.fill.colour().unwrap_or(fallback);
+    let kind = same(
+        shown
+            .iter()
+            .map(|f| Type::of(f.as_ref().and_then(|f| f.gradient.as_deref()))),
+    );
+    let mut out = GradientPatch::default();
+    ui.horizontal(|ui| {
+        ui.label("Type");
+        let choices = [
+            (Type::Solid, "Solid"),
+            (Type::Linear, "Linear"),
+            (Type::Radial, "Radial"),
+            (Type::Elliptical, "Elliptical"),
+            (Type::Conic, "Conic"),
+        ];
+        let choices = choices.map(|(t, l)| (Some(t), l));
+        if let Some(t) = crate::theme::segmented(ui, kind, &choices) {
+            out.kind = t;
+        }
+        if kind.is_none() {
+            differ(ui);
+        }
+    });
+    let gs: Vec<&Gradient> = shown
+        .iter()
+        .flatten()
+        .filter_map(|f| f.gradient.as_deref())
+        .collect();
+    if let Some(g) = gs.first() {
+        gradient_rows(ui, &gs, g, &mut out);
+    }
+    // What this frame shows for the first one tells a real edit from none.
+    let before = first.gradient.as_deref();
+    let changed = out != GradientPatch::default()
+        && (shown.len() > 1 || out.apply(before, base).as_ref() != before);
+    changed.then_some(out)
+}
+
+fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
+    let rotate = same(gs.iter().map(|g| g.rotate_with_shape));
+    ui.horizontal(|ui| {
+        let mut r = rotate.unwrap_or(false);
+        if crate::theme::checkbox(ui, &mut r, "Rotate with shape")
+            .on_hover_text(
+                "Follows Rotate and Mirror. Reshaping by dragging points refits the gradient to the new outline.",
+            )
+            .changed()
+        {
+            out.rotate = Some(r);
+        }
+        if rotate.is_none() {
+            differ(ui);
+        }
+        if ui
+            .button("Reverse")
+            .on_hover_text("Swap the gradient's ends")
+            .clicked()
+        {
+            out.reverse = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Angle");
+        let angle = same(gs.iter().map(|g| angle_of(g)));
+        let mut deg = angle.unwrap_or_else(|| angle_of(g));
+        if ui
+            .add(DragValue::new(&mut deg).speed(1.0).suffix("°"))
+            .on_hover_text("The gradient's direction in its frame")
+            .changed()
+        {
+            out.angle = Some(deg);
+        }
+        if angle.is_none() {
+            differ(ui);
+        }
+        let ratios: Vec<f64> = gs
+            .iter()
+            .filter_map(|g| match g.kind {
+                GradientKind::Elliptical { ratio } => Some(ratio),
+                _ => None,
+            })
+            .collect();
+        if let Some(r) = ratios.first() {
+            ui.label("Ratio");
+            let mut pct = *r * 100.0;
+            if ui
+                .add(DragValue::new(&mut pct).range(1.0..=100.0).suffix(" %"))
+                .changed()
+            {
+                out.ratio = Some(pct / 100.0);
+            }
+            if same(ratios.iter()).is_none() {
+                differ(ui);
+            }
+        }
+    });
+    let shared = same(gs.iter().map(|g| &g.stops)).is_some();
+    if !shared {
+        ui.horizontal(|ui| {
+            ui.label("Stops");
+            differ(ui);
+        });
+    }
+    let mut next = g.clone();
+    let mut remove = None;
+    for (i, s) in next.stops.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            crate::theme::swatch(ui, &mut s.colour);
+            let mut pos = s.pos * 100.0;
+            if ui
+                .add(DragValue::new(&mut pos).range(0.0..=100.0).suffix(" %"))
+                .on_hover_text("Where the stop sits along the gradient")
+                .changed()
+            {
+                s.pos = (pos / 100.0).clamp(0.0, 1.0);
+            }
+            let mut op = s.opacity * 100.0;
+            if ui
+                .add(
+                    DragValue::new(&mut op)
+                        .range(0.0..=100.0)
+                        .prefix("α ")
+                        .suffix(" %"),
+                )
+                .on_hover_text("The stop's opacity")
+                .changed()
+            {
+                s.opacity = (op / 100.0).clamp(0.0, 1.0);
+            }
+            if ui
+                .small_button("✕")
+                .on_hover_text("Delete this stop")
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove.filter(|_| next.stops.len() > 2) {
+        next.stops.remove(i);
+    }
+    next.stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    if next.stops.len() < MAX_STOPS
+        && ui
+            .button("+ Add stop")
+            .on_hover_text(
+                "A stop halfway along the widest gap; or double-click the line on the canvas",
+            )
+            .clicked()
+    {
+        let widest = next
+            .stops
+            .windows(2)
+            .max_by(|a, b| (a[1].pos - a[0].pos).total_cmp(&(b[1].pos - b[0].pos)))
+            .map_or(0.5, |w| (w[0].pos + w[1].pos) / 2.0);
+        insert_stop(&mut next, widest);
+    }
+    if next.stops != g.stops {
+        out.stops = Some(next.stops);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn red() -> Gradient {
+        Gradient::linear_from([200, 0, 0])
+    }
+
+    /// #436: an edit of one part leaves the rest of each region's gradient
+    /// alone, and only choosing a type makes a solid region a gradient.
+    #[test]
+    fn an_edit_changes_only_its_own_part() {
+        let mut blue = Gradient::linear_from([0, 0, 200]);
+        blue.kind = GradientKind::Radial;
+        let turn = GradientPatch {
+            angle: Some(90.0),
+            ..GradientPatch::default()
+        };
+        for g in [red(), blue] {
+            let t = turn.apply(Some(&g), [0; 3]).unwrap();
+            assert_eq!((t.kind, &t.stops), (g.kind, &g.stops));
+            assert!((angle_of(&t) - 90.0).abs() < 1e-9);
+        }
+        assert_eq!(turn.apply(None, [0; 3]), None, "solid stays solid");
+        let conic = GradientPatch {
+            kind: Some(Type::Conic),
+            ..GradientPatch::default()
+        };
+        let c = conic.apply(None, [1, 2, 3]).unwrap();
+        assert_eq!(c.kind, GradientKind::Conic);
+        assert_eq!(c.stops[0].colour, [1, 2, 3]);
+        assert_eq!(
+            conic.apply(Some(&red()), [0; 3]).unwrap().stops,
+            red().stops
+        );
+        let solid = GradientPatch {
+            kind: Some(Type::Solid),
+            ..GradientPatch::default()
+        };
+        assert_eq!(solid.apply(Some(&red()), [0; 3]), None);
+    }
+
+    /// Held edits build up; Reverse twice is nothing; solid drops the rest.
+    #[test]
+    fn edits_merge() {
+        let reverse = GradientPatch {
+            reverse: true,
+            ..GradientPatch::default()
+        };
+        let mut p = reverse.clone();
+        let r = p.apply(Some(&red()), [0; 3]).unwrap();
+        assert_eq!(r.stops[0].colour, [255, 255, 255]);
+        assert!(r.validate().is_ok());
+        p.merge(reverse);
+        assert_eq!(p.apply(Some(&red()), [0; 3]), Some(red()));
+        p.merge(GradientPatch {
+            kind: Some(Type::Solid),
+            ..GradientPatch::default()
+        });
+        assert_eq!(p.apply(Some(&red()), [0; 3]), None);
+        p.merge(GradientPatch {
+            kind: Some(Type::Linear),
+            ..GradientPatch::default()
+        });
+        assert_eq!(p.apply(None, [200, 0, 0]), Some(red()));
+    }
+
+    #[test]
+    fn inserted_stops_take_the_colour_there() {
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        assert!(insert_stop(&mut g, 0.5));
+        assert_eq!(g.stops[1].colour, [128, 128, 128]);
+        assert!(g.validate().is_ok());
+        while insert_stop(&mut g, 0.3) {}
+        assert_eq!(g.stops.len(), MAX_STOPS);
+        assert!(g.validate().is_ok());
+    }
+}
