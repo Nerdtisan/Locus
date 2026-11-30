@@ -64,6 +64,16 @@ pub(crate) fn chain(
     doc: &Document,
     sources: &[EntityId],
 ) -> Result<(Vec<(EntityId, bool)>, bool), DocError> {
+    chain_joined(doc, sources, |p| p)
+}
+
+/// [`chain`] with the curves joined where `root` of their end points is the
+/// same point ([`crate::joins::Joins::root`]).
+pub(crate) fn chain_joined(
+    doc: &Document,
+    sources: &[EntityId],
+    root: impl Fn(EntityId) -> EntityId,
+) -> Result<(Vec<(EntityId, bool)>, bool), DocError> {
     let bad = |m: &str| DocError::Invalid(format!("offset: {m}"));
     let mut items = Vec::new();
     for id in sources {
@@ -71,7 +81,7 @@ pub(crate) fn chain(
         let ends = match e.geom {
             Geom::Line { start, end }
             | Geom::Arc { start, end, .. }
-            | Geom::Bezier { start, end, .. } => Some((start, end)),
+            | Geom::Bezier { start, end, .. } => Some((root(start), root(end))),
             Geom::Circle { .. } => None,
             Geom::Point { .. } => return Err(bad("points can't be offset")),
             Geom::Text { .. } => {

@@ -25,6 +25,7 @@ pub mod generated;
 pub mod gradient;
 pub mod ids;
 pub mod image;
+pub mod joins;
 pub mod modify;
 pub mod offset;
 pub mod operation;

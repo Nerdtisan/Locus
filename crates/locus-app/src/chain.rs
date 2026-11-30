@@ -11,7 +11,8 @@
 //! leak into construction geometry. Read-only: selecting changes no document
 //! state (SPEC §11).
 
-use locus_doc::{Constraint, Document, EntityId, Geom};
+use locus_doc::joins::Joins;
+use locus_doc::{Document, EntityId, Geom};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The two end points of an open curve.
@@ -21,42 +22,6 @@ fn ends(g: &Geom) -> Option<[EntityId; 2]> {
         | Geom::Arc { start, end, .. }
         | Geom::Bezier { start, end, .. } => Some([start, end]),
         Geom::Point { .. } | Geom::Circle { .. } | Geom::Text { .. } => None,
-    }
-}
-
-/// Union-find over point ids, joined by Coincident constraints.
-struct Joins(BTreeMap<EntityId, EntityId>);
-
-impl Joins {
-    fn new(doc: &Document) -> Self {
-        let mut j = Self(BTreeMap::new());
-        let is_point = |id: &EntityId| {
-            doc.entity(*id)
-                .is_some_and(|e| matches!(e.geom, Geom::Point { .. }))
-        };
-        for c in doc.constraints().values() {
-            if let Constraint::Coincident { a, b } = c
-                && is_point(a)
-                && is_point(b)
-            {
-                let (ra, rb) = (j.root(*a), j.root(*b));
-                if ra != rb {
-                    j.0.insert(ra, rb);
-                }
-            }
-        }
-        j
-    }
-
-    fn root(&self, mut id: EntityId) -> EntityId {
-        // Bounded by the number of joins, so a hostile file can't loop.
-        for _ in 0..=self.0.len() {
-            match self.0.get(&id) {
-                Some(next) if *next != id => id = *next,
-                _ => break,
-            }
-        }
-        id
     }
 }
 
@@ -114,7 +79,7 @@ pub fn chain(doc: &Document, start: EntityId) -> Vec<EntityId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use locus_doc::{Command, Editor, Style};
+    use locus_doc::{Command, Constraint, Editor, Style};
     use locus_geom::Vec2;
 
     struct B(Editor);
