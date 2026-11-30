@@ -386,6 +386,49 @@ impl AppState {
             .map(|b| b.min.lerp(b.max, 0.5))
     }
 
+    /// What Rotate and Scale do to the patterns in the selection (#558):
+    /// the user's pick, else the whole pattern when any of its copies is
+    /// selected and each shape when only its source is. `None` without one.
+    pub(crate) fn pattern_mode(&self) -> Option<locus_doc::transform::PatternMode> {
+        use locus_doc::transform::PatternMode;
+        let sel: Vec<EntityId> = self.selection.items.iter().collect();
+        let (by_copy, by_source) =
+            locus_doc::transform::patterns_in(self.doc.sketcher.document(), &sel);
+        if by_copy.is_empty() && by_source.is_empty() {
+            return None;
+        }
+        Some(
+            self.tools
+                .transform
+                .pattern
+                .unwrap_or(if by_copy.is_empty() {
+                    PatternMode::Each
+                } else {
+                    PatternMode::Whole
+                }),
+        )
+    }
+
+    /// Where a transform turns or scales about when no pivot was placed: the
+    /// selection's centre, or the centre of the circular pattern that is
+    /// turned as a whole (its copies' box isn't centred on it).
+    pub(crate) fn transform_center(&self, mode: TransformMode) -> Option<Vec2> {
+        use locus_doc::transform::PatternMode;
+        let doc = self.doc.sketcher.document();
+        if mode != TransformMode::Move && self.pattern_mode() == Some(PatternMode::Whole) {
+            let sel: Vec<EntityId> = self.selection.items.iter().collect();
+            let (by_copy, by_source) = locus_doc::transform::patterns_in(doc, &sel);
+            let mut all = by_copy.into_iter().chain(by_source);
+            if let (Some(rid), None) = (all.next(), all.next())
+                && let Some(locus_doc::RecipeKind::Circular { centre, .. }) =
+                    doc.recipe(rid).map(|r| &r.kind)
+            {
+                return doc.point_pos(*centre);
+            }
+        }
+        self.selection_center()
+    }
+
     /// Move, rotate or scale the selection by the tool's values, as one undo
     /// step (SPEC §6.2, §11). Constraints the transform itself breaks
     /// (a rotated rectangle's horizontals) go in the same step and are named
@@ -399,10 +442,12 @@ impl AppState {
             return self.apply_reporting(&Command::TransformReference { layer, transform });
         }
         let sel: Vec<EntityId> = self.selection.items.iter().collect();
-        let center = self.selection_center().unwrap_or(Vec2::ZERO);
+        let center = self.transform_center(mode).unwrap_or(Vec2::ZERO);
         let t = self.tools.transform.transform(mode, center);
+        let patterns = self.pattern_mode().unwrap_or_default();
         let doc = self.doc.sketcher.document();
-        match locus_doc::transform::transform(doc, &sel, t, self.tools.transform.copy) {
+        let copy = self.tools.transform.copy;
+        match locus_doc::transform::transform_patterns(doc, &sel, t, copy, patterns) {
             Ok(plan) => {
                 let names: Vec<String> = plan
                     .dropped
