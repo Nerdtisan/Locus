@@ -208,6 +208,8 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by(|&i, &j| bbs[i].min.x.total_cmp(&bbs[j].min.x));
     let sorted: Vec<Aabb> = order.iter().map(|&i| bbs[i]).collect();
+    // Pairs that meet in some way, for the second pass below.
+    let mut met: Vec<(usize, usize)> = Vec::new();
     for (oi, &i) in order.iter().enumerate() {
         let bi = sorted[oi];
         for (oj, bj) in sorted.iter().enumerate().skip(oi + 1) {
@@ -219,6 +221,7 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             }
             let j = order[oj];
             let (si, sj) = (&pieces[i].seg, &pieces[j].seg);
+            let before = (cuts[i].len(), cuts[j].len());
             for q in crossings(si, sj) {
                 cuts[i].push(q);
                 cuts[j].push(q);
@@ -231,6 +234,24 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             for q in [si.start(), si.end()] {
                 if sj.distance(q) <= SNAP {
                     cuts[j].push(q);
+                }
+            }
+            if before != (cuts[i].len(), cuts[j].len()) {
+                met.push((i, j));
+            }
+        }
+    }
+    // A piece is also cut where two others cross within SNAP of it: their
+    // vertex lies on it. Left whole, it runs along pieces that are cut there
+    // without sharing their vertices, coincident edges don't match up, and a
+    // loop is lost (#430).
+    let found: Vec<usize> = cuts.iter().map(Vec::len).collect();
+    for &(i, j) in &met {
+        for (a, b) in [(i, j), (j, i)] {
+            for k in 0..found[b] {
+                let q = cuts[b][k];
+                if pieces[a].seg.distance(q) <= SNAP && !cuts[a].contains(&q) {
+                    cuts[a].push(q);
                 }
             }
         }
@@ -261,11 +282,12 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             }
             let key = (v0.min(v1), v0.max(v1));
             let mid = seg.at(0.5);
+            // Coincident whatever they are: a short line and a flat arc between
+            // the same vertices enclose less than the vertices were moved by,
+            // so nothing can tell their two sides apart (#430).
             let dup = by_ends.get(&key).is_some_and(|ids| {
-                ids.iter().any(|&k| {
-                    edges[k].edge.seg.is_arc() == seg.is_arc()
-                        && edges[k].edge.seg.at(0.5).distance(mid) <= 10.0 * SNAP
-                })
+                ids.iter()
+                    .any(|&k| edges[k].edge.seg.at(0.5).distance(mid) <= 10.0 * SNAP)
             });
             if !dup {
                 by_ends.entry(key).or_default().push(edges.len());

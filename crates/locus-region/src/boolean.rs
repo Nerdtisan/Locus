@@ -10,7 +10,8 @@ use crate::arrange::{GEdge, SNAP, arrange, in_dir, merge_carriers, out_dir};
 use crate::seg::{Area, Edge, Loop, Seg};
 use locus_geom::{Aabb, EXPORT_TOL, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Largest offset of the side probes that classify an edge, mm (10× under
 /// `EXPORT_TOL`, ADR 0008). A probe is pulled in closer when another edge
@@ -66,6 +67,7 @@ pub fn boolean(a: &Area, b: &Area, op: BoolOp) -> Area {
         state.push((left != right).then_some(left));
     }
     repair_micro(&arr.edges, &mut state);
+    reconnect(&arr.edges, &mut state);
     if std::env::var("DBG_BOOL").is_ok() {
         let mut bal: HashMap<usize, i32> = HashMap::new();
         for (e, s) in arr.edges.iter().zip(&state) {
@@ -126,6 +128,9 @@ pub fn boolean(a: &Area, b: &Area, op: BoolOp) -> Area {
 /// Edges shorter than this may be re-classified to keep the result closed:
 /// changing one moves the boundary by less than the export tolerance.
 const MICRO: f64 = EXPORT_TOL;
+
+/// Most open ends [`reconnect`] closes in one result.
+const MAX_RECONNECTS: usize = 1000;
 
 /// Repairs classification inconsistencies on micro-edges. The kept edges of a
 /// consistent classification enter and leave every vertex equally often. An
@@ -199,6 +204,119 @@ fn repair_micro(edges: &[GEdge], state: &mut [Option<bool>]) {
             break;
         }
     }
+}
+
+/// Closes whatever is still open after [`repair_micro`]. Where curves run
+/// within SNAP of each other, a probe can't tell their sides apart, so an
+/// edge of any length can be misclassified. A vertex then has more edges in
+/// than out (or the reverse), the chain through it is open, and [`trace`]
+/// would drop the whole loop with it (#430).
+///
+/// Each vertex with an edge too many coming in is joined to the nearest one
+/// with too many going out, by the shortest path that adds dropped edges or
+/// removes kept ones. With every vertex balanced every chain closes, so a
+/// wrong probe costs at most the sliver between the edges it confused. A
+/// no-op when everything already balances.
+fn reconnect(edges: &[GEdge], state: &mut [Option<bool>]) {
+    let mut bal: BTreeMap<usize, i32> = BTreeMap::new();
+    for (e, s) in edges.iter().zip(state.iter()) {
+        let (from, to) = match s {
+            Some(true) => (e.v0, e.v1),
+            Some(false) => (e.v1, e.v0),
+            None => continue,
+        };
+        *bal.entry(from).or_default() += 1;
+        *bal.entry(to).or_default() -= 1;
+    }
+    bal.retain(|_, b| *b != 0);
+    if bal.is_empty() {
+        return;
+    }
+    let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, e) in edges.iter().enumerate() {
+        at.entry(e.v0).or_default().push(k);
+        at.entry(e.v1).or_default().push(k);
+    }
+    // Each round balances one unit; the cap bounds a hostile input (§6.2.1).
+    for _ in 0..MAX_RECONNECTS {
+        let Some(start) = bal.iter().find(|(_, b)| **b < 0).map(|(v, _)| *v) else {
+            break;
+        };
+        let Some(path) = shortest_fix(edges, state, &at, start, &bal) else {
+            // Nothing reaches it: leave it, and don't look from it again.
+            bal.remove(&start);
+            continue;
+        };
+        let mut v = start;
+        for k in path {
+            let (Some(e), Some(s)) = (edges.get(k), state.get_mut(k)) else {
+                break;
+            };
+            let forward = e.v0 == v;
+            v = if forward { e.v1 } else { e.v0 };
+            *s = match *s {
+                None => Some(forward),
+                Some(_) => None,
+            };
+        }
+        for (v, d) in [(start, 1), (v, -1)] {
+            let b = bal.entry(v).or_default();
+            *b += d;
+            if *b == 0 {
+                bal.remove(&v);
+            }
+        }
+    }
+}
+
+/// The edges from `start` to the nearest vertex with too many going out
+/// (Dijkstra by length): each is dropped now, or kept the other way.
+fn shortest_fix(
+    edges: &[GEdge],
+    state: &[Option<bool>],
+    at: &HashMap<usize, Vec<usize>>,
+    start: usize,
+    bal: &BTreeMap<usize, i32>,
+) -> Option<Vec<usize>> {
+    // Lengths in picometres: ordered without float keys. Saturating casts.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cost = |e: &GEdge| (e.edge.seg.length() * 1e9) as u64 + 1;
+    let mut best: HashMap<usize, (u64, Option<usize>)> = HashMap::from([(start, (0, None))]);
+    let mut queue = BinaryHeap::from([Reverse((0u64, start))]);
+    while let Some(Reverse((d, v))) = queue.pop() {
+        if best.get(&v).is_some_and(|b| b.0 < d) {
+            continue;
+        }
+        if bal.get(&v).is_some_and(|b| *b > 0) {
+            // Walk back to the start.
+            let mut path = Vec::new();
+            let mut w = v;
+            while let Some((_, Some(k))) = best.get(&w) {
+                path.push(*k);
+                let e = edges.get(*k)?;
+                w = if e.v0 == w { e.v1 } else { e.v0 };
+            }
+            path.reverse();
+            return Some(path);
+        }
+        for &k in at.get(&v).map_or(&[][..], Vec::as_slice) {
+            let (Some(e), Some(s)) = (edges.get(k), state.get(k)) else {
+                continue;
+            };
+            let forward = e.v0 == v;
+            // Already kept this way: it can't carry another.
+            if e.v0 == e.v1 || *s == Some(forward) {
+                continue;
+            }
+            let w = if forward { e.v1 } else { e.v0 };
+            let nd = d.saturating_add(cost(e));
+            if best.get(&w).is_none_or(|b| nd < b.0) {
+                best.insert(w, (nd, Some(k)));
+                queue.push(Reverse((nd, w)));
+            }
+        }
+    }
+    None
 }
 
 /// Uniform grid over bounding boxes, so a probe only looks at the items
