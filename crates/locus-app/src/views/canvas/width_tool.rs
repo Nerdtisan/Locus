@@ -351,6 +351,9 @@ impl AppState {
                     .filter(|m| *m != first && key_of(*m) == key && !pieces(*m).is_empty()),
             );
         }
+        // In document order, as the canvas, export and Expand chain them, so
+        // the profile runs the same way along the path here (#526).
+        members.sort_unstable();
         let items: Vec<(EntityId, Vec<locus_region::Seg>)> = members
             .iter()
             .flat_map(|id| pieces(*id).into_iter().map(move |s| (*id, s)))
@@ -1295,6 +1298,20 @@ mod tests {
         for id in sides {
             assert_eq!(profile_of(&c, id), None, "one undo step");
         }
+    }
+
+    /// #526: whichever side is selected, the profile starts where the canvas
+    /// and export start it, and Expand takes the whole profiled stroke.
+    #[test]
+    fn the_profile_starts_where_the_canvas_starts_it() {
+        let (mut c, sides) = rect_tool(false);
+        c.selection.items.set_all([sides[2]]);
+        c.set_modify(crate::modify_tool::Modify::Width);
+        let start = c.tools.width.target.as_ref().unwrap().map.at(0.0).unwrap();
+        assert!(start.0.distance(Vec2::new(0.0, 0.0)) < 1e-9, "{start:?}");
+        assert_eq!(c.expand_targets(), vec![sides[2]], "no profile yet");
+        assert!(c.width_commit(three()));
+        assert_eq!(c.expand_targets(), sides.to_vec());
     }
 
     /// #527: a profile that strokes alone targets just that curve; the

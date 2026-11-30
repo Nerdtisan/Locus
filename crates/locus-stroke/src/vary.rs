@@ -694,11 +694,19 @@ pub(crate) fn mesh(
         };
         let (ta, tb) = (a.tangent(1.0), b.tangent(0.0));
         let tr = turn(ta, tb);
-        if tr.abs() <= SMOOTH || tr.abs() >= PI - 1e-9 {
+        if tr.abs() <= SMOOTH {
             continue;
         }
         let c = a.end();
         let (wl, wr) = p.widths(k, 1.0);
+        // A path that turns straight back (a Bézier's cusp) joins with the
+        // whole disc, as the exact outline does (#526).
+        if tr.abs() >= PI - 1e-9 {
+            if join == Join::Round {
+                fan(out, c, wl.max(wr), 0.0, TAU);
+            }
+            continue;
+        }
         let h = if tr > 0.0 { wr } else { wl };
         match corner(c, ta, tb, h, join) {
             Some(Corner::Disc) if tr > 0.0 => fan(out, c, h, (-ta.perp()).angle(), tr),

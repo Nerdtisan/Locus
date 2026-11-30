@@ -104,7 +104,16 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
             }
             let band = match &layer.operation {
                 Operation::Cut(c) => c.kerf_width,
-                Operation::Draw => layer.paint(p).width,
+                // A width profile's true shape is the Stroke width view's
+                // strip under the path, not a band of one width (#526).
+                Operation::Draw => {
+                    let paint = layer.paint(p);
+                    if paint.line.varying().is_some() {
+                        0.0
+                    } else {
+                        paint.width
+                    }
+                }
                 _ => 0.0,
             };
             // The engrave fill (#455): hatch lines, or the rings of an
