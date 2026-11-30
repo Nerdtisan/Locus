@@ -104,11 +104,11 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
             }
             let band = match &layer.operation {
                 Operation::Cut(c) => c.kerf_width,
-                // A width profile's true shape is the Stroke width view's
+                // A width profile's or a brush's true shape is the Stroke width view's
                 // strip under the path, not a band of one width (#526).
                 Operation::Draw => {
                     let paint = layer.paint(p);
-                    if paint.line.varying().is_some() {
+                    if paint.line.shaped() {
                         0.0
                     } else {
                         paint.width

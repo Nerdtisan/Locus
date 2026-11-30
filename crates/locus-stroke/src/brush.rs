@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Brushes (#430–#435; ADR 0019 "Data model"). A [`Brush`] is a definition
+//! a document carries a copy of (`Document.brushes`) and a user library
+//! stores; a [`BrushUse`] on a [`crate::LineStyle`] refers to one by id.
+//!
+//! The engine never looks brushes up: the document resolves a use's
+//! definition into [`BrushUse::resolved`] before stroking (it is never
+//! saved). An unresolved use strokes as a plain line, so a missing brush
+//! can't break drawing or export.
+//!
+//! Every definition is untrusted input (a `.locus` or `.locusbrush` file):
+//! [`Brush::validate`] bounds every number, and nothing here panics.
+
+use crate::StrokeError;
+use crate::profile::SplitMix64;
+use locus_geom::Vec2;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Largest nib size, mm.
+pub const MAX_NIB_SIZE: f64 = 100.0;
+/// Smallest nib size, mm.
+pub const MIN_NIB_SIZE: f64 = 0.01;
+/// Largest brush name, in characters.
+pub const MAX_BRUSH_NAME: usize = 64;
+/// Smallest and largest per-use scale.
+pub const MIN_BRUSH_SCALE: f64 = 0.01;
+pub const MAX_BRUSH_SCALE: f64 = 100.0;
+
+/// How a calligraphic size varies between uses (#430).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum Variation {
+    /// Every use has the brush's size.
+    #[default]
+    Fixed,
+    /// Each use draws its size from its seed, in size × (1 ± amount).
+    Random { amount: f64 },
+    /// Size × (1 ± amount) by pen pressure. Paths carry no pressure yet
+    /// (it comes with the paint brush, #434), so this strokes as Fixed.
+    Pressure { amount: f64 },
+}
+
+/// What a brush draws.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BrushKind {
+    /// An elliptical (or flat) nib held at a fixed angle (#430).
+    Calligraphic {
+        /// Nib angle, radians CCW from +x.
+        angle: f64,
+        /// Minor over major axis, 0 (flat) ..= 1 (round).
+        roundness: f64,
+        /// Major axis (nib width), mm.
+        size: f64,
+        #[serde(default, skip_serializing_if = "is_fixed")]
+        variation: Variation,
+    },
+}
+
+fn is_fixed(v: &Variation) -> bool {
+    *v == Variation::Fixed
+}
+
+/// A brush definition (ADR 0019): a name, a library link and what it draws.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Brush {
+    pub name: String,
+    /// Links a document's copy to its library entry ("Update from
+    /// library", #435); 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uid: u64,
+    pub kind: BrushKind,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+impl Brush {
+    /// # Errors
+    /// [`StrokeError::BadValue`] for a value out of range or not finite,
+    /// [`StrokeError::Limit`] for a name too long.
+    pub fn validate(&self) -> Result<(), StrokeError> {
+        let n = self.name.chars().count();
+        if n > MAX_BRUSH_NAME {
+            return Err(StrokeError::Limit {
+                what: "brush name characters",
+                count: n,
+            });
+        }
+        let bad = |what, value| Err(StrokeError::BadValue { what, value });
+        match &self.kind {
+            BrushKind::Calligraphic {
+                angle,
+                roundness,
+                size,
+                variation,
+            } => {
+                if !(angle.is_finite() && angle.abs() <= 4.0 * core::f64::consts::PI) {
+                    return bad("nib angle", *angle);
+                }
+                if !(roundness.is_finite() && (0.0..=1.0).contains(roundness)) {
+                    return bad("nib roundness", *roundness);
+                }
+                if !(size.is_finite() && (MIN_NIB_SIZE..=MAX_NIB_SIZE).contains(size)) {
+                    return bad("nib size", *size);
+                }
+                match variation {
+                    Variation::Fixed => {}
+                    Variation::Random { amount } | Variation::Pressure { amount } => {
+                        if !(amount.is_finite() && (0.0..=1.0).contains(amount)) {
+                            return bad("size variation", *amount);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A brush applied to a path (ADR 0019 `BrushUse`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrushUse {
+    /// The document's brush id (`locus_doc::BrushId`'s number).
+    pub brush: u64,
+    /// Size multiplier, [`MIN_BRUSH_SCALE`]..=[`MAX_BRUSH_SCALE`].
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f64,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub flip_along: bool,
+    /// For artwork brushes (#431, #433); a nib keeps its angle on the page.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub flip_across: bool,
+    /// Per-use seed (random variation, scatter).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seed: u64,
+    /// The definition, filled in by the document before stroking; never
+    /// saved and ignored by `==`.
+    #[serde(skip)]
+    pub resolved: Option<Arc<Brush>>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_one(v: &f64) -> bool {
+    *v == 1.0
+}
+
+impl PartialEq for BrushUse {
+    fn eq(&self, o: &Self) -> bool {
+        self.brush == o.brush
+            && self.scale == o.scale
+            && self.flip_along == o.flip_along
+            && self.flip_across == o.flip_across
+            && self.seed == o.seed
+    }
+}
+
+impl BrushUse {
+    #[must_use]
+    pub fn new(brush: u64) -> Self {
+        Self {
+            brush,
+            scale: 1.0,
+            flip_along: false,
+            flip_across: false,
+            seed: 0,
+            resolved: None,
+        }
+    }
+
+    /// # Errors
+    /// [`StrokeError::BadValue`] for a scale out of range.
+    pub fn validate(&self) -> Result<(), StrokeError> {
+        if !(self.scale.is_finite() && (MIN_BRUSH_SCALE..=MAX_BRUSH_SCALE).contains(&self.scale)) {
+            return Err(StrokeError::BadValue {
+                what: "brush scale",
+                value: self.scale,
+            });
+        }
+        if let Some(b) = &self.resolved {
+            b.validate()?;
+        }
+        Ok(())
+    }
+
+    /// The nib this use strokes with, when it resolves to a valid
+    /// calligraphic brush.
+    #[must_use]
+    pub fn nib(&self) -> Option<Nib> {
+        let b = self.resolved.as_deref()?;
+        b.validate().ok()?;
+        self.validate().ok()?;
+        let BrushKind::Calligraphic {
+            angle,
+            roundness,
+            size,
+            variation,
+        } = b.kind;
+        let k = match variation {
+            // Never down to nothing: at least a twentieth of the size.
+            Variation::Random { amount } => {
+                (1.0 + amount * (2.0 * SplitMix64(self.seed).unit() - 1.0)).max(0.05)
+            }
+            Variation::Fixed | Variation::Pressure { .. } => 1.0,
+        };
+        let a = 0.5 * size * self.scale * k;
+        Some(Nib {
+            a,
+            b: a * roundness,
+            angle,
+        })
+    }
+}
+
+/// An elliptical nib: semi-axes `a` (along `angle`) ≥ `b` ≥ 0, mm.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nib {
+    pub a: f64,
+    pub b: f64,
+    pub angle: f64,
+}
+
+impl Nib {
+    /// Major and minor axis directions.
+    #[must_use]
+    pub fn axes(&self) -> (Vec2, Vec2) {
+        let u = Vec2::from_angle(self.angle);
+        (u, u.perp())
+    }
+
+    /// The nib point farthest along unit `n`: the sweep's boundary is
+    /// C ± this (ADR 0019 S2, decision 5).
+    #[must_use]
+    pub fn support_point(&self, n: Vec2) -> Vec2 {
+        let (u, v) = self.axes();
+        let phi = (self.b * n.dot(v)).atan2(self.a * n.dot(u));
+        u * (self.a * phi.cos()) + v * (self.b * phi.sin())
+    }
+
+    /// The nib's boundary at parameter `phi`.
+    #[must_use]
+    pub fn point(&self, phi: f64) -> Vec2 {
+        let (u, v) = self.axes();
+        u * (self.a * phi.cos()) + v * (self.b * phi.sin())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cal(size: f64, roundness: f64) -> Brush {
+        Brush {
+            name: "Nib".into(),
+            uid: 0,
+            kind: BrushKind::Calligraphic {
+                angle: 0.5,
+                roundness,
+                size,
+                variation: Variation::Fixed,
+            },
+        }
+    }
+
+    #[test]
+    fn validation_bounds_every_number() {
+        assert!(cal(2.0, 0.3).validate().is_ok());
+        for (s, r) in [
+            (0.0, 0.3),
+            (f64::NAN, 0.3),
+            (2.0, 1.5),
+            (2.0, -0.1),
+            (1e9, 0.0),
+        ] {
+            assert!(cal(s, r).validate().is_err(), "{s} {r}");
+        }
+        let mut b = cal(2.0, 0.3);
+        b.name = "x".repeat(MAX_BRUSH_NAME + 1);
+        assert!(b.validate().is_err());
+    }
+
+    /// Brushes are saved in `.locus` (RON, SPEC §10).
+    #[test]
+    fn saves_and_ignores_the_resolved_copy() {
+        let b = cal(2.0, 0.3);
+        let s = ron::to_string(&b).unwrap();
+        assert_eq!(ron::from_str::<Brush>(&s).unwrap(), b);
+        let mut u = BrushUse::new(7);
+        let s = ron::to_string(&u).unwrap();
+        assert_eq!(s, "(brush:7)");
+        u.resolved = Some(Arc::new(b));
+        assert_eq!(u, BrushUse::new(7));
+        assert_eq!(ron::to_string(&u).unwrap(), s);
+    }
+
+    #[test]
+    fn nib_resolves_with_scale_and_seeded_variation() {
+        let mut u = BrushUse::new(1);
+        assert!(u.nib().is_none(), "unresolved strokes plain");
+        u.resolved = Some(Arc::new(cal(2.0, 0.5)));
+        u.scale = 2.0;
+        let n = u.nib().unwrap();
+        assert!((n.a - 2.0).abs() < 1e-12 && (n.b - 1.0).abs() < 1e-12);
+        let mut r = cal(2.0, 0.5);
+        r.kind = BrushKind::Calligraphic {
+            angle: 0.0,
+            roundness: 0.5,
+            size: 2.0,
+            variation: Variation::Random { amount: 0.5 },
+        };
+        u.resolved = Some(Arc::new(r));
+        u.seed = 42;
+        let (a, b) = (u.nib().unwrap().a, u.nib().unwrap().a);
+        assert_eq!(a, b, "deterministic for a seed");
+        assert!((1.0..=3.0).contains(&a));
+    }
+
+    #[test]
+    fn support_point_is_farthest_along_the_normal() {
+        let nib = Nib {
+            a: 2.0,
+            b: 0.5,
+            angle: 0.7,
+        };
+        for i in 0..32 {
+            let n = Vec2::from_angle(f64::from(i) * 0.2);
+            let s = nib.support_point(n).dot(n);
+            let best = (0..2000)
+                .map(|k| {
+                    nib.point(f64::from(k) * core::f64::consts::TAU / 2000.0)
+                        .dot(n)
+                })
+                .fold(f64::MIN, f64::max);
+            assert!((s - best).abs() < 1e-4, "{s} {best}");
+        }
+    }
+}
