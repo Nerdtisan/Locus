@@ -120,6 +120,11 @@ impl AppState {
                     self.open_text_dialog(id, true);
                 }
             }
+            if text.create_regions
+                && let Some(why) = locus_doc::text_regions::problem(&text)
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
+            }
             self.text_path_rows(ui, id, &text);
             self.layer_row(ui);
             // Text switches between normal and construction too (#363).

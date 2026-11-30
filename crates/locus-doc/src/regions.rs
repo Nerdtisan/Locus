@@ -25,6 +25,7 @@ use locus_region::{Curve, Region, Shape};
 pub struct RegionCache {
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     layers: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
+    texts: crate::text_regions::TextCache,
 }
 
 /// The curves regions are built from: lines, circles, arcs and Béziers (as arcs) that are not
@@ -45,7 +46,8 @@ pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve>
         }
         let key = id.get();
         let shapes: Vec<Shape> = match e.geom {
-            // Text outlines are not regions (SPEC §9); they export as paths.
+            // Text outlines aren't curves here: they export as paths (SPEC
+            // §9), and letters' regions are made apart (#538).
             Geom::Point { .. } | Geom::Text { .. } => Vec::new(),
             Geom::Line { .. } => doc.line(id).map(Shape::Line).into_iter().collect(),
             Geom::Circle { .. } => doc.circle(id).map(Shape::Circle).into_iter().collect(),
@@ -82,7 +84,8 @@ pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve>
     out
 }
 
-/// Every closed region of the document, layer by layer, sorted by key.
+/// Every closed region of the document, layer by layer, and the letters of
+/// texts that make regions (#538), sorted by key.
 #[must_use]
 pub fn regions(doc: &Document) -> Vec<Region> {
     regions_with(doc, &mut RegionCache::default())
@@ -110,6 +113,7 @@ pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
     }
     // Layers with no curves now are forgotten.
     cache.layers = layers;
+    crate::text_regions::add(doc, &mut cache.texts, &mut out);
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }
@@ -128,10 +132,37 @@ pub fn layer_of(doc: &Document, r: &Region) -> Option<crate::LayerId> {
     doc.entity(crate::EntityId::new(e.source)).map(|e| e.layer)
 }
 
+/// The order fills are painted in: by layer, bottom first, and within a
+/// layer letters (#538) over the shapes' regions, which they may lie on.
+#[must_use]
+pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
+    let rank: std::collections::HashMap<crate::LayerId, usize> = doc
+        .layer_order()
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| (l, i))
+        .collect();
+    let mut order: Vec<usize> = (0..regions.len()).collect();
+    order.sort_by_key(|i| {
+        let r = &regions[*i];
+        (
+            layer_of(doc, r).and_then(|l| rank.get(&l).copied()),
+            crate::text_regions::is_text(doc, r),
+        )
+    });
+    order
+}
+
 /// The region `key` on the current geometry, built from its own curves
 /// alone: what a filled region looks like now, even after other curves on
 /// its layer split it (#457).
 pub(crate) fn rebuild(doc: &Document, key: &locus_region::RegionKey) -> Option<Region> {
+    if let [id] = key.bounds[..]
+        && doc.text(crate::EntityId::new(id)).is_some()
+    {
+        let of_text = crate::text_regions::of(doc, crate::EntityId::new(id));
+        return of_text.into_iter().find(|r| r.key == *key);
+    }
     let ids: std::collections::BTreeSet<u64> = key.bounds.iter().copied().collect();
     let curves: Vec<Curve> = region_curves(doc)
         .into_iter()

@@ -29,6 +29,8 @@ pub struct TextSettings {
     pub line_spacing: f64,
     /// Letter spacing in mm (#222).
     pub tracking: f64,
+    /// Make regions of the letters (#538).
+    pub regions: bool,
 }
 
 impl Default for TextSettings {
@@ -40,6 +42,7 @@ impl Default for TextSettings {
             align: Align::Left,
             line_spacing: 1.0,
             tracking: 0.0,
+            regions: false,
         }
     }
 }
@@ -53,6 +56,7 @@ impl TextSettings {
             align: t.align,
             line_spacing: t.line_spacing,
             tracking: t.tracking,
+            regions: t.create_regions,
         }
     }
 
@@ -66,10 +70,13 @@ impl TextSettings {
             self.line_spacing,
             fonts,
         )?;
-        if self.tracking == 0.0 {
+        if self.tracking == 0.0 && !self.regions {
             Ok(t)
         } else {
-            t.edited(fonts, |t| t.tracking = self.tracking)
+            t.edited(fonts, |t| {
+                t.tracking = self.tracking;
+                t.create_regions = self.regions;
+            })
         }
     }
 }
@@ -91,6 +98,7 @@ impl TextSettings {
             t.align = self.align;
             t.line_spacing = self.line_spacing;
             t.tracking = self.tracking;
+            t.create_regions = self.regions;
         })
     }
 }
@@ -446,10 +454,32 @@ pub fn controls(
                 .changed();
             ui.end_row();
         });
+    out.style |= regions_row(ui, s, cat);
     if let Some(n) = &cat.notice {
         ui.colored_label(ui.visuals().warn_fg_color, n);
     }
     out
+}
+
+/// The Create regions toggle (#538), off with its reason for a font that
+/// has no closed outlines.
+fn regions_row(ui: &mut egui::Ui, s: &mut TextSettings, cat: &FontCatalog) -> bool {
+    let single = cat
+        .library
+        .resolve(&s.font)
+        .is_some_and(|f| f.is_single_line());
+    let r = ui
+        .add_enabled_ui(!single, |ui| {
+            crate::theme::checkbox(ui, &mut s.regions, "Create regions").on_hover_text(
+                "Each letter is a region, with the insides of letters like \"o\" open: \
+                 fill it, or use it in booleans. The letters keep their fills when you edit the words.",
+            )
+        })
+        .inner;
+    if single {
+        ui.weak("Single-line fonts have no closed outlines to make regions from.");
+    }
+    r.changed()
 }
 
 /// Height of one row in the font list, points.
