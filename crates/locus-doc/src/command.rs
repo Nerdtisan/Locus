@@ -28,7 +28,7 @@ use crate::recipe::{self, Recipe, RecipeKind};
 use crate::style::{Style, StylePatch};
 use locus_geom::Vec2;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A document mutation. Plain data: serialise it, log it, replay it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1891,6 +1891,70 @@ fn restore_mirror(
     Ok(())
 }
 
+/// Before the solve, put the copies of every mirror whose sources or axis
+/// `patches` moved where the mirror now puts them (#537). Copies are solved
+/// with their sources, so left at their old places they would pull a moved
+/// source half-way back instead of following it.
+fn follow_mirrors(doc: &mut Document, patches: &mut Vec<Patch>) {
+    let moved: BTreeSet<EntityId> = patches
+        .iter()
+        .filter_map(|p| match p {
+            Patch::Entity {
+                id,
+                before: Some(b),
+                after: Some(a),
+            } if a.geom != b.geom => Some(*id),
+            _ => None,
+        })
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let mirrors: Vec<Recipe> = doc
+        .recipes()
+        .values()
+        .filter(|r| matches!(r.kind, RecipeKind::Mirror { .. }) && r.is_live(0))
+        .filter(|r| {
+            let axis = r.kind.references();
+            let ends = axis.iter().filter_map(|a| doc.entity(*a));
+            let mut inputs = r.inputs(doc);
+            inputs.extend(ends.flat_map(|e| e.geom.point_refs()));
+            !inputs.is_disjoint(&moved)
+        })
+        .cloned()
+        .collect();
+    for r in mirrors {
+        let closure = recipe::closure(doc, &r.sources);
+        let Some(set) = r.pool.first().filter(|s| s.len() == closure.len()) else {
+            continue;
+        };
+        let Ok(xf) = recipe::transform(doc, &r.kind, 0) else {
+            continue; // the solve or the regeneration reports it
+        };
+        for (src, copy) in closure.iter().zip(set) {
+            let (Some(s), Some(before)) = (doc.entity(*src), doc.entity(*copy)) else {
+                continue;
+            };
+            let mut after = before.clone();
+            match (&s.geom, &mut after.geom) {
+                (Geom::Point { pos: from }, Geom::Point { pos }) => *pos = xf.apply(*from),
+                (Geom::Circle { radius: from, .. }, Geom::Circle { radius, .. }) => {
+                    *radius = *from;
+                }
+                _ => continue,
+            }
+            if after != *before {
+                let p = Patch::Entity {
+                    id: *copy,
+                    before: Some(before.clone()),
+                    after: Some(after),
+                };
+                record(doc, patches, p);
+            }
+        }
+    }
+}
+
 /// Delete a recipe with its instances and owned constraints, unless
 /// something else still refers to them.
 fn remove_recipe(
@@ -2231,6 +2295,7 @@ impl Editor {
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
         if let Err(e) = exec(&mut self.doc, cmd, &mut patches, &mut out).and_then(|()| {
+            follow_mirrors(&mut self.doc, &mut patches);
             regenerate_all(&mut self.doc, &mut patches, self.runner.as_deref())
                 .map(|f| failures = Some(f))
         }) {
@@ -2364,6 +2429,7 @@ impl Editor {
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
         let result = exec(&mut self.doc, cmd, &mut patches, &mut out)
+            .map(|()| follow_mirrors(&mut self.doc, &mut patches))
             .and_then(|()| solve(&self.doc, SolvePhase::Main))
             .and_then(|sol| match sol {
                 Some(sol) => solution_patches(&mut self.doc, &sol, &mut patches),

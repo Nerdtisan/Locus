@@ -62,6 +62,10 @@ pub enum ModifyError {
     EmptySelection,
     #[error("constraints hold the selection in place; release or delete them first")]
     Blocked(Vec<ConstraintId>),
+    /// Something other than a constraint forbids it: what, in words the user
+    /// can act on (#537).
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// The curve being modified, parametrised by `s`: `t` ∈ [0, 1] along a line,
