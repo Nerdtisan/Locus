@@ -45,7 +45,7 @@ pub(crate) use machine::{MachinePath, legend, paths as machine_paths};
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
 pub(crate) use offset_tool::OffsetDraft;
-pub(crate) use path_text_tool::{PathTextDraft, Slide};
+pub(crate) use path_text_tool::{PathTextDraft, Slide, too_long};
 pub(crate) use pattern_tool::PatternDraft;
 pub(crate) use regions::RegionUi;
 pub(crate) use strokes::StrokeMesh;
@@ -427,6 +427,9 @@ impl AppState {
         }
         if self.modify() == Some(Modify::Calibrate) {
             self.draw_calibrate_draft(&frame, settings.units);
+        }
+        if self.modify() == Some(Modify::TextOnPath) {
+            self.draw_path_pick(&frame);
         }
         self.draw_slide(&frame);
         if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {

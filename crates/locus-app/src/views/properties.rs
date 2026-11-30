@@ -181,6 +181,9 @@ impl AppState {
                 "curves",
             ))
         });
+        if let Some(why) = crate::views::canvas::too_long(self.doc.sketcher.document(), id) {
+            ui.colored_label(ui.visuals().warn_fg_color, why);
+        }
         row(ui, "Side", |ui| {
             if let Some(s) = segmented(
                 ui,

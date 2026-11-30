@@ -21,16 +21,19 @@
 //! [`TextData::path`]: crate::text::TextData::path
 //! [`TextData::layout`]: crate::text::TextData::layout
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
 use locus_geom::Vec2;
 use locus_region::Seg as Piece;
-use locus_text::{Align, Contour, GlyphRun, Seg};
+use locus_text::{Align, Contour, GlyphRun, PlacedGlyph, Seg};
 use serde::{Deserialize, Serialize};
 
 use crate::document::Document;
+use crate::entity::Geom;
 use crate::error::DocError;
 use crate::ids::EntityId;
+use crate::joins::Joins;
 
 /// Most curves a text path may run over.
 pub const MAX_PATH_CURVES: usize = 10_000;
@@ -136,6 +139,77 @@ impl TextPath {
     }
 }
 
+/// The path text takes when `id` is picked (#539): the curves of its
+/// linetype and layer joined end to end with it, stopping at branches.
+/// Unlike an offset's sources, a path is often **construction** (a guide the
+/// machine doesn't draw), and points held by a Coincident constraint join
+/// as shared ones do. A circle is a path on its own. Recipe outputs and
+/// texts' own baselines take no part. Empty when `id` can't be a path.
+#[must_use]
+pub fn chain_through(doc: &Document, id: EntityId) -> Vec<EntityId> {
+    let ends = |g: &Geom| match *g {
+        Geom::Line { start, end }
+        | Geom::Arc { start, end, .. }
+        | Geom::Bezier { start, end, .. } => Some((start, end)),
+        _ => None,
+    };
+    let driven = doc.driven_entities();
+    let Some(e0) = doc.entity(id).filter(|_| !driven.contains_key(&id)) else {
+        return Vec::new();
+    };
+    let Some(first) = ends(&e0.geom) else {
+        return match e0.geom {
+            Geom::Circle { .. } => vec![id],
+            _ => Vec::new(),
+        };
+    };
+    let joins = Joins::new(doc);
+    let baselines: BTreeSet<(EntityId, EntityId)> = doc
+        .entities()
+        .iter()
+        .filter_map(|(_, e)| match e.geom {
+            Geom::Text { anchor, dir, .. } => Some((anchor, dir)),
+            _ => None,
+        })
+        .collect();
+    // Curves meeting at each place.
+    let mut at: BTreeMap<EntityId, Vec<EntityId>> = BTreeMap::new();
+    for (cid, e) in doc.entities().iter() {
+        if e.layer == e0.layer
+            && e.construction == e0.construction
+            && !driven.contains_key(&cid)
+            && let Some((a, b)) = ends(&e.geom)
+            && (cid == id || !baselines.contains(&(a, b)))
+        {
+            at.entry(joins.root(a)).or_default().push(cid);
+            at.entry(joins.root(b)).or_default().push(cid);
+        }
+    }
+    let mut chain = BTreeSet::from([id]);
+    for start in [first.0, first.1] {
+        let (mut pt, mut cur) = (joins.root(start), id);
+        while chain.len() < MAX_PATH_CURVES {
+            let users = at.get(&pt).map_or(&[][..], Vec::as_slice);
+            if users.len() != 2 {
+                break;
+            }
+            let Some(&next) = users.iter().find(|u| **u != cur) else {
+                break;
+            };
+            if !chain.insert(next) {
+                break;
+            }
+            let Some((a, b)) = doc.entity(next).and_then(|e| ends(&e.geom)) else {
+                break;
+            };
+            let (a, b) = (joins.root(a), joins.root(b));
+            pt = if a == pt { b } else { a };
+            cur = next;
+        }
+    }
+    chain.into_iter().collect()
+}
+
 /// The path through `curves` as a polyline in travel order (see the module
 /// notes for its direction), and whether it is closed.
 ///
@@ -150,7 +224,9 @@ pub fn path(
         DocError::Invalid(m) => DocError::Invalid(m.replacen("offset:", "text on a path:", 1)),
         e => e,
     };
-    let (order, closed) = crate::offset::chain(doc, curves).map_err(rename)?;
+    let joins = Joins::new(doc);
+    let (order, closed) =
+        crate::offset::chain_joined(doc, curves, |p| joins.root(p)).map_err(rename)?;
     let mut pieces: Vec<Piece> = Vec::new();
     for (id, backwards) in &order {
         if let Some(c) = doc.circle(*id).filter(|_| order.len() == 1) {
@@ -325,8 +401,50 @@ pub fn guide(
     Some((p + n * (lift - h / 4.0), p + n * (lift + h * 1.25)))
 }
 
+/// Where glyph `g`'s middle sits along a path `total` mm long (from its
+/// alignment and offset), or `None` when there is no room for it: past the
+/// end of an open path, or where a closed one would come round onto the
+/// text's own first letters (#539).
+fn middle(
+    tp: &TextPath,
+    align: Align,
+    tracking: f64,
+    total: f64,
+    closed: bool,
+    g: &PlacedGlyph,
+) -> Option<f64> {
+    // So text that fits exactly isn't clipped by rounding.
+    const SLACK: f64 = locus_geom::tolerance::SOLVER_TOL;
+    let start = match align {
+        Align::Left => 0.0,
+        Align::Center => (total - tp.run.width) / 2.0,
+        Align::Right => total - tp.run.width,
+    } + tp.offset;
+    let half = (g.advance - tracking) / 2.0;
+    let mid = start + g.x + half;
+    if closed {
+        (g.x + half <= total + SLACK).then(|| mid.rem_euclid(total))
+    } else {
+        (-SLACK..=total + SLACK).contains(&mid).then_some(mid)
+    }
+}
+
+/// How many letters (glyphs with an outline) [`bend`] leaves out because
+/// the path is too short for them.
+#[must_use]
+pub fn left_out(tp: &TextPath, align: Align, tracking: f64, pts: &[Vec2], closed: bool) -> usize {
+    let total = lengths(pts).last().copied().unwrap_or(0.0);
+    tp.run
+        .glyphs
+        .iter()
+        .filter(|g| {
+            !g.contours.is_empty() && middle(tp, align, tracking, total, closed, g).is_none()
+        })
+        .count()
+}
+
 /// The glyphs of `tp.run` set along `pts`, as contours in document mm. A
-/// glyph whose middle falls off an open path is left out.
+/// glyph with no room on the path is left out ([`left_out`]).
 #[must_use]
 pub fn bend(
     tp: &TextPath,
@@ -340,12 +458,6 @@ pub fn bend(
     if total <= f64::EPSILON || pts.len() < 2 {
         return Vec::new();
     }
-    let width = tp.run.width;
-    let start = match align {
-        Align::Left => 0.0,
-        Align::Center => (total - width) / 2.0,
-        Align::Right => total - width,
-    } + tp.offset;
     let at = |s: f64| point_at(pts, &cum, s);
     let lift = match tp.side {
         PathSide::Above => 0.0,
@@ -354,12 +466,9 @@ pub fn bend(
     let mut out = Vec::new();
     for g in &tp.run.glyphs {
         let half = (g.advance - tracking) / 2.0;
-        let mut mid = start + g.x + half;
-        if closed {
-            mid = mid.rem_euclid(total);
-        } else if !(0.0..=total).contains(&mid) {
+        let Some(mid) = middle(tp, align, tracking, total, closed, g) else {
             continue;
-        }
+        };
         let (p, u) = at(mid);
         let n = Vec2::new(-u.y, u.x);
         let map = |q: Vec2| p + u * (q.x - half) + n * (q.y + lift);
@@ -580,6 +689,164 @@ mod tests {
             let want = (x + 20.0).min(100.0);
             assert!((g0.x - want).abs() < 1e-9, "{align:?}: {g0:?}");
         }
+    }
+
+    /// A mixed Bézier / arc-free chain through five points: Bézier, line,
+    /// Bézier, each sharing an end with the next. `construction` as the
+    /// owner's guide was.
+    fn mixed_chain(ed: &mut Editor, construction: bool) -> Vec<EntityId> {
+        let p: Vec<_> = [0.0, 40.0, 80.0, 120.0]
+            .iter()
+            .map(|x| point(ed, *x, 0.0))
+            .collect();
+        let c = [
+            point(ed, 10.0, 5.0),
+            point(ed, 30.0, -5.0),
+            point(ed, 90.0, 5.0),
+            point(ed, 110.0, -5.0),
+        ];
+        let mut curve = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer: L,
+                construction,
+                geom,
+                style: Default::default(),
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let b1 = curve(Geom::Bezier {
+            start: p[0],
+            start_ctrl: c[0],
+            end_ctrl: c[1],
+            end: p[1],
+        });
+        let l = curve(Geom::Line {
+            start: p[2],
+            end: p[1],
+        });
+        let b2 = curve(Geom::Bezier {
+            start: p[2],
+            start_ctrl: c[2],
+            end_ctrl: c[3],
+            end: p[3],
+        });
+        vec![b1, l, b2]
+    }
+
+    /// Regression (#539): a construction chain is a path too, whichever of
+    /// its curves is picked; the linetypes don't mix, and an arc joined to
+    /// it takes part.
+    #[test]
+    fn any_curve_picks_its_whole_chain() {
+        for construction in [false, true] {
+            let mut ed = Editor::new(Document::new());
+            let chain = mixed_chain(&mut ed, construction);
+            for id in &chain {
+                assert_eq!(chain_through(ed.document(), *id), chain, "{construction}");
+            }
+            let t = text(&mut ed, "LOCUS", Align::Right);
+            bind(&mut ed, t, chain, |_| {});
+            let x = pts(&ed, t).iter().map(|p| p.x).fold(f64::MIN, f64::max);
+            assert!(x > 110.0, "at the far end of the chain: {x}");
+        }
+        // Lines and an arc.
+        let mut ed = Editor::new(Document::new());
+        let (a, b, d) = (
+            point(&mut ed, 0.0, 0.0),
+            point(&mut ed, 10.0, 0.0),
+            point(&mut ed, 20.0, 10.0),
+        );
+        let o = point(&mut ed, 10.0, 10.0);
+        let line = add(&mut ed, Geom::Line { start: a, end: b });
+        let arc = add(
+            &mut ed,
+            Geom::Arc {
+                center: o,
+                start: b,
+                end: d,
+            },
+        );
+        assert_eq!(chain_through(ed.document(), line), vec![line, arc]);
+        assert_eq!(chain_through(ed.document(), arc), vec![line, arc]);
+        // Another linetype meeting it doesn't join or break it.
+        let e = point(&mut ed, 30.0, -10.0);
+        ed.apply(&Command::AddEntity {
+            layer: L,
+            construction: true,
+            geom: Geom::Line { start: b, end: e },
+            style: Default::default(),
+        })
+        .unwrap();
+        assert_eq!(chain_through(ed.document(), arc), vec![line, arc]);
+    }
+
+    /// Curves held end to end by a Coincident constraint are a chain, and
+    /// the text runs over all of it.
+    #[test]
+    fn coincident_ends_join_a_path() {
+        let mut ed = Editor::new(Document::new());
+        let p: Vec<_> = [0.0, 50.0, 50.0, 100.0]
+            .iter()
+            .map(|x| point(&mut ed, *x, 0.0))
+            .collect();
+        let l1 = add(
+            &mut ed,
+            Geom::Line {
+                start: p[0],
+                end: p[1],
+            },
+        );
+        let l2 = add(
+            &mut ed,
+            Geom::Line {
+                start: p[2],
+                end: p[3],
+            },
+        );
+        assert_eq!(chain_through(ed.document(), l1), vec![l1]);
+        ed.apply(&Command::AddConstraint {
+            constraint: crate::constraint::Constraint::Coincident { a: p[1], b: p[2] },
+        })
+        .unwrap();
+        let chain = chain_through(ed.document(), l2);
+        assert_eq!(chain, vec![l1, l2]);
+        let (pts, closed) = path(ed.document(), &chain, false).unwrap();
+        assert!(!closed);
+        assert_eq!(lengths(&pts).last().copied(), Some(100.0));
+    }
+
+    /// #539: text longer than its path leaves the rest out and says how
+    /// much, on an open path and round a closed one.
+    #[test]
+    fn text_longer_than_its_path_is_reported() {
+        let mut ed = Editor::new(Document::new());
+        let t = text(&mut ed, "A LONG TEXT", Align::Left);
+        let (a, q) = (point(&mut ed, 0.0, 0.0), point(&mut ed, 12.0, 0.0));
+        let line = add(&mut ed, Geom::Line { start: a, end: q });
+        bind(&mut ed, t, vec![line], |_| {});
+        let left = ed.document().text_left_out(t);
+        assert!((1..9).contains(&left), "{left}");
+        assert!(pts(&ed, t).iter().all(|p| p.x <= 12.0 + 5.0));
+        ed.apply(&Command::ModifyEntity {
+            id: q,
+            geom: Geom::Point {
+                pos: Vec2::new(100.0, 0.0),
+            },
+        })
+        .unwrap();
+        assert_eq!(ed.document().text_left_out(t), 0, "it fits now");
+        // A circle 12.6 mm round: no second lap over the first letters.
+        let c = point(&mut ed, 0.0, 50.0);
+        let circle = add(
+            &mut ed,
+            Geom::Circle {
+                center: c,
+                radius: 2.0,
+            },
+        );
+        bind(&mut ed, t, vec![circle], |_| {});
+        assert!(ed.document().text_left_out(t) > 0);
     }
 
     #[test]
