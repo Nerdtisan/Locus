@@ -249,7 +249,8 @@ mod tests {
         }
     }
 
-    const DIALOG_ICONS: [&str; 10] = [
+    const DIALOG_ICONS: [&str; 11] = [
+        "modify.width",
         "modify.offset",
         "modify.move",
         "modify.rotate",

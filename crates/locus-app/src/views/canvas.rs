@@ -37,6 +37,7 @@ mod polygon_dialog;
 mod regions;
 mod strokes;
 mod text_dialog;
+mod width_panel;
 mod width_tool;
 
 pub(crate) use calibrate_tool::CalibrateDraft;
@@ -458,6 +459,9 @@ impl AppState {
             self.mirror_dialog(ui, rect);
         }
         self.polygon_dialog(ui, rect);
+        if self.modify() == Some(Modify::Width) {
+            self.width_panel(ui, rect);
+        }
         if self.modify() == Some(Modify::Calibrate) {
             self.calibrate_dialog(ui, rect, settings.units);
         }
