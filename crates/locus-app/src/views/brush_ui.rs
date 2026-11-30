@@ -240,23 +240,8 @@ impl AppState {
                 });
             }
             Ask::New => {
-                let before = self.document().brushes().clone();
-                let ok = self.apply_reporting(&Command::AddBrush {
-                    brush: new_nib(self.document()),
-                    apply: ids.to_vec(),
-                });
-                let new = self
-                    .document()
-                    .brushes()
-                    .keys()
-                    .copied()
-                    .find(|b| !before.contains_key(b));
-                if let Some(id) = new
-                    && ok
-                    && ids.is_empty()
-                {
-                    self.doc.current_style.line.brush = Some(BrushUse::new(id.get()));
-                }
+                let nib = new_nib(self.document());
+                self.add_brush(nib, ids);
             }
             Ask::Edit(id, brush) => {
                 self.apply_reporting(&Command::EditBrush { id, brush });

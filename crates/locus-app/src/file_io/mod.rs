@@ -514,6 +514,69 @@ impl FileIo {
         self.web.pick();
     }
 
+    /// Brushes ▸ Import… (#435): adds the brushes of a `.locusbrush` file to
+    /// the user's library.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_import_brushes(&mut self, canvas: &mut AppState, settings: &mut Settings) {
+        use std::io::Read;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Locus brushes", &["locusbrush"])
+            .pick_file()
+        else {
+            return;
+        };
+        // Never reads more than the limit, whatever the file says its size is.
+        let limit = locus_export::brushes::MAX_BRUSH_FILE_BYTES as u64;
+        let mut bytes = Vec::new();
+        let read =
+            std::fs::File::open(&path).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes));
+        match read.map(|_| String::from_utf8(bytes)) {
+            Err(_) => self.error = Some("Could not read the file.".to_owned()),
+            Ok(Err(_)) => self.error = Some("This is not a Locus brush file.".to_owned()),
+            Ok(Ok(text)) => self.take_brushes(&text, canvas, settings),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin_import_brushes(&mut self, _: &mut AppState, _: &mut Settings) {
+        self.web.pick_brushes();
+    }
+
+    /// Add the brushes in `text`, an untrusted `.locusbrush` file.
+    fn take_brushes(&mut self, text: &str, canvas: &mut AppState, settings: &mut Settings) {
+        match locus_export::brushes::parse(text) {
+            Ok(b) => {
+                let n = locus_export::brushes::add_to_library(&mut settings.brushes, &b);
+                canvas.doc.notice = Some(match n {
+                    0 => "Those brushes are already in the library, or it is full".to_owned(),
+                    1 => "Added 1 brush to the library".to_owned(),
+                    n => format!("Added {n} brushes to the library"),
+                });
+            }
+            Err(e) => self.error = Some(format!("Could not import: {e}.")),
+        }
+    }
+
+    /// Brushes ▸ Export… (#435): writes a `.locusbrush` file.
+    pub fn export_brushes(&mut self, brushes: &[locus_doc::Brush]) {
+        let text = match locus_export::brushes::write(brushes) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error = Some(format!("Could not export: {e}."));
+                return;
+            }
+        };
+        let name = "brushes.locusbrush";
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = pick_save(name, "locusbrush", "Locus brushes")
+            && let Err(e) = write_atomic(&path, text.as_bytes())
+        {
+            self.error = Some(e);
+        }
+        #[cfg(target_arch = "wasm32")]
+        web::Web::download(name, text.as_bytes(), "application/json");
+    }
+
     /// File ▸ Import reference… (SPEC §13 M4, #243, #390): adds an SVG, DXF,
     /// PNG or JPEG on a new locked Reference layer. It doesn't replace the document, so the
     /// unsaved-changes guard doesn't apply; it is one undo step.
@@ -1140,6 +1203,11 @@ impl FileIo {
                         Err(e) => self.profiles.error(e),
                     }
                 }
+                web::Msg::PickedBrushes(Ok(Some((_, text)))) => {
+                    self.take_brushes(&text, canvas, settings);
+                }
+                web::Msg::PickedBrushes(Ok(None)) => {}
+                web::Msg::PickedBrushes(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedProfile(Ok(None)) => {}
                 web::Msg::PickedProfile(Err(msg)) => self.profiles.error(msg),
                 web::Msg::PickedReference(Err(msg)) => self.error = Some(msg),

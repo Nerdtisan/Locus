@@ -212,6 +212,12 @@ pub enum Op {
 pub enum Shell {
     /// Show or hide the shortcuts pane (design §5.1, #299).
     ToggleShortcuts,
+    /// Show or hide the Brushes pane (#435).
+    ToggleBrushes,
+    /// Add a `.locusbrush` file to the library, or write the brushes in
+    /// `ViewState::brush_export` to one (#435).
+    ImportBrushes,
+    ExportBrushes,
     /// Put every pane back where the default layout has it (#327, design §2.4).
     ResetLayout,
     /// Show a pane if it is hidden (the Browser's "Edit parameters", #326).
@@ -1070,6 +1076,16 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Global,
         Op::Shell(Shell::ToggleShortcuts),
     ),
+    a(
+        "view.brushes",
+        "Brushes",
+        Group::Automation,
+        &["brush", "nib", "calligraphic", "library", "pen"],
+        "Show or hide the Brushes pane",
+        &[key(Key::B)],
+        KeyScope::Canvas,
+        Op::Shell(Shell::ToggleBrushes),
+    ),
     // ── App bar (#324, design §2, §6.1) ──
     a(
         "file.save",
@@ -1311,7 +1327,7 @@ pub const DISPLAY_MENU: &[Item] = &[
 ];
 
 /// The View menu's layout part, after the panes.
-pub const LAYOUT_MENU: &[Item] = &[A("view.reset_layout")];
+pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.reset_layout")];
 
 /// Help menu: the shortcut map (design §5.1).
 pub const HELP_MENU: &[Item] = &[A("view.shortcuts")];

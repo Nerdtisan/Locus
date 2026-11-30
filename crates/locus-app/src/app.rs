@@ -49,6 +49,7 @@ struct Panes {
     shortcuts: ShortcutsView,
     machine: crate::views::machine_panel::MachinePanel,
     history: crate::views::history::HistoryView,
+    brushes: crate::views::brushes::BrushesView,
 }
 
 /// A pane in its own OS window (#285, design §2.2). The builder keeps the
@@ -356,6 +357,15 @@ impl App {
                 Shell::Export => self.files.open_export(&self.state, &self.settings),
                 Shell::ExportPng => self.files.open_export_png(&self.state, &self.settings),
                 Shell::Profiles => self.files.open_profiles(),
+                Shell::ToggleBrushes => self.toggle_tab(Tab::Brushes),
+                Shell::ImportBrushes => {
+                    self.files
+                        .begin_import_brushes(&mut self.state, &mut self.settings);
+                }
+                Shell::ExportBrushes => {
+                    let brushes = std::mem::take(&mut self.state.view.brush_export);
+                    self.files.export_brushes(&brushes);
+                }
                 Shell::AutoTrace => self.state.open_trace(None),
                 Shell::InsertReference(kind) => {
                     self.files.begin_import_reference(&mut self.state, kind);
@@ -892,6 +902,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Parameters => self.panes.parameters.ui(ui, self.state),
             Tab::Shortcuts => self.panes.shortcuts.ui(ui, self.registry),
             Tab::History => self.panes.history.ui(ui, self.state),
+            Tab::Brushes => self.panes.brushes.ui(ui, self.state, self.settings),
             Tab::MachinePreview => {
                 let manage = self.panes.machine.ui(ui, self.state, self.settings);
                 if manage {

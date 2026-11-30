@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Brush files and the bundled starter brushes (#435, ADR 0019 decision 1).
+//! A `.locusbrush` file is JSON: `{ "locusbrush": 1, "brushes": [...] }`. It
+//! is untrusted input: the size is checked before parsing, the count and
+//! every number after, and nothing panics.
+
+use locus_stroke::{Brush, BrushKind, Variation};
+use serde::{Deserialize, Serialize};
+
+/// Largest `.locusbrush` file read.
+pub const MAX_BRUSH_FILE_BYTES: usize = 1024 * 1024;
+/// Most brushes in one file, and in a user's library (as in a document).
+pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
+/// The newest file version read and the one written.
+const VERSION: u32 = 1;
+
+/// Why a brush file was refused. Never names the file or its content.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BrushFileError {
+    #[error("the brush file is too large")]
+    TooLarge,
+    #[error("this is not a Locus brush file")]
+    NotABrushFile,
+    #[error("the brush file was made by a newer version of Locus")]
+    TooNew,
+    #[error("the brush file has too many brushes")]
+    TooMany,
+    #[error("the brush file has no brushes")]
+    Empty,
+    #[error("brush {0} in the file is not valid")]
+    BadBrush(usize),
+}
+
+#[derive(Serialize, Deserialize)]
+struct File {
+    locusbrush: u32,
+    brushes: Vec<Brush>,
+}
+
+/// The version alone, so a newer file is told apart from a broken one.
+#[derive(Deserialize)]
+struct Header {
+    locusbrush: u32,
+}
+
+/// Reads a `.locusbrush` file.
+///
+/// # Errors
+/// [`BrushFileError`] for anything too large, malformed or out of range.
+pub fn parse(text: &str) -> Result<Vec<Brush>, BrushFileError> {
+    if text.len() > MAX_BRUSH_FILE_BYTES {
+        return Err(BrushFileError::TooLarge);
+    }
+    let h: Header = serde_json::from_str(text).map_err(|_| BrushFileError::NotABrushFile)?;
+    match h.locusbrush {
+        0 => return Err(BrushFileError::NotABrushFile),
+        v if v > VERSION => return Err(BrushFileError::TooNew),
+        _ => {}
+    }
+    let f: File = serde_json::from_str(text).map_err(|_| BrushFileError::NotABrushFile)?;
+    if f.brushes.is_empty() {
+        return Err(BrushFileError::Empty);
+    }
+    if f.brushes.len() > MAX_LIBRARY_BRUSHES {
+        return Err(BrushFileError::TooMany);
+    }
+    if let Some(i) = f.brushes.iter().position(|b| b.validate().is_err()) {
+        return Err(BrushFileError::BadBrush(i + 1));
+    }
+    Ok(f.brushes)
+}
+
+/// Writes a `.locusbrush` file.
+///
+/// # Errors
+/// [`BrushFileError`] for no brushes, too many, or one that isn't valid.
+pub fn write(brushes: &[Brush]) -> Result<String, BrushFileError> {
+    if brushes.is_empty() {
+        return Err(BrushFileError::Empty);
+    }
+    if brushes.len() > MAX_LIBRARY_BRUSHES {
+        return Err(BrushFileError::TooMany);
+    }
+    if let Some(i) = brushes.iter().position(|b| b.validate().is_err()) {
+        return Err(BrushFileError::BadBrush(i + 1));
+    }
+    serde_json::to_string_pretty(&File {
+        locusbrush: VERSION,
+        brushes: brushes.to_vec(),
+    })
+    .map_err(|_| BrushFileError::NotABrushFile)
+}
+
+/// Built-in brushes' uids are below this; library brushes' are above.
+const FIRST_USER_UID: u64 = 1000;
+
+/// The bundled starter brushes: read-only in the library.
+#[must_use]
+pub fn starters() -> Vec<Brush> {
+    let nib = |uid, name: &str, degrees: f64, roundness, size| Brush {
+        name: name.to_owned(),
+        uid,
+        kind: BrushKind::Calligraphic {
+            angle: degrees.to_radians(),
+            roundness,
+            size,
+            variation: Variation::Fixed,
+        },
+    };
+    vec![
+        nib(1, "Broad nib 45°", 45.0, 0.1, 3.0),
+        nib(2, "Italic nib 30°", 30.0, 0.15, 1.5),
+        nib(3, "Flat marker", 0.0, 0.0, 5.0),
+        nib(4, "Quill", 55.0, 0.35, 1.0),
+        nib(5, "Round pen", 0.0, 1.0, 1.0),
+    ]
+}
+
+/// Is `uid` a bundled brush?
+#[must_use]
+pub fn is_starter(uid: u64) -> bool {
+    starters().iter().any(|b| b.uid == uid)
+}
+
+/// The uid for a brush joining `library`: above every bundled one and unused.
+#[must_use]
+pub fn next_uid(library: &[Brush]) -> u64 {
+    library
+        .iter()
+        .map(|b| b.uid)
+        .filter(|u| *u < u64::MAX / 2)
+        .max()
+        .map_or(FIRST_USER_UID, |m| m.saturating_add(1).max(FIRST_USER_UID))
+}
+
+/// Adds `brushes` to a library, each with a uid of its own, up to
+/// [`MAX_LIBRARY_BRUSHES`]. Returns how many were added. One that is already
+/// there (same name and definition) is not added twice.
+pub fn add_to_library(library: &mut Vec<Brush>, brushes: &[Brush]) -> usize {
+    let mut added = 0;
+    for b in brushes {
+        let same = |x: &Brush| x.name == b.name && x.kind == b.kind;
+        if library.iter().any(same) || library.len() >= MAX_LIBRARY_BRUSHES {
+            continue;
+        }
+        library.push(Brush {
+            uid: next_uid(library),
+            ..b.clone()
+        });
+        added += 1;
+    }
+    added
+}
+
+/// Keeps what is valid of a stored library: it lives in user settings, which
+/// can be hand-edited, so it is untrusted like an imported file. Invalid
+/// brushes, bundled or repeated uids and any past the limit are dropped.
+#[must_use]
+pub fn clean_library(raw: Vec<Brush>) -> Vec<Brush> {
+    let mut out: Vec<Brush> = Vec::new();
+    for b in raw {
+        if out.len() < MAX_LIBRARY_BRUSHES
+            && b.validate().is_ok()
+            && b.uid >= FIRST_USER_UID
+            && !out.iter().any(|x| x.uid == b.uid)
+        {
+            out.push(b);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_round_trip() {
+        let text = write(&starters()).unwrap();
+        assert!(text.contains("\"locusbrush\": 1"));
+        assert_eq!(parse(&text).unwrap(), starters());
+        // Deterministic (SPEC §10).
+        assert_eq!(write(&parse(&text).unwrap()).unwrap(), text);
+    }
+
+    #[test]
+    fn hostile_files_are_refused_not_panicked_on() {
+        use BrushFileError as E;
+        let good = write(&starters()).unwrap();
+        let cases: Vec<(String, E)> = vec![
+            (String::new(), E::NotABrushFile),
+            ("null".to_owned(), E::NotABrushFile),
+            ("[]".to_owned(), E::NotABrushFile),
+            ("{}".to_owned(), E::NotABrushFile),
+            ("[".repeat(100_000), E::NotABrushFile),
+            ("{\"locusbrush\":1,\"brushes\":[]}".to_owned(), E::Empty),
+            (
+                "{\"locusbrush\":1,\"brushes\":7}".to_owned(),
+                E::NotABrushFile,
+            ),
+            (
+                good.replace("\"locusbrush\": 1", "\"locusbrush\": 2"),
+                E::TooNew,
+            ),
+            (
+                good.replace("\"locusbrush\": 1", "\"locusbrush\": 0"),
+                E::NotABrushFile,
+            ),
+            (
+                good.replace("\"locusbrush\": 1", "\"locusbrush\": -1"),
+                E::NotABrushFile,
+            ),
+            (
+                good.replacen("\"size\": 3.0", "\"size\": 1e308", 1),
+                E::BadBrush(1),
+            ),
+            (
+                good.replacen("\"size\": 3.0", "\"size\": -3.0", 1),
+                E::BadBrush(1),
+            ),
+            (
+                good.replacen("\"roundness\": 0.1", "\"roundness\": 9", 1),
+                E::BadBrush(1),
+            ),
+            (
+                good.replacen("Broad nib 45°", &"x".repeat(5000), 1),
+                E::BadBrush(1),
+            ),
+            (
+                good.replacen("Calligraphic", "Unknown", 1),
+                E::NotABrushFile,
+            ),
+            (" ".repeat(MAX_BRUSH_FILE_BYTES + 1), E::TooLarge),
+        ];
+        for (text, want) in cases {
+            let head: String = text.chars().take(80).collect();
+            assert_eq!(parse(&text), Err(want), "{head}");
+        }
+        let many = vec![starters()[0].clone(); MAX_LIBRARY_BRUSHES + 1];
+        assert_eq!(write(&many), Err(E::TooMany));
+        let raw = serde_json::to_string(&File {
+            locusbrush: 1,
+            brushes: many,
+        })
+        .unwrap();
+        assert_eq!(parse(&raw), Err(E::TooMany));
+    }
+
+    #[test]
+    fn starters_are_valid_with_their_own_uids() {
+        let s = starters();
+        for (i, b) in s.iter().enumerate() {
+            assert!(b.validate().is_ok(), "{}", b.name);
+            assert!(is_starter(b.uid));
+            assert!(s.iter().skip(i + 1).all(|x| x.uid != b.uid));
+        }
+        assert!(!is_starter(0) && !is_starter(FIRST_USER_UID));
+    }
+
+    #[test]
+    fn a_library_gives_every_brush_its_own_uid_once() {
+        let mut lib = Vec::new();
+        assert_eq!(add_to_library(&mut lib, &starters()), 5);
+        assert_eq!(add_to_library(&mut lib, &starters()), 0, "not twice");
+        let mut uids: Vec<u64> = lib.iter().map(|b| b.uid).collect();
+        uids.dedup();
+        assert_eq!(uids.len(), 5);
+        assert!(uids.iter().all(|u| *u >= FIRST_USER_UID));
+        // A hostile uid near the top doesn't overflow the next one.
+        lib[0].uid = u64::MAX;
+        assert!(next_uid(&lib) < u64::MAX / 2 && next_uid(&lib) >= FIRST_USER_UID);
+        // Stored libraries are cleaned.
+        let mut bad = lib.clone();
+        bad[1].uid = bad[2].uid;
+        bad[3].uid = 1;
+        bad[4].name = "x".repeat(5000);
+        assert_eq!(clean_library(bad).len(), 2);
+    }
+}
