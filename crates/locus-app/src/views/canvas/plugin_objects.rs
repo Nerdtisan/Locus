@@ -56,6 +56,22 @@ impl AppState {
             .collect()
     }
 
+    /// The selected curves Expand to geometry takes (#428): every stroked
+    /// curve type, Béziers included (#528).
+    pub fn selected_stroked_curves(&self) -> Vec<EntityId> {
+        let doc = self.doc.sketcher.document();
+        self.selection
+            .items
+            .iter()
+            .filter(|id| {
+                doc.line(*id).is_some()
+                    || doc.arc(*id).is_some()
+                    || doc.circle(*id).is_some()
+                    || doc.cubic(*id).is_some()
+            })
+            .collect()
+    }
+
     /// Whether a modifier object's output was made from older source
     /// geometry (its plugin is missing or failed).
     pub fn plugin_object_stale(&self, rid: RecipeId) -> bool {

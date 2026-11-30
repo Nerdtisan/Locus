@@ -1036,7 +1036,7 @@ impl AppState {
     /// plain curves of their outlines, as one `ExpandStyle` step. `tol` is
     /// the Expand tolerance setting (owner default 0.01 mm).
     pub fn expand_selection(&mut self, tol: f64, centrelines: bool) {
-        let ids = self.selected_curves();
+        let ids = self.selected_stroked_curves();
         if ids.is_empty() {
             self.doc.notice = Some("Select styled curves to expand".to_owned());
             return;

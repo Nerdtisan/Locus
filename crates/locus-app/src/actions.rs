@@ -1473,7 +1473,7 @@ impl Registry {
                 Enabled::when(!canvas.selected_recipes().is_empty(), a.hint.clone())
             }
             Op::ExpandStyle { .. } => {
-                Enabled::when(!canvas.selected_curves().is_empty(), a.hint.clone())
+                Enabled::when(!canvas.selected_stroked_curves().is_empty(), a.hint.clone())
             }
             Op::ToggleConstruction => {
                 Enabled::when(canvas.construction_toggle().is_some(), a.hint.clone())
@@ -2023,5 +2023,93 @@ mod tests {
                 .unwrap_or(usize::MAX)
         };
         assert!(pos("edit.redo") < pos("edit.undo"));
+    }
+
+    /// #528: Expand to geometry (Ctrl+Shift+E) takes a Bézier with a width
+    /// profile: the action is enabled, the outline replaces the curve, and
+    /// one undo brings it back.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn expand_to_geometry_takes_a_bezier() {
+        use locus_doc::{Command, Document, Editor, Geom, Style, StylePatch};
+        use locus_geom::Vec2;
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let pt = |ed: &mut Editor, x: f64, y: f64| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom: Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+                style: Style::default(),
+            })
+            .unwrap();
+            ed.document()
+                .entities()
+                .iter()
+                .map(|(i, _)| i)
+                .max()
+                .unwrap()
+        };
+        let (a, b, c, d) = (
+            pt(&mut ed, 0.0, 0.0),
+            pt(&mut ed, 10.0, 20.0),
+            pt(&mut ed, 30.0, -20.0),
+            pt(&mut ed, 40.0, 0.0),
+        );
+        ed.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            geom: Geom::Bezier {
+                start: a,
+                start_ctrl: b,
+                end_ctrl: c,
+                end: d,
+            },
+            style: Style {
+                width: 2.0,
+                ..Style::default()
+            },
+        })
+        .unwrap();
+        let bez = ed
+            .document()
+            .entities()
+            .iter()
+            .map(|(i, _)| i)
+            .max()
+            .unwrap();
+        ed.apply(&Command::SetStyle {
+            entities: vec![bez],
+            patch: StylePatch {
+                profile: Some(Some(locus_stroke::ProfilePreset::TaperBoth.profile(0))),
+                ..StylePatch::default()
+            },
+        })
+        .unwrap();
+        let mut app = crate::state::AppState::default();
+        app.load(ed.into_document());
+        app.select_entities(&[bez]);
+        let r = Registry::default();
+        let act = r.get("modify.expand_style").unwrap();
+        let key = r.shortcut(act).unwrap();
+        assert_eq!(key.logical_key, Key::E);
+        assert!(key.modifiers.ctrl || key.modifiers.command);
+        assert!(key.modifiers.shift);
+        assert!(r.enabled(act, &app).yes(), "enabled on a Bézier");
+        let before = app.document().entities().len();
+        app.expand_selection(locus_doc::expand::DEFAULT_EXPAND_TOL, false);
+        assert!(app.document().entity(bez).is_none(), "expanded");
+        let outline = app
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+            .count();
+        assert!(outline >= 2, "the outline replaces it: {outline} curves");
+        app.undo();
+        assert!(app.document().entity(bez).is_some(), "one undo step");
+        assert_eq!(app.document().entities().len(), before);
     }
 }
