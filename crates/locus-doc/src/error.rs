@@ -126,3 +126,12 @@ fn ids<T: std::fmt::Display>(v: &[T]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+impl From<locus_stroke::StrokeError> for DocError {
+    fn from(e: locus_stroke::StrokeError) -> Self {
+        match e {
+            locus_stroke::StrokeError::BadValue { what, value } => Self::BadValue { what, value },
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+}

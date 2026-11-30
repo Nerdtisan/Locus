@@ -21,7 +21,7 @@ use crate::document::Parameter;
 use crate::document::{Document, Layer};
 use crate::entity::{Entity, EntityKind, Geom};
 use crate::error::DocError;
-use crate::ids::{BooleanId, ConstraintId, EntityId, LayerId, RecipeId};
+use crate::ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, RecipeId};
 use crate::operation::Operation;
 use crate::params;
 use crate::recipe::{self, Recipe, RecipeKind};
@@ -74,6 +74,26 @@ pub enum Command {
     SetStyle {
         entities: Vec<EntityId>,
         patch: StylePatch,
+    },
+    /// Add a brush to the document and draw `apply` with it (#430, #435), as
+    /// one undo step. The document assigns the ID (see [`Applied::brushes`]).
+    AddBrush {
+        brush: locus_stroke::Brush,
+        #[serde(default)]
+        apply: Vec<EntityId>,
+    },
+    /// Change a brush for every object drawn with it.
+    EditBrush {
+        id: BrushId,
+        brush: locus_stroke::Brush,
+    },
+    /// Remove a brush. Refused while objects use it, unless
+    /// `replace_with_plain`: they go back to their plain stroke in the same
+    /// step.
+    RemoveBrush {
+        id: BrushId,
+        #[serde(default)]
+        replace_with_plain: bool,
     },
     AddConstraint {
         constraint: Constraint,
@@ -330,6 +350,9 @@ impl Command {
             }
             .to_owned(),
             Command::SetStyle { .. } => "Set style".to_owned(),
+            Command::AddBrush { .. } => "Add brush".to_owned(),
+            Command::EditBrush { .. } => "Edit brush".to_owned(),
+            Command::RemoveBrush { .. } => "Delete brush".to_owned(),
             Command::AddConstraint { constraint } => {
                 format!("Add {} constraint", constraint.name())
             }
@@ -401,6 +424,7 @@ pub struct Applied {
     pub layers: Vec<LayerId>,
     pub booleans: Vec<BooleanId>,
     pub recipes: Vec<RecipeId>,
+    pub brushes: Vec<BrushId>,
 }
 
 /// New values for a layer's editable properties; `None` leaves a field alone.
@@ -422,6 +446,11 @@ pub struct LayerProps {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Patch {
+    Brush {
+        id: BrushId,
+        before: Option<locus_stroke::Brush>,
+        after: Option<locus_stroke::Brush>,
+    },
     Entity {
         id: EntityId,
         before: Option<Entity>,
@@ -538,6 +567,12 @@ impl Patch {
                 match if forward { after } else { before } {
                     Some(f) => doc.region_fills.insert(key.clone(), f.clone()),
                     None => doc.region_fills.remove(key),
+                };
+            }
+            Patch::Brush { id, before, after } => {
+                match if forward { after } else { before }.clone() {
+                    Some(b) => doc.brushes.insert(*id, b),
+                    None => doc.brushes.remove(id),
                 };
             }
             Patch::Image {
@@ -760,6 +795,7 @@ fn exec(
                     ..before.clone()
                 };
                 after.style.validate()?;
+                doc.check_brush_ref(&after.style)?;
                 if after != before {
                     record(
                         doc,
@@ -773,6 +809,14 @@ fn exec(
                 }
             }
         }
+        Command::AddBrush { brush, apply } => {
+            crate::brush::add(doc, patches, out, brush, apply)?;
+        }
+        Command::EditBrush { id, brush } => crate::brush::edit(doc, patches, *id, brush)?,
+        Command::RemoveBrush {
+            id,
+            replace_with_plain,
+        } => crate::brush::remove(doc, patches, *id, *replace_with_plain)?,
         Command::AddConstraint { constraint } => {
             constraint.validate(doc)?;
             let id = ConstraintId::new(doc.alloc_id()?);
