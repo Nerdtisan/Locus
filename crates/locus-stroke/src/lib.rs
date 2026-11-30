@@ -493,7 +493,8 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
     // A width profile (#426) reaches at most its largest side factor; a
     // square cap's corner √2 of that; a miter's tip as for that width.
     if let Some(prof) = style.varying() {
-        let h = w * 0.5 * prof.max_factor();
+        // The outline is fitted: it may pass the true side by its tolerance.
+        let h = w * 0.5 * prof.max_factor() + EXPORT_TOL;
         let r = if style.cap == Cap::Square {
             h * core::f64::consts::SQRT_2
         } else {

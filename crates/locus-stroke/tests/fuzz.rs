@@ -127,7 +127,11 @@ fn style_strategy() -> impl Strategy<Value = LineStyle> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    // 200 cases, or PROPTEST_CASES for a longer run.
+    #![proptest_config(match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => ProptestConfig::default(),
+        None => ProptestConfig::with_cases(200),
+    })]
     #[test]
     fn expansion_is_total_and_bounded(
         parts in prop::collection::vec(seg_strategy(), 1..6),
@@ -178,5 +182,244 @@ proptest! {
         let mut tris = Vec::new();
         mesh(&chain, width, &style, 0.01, &Limits::default(), &mut tris).unwrap();
         prop_assert!(tris.iter().flatten().all(|p| p.is_finite()));
+    }
+}
+
+fn nib_style(angle: f64, roundness: f64, size: f64) -> LineStyle {
+    let mut u = BrushUse::new(1);
+    u.resolved = Some(std::sync::Arc::new(Brush {
+        name: String::new(),
+        uid: 0,
+        kind: BrushKind::Calligraphic {
+            angle,
+            roundness,
+            size,
+            variation: Variation::Fixed,
+        },
+    }));
+    LineStyle {
+        brush: Some(u),
+        ..LineStyle::default()
+    }
+}
+
+/// #430: the nib at the path's end touches the band's side almost
+/// tangentially. `circle_circle` folded their two crossings into one point
+/// off the side, and the union lost the whole outline.
+#[test]
+fn near_tangent_nib_unions_keep_their_loops() {
+    type Case = (&'static [(bool, f64, f64, f64)], (f64, f64, f64));
+    let cases: [Case; 4] = [
+        // CI, #550.
+        (
+            &[
+                (true, 0.2, 3.039128556169326, -1.8075402134455287),
+                (
+                    true,
+                    3.1567055994565507,
+                    2.7104532675629436,
+                    -1.7242931858790533,
+                ),
+            ],
+            (-2.43063213108445, 0.8148353603232723, 2.7727064475250245),
+        ),
+        (
+            &[(
+                true,
+                3.9295214680118606,
+                -0.10341210470185862,
+                1.6911992130344595,
+            )],
+            (1.4693239514297702, 0.9746218626363113, 2.6726754678990465),
+        ),
+        (
+            &[
+                (
+                    true,
+                    1.8913970812626333,
+                    0.8868656507767753,
+                    -2.072397791008242,
+                ),
+                (
+                    true,
+                    1.7015363386778628,
+                    -1.8518177294526084,
+                    1.889008272703891,
+                ),
+            ],
+            (-2.6756649331444047, 0.6923425162570839, 1.4287669136034788),
+        ),
+        (
+            &[
+                (
+                    false,
+                    9.890166167133353,
+                    -2.947450394320578,
+                    1.8338431403872144,
+                ),
+                (
+                    true,
+                    1.2103697025416367,
+                    -3.0318061073694635,
+                    -0.3470430018751185,
+                ),
+                (
+                    false,
+                    6.985981634877984,
+                    1.7913501124877438,
+                    1.158703004099965,
+                ),
+            ],
+            (1.9951559393718854, 0.8571812124806233, 5.60288230658115),
+        ),
+    ];
+    for (parts, (angle, roundness, size)) in cases {
+        let st = nib_style(angle, roundness, size);
+        let n = st.nib().unwrap();
+        let chain = build(parts, false);
+        let a = expand(&chain, 1.0, &st, &Limits::default()).unwrap().area();
+        assert!(a > PI * n.a * n.b, "{parts:?}: {a}");
+    }
+}
+
+/// An edge a few nanometres short made the probe's range empty and `clamp`
+/// panicked (found by the fuzz test, 2026-11-30).
+#[test]
+fn sub_nanometre_edges_do_not_panic() {
+    let chain = build(
+        &[
+            (true, 10.216822935485764, 0.0, 0.8429411104006913),
+            (
+                true,
+                8.9211705382268,
+                0.3593420699522853,
+                -0.45883722782749004,
+            ),
+            (false, 11.419039399309442, -2.4128368564321296, 0.0),
+        ],
+        true,
+    );
+    let style = LineStyle {
+        cap: Cap::Butt,
+        extra: vec![StrokeLayer {
+            offset: 2.5680158859085553,
+            width: 0.1,
+            ..StrokeLayer::default()
+        }],
+        ..LineStyle::default()
+    };
+    let a = expand(&chain, 0.05, &style, &Limits::default()).unwrap();
+    assert!(a.area() > 0.0);
+}
+
+/// Two joints of one boolean's result sat 1.077 µm apart, over SNAP, so the
+/// next boolean lost the outer loop and kept its hole: a negative area.
+#[test]
+fn results_stay_closed_through_a_second_boolean() {
+    let chain = build(
+        &[
+            (true, 0.2, -1.9881563463491796, 0.918607035192563),
+            (false, 11.726290729998237, 0.6574465996128567, 0.0),
+            (false, 15.166216087866307, -1.8648670581886562, 0.0),
+        ],
+        true,
+    );
+    let style = LineStyle {
+        extra: vec![StrokeLayer {
+            offset: -2.8693575172206924,
+            width: 0.1,
+            ..StrokeLayer::default()
+        }],
+        ..nib_style(
+            -0.6140913348065126,
+            0.002199447526506281,
+            0.3950988415674348,
+        )
+    };
+    let lim = Limits::default();
+    let both = expand(&chain, 0.05, &style, &lim).unwrap().area();
+    let alone = LineStyle {
+        extra: Vec::new(),
+        ..style
+    };
+    let nib = expand(&chain, 0.05, &alone, &lim).unwrap().area();
+    assert!(both > nib, "{both} {nib}");
+}
+
+/// A 2 µm line and an arc 65 nm from it shared both ends: both were kept,
+/// and the loop through them was lost.
+#[test]
+fn a_line_along_a_flat_arc_is_one_edge() {
+    let chain = build(
+        &[
+            (false, 9.397408173884573, -2.104619244368203, 0.0),
+            (
+                true,
+                6.3712641407040875,
+                2.439853705456536,
+                0.5287109716980982,
+            ),
+            (
+                true,
+                9.381333936906016,
+                -2.190437891015141,
+                -2.911681046443324,
+            ),
+            (
+                true,
+                17.320544011390552,
+                -1.8480978181357925,
+                2.2198250575134346,
+            ),
+        ],
+        false,
+    );
+    let style = LineStyle {
+        extra: vec![StrokeLayer {
+            offset: 0.4529238449588528,
+            width: 0.1,
+            ..StrokeLayer::default()
+        }],
+        ..nib_style(1.3065687286885472, 0.0, 0.05)
+    };
+    let a = expand(&chain, 0.05, &style, &Limits::default()).unwrap();
+    assert!(a.area() > 1.0, "{}", a.area());
+}
+
+/// A round nib over a kink of 0.03°: two sides cross within SNAP of the
+/// nib's arc, which wasn't cut there, and the whole outline was lost.
+#[test]
+fn an_edge_is_cut_where_others_cross_on_it() {
+    let chain = build(
+        &[
+            (false, 0.2, 0.0, 0.0),
+            (false, 0.2, -0.0005696458753997629, 0.0),
+            (false, 0.2, 0.0, 0.0),
+        ],
+        false,
+    );
+    let st = nib_style(0.0, 1.0, 7.156744957619822);
+    let a = expand(&chain, 0.05, &st, &Limits::default()).unwrap();
+    let n = st.nib().unwrap();
+    assert!(a.area() > PI * n.a * n.b, "{}", a.area());
+}
+
+/// A nib a few micrometres thick: fitted more coarsely than that, its sides
+/// crossed and the outline was lost.
+#[test]
+fn a_nib_about_as_thin_as_the_tolerance_keeps_its_outline() {
+    let chain = build(
+        &[
+            (true, 0.2, -2.6217071462855093, 0.23423018745119462),
+            (false, 0.2, 0.07466471885317277, 0.0),
+            (false, 0.2, 0.6747852674058834, 0.0),
+        ],
+        false,
+    );
+    for roundness in [0.0004899807059889862, 0.0002, 0.001, 0.003] {
+        let st = nib_style(-1.179381084795905, roundness, 5.147354447352446);
+        let a = expand(&chain, 0.05, &st, &Limits::default()).unwrap();
+        // The path crosses the nib's 5 mm edge.
+        assert!(a.area() > 0.1, "{roundness}: {}", a.area());
     }
 }
