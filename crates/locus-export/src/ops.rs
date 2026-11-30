@@ -450,7 +450,7 @@ fn rings(area: &Area, spacing: f64) -> Vec<ExportPath> {
 pub const MAX_HATCH_LINES: usize = 200_000;
 
 /// Where segment `l` crosses region piece `s`.
-fn crossings(l: &Line, s: &Seg) -> Vec<Vec2> {
+pub(crate) fn crossings(l: &Line, s: &Seg) -> Vec<Vec2> {
     match *s {
         Seg::Line { a, b } => l.intersect_line(&Line::new(a, b)).into_iter().collect(),
         Seg::Arc {

@@ -8,6 +8,7 @@
 use egui::{DragValue, Ui};
 use locus_doc::gradient::{Gradient, GradientKind, GradientMachine, MAX_STOPS, Stop};
 use locus_doc::region_fill::RegionFill;
+use locus_export::gradient_expand::{DEFAULT_BANDS, ExpandGradient, MAX_BANDS, MIN_BANDS};
 use locus_geom::Vec2;
 
 /// The gradient types, with no gradient as Solid.
@@ -48,6 +49,19 @@ pub(crate) struct GradientPatch {
 }
 
 impl GradientPatch {
+    /// The edit that makes a gradient like `g`: its type and colours.
+    fn from_preset(g: &Gradient) -> Self {
+        Self {
+            kind: Some(Type::of(Some(g))),
+            ratio: match g.kind {
+                GradientKind::Elliptical { ratio } => Some(ratio),
+                _ => None,
+            },
+            stops: Some(g.stops.clone()),
+            ..Self::default()
+        }
+    }
+
     /// Back to a solid colour.
     fn is_solid(&self) -> bool {
         self.kind == Some(Type::Solid)
@@ -350,6 +364,158 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
     machine_rows(ui, gs, g, out);
 }
 
+/// The presets every user has: name, colours along the gradient.
+fn built_in() -> Vec<(&'static str, Gradient)> {
+    let of = |stops: &[(f64, [u8; 3], f64)]| {
+        let mut g = Gradient::linear_from([0; 3]);
+        g.stops = stops
+            .iter()
+            .map(|&(pos, colour, opacity)| Stop {
+                pos,
+                colour,
+                opacity,
+            })
+            .collect();
+        g
+    };
+    let black = [0, 0, 0];
+    vec![
+        (
+            "Black to white",
+            of(&[(0.0, black, 1.0), (1.0, [255, 255, 255], 1.0)]),
+        ),
+        ("Fade out", of(&[(0.0, black, 1.0), (1.0, black, 0.0)])),
+        (
+            "Sunset",
+            of(&[
+                (0.0, [60, 20, 90], 1.0),
+                (0.5, [220, 80, 70], 1.0),
+                (1.0, [255, 205, 110], 1.0),
+            ]),
+        ),
+        (
+            "Sky",
+            of(&[(0.0, [30, 90, 180], 1.0), (1.0, [205, 230, 250], 1.0)]),
+        ),
+        (
+            "Steel",
+            of(&[
+                (0.0, [90, 98, 108], 1.0),
+                (0.45, [225, 230, 235], 1.0),
+                (0.55, [200, 206, 212], 1.0),
+                (1.0, [85, 92, 100], 1.0),
+            ]),
+        ),
+    ]
+}
+
+/// Presets ▾: apply one, keep the first region's gradient as one, or delete
+/// one of the user's. A preset sets the type and the colours; each region
+/// keeps its own ends.
+pub(crate) fn presets_row(
+    ui: &mut Ui,
+    shown: &[Option<RegionFill>],
+    settings: &mut crate::settings::Settings,
+) -> Option<GradientPatch> {
+    let first = shown.iter().flatten().find(|f| f.painted().is_some())?;
+    let current = first.gradient.as_deref().cloned();
+    let mut pick: Option<Gradient> = None;
+    let mut delete = None;
+    ui.menu_button("Presets ▾", |ui| {
+        ui.set_min_width(180.0);
+        for (name, g) in built_in() {
+            if ui.button(name).clicked() {
+                pick = Some(g);
+                ui.close();
+            }
+        }
+        if !settings.gradient_presets.is_empty() {
+            ui.separator();
+        }
+        for (i, p) in settings.gradient_presets.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.button(&p.name).clicked() {
+                    pick = Some(p.gradient.clone());
+                    ui.close();
+                }
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Delete this preset")
+                    .clicked()
+                {
+                    delete = Some(i);
+                }
+            });
+        }
+        if let Some(g) = &current {
+            ui.separator();
+            let id = egui::Id::new("locus.gradient.preset_name");
+            let mut name: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut name)
+                        .hint_text("Save as…")
+                        .char_limit(crate::settings::MAX_PRESET_NAME)
+                        .desired_width(110.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Save").clicked() || enter) && settings.keep_gradient(&name, g) {
+                    name.clear();
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(id, name));
+        }
+    });
+    if let Some(i) = delete {
+        settings.gradient_presets.remove(i);
+    }
+    pick.map(|g| GradientPatch::from_preset(&g))
+}
+
+/// Expand the selected regions' gradients to geometry (one undo step).
+pub(crate) fn expand_row(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<ExpandGradient> {
+    let gs: Vec<&Gradient> = shown
+        .iter()
+        .flatten()
+        .filter(|f| f.painted().is_some())
+        .filter_map(|f| f.gradient.as_deref())
+        .collect();
+    if gs.is_empty() {
+        return None;
+    }
+    let id = egui::Id::new("locus.gradient.bands");
+    let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(DEFAULT_BANDS);
+    let mut out = None;
+    ui.horizontal(|ui| {
+        if ui
+            .button("Expand to bands")
+            .on_hover_text("Replace the gradient with plain curves and solid fills")
+            .clicked()
+        {
+            out = Some(ExpandGradient::Bands(n));
+        }
+        if ui
+            .add(DragValue::new(&mut n).range(MIN_BANDS..=MAX_BANDS))
+            .on_hover_text("How many bands")
+            .changed()
+        {
+            ui.data_mut(|d| d.insert_temp(id, n));
+        }
+        let hatched = gs
+            .iter()
+            .any(|g| matches!(g.machine, GradientMachine::Hatch { .. }));
+        if hatched
+            && ui
+                .button("Expand to hatch")
+                .on_hover_text("Replace the gradient with its hatch, as plain lines")
+                .clicked()
+        {
+            out = Some(ExpandGradient::Hatch);
+        }
+    });
+    out
+}
+
 /// The hatch a gradient starts with.
 const HATCH: GradientMachine = GradientMachine::Hatch {
     min_spacing: 0.3,
@@ -472,6 +638,22 @@ mod tests {
             ..GradientPatch::default()
         };
         assert_eq!(solid.apply(Some(&red()), [0; 3]), None);
+    }
+
+    /// Presets are valid, and set colours without moving the ends.
+    #[test]
+    fn presets_keep_the_ends() {
+        let mut g = red();
+        g.to = Vec2::new(0.4, 0.9);
+        for (name, p) in built_in() {
+            assert!(p.validate().is_ok(), "{name}");
+            let out = GradientPatch::from_preset(&p)
+                .apply(Some(&g), [0; 3])
+                .unwrap();
+            assert_eq!((out.to, &out.stops), (g.to, &p.stops));
+            let new = GradientPatch::from_preset(&p).apply(None, [0; 3]).unwrap();
+            assert_eq!(new.stops, p.stops);
+        }
     }
 
     /// Held edits build up; Reverse twice is nothing; solid drops the rest.

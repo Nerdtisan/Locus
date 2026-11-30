@@ -256,6 +256,37 @@ impl AppState {
         }
     }
 
+    /// Expand the gradients of `regions` to geometry (#436), as one undo
+    /// step; those without one (or with nothing to expand) are skipped, and
+    /// the first reason is shown when none could be.
+    pub(crate) fn expand_gradients(
+        &mut self,
+        regions: &[RegionKey],
+        what: locus_export::gradient_expand::ExpandGradient,
+    ) -> bool {
+        // Each on the document the last one left, as the IDs depend on it.
+        let mut scratch = locus_doc::Editor::new(self.doc.sketcher.document().clone());
+        let mut commands = Vec::new();
+        let mut why = None;
+        for k in regions {
+            let made = locus_export::gradient_expand::expand_gradient(scratch.document(), k, what)
+                .and_then(|c| scratch.apply(&c).map(|_| c).map_err(|e| e.to_string()));
+            match made {
+                Ok(c) => commands.push(c),
+                Err(e) => why = why.or(Some(e)),
+            }
+        }
+        if commands.is_empty() {
+            self.doc.notice = why;
+            return false;
+        }
+        self.selection.regions.selected.clear();
+        self.apply_reporting(&Command::Compound {
+            label: "Expand gradient".to_owned(),
+            commands,
+        })
+    }
+
     /// Apply an Inspector style edit to `ids` as one `SetStyle` (one undo
     /// step). A profile that isn't **This curve** reaches the whole chain of
     /// every selected curve (#527), so a connected outline is one stroke.
@@ -268,7 +299,11 @@ impl AppState {
     /// Opacity. Each region is filled on its own; holes stay open and
     /// strokes always draw above every fill. An edit is held like a style
     /// edit and applied as one command (one undo step).
-    pub(crate) fn region_style_ui(&mut self, ui: &mut Ui, fills_shown: bool) {
+    pub(crate) fn region_style_ui(
+        &mut self,
+        ui: &mut Ui,
+        settings: &mut crate::settings::Settings,
+    ) {
         let keys: Vec<RegionKey> = self.selection.regions.selected.iter().cloned().collect();
         crate::views::properties::section(ui, "Fill", |_| {});
         if keys.is_empty() {
@@ -280,6 +315,7 @@ impl AppState {
         let stored: Vec<Option<RegionFill>> =
             keys.iter().map(|k| doc.region_fill(k).cloned()).collect();
         let fallback = self.region_layer_colour(&keys[0]);
+        let regions = keys.clone();
         let key = egui::Id::new(REGION_PENDING);
         let mut pending: FillPatch = ui
             .data(|d| d.get_temp::<(Vec<RegionKey>, FillPatch)>(key))
@@ -294,6 +330,13 @@ impl AppState {
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
+        if let Some(g) = crate::views::gradient_ui::presets_row(ui, &shown, settings) {
+            match &mut edit.gradient {
+                Some(e) => e.merge(g),
+                none => *none = Some(g),
+            }
+        }
+        let expand = crate::views::gradient_ui::expand_row(ui, &shown);
         pending.merge(edit);
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if pending != FillPatch::default() && settled {
@@ -329,8 +372,11 @@ impl AppState {
         } else {
             ui.data_mut(|d| d.insert_temp(key, (keys, pending)));
         }
+        if let Some(what) = expand {
+            self.expand_gradients(&regions, what);
+        }
         ui.weak("Each region has its own fill; lines always draw above fills.");
-        if !fills_shown {
+        if !settings.display.fills {
             ui.weak("Fills are hidden on the canvas: turn on Show fills in the Sketch palette.");
         }
     }

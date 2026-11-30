@@ -84,6 +84,65 @@ pub struct Settings {
     /// `EXPORT_TOL`.
     #[serde(default = "default_expand_tol")]
     pub expand_tol: f64,
+    /// The user's gradient presets (#436), until the user library (#435)
+    /// exists. Read leniently, like the profiles.
+    #[serde(default, deserialize_with = "lenient_presets")]
+    pub gradient_presets: Vec<GradientPreset>,
+}
+
+/// A gradient's type and colours, by name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientPreset {
+    pub name: String,
+    pub gradient: locus_doc::gradient::Gradient,
+}
+
+/// Most presets kept, and the longest name.
+pub const MAX_GRADIENT_PRESETS: usize = 64;
+pub const MAX_PRESET_NAME: usize = 40;
+
+impl GradientPreset {
+    fn valid(&self) -> bool {
+        let n = self.name.chars().count();
+        (1..=MAX_PRESET_NAME).contains(&n)
+            && !self.name.chars().any(char::is_control)
+            && self.gradient.validate().is_ok()
+    }
+}
+
+fn lenient_presets<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<GradientPreset>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(d).unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<GradientPreset>(v).ok())
+        .filter(GradientPreset::valid)
+        .take(MAX_GRADIENT_PRESETS)
+        .collect())
+}
+
+impl Settings {
+    /// Keep `gradient` as preset `name`, over one of that name. `false` for
+    /// a name that can't be used, or when there are too many.
+    pub fn keep_gradient(&mut self, name: &str, gradient: &locus_doc::gradient::Gradient) -> bool {
+        let p = GradientPreset {
+            name: name.trim().to_owned(),
+            gradient: gradient.clone(),
+        };
+        if !p.valid() {
+            return false;
+        }
+        if let Some(q) = self.gradient_presets.iter_mut().find(|q| q.name == p.name) {
+            *q = p;
+            return true;
+        }
+        if self.gradient_presets.len() >= MAX_GRADIENT_PRESETS {
+            return false;
+        }
+        self.gradient_presets.push(p);
+        true
+    }
 }
 
 fn default_expand_tol() -> f64 {
@@ -138,6 +197,7 @@ impl Default for Settings {
             profiles: Vec::new(),
             display: Display::default(),
             expand_tol: default_expand_tol(),
+            gradient_presets: Vec::new(),
         }
     }
 }
@@ -228,6 +288,7 @@ mod tests {
                 ..Display::default()
             },
             expand_tol: Default::default(),
+            gradient_presets: Vec::new(),
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
     }
@@ -282,5 +343,28 @@ mod tests {
     fn inch_formatting() {
         assert_eq!(Units::Inch.format_len(25.4), "1.0000 in");
         assert_eq!(Units::Mm.format_len(1.5), "1.500 mm");
+    }
+
+    /// #436: presets are stored by name, over an old one of that name, and a
+    /// bad stored one is dropped on its own.
+    #[test]
+    fn gradient_presets_are_kept_and_read_leniently() {
+        let mut s = Settings::default();
+        let g = locus_doc::gradient::Gradient::linear_from([1, 2, 3]);
+        assert!(s.keep_gradient(" Mine ", &g));
+        let mut other = g.clone();
+        other.rotate_with_shape = false;
+        assert!(s.keep_gradient("Mine", &other));
+        assert_eq!(s.gradient_presets.len(), 1);
+        assert_eq!(s.gradient_presets[0].gradient, other);
+        assert!(!s.keep_gradient("", &g) && !s.keep_gradient(&"x".repeat(99), &g));
+        let mut v = serde_json::to_value(&s).unwrap_or_default();
+        let back: Option<Settings> = serde_json::from_value(v.clone()).ok();
+        assert_eq!(back.map(|b| b.gradient_presets), Some(s.gradient_presets));
+        if let Some(a) = v["gradient_presets"].as_array_mut() {
+            a.push(serde_json::json!({"name": "bad", "gradient": 3}));
+        }
+        let back: Option<Settings> = serde_json::from_value(v).ok();
+        assert_eq!(back.map(|b| b.gradient_presets.len()), Some(1));
     }
 }
