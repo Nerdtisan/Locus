@@ -263,7 +263,7 @@ impl AppState {
             tol: self.view.tol_pt / self.view.camera.pt_per_mm,
             units,
             layer,
-            style: self.doc.current_style.clone(),
+            style: self.drawing_style(),
             construction: self.doc.construction_linetype,
             selection,
             hover,

@@ -186,6 +186,8 @@ pub struct Document {
     /// Each region's fill (SPEC §4, §6.3, #451), by region key. A key whose
     /// region is gone keeps its fill, which comes back with the region.
     pub(crate) region_fills: BTreeMap<locus_region::RegionKey, crate::region_fill::RegionFill>,
+    /// The brushes its objects are drawn with (#430, #435, format v32).
+    pub(crate) brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
 }
 
 impl Default for Document {
@@ -225,6 +227,7 @@ impl Document {
             images: BTreeMap::new(),
             placement: None,
             region_fills: BTreeMap::new(),
+            brushes: BTreeMap::new(),
             recipe_order: Vec::new(),
         }
     }
@@ -737,6 +740,7 @@ impl Document {
             return Err(DocError::UnknownLayer(e.layer));
         }
         e.style.validate()?;
+        self.check_brush_ref(&e.style)?;
         match &e.geom {
             Geom::Point { pos } => {
                 if !pos.is_finite() {

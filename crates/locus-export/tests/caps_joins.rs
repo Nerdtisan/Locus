@@ -443,6 +443,54 @@ fn a_profile_beside_extra_strokes_still_cuts_its_outline() {
 }
 
 #[test]
+fn a_calligraphic_stroke_exports_as_its_filled_outline() {
+    // #430: no format strokes with a nib, so SVG, PDF and PNG fill the
+    // outline, inside the page bounds; a Styled layer cuts it.
+    let nib = |apply| Command::AddBrush {
+        brush: locus_doc::Brush {
+            name: "Nib".to_owned(),
+            uid: 0,
+            kind: locus_doc::BrushKind::Calligraphic {
+                angle: 0.7,
+                roundness: 0.2,
+                size: 4.0,
+                variation: locus_doc::Variation::Fixed,
+            },
+        },
+        apply,
+    };
+    let (mut ed, _, id) = s_bezier(Operation::Draw);
+    ed.apply(&nib(vec![id])).unwrap();
+    let model = prepare(ed.document(), false).model;
+    let svg = String::from_utf8(to_svg_model(&model)).unwrap();
+    assert!(svg.contains("fill=\"#ff0000\" stroke=\"none\""), "{svg}");
+    let page = model.visual_bounds().unwrap();
+    let out = model.layers[0].outline(&model.layers[0].paths[0]).unwrap();
+    let bb = out
+        .iter()
+        .filter_map(|p| p.bbox())
+        .reduce(locus_geom::Aabb::union)
+        .unwrap();
+    assert!(page.contains(bb.min, 1e-6) && page.contains(bb.max, 1e-6));
+    assert!(bb.min.x < -1.0 && bb.max.x > 41.0, "the nib at each end: {bb:?}");
+    assert!(!locus_export::to_pdf_model(&model).is_empty());
+
+    let (mut ed, layer, id) = s_bezier(Operation::Cut(Default::default()));
+    ed.apply(&nib(vec![id])).unwrap();
+    ed.apply(&Command::SetLayerProps {
+        id: layer,
+        props: LayerProps {
+            stroke_styles: Some(StrokeStyles::Styled),
+            ..LayerProps::default()
+        },
+    })
+    .unwrap();
+    let lb = locus_export::profile::find("lightburn", &[]).unwrap();
+    let paths = &prepare_for(ed.document(), false, Some(&lb)).model.layers[0].paths;
+    assert!(!paths.is_empty() && paths.iter().all(|p| p.closed));
+}
+
+#[test]
 fn a_profiled_stroke_is_written_once_beside_its_extras() {
     // #526: the object's own outline holds no extra strokes; they are paths
     // of their own, in their own colour.
