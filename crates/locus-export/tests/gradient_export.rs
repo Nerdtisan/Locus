@@ -335,3 +335,98 @@ mod hatch {
         assert!(xs(&prepare_for(&d, false, Some(&plotter())).model).is_empty());
     }
 }
+
+/// #436: Expand to bands and to hatch.
+mod expand {
+    use super::*;
+    use locus_doc::Sketcher;
+    use locus_doc::gradient::GradientMachine;
+    use locus_export::gradient_expand::{ExpandGradient, expand_gradient};
+
+    fn key(d: &Document) -> locus_region::RegionKey {
+        locus_doc::regions::regions(d)[0].key.clone()
+    }
+
+    /// The same sketch and fills (IDs used up by an undone step stay used).
+    fn same(a: &Document, b: &Document) -> bool {
+        a.entities() == b.entities() && a.region_fills() == b.region_fills()
+    }
+
+    /// Every kind: the bands cover the region exactly, in one undo step, and
+    /// none keeps a gradient.
+    #[test]
+    fn bands_divide_the_region() {
+        for kind in [
+            GradientKind::Linear,
+            GradientKind::Radial,
+            GradientKind::Elliptical { ratio: 0.5 },
+            GradientKind::Conic,
+        ] {
+            let mut g = blue_to_white();
+            g.kind = kind;
+            if kind != GradientKind::Linear {
+                g.from = Vec2::new(0.5, 0.5);
+                g.to = Vec2::new(1.0, 0.5);
+            }
+            let d = doc(g);
+            let mut sk = Sketcher::new(d.clone());
+            let cmd = expand_gradient(&d, &key(&d), ExpandGradient::Bands(4)).unwrap();
+            sk.apply(&cmd).unwrap();
+            let fills: Vec<_> = sk.region_fills().to_vec();
+            assert!(sk.regions().len() >= 4, "{kind:?}: {}", sk.regions().len());
+            let area: f64 = sk
+                .regions()
+                .iter()
+                .zip(&fills)
+                .filter(|(_, f)| f.as_ref().is_some_and(|f| f.painted().is_some()))
+                .map(|(r, _)| r.area())
+                .sum();
+            assert!((area - 800.0).abs() < 1e-3, "{kind:?}: {area}");
+            assert!(fills.iter().flatten().all(|f| f.gradient.is_none()));
+            let mut colours: Vec<_> = fills.iter().flatten().filter_map(|f| f.painted()).collect();
+            colours.sort_unstable();
+            colours.dedup();
+            assert_eq!(colours.len(), 4, "{kind:?}");
+            sk.undo().unwrap();
+            assert!(same(sk.document(), &d), "{kind:?}: one undo step");
+        }
+    }
+
+    #[test]
+    fn hatch_becomes_plain_lines() {
+        let mut g = blue_to_white();
+        let d = doc(g.clone());
+        assert!(expand_gradient(&d, &key(&d), ExpandGradient::Hatch).is_err());
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 1.0,
+            max_spacing: 5.0,
+            angle: 45.0,
+        };
+        let d = doc(g);
+        let mut sk = Sketcher::new(d.clone());
+        let before = sk.document().entities().iter().count();
+        sk.apply(&expand_gradient(&d, &key(&d), ExpandGradient::Hatch).unwrap())
+            .unwrap();
+        assert!(sk.document().entities().iter().count() > before + 20);
+        assert!(
+            sk.region_fills()
+                .iter()
+                .flatten()
+                .all(|f| f.gradient.is_none())
+        );
+        sk.undo().unwrap();
+        assert!(same(sk.document(), &d));
+    }
+
+    #[test]
+    fn what_cannot_be_expanded_says_why() {
+        let d = doc(blue_to_white());
+        let k = key(&d);
+        for n in [0, 1, 65] {
+            assert!(expand_gradient(&d, &k, ExpandGradient::Bands(n)).is_err());
+        }
+        let mut gone = k.clone();
+        gone.index = 9;
+        assert!(expand_gradient(&d, &gone, ExpandGradient::Bands(4)).is_err());
+    }
+}

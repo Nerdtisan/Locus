@@ -380,7 +380,12 @@ The w(θ) formula in this ADR offsets along the normal by the nib's support h(n)
 - **Model:** `RegionFill.gradient` (format v28): Linear, Radial, Elliptical (ratio) or Conic; ends and up to 32 stops in the region's **unit frame**, the region's box fitted along `frame_angle`. The canvas, PNG and the bands all sample `locus_doc::gradient::paint_at`.
 - **Rotate with shape:** a Rotate whose selection holds every boundary of a region adds the angle to that fill's `frame_angle` in the same undo step. Off, the frame stays axis-aligned. Moves and scales follow anyway, because the frame is refitted to the region. Mirror makes copies, so `frame_flip` is stored but no command sets it yet.
 - **Export:** SVG writes native `linearGradient` / `radialGradient` in `userSpaceOnUse` with the frame as `gradientTransform`; conic is 64 clipped wedge polygons. PNG is per pixel. PDF writes native smooth shading clipped to the region (#513): axial (Type 2) for linear, radial (Type 3) for radial and elliptical, in the region's frame. More than two stops become a stitching (Type 3) function, and stop opacity is a luminosity soft mask. Conic is 64 clipped bands. DXF/HPGL and machine layers ignore gradients, as the table says.
-- **Part 2** (still open on #436): on-canvas gradient handles, the machine hatch and Power results, presets and the library, Expand to bands, and "—" for mixed selections in the Inspector.
+### As built: gradients, part 2 (#436, 2026-12-01)
+
+- **Canvas handles and mixed selections** (#551): ends, centre, radius, ellipse ratio and stops drag on the canvas, each one `SetRegionFill`; the Inspector shows "—" and edits part by part.
+- **Machine hatch:** `locus_export::gradient_hatch`. Lines on one grid at the dark spacing, each with a van der Corput rank, drawn only where the gradient's luminance on white paper is dark enough. Plotter profiles draw it in place of the fill, DXF and plugin writers always do, Engrave layers use it in place of their own fill; SVG, PDF and PNG keep the gradient. **Power** shows disabled with its reason.
+- **Expand:** `gradient_expand` makes one compound of ordinary commands: bands (default 8, 2 to 64) as dividing curves with solid fills, or the hatch as lines.
+- **Presets:** in app settings, until the user library (#435) exists.
 
 ## Decision 5: history and timeline (#446) on top of the existing undo stack
 
