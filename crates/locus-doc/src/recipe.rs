@@ -256,6 +256,26 @@ pub struct Recipe {
     /// while false. (`suppressed` above is single pattern copies.)
     #[serde(default, skip_serializing_if = "is_false")]
     pub feature_suppressed: bool,
+    /// Patterns: the copies' regions take the fill, opacity and gradient of
+    /// the source's regions, and follow them (#536, format v32, see
+    /// [`crate::region_fill::resolve`]). Omitted while false, as in older
+    /// files, whose copies had no fill of their own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_fill: bool,
+    /// Patterns: the copies take the source's style and follow it (#536,
+    /// format v32); otherwise they have the default style. Omitted while
+    /// true, which is how every older pattern worked.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub include_style: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
@@ -360,6 +380,23 @@ impl Xf {
             }
             Self::Translate(t) => p + t,
             Self::Rotate { c, angle } => c + (p - c).rotated(angle),
+        }
+    }
+
+    /// Where the copy's point `p` is on the source.
+    pub(crate) fn undo(self, p: Vec2) -> Vec2 {
+        match self {
+            Self::Reflect { .. } => self.apply(p),
+            Self::Translate(t) => p - t,
+            Self::Rotate { c, angle } => c + (p - c).rotated(-angle),
+        }
+    }
+
+    /// How far the copy is turned, radians.
+    pub(crate) fn turn(self) -> f64 {
+        match self {
+            Self::Rotate { angle, .. } => angle,
+            Self::Reflect { .. } | Self::Translate(_) => 0.0,
         }
     }
 
