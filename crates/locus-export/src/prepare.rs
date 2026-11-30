@@ -11,7 +11,7 @@ use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
 use crate::pipeline::{ExportModel, collect};
-use crate::profile::MachineProfile;
+use crate::profile::{MachineKind, MachineProfile};
 use crate::validate::{Report, validate_for};
 use locus_doc::Document;
 
@@ -47,6 +47,11 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
     let mut model = collect(doc);
     if let Some(p) = profile {
         p.apply(&mut model);
+    }
+    // A pen plotter draws lines, not fills: a hatched gradient is its lines
+    // (#436, ADR 0019 decision 4).
+    if profile.is_some_and(|p| p.machine == MachineKind::Plotter) {
+        model.hatch_fills();
     }
     let fixes = if auto_fix {
         autofix(&mut model)
