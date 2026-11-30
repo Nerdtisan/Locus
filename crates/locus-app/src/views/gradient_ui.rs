@@ -6,7 +6,7 @@
 //! gradient ([`GradientPatch`]).
 
 use egui::{DragValue, Ui};
-use locus_doc::gradient::{Gradient, GradientKind, MAX_STOPS, Stop};
+use locus_doc::gradient::{Gradient, GradientKind, GradientMachine, MAX_STOPS, Stop};
 use locus_doc::region_fill::RegionFill;
 use locus_geom::Vec2;
 
@@ -43,6 +43,8 @@ pub(crate) struct GradientPatch {
     stops: Option<Vec<Stop>>,
     /// Swap the ends, after the stops.
     reverse: bool,
+    /// What machines do with it.
+    machine: Option<GradientMachine>,
 }
 
 impl GradientPatch {
@@ -91,6 +93,9 @@ impl GradientPatch {
         if let Some(s) = &self.stops {
             out.stops.clone_from(s);
         }
+        if let Some(m) = self.machine {
+            out.machine = m;
+        }
         if self.reverse {
             for s in &mut out.stops {
                 s.pos = 1.0 - s.pos;
@@ -110,6 +115,7 @@ impl GradientPatch {
         self.rotate = e.rotate.or(self.rotate);
         self.angle = e.angle.or(self.angle);
         self.ratio = e.ratio.or(self.ratio);
+        self.machine = e.machine.or(self.machine);
         if e.stops.is_some() {
             // The stops shown already had the reversal.
             self.stops = e.stops;
@@ -341,6 +347,88 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
     if next.stops != g.stops {
         out.stops = Some(next.stops);
     }
+    machine_rows(ui, gs, g, out);
+}
+
+/// The hatch a gradient starts with.
+const HATCH: GradientMachine = GradientMachine::Hatch {
+    min_spacing: 0.3,
+    max_spacing: 2.0,
+    angle: 45.0,
+};
+
+/// On machines: nothing, or lines by how dark the gradient is. Power has no
+/// machine profile to run on yet, so it is shown off with that reason (ADR
+/// 0019 decision 4).
+fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
+    let hatched = |g: &Gradient| matches!(g.machine, GradientMachine::Hatch { .. });
+    let shared = same(gs.iter().map(|g| hatched(g)));
+    ui.horizontal(|ui| {
+        ui.label("On machines");
+        let choices = [(Some(false), "None"), (Some(true), "Hatch")];
+        if let Some(Some(on)) = crate::theme::segmented(ui, shared, &choices) {
+            out.machine = Some(if on { HATCH } else { GradientMachine::None });
+        }
+        ui.add_enabled(false, egui::Button::new("Power").small())
+            .on_disabled_hover_text(
+                "Laser power by darkness needs a machine profile with greyscale support; none of the profiles has it yet.",
+            );
+        if shared.is_none() {
+            differ(ui);
+        }
+    });
+    let GradientMachine::Hatch {
+        mut min_spacing,
+        mut max_spacing,
+        mut angle,
+    } = g.machine
+    else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label("Spacing");
+        let field = |ui: &mut Ui, v: &mut f64, tip: &str| {
+            ui.add(
+                DragValue::new(v)
+                    .range(0.02..=100.0)
+                    .speed(0.02)
+                    .suffix(" mm"),
+            )
+            .on_hover_text(tip)
+            .changed()
+        };
+        let a = field(
+            ui,
+            &mut min_spacing,
+            "Between lines where the gradient is darkest",
+        );
+        ui.label("to");
+        let b = field(
+            ui,
+            &mut max_spacing,
+            "Between lines where it is lightest (white has none)",
+        );
+        let c = ui
+            .add(DragValue::new(&mut angle).speed(1.0).suffix("°"))
+            .on_hover_text("The lines' angle")
+            .changed();
+        if a || b || c {
+            if a {
+                max_spacing = max_spacing.max(min_spacing);
+            } else {
+                min_spacing = min_spacing.min(max_spacing);
+            }
+            out.machine = Some(GradientMachine::Hatch {
+                min_spacing,
+                max_spacing,
+                angle,
+            });
+        }
+        if same(gs.iter().map(|g| g.machine)).is_none() {
+            differ(ui);
+        }
+    });
+    ui.weak("Pen plotters, Engrave layers, DXF and HPGL draw it as lines. SVG, PDF and PNG keep the gradient; Cut and Score ignore it.");
 }
 
 #[cfg(test)]

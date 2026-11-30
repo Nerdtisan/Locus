@@ -53,7 +53,8 @@ pub enum GradientMachine {
     /// Visual only: plotters and lasers ignore it.
     #[default]
     None,
-    /// Variable-density hatch by luminance, `min`..`max` mm apart.
+    /// Variable-density hatch by luminance: lines `min_spacing` mm apart in
+    /// the dark to `max_spacing` in the light, at `angle` degrees.
     Hatch {
         min_spacing: f64,
         max_spacing: f64,
