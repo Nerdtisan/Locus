@@ -257,13 +257,13 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "is_false")]
     pub feature_suppressed: bool,
     /// Patterns: the copies' regions take the fill, opacity and gradient of
-    /// the source's regions, and follow them (#536, format v32, see
+    /// the source's regions, and follow them (#536, format v33, see
     /// [`crate::region_fill::resolve`]). Omitted while false, as in older
     /// files, whose copies had no fill of their own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_fill: bool,
     /// Patterns: the copies take the source's style and follow it (#536,
-    /// format v32); otherwise they have the default style. Omitted while
+    /// format v33); otherwise they have the default style. Omitted while
     /// true, which is how every older pattern worked.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub include_style: bool,

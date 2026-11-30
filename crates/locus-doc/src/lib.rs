@@ -9,6 +9,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod boolean;
+pub mod brush;
 pub mod command;
 pub mod constraint;
 pub mod corner;
@@ -54,11 +55,11 @@ pub use entity::{Entity, EntityKind, Geom};
 pub use error::DocError;
 pub use explode::Exploded;
 pub use file::FileError;
-pub use ids::{BooleanId, ConstraintId, EntityId, LayerId, RecipeId};
+pub use ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, RecipeId};
 pub use image::{ImageFormat, ImagePlacement, RefImage};
 pub use locus_stroke::{
-    Align, Cap, Dash, DashAlign, Join, LineStyle, ProfilePreset, StrokeLayer, WidthPoint,
-    WidthProfile,
+    Align, Brush, BrushKind, BrushUse, Cap, Dash, DashAlign, Join, LineStyle, ProfilePreset,
+    StrokeLayer, Variation, WidthPoint, WidthProfile,
 };
 pub use operation::{
     Compensation, CutParams, DragKnifeParams, EngraveMode, EngraveParams, Operation, OperationKind,

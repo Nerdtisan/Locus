@@ -1,7 +1,7 @@
 (
   format_version: 32,
   units: Mm,
-  next_id: 71,
+  next_id: 69,
   parameters: {
     "plate": (
       expr: "width / 2",
@@ -194,6 +194,9 @@
               ),
             ],
             alone: true,
+          )),
+          brush: Some((
+            brush: 67,
           )),
         ),
       ),
@@ -1532,34 +1535,6 @@
         ),
       ),
     ),
-    68: (
-      layer: 1,
-      construction: false,
-      geom: Point(
-        pos: (
-          x: 0.0,
-          y: 500.0,
-        ),
-      ),
-    ),
-    69: (
-      layer: 1,
-      construction: false,
-      geom: Point(
-        pos: (
-          x: 60.0,
-          y: 500.0,
-        ),
-      ),
-    ),
-    70: (
-      layer: 1,
-      construction: false,
-      geom: Line(
-        start: 68,
-        end: 69,
-      ),
-    ),
   },
   constraints: {
     13: Fix(
@@ -1748,31 +1723,6 @@
       active: 8,
       constraints: [],
     ),
-    67: (
-      kind: Linear(
-        dir1: (
-          axis: Y,
-          count: "2",
-          spacing: "500",
-          symmetric: false,
-        ),
-        dir2: None,
-      ),
-      sources: [
-        6,
-      ],
-      pool: [
-        [
-          68,
-          69,
-          70,
-        ],
-      ],
-      active: 1,
-      constraints: [],
-      include_fill: true,
-      include_style: false,
-    ),
   },
   dim_exprs: {
     18: "plate * 2",
@@ -1852,6 +1802,28 @@
     54,
     41,
     46,
-    67,
   ],
+  brushes: {
+    67: (
+      name: "Nib 30°",
+      uid: 7,
+      kind: Calligraphic(
+        angle: 0.5,
+        roundness: 0.25,
+        size: 2.0,
+      ),
+    ),
+    68: (
+      name: "Quill",
+      uid: 7,
+      kind: Calligraphic(
+        angle: 0.5,
+        roundness: 0.25,
+        size: 2.0,
+        variation: Random(
+          amount: 0.25,
+        ),
+      ),
+    ),
+  },
 )

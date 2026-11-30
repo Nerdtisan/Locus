@@ -38,6 +38,8 @@ pub(crate) struct Shared {
     /// Width profile (#426); `None` when the objects differ, `Some(None)`
     /// uniform.
     pub profile: Option<Option<WidthProfile>>,
+    /// Brush (#430); `None` when the objects differ, `Some(None)` plain.
+    pub brush: Option<Option<locus_doc::BrushUse>>,
 }
 
 impl Shared {
@@ -66,6 +68,11 @@ impl Shared {
                 let first = it.next();
                 first.filter(|f| it.all(|x| x == *f)).cloned()
             },
+            brush: {
+                let mut it = styles.iter().map(|s| &s.line.brush);
+                let first = it.next();
+                first.filter(|f| it.all(|x| x == *f)).cloned()
+            },
         }
     }
 
@@ -86,6 +93,17 @@ impl Shared {
         }
         self
     }
+}
+
+/// A row the brush replaces (design §3: a nib shapes the width, ends,
+/// corners and dashes): says so instead of its fields.
+fn set_by_the_brush(ui: &mut Ui, s: &Shared) -> bool {
+    let brushed = matches!(s.brush, Some(Some(_)));
+    if brushed {
+        ui.weak("Set by the brush");
+        ui.end_row();
+    }
+    brushed
 }
 
 /// The entities a style edit applies to: the selection without bare points,
@@ -173,11 +191,15 @@ impl AppState {
         }
         if nothing {
             let mut s = self.doc.current_style.clone();
-            let shared = Shared::of(&[s.clone()]);
+            let shared = Shared::of(std::slice::from_ref(&s));
+            let ask = super::brush_ui::row(ui, doc, &shared);
             let patch = fields(ui, shared, [0, 0, 0]);
             s = s.patched(&patch);
             if s.validate().is_ok() {
                 self.doc.current_style = s;
+            }
+            if let Some(ask) = ask {
+                self.brush_ask(&[], ask);
             }
             ui.weak("Current style: new geometry is drawn with it. Pick a style with the eyedropper to change it.");
             return;
@@ -211,6 +233,7 @@ impl AppState {
             .map(|(_, p)| p)
             .unwrap_or_default();
         let shown = Shared::of(&styles).with(&pending);
+        let ask = super::brush_ui::row(ui, doc, &shown);
         let edit = fields(ui, shown, layer_colour);
         merge(&mut pending, &edit);
         if machine {
@@ -237,6 +260,9 @@ impl AppState {
             .on_hover_text("For the whole layer: cut the path itself, or the styled strokes (dashes perforate, extra strokes cut in parallel, wide strokes cut their outline)");
         }
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        if let Some(ask) = ask {
+            self.brush_ask(&ids, ask);
+        }
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<EntityId>, StylePatch)>(key));
             self.apply_style_patch(&ids, pending);
@@ -499,6 +525,7 @@ fn merge(into: &mut StylePatch, edit: &StylePatch) {
         dash: edit.dash.or(into.dash),
         extra: edit.extra.clone().or_else(|| into.extra.clone()),
         profile: edit.profile.clone().or_else(|| into.profile.clone()),
+        brush: edit.brush.clone().or_else(|| into.brush.clone()),
     };
 }
 
@@ -557,6 +584,9 @@ fn machine_row(doc: &Document, ids: &[EntityId]) -> Option<String> {
 /// The Caps & joins row (design §3, #428): cap, join, miter limit, align.
 fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
     ui.label("Cap");
+    if set_by_the_brush(ui, s) {
+        return;
+    }
     ui.horizontal(|ui| {
         for (c, name, tip) in [
             (Cap::Butt, "Butt", "Flat, at the end point"),
@@ -663,6 +693,9 @@ const DASH_PRESETS: [(&str, &[f64]); 5] = [
 /// tool (Shift+W).
 fn profile_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
     ui.label("Profile");
+    if set_by_the_brush(ui, s) {
+        return;
+    }
     ui.vertical(|ui| {
         let current = s.profile.clone().flatten();
         ui.horizontal(|ui| {
@@ -801,6 +834,9 @@ fn profile_graph(ui: &mut Ui, p: &WidthProfile) {
 /// pairs, the phase and Align to corners.
 fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
     ui.label("Dashes");
+    if set_by_the_brush(ui, s) {
+        return;
+    }
     ui.vertical(|ui| {
         let current = s.dash.flatten();
         ui.horizontal(|ui| {
