@@ -6,7 +6,8 @@
 //! (the first chain, as export joins them). Each width point shows two
 //! diamond handles, one on each edge of the stroke, joined across the path:
 //! drag across to change the width (both sides, or only the grabbed one with
-//! Alt), drag along to move the point, click an edge to add a point. Delete
+//! Alt), drag along to move the point (Ctrl: only slide it, whichever way the
+//! drag goes, #525), click an edge to add a point. Delete
 //! removes the focused point, Tab cycles focus, the arrow keys nudge it.
 //! Nothing is committed during a drag: the preview is built from the
 //! dragged profile, and the release is one `SetStyle` (SPEC §11).
@@ -196,11 +197,11 @@ pub(crate) fn axis_of(along: f64, across: f64, end_point: bool) -> Option<Axis> 
 }
 
 /// The hover read-out for a point at `t` with side factors `left`, `right`
-/// of a stroke `width` mm wide: `t 42 % · W 1.20 mm (L 0.60 / R 0.60)`.
+/// of a stroke `width` mm wide: `t 42.0 % · W 1.20 mm (L 0.60 / R 0.60)`.
 pub(crate) fn readout(t: f64, left: f64, right: f64, width: f64) -> String {
     let (l, r) = (left * width / 2.0, right * width / 2.0);
     format!(
-        "t {:.0} % \u{b7} W {:.2} mm (L {l:.2} / R {r:.2})",
+        "t {:.1} % \u{b7} W {:.2} mm (L {l:.2} / R {r:.2})",
         t * 100.0,
         l + r
     )
@@ -575,7 +576,10 @@ impl AppState {
     /// The drag at world point `w`: the preview follows; nothing commits.
     /// `alt` changes only the grabbed side, as the Sides switch's Left and
     /// Right do (#524).
-    pub(crate) fn width_drag_to(&mut self, w: Vec2, alt: bool) {
+    /// `slide` (Ctrl, #525) only moves the point along the path: its width
+    /// and every other point stay, and letting go of Ctrl mid-drag returns
+    /// to the drag's own direction.
+    pub(crate) fn width_drag_to(&mut self, w: Vec2, alt: bool, slide: bool) {
         let per_mm = self.view.camera.pt_per_mm;
         let (Some(d), Some(t)) = (
             self.tools.width.drag.as_ref(),
@@ -590,11 +594,15 @@ impl AppState {
             .get(d.index)
             .and_then(|pt| t.map.at(pt.t))
             .map_or((Vec2::ZERO, Vec2::ZERO), |(p, tan)| (tan, p));
-        let axis = d.axis.or_else(|| {
-            let delta = w - d.press;
-            axis_of(delta.dot(tan) * per_mm, delta.dot(tan.perp()) * per_mm, end)
-        });
-        let next = match axis {
+        let axis = if slide {
+            d.axis
+        } else {
+            d.axis.or_else(|| {
+                let delta = w - d.press;
+                axis_of(delta.dot(tan) * per_mm, delta.dot(tan.perp()) * per_mm, end)
+            })
+        };
+        let next = match if slide { Some(Axis::Along) } else { axis } {
             None => None,
             Some(Axis::Across) => dragged_across(
                 &d.base,
@@ -735,8 +743,8 @@ impl AppState {
         if self.tools.width.drag.is_some() {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
-                let alt = ui.input(|i| i.modifiers.alt);
-                self.width_drag_to(cam.to_world(p, rect), alt);
+                let m = ui.input(|i| i.modifiers);
+                self.width_drag_to(cam.to_world(p, rect), m.alt, m.command);
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.width_release();
@@ -994,11 +1002,11 @@ mod tests {
     fn the_readout_names_position_and_widths() {
         assert_eq!(
             readout(0.42, 1.0, 1.0, 1.2),
-            "t 42 % \u{b7} W 1.20 mm (L 0.60 / R 0.60)"
+            "t 42.0 % \u{b7} W 1.20 mm (L 0.60 / R 0.60)"
         );
         assert_eq!(
             readout(1.0, 0.0, 2.0, 1.0),
-            "t 100 % \u{b7} W 1.00 mm (L 0.00 / R 1.00)"
+            "t 100.0 % \u{b7} W 1.00 mm (L 0.00 / R 1.00)"
         );
     }
 
@@ -1107,7 +1115,7 @@ mod tests {
         let before = c.doc.sketcher.document().clone();
         // Drag it across to 1.5 mm out: factor 3.
         c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 0.5));
-        c.width_drag_to(Vec2::new(10.0, 1.5), false);
+        c.width_drag_to(Vec2::new(10.0, 1.5), false, false);
         assert_eq!(c.doc.sketcher.document(), &before, "nothing committed yet");
         let live = c.tools.width.live.as_ref().unwrap();
         assert_eq!(live.0.points[1].left, 3.0);
@@ -1127,7 +1135,7 @@ mod tests {
         assert!(c.width_click(Vec2::new(10.0, 0.5)));
         c.width_sync();
         c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 0.5));
-        c.width_drag_to(Vec2::new(10.0, 1.0), true);
+        c.width_drag_to(Vec2::new(10.0, 1.0), true, false);
         assert!(c.width_release());
         c.width_sync();
         assert_eq!(
@@ -1136,7 +1144,7 @@ mod tests {
         );
         // Along the path: the point moves, its widths stay.
         c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 1.0));
-        c.width_drag_to(Vec2::new(15.0, 1.0), false);
+        c.width_drag_to(Vec2::new(15.0, 1.0), false, false);
         assert!(c.width_release());
         c.width_sync();
         let got = profile_of(&c, id).unwrap().points[1];
@@ -1145,9 +1153,64 @@ mod tests {
         // A drag that goes nowhere commits nothing.
         let before = c.doc.sketcher.document().clone();
         c.width_begin_drag(1, Side::Left, Vec2::new(15.0, 1.0));
-        c.width_drag_to(Vec2::new(15.0, 1.0), false);
+        c.width_drag_to(Vec2::new(15.0, 1.0), false, false);
         assert!(!c.width_release());
         assert_eq!(c.doc.sketcher.document(), &before);
+    }
+
+    /// #525: with Ctrl a drag only slides its own point, whichever way it
+    /// goes: the point's width and the other points stay.
+    #[test]
+    fn ctrl_slides_one_point_and_nothing_else() {
+        let (mut c, id) = line_tool();
+        assert!(c.width_commit(WidthProfile {
+            points: vec![
+                WidthPoint::even(0.0, 1.0),
+                WidthPoint::even(0.25, 2.0),
+                WidthPoint::even(0.5, 3.0),
+                WidthPoint::even(1.0, 1.0),
+            ],
+            seed: None,
+            alone: false,
+        }));
+        c.width_sync();
+        let before = profile_of(&c, id).unwrap();
+        // Mostly across the path, which without Ctrl would change the width.
+        c.width_begin_drag(1, Side::Left, Vec2::new(5.0, 1.0));
+        c.width_drag_to(Vec2::new(6.0, 4.0), false, true);
+        assert!(c.width_release());
+        c.width_sync();
+        let after = profile_of(&c, id).unwrap();
+        assert!((after.points[1].t - 0.3).abs() < 1e-9, "{after:?}");
+        let mut want = before.clone();
+        want.points[1].t = after.points[1].t;
+        assert_eq!(after, want, "only that point moved");
+        // It stops at its neighbour, and an end point doesn't slide.
+        c.width_begin_drag(1, Side::Left, Vec2::new(6.0, 1.0));
+        c.width_drag_to(Vec2::new(18.0, 1.0), false, true);
+        assert!(c.width_release());
+        c.width_sync();
+        assert!(profile_of(&c, id).unwrap().points[1].t < 0.5);
+        c.width_begin_drag(0, Side::Left, Vec2::new(0.0, 0.5));
+        c.width_drag_to(Vec2::new(3.0, 2.0), false, true);
+        assert!(!c.width_release());
+    }
+
+    /// Letting go of Ctrl in mid-drag goes back to the drag's own direction.
+    #[test]
+    fn releasing_ctrl_mid_drag_returns_to_the_width() {
+        let (mut c, id) = line_tool();
+        assert!(c.width_click(Vec2::new(10.0, 0.5)));
+        c.width_sync();
+        c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 0.5));
+        c.width_drag_to(Vec2::new(12.0, 2.0), false, true);
+        c.width_drag_to(Vec2::new(10.0, 2.0), false, false);
+        assert!(c.width_release());
+        c.width_sync();
+        assert_eq!(
+            profile_of(&c, id).unwrap().points[1],
+            WidthPoint::even(0.5, 4.0)
+        );
     }
 
     /// #524: the Sides switch makes a drag change one side without Alt, and
@@ -1162,7 +1225,7 @@ mod tests {
         assert_eq!(hs.len(), 3);
         assert!(hs.iter().all(|(_, s, _)| *s == Side::Right));
         c.width_begin_drag(1, Side::Right, Vec2::new(10.0, -0.5));
-        c.width_drag_to(Vec2::new(10.0, -1.0), false);
+        c.width_drag_to(Vec2::new(10.0, -1.0), false, false);
         assert!(c.width_release());
         c.width_sync();
         assert_eq!(
@@ -1180,7 +1243,7 @@ mod tests {
         assert!(c.width_click(Vec2::new(10.0, 0.5)));
         c.width_sync();
         c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 0.5));
-        c.width_drag_to(Vec2::new(10.0, 1.5), false);
+        c.width_drag_to(Vec2::new(10.0, 1.5), false, false);
         assert!(c.width_release());
         c.width_sync();
         assert!(c.width_delete_focus());
@@ -1199,7 +1262,7 @@ mod tests {
         assert!(c.width_click(Vec2::new(10.0, 0.5)));
         c.width_sync();
         c.width_begin_drag(1, Side::Left, Vec2::new(10.0, 0.5));
-        c.width_drag_to(Vec2::new(10.0, 1.5), false);
+        c.width_drag_to(Vec2::new(10.0, 1.5), false, false);
         assert!(c.width_release());
         c.width_sync();
         c.tools.width.focus = None;
@@ -1276,7 +1339,7 @@ mod tests {
         assert!(c.width_click(Vec2::new(5.0, 0.5)));
         c.width_sync();
         c.width_begin_drag(1, Side::Left, Vec2::new(5.0, 0.5));
-        c.width_drag_to(Vec2::new(5.0, 1.5), false);
+        c.width_drag_to(Vec2::new(5.0, 1.5), false, false);
         assert!(c.width_release());
         assert_eq!(profile_of(&c, l1), profile_of(&c, l2));
         assert!(profile_of(&c, l1).is_some());
@@ -1348,7 +1411,7 @@ mod tests {
         assert!(c.width_click(Vec2::new(5.0, 0.5)));
         c.width_sync();
         c.width_begin_drag(1, Side::Left, Vec2::new(5.0, 0.5));
-        c.width_drag_to(Vec2::new(5.0, 1.5), false);
+        c.width_drag_to(Vec2::new(5.0, 1.5), false, false);
         assert!(c.width_release());
         let first = profile_of(&c, sides[0]).unwrap();
         for id in sides {
