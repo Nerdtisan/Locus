@@ -125,7 +125,10 @@ fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
     let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
     let h2 = r0 * r0 - a * a;
     // A crossing whose lens is shallower than SNAP is a tangency: one point.
-    if h2 <= 2.0 * SNAP * r0 {
+    // Measured on the smaller circle, whichever comes first: on the larger
+    // one two crossings well apart would merge into a point that may lie
+    // past the end of either piece, and the crossing is lost (#430).
+    if h2 <= 2.0 * SNAP * r0.min(r1) {
         return vec![c0 + u * (r0 * a.signum())];
     }
     let h = h2.sqrt();
@@ -398,4 +401,33 @@ pub(crate) fn merge_carriers(mut edges: Vec<Edge>, same_source: bool) -> Vec<Edg
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod tangency_tests {
+    use super::*;
+
+    /// #430: a long band side (r 57) leaves a nib's end arc (r 2.4) almost
+    /// tangentially. Both orders must find the same two crossings; the first
+    /// circle's radius used to decide, and one order found none.
+    #[test]
+    fn near_tangent_circles_cross_alike_in_either_order() {
+        let (c0, r0) = (Vec2::new(0.0, 0.0), 57.0);
+        let r1 = 2.36;
+        // Internal near-tangency, 10 nm deep.
+        let c1 = Vec2::new(r0 - r1 + 1e-5, 0.0);
+        let mut a = circle_circle(c0, r0, c1, r1);
+        let mut b = circle_circle(c1, r1, c0, r0);
+        assert_eq!(a.len(), 2);
+        assert_eq!(b.len(), 2);
+        for v in [&mut a, &mut b] {
+            v.sort_by(|p, q| p.y.total_cmp(&q.y));
+        }
+        for (p, q) in a.iter().zip(&b) {
+            assert!(p.distance(*q) < 1e-6, "{p:?} {q:?}");
+            assert!((p.distance(c0) - r0).abs() < 1e-9);
+            assert!((p.distance(c1) - r1).abs() < 1e-9);
+        }
+        assert!(a[0].distance(a[1]) > 0.01, "well apart: {a:?}");
+    }
 }

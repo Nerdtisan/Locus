@@ -216,7 +216,7 @@ impl<'a> Profiled<'a> {
     }
 }
 
-fn line(a: Vec2, b: Vec2) -> Option<Edge> {
+pub(crate) fn line(a: Vec2, b: Vec2) -> Option<Edge> {
     (a.distance(b) > 1e-9).then_some(Edge {
         seg: Seg::Line { a, b },
         source: 0,
@@ -224,7 +224,7 @@ fn line(a: Vec2, b: Vec2) -> Option<Edge> {
 }
 
 /// A pie sector (centre, radius, start angle, CCW sweep) as a CCW loop.
-fn sector(c: Vec2, r: f64, a0: f64, sweep: f64) -> Option<Loop> {
+pub(crate) fn sector(c: Vec2, r: f64, a0: f64, sweep: f64) -> Option<Loop> {
     if r <= 1e-7 || sweep <= SMOOTH {
         return None;
     }
@@ -252,7 +252,7 @@ fn sector(c: Vec2, r: f64, a0: f64, sweep: f64) -> Option<Loop> {
 }
 
 /// `c` lowered to oriented lines and arcs within `tol`, tagged `source`.
-fn lower(c: &Cubic, tol: f64, source: u64, out: &mut Vec<Edge>) {
+pub(crate) fn lower(c: &Cubic, tol: f64, source: u64, out: &mut Vec<Edge>) {
     for (p, back) in c.to_pieces_oriented(tol) {
         let seg = match p {
             Piece::Line(l) => Seg::Line { a: l.a, b: l.b },
@@ -293,7 +293,7 @@ fn poly_dist(pl: &[Vec2], p: Vec2) -> f64 {
 /// Fits `f` on [t0, t1] with Hermite cubics, each within `tol` of `f` both
 /// ways (sampled). A span still failing at the depth limit becomes its chord.
 /// Stops with [`StrokeError::Limit`] past `budget` cubics in `out`.
-fn fit(
+pub(crate) fn fit(
     f: &dyn Fn(f64) -> Vec2,
     t0: f64,
     t1: f64,
@@ -357,7 +357,7 @@ fn fit_rec(
 }
 
 /// Turn from tangent `a` into tangent `b`, radians (+ = left).
-fn turn(a: Vec2, b: Vec2) -> f64 {
+pub(crate) fn turn(a: Vec2, b: Vec2) -> f64 {
     a.cross(b).atan2(a.dot(b))
 }
 
@@ -601,7 +601,7 @@ pub(crate) fn map_back(cl: &Cleaned, tol: f64) -> Outline {
 
 /// Polyline parameters of `f` on [t0, t1] within `tol`, start excluded (the
 /// canvas: no fit, no cleanup).
-fn flatten(f: &dyn Fn(f64) -> Vec2, t0: f64, t1: f64, tol: f64, out: &mut Vec<f64>) {
+pub(crate) fn flatten(f: &dyn Fn(f64) -> Vec2, t0: f64, t1: f64, tol: f64, out: &mut Vec<f64>) {
     flat_rec(f, (t0, f(t0)), (t1, f(t1)), tol, 0, out);
 }
 

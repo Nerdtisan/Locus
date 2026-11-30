@@ -10,8 +10,8 @@ use core::f64::consts::PI;
 use locus_geom::Vec2;
 use locus_region::Seg;
 use locus_stroke::{
-    Align, Cap, Chain, Dash, DashAlign, Join, Limits, LineStyle, OutPiece, StrokeLayer, WidthPoint,
-    WidthProfile, bounds, expand, mesh, outline,
+    Align, Brush, BrushKind, BrushUse, Cap, Chain, Dash, DashAlign, Join, Limits, LineStyle,
+    OutPiece, StrokeLayer, Variation, WidthPoint, WidthProfile, bounds, expand, mesh, outline,
 };
 use proptest::prelude::*;
 
@@ -66,8 +66,30 @@ fn style_strategy() -> impl Strategy<Value = LineStyle> {
             (0.0f64..=1.0, 0.0f64..3.0, 0.0f64..3.0),
             2..6,
         )),
+        prop::option::weighted(
+            0.3,
+            (
+                -3.2f64..3.2,
+                prop_oneof![Just(0.0), Just(1.0), 0.0f64..=1.0],
+                0.05f64..8.0,
+            ),
+        ),
     )
-        .prop_map(|((c, j, limit, a), dash, extra, profile)| LineStyle {
+        .prop_map(|((c, j, limit, a), dash, extra, profile, nib)| LineStyle {
+            brush: nib.map(|(angle, roundness, size)| {
+                let mut u = BrushUse::new(1);
+                u.resolved = Some(std::sync::Arc::new(Brush {
+                    name: String::new(),
+                    uid: 0,
+                    kind: BrushKind::Calligraphic {
+                        angle,
+                        roundness,
+                        size,
+                        variation: Variation::Fixed,
+                    },
+                }));
+                u
+            }),
             profile: profile.map(|mut pts| {
                 pts.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let n = pts.len();
@@ -117,6 +139,13 @@ proptest! {
         let out = expand(&chain, width, &style, &Limits::default()).unwrap();
         let a = out.area();
         prop_assert!(a.is_finite() && a >= -1e-6);
+        // A union that loses a loop (ADR 0008) would come out smaller than
+        // the nib resting at one end (#430).
+        if let Some(n) = style.nib()
+            && !chain.closed
+        {
+            prop_assert!(a >= core::f64::consts::PI * n.a * n.b * 0.99 - 1e-3, "{a} {n:?}");
+        }
         for l in &out.loops {
             let k = l.edges.len();
             for i in 0..k {

@@ -5,6 +5,7 @@
 //! without a dependency cycle; `locus-doc` re-exports them.
 
 use crate::StrokeError;
+use crate::brush::BrushUse;
 use crate::dash::Dash;
 use crate::profile::WidthProfile;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,10 @@ pub struct LineStyle {
     /// plain width.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
+    /// The brush it is drawn with (#430, ADR 0019): while it resolves, it
+    /// replaces the width, cap, join, dash and profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brush: Option<BrushUse>,
 }
 
 impl LineStyle {
@@ -85,12 +90,15 @@ impl LineStyle {
 
     /// Does a **Styled** machine layer follow this object's strokes rather
     /// than its centreline (owner decision 2026-11-25)? Only line styles
-    /// count: dashes, extra strokes and width profiles (later brushes).
+    /// count: dashes, extra strokes, width profiles and brushes.
     /// Width, caps, joins and alignment alone don't: a widened plain line
     /// still cuts once along its centreline.
     #[must_use]
     pub fn machine_styled(&self) -> bool {
-        self.dash.is_some() || !self.extra.is_empty() || self.varying().is_some()
+        self.dash.is_some()
+            || !self.extra.is_empty()
+            || self.varying().is_some()
+            || self.brush.is_some()
     }
 
     /// The width profile when it changes the width somewhere (#426): a
@@ -98,6 +106,20 @@ impl LineStyle {
     #[must_use]
     pub fn varying(&self) -> Option<&WidthProfile> {
         self.profile.as_ref().filter(|p| !p.is_uniform())
+    }
+
+    /// The calligraphic nib, when the brush resolves to one (#430).
+    #[must_use]
+    pub fn nib(&self) -> Option<crate::Nib> {
+        self.brush.as_ref()?.nib()
+    }
+
+    /// Is the stroke's shape more than a tube of one width (a width profile
+    /// or a brush)? No export format strokes such a shape: it is written as
+    /// its filled outline.
+    #[must_use]
+    pub fn shaped(&self) -> bool {
+        self.varying().is_some() || self.nib().is_some()
     }
 
     /// Does a curve with this style stroke on its own, never joined into a
@@ -134,6 +156,9 @@ impl LineStyle {
         }
         if let Some(p) = &self.profile {
             p.validate()?;
+        }
+        if let Some(b) = &self.brush {
+            b.validate()?;
         }
         Ok(())
     }
