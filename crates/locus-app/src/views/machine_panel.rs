@@ -165,15 +165,26 @@ fn len_drag(ui: &mut Ui, mm: &mut f64, units: Units) -> egui::Response {
     r
 }
 
+/// The width of a path's true-width band here, in points, or `None`: shown
+/// only while **Stroke width** is on (#532), as on the canvas (#511), and
+/// when it is wide enough to see.
+pub(crate) fn bed_band(p: &MachinePath, scale: f64, widths: bool) -> Option<f32> {
+    let px = p.band * scale;
+    #[allow(clippy::cast_possible_truncation)]
+    (widths && px >= 1.0).then_some(px as f32)
+}
+
 /// The bed at true proportion with the job on it, draggable. `paths` are
 /// the machine paths as placed (bed coordinates), `offset` the placement
-/// they were made with. Returns the offset to commit when a drag ends.
+/// they were made with, `widths` whether Stroke width is on. Returns the
+/// offset to commit when a drag ends.
 fn bed_canvas(
     ui: &mut Ui,
     st: &mut BedView,
     bed: &Bed,
     paths: &[MachinePath],
     offset: Vec2,
+    widths: bool,
     max_h: f32,
 ) -> Option<Vec2> {
     let dark = ui.visuals().dark_mode;
@@ -271,10 +282,18 @@ fn bed_canvas(
     for p in paths.iter().filter(|p| p.shown_at(scale)) {
         let c = crate::views::op_chip::colour(p.kind, dark);
         let pts: Vec<Pos2> = p.points.iter().map(|q| to(*q + shift)).collect();
-        if p.band * scale >= 1.0 {
+        if let Some(band) = bed_band(p, scale, widths) {
             painter.add(egui::Shape::line(
                 pts.clone(),
-                Stroke::new((p.band * scale) as f32, c.gamma_multiply(0.3)),
+                Stroke::new(band, c.gamma_multiply(0.3)),
+            ));
+        }
+        // The halo of a path that follows its styled strokes, as on the
+        // canvas (the legend's note is about both).
+        if p.styled {
+            painter.add(egui::Shape::line(
+                pts.clone(),
+                Stroke::new(5.0, c.gamma_multiply(0.25)),
             ));
         }
         // Faint engrave fill (#455): its spacing reads, fills show through.
@@ -344,7 +363,8 @@ pub fn placement_ui(
     max_h: f32,
 ) -> bool {
     let mut next: Option<Option<Vec2>> = None;
-    if let Some(o) = bed_canvas(ui, st, bed, paths, offset, max_h) {
+    let widths = app.stroke_preview();
+    if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, max_h) {
         next = Some(Some(o));
     }
     let bounds = job_bounds(paths);
@@ -611,6 +631,72 @@ mod tests {
             let d = move_to(job, &bed, Vec2::new(5.0, 7.0));
             let moved = Aabb::from_points(job.min + d, job.max + d);
             assert_eq!(job_xy(moved, &bed), Vec2::new(5.0, 7.0), "{o:?}");
+        }
+    }
+
+    /// Regression (#532): with Stroke width off the pane draws no bands,
+    /// whatever the layer's operation and Stroke styles. Only the canvas
+    /// overlay checked the toggle (#511).
+    #[test]
+    fn the_pane_follows_the_stroke_width_toggle() {
+        use locus_doc::{CutParams, Editor, Geom, LayerProps, Operation, StrokeStyles, Style};
+        for op in [
+            Operation::Draw,
+            Operation::Cut(CutParams {
+                kerf_width: 2.0,
+                ..CutParams::default()
+            }),
+        ] {
+            for styles in [StrokeStyles::Centreline, StrokeStyles::Styled] {
+                let mut ed = Editor::new(locus_doc::Document::new());
+                let layer = locus_doc::Document::default_layer();
+                ed.apply(&Command::SetLayerProps {
+                    id: layer,
+                    props: LayerProps {
+                        operation: Some(op),
+                        stroke_styles: Some(styles),
+                        ..LayerProps::default()
+                    },
+                })
+                .unwrap();
+                let mut add = |geom, style| {
+                    ed.apply(&Command::AddEntity {
+                        layer,
+                        construction: false,
+                        geom,
+                        style,
+                    })
+                    .unwrap()
+                    .entities[0]
+                };
+                let mut pt = |x| {
+                    add(
+                        Geom::Point {
+                            pos: Vec2::new(x, 0.0),
+                        },
+                        Style::default(),
+                    )
+                };
+                let (start, end) = (pt(0.0), pt(200.0));
+                // The owner's line: 3 mm wide with an extra stroke.
+                let mut style = Style {
+                    width: 3.0,
+                    ..Style::default()
+                };
+                style.line.extra = vec![locus_doc::StrokeLayer {
+                    offset: 9.0,
+                    ..locus_doc::StrokeLayer::default()
+                }];
+                add(Geom::Line { start, end }, style);
+                let model = crate::views::canvas::preview_model(ed.document(), None);
+                let ps = crate::views::canvas::machine_paths(&model);
+                assert!(ps.iter().any(|p| p.band > 1.0), "{op:?} {styles:?}");
+                assert!(
+                    ps.iter().all(|p| bed_band(p, 4.0, false).is_none()),
+                    "{op:?} {styles:?}: no band with the toggle off"
+                );
+                assert!(ps.iter().any(|p| bed_band(p, 4.0, true).is_some()));
+            }
         }
     }
 
