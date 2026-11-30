@@ -234,6 +234,13 @@ pub struct ExportLayer {
     /// Engrave layers: regions whose gradient is hatched (#436), until the
     /// operation uses them.
     pub gradient_areas: Vec<crate::gradient_hatch::GradientArea>,
+    /// Engrave layers: the areas other layers knock out of its fill (#459),
+    /// each an outline and its holes, until the operation uses them.
+    pub knockouts: Vec<Vec<locus_region::Loop>>,
+    /// The layer's blend mode and opacity (#459), on Draw layers; machine
+    /// layers stay Normal and opaque (their software reads paths).
+    pub blend: locus_doc::BlendMode,
+    pub opacity: f64,
 }
 
 impl ExportLayer {
@@ -252,7 +259,16 @@ impl ExportLayer {
             stroke_styles: StrokeStyles::default(),
             edges: Vec::new(),
             gradient_areas: Vec::new(),
+            knockouts: Vec::new(),
+            blend: locus_doc::BlendMode::Normal,
+            opacity: 1.0,
         }
+    }
+
+    /// Is the layer drawn as a group of its own, blended or see-through?
+    #[must_use]
+    pub fn blended(&self) -> bool {
+        !self.blend.is_normal() || self.opacity < 1.0
     }
 
     /// Does this layer write each object's own style? Only Draw does; the
@@ -699,6 +715,10 @@ pub fn collect(doc: &Document) -> ExportModel {
         .map(|(id, l)| {
             let mut el = ExportLayer::new(*id, l.name.clone(), l.colour, l.operation);
             el.stroke_styles = l.stroke_styles;
+            if el.uses_object_style() {
+                el.blend = l.blend;
+                el.opacity = l.opacity.clamp(0.0, 1.0);
+            }
             (el, Vec::new())
         })
         .collect();
@@ -1131,24 +1151,40 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
 /// A gradient that asks for hatch on machines (#436) also gets its lines: on
 /// the fill of a Draw layer, or as an area of an Engrave layer.
 fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> {
-    if doc.region_fills().is_empty() {
+    let engraved = |l: &ExportLayer| {
+        matches!(l.operation, Operation::Engrave(_))
+            && doc
+                .layer(l.id)
+                .is_some_and(|d| !d.regions.knockout_by.is_empty())
+    };
+    if doc.region_fills().is_empty() && !layers.iter().any(engraved) {
         return Vec::new();
     }
     let regions = locus_doc::regions::regions(doc);
+    // Engrave layers' own fill leaves out what knocks it out (#459).
+    for l in layers.iter_mut().filter(|l| engraved(l)) {
+        l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, &regions)
+            .into_iter()
+            .map(|r| crate::gradient_hatch::area_of(r).loops)
+            .collect();
+    }
     let mut fills = locus_doc::region_fill::resolve(doc, &regions);
-    // Letters over the shapes they lie on (#538); otherwise by key, as
-    // always, so files stay the same.
-    let (letters, shapes): (Vec<usize>, Vec<usize>) =
-        (0..regions.len()).partition(|i| locus_doc::text_regions::is_text(doc, &regions[*i]));
-    shapes
+    let mut knocked = locus_doc::layer_links::knocked_out(doc, &regions, &fills);
+    // As the canvas paints them: by layer, and letters over the shapes they
+    // lie on (#538).
+    locus_doc::regions::paint_order(doc, &regions)
         .into_iter()
-        .chain(letters)
         .filter_map(|i| {
             let r = &regions[i];
             let fill = fills[i].take()?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, r)?;
             let l = layers.iter_mut().find(|l| l.id == layer)?;
+            // What knockouts leave of it (#459); its frame stays the whole
+            // region's.
+            let area = knocked[i]
+                .take()
+                .unwrap_or_else(|| crate::gradient_hatch::area_of(r));
             let hatch = fill
                 .gradient
                 .as_deref()
@@ -1160,12 +1196,17 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
                 })
                 .and_then(|g| {
                     let f = locus_doc::gradient::region_frame(r, g)?;
-                    Some(crate::gradient_hatch::hatch(r, g, &f, fill.opacity))
+                    Some(crate::gradient_hatch::hatch(
+                        area.clone(),
+                        g,
+                        &f,
+                        fill.opacity,
+                    ))
                 });
             if matches!(l.operation, Operation::Engrave(_)) {
                 if let Some(hatch) = hatch {
                     l.gradient_areas.push(crate::gradient_hatch::GradientArea {
-                        loops: crate::gradient_hatch::area_of(r).loops,
+                        loops: area.loops,
                         hatch,
                     });
                 }
@@ -1174,8 +1215,10 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
             if !l.uses_object_style() {
                 return None;
             }
-            let mut paths: Vec<ExportPath> = loop_path(&r.outer).into_iter().collect();
-            paths.extend(r.holes.iter().filter_map(loop_path));
+            let paths: Vec<ExportPath> = area.loops.iter().filter_map(loop_path).collect();
+            if paths.is_empty() {
+                return None; // all knocked out
+            }
             let gradient = fill
                 .gradient
                 .as_deref()

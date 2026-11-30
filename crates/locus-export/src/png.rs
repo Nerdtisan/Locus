@@ -169,19 +169,19 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
     };
     // Fills first (#451): every region fill under every stroke, even-odd so
     // the holes stay open.
-    for f in &model.fills {
+    let draw_fill = |pixmap: &mut Pixmap, f: &crate::pipeline::ExportFill| {
         let mut pb = PathBuilder::new();
         for p in &f.paths {
             push(&mut pb, p, &map, k, &to32);
         }
         let Some(skpath) = pb.finish() else {
-            continue;
+            return;
         };
         // A gradient (#436): each pixel inside the region in the colour the
         // canvas would give it there.
         if let Some((g, frame)) = &f.gradient {
             let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
-                continue;
+                return;
             };
             mask.fill_path(&skpath, FillRule::EvenOdd, true, Transform::identity());
             let (w, mdata) = (pixmap.width() as usize, mask.data().to_vec());
@@ -216,7 +216,7 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
                     pixels[i] = p;
                 }
             }
-            continue;
+            return;
         }
         let alpha = (f.opacity.clamp(0.0, 1.0) * 255.0).round();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -232,8 +232,8 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
             Transform::identity(),
             None,
         );
-    }
-    for layer in &model.layers {
+    };
+    let draw_strokes = |pixmap: &mut Pixmap, layer: &crate::pipeline::ExportLayer| {
         for path in &layer.paths {
             // An inside/outside stroke is filled as its outline (#428).
             if let Some(loops) = layer.outline(path) {
@@ -298,10 +298,71 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
             };
             pixmap.stroke_path(&skpath, &paint, &stroke, Transform::identity(), None);
         }
+    };
+    // A blended layer (#459) is drawn on its own and combined as a whole;
+    // its fills and its strokes are a group each, as fills stay under every
+    // stroke.
+    let combine = |pixmap: &mut Pixmap,
+                   l: &crate::pipeline::ExportLayer,
+                   draw: &dyn Fn(&mut Pixmap)|
+     -> Result<(), ExportError> {
+        if !l.blended() {
+            draw(pixmap);
+            return Ok(());
+        }
+        let mut group = Pixmap::new(pw, ph)
+            .ok_or_else(|| ExportError::Failed("Could not allocate the image.".to_owned()))?;
+        draw(&mut group);
+        pixmap.draw_pixmap(
+            0,
+            0,
+            group.as_ref(),
+            &tiny_skia::PixmapPaint {
+                opacity: to32(l.opacity),
+                blend_mode: skia_mode(l.blend),
+                quality: tiny_skia::FilterQuality::Nearest,
+            },
+            Transform::identity(),
+            None,
+        );
+        Ok(())
+    };
+    let mut rest = &model.fills[..];
+    while let Some(first) = rest.first() {
+        let n = rest.iter().take_while(|f| f.layer == first.layer).count();
+        let (mine, after) = rest.split_at(n);
+        rest = after;
+        let draw = |p: &mut Pixmap| mine.iter().for_each(|f| draw_fill(p, f));
+        match model.layers.iter().find(|l| l.id == first.layer) {
+            Some(l) => combine(&mut pixmap, l, &draw)?,
+            None => draw(&mut pixmap),
+        }
+    }
+    for layer in &model.layers {
+        combine(&mut pixmap, layer, &|p| draw_strokes(p, layer))?;
     }
     pixmap
         .encode_png()
         .map_err(|e| ExportError::Failed(format!("Could not encode the PNG: {e}")))
+}
+
+fn skia_mode(m: locus_doc::BlendMode) -> tiny_skia::BlendMode {
+    use locus_doc::BlendMode as M;
+    use tiny_skia::BlendMode as S;
+    match m {
+        M::Normal => S::SourceOver,
+        M::Multiply => S::Multiply,
+        M::Screen => S::Screen,
+        M::Overlay => S::Overlay,
+        M::Darken => S::Darken,
+        M::Lighten => S::Lighten,
+        M::Difference => S::Difference,
+        M::Exclusion => S::Exclusion,
+        M::Hue => S::Hue,
+        M::Saturation => S::Saturation,
+        M::Color => S::Color,
+        M::Luminosity => S::Luminosity,
+    }
 }
 
 /// One export path as a tiny-skia path in pixels; `None` if empty.

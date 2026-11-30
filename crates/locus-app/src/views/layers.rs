@@ -296,6 +296,19 @@ impl LayersView {
                             ));
                         }
                     }
+                    if !plan.linked_from.is_empty() {
+                        // It cuts them or knocks out their fills (#459).
+                        let doc = app.document();
+                        let names: Vec<&str> = plan
+                            .linked_from
+                            .iter()
+                            .filter_map(|l| doc.layer(*l).map(|l| l.name.as_str()))
+                            .collect();
+                        ui.label(format!(
+                            "It no longer cuts or knocks out: {}.",
+                            names.join(", ")
+                        ));
+                    }
                     if !plan.blocked_by.is_empty() {
                         ui.colored_label(
                             ui.visuals().error_fg_color,

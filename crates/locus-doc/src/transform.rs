@@ -458,7 +458,12 @@ fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Pl
             let Some(g) = fill.gradient.as_deref().filter(|g| g.rotate_with_shape) else {
                 continue;
             };
-            if key.bounds.iter().all(|e| all.contains(&EntityId::new(*e))) {
+            // (A key may name its layer too, #459.)
+            let curves = key.bounds.iter().map(|e| EntityId::new(*e));
+            if curves
+                .filter(|e| doc.entity(*e).is_some())
+                .all(|e| all.contains(&e))
+            {
                 let mut next = fill.clone();
                 next.gradient = Some(Box::new(crate::gradient::Gradient {
                     frame_angle: crate::image::wrap_angle(g.frame_angle + angle),

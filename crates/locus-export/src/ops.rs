@@ -331,6 +331,15 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
         layer.edges = closed;
     }
     let areas = std::mem::take(&mut layer.gradient_areas);
+    // Knocked-out areas (#459) are left out like gradient ones, and hatched
+    // with nothing; a gradient's own hatch leaves them out already.
+    let masks: Vec<GradientArea> = std::mem::take(&mut layer.knockouts)
+        .into_iter()
+        .map(|loops| GradientArea {
+            loops,
+            hatch: Vec::new(),
+        })
+        .collect();
     if loops.is_empty() {
         return;
     }
@@ -357,11 +366,11 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
                     a + core::f64::consts::FRAC_PI_2,
                 ));
             }
-            layer.paths.extend(outside(lines, &areas));
+            layer.paths.extend(outside(outside(lines, &areas), &masks));
         }
         EngraveMode::OffsetFill => {
             let mut area = shape.area();
-            for a in &areas {
+            for a in areas.iter().chain(&masks) {
                 let mut loops = a.loops.iter();
                 let one = |l: &Loop| Area {
                     loops: vec![if l.area() >= 0.0 {

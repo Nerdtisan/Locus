@@ -233,6 +233,114 @@ impl AppState {
         }
     }
 
+    /// A Draw layer's blend mode and opacity (#459, design §8). Each change
+    /// is one command.
+    fn layer_blend_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: locus_doc::LayerId,
+        l: &locus_doc::document::Layer,
+    ) {
+        use crate::views::canvas::dialog::row;
+        if !matches!(l.operation, locus_doc::Operation::Draw) {
+            return;
+        }
+        let mut blend = l.blend;
+        row(ui, "Blending", |ui| {
+            egui::ComboBox::from_id_salt(("layer-blend", id))
+                .selected_text(blend.name())
+                .show_ui(ui, |ui| {
+                    for m in locus_doc::BlendMode::ALL {
+                        ui.selectable_value(&mut blend, m, m.name());
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "How the layer combines with those under it. Visual only: machines ignore it",
+                )
+        });
+        // Held while it is dragged or typed: one undo step.
+        let key = egui::Id::new(("layer-opacity", id));
+        let held: Option<f64> = ui.data(|d| d.get_temp(key));
+        let mut pct = held.unwrap_or(l.opacity * 100.0);
+        let r = row(ui, "Opacity", |ui| {
+            ui.add(
+                egui::DragValue::new(&mut pct)
+                    .range(0.0..=100.0)
+                    .suffix(" %"),
+            )
+        });
+        let opacity = if r.dragged() || r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(key, pct));
+            l.opacity
+        } else {
+            ui.data_mut(|d| d.remove::<f64>(key));
+            (pct / 100.0).clamp(0.0, 1.0)
+        };
+        if blend != l.blend || (opacity - l.opacity).abs() > 1e-9 {
+            self.apply_reporting(&Command::SetLayerBlend { id, blend, opacity });
+        }
+    }
+
+    /// The layers that cut this one's regions and knock out its fills, and
+    /// the document's All layers interact (#459, design §8).
+    fn layer_region_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: locus_doc::LayerId,
+        l: &locus_doc::document::Layer,
+    ) {
+        use crate::views::canvas::dialog::row;
+        let doc = self.doc.sketcher.document();
+        let others: Vec<(locus_doc::LayerId, String)> = doc
+            .layer_order()
+            .into_iter()
+            .filter(|o| *o != id)
+            .filter_map(|o| doc.layer(o).map(|x| (o, x.name.clone())))
+            .collect();
+        if others.is_empty() || matches!(l.operation, locus_doc::Operation::Reference) {
+            return;
+        }
+        let interact = doc.layers_interact();
+        let mut all = interact;
+        row(ui, "Regions", |ui| {
+            crate::theme::checkbox(ui, &mut all, "All layers interact").on_hover_text(
+                "For the whole document: every layer's shapes divide every other layer's regions",
+            )
+        });
+        let mut links = l.regions.clone();
+        layer_list(
+            ui,
+            ("Cut by", id),
+            "These layers' shapes divide this layer's regions",
+            !interact,
+            &others,
+            &mut links.cut_by,
+        );
+        layer_list(
+            ui,
+            ("Knock out by", id),
+            "These layers' closed shapes are taken out of this layer's fills and engraving",
+            true,
+            &others,
+            &mut links.knockout_by,
+        );
+        if interact {
+            ui.weak("All layers interact, so Cut by isn't used.");
+        }
+        if matches!(l.operation, locus_doc::Operation::Engrave(_)) && !links.knockout_by.is_empty()
+        {
+            ui.weak("The engraving changes: see Machine preview.");
+        }
+        if all != interact {
+            self.apply_reporting(&Command::SetLayersInteract { on: all });
+        }
+        let links = links.sorted();
+        if links != l.regions {
+            self.apply_reporting(&Command::SetLayerRegions { id, links });
+        }
+    }
+
     /// A layer picked in the Browser (design §2.1): name, operation,
     /// export and order. Export is one undoable command (SPEC §11); the
     /// operation's parameters are edited from the layer's row menu.
@@ -306,6 +414,8 @@ impl AppState {
                 });
             }
         }
+        self.layer_blend_rows(ui, id, &l);
+        self.layer_region_rows(ui, id, &l);
         row(ui, "Order", |ui| {
             ui.monospace((l.export_order + 1).to_string())
         });
@@ -856,6 +966,43 @@ impl AppState {
             Err(_) => modify,
         }
     }
+}
+
+/// A drop-down of layers to tick (#459).
+fn layer_list(
+    ui: &mut egui::Ui,
+    id: (&'static str, locus_doc::LayerId),
+    tip: &str,
+    on: bool,
+    others: &[(locus_doc::LayerId, String)],
+    picked: &mut Vec<locus_doc::LayerId>,
+) {
+    use crate::views::canvas::dialog::{count, row};
+    row(ui, id.0, |ui| {
+        ui.add_enabled_ui(on, |ui| {
+            let text = match picked.len() {
+                0 => "None".to_owned(),
+                n => count(n, "layer", "layers"),
+            };
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(text)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    for (o, name) in others {
+                        let mut ticked = picked.contains(o);
+                        if crate::theme::checkbox(ui, &mut ticked, name).changed() {
+                            picked.retain(|x| x != o);
+                            if ticked {
+                                picked.push(*o);
+                            }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(tip)
+        })
+        .inner
+    });
 }
 
 /// An entity kind's name, as the Inspector header shows it.

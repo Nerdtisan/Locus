@@ -141,6 +141,9 @@ impl From<LayerV2> for Layer {
             locked: l.locked,
             export_enabled: l.export_enabled,
             stroke_styles: Default::default(),
+            blend: Default::default(),
+            opacity: 1.0,
+            regions: Default::default(),
         }
     }
 }
@@ -1933,6 +1936,8 @@ fn into_document(
         region_fills: f.region_fills.into_iter().collect(),
         recipe_order: f.recipe_order,
         brushes: f.brushes,
+        // Stored from the next format version on (#459).
+        layers_interact: false,
     };
     if migrate_fills {
         crate::region_fill::migrate_object_fills(&mut doc);
@@ -2032,6 +2037,11 @@ pub(crate) fn validate(doc: &Document) -> Result<(), FileError> {
     }
     if doc.layers.is_empty() {
         return Err(FileError::Invalid("document has no layers".to_owned()));
+    }
+    for (id, l) in &doc.layers {
+        // A layer's links and opacity (#459).
+        crate::layer_links::check_opacity(l.opacity)?;
+        l.regions.check(doc, *id)?;
     }
     for l in doc.layers.values() {
         l.operation.validate()?;
@@ -2284,6 +2294,9 @@ mod tests {
                     locked: false,
                     export_enabled: true,
                     stroke_styles: Default::default(),
+                    blend: Default::default(),
+                    opacity: 1.0,
+                    regions: Default::default(),
                 },
             );
         }
