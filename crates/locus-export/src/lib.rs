@@ -14,6 +14,8 @@ pub mod dxf;
 pub mod exporter;
 pub mod fix;
 pub mod gradient;
+pub mod gradient_expand;
+pub mod gradient_hatch;
 pub mod layers;
 pub mod ops;
 pub mod order;

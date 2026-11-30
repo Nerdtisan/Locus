@@ -98,7 +98,7 @@ impl AppState {
             } else {
                 // Regions alone (#370): their fill.
                 ui.separator();
-                self.region_style_ui(ui, settings.display.fills);
+                self.region_style_ui(ui, settings);
             }
             self.tools.text_edit = None;
             return;

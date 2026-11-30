@@ -8,6 +8,7 @@
 //! Offsets use the Locus-owned engine in `locus-region` (ADR 0010), so arcs
 //! come out as arcs.
 
+use crate::gradient_hatch::GradientArea;
 use crate::pipeline::{ExportLayer, ExportModel, ExportPath, PathSeg, Shape};
 use core::f64::consts::TAU;
 use locus_doc::{Compensation, EngraveMode, EngraveParams, EntityId, Operation, Overlap};
@@ -329,8 +330,16 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
         layer.paths = open;
         layer.edges = closed;
     }
+    let areas = std::mem::take(&mut layer.gradient_areas);
     if loops.is_empty() {
         return;
+    }
+    // A region with a gradient hatch takes it instead of the layer's own
+    // fill (#436). Line mode fills nothing.
+    if p.mode != EngraveMode::Line {
+        layer
+            .paths
+            .extend(areas.iter().flat_map(|a| a.hatch.iter().cloned()));
     }
     let shape = Fillable {
         area: Area { loops },
@@ -348,9 +357,29 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
                     a + core::f64::consts::FRAC_PI_2,
                 ));
             }
-            layer.paths.extend(lines);
+            layer.paths.extend(outside(lines, &areas));
         }
-        EngraveMode::OffsetFill => layer.paths.extend(rings(&shape.area(), p.hatch_spacing)),
+        EngraveMode::OffsetFill => {
+            let mut area = shape.area();
+            for a in &areas {
+                let mut loops = a.loops.iter();
+                let one = |l: &Loop| Area {
+                    loops: vec![if l.area() >= 0.0 {
+                        l.clone()
+                    } else {
+                        l.reversed()
+                    }],
+                };
+                let Some(mut cut) = loops.next().map(one) else {
+                    continue;
+                };
+                for hole in loops {
+                    cut = locus_region::boolean(&cut, &one(hole), locus_region::BoolOp::Subtract);
+                }
+                area = locus_region::boolean(&area, &cut, locus_region::BoolOp::Subtract);
+            }
+            layer.paths.extend(rings(&area, p.hatch_spacing));
+        }
     }
 }
 
@@ -421,7 +450,7 @@ fn rings(area: &Area, spacing: f64) -> Vec<ExportPath> {
 pub const MAX_HATCH_LINES: usize = 200_000;
 
 /// Where segment `l` crosses region piece `s`.
-fn crossings(l: &Line, s: &Seg) -> Vec<Vec2> {
+pub(crate) fn crossings(l: &Line, s: &Seg) -> Vec<Vec2> {
     match *s {
         Seg::Line { a, b } => l.intersect_line(&Line::new(a, b)).into_iter().collect(),
         Seg::Arc {
@@ -440,6 +469,65 @@ fn crossings(l: &Line, s: &Seg) -> Vec<Vec2> {
             l.intersect_arc(&arc)
         }
     }
+}
+
+/// Hatch lines `spacing` apart at `angle` (radians) inside `area`, even-odd,
+/// on the document's grid (gradient hatch, #436).
+pub(crate) fn scan_even_odd(area: Area, spacing: f64, angle: f64) -> Vec<ExportPath> {
+    let shape = Fillable {
+        area,
+        overlap: Overlap::EvenOdd,
+    };
+    scan(&shape, spacing, angle)
+}
+
+/// The parts of hatch lines `paths` outside every gradient area (#436).
+fn outside(paths: Vec<ExportPath>, areas: &[GradientArea]) -> Vec<ExportPath> {
+    if areas.is_empty() {
+        return paths;
+    }
+    let inside = |q: Vec2| {
+        areas
+            .iter()
+            .any(|a| a.loops.iter().filter(|l| l.winding(q) != 0).count() % 2 == 1)
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        let Some(Shape::Line(l)) = p.segs.first().map(|s| s.shape) else {
+            out.push(p);
+            continue;
+        };
+        let len = l.a.distance(l.b);
+        let mut cuts: Vec<f64> = areas
+            .iter()
+            .flat_map(|a| &a.loops)
+            .flat_map(|lp| &lp.edges)
+            .flat_map(|e| crossings(&l, &e.seg))
+            .map(|q| q.distance(l.a) / len)
+            .chain([0.0, 1.0])
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        let mut kept: Vec<(f64, f64)> = Vec::new();
+        for w in cuts.windows(2) {
+            let (t0, t1) = (w[0], w[1]);
+            if (t1 - t0) * len <= EXPORT_TOL || inside(l.a.lerp(l.b, (t0 + t1) / 2.0)) {
+                continue;
+            }
+            match kept.last_mut() {
+                Some(last) if (last.1 - t0).abs() * len <= EXPORT_TOL => last.1 = t1,
+                _ => kept.push((t0, t1)),
+            }
+        }
+        if p.segs[0].reversed {
+            kept.reverse();
+        }
+        for (t0, t1) in kept {
+            let mut piece = p.clone();
+            piece.segs[0].shape = Shape::Line(Line::new(l.a.lerp(l.b, t0), l.a.lerp(l.b, t1)));
+            out.push(piece);
+        }
+    }
+    out
 }
 
 fn scan(shape: &Fillable, spacing: f64, angle: f64) -> Vec<ExportPath> {
