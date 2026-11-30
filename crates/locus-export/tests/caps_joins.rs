@@ -347,6 +347,122 @@ fn a_styled_cut_layer_cuts_a_profiles_outline() {
     assert!(bb.min.x < -0.5 && bb.max.y > 10.5, "{bb:?}");
 }
 
+/// A 40 mm S-shaped Bézier, 2 mm wide, on a new layer.
+fn s_bezier(op: Operation) -> (Editor, LayerId, locus_doc::EntityId) {
+    let mut ed = Editor::new(Document::new());
+    let layer = ed
+        .apply(&Command::AddLayer {
+            name: "L".to_owned(),
+            colour: [255, 0, 0],
+            operation: op,
+        })
+        .unwrap()
+        .layers[0];
+    let mut add = |geom, style: Style| {
+        ed.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            style,
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let p = [(0.0, 0.0), (20.0, 30.0), (20.0, -30.0), (40.0, 0.0)].map(|(x, y)| {
+        add(
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+            Style::default(),
+        )
+    });
+    let id = add(
+        Geom::Bezier {
+            start: p[0],
+            start_ctrl: p[1],
+            end_ctrl: p[2],
+            end: p[3],
+        },
+        Style {
+            width: 2.0,
+            ..Style::default()
+        },
+    );
+    (ed, layer, id)
+}
+
+#[test]
+fn a_profile_beside_extra_strokes_still_cuts_its_outline() {
+    // #526: the owner's Béziers have a profile and an extra stroke. On a
+    // Styled layer every preset was lost: only centrelines were cut.
+    let side = || {
+        extra(vec![locus_doc::StrokeLayer {
+            offset: 5.0,
+            ..locus_doc::StrokeLayer::default()
+        }])
+    };
+    for preset in locus_doc::ProfilePreset::ALL {
+        if preset == locus_doc::ProfilePreset::Uniform {
+            continue;
+        }
+        let paths = |with_extra: bool| {
+            let (mut ed, layer, id) = s_bezier(Operation::Cut(Default::default()));
+            set(
+                &mut ed,
+                &[id],
+                StylePatch {
+                    profile: Some(Some(preset.profile(3))),
+                    ..StylePatch::default()
+                },
+            );
+            if with_extra {
+                set(&mut ed, &[id], side());
+            }
+            ed.apply(&Command::SetLayerProps {
+                id: layer,
+                props: LayerProps {
+                    stroke_styles: Some(StrokeStyles::Styled),
+                    ..LayerProps::default()
+                },
+            })
+            .unwrap();
+            let lb = locus_export::profile::find("lightburn", &[]).unwrap();
+            prepare_for(ed.document(), false, Some(&lb)).model.layers[0]
+                .paths
+                .clone()
+        };
+        let (alone, both) = (paths(false), paths(true));
+        assert!(alone.iter().all(|p| p.closed), "{preset:?}");
+        assert_eq!(
+            both.iter().filter(|p| p.closed).count(),
+            alone.len(),
+            "{preset:?}: the outline is cut beside the extra stroke"
+        );
+        assert!(both.iter().any(|p| !p.closed), "{preset:?}: the extra too");
+    }
+}
+
+#[test]
+fn a_profiled_stroke_is_written_once_beside_its_extras() {
+    // #526: the object's own outline holds no extra strokes; they are paths
+    // of their own, in their own colour.
+    let (mut ed, _, id) = s_bezier(Operation::Draw);
+    set(&mut ed, &[id], taper());
+    let model = prepare(ed.document(), false).model;
+    let own = model.layers[0].outline(&model.layers[0].paths[0]).unwrap();
+    set(
+        &mut ed,
+        &[id],
+        extra(vec![locus_doc::StrokeLayer {
+            offset: 5.0,
+            ..locus_doc::StrokeLayer::default()
+        }]),
+    );
+    let model = prepare(ed.document(), false).model;
+    let with = model.layers[0].outline(&model.layers[0].paths[0]).unwrap();
+    assert_eq!(own.len(), with.len());
+}
+
 #[test]
 fn a_this_curve_profile_exports_each_side_as_its_own_outline() {
     // #527: connected lines with one profile are one stroke, one chained

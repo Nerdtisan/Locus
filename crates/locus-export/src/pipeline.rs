@@ -378,7 +378,10 @@ impl ExportLayer {
         if !self.uses_object_style() {
             return None;
         }
-        let p = self.paint(path);
+        let mut p = self.paint(path);
+        // The extra strokes are paths of their own
+        // ([`Self::with_extra_strokes`]): this is the object's own stroke.
+        p.line.extra.clear();
         if p.line.varying().is_some() {
             return outline_curves(path, p.width, &p.line);
         }
@@ -775,10 +778,8 @@ pub fn apply_stroke_styles(model: &mut ExportModel) {
             // #427); otherwise the stroke's outline.
             let styled = if !st.line.extra.is_empty() {
                 styled_strokes(&p, &st)
-            } else if st.line.dash.is_some() {
-                dash_runs(&p, &st.line)
             } else {
-                outline_paths(&p, st.width, &st.line)
+                own_stroke(&p, st.width, &st.line)
             };
             match styled {
                 Some(paths) if !paths.is_empty() => out.extend(paths),
@@ -786,6 +787,17 @@ pub fn apply_stroke_styles(model: &mut ExportModel) {
             }
         }
         layer.paths = out;
+    }
+}
+
+/// One stroke of a Styled machine layer: a width profile's outline (its
+/// dashes included, each with its part of the profile), one open path per
+/// dash, or the outline of a plain stroke.
+fn own_stroke(path: &ExportPath, width: f64, line: &LineStyle) -> Option<Vec<ExportPath>> {
+    if line.dash.is_some() && line.varying().is_none() {
+        dash_runs(path, line)
+    } else {
+        outline_paths(path, width, line)
     }
 }
 
@@ -807,8 +819,10 @@ fn dash_runs(path: &ExportPath, line: &LineStyle) -> Option<Vec<ExportPath>> {
     )
 }
 
-/// Every stroke of `path` (its own and the extras, #429) as centreline
-/// paths for a machine: each at its offset, dashes split.
+/// Every stroke of `path` (its own and the extras, #429) as paths for a
+/// machine: each stroke's centreline at its offset, dashes split. An own
+/// stroke with a width profile follows its outline instead, as it does
+/// without extras (#526: the profile must not be lost beside them).
 fn styled_strokes(path: &ExportPath, st: &Style) -> Option<Vec<ExportPath>> {
     let entity = path.segs.first()?.entity;
     let strokes = locus_stroke::layer_strokes(
@@ -826,7 +840,12 @@ fn styled_strokes(path: &ExportPath, st: &Style) -> Option<Vec<ExportPath>> {
                 closed: c.closed,
                 paint: None,
             };
-            match dash_runs(&p, &ls.line) {
+            let runs = if ls.line.varying().is_some() {
+                own_stroke(&p, ls.width, &ls.line)
+            } else {
+                dash_runs(&p, &ls.line)
+            };
+            match runs {
                 Some(ds) => out.extend(ds),
                 None => out.push(p),
             }

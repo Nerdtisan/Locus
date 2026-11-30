@@ -72,6 +72,29 @@ impl AppState {
             .collect()
     }
 
+    /// What Expand to geometry expands: the selected stroked curves, each
+    /// with the rest of its stroke when a width profile runs along the whole
+    /// chain (a part of it would expand to another shape than is drawn,
+    /// #526), in document order, as the canvas and export chain them.
+    pub fn expand_targets(&self) -> Vec<EntityId> {
+        let doc = self.doc.sketcher.document();
+        let mut out: std::collections::BTreeSet<EntityId> =
+            self.selected_stroked_curves().into_iter().collect();
+        for id in out.clone() {
+            let Some(e) = doc.entity(id) else {
+                continue;
+            };
+            if e.construction || e.style.line.varying().is_none() || e.style.line.strokes_alone() {
+                continue;
+            }
+            out.extend(crate::chain::chain(doc, id).into_iter().filter(|m| {
+                doc.entity(*m)
+                    .is_some_and(|o| o.layer == e.layer && o.style == e.style)
+            }));
+        }
+        out.into_iter().collect()
+    }
+
     /// Whether a modifier object's output was made from older source
     /// geometry (its plugin is missing or failed).
     pub fn plugin_object_stale(&self, rid: RecipeId) -> bool {
