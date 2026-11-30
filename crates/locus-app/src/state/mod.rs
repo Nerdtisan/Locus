@@ -423,7 +423,7 @@ impl AppState {
                 ok
             }
             Err(locus_doc::modify::ModifyError::Blocked(cs)) => {
-                let cs_len = cs.len();
+                let n = cs.len();
                 let names: Vec<String> = cs
                     .iter()
                     .filter_map(|c| doc.constraint(*c))
@@ -439,10 +439,27 @@ impl AppState {
                     entities: sel,
                     redundant: false,
                     as_driven: None,
-                    message: Some(format!(
-                        "The {} constraint(s) highlighted hold the selection, so it was not moved.",
-                        cs_len
-                    )),
+                    message: Some(if n == 1 {
+                        "The highlighted constraint holds the selection, so it was not moved."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "The {n} highlighted constraints hold the selection, so it was not \
+                             moved."
+                        )
+                    }),
+                });
+                false
+            }
+            // Not a constraint: say what it is (#537).
+            Err(locus_doc::modify::ModifyError::Refused(why)) => {
+                self.doc.notice = Some(why.clone());
+                self.doc.refusal = Some(Refusal {
+                    constraints: Vec::new(),
+                    entities: sel,
+                    redundant: false,
+                    as_driven: None,
+                    message: Some(why),
                 });
                 false
             }

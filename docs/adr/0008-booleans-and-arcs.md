@@ -137,3 +137,4 @@ Not measured: timings inside a browser (wasm32 timings were within 1.5× of nati
 - Bézier (§4 v1 "limited constraints") is not covered. When it lands, its segments need intersection support in the arrangement, or flattening with a recorded deviation. Revisit then.
 - §6.3, §12 and §0 now point here.
 - The spike stays in `spikes/booleans/` until #121 / #123 absorb its tests, then it is removed and kept at a git tag, like the solver spike.
+- **Near-tangent operands (2026-12-01, #430, #556):** the stroke fuzz test showed one boolean in 240 losing a whole loop on calligraphic nib bands. The arrangement now keeps two crossings apart unless they coincide within SNAP, cuts an edge at every vertex that lies on it, treats a line and a flat arc between the same vertices as one edge, and welds result loops (the canonical-vertex rule above). What classification still gets wrong, `reconnect` closes by the shortest change, so a wrong probe can cost a sliver but not a loop.

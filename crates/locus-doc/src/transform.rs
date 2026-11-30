@@ -7,7 +7,13 @@
 //! positions and the sketch is solved on a scratch copy: other geometry
 //! follows where constraints tie it to the selection. If the pinned solve
 //! can't converge, the constraints in the conflicting set are returned
-//! ([`ModifyError::Blocked`]) for the UI to name, and nothing changes. The
+//! ([`ModifyError::Blocked`], never an empty list) for the UI to name, and
+//! nothing changes. Anything else that forbids it is told in words
+//! ([`ModifyError::Refused`]).
+//!
+//! What a recipe generated (pattern, mirror and offset copies) can't be
+//! written, only re-derived, so in place it stands for the recipe's sources:
+//! moving a pattern, or any of its copies, moves what it copies (#537). The
 //! command then writes the solved positions, so applying it re-solves to the
 //! same place.
 //!
@@ -22,6 +28,7 @@ use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::{ConstraintId, EntityId};
 use crate::modify::{Builder, ModifyError, Plan, retarget};
+use crate::recipe::RecipeKind;
 use crate::solve::Sketcher;
 use locus_geom::{SOLVER_TOL, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,6 +132,49 @@ impl Transform {
     }
 }
 
+/// `sel` with everything a recipe generated replaced by the recipe's sources
+/// (#537): copies follow their sources, so those are what moves. Through
+/// recipes of recipes, down to real geometry.
+///
+/// A mirror's copy goes the opposite way from its source, so on its own it
+/// is refused; with its source it simply follows.
+fn movable(doc: &Document, sel: &[EntityId]) -> Result<Vec<EntityId>, ModifyError> {
+    let driven = doc.driven_entities();
+    let mut seen = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    let mut recipes = BTreeSet::new();
+    let mut todo: Vec<EntityId> = sel.to_vec();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match driven.get(&id) {
+            None => {
+                out.insert(id);
+            }
+            Some(rid) => {
+                if recipes.insert(*rid)
+                    && let Some(r) = doc.recipe(*rid)
+                    && !matches!(r.kind, RecipeKind::Mirror { .. })
+                {
+                    todo.extend(&r.sources);
+                }
+            }
+        }
+    }
+    for rid in recipes {
+        let Some(r) = doc.recipe(rid) else { continue };
+        if matches!(r.kind, RecipeKind::Mirror { .. })
+            && !r.sources.iter().any(|s| seen.contains(s))
+        {
+            return Err(ModifyError::Refused(
+                "A mirrored copy follows its source: move the source or the mirror line".to_owned(),
+            ));
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 /// The selected entities, plus every point a selected curve is built from.
 ///
 /// A text brings its own frame (#490): the construction baseline from its
@@ -168,7 +218,9 @@ fn closure(doc: &Document, sel: &[EntityId]) -> Result<BTreeSet<EntityId>, Modif
 /// # Errors
 /// [`ModifyError::Blocked`] with the conflicting constraints when they forbid
 /// the move; [`ModifyError::EmptySelection`]; [`ModifyError::BadSize`] for a
-/// non-finite transform or a scale ≤ 0; [`ModifyError::UnknownEntity`].
+/// non-finite transform or a scale ≤ 0; [`ModifyError::UnknownEntity`];
+/// [`ModifyError::Refused`] when something else forbids it (a mirrored copy
+/// without its source, a locked layer).
 pub fn transform(
     doc: &Document,
     sel: &[EntityId],
@@ -179,11 +231,10 @@ pub fn transform(
     if !t.valid() || matches!(t, Transform::Stretch { .. }) {
         return Err(ModifyError::BadSize);
     }
-    let all = closure(doc, sel)?;
     if copy {
-        Ok(copy_plan(doc, &all, t))
+        Ok(copy_plan(doc, &closure(doc, sel)?, t))
     } else {
-        in_place(doc, &all, t)
+        in_place(doc, &closure(doc, &movable(doc, sel)?)?, t)
     }
 }
 
@@ -196,6 +247,130 @@ fn moved(doc: &Document, id: EntityId, t: &Transform) -> Option<Geom> {
             radius: t.length(radius),
         }),
         _ => None,
+    }
+}
+
+/// Why a scratch edit was refused, as the user sees it.
+#[allow(clippy::needless_pass_by_value)] // for map_err
+fn refused(e: crate::error::DocError) -> ModifyError {
+    ModifyError::Refused(e.to_string())
+}
+
+/// `start` with the selection `all` moved by `t` and pinned there, and
+/// `followers` started there too (not pinned), solved.
+fn pin(
+    doc: &Document,
+    start: &Editor,
+    all: &BTreeSet<EntityId>,
+    followers: &BTreeSet<EntityId>,
+    t: &Transform,
+) -> Result<Sketcher, ModifyError> {
+    let mut cmds: Vec<Command> = all
+        .iter()
+        .chain(followers)
+        .filter_map(|&id| moved(doc, id, t).map(|geom| Command::ModifyEntity { id, geom }))
+        .collect();
+    for &id in all {
+        match doc.entity(id).map(|e| &e.geom) {
+            Some(Geom::Point { .. }) => cmds.push(Command::AddConstraint {
+                constraint: Constraint::Fix { point: id },
+            }),
+            Some(Geom::Circle { radius, .. }) => cmds.push(Command::AddConstraint {
+                constraint: Constraint::Radius {
+                    curve: id,
+                    dim: crate::constraint::Dimension::driving(t.length(*radius)),
+                },
+            }),
+            _ => {}
+        }
+    }
+    let mut ed = Editor::new(start.document().clone());
+    ed.apply(&Command::Compound {
+        label: "pin".to_owned(),
+        commands: cmds,
+    })
+    .map_err(refused)?;
+    Ok(Sketcher::new(ed.into_document()))
+}
+
+/// What constraints tie to the selection `all`, directly or through one
+/// another: the points and circles that are free to follow it.
+fn tied(doc: &Document, all: &BTreeSet<EntityId>) -> BTreeSet<EntityId> {
+    let driven = doc.driven_entities();
+    let with_points = |id: EntityId| {
+        std::iter::once(id).chain(doc.entity(id).map_or(Vec::new(), |e| e.geom.point_refs()))
+    };
+    let held: BTreeSet<EntityId> = doc
+        .constraints()
+        .values()
+        .filter_map(|c| match c {
+            Constraint::Fix { point } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    let mut seen = all.clone();
+    loop {
+        let before = seen.len();
+        for c in doc.constraints().values() {
+            let refs = c.references();
+            if refs.iter().any(|r| seen.contains(r)) {
+                seen.extend(refs.into_iter().flat_map(with_points));
+            }
+        }
+        if seen.len() == before {
+            break;
+        }
+    }
+    seen.into_iter()
+        .filter(|id| {
+            !all.contains(id)
+                && !held.contains(id)
+                && !driven.contains_key(id)
+                && matches!(
+                    doc.entity(*id).map(|e| &e.geom),
+                    Some(Geom::Point { .. } | Geom::Circle { .. })
+                )
+        })
+        .collect()
+}
+
+/// What holds the selection, when the pinned solve `sk` failed: the
+/// conflicting constraints, else the ones tying it to the rest. Never an
+/// empty list (#537).
+fn blocked(
+    doc: &Document,
+    sk: &Sketcher,
+    all: &BTreeSet<EntityId>,
+    first_temp: u64,
+) -> ModifyError {
+    let mut named: Vec<ConstraintId> = sk
+        .state()
+        .conflicts
+        .iter()
+        .flat_map(|g| g.constraints.iter().copied())
+        .filter(|c| c.get() < first_temp)
+        .collect();
+    if named.is_empty() {
+        named = doc
+            .constraints()
+            .iter()
+            .filter(|(_, c)| {
+                let refs = c.references();
+                refs.iter().any(|r| all.contains(r)) && refs.iter().any(|r| !all.contains(r))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+    }
+    named.sort_unstable();
+    named.dedup();
+    if named.is_empty() {
+        ModifyError::Refused(
+            "The sketch's other constraints can't be solved, so nothing was moved: \
+             fix the ones marked in red first"
+                .to_owned(),
+        )
+    } else {
+        ModifyError::Blocked(named)
     }
 }
 
@@ -229,54 +404,39 @@ fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Pl
             label: "adjust".to_owned(),
             commands: adjust.clone(),
         })
-        .map_err(|_| ModifyError::Blocked(Vec::new()))?;
+        .map_err(refused)?;
     }
     // Constraints added from here on are scratch pins, not the user's.
     let first_temp = ed.document().next_id();
-    let mut cmds: Vec<Command> = all
-        .iter()
-        .filter_map(|&id| moved(doc, id, &t).map(|geom| Command::ModifyEntity { id, geom }))
-        .collect();
-    for &id in all {
-        match doc.entity(id).map(|e| &e.geom) {
-            Some(Geom::Point { .. }) => cmds.push(Command::AddConstraint {
-                constraint: Constraint::Fix { point: id },
-            }),
-            Some(Geom::Circle { radius, .. }) => cmds.push(Command::AddConstraint {
-                constraint: Constraint::Radius {
-                    curve: id,
-                    dim: crate::constraint::Dimension::driving(t.length(*radius)),
-                },
-            }),
-            _ => {}
+    let pinned =
+        |start: &Editor, followers: &BTreeSet<EntityId>| pin(doc, start, all, followers, &t);
+    let mut sk = pinned(&ed, &BTreeSet::new())?;
+    let solved = |sk: &Sketcher| sk.state().converged && sk.state().conflicts.is_empty();
+    if !solved(&sk) {
+        // What constraints tie to the selection starts too far behind for
+        // the solver to find (a far move of a polygon whose construction
+        // circle isn't selected): start it where the selection goes (#537).
+        let followers = tied(doc, all);
+        if !followers.is_empty() {
+            let again = pinned(&ed, &followers)?;
+            if solved(&again) {
+                sk = again;
+            }
         }
     }
-    ed.apply(&Command::Compound {
-        label: "pin".to_owned(),
-        commands: cmds,
-    })
-    .map_err(|_| ModifyError::Blocked(Vec::new()))?;
-    let sk = Sketcher::new(ed.into_document());
-    let st = sk.state();
-    let temp = |c: &ConstraintId| c.get() >= first_temp;
-    if !st.converged || !st.conflicts.is_empty() {
-        let mut named: Vec<ConstraintId> = st
-            .conflicts
-            .iter()
-            .flat_map(|g| g.constraints.iter().copied())
-            .filter(|c| !temp(c))
-            .collect();
-        named.sort_unstable();
-        named.dedup();
-        return Err(ModifyError::Blocked(named));
+    if !solved(&sk) {
+        return Err(blocked(doc, &sk, all, first_temp));
     }
     // Write the solved positions (selection at its targets, followers where
     // the solve put them).
     let solved = sk.document();
     let mut b = Builder::new(doc, *all.iter().next().ok_or(ModifyError::EmptySelection)?);
     b.commands.extend(adjust);
+    // Recipe copies can't be written; they follow when their sources are
+    // (#537).
+    let driven = doc.driven_entities();
     for (id, e) in doc.entities().iter() {
-        let Some(now) = solved.entity(id) else {
+        let Some(now) = solved.entity(id).filter(|_| !driven.contains_key(&id)) else {
             continue;
         };
         let changed = match (&e.geom, &now.geom) {
@@ -859,6 +1019,191 @@ mod tests {
         let mut sk = Sketcher::new(d);
         sk.apply(&plan.command).unwrap();
         assert!(sk.document().point_pos(p0).unwrap().distance(v(0.0, 27.0)) < 1e-6);
+    }
+
+    /// The owner's hexagon pattern in little: an octagon held on a
+    /// construction circle by PointOnCurve and Equal, patterned 3 × 2.
+    /// Returns the sketch, the octagon's lines, and the copies.
+    fn octagon_pattern() -> (Sketcher, Vec<EntityId>, Vec<EntityId>) {
+        use crate::recipe::{Axis, LinearDir};
+        let mut d = Document::new();
+        let o = pt(&mut d, 0.0, 0.0);
+        let circle = add(
+            &mut d,
+            Geom::Circle {
+                center: o,
+                radius: 5.0,
+            },
+        );
+        let p: Vec<_> = (0..8)
+            .map(|i| {
+                let a = f64::from(i) * core::f64::consts::FRAC_PI_4;
+                pt(&mut d, 5.0 * a.cos(), 5.0 * a.sin())
+            })
+            .collect();
+        let l: Vec<_> = (0..8).map(|i| line(&mut d, p[i], p[(i + 1) % 8])).collect();
+        for q in &p {
+            con(
+                &mut d,
+                Constraint::PointOnCurve {
+                    point: *q,
+                    curve: circle,
+                },
+            );
+        }
+        for w in l.windows(2) {
+            con(&mut d, Constraint::Equal { a: w[0], b: w[1] });
+        }
+        con(
+            &mut d,
+            Constraint::Radius {
+                curve: circle,
+                dim: Dimension::driving(5.0),
+            },
+        );
+        let dir = |axis, count: &str| LinearDir {
+            axis,
+            count: count.to_owned(),
+            spacing: "12".to_owned(),
+            symmetric: false,
+        };
+        let mut sk = Sketcher::new(d);
+        sk.apply(&Command::AddRecipe {
+            kind: RecipeKind::Linear {
+                dir1: dir(Axis::X, "3"),
+                dir2: Some(dir(Axis::Y, "2")),
+            },
+            sources: l.clone(),
+        })
+        .unwrap();
+        let copies: Vec<_> = sk
+            .document()
+            .driven_entities()
+            .into_keys()
+            .filter(|id| sk.document().line(*id).is_some())
+            .collect();
+        assert_eq!(copies.len(), 5 * 8);
+        (sk, l, copies)
+    }
+
+    /// Regression (#537): moving a whole pattern, its source, or any copy
+    /// moves the source and the copies follow, in one undo step; however
+    /// far, the construction circle that isn't selected comes along.
+    #[test]
+    fn moving_a_pattern_moves_its_source() {
+        for far in [v(3.0, -2.0), v(250.0, 400.0)] {
+            for which in 0..4 {
+                let (mut sk, l, copies) = octagon_pattern();
+                let sel: Vec<_> = match which {
+                    0 => l.iter().chain(&copies).copied().collect(),
+                    1 => l.clone(),
+                    2 => vec![copies[11]],
+                    _ => sk.document().entities().iter().map(|(id, _)| id).collect(),
+                };
+                let before: Vec<_> = l
+                    .iter()
+                    .chain(&copies)
+                    .map(|id| sk.document().line(*id).unwrap())
+                    .collect();
+                let plan = transform(sk.document(), &sel, Transform::Move(far), false)
+                    .unwrap_or_else(|e| panic!("{which} {far:?}: {e:?}"));
+                sk.apply(&plan.command).unwrap();
+                assert!(sk.state().converged);
+                for (id, was) in l.iter().chain(&copies).zip(&before) {
+                    let now = sk.document().line(*id).unwrap();
+                    assert!(now.a.distance(was.a + far) < 1e-4, "{which} {far:?} {id:?}");
+                    assert!(now.b.distance(was.b + far) < 1e-4, "{which} {far:?} {id:?}");
+                }
+                sk.undo().unwrap();
+                assert!(
+                    sk.document().line(l[0]).unwrap().a.distance(before[0].a) < 1e-9,
+                    "one undo step"
+                );
+            }
+        }
+    }
+
+    /// #537: a blocked move always gives a real reason.
+    #[test]
+    fn a_blocked_move_says_what_blocks_it() {
+        // A fixed source point, moved by a copy: the fix is named.
+        let (sk, l, copies) = octagon_pattern();
+        let mut d = sk.document().clone();
+        let Some(Geom::Line { start, .. }) = d.entity(l[0]).map(|e| e.geom.clone()) else {
+            panic!("a line");
+        };
+        let fix = con(&mut d, Constraint::Fix { point: start });
+        assert_eq!(
+            transform(&d, &copies, Transform::Move(v(1.0, 0.0)), false),
+            Err(ModifyError::Blocked(vec![fix]))
+        );
+        // Its centre fixed instead, which isn't selected: what ties the
+        // octagon to it is named.
+        let (sk, l, _) = octagon_pattern();
+        let mut d = sk.document().clone();
+        let centre = d
+            .entities()
+            .iter()
+            .find_map(|(_, e)| match e.geom {
+                Geom::Circle { center, .. } => Some(center),
+                _ => None,
+            })
+            .unwrap();
+        con(&mut d, Constraint::Fix { point: centre });
+        match transform(&d, &l, Transform::Move(v(90.0, 0.0)), false) {
+            Err(ModifyError::Blocked(cs)) => {
+                assert!(!cs.is_empty());
+                assert!(cs.iter().all(|c| d.constraint(*c).is_some()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A locked layer says so.
+        let (mut sk, l, _) = octagon_pattern();
+        sk.apply(&Command::SetLayerLocked {
+            id: Document::default_layer(),
+            locked: true,
+        })
+        .unwrap();
+        match transform(sk.document(), &l, Transform::Move(v(1.0, 0.0)), false) {
+            Err(ModifyError::Refused(why)) => assert!(why.contains("locked"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// #537: a mirrored copy alone can't be moved, and says why; with its
+    /// source it follows.
+    #[test]
+    fn a_mirrored_copy_moves_with_its_source_only() {
+        let mut d = Document::new();
+        let (m0, m1) = (pt(&mut d, 0.0, -50.0), pt(&mut d, 0.0, 50.0));
+        let axis = line(&mut d, m0, m1);
+        let (a, b) = (pt(&mut d, 5.0, 0.0), pt(&mut d, 15.0, 0.0));
+        let l = line(&mut d, a, b);
+        let mut sk = Sketcher::new(d);
+        sk.apply(&Command::AddRecipe {
+            kind: RecipeKind::Mirror { axis },
+            sources: vec![l],
+        })
+        .unwrap();
+        let copy = sk
+            .document()
+            .driven_entities()
+            .into_keys()
+            .find(|id| sk.document().line(*id).is_some())
+            .unwrap();
+        let t = Transform::Move(v(0.0, 7.0));
+        assert!(matches!(
+            transform(sk.document(), &[copy], t, false),
+            Err(ModifyError::Refused(_))
+        ));
+        let plan = transform(sk.document(), &[l, copy], t, false).unwrap();
+        sk.apply(&plan.command).unwrap();
+        let (now, mirrored) = (
+            sk.document().line(l).unwrap(),
+            sk.document().line(copy).unwrap(),
+        );
+        assert!(now.a.distance(v(5.0, 7.0)) < 1e-6);
+        assert!((mirrored.a.y - 7.0).abs() < 1e-6 && (mirrored.a.x + 5.0).abs() < 1e-6);
     }
 
     /// #436: a gradient with Rotate with shape turns with its region's
