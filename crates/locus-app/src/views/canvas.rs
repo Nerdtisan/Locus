@@ -43,6 +43,7 @@ mod width_tool;
 
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
+pub(crate) use dialog::count;
 pub(crate) use gradient_handles::GradientDrag;
 #[cfg(test)]
 pub(crate) use machine::preview_model;

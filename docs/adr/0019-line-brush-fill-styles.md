@@ -623,6 +623,14 @@ Also:
 - **`locus-region` fix (ADR 0008):** `circle_circle` judged a tangency by its first circle's radius, so a long side leaving a nib almost tangentially lost a crossing and the union dropped a loop.
 - **Variation:** Fixed and Random (per object, from the use's seed). Pressure is stored but strokes as Fixed until paths carry pressure (#434).
 
+### Built in #435 (2026-12-01)
+
+- **Pane:** `Tab::Brushes`, View ▸ Panes or **B**. Search; All / Document / Library; click to apply; New nib, Duplicate, Delete (a used brush asks **Replace with plain stroke**, one step), Import, Export, Save to library and Update from library.
+- **Library:** `Settings.brushes`, in the stored settings like the machine profiles rather than under a key of its own (`locus.brushes.v1`). It is read leniently: a bad brush is dropped alone. Library changes are settings, not commands, so they aren't undoable.
+- **Links:** `Brush.uid` ties a document copy to its library twin. Bundled starters use 1–5, the user's start at 1000, 0 is unlinked. Applying a library brush reuses the document's copy when it has one.
+- **`.locusbrush`** (`locus_export::brushes`): `{ "locusbrush": 1, "brushes": [...] }`; size, version, count and every brush are checked, and the error names only the brush's position.
+- **Not built:** dragging a brush onto a path; brushes from selected artwork and the rope, chain, stitch, dots and leaves starters (they need #431–#433); Save as preset and the graph editor for width profiles (left from #426).
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

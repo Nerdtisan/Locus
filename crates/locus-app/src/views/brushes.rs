@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Brushes pane (#435, M6 design §5, ADR 0019 decision 1): the
+//! document's own brushes and the user's library, with the bundled starters.
+//!
+//! Clicking a brush draws the selection with it (or makes it the current
+//! style with nothing selected); a library brush is copied into the document
+//! first, so the file opens anywhere. Document changes are commands, one
+//! undo step each (SPEC §11). The library is user settings, not the
+//! document, so changing it is not undoable.
+
+use super::brush_ui::{self, Ask};
+use crate::actions::Shell;
+use crate::settings::Settings;
+use crate::state::AppState;
+use egui::{RichText, ScrollArea, TextEdit, Ui};
+use locus_doc::{Brush, BrushId, BrushKind, BrushUse, Command};
+use locus_export::brushes as library;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Show {
+    #[default]
+    All,
+    Document,
+    Library,
+}
+
+/// A brush in the pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Doc(BrushId),
+    /// By uid: bundled or the user's.
+    Lib(u64),
+}
+
+/// Transient pane state (never part of the document, SPEC §11).
+#[derive(Debug, Default)]
+pub struct BrushesView {
+    search: String,
+    show: Show,
+    picked: Option<Pick>,
+    /// The name being typed, for the picked brush.
+    name: Option<(Pick, String)>,
+    /// A used brush that asked to be deleted.
+    confirm: Option<BrushId>,
+}
+
+/// The library as shown: the bundled starters, then the user's own.
+fn all_library(settings: &Settings) -> Vec<Brush> {
+    let mut v = library::starters();
+    v.extend(settings.brushes.iter().cloned());
+    v
+}
+
+/// The document's copy of library brush `uid`.
+fn doc_copy(app: &AppState, uid: u64) -> Option<BrushId> {
+    app.document()
+        .brushes()
+        .iter()
+        .find(|(_, b)| uid != 0 && b.uid == uid)
+        .map(|(id, _)| *id)
+}
+
+impl AppState {
+    /// Draw the selection with one of the document's brushes, or make it the
+    /// current style's.
+    pub(crate) fn apply_doc_brush(&mut self, id: BrushId) {
+        let ids = crate::views::style::styled(self.document(), &self.selected());
+        self.brush_ask(&ids, Ask::Use(Some(BrushUse::new(id.get()))));
+    }
+
+    /// The same for a library brush: its document copy if there is one, else
+    /// a new copy, added and applied in one step.
+    pub(crate) fn apply_library_brush(&mut self, b: &Brush) {
+        if let Some(id) = doc_copy(self, b.uid) {
+            self.apply_doc_brush(id);
+            return;
+        }
+        let ids = crate::views::style::styled(self.document(), &self.selected());
+        self.add_brush(b.clone(), &ids);
+    }
+
+    /// Add `brush` and draw `ids` with it (none: the current style).
+    pub(crate) fn add_brush(
+        &mut self,
+        brush: Brush,
+        ids: &[locus_doc::EntityId],
+    ) -> Option<BrushId> {
+        let before = self.document().brushes().clone();
+        let ok = self.apply_reporting(&Command::AddBrush {
+            brush,
+            apply: ids.to_vec(),
+        });
+        let new = self
+            .document()
+            .brushes()
+            .keys()
+            .copied()
+            .find(|b| !before.contains_key(b))
+            .filter(|_| ok)?;
+        if ids.is_empty() {
+            self.doc.current_style.line.brush = Some(BrushUse::new(new.get()));
+        }
+        Some(new)
+    }
+
+    /// Save a document brush to the library: over its library twin when it
+    /// has one of the user's, else as a new one, which it is then linked to.
+    pub(crate) fn save_brush_to_library(&mut self, id: BrushId, settings: &mut Settings) {
+        let Some(b) = self.document().brush(id).cloned() else {
+            return;
+        };
+        if let Some(twin) = settings.brushes.iter_mut().find(|x| x.uid == b.uid) {
+            *twin = b;
+            return;
+        }
+        if settings.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
+            self.doc.notice = Some("The brush library is full".to_owned());
+            return;
+        }
+        let b = Brush {
+            uid: library::next_uid(&settings.brushes),
+            ..b
+        };
+        settings.brushes.push(b.clone());
+        self.apply_reporting(&Command::EditBrush { id, brush: b });
+    }
+}
+
+/// A copy's name: "Nib 1 copy".
+fn copy_of(b: &Brush) -> Brush {
+    let mut name: String = b
+        .name
+        .chars()
+        .take(locus_stroke::MAX_BRUSH_NAME - 5)
+        .collect();
+    name.push_str(" copy");
+    Brush {
+        name,
+        uid: 0,
+        ..b.clone()
+    }
+}
+
+impl BrushesView {
+    pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.search)
+                    .hint_text("Search")
+                    .desired_width(90.0),
+            );
+            if let Some(s) = crate::theme::segmented(
+                ui,
+                self.show,
+                &[
+                    (Show::All, "All"),
+                    (Show::Document, "Document"),
+                    (Show::Library, "Library"),
+                ],
+            ) {
+                self.show = s;
+            }
+        });
+        ui.separator();
+        let needle = self.search.trim().to_lowercase();
+        let hit = |b: &Brush| needle.is_empty() || b.name.to_lowercase().contains(&needle);
+        let mut clicked = None;
+        ScrollArea::vertical()
+            .max_height((ui.available_height() - 210.0).max(80.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if self.show != Show::Library {
+                    ui.label(RichText::new("IN THIS DOCUMENT").small().strong());
+                    let mut any = false;
+                    for (id, b) in app.document().brushes().iter().filter(|(_, b)| hit(b)) {
+                        any = true;
+                        let n = app.document().brush_users(*id).len();
+                        let uses = super::canvas::count(n, "use", "uses");
+                        if self.row(ui, Pick::Doc(*id), b, &uses) {
+                            clicked = Some(Pick::Doc(*id));
+                        }
+                    }
+                    if !any {
+                        ui.weak("None yet. Click a library brush to use it.");
+                    }
+                }
+                if self.show != Show::Document {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("LIBRARY").small().strong());
+                    for b in all_library(settings).iter().filter(|b| hit(b)) {
+                        let tag = if library::is_starter(b.uid) {
+                            "bundled"
+                        } else {
+                            ""
+                        };
+                        if self.row(ui, Pick::Lib(b.uid), b, tag) {
+                            clicked = Some(Pick::Lib(b.uid));
+                        }
+                    }
+                }
+            });
+        if let Some(p) = clicked {
+            self.picked = Some(p);
+            self.confirm = None;
+            match p {
+                Pick::Doc(id) => app.apply_doc_brush(id),
+                Pick::Lib(uid) => {
+                    if let Some(b) = all_library(settings).into_iter().find(|b| b.uid == uid) {
+                        app.apply_library_brush(&b);
+                    }
+                }
+            }
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("New nib")
+                .on_hover_text("A calligraphic brush; draws the selection with it")
+                .clicked()
+            {
+                let ids = crate::views::style::styled(app.document(), &app.selected());
+                let nib = brush_ui::new_nib(app.document());
+                self.picked = app.add_brush(nib, &ids).map(Pick::Doc);
+            }
+            if ui
+                .button("Import…")
+                .on_hover_text("Add the brushes of a .locusbrush file to the library")
+                .clicked()
+            {
+                app.view.shell.push(Shell::ImportBrushes);
+            }
+        });
+        self.details(ui, app, settings);
+    }
+
+    /// One brush in the list; was it clicked?
+    fn row(&self, ui: &mut Ui, pick: Pick, b: &Brush, tag: &str) -> bool {
+        ui.horizontal(|ui| {
+            let BrushKind::Calligraphic {
+                angle, roundness, ..
+            } = b.kind;
+            brush_ui::preview(ui, angle, roundness);
+            let on = self.picked == Some(pick);
+            let hit = ui
+                .selectable_label(on, &b.name)
+                .on_hover_text("Click to draw the selection with it")
+                .clicked();
+            ui.weak(tag);
+            hit
+        })
+        .inner
+    }
+
+    /// The picked brush: its fields and what can be done with it.
+    fn details(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
+        let Some(pick) = self.picked else {
+            ui.weak("Click a brush to draw the selection with it.");
+            return;
+        };
+        let brush = match pick {
+            Pick::Doc(id) => app.document().brush(id).cloned(),
+            Pick::Lib(uid) => all_library(settings).into_iter().find(|b| b.uid == uid),
+        };
+        // Undone, deleted or another document.
+        let Some(brush) = brush else {
+            self.picked = None;
+            return;
+        };
+        let locked = matches!(pick, Pick::Lib(uid) if library::is_starter(uid));
+        let mut edited = None;
+        if locked {
+            ui.label(RichText::new(&brush.name).strong());
+            ui.weak("Bundled, read only. Duplicate it to change it.");
+        } else {
+            edited = self.name_field(ui, pick, &brush);
+            if let Some(b) = brush_ui::nib_fields(ui, edited.as_ref().unwrap_or(&brush)) {
+                edited = Some(b);
+            }
+        }
+        if let Some(b) = edited.filter(|b| b.validate().is_ok()) {
+            match pick {
+                Pick::Doc(id) => {
+                    app.apply_reporting(&Command::EditBrush { id, brush: b });
+                }
+                Pick::Lib(uid) => {
+                    if let Some(x) = settings.brushes.iter_mut().find(|x| x.uid == uid) {
+                        *x = b;
+                    }
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Duplicate").clicked() {
+                self.duplicate(app, settings, pick, &brush);
+            }
+            if ui
+                .add_enabled(!locked, egui::Button::new("Delete"))
+                .clicked()
+            {
+                self.delete(app, settings, pick);
+            }
+            if ui
+                .button("Export…")
+                .on_hover_text("Write it to a .locusbrush file")
+                .clicked()
+            {
+                app.view.brush_export = vec![brush.clone()];
+                app.view.shell.push(Shell::ExportBrushes);
+            }
+            if let Pick::Doc(id) = pick {
+                let twin = all_library(settings)
+                    .into_iter()
+                    .find(|b| brush.uid != 0 && b.uid == brush.uid);
+                let differs = twin.as_ref().is_some_and(|t| *t != brush);
+                if twin.is_none() || differs {
+                    let tip = if differs && !library::is_starter(brush.uid) {
+                        "Change the library's copy to match this one"
+                    } else {
+                        "Keep it for other documents"
+                    };
+                    if ui.button("Save to library").on_hover_text(tip).clicked() {
+                        app.save_brush_to_library(id, settings);
+                    }
+                }
+                if let Some(t) = twin.filter(|_| differs)
+                    && ui
+                        .button("Update from library")
+                        .on_hover_text("Change this document's copy to match the library")
+                        .clicked()
+                {
+                    app.apply_reporting(&Command::EditBrush { id, brush: t });
+                }
+            }
+        });
+        if let (Pick::Doc(id), true) = (
+            pick,
+            matches!(self.confirm, Some(c) if Pick::Doc(c) == pick),
+        ) {
+            let n = app.document().brush_users(id).len();
+            ui.horizontal_wrapped(|ui| {
+                let uses = super::canvas::count(n, "object uses", "objects use");
+                ui.label(format!("{uses} it."));
+                if ui.button("Replace with plain stroke").clicked() {
+                    self.confirm = None;
+                    self.picked = None;
+                    app.apply_reporting(&Command::RemoveBrush {
+                        id,
+                        replace_with_plain: true,
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm = None;
+                }
+            });
+        }
+    }
+
+    /// The name, committed when the field is left; the renamed brush then.
+    fn name_field(&mut self, ui: &mut Ui, pick: Pick, brush: &Brush) -> Option<Brush> {
+        let mut text = match &self.name {
+            Some((p, t)) if *p == pick => t.clone(),
+            _ => brush.name.clone(),
+        };
+        let r = ui.add(
+            TextEdit::singleline(&mut text)
+                .char_limit(locus_stroke::MAX_BRUSH_NAME)
+                .desired_width(160.0),
+        );
+        if r.has_focus() {
+            self.name = Some((pick, text));
+            return None;
+        }
+        let typed = self.name.take().filter(|(p, _)| *p == pick)?;
+        let name = typed.1.trim().to_owned();
+        (!name.is_empty() && name != brush.name).then(|| Brush {
+            name,
+            ..brush.clone()
+        })
+    }
+
+    fn duplicate(&mut self, app: &mut AppState, settings: &mut Settings, pick: Pick, b: &Brush) {
+        match pick {
+            Pick::Doc(_) => {
+                let current = app.doc.current_style.line.brush.clone();
+                self.picked = app.add_brush(copy_of(b), &[]).map(Pick::Doc);
+                // A copy isn't a pick: drawing goes on as before.
+                app.doc.current_style.line.brush = current;
+            }
+            Pick::Lib(_) => {
+                if settings.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
+                    app.doc.notice = Some("The brush library is full".to_owned());
+                    return;
+                }
+                let copy = Brush {
+                    uid: library::next_uid(&settings.brushes),
+                    ..copy_of(b)
+                };
+                self.picked = Some(Pick::Lib(copy.uid));
+                settings.brushes.push(copy);
+            }
+        }
+    }
+
+    fn delete(&mut self, app: &mut AppState, settings: &mut Settings, pick: Pick) {
+        match pick {
+            Pick::Doc(id) if !app.document().brush_users(id).is_empty() => {
+                self.confirm = Some(id);
+            }
+            Pick::Doc(id) => {
+                self.picked = None;
+                app.apply_reporting(&Command::RemoveBrush {
+                    id,
+                    replace_with_plain: false,
+                });
+            }
+            Pick::Lib(uid) => {
+                self.picked = None;
+                settings.brushes.retain(|b| b.uid != uid);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use locus_doc::{Document, Editor, Geom, Style};
+    use locus_geom::Vec2;
+
+    fn app_with_line() -> (AppState, locus_doc::EntityId) {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style: Style::default(),
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let a = add(Geom::Point { pos: Vec2::ZERO });
+        let b = add(Geom::Point {
+            pos: Vec2::new(9.0, 4.0),
+        });
+        let l = add(Geom::Line { start: a, end: b });
+        let mut app = AppState::default();
+        app.load(ed.into_document());
+        app.select_entities(&[l]);
+        (app, l)
+    }
+
+    /// #435: a library brush is copied in once, applied in one step, and
+    /// reused after that.
+    #[test]
+    fn a_library_brush_is_copied_in_once_and_applied() {
+        let (mut app, l) = app_with_line();
+        let s = library::starters();
+        app.apply_library_brush(&s[0]);
+        assert_eq!(app.document().brushes().len(), 1);
+        let id = *app.document().brushes().keys().next().unwrap();
+        assert_eq!(app.document().brush_users(id), vec![l]);
+        app.undo();
+        assert!(app.document().brushes().is_empty(), "one undo step");
+        app.redo();
+        app.apply_library_brush(&s[1]);
+        app.apply_library_brush(&s[0]);
+        assert_eq!(app.document().brushes().len(), 2, "its copy is reused");
+        assert_eq!(app.document().brush_users(id), vec![l]);
+    }
+
+    /// With nothing selected a brush becomes the current style's.
+    #[test]
+    fn with_nothing_selected_it_becomes_the_current_style() {
+        let mut app = AppState::default();
+        app.apply_library_brush(&library::starters()[0]);
+        let id = *app.document().brushes().keys().next().unwrap();
+        assert_eq!(
+            app.drawing_style().line.brush,
+            Some(BrushUse::new(id.get()))
+        );
+    }
+
+    /// Save to library links the document's copy; saving again updates the
+    /// library's, and a bundled brush is never overwritten.
+    #[test]
+    fn save_to_library_links_and_then_updates() {
+        let (mut app, _) = app_with_line();
+        let mut settings = Settings::default();
+        app.apply_library_brush(&library::starters()[0]);
+        let id = *app.document().brushes().keys().next().unwrap();
+        app.save_brush_to_library(id, &mut settings);
+        assert_eq!(settings.brushes.len(), 1);
+        let uid = settings.brushes[0].uid;
+        assert!(!library::is_starter(uid));
+        assert_eq!(app.document().brush(id).unwrap().uid, uid);
+        let mut b = app.document().brush(id).unwrap().clone();
+        b.name = "Mine".to_owned();
+        app.brush_ask(&[], Ask::Edit(id, b));
+        app.save_brush_to_library(id, &mut settings);
+        assert_eq!(settings.brushes.len(), 1);
+        assert_eq!(settings.brushes[0].name, "Mine");
+        assert_eq!(library::starters()[0].name, "Broad nib 45°");
+    }
+
+    /// Deleting a used brush asks first; duplicating leaves drawing alone.
+    #[test]
+    fn delete_asks_while_used_and_duplicate_keeps_the_current_style() {
+        let (mut app, l) = app_with_line();
+        let mut settings = Settings::default();
+        app.apply_library_brush(&library::starters()[0]);
+        let id = *app.document().brushes().keys().next().unwrap();
+        let mut v = BrushesView::default();
+        v.delete(&mut app, &mut settings, Pick::Doc(id));
+        assert_eq!(v.confirm, Some(id));
+        assert_eq!(app.document().brush_users(id), vec![l], "still there");
+        let before = app.doc.current_style.line.brush.clone();
+        let b = app.document().brush(id).unwrap().clone();
+        v.duplicate(&mut app, &mut settings, Pick::Doc(id), &b);
+        assert_eq!(app.document().brushes().len(), 2);
+        assert_eq!(app.doc.current_style.line.brush, before);
+        // A bundled brush duplicates into the user's library.
+        v.duplicate(
+            &mut app,
+            &mut settings,
+            Pick::Lib(1),
+            &library::starters()[0],
+        );
+        assert_eq!(settings.brushes.len(), 1);
+        let uid = settings.brushes[0].uid;
+        v.delete(&mut app, &mut settings, Pick::Lib(uid));
+        assert!(settings.brushes.is_empty());
+    }
+
+    #[test]
+    fn copies_keep_within_the_name_limit() {
+        let mut b = library::starters()[0].clone();
+        b.name = "é".repeat(locus_stroke::MAX_BRUSH_NAME);
+        assert!(copy_of(&b).validate().is_ok());
+    }
+}

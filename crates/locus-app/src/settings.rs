@@ -76,6 +76,10 @@ pub struct Settings {
     /// rather than resetting every setting.
     #[serde(deserialize_with = "lenient_profiles")]
     pub profiles: Vec<locus_export::MachineProfile>,
+    /// The user's brush library (#435); bundled starters are compiled in.
+    /// Read leniently, as the profiles are.
+    #[serde(deserialize_with = "lenient_brushes")]
+    pub brushes: Vec<locus_doc::Brush>,
     /// Grid, snaps and display toggles (M5 design §2.4): per user, shared
     /// by the navigation bar, the View menu and the sketch palette.
     pub display: Display,
@@ -195,6 +199,7 @@ impl Default for Settings {
             theme: Theme::default(),
             auto_constrain: true,
             profiles: Vec::new(),
+            brushes: Vec::new(),
             display: Display::default(),
             expand_tol: default_expand_tol(),
             gradient_presets: Vec::new(),
@@ -232,6 +237,26 @@ fn lenient_profiles<'de, D: serde::Deserializer<'de>>(
             }
             _ => tracing::warn!("dropped an invalid stored machine profile"),
         }
+    }
+    Ok(out)
+}
+
+/// Stored brushes are untrusted too: each is read and checked on its own.
+fn lenient_brushes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<locus_doc::Brush>, D::Error> {
+    let Ok(raw) = Vec::<serde_json::Value>::deserialize(d) else {
+        tracing::warn!("stored brushes unreadable, ignoring them");
+        return Ok(Vec::new());
+    };
+    let n = raw.len();
+    let out = locus_export::brushes::clean_library(
+        raw.into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+    );
+    if out.len() != n {
+        tracing::warn!("dropped an invalid stored brush");
     }
     Ok(out)
 }
@@ -282,6 +307,11 @@ mod tests {
                     p
                 })
                 .collect(),
+            brushes: {
+                let mut v = Vec::new();
+                locus_export::brushes::add_to_library(&mut v, &locus_export::brushes::starters());
+                v
+            },
             display: Display {
                 rulers: true,
                 snap_grid: false,
@@ -291,6 +321,28 @@ mod tests {
             gradient_presets: Vec::new(),
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
+    }
+
+    /// A bad stored brush is dropped on its own (#435): the rest of the
+    /// library and the settings stay.
+    #[test]
+    fn bad_stored_brushes_are_dropped_alone() {
+        let mut s = Settings {
+            units: Units::Inch,
+            ..Settings::default()
+        };
+        locus_export::brushes::add_to_library(&mut s.brushes, &locus_export::brushes::starters());
+        let json = s.to_json().unwrap_or_default();
+        let bad = json.replacen("\"size\":3.0", "\"size\":-3.0", 1);
+        assert_ne!(bad, json);
+        let back = Settings::from_json(&bad);
+        assert_eq!(back.brushes.len(), s.brushes.len() - 1);
+        assert_eq!(back.units, Units::Inch);
+        for v in ["7", "null", "[7, {}]"] {
+            let s = Settings::from_json(&format!("{{\"units\":\"Inch\",\"brushes\":{v}}}"));
+            assert!(s.brushes.is_empty(), "{v}");
+            assert_eq!(s.units, Units::Inch, "{v}");
+        }
     }
 
     #[test]

@@ -66,6 +66,8 @@ pub struct ViewState {
     /// Requests for the shell (show the shortcuts pane, reset the layout):
     /// it owns the dock, so it takes these each frame.
     pub(crate) shell: Vec<crate::actions::Shell>,
+    /// The brushes `Shell::ExportBrushes` writes (#435).
+    pub(crate) brush_export: Vec<locus_doc::Brush>,
     /// The layer last picked in the Browser (#326), the Inspector's subject
     /// while nothing on the canvas is selected (design §2.1). Cleared when
     /// the canvas selection changes.
@@ -116,6 +118,7 @@ impl Default for ViewState {
             display: crate::settings::Display::default(),
             pan_mode: false,
             shell: Vec::new(),
+            brush_export: Vec::new(),
             browser_layer: None,
             images: Default::default(),
         }
