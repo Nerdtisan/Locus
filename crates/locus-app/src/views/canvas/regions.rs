@@ -523,7 +523,7 @@ impl AppState {
             }
             if let Some((_, b)) = self.combine_recipe()
                 && b.validate().is_ok()
-                && let Ok(area) = b.evaluate(self.regions())
+                && let Ok(area) = b.evaluate(self.regions(), self.doc.sketcher.cut_out())
             {
                 draw_preview(painter, view, rect, &area, t.result);
             }
