@@ -34,7 +34,8 @@ pub struct BedView {
     /// The bed and the view of it once zoomed or panned; `None` fits the
     /// whole bed, also as the pane is resized. Another bed starts fitted.
     view: Option<(Vec2, View)>,
-    /// Where the bed was last drawn, for the Fit buttons.
+    /// Where the bed was last drawn, for the Fit buttons. A zoomed view is
+    /// kept at the same zoom as this grows or shrinks (#559).
     rect: Option<Rect>,
 }
 
@@ -76,6 +77,27 @@ impl BedView {
             v.center.y.clamp(all.min.y, all.max.y),
         );
         self.view = Some((size, v));
+    }
+
+    /// Where the bed was last drawn.
+    #[cfg(test)]
+    pub(crate) fn drawn(&self) -> Option<Rect> {
+        self.rect
+    }
+
+    /// The bed is drawn in `rect` now: a view zoomed in a rectangle of
+    /// another size keeps its zoom percentage, so making the window smaller
+    /// doesn't cut the bed off (#559).
+    fn drawn_in(&mut self, bed: &Bed, rect: Rect) {
+        if let (Some((_, v)), Some(was)) = (self.view.as_mut(), self.rect)
+            && was.size() != rect.size()
+        {
+            let k = fit_bed(bed, rect).pt_per_mm / fit_bed(bed, was).pt_per_mm;
+            if k.is_finite() && k > 0.0 {
+                v.pt_per_mm *= k;
+            }
+        }
+        self.rect = Some(rect);
     }
 
     /// Zoom by `factor`, keeping the point under `at` where it is.
@@ -294,13 +316,11 @@ fn bed_canvas(
     paths: &[MachinePath],
     offset: Vec2,
     widths: bool,
-    max_h: f32,
+    size: egui::Vec2,
 ) -> Option<Vec2> {
     let dark = ui.visuals().dark_mode;
-    let w = ui.available_width().max(120.0);
-    let h = (w * (bed.height_mm / bed.width_mm) as f32).clamp(80.0, max_h.max(80.0));
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
-    st.rect = Some(rect);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    st.drawn_in(bed, rect);
     let bounds = job_bounds(paths);
     let panning = st.navigate(ui, &resp, bed, bounds, rect);
     let view = st.current(bed, rect);
@@ -528,6 +548,19 @@ fn zoom_row(ui: &mut Ui, st: &mut BedView, bed: &Bed, paths: &[MachinePath]) {
     });
 }
 
+/// How the bed view and its controls are laid out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BedLayout {
+    /// The bed at its own proportion, at most this high, over the controls.
+    Under(f32),
+    /// The controls, then the bed filling the width and whatever is left of
+    /// this height, with a sensible least size (#559).
+    Fill(f32),
+}
+
+/// The least height of a bed that fills what is left.
+const MIN_FILL: f32 = 140.0;
+
 /// The bed view, the job's X / Y, Centre / To origin / Unplace and the fit
 /// message: shared by the pane and the export dialog. Every change is one
 /// `SetPlacement`; returns `true` when the document changed.
@@ -540,14 +573,47 @@ pub fn placement_ui(
     bed: &Bed,
     paths: &[MachinePath],
     offset: Vec2,
-    max_h: f32,
+    layout: BedLayout,
 ) -> bool {
-    let mut next: Option<Option<Vec2>> = None;
+    let top = ui.cursor().top();
+    let mut next = None;
     let widths = app.stroke_preview();
-    if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, max_h) {
-        next = Some(Some(o));
+    let w = ui.available_width().max(120.0);
+    if let BedLayout::Under(max_h) = layout {
+        let h = (w * (bed.height_mm / bed.width_mm) as f32).clamp(80.0, max_h.max(80.0));
+        if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, vec2(w, h)) {
+            next = Some(Some(o));
+        }
     }
     zoom_row(ui, st, bed, paths);
+    if let Some(n) = placement_controls(ui, st, app, units, bed, paths, offset) {
+        next = Some(n);
+    }
+    if let BedLayout::Fill(height) = layout {
+        let used = ui.cursor().top() - top;
+        let h = (height - used - ui.spacing().item_spacing.y).max(MIN_FILL);
+        if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, vec2(w, h)) {
+            next = Some(Some(o));
+        }
+    }
+    match next {
+        Some(offset) => app.apply_reporting(&Command::SetPlacement { offset }),
+        None => false,
+    }
+}
+
+/// The job's X / Y, Centre / To origin / Unplace and the fit message: the
+/// placement to set, if one was asked for.
+fn placement_controls(
+    ui: &mut Ui,
+    st: &mut BedView,
+    app: &AppState,
+    units: Units,
+    bed: &Bed,
+    paths: &[MachinePath],
+    offset: Vec2,
+) -> Option<Option<Vec2>> {
+    let mut next: Option<Option<Vec2>> = None;
     let bounds = job_bounds(paths);
     match bounds {
         None => {
@@ -623,10 +689,7 @@ pub fn placement_ui(
             }
         }
     }
-    match next {
-        Some(offset) => app.apply_reporting(&Command::SetPlacement { offset }),
-        None => false,
-    }
+    next
 }
 
 impl MachinePanel {
@@ -679,7 +742,7 @@ impl MachinePanel {
                         &bed,
                         &paths,
                         offset,
-                        ui.available_height().max(160.0) - 114.0,
+                        BedLayout::Under(ui.available_height().max(160.0) - 114.0),
                     );
                 }
             }
@@ -948,7 +1011,7 @@ mod tests {
             let (st, bed, paths) = (&mut self.st, &self.bed, &self.paths);
             let mut out = None;
             let _ = self.ctx.run_ui(input, |ui| {
-                out = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, 300.0);
+                out = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, vec2(280.0, 210.0));
             });
             out
         }
@@ -1012,6 +1075,28 @@ mod tests {
         assert!(b.st.percent(&bed, rect) > 105.0);
         let now = b.st.current(&bed, rect).to_world(at, rect);
         assert!(now.distance(under) < 1e-3, "{under:?} → {now:?}");
+    }
+
+    /// #559: a zoomed view keeps its zoom when its window changes size, so
+    /// the bed isn't cut off; a fitted one refits.
+    #[test]
+    fn the_zoom_stays_the_same_as_the_window_changes() {
+        let bed = bed(Origin::TopLeft);
+        let mut st = BedView::default();
+        let big = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 450.0));
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 160.0));
+        st.drawn_in(&bed, big);
+        st.zoom(&bed, None, big, big.center(), 2.0);
+        st.drawn_in(&bed, small);
+        assert!((st.percent(&bed, small) - 200.0).abs() < 1e-6);
+        st.drawn_in(&bed, big);
+        assert!((st.percent(&bed, big) - 200.0).abs() < 1e-6);
+        st.view = None;
+        st.drawn_in(&bed, small);
+        let v = st.current(&bed, small);
+        for p in [Vec2::ZERO, Vec2::new(bed.width_mm, bed.height_mm)] {
+            assert!(small.contains(v.to_screen(p, small)), "the whole bed shows");
+        }
     }
 
     /// #529: a middle drag pans and leaves the job; a plain drag places the
