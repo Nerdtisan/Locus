@@ -119,10 +119,19 @@ pub(crate) fn regenerate(
             };
             let id = set[*i];
             // A copy keeps the style and construction it was given (#421);
-            // a new copy takes its source's.
-            let (style, construction) = doc.entity(id).map_or((src.style, src.construction), |e| {
-                (e.style.clone(), e.construction)
-            });
+            // a new copy takes its source's, unless Include style is off
+            // (#536).
+            let (style, construction) = doc.entity(id).map_or_else(
+                || {
+                    let style = if next.include_style {
+                        src.style.clone()
+                    } else {
+                        crate::style::Style::default()
+                    };
+                    (style, src.construction)
+                },
+                |e| (e.style.clone(), e.construction),
+            );
             let e = Entity {
                 layer: src.layer,
                 construction,
@@ -237,5 +246,72 @@ pub(crate) fn empty(kind: crate::recipe::RecipeKind, sources: Vec<EntityId>) -> 
         suppressed: std::collections::BTreeSet::new(),
         feature_suppressed: false,
         constraints: Vec::new(),
+        include_fill: false,
+        include_style: true,
     }
+}
+
+/// Set what a pattern's copies take from their source (#536): turning
+/// **Include style** on gives every copy its source's style, and off the
+/// default style; **Include region fill** is resolved when fills are
+/// ([`crate::region_fill::resolve`]).
+pub(crate) fn set_include(
+    doc: &mut Document,
+    rid: RecipeId,
+    fill: bool,
+    style: bool,
+    patches: &mut Vec<Patch>,
+) -> Result<(), DocError> {
+    let before = doc.recipe(rid).ok_or(DocError::UnknownRecipe(rid))?.clone();
+    if !before.kind.is_pattern() {
+        return Err(DocError::Invalid(
+            "only a pattern's copies can include the source's fill and style".to_owned(),
+        ));
+    }
+    let after = Recipe {
+        include_fill: fill,
+        include_style: style,
+        ..before.clone()
+    };
+    if after == before {
+        return Ok(());
+    }
+    if style != before.include_style {
+        let cl = recipe::copied(doc, &before.kind, &before.sources);
+        let live = (0..before.pool.len()).filter(|k| before.is_live(*k));
+        let pairs: Vec<(EntityId, EntityId)> = live
+            .flat_map(|k| cl.iter().copied().zip(before.pool[k].iter().copied()))
+            .collect();
+        for (src, copy) in pairs {
+            let (Some(s), Some(was)) = (doc.entity(src), doc.entity(copy)) else {
+                continue;
+            };
+            let now = Entity {
+                style: if style {
+                    s.style.clone()
+                } else {
+                    crate::style::Style::default()
+                },
+                ..was.clone()
+            };
+            if now != *was {
+                let p = Patch::Entity {
+                    id: copy,
+                    before: Some(was.clone()),
+                    after: Some(now),
+                };
+                record(doc, patches, p);
+            }
+        }
+    }
+    record(
+        doc,
+        patches,
+        Patch::Recipe {
+            id: rid,
+            before: Some(before),
+            after: Some(after),
+        },
+    );
+    Ok(())
 }
