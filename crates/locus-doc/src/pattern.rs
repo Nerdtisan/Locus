@@ -13,7 +13,7 @@ use crate::document::Document;
 use crate::entity::{Entity, EntityKind};
 use crate::error::DocError;
 use crate::ids::{EntityId, RecipeId};
-use crate::recipe::{self, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe};
+use crate::recipe::{self, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind};
 use std::collections::BTreeSet;
 
 /// Bring recipe `rid`'s copies in line with the document: right number of
@@ -248,11 +248,12 @@ pub(crate) fn empty(kind: crate::recipe::RecipeKind, sources: Vec<EntityId>) -> 
         constraints: Vec::new(),
         include_fill: false,
         include_style: true,
+        offset_style: None,
     }
 }
 
-/// Set what a pattern's copies take from their source (#536): turning
-/// **Include style** on gives every copy its source's style, and off the
+/// Set what a pattern's, mirror's or offset's copies take from their source
+/// (#536, #563): turning **Include style** on gives every copy its source's style, and off the
 /// default style; **Include region fill** is resolved when fills are
 /// ([`crate::region_fill::resolve`]).
 pub(crate) fn set_include(
@@ -263,20 +264,57 @@ pub(crate) fn set_include(
     patches: &mut Vec<Patch>,
 ) -> Result<(), DocError> {
     let before = doc.recipe(rid).ok_or(DocError::UnknownRecipe(rid))?.clone();
-    if !before.kind.is_pattern() {
+    if !before.can_include() {
         return Err(DocError::Invalid(
-            "only a pattern's copies can include the source's fill and style".to_owned(),
+            "only patterns, mirrors and offsets can include the source's fill and style".to_owned(),
         ));
     }
+    let offset = matches!(before.kind, RecipeKind::Offset { .. });
+    let changed = style != before.follows_style();
     let after = Recipe {
         include_fill: fill,
-        include_style: style,
+        include_style: if offset { before.include_style } else { style },
+        offset_style: if offset && changed {
+            Some(style)
+        } else {
+            before.offset_style
+        },
         ..before.clone()
     };
     if after == before {
         return Ok(());
     }
-    if style != before.include_style {
+    if changed && offset {
+        // An offset's curves aren't copies one for one: they take the first
+        // source's style, as new ones do.
+        let of = before
+            .sources
+            .iter()
+            .find_map(|s| doc.entity(*s))
+            .filter(|_| style)
+            .map_or_else(crate::style::Style::default, |e| e.style.clone());
+        let curves: Vec<EntityId> = before.instances().collect();
+        for id in curves {
+            let Some(was) = doc
+                .entity(id)
+                .filter(|e| e.geom.kind() != EntityKind::Point)
+            else {
+                continue;
+            };
+            let now = Entity {
+                style: of.clone(),
+                ..was.clone()
+            };
+            if now != *was {
+                let p = Patch::Entity {
+                    id,
+                    before: Some(was.clone()),
+                    after: Some(now),
+                };
+                record(doc, patches, p);
+            }
+        }
+    } else if changed {
         let cl = recipe::copied(doc, &before.kind, &before.sources);
         let live = (0..before.pool.len()).filter(|k| before.is_live(*k));
         let pairs: Vec<(EntityId, EntityId)> = live

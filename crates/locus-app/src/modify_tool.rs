@@ -221,6 +221,10 @@ pub struct CornerSettings {
     pub sharp: bool,
     /// New offsets take the whole chain through the picked curve (#218).
     pub offset_chain: bool,
+    /// What a new offset takes from its source (#563): the fill is off, so
+    /// an offset drawn round a filled shape doesn't fill the band between.
+    pub offset_fill: bool,
+    pub offset_style: bool,
     /// What the dialog's fields hold: numbers in display units, or
     /// expressions over parameters (SPEC §5).
     pub text: CornerText,
@@ -260,6 +264,8 @@ impl Default for CornerSettings {
             offset: 2.0,
             sharp: true,
             offset_chain: true,
+            offset_fill: false,
+            offset_style: true,
             text: CornerText::default(),
         }
     }

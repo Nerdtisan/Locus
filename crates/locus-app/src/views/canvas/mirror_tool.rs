@@ -32,6 +32,9 @@ pub struct MirrorDraft {
     pub picking: bool,
     /// Leave out curves that lie on the mirror line (design §6.9).
     pub merge: bool,
+    /// What the copies take from their source (#563).
+    pub include_fill: bool,
+    pub include_style: bool,
     preview: Option<(String, Vec<Shape>)>,
 }
 
@@ -41,6 +44,8 @@ impl Default for MirrorDraft {
             axis: None,
             picking: true,
             merge: true,
+            include_fill: true,
+            include_style: true,
             preview: None,
         }
     }
@@ -90,10 +95,18 @@ impl AppState {
         if sources.is_empty() {
             return Err("Select the objects to mirror".to_owned());
         }
-        Ok(Command::AddRecipe {
+        let add = Command::AddRecipe {
             kind: RecipeKind::Mirror { axis },
             sources,
-        })
+        };
+        let d = &self.tools.mirror;
+        Ok(crate::views::recipes::with_include(
+            self.doc.sketcher.document(),
+            add,
+            d.include_fill,
+            d.include_style,
+            true,
+        ))
     }
 
     /// Pointer input while Mirror is active: pick the line, or select.
@@ -258,6 +271,13 @@ impl AppState {
                     crate::theme::checkbox(ui, &mut d.merge, "Merge on mirror line").on_hover_text(
                         "Leave out curves that lie on the mirror line, so nothing is cut twice",
                     )
+                });
+                row(ui, "Include", |ui| {
+                    crate::views::recipes::include_boxes(
+                        ui,
+                        &mut d.include_fill,
+                        &mut d.include_style,
+                    );
                 });
                 if d.picking {
                     ui.weak("Click the mirror line on the canvas (Esc to select objects)");

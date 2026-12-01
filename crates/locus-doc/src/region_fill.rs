@@ -12,6 +12,7 @@
 use crate::document::Document;
 use crate::error::DocError;
 use crate::ids::EntityId;
+use crate::recipe::RecipeKind;
 use crate::style::Fill;
 use locus_region::RegionKey;
 use serde::{Deserialize, Serialize};
@@ -178,7 +179,8 @@ type Split = (
 ///   from its own curves on the current geometry, and every piece inside it
 ///   keeps its fill. The innermost such region wins. Else
 /// - the fill of the source's region, when it is a copy made by a pattern
-///   that includes region fills (#536).
+///   or mirror, or bounded by an offset, that includes region fills (#536,
+///   #563).
 ///
 /// One entry per region, in the order of `regions`.
 #[must_use]
@@ -238,6 +240,11 @@ fn resolve_one(
         }
     }
     let copies = copies.filter(|_| depth < MAX_COPY_DEPTH)?;
+    if let Some(from) = copies.offsets.get(&i).filter(|j| **j != i)
+        && let Some(f) = resolve_one(doc, regions, split, Some(copies), *from, depth + 1)
+    {
+        return Some(f);
+    }
     // Each copy whose curves bound this region: the source's region at the
     // same place in the source.
     let mut seen: Vec<(usize, usize)> = Vec::new();
@@ -264,7 +271,7 @@ fn resolve_one(
         {
             // A gradient that turns with its shape turns with the copy.
             if let Some(g) = f.gradient.as_deref_mut().filter(|g| g.rotate_with_shape) {
-                g.frame_angle = crate::image::wrap_angle(g.frame_angle + xf.turn());
+                xf.turn(g);
             }
             return Some(f);
         }
@@ -272,11 +279,13 @@ fn resolve_one(
     None
 }
 
-/// The patterns that include region fills (#536).
+/// The recipes that include region fills (#536, #563).
 struct Copies {
     patterns: Vec<CopyFills>,
     /// Which pattern and copy made each curve.
     owner: std::collections::HashMap<u64, (usize, usize)>,
+    /// Offsets: the region each bounds, and the one its source bounds.
+    offsets: std::collections::HashMap<usize, usize>,
 }
 
 struct CopyFills {
@@ -290,12 +299,24 @@ impl Copies {
         let mut out = Self {
             patterns: Vec::new(),
             owner: std::collections::HashMap::new(),
+            offsets: std::collections::HashMap::new(),
         };
         for r in doc.recipes().values() {
-            if !r.include_fill || !r.kind.is_pattern() || r.feature_suppressed {
+            if !r.include_fill || r.feature_suppressed {
                 continue;
             }
-            let Ok(slots) = crate::recipe::slots(doc, &r.kind, &r.sources) else {
+            let slots = match r.kind {
+                RecipeKind::Mirror { .. } => {
+                    crate::recipe::transform(doc, &r.kind, 0).map(|x| vec![x])
+                }
+                RecipeKind::Offset { .. } => {
+                    out.offsets.extend(offset_regions(doc, r, regions));
+                    continue;
+                }
+                _ if r.kind.is_pattern() => crate::recipe::slots(doc, &r.kind, &r.sources),
+                _ => continue,
+            };
+            let Ok(slots) = slots else {
                 continue;
             };
             let sources = crate::recipe::copied(doc, &r.kind, &r.sources);
@@ -322,8 +343,41 @@ impl Copies {
                 regions: of_source,
             });
         }
-        (!out.patterns.is_empty()).then_some(out)
+        (!out.patterns.is_empty() || !out.offsets.is_empty()).then_some(out)
     }
+}
+
+/// The region offset `r`'s curves bound, and the one its source's bound, for
+/// a closed chain of curves: an outward offset's is the band round the
+/// source (its hole is the source), an inward one's the area inside.
+fn offset_regions(
+    doc: &Document,
+    r: &crate::recipe::Recipe,
+    regions: &[locus_region::Region],
+) -> Vec<(usize, usize)> {
+    let curve = |id: &EntityId| {
+        doc.entity(*id)
+            .is_some_and(|e| !matches!(e.geom, crate::entity::Geom::Point { .. }))
+    };
+    let set = |ids: Vec<EntityId>| -> std::collections::BTreeSet<u64> {
+        ids.into_iter().map(|e| e.get()).collect()
+    };
+    let made = set(r.instances().filter(curve).collect());
+    let source = set(r.sources.iter().copied().filter(curve).collect());
+    let bounded = |by: &std::collections::BTreeSet<u64>| -> Vec<usize> {
+        regions
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.key.bounds.iter().all(|b| by.contains(b)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    // A source that bounds several regions (a text's letters) has no one
+    // fill to give.
+    let [from] = bounded(&source)[..] else {
+        return Vec::new();
+    };
+    bounded(&made).into_iter().map(|i| (i, from)).collect()
 }
 
 /// The fills that regions bounded by `r`'s copies take from its source
@@ -705,25 +759,197 @@ mod pattern_tests {
         assert_eq!(widths(&sk), [plain], "one undo step");
     }
 
-    #[test]
-    fn only_patterns_have_the_options() {
-        let (mut sk, l, _) = rect();
-        let id = add(
-            &mut sk,
-            RecipeKind::Offset {
-                distance: 1.0,
-                sharp: true,
-                expr: None,
-            },
-            &l,
-        );
-        assert!(
-            sk.apply(&Command::SetRecipeInclude {
-                id,
-                fill: true,
-                style: true
+    fn mirror(sk: &mut Sketcher) -> RecipeKind {
+        let mut add = |geom| {
+            sk.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: true,
+                geom,
+                style: Default::default(),
             })
-            .is_err()
-        );
+            .unwrap()
+            .entities[0]
+        };
+        let mut at = |x, y| {
+            add(crate::entity::Geom::Point {
+                pos: locus_geom::Vec2::new(x, y),
+            })
+        };
+        let (start, end) = (at(0.0, -30.0), at(0.0, 30.0));
+        let axis = add(crate::entity::Geom::Line { start, end });
+        RecipeKind::Mirror { axis }
+    }
+
+    fn offset(distance: f64) -> RecipeKind {
+        RecipeKind::Offset {
+            distance,
+            sharp: true,
+            expr: None,
+        }
+    }
+
+    /// #563: a mirror's copy takes the fill and follows it; a Rotate with
+    /// shape gradient flips with it, and paints mirrored colours.
+    #[test]
+    fn mirrors_include_the_fill() {
+        for follow in [true, false] {
+            let (mut sk, l, _) = rect();
+            let kind = mirror(&mut sk);
+            let id = add(&mut sk, kind, &l);
+            let mut g = Gradient::linear_from(RED);
+            g.rotate_with_shape = follow;
+            g.to = locus_geom::Vec2::new(0.7, 0.9);
+            let mut f = RegionFill::colour(RED);
+            f.gradient = Some(Box::new(g));
+            fill_source(&mut sk, &l, Some(f));
+            assert_eq!(painted(&sk).len(), 1, "off: the source only");
+            include(&mut sk, id, true, true);
+            assert_eq!(painted(&sk).len(), 2);
+            let colour = |x: f64, y: f64| {
+                let p = locus_geom::Vec2::new(x, y);
+                let i = sk.regions().iter().position(|r| r.contains(p)).unwrap();
+                let g = sk.region_fills()[i].clone().unwrap().gradient.unwrap();
+                let fr = crate::gradient::region_frame(&sk.regions()[i], &g).unwrap();
+                crate::gradient::paint_at(&g, &fr, 1.0, p).0
+            };
+            let same = [(11.0, 0.3), (13.5, 1.7), (12.0, 1.0)]
+                .iter()
+                .all(|(x, y)| {
+                    let (a, b) = (colour(*x, *y), colour(-x, *y));
+                    (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6)
+                });
+            assert_eq!(same, follow, "mirrored only when it follows the shape");
+        }
+    }
+
+    /// #563: an outward offset's band and an inward one's inside take the
+    /// source's fill; its own fill wins, also when the distance changes.
+    #[test]
+    fn offsets_include_the_fill() {
+        for d in [1.0, -0.5] {
+            let (mut sk, l, _) = rect();
+            let id = add(&mut sk, offset(d), &l);
+            fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+            assert_eq!(painted(&sk), [RED]);
+            include(&mut sk, id, true, false);
+            assert_eq!(painted(&sk), [RED; 2], "{d}");
+            sk.apply(&Command::EditRecipe {
+                id,
+                kind: offset(d * 1.5),
+            })
+            .unwrap();
+            assert_eq!(painted(&sk), [RED; 2]);
+            // Its own fill, kept as the distance changes (#515).
+            let own = sk
+                .regions()
+                .iter()
+                .map(|r| r.key.clone())
+                .find(|k| k.bounds != l.iter().map(|e| e.get()).collect::<Vec<_>>())
+                .unwrap();
+            sk.apply(&Command::SetRegionFill {
+                regions: vec![own],
+                fill: Some(RegionFill::colour([0, 0, 9])),
+            })
+            .unwrap();
+            sk.apply(&Command::EditRecipe {
+                id,
+                kind: offset(d),
+            })
+            .unwrap();
+            let mut p = painted(&sk);
+            p.sort_unstable();
+            assert_eq!(p, [[0, 0, 9], RED]);
+            include(&mut sk, id, false, false);
+            assert_eq!(painted(&sk).len(), 2, "its own stays");
+        }
+    }
+
+    /// #563: styles on a mirror and an offset. An offset from an older file
+    /// keeps going its own way until the option is set.
+    #[test]
+    fn mirrors_and_offsets_include_the_style() {
+        let wide = |sk: &mut Sketcher, l: &[EntityId], w: f64| {
+            sk.apply(&Command::SetStyle {
+                entities: l.to_vec(),
+                patch: StylePatch {
+                    width: Some(w),
+                    ..StylePatch::default()
+                },
+            })
+            .unwrap();
+        };
+        let widths = |sk: &Sketcher, id: RecipeId| -> Vec<f64> {
+            let d = sk.document();
+            let mut w: Vec<f64> = d
+                .recipe(id)
+                .unwrap()
+                .instances()
+                .filter(|e| d.line(*e).is_some() || d.arc(*e).is_some())
+                .map(|e| d.entity(e).unwrap().style.width)
+                .collect();
+            w.dedup();
+            w
+        };
+        let plain = Style::default().width;
+        for mirrored in [true, false] {
+            let (mut sk, l, _) = rect();
+            wide(&mut sk, &l, 2.0);
+            let kind = if mirrored {
+                mirror(&mut sk)
+            } else {
+                offset(1.0)
+            };
+            let id = add(&mut sk, kind, &l);
+            assert_eq!(widths(&sk, id), [2.0]);
+            wide(&mut sk, &l, 3.0);
+            let was = if mirrored { 3.0 } else { 2.0 };
+            assert_eq!(widths(&sk, id), [was], "as before #563");
+            include(&mut sk, id, true, mirrored);
+            assert_eq!(widths(&sk, id), [was], "the fill alone changes no style");
+            if !mirrored {
+                include(&mut sk, id, false, true);
+                assert_eq!(widths(&sk, id), [3.0], "takes it");
+            }
+            wide(&mut sk, &l, 4.0);
+            assert_eq!(widths(&sk, id), [4.0], "follows");
+            include(&mut sk, id, false, false);
+            assert_eq!(widths(&sk, id), [plain]);
+            wide(&mut sk, &l, 5.0);
+            assert_eq!(widths(&sk, id), [plain]);
+            let text = crate::file::save(sk.document()).unwrap();
+            let mut back = Sketcher::new(crate::file::load(&text).unwrap());
+            if mirrored {
+                for suppressed in [true, false] {
+                    back.apply(&Command::SetRecipeSuppressed { id, suppressed })
+                        .unwrap();
+                }
+            } else {
+                // Rounder corners make new curves.
+                back.apply(&Command::EditRecipe {
+                    id,
+                    kind: RecipeKind::Offset {
+                        distance: 1.0,
+                        sharp: false,
+                        expr: None,
+                    },
+                })
+                .unwrap();
+            }
+            assert_eq!(widths(&back, id), [plain], "new ones too");
+            sk.undo().unwrap();
+            sk.undo().unwrap();
+            assert_eq!(widths(&sk, id), [4.0], "one undo step");
+        }
+    }
+
+    #[test]
+    fn exploding_a_mirror_keeps_its_fill() {
+        let (mut sk, l, _) = rect();
+        let kind = mirror(&mut sk);
+        let id = add(&mut sk, kind, &l);
+        include(&mut sk, id, true, true);
+        fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+        sk.apply(&Command::ExplodeRecipe { id }).unwrap();
+        assert_eq!(painted(&sk), [RED; 2]);
     }
 }

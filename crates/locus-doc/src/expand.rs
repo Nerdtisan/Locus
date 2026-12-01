@@ -16,10 +16,12 @@ use crate::error::DocError;
 use crate::ids::{EntityId, LayerId};
 use crate::offset::{Out, emit, pieces_within};
 use crate::recipe::MAX_INSTANCE_ENTITIES;
+use crate::strokes::DocStroke;
 use crate::style::{DEFAULT_WIDTH, Style};
 use locus_region::Seg;
-use locus_stroke::{Limits, LineStyle, OutPiece, chains, dashes, layer_strokes, outline};
+use locus_stroke::{Chain, Limits, LineStyle, OutPiece, dashes, layer_strokes, outline};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The Expand tolerance's default, mm (owner decision 2026-11-24).
 pub const DEFAULT_EXPAND_TOL: f64 = 0.01;
@@ -67,8 +69,7 @@ pub(crate) fn plan(
             value: tol,
         });
     }
-    // Group in first-seen order, so the output is deterministic.
-    let mut groups: Vec<(LayerId, Style, Vec<Vec<Seg>>)> = Vec::new();
+    let mut picked: BTreeMap<EntityId, Vec<Seg>> = BTreeMap::new();
     let mut sources = Vec::new();
     for &id in ids {
         let e = doc.entity(id).ok_or(DocError::UnknownEntity(id))?;
@@ -87,33 +88,40 @@ pub(crate) fn plan(
             ));
         }
         let segs = pieces_within(doc, id, false, tol * 0.5);
-        if segs.is_empty() {
+        if segs.is_empty() || picked.contains_key(&id) {
             continue;
         }
         sources.push(id);
-        // A curve whose profile strokes alone (#527) is a group of its own.
-        let drawn = doc.drawn_style(e);
-        let alone = drawn.line.strokes_alone();
-        match groups
-            .iter_mut()
-            .find(|(l, s, _)| !alone && *l == e.layer && *s == drawn)
-        {
-            Some((_, _, v)) => v.push(segs),
-            None => groups.push((e.layer, drawn, vec![segs])),
-        }
+        picked.insert(id, segs);
     }
     if sources.is_empty() {
         return Err(DocError::NothingToDo("expand to geometry"));
+    }
+    // The strokes as they are drawn (#579), whatever is picked of them, in
+    // one group per layer and style in first-seen order (deterministic).
+    let mut groups: Vec<(LayerId, Style, Vec<Chain>)> = Vec::new();
+    for s in doc.strokes() {
+        let runs = picked_runs(&s, &picked);
+        if runs.is_empty() {
+            continue;
+        }
+        match groups
+            .iter_mut()
+            .find(|(l, st, _)| *l == s.layer && *st == s.style)
+        {
+            Some((_, _, v)) => v.extend(runs),
+            None => groups.push((s.layer, s.style, runs)),
+        }
     }
     let limits = Limits::default();
     let mut result = Vec::new();
     let mut total = 0usize;
     let err = |e: locus_stroke::StrokeError| DocError::Invalid(format!("expand: {e}"));
-    for (layer, style, items) in groups {
+    for (layer, style, paths) in groups {
         // One output group per stroke (#429): the object's own, then each
         // extra stroke in its own colour and pen.
         let mut per_stroke: Vec<StrokeOut> = Vec::new();
-        for chain in chains(items) {
+        for chain in paths {
             let strokes = layer_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
             for ls in strokes {
                 let mut out = Vec::new();
@@ -179,6 +187,43 @@ pub(crate) fn plan(
         }
     }
     Ok((result, sources))
+}
+
+/// The parts of a stroke that are picked: all of it, or each run of picked
+/// curves, which is then a path of its own.
+fn picked_runs(s: &DocStroke, picked: &BTreeMap<EntityId, Vec<Seg>>) -> Vec<Chain> {
+    let mut curves = s.curves.clone();
+    let mut closed = s.closed;
+    if let Some(gap) = curves.iter().position(|(id, _)| !picked.contains_key(id)) {
+        // A loop with a gap runs from the gap round.
+        if closed {
+            curves.rotate_left(gap);
+        }
+        closed = false;
+    }
+    let mut out: Vec<Chain> = Vec::new();
+    let mut open = false;
+    for (id, back) in curves {
+        let Some(segs) = picked.get(&id) else {
+            open = false;
+            continue;
+        };
+        if !open {
+            out.push(Chain {
+                segs: Vec::new(),
+                closed,
+            });
+            open = true;
+        }
+        if let Some(c) = out.last_mut() {
+            if back {
+                c.segs.extend(segs.iter().rev().map(Seg::reversed));
+            } else {
+                c.segs.extend_from_slice(segs);
+            }
+        }
+    }
+    out
 }
 
 /// One closed outline loop as entities: lines and arcs as [`emit`] writes
