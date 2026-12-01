@@ -271,6 +271,13 @@ pub struct MachineProfile {
 }
 
 impl MachineProfile {
+    /// Does the profile's format keep fills and gradients? DXF, HPGL and
+    /// plugin formats write lines only.
+    #[must_use]
+    pub fn keeps_fills(&self) -> bool {
+        matches!(self.format.as_str(), "svg" | "pdf" | "png")
+    }
+
     /// Check every field. Run on import; built-ins are checked by a test.
     ///
     /// # Errors

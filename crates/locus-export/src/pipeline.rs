@@ -34,6 +34,9 @@ pub struct Paint {
     /// Caps, joins and alignment (#428): the object's on a Draw layer,
     /// the default elsewhere (machine software reads the hairline only).
     pub line: LineStyle,
+    /// A line of a gradient's hatch (#436), not a stroke of its own: the
+    /// preview draws it fine. Written like any other path.
+    pub hatch: bool,
 }
 
 /// One drawable primitive, in document millimetres (Y-up).
@@ -319,6 +322,7 @@ impl ExportLayer {
         }
         if !self.uses_object_style() {
             return Paint {
+                hatch: false,
                 stroke: self.colour,
                 width: self.hairline,
                 opacity: 1.0,
@@ -331,6 +335,7 @@ impl ExportLayer {
             .first()
             .map_or_else(Style::default, |seg| self.style_of(seg.entity));
         Paint {
+            hatch: false,
             stroke: match s.stroke {
                 Stroke::ByLayer => self.colour,
                 Stroke::Colour(c) => c,
@@ -398,6 +403,7 @@ impl ExportLayer {
             .skip(1)
             .flat_map(|ls| {
                 let paint = Paint {
+                    hatch: false,
                     stroke: ls.colour.unwrap_or(base.stroke),
                     width: ls.width,
                     opacity: base.opacity,
@@ -671,9 +677,23 @@ impl ExportModel {
     /// PDF and PNG, which draw exact dashes natively.
     #[must_use]
     pub fn dashes_as_paths(&self, corners_only: bool) -> ExportModel {
+        // Writers without dashes have no fills either, so a hatched gradient
+        // is lines.
+        self.split(corners_only, !corners_only)
+    }
+
+    /// The strokes `profile`'s format draws (#572): every dash and extra
+    /// stroke, and a hatched gradient's lines where the format has no fills.
+    /// Machine preview shows this, and the lines-only writers start from the
+    /// same split, so they can't disagree. Without a profile, as for SVG.
+    #[must_use]
+    pub fn as_written(&self, profile: Option<&crate::profile::MachineProfile>) -> ExportModel {
+        self.split(false, profile.is_some_and(|p| !p.keeps_fills()))
+    }
+
+    fn split(&self, corners_only: bool, hatch: bool) -> ExportModel {
         let mut m = self.with_extra_strokes();
-        if !corners_only {
-            // These writers have no fills, so a hatched gradient is lines.
+        if hatch {
             m.hatch_fills();
         }
         for l in &mut m.layers {
@@ -710,6 +730,7 @@ impl ExportModel {
             // Plain lines in the object's pen: no dashes or extra strokes.
             for p in &mut lines {
                 p.paint = Some(Paint {
+                    hatch: true,
                     line: LineStyle::default(),
                     ..l.paint(p)
                 });

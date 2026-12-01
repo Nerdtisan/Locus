@@ -17,9 +17,13 @@ use locus_doc::{Boolean, BooleanId, Command, EntityId};
 use locus_geom::Vec2;
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Screen-space flatness for fills and outlines, in points.
 const FLAT_PT: f64 = 0.25;
+
+/// The hatch on the canvas: the scene and selection it is for, its lines.
+type Hatch = (u64, Vec<RegionKey>, Arc<Vec<(Vec2, Vec2)>>);
 
 /// A combine in progress: targets fixed, tools being picked.
 #[derive(Debug, Clone)]
@@ -442,6 +446,71 @@ impl AppState {
         }
     }
 
+    /// Is this region's own fill on the canvas?
+    fn fill_shown(&self, k: &RegionKey) -> bool {
+        self.view.display.fills && self.resolved_fill(k).is_some_and(|f| f.painted().is_some())
+    }
+
+    /// The selected regions' gradient hatch (#572), faint, so choosing Hatch
+    /// or its spacing shows at once. Kept until the document or the
+    /// selection changes.
+    fn draw_hatch(&self, painter: &Painter, rect: Rect, dark: bool) {
+        let keys: Vec<RegionKey> = self.selection.regions.selected.iter().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let stamp = self.doc.scene_stamp;
+        let id = egui::Id::new("locus.gradient.hatch");
+        let kept: Option<Hatch> = painter.ctx().data(|d| d.get_temp(id));
+        let lines = match kept {
+            Some((s, k, l)) if s == stamp && k == keys => l,
+            _ => {
+                let l = Arc::new(self.hatch_lines(&keys));
+                let kept: Hatch = (stamp, keys, l.clone());
+                painter.ctx().data_mut(|d| d.insert_temp(id, kept));
+                l
+            }
+        };
+        let grey = if dark { 235 } else { 40 };
+        let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(grey, grey, grey, 150));
+        let view = &self.view.camera;
+        for (a, b) in lines.iter() {
+            let ends = [view.to_screen(*a, rect), view.to_screen(*b, rect)];
+            if rect.intersects(Rect::from_two_pos(ends[0], ends[1])) {
+                painter.line_segment(ends, stroke);
+            }
+        }
+    }
+
+    /// Where the machine would draw `keys`' hatch; nothing on layers that
+    /// leave it out.
+    pub(crate) fn hatch_lines(&self, keys: &[RegionKey]) -> Vec<(Vec2, Vec2)> {
+        let doc = self.doc.sketcher.document();
+        let knocked = self.doc.sketcher.knocked_out();
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(i) = self.regions().iter().position(|r| r.key == *k) else {
+                continue;
+            };
+            let r = &self.regions()[i];
+            let ignored = locus_doc::regions::layer_of(doc, r)
+                .and_then(|l| doc.layer(l))
+                .is_none_or(|l| {
+                    super::machine::hatch_ignored(&l.operation) || !l.operation.is_exportable()
+                });
+            let Some((g, frame, opacity)) = self.region_gradient(r).filter(|_| !ignored) else {
+                continue;
+            };
+            let area = match knocked.get(i) {
+                Some(Some(a)) => a.clone(),
+                _ => r.to_area(),
+            };
+            let hatch = locus_export::gradient_hatch::hatch(area, &g, &frame, opacity);
+            out.extend(hatch.iter().map(|p| (p.start(), p.end())));
+        }
+        out
+    }
+
     /// Region shading, the combine preview and recipe results, under the
     /// geometry. Hidden while dragging: regions update when the drag ends.
     pub(crate) fn draw_regions(&self, painter: &Painter, rect: Rect, dark: bool) {
@@ -528,11 +597,23 @@ impl AppState {
                 draw_preview(painter, view, rect, &area, t.result);
             }
         } else {
+            // A filled region keeps its true colours while it is edited
+            // (#582): selected, it is outlined instead of shaded.
             for k in &self.selection.regions.selected {
-                shade(k, with_alpha(t.selected, 80));
+                if self.fill_shown(k) {
+                    if let Some(r) = self.region(k) {
+                        let s = Stroke::new(3.0, t.selected);
+                        outline(painter, view, rect, &region_loops(r), s);
+                    }
+                } else {
+                    shade(k, with_alpha(t.selected, 80));
+                }
             }
+            self.draw_hatch(painter, rect, dark);
         }
-        if let Some(k) = &self.selection.regions.hover {
+        if let Some(k) = &self.selection.regions.hover
+            && !(self.selection.regions.selected.contains(k) && self.fill_shown(k))
+        {
             shade(k, with_alpha(t.hover, 50));
         }
     }
@@ -844,5 +925,79 @@ mod tests {
             c.region_fill(&r),
             Some(Color32::from_rgba_unmultiplied(10, 200, 30, 128))
         );
+    }
+
+    /// The vertex colours `draw_regions` paints inside the canvas, and how
+    /// many plain line segments it draws.
+    fn painted(c: &AppState, dark: bool) -> (Vec<Color32>, usize) {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..egui::RawInput::default()
+        };
+        let out = ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, dark));
+        let (mut colours, mut lines) = (Vec::new(), 0);
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Mesh(m) => colours.extend(m.vertices.iter().map(|v| v.color)),
+                egui::Shape::LineSegment { .. } => lines += 1,
+                _ => {}
+            }
+        }
+        (colours, lines)
+    }
+
+    /// #582: selecting or hovering a filled region paints it as unselected
+    /// does, solid or gradient, in both themes; without a fill it is still
+    /// shaded. #572: a selected hatched gradient shows its hatch.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_selected_region_keeps_its_true_colours() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_doc::gradient::{Gradient, GradientMachine};
+        use locus_doc::region_fill::RegionFill;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(20.0, 10.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.view.display.fills = true;
+        c.view.camera.center = Vec2::new(10.0, 5.0);
+        let key = c.regions()[0].key.clone();
+        let mut hatch = Gradient::linear_from([0, 0, 0]);
+        hatch.machine = GradientMachine::Hatch {
+            min_spacing: 0.5,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        let solid = RegionFill::colour([10, 200, 30]);
+        let gradient = RegionFill {
+            gradient: Some(Box::new(hatch)),
+            ..solid.clone()
+        };
+        for (fill, lines) in [(Some(solid), false), (Some(gradient), true), (None, false)] {
+            let filled = fill.is_some();
+            c.apply_reporting(&Command::SetRegionFill {
+                regions: vec![key.clone()],
+                fill,
+            });
+            for dark in [false, true] {
+                c.selection.regions.selected.clear();
+                c.selection.regions.hover = None;
+                let (plain, none) = painted(&c, dark);
+                c.selection.regions.selected.insert(key.clone());
+                c.selection.regions.hover = Some(key.clone());
+                let (selected, hatch) = painted(&c, dark);
+                assert_eq!(plain.is_empty(), !filled);
+                assert_eq!(plain == selected, filled);
+                assert_eq!((none, hatch > 5), (0, lines));
+            }
+        }
+        // No fill, no hatch.
+        assert!(c.hatch_lines(std::slice::from_ref(&key)).is_empty());
     }
 }

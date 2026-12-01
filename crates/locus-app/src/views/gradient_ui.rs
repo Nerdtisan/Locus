@@ -8,7 +8,10 @@
 use egui::{DragValue, Ui};
 use locus_doc::gradient::{Gradient, GradientKind, GradientMachine, MAX_STOPS, Stop};
 use locus_doc::region_fill::RegionFill;
+use locus_doc::{LayerId, Operation, OperationKind};
+use locus_export::MachineProfile;
 use locus_export::gradient_expand::{DEFAULT_BANDS, ExpandGradient, MAX_BANDS, MIN_BANDS};
+use locus_export::profile::MachineKind;
 use locus_geom::Vec2;
 
 /// The gradient types, with no gradient as Solid.
@@ -546,7 +549,7 @@ const HATCH: GradientMachine = GradientMachine::Hatch {
 fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
     let hatched = |g: &Gradient| matches!(g.machine, GradientMachine::Hatch { .. });
     let shared = same(gs.iter().map(|g| hatched(g)));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("On machines");
         let choices = [(Some(false), "None"), (Some(true), "Hatch")];
         if let Some(Some(on)) = crate::theme::segmented(ui, shared, &choices) {
@@ -568,50 +571,132 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
     else {
         return;
     };
-    ui.horizontal(|ui| {
-        ui.label("Spacing");
-        let field = |ui: &mut Ui, v: &mut f64, tip: &str| {
-            ui.add(
-                DragValue::new(v)
-                    .range(0.02..=100.0)
-                    .speed(0.02)
-                    .suffix(" mm"),
-            )
-            .on_hover_text(tip)
-            .changed()
-        };
-        let a = field(
-            ui,
-            &mut min_spacing,
-            "Between lines where the gradient is darkest",
+    // A row each, so every label shows in a narrow pane (#572).
+    let field = |ui: &mut Ui, v: &mut f64, tip: &str| {
+        ui.add(
+            DragValue::new(v)
+                .range(0.02..=100.0)
+                .speed(0.02)
+                .suffix(" mm"),
+        )
+        .on_hover_text(tip)
+        .changed()
+    };
+    let mut a = false;
+    let mut b = false;
+    let mut c = false;
+    egui::Grid::new("locus.gradient.hatch_rows")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Dark spacing");
+            a = field(
+                ui,
+                &mut min_spacing,
+                "Between lines where the gradient is darkest",
+            );
+            ui.end_row();
+            ui.label("Light spacing");
+            b = field(
+                ui,
+                &mut max_spacing,
+                "Between lines where it is lightest (white has none)",
+            );
+            ui.end_row();
+            ui.label("Hatch angle");
+            c = ui
+                .add(DragValue::new(&mut angle).speed(1.0).suffix("°"))
+                .on_hover_text("The lines' angle")
+                .changed();
+            ui.end_row();
+        });
+    if a || b || c {
+        if a {
+            max_spacing = max_spacing.max(min_spacing);
+        } else {
+            min_spacing = min_spacing.min(max_spacing);
+        }
+        out.machine = Some(GradientMachine::Hatch {
+            min_spacing,
+            max_spacing,
+            angle,
+        });
+    }
+    if same(gs.iter().map(|g| g.machine)).is_none() {
+        differ(ui);
+    }
+}
+
+/// Where one layer's hatch is drawn with the profile in use (#572), and the
+/// operations that would draw it when this one doesn't.
+pub(crate) fn hatch_note(
+    layer: &str,
+    op: &Operation,
+    profile: Option<&MachineProfile>,
+) -> (String, Vec<OperationKind>) {
+    let kind = op.kind();
+    if crate::views::canvas::hatch_ignored(op) || !op.is_exportable() {
+        let machine = profile.map_or(MachineKind::Generic, |p| p.machine);
+        let to = [OperationKind::Engrave, OperationKind::Draw]
+            .into_iter()
+            .filter(|k| machine.offers(*k))
+            .collect();
+        return (
+            format!(
+                "{layer} is a {} layer, so this hatch is ignored.",
+                kind.name()
+            ),
+            to,
         );
-        ui.label("to");
-        let b = field(
-            ui,
-            &mut max_spacing,
-            "Between lines where it is lightest (white has none)",
-        );
-        let c = ui
-            .add(DragValue::new(&mut angle).speed(1.0).suffix("°"))
-            .on_hover_text("The lines' angle")
-            .changed();
-        if a || b || c {
-            if a {
-                max_spacing = max_spacing.max(min_spacing);
-            } else {
-                min_spacing = min_spacing.min(max_spacing);
+    }
+    let why = match (kind, profile) {
+        (OperationKind::Engrave, _) => "an Engrave layer: drawn as lines.".to_owned(),
+        (_, Some(p)) if p.machine == MachineKind::Plotter => {
+            "your profile is a pen plotter: drawn as lines.".to_owned()
+        }
+        (_, Some(p)) if !p.keeps_fills() => format!(
+            "your profile writes {}: drawn as lines.",
+            p.format.to_uppercase()
+        ),
+        (_, Some(p)) => format!(
+            "your profile writes {}, which keeps the gradient: no lines.",
+            p.format.to_uppercase()
+        ),
+        (_, None) => {
+            "no machine profile: SVG, PDF and PNG keep the gradient, DXF and HPGL draw lines."
+                .to_owned()
+        }
+    };
+    (format!("{layer}: {why}"), Vec::new())
+}
+
+/// The hatch's note for each layer in `layers`, with a button per operation
+/// that would draw it. Returns the layer to change.
+pub(crate) fn hatch_notes(
+    ui: &mut Ui,
+    layers: &[(LayerId, String, Operation)],
+    profile: Option<&MachineProfile>,
+) -> Option<(LayerId, OperationKind)> {
+    let mut out = None;
+    for (id, name, op) in layers {
+        let (text, to) = hatch_note(name, op, profile);
+        if to.is_empty() && !text.ends_with("ignored.") {
+            ui.weak(text);
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ui.visuals().warn_fg_color, text);
+            for k in to {
+                if ui
+                    .small_button(format!("Make it {}", k.name()))
+                    .on_hover_text("Change the whole layer's operation")
+                    .clicked()
+                {
+                    out = Some((*id, k));
+                }
             }
-            out.machine = Some(GradientMachine::Hatch {
-                min_spacing,
-                max_spacing,
-                angle,
-            });
-        }
-        if same(gs.iter().map(|g| g.machine)).is_none() {
-            differ(ui);
-        }
-    });
-    ui.weak("Pen plotters, Engrave layers, DXF and HPGL draw it as lines. SVG, PDF and PNG keep the gradient; Cut and Score ignore it.");
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -821,5 +906,110 @@ mod tests {
         while insert_stop(&mut g, 0.3) {}
         assert_eq!(g.stops.len(), MAX_STOPS);
         assert!(g.validate().is_ok());
+    }
+
+    /// #572: next to Hatch, what it does here: on this layer, with this
+    /// profile.
+    #[test]
+    fn the_hatch_note_fits_the_layer_and_the_profile() {
+        let find = |id: &str, format: &str| {
+            let mut p = locus_export::profile::find(id, &[]).unwrap();
+            p.format = format.to_owned();
+            p
+        };
+        let cut = OperationKind::Cut.default_operation();
+        let (text, to) = hatch_note("Layer 1", &cut, None);
+        assert_eq!(text, "Layer 1 is a Cut layer, so this hatch is ignored.");
+        assert_eq!(to, [OperationKind::Engrave, OperationKind::Draw]);
+        // Only what the machine can run.
+        let (_, to) = hatch_note("L", &cut, Some(&find("cricut", "svg")));
+        assert!(!to.contains(&OperationKind::Engrave), "{to:?}");
+        let says = |op: OperationKind, p: Option<&MachineProfile>| {
+            let (t, to) = hatch_note("L", &op.default_operation(), p);
+            assert!(to.is_empty());
+            t
+        };
+        let dxf = find("lightburn", "dxf");
+        assert!(says(OperationKind::Draw, Some(&dxf)).contains("writes DXF: drawn"));
+        let svg = find("generic-svg", "svg");
+        assert!(says(OperationKind::Draw, Some(&svg)).contains("keeps the gradient"));
+        assert!(says(OperationKind::Draw, None).contains("no machine profile"));
+        assert!(says(OperationKind::Engrave, None).contains("drawn as lines"));
+    }
+
+    /// #572: choosing Hatch works with one region and with two, in a narrow
+    /// pane too, and shows the spacing rows.
+    #[test]
+    fn choosing_hatch_shows_its_rows() {
+        for (n, width) in [(1, 320.0), (2, 320.0), (1, 150.0), (2, 150.0)] {
+            let ctx = egui::Context::default();
+            let mut shown: Vec<Option<RegionFill>> = (0..n)
+                .map(|i| {
+                    Some(RegionFill {
+                        gradient: Some(Box::new(Gradient::linear_from([i * 90, 0, 0]))),
+                        ..RegionFill::colour([0, 0, 0])
+                    })
+                })
+                .collect();
+            let mut time = 0.0;
+            // A frame: the edit, and every text drawn with its place.
+            let mut frame = |shown: &[Option<RegionFill>], events: Vec<egui::Event>| {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let mut edit = None;
+                let out = ctx.run_ui(input, |ui| edit = fields(ui, shown, [0; 3]));
+                let mut texts = Vec::new();
+                for s in &out.shapes {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        let at = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        texts.push((t.galley.text().to_owned(), at));
+                    }
+                }
+                (edit, texts)
+            };
+            let find = |texts: &[(String, egui::Rect)], what: &str| {
+                texts.iter().find(|(t, _)| t == what).map(|(_, r)| *r)
+            };
+            frame(&shown, vec![]);
+            let (_, texts) = frame(&shown, vec![]);
+            assert!(find(&texts, "Dark spacing").is_none());
+            let at = find(&texts, "Hatch").unwrap().center();
+            assert!(at.x < width, "Hatch is in the pane");
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut edit = None;
+            for e in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(true)],
+                vec![press(false)],
+                vec![],
+            ] {
+                edit = edit.or(frame(&shown, e).0);
+            }
+            let edit = edit.unwrap();
+            for f in shown.iter_mut().flatten() {
+                let g = edit.apply(f.gradient.as_deref(), [0; 3]).unwrap();
+                assert_eq!(g.machine, HATCH);
+                f.gradient = Some(Box::new(g));
+            }
+            frame(&shown, vec![]);
+            let (_, texts) = frame(&shown, vec![]);
+            for label in ["Dark spacing", "Light spacing", "Hatch angle"] {
+                let at = find(&texts, label).unwrap();
+                assert!(at.right() <= width, "{label} at {at:?} in {width}");
+            }
+        }
     }
 }
