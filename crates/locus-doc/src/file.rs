@@ -2279,6 +2279,10 @@ fn into_document(
     if migrate_keys {
         crate::region_fill::migrate_region_keys(&mut doc);
     }
+    // Older builds left deleted shapes' fills behind (#592).
+    for key in crate::region_fill::orphans(&doc) {
+        doc.region_fills.remove(&key);
+    }
     validate(&doc)?;
     Ok(doc)
 }
@@ -4435,6 +4439,33 @@ mod tests {
             fills.iter().filter(|f| f.is_some()).count() == 1,
             "Layer 2 stays unfilled"
         );
+    }
+
+    /// #592: deleting a filled shape drops its fill in the same step, undo
+    /// brings both back, and a file with orphan fills loads without them.
+    #[test]
+    fn fills_of_deleted_shapes_are_dropped() {
+        let (doc, key) = two_layer_circles(true);
+        let circle = EntityId::new(key.bounds[0]);
+        let mut orphan = doc.clone();
+        let fill = doc.region_fill(&key).cloned().unwrap();
+        let mut ed = Editor::new(doc);
+        ed.apply(&Command::DeleteEntity { id: circle }).unwrap();
+        assert!(ed.document().entity(circle).is_none());
+        assert!(ed.document().region_fills().is_empty());
+        ed.undo().unwrap();
+        assert_eq!(ed.document().region_fill(&key), Some(&fill));
+        ed.redo().unwrap();
+        assert!(ed.document().region_fills().is_empty());
+        // Left behind by an older build.
+        let gone = locus_region::RegionKey {
+            bounds: vec![9001, 9002],
+            index: 0,
+        };
+        orphan.region_fills.insert(gone.clone(), fill);
+        let back = load(&save(&orphan).unwrap()).unwrap();
+        assert!(back.region_fill(&gone).is_none());
+        assert!(back.region_fill(&key).is_some());
     }
 
     /// #457: a v20 file whose fill was keyed to a face cut by another

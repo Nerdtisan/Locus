@@ -2346,6 +2346,21 @@ fn carry_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     out
 }
 
+/// Drop the fills of shapes that are gone, in the step that removed them
+/// (#592), so undo brings them back together.
+fn drop_orphan_fills(doc: &mut Document) -> Vec<Patch> {
+    let mut out = Vec::new();
+    for key in crate::region_fill::orphans(doc) {
+        let p = Patch::RegionFill {
+            before: doc.region_fills.get(&key).cloned(),
+            key,
+            after: None,
+        };
+        record(doc, &mut out, p);
+    }
+    out
+}
+
 /// Record a layer's change, if it is one.
 fn record_layer(
     doc: &mut Document,
@@ -2531,6 +2546,8 @@ impl Editor {
         }
         let carried = carry_fills(&mut self.doc, &patches);
         patches.extend(carried);
+        let dropped = drop_orphan_fills(&mut self.doc);
+        patches.extend(dropped);
         if !patches.is_empty() {
             self.undo.push(Transaction {
                 label: cmd.label(),
@@ -2679,6 +2696,8 @@ impl Editor {
         }
         let carried = carry_fills(&mut self.doc, &patches);
         patches.extend(carried);
+        let dropped = drop_orphan_fills(&mut self.doc);
+        patches.extend(dropped);
         if !patches.is_empty() {
             self.undo.push(Transaction {
                 label: cmd.label(),

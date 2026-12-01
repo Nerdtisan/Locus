@@ -80,6 +80,8 @@ pub struct ToolState {
     pub(crate) path_text: PathTextDraft,
     /// Bound text being slid along its path by a drag (#392).
     pub(crate) slide: Option<Slide>,
+    /// The selection being dragged as a whole (#591).
+    pub(crate) group: Option<crate::views::canvas::GroupDrag>,
     /// A selected region's gradient handle being dragged (#436).
     pub(crate) gradient_drag: Option<crate::views::canvas::GradientDrag>,
     /// The Width tool's target, focused point and drag (#426).
@@ -137,6 +139,7 @@ impl Default for ToolState {
             trace: Default::default(),
             path_text: PathTextDraft::default(),
             slide: None,
+            group: None,
             gradient_drag: None,
             width: WidthDraft::default(),
             corner: CornerSettings::default(),
