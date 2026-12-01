@@ -75,6 +75,9 @@ pub struct PatternDraft {
     pub c_count: String,
     pub c_angle: String,
     pub rotate: bool,
+    /// What the copies take from their source (#536).
+    pub include_fill: bool,
+    pub include_style: bool,
     /// Circular: a centre click away from any point lands on the nearest
     /// grid point, where a point is added for it (#368).
     pub centre_on_grid: bool,
@@ -102,6 +105,8 @@ impl Default for PatternDraft {
             c_count: "6".to_owned(),
             c_angle: "360".to_owned(),
             rotate: true,
+            include_fill: true,
+            include_style: true,
             centre_on_grid: false,
             pick: PatternPick::Objects,
             drag: None,
@@ -286,7 +291,19 @@ impl AppState {
             .pattern
             .kind(circular, units)
             .ok_or_else(|| "Pick the centre point".to_owned())?;
-        Ok(Command::AddRecipe { kind, sources })
+        let d = &self.tools.pattern;
+        let (fill, style) = (d.include_fill, d.include_style);
+        let label = format!("Add {}", kind.name().to_lowercase());
+        let add = Command::AddRecipe { kind, sources };
+        if !fill && style {
+            return Ok(add); // what a recipe starts with
+        }
+        // The recipe takes the next ID, as a new recipe always does.
+        let id = locus_doc::RecipeId::new(self.doc.sketcher.document().next_id());
+        Ok(Command::Compound {
+            label,
+            commands: vec![add, Command::SetRecipeInclude { id, fill, style }],
+        })
     }
 
     fn pattern_handles(&self, circular: bool, units: Units) -> Option<Handles> {
@@ -975,6 +992,14 @@ impl AppState {
                         }
                     });
                 }
+                // What the copies take from their source (#536).
+                use crate::views::recipes::{INCLUDE_FILL_HINT, INCLUDE_STYLE_HINT};
+                row(ui, "Include", |ui| {
+                    crate::theme::checkbox(ui, &mut d.include_fill, "Region fill")
+                        .on_hover_text(INCLUDE_FILL_HINT);
+                    crate::theme::checkbox(ui, &mut d.include_style, "Style")
+                        .on_hover_text(INCLUDE_STYLE_HINT)
+                });
                 match d.pick {
                     PatternPick::Centre => {
                         ui.weak("Click a point on the canvas");

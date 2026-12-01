@@ -223,6 +223,7 @@ All are **associative**: stored as a recipe (source entity IDs + parameters), re
 - Centre: any point (constrainable). Count + total angle (default 360°) or angular spacing; symmetric option.
 - Option: rotate instances with the pattern or keep orientation fixed.
 - Per-instance suppress; expression-driven parameters.
+- **Include region fill / Include style (M6, #536, format v33):** per pattern, set in the Pattern dialog and later in the timeline, one `SetRecipeInclude` command. With fill on, the copies' regions take the source region's fill, opacity and gradient and follow it (resolved, not stored; a copy's own fill wins; a **Rotate with shape** gradient turns with rotated copies; Explode keeps the fills). With style on (the default, as before) copies take the source's style and follow it; off, they have the default style. Not yet for mirror and offset.
 
 **Pattern along path (v2)**
 - Instances spaced along a curve/profile by count or pitch, with orientation tangent-to-path or fixed. Useful for perforations, stitching holes, decorative borders.
@@ -374,6 +375,7 @@ Export is always one-way. Native file is the source of truth.
 - Multi-strokes (format v29, #429): `LineStyle.extra`, a list of `{ offset, width, colour?, pen?, dash?, cap? }`, omitted while empty; more than 15, or a value out of range, is refused.
 - Width profiles (format v30, #426): `LineStyle.profile`, `{ points: [{ t, left, right }], seed? }`, omitted while unset; fewer than 2 or more than 64 points, positions out of order or not running 0 to 1, or a factor outside 0–20 is refused.
 - Brushes (format v32, #430): `brushes`, `{ id: { name, uid?, kind: Calligraphic { angle, roundness, size, variation? } } }`, and `LineStyle.brush`, `{ brush: id, scale?, flip_along?, flip_across?, seed? }`, both omitted while unset. More than 256 brushes, a number out of range or not finite, a name over 64 characters or a reference to a brush the document lacks is refused. Brush ids come from the shared counter. A v31 file has no brushes.
+- Pattern options (format v33, #536): `Recipe.include_fill`, omitted while false, and `include_style`, omitted while true, so an older file's patterns stay as they were.
 - The job's placement on the machine bed (`placement`, an offset in mm; format v18, #443) is omitted while unset, so a v17 file migrates unchanged.
 - Stores **solved positions** as well as constraints so files open instantly and degrade gracefully if a solve fails.
 - Versioned migrations in `locus-doc` (`v1 → v2 …`), tested with fixture files.

@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 32;
+pub const CURRENT_VERSION: u32 = 33;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -1580,8 +1580,65 @@ impl From<FileV31> for FileV32 {
     }
 }
 
-/// The newest on-disk shape. When adding v33, point this at `FileV33`.
-type Latest = FileV32;
+/// v33: a pattern says what its copies take from the source (#536):
+/// `Recipe` gains `include_fill` (omitted while false) and `include_style`
+/// (omitted while true), so an older file's patterns stay as they were. The
+/// shape is v32's; the version stops an older build from losing the fills.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV33 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+}
+
+impl From<FileV32> for FileV33 {
+    fn from(f: FileV32) -> Self {
+        FileV33 {
+            format_version: 33,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v34, point this at `FileV34`.
+type Latest = FileV33;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -1668,11 +1725,13 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV32>(text)?
+        parse::<FileV33>(text)?
+    } else if header.format_version == 32 {
+        FileV33::from(parse::<FileV32>(text)?)
     } else if header.format_version == 31 {
-        FileV32::from(parse::<FileV31>(text)?)
+        FileV33::from(FileV32::from(parse::<FileV31>(text)?))
     } else {
-        FileV32::from(FileV31::from(match header.format_version {
+        FileV33::from(FileV32::from(FileV31::from(match header.format_version {
             0 => return Err(FileError::UnknownVersion(0)),
             1 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
                 FileV5::from(FileV4::from(FileV3::from(FileV2::from(parse::<FileV1>(
@@ -1767,7 +1826,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                 });
             }
             v => return Err(FileError::UnknownVersion(v)),
-        }))
+        })))
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -3430,21 +3489,77 @@ mod tests {
     }
 
     #[test]
-    fn v32_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v32_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v32/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 32"));
+        assert!(text.contains("Calligraphic"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v32());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("include_"), "patterns stay as they were");
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v33() -> Document {
+        // `sample_v32()` with a pattern that includes fills and not styles.
+        use crate::recipe::{Axis, LinearDir, RecipeKind};
+        let mut ed = Editor::new(sample_v32());
+        let source = ed
+            .document()
+            .entities()
+            .iter()
+            .find(|(i, e)| {
+                matches!(e.geom, Geom::Line { .. }) && ed.document().driven_by(*i).is_none()
+            })
+            .map(|(i, _)| i)
+            .expect("a line");
+        let id = ed
+            .apply(&Command::AddRecipe {
+                kind: RecipeKind::Linear {
+                    dir1: LinearDir {
+                        axis: Axis::Y,
+                        count: "2".to_owned(),
+                        spacing: "500".to_owned(),
+                        symmetric: false,
+                    },
+                    dir2: None,
+                },
+                sources: vec![source],
+            })
+            .unwrap()
+            .recipes[0];
+        ed.apply(&Command::SetRecipeInclude {
+            id,
+            fill: true,
+            style: false,
+        })
+        .unwrap();
+        // A saved order lists every feature (#514): the new one too.
+        ed.apply(&Command::ReorderRecipe { id, to: 99 }).unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v33_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v33/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v32()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v33()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 32"));
-        assert!(text.contains("Calligraphic"));
-        assert_eq!(load(&text).unwrap(), sample_v32());
+        assert!(text.contains("format_version: 33"));
+        assert!(text.contains("include_fill: true") && text.contains("include_style: false"));
+        assert_eq!(load(&text).unwrap(), sample_v33());
         assert_eq!(
-            save(&sample_v32()).unwrap(),
+            save(&sample_v33()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

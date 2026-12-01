@@ -247,6 +247,13 @@ pub enum Command {
     RemoveRecipe {
         id: RecipeId,
     },
+    /// Set what a pattern's copies take from their source (#536): the
+    /// source's region fills, and its style. Both are followed while on.
+    SetRecipeInclude {
+        id: RecipeId,
+        fill: bool,
+        style: bool,
+    },
     /// Change a recipe's parameters (e.g. an offset's distance); the kind
     /// must stay the same and the sources are kept. The instances follow.
     /// Suppress or restore a whole feature from the timeline (#446, ADR
@@ -392,6 +399,7 @@ impl Command {
             Command::SetRecipeSuppressed {
                 suppressed: false, ..
             } => "Unsuppress feature".to_owned(),
+            Command::SetRecipeInclude { .. } => "Change what copies include".to_owned(),
             Command::SetInstanceSuppressed { suppressed, .. } => if *suppressed {
                 "Suppress instance"
             } else {
@@ -782,7 +790,13 @@ fn exec(
                 doc.check_unlocked(e.layer)?;
                 targets.push(*id);
                 // Instances follow their source (SPEC §6.2.1: associative).
-                targets.extend(recipe::instances_of(doc, *id).into_iter().map(|(i, _)| i));
+                // Not those of a pattern that doesn't include it (#536).
+                targets.extend(
+                    recipe::instances_of(doc, *id)
+                        .into_iter()
+                        .filter(|(_, r)| doc.recipe(*r).is_none_or(|r| r.include_style))
+                        .map(|(i, _)| i),
+                );
             }
             targets.sort_unstable();
             targets.dedup();
@@ -1485,12 +1499,25 @@ fn exec(
         }
         Command::ExplodeRecipe { id } => {
             let before = doc.recipe(*id).ok_or(DocError::UnknownRecipe(*id))?.clone();
+            // Fills the copies took from their source become their own
+            // (#536), so exploding changes nothing that is drawn.
+            for (key, fill) in crate::region_fill::taken_by_copies(doc, &before) {
+                let p = Patch::RegionFill {
+                    key,
+                    before: None,
+                    after: Some(fill),
+                };
+                record(doc, patches, p);
+            }
             let p = Patch::Recipe {
                 id: *id,
                 before: Some(before),
                 after: None,
             };
             record(doc, patches, p);
+        }
+        Command::SetRecipeInclude { id, fill, style } => {
+            crate::pattern::set_include(doc, *id, *fill, *style, patches)?;
         }
         Command::RemoveRecipe { id } => remove_recipe(doc, *id, patches)?,
         Command::EditRecipe { id, kind } => {
@@ -1690,6 +1717,8 @@ fn add_recipe(
             suppressed: std::collections::BTreeSet::new(),
             feature_suppressed: false,
             constraints: Vec::new(),
+            include_fill: false,
+            include_style: true,
         };
         record(
             doc,
@@ -1790,6 +1819,8 @@ fn add_recipe(
         suppressed: std::collections::BTreeSet::new(),
         feature_suppressed: false,
         constraints: owned,
+        include_fill: false,
+        include_style: true,
     };
     record(
         doc,
