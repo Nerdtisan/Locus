@@ -228,6 +228,21 @@ impl RecipesView {
             }
         }
         if r.kind.is_pattern() {
+            // What the copies take from their source (#536).
+            let (mut fill, mut style) = (r.include_fill, r.include_style);
+            let a = crate::theme::checkbox(ui, &mut fill, "include region fill")
+                .on_hover_text(INCLUDE_FILL_HINT)
+                .changed();
+            let b = crate::theme::checkbox(ui, &mut style, "include style")
+                .on_hover_text(INCLUDE_STYLE_HINT)
+                .changed();
+            if a || b {
+                cmds.push(Command::SetRecipeInclude {
+                    id: rid,
+                    fill,
+                    style,
+                });
+            }
             ui.label(format!("{} copies (untick to suppress)", r.active));
             ui.horizontal_wrapped(|ui| {
                 for k in 0..r.active.min(SHOWN_COPIES) {
@@ -261,6 +276,12 @@ impl RecipesView {
     }
 }
 
+/// What the pattern options do (#536), here and in the Pattern dialog.
+pub(crate) const INCLUDE_FILL_HINT: &str = "The copies take the source's region fill, opacity and \
+     gradient, and follow it. Filling a copy's own region overrides it.";
+pub(crate) const INCLUDE_STYLE_HINT: &str = "The copies take the source's stroke style and follow \
+     it. Off, they have the default style.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +296,8 @@ mod tests {
             suppressed: Default::default(),
             constraints: Vec::new(),
             feature_suppressed: false,
+            include_fill: false,
+            include_style: true,
         }
     }
 

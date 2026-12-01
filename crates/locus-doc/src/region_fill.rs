@@ -155,6 +155,15 @@ pub(crate) fn carry(
     out
 }
 
+/// A filled region that an edit split: its shape now, its layer, its fill
+/// and its area.
+type Split = (
+    locus_region::Region,
+    Option<crate::LayerId>,
+    RegionFill,
+    f64,
+);
+
 /// Each region's fill (#457): the one resolver the canvas, the Inspector
 /// and export all use, so they can't disagree. A region takes
 /// - the fill stored under its own key, if any (a stored "no fill" counts:
@@ -162,7 +171,9 @@ pub(crate) fn carry(
 /// - the fill of a filled region that an edit on the same layer split: the
 ///   stored key no longer matches any region, so that region is rebuilt
 ///   from its own curves on the current geometry, and every piece inside it
-///   keeps its fill. The innermost such region wins.
+///   keeps its fill. The innermost such region wins. Else
+/// - the fill of the source's region, when it is a copy made by a pattern
+///   that includes region fills (#536).
 ///
 /// One entry per region, in the order of `regions`.
 #[must_use]
@@ -172,12 +183,7 @@ pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<R
     }
     let live: std::collections::BTreeSet<&RegionKey> = regions.iter().map(|r| &r.key).collect();
     // Filled regions that were split: their shape now, their layer, fill.
-    let split: Vec<(
-        locus_region::Region,
-        Option<crate::LayerId>,
-        RegionFill,
-        f64,
-    )> = doc
+    let split: Vec<Split> = doc
         .region_fills
         .iter()
         .filter(|(k, f)| !live.contains(k) && f.painted().is_some())
@@ -188,23 +194,151 @@ pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<R
             Some((r, layer, f.clone(), area))
         })
         .collect();
+    let copies = Copies::new(doc, regions);
     regions
         .iter()
-        .map(|r| {
-            if let Some(f) = doc.region_fills.get(&r.key) {
-                return Some(f.clone());
+        .enumerate()
+        .map(|(i, _)| resolve_one(doc, regions, &split, copies.as_ref(), i, 0))
+        .collect()
+}
+
+/// Patterns of patterns: how many steps from a copy to its source are
+/// followed (each goes to an older recipe, so this only bounds the work).
+const MAX_COPY_DEPTH: usize = 8;
+
+fn resolve_one(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    split: &[Split],
+    copies: Option<&Copies>,
+    i: usize,
+    depth: usize,
+) -> Option<RegionFill> {
+    let r = regions.get(i)?;
+    if let Some(f) = doc.region_fills.get(&r.key) {
+        return Some(f.clone());
+    }
+    if split.is_empty() && copies.is_none() {
+        return None;
+    }
+    let p = interior_point(r)?;
+    if !split.is_empty() {
+        let layer = crate::regions::layer_of(doc, r);
+        let found = split
+            .iter()
+            .filter(|(old, l, ..)| *l == layer && old.contains(p))
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        if let Some((_, _, f, _)) = found {
+            return Some(f.clone());
+        }
+    }
+    let copies = copies.filter(|_| depth < MAX_COPY_DEPTH)?;
+    // Each copy whose curves bound this region: the source's region at the
+    // same place in the source.
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    for b in &r.key.bounds {
+        let Some(&at) = copies.owner.get(b) else {
+            continue;
+        };
+        if seen.contains(&at) {
+            continue;
+        }
+        seen.push(at);
+        let pattern = &copies.patterns[at.0];
+        let Some(xf) = pattern.slots.get(at.1) else {
+            continue;
+        };
+        let home = xf.undo(p);
+        let found = pattern
+            .regions
+            .iter()
+            .filter(|(j, _)| *j != i && regions[*j].contains(home))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((j, _)) = found
+            && let Some(mut f) = resolve_one(doc, regions, split, Some(copies), *j, depth + 1)
+        {
+            // A gradient that turns with its shape turns with the copy.
+            if let Some(g) = f.gradient.as_deref_mut().filter(|g| g.rotate_with_shape) {
+                g.frame_angle = crate::image::wrap_angle(g.frame_angle + xf.turn());
             }
-            if split.is_empty() {
-                return None;
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// The patterns that include region fills (#536).
+struct Copies {
+    patterns: Vec<CopyFills>,
+    /// Which pattern and copy made each curve.
+    owner: std::collections::HashMap<u64, (usize, usize)>,
+}
+
+struct CopyFills {
+    slots: Vec<crate::recipe::Xf>,
+    /// The regions the source's curves bound, and their areas.
+    regions: Vec<(usize, f64)>,
+}
+
+impl Copies {
+    fn new(doc: &Document, regions: &[locus_region::Region]) -> Option<Self> {
+        let mut out = Self {
+            patterns: Vec::new(),
+            owner: std::collections::HashMap::new(),
+        };
+        for r in doc.recipes().values() {
+            if !r.include_fill || !r.kind.is_pattern() || r.feature_suppressed {
+                continue;
             }
-            let p = interior_point(r)?;
-            let layer = crate::regions::layer_of(doc, r);
-            split
+            let Ok(slots) = crate::recipe::slots(doc, &r.kind, &r.sources) else {
+                continue;
+            };
+            let sources = crate::recipe::copied(doc, &r.kind, &r.sources);
+            let of_source: Vec<(usize, f64)> = regions
                 .iter()
-                .filter(|(old, l, ..)| *l == layer && old.contains(p))
-                .min_by(|a, b| a.3.total_cmp(&b.3))
-                .map(|(_, _, f, _)| f.clone())
-        })
+                .enumerate()
+                .filter(|(_, g)| {
+                    let mut b = g.key.bounds.iter();
+                    b.any(|b| sources.contains(&EntityId::new(*b)))
+                })
+                .map(|(i, g)| (i, g.area().abs()))
+                .collect();
+            if of_source.is_empty() {
+                continue;
+            }
+            let n = out.patterns.len();
+            for k in (0..r.pool.len()).filter(|k| r.is_live(*k)) {
+                for id in &r.pool[k] {
+                    out.owner.insert(id.get(), (n, k));
+                }
+            }
+            out.patterns.push(CopyFills {
+                slots,
+                regions: of_source,
+            });
+        }
+        (!out.patterns.is_empty()).then_some(out)
+    }
+}
+
+/// The fills that regions bounded by `r`'s copies take from its source
+/// (#536), to store when the copies become ordinary geometry.
+pub(crate) fn taken_by_copies(
+    doc: &Document,
+    r: &crate::recipe::Recipe,
+) -> Vec<(RegionKey, RegionFill)> {
+    if !r.include_fill || doc.region_fills.is_empty() {
+        return Vec::new();
+    }
+    let made: std::collections::BTreeSet<u64> = r.instances().map(|e| e.get()).collect();
+    let regions = crate::regions::regions(doc);
+    let fills = resolve(doc, &regions);
+    regions
+        .into_iter()
+        .zip(fills)
+        .filter(|(g, _)| g.key.bounds.iter().any(|b| made.contains(b)))
+        .filter(|(g, _)| !doc.region_fills.contains_key(&g.key))
+        .filter_map(|(g, f)| Some((g.key, f?)))
         .collect()
 }
 
@@ -281,4 +415,310 @@ pub(crate) fn migrate_object_fills(doc: &mut Document) {
         }
     }
     doc.region_fills = fills;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod pattern_tests {
+    use super::*;
+    use crate::command::Command;
+    use crate::gradient::Gradient;
+    use crate::recipe::{Axis, LinearDir, RecipeKind};
+    use crate::solve::Sketcher;
+    use crate::testutil::{line, pt};
+    use crate::{RecipeId, Style, StylePatch};
+
+    const RED: [u8; 3] = [200, 0, 0];
+
+    /// A 4 × 2 rectangle at (10, 0), and a point at the origin.
+    fn rect() -> (Sketcher, Vec<EntityId>, EntityId) {
+        let mut d = Document::new();
+        let o = pt(&mut d, 0.0, 0.0);
+        let p = [
+            pt(&mut d, 10.0, 0.0),
+            pt(&mut d, 14.0, 0.0),
+            pt(&mut d, 14.0, 2.0),
+            pt(&mut d, 10.0, 2.0),
+        ];
+        let l = (0..4).map(|i| line(&mut d, p[i], p[(i + 1) % 4])).collect();
+        (Sketcher::new(d), l, o)
+    }
+
+    fn linear(count: &str, spacing: &str) -> RecipeKind {
+        RecipeKind::Linear {
+            dir1: LinearDir {
+                axis: Axis::Y,
+                count: count.to_owned(),
+                spacing: spacing.to_owned(),
+                symmetric: false,
+            },
+            dir2: None,
+        }
+    }
+
+    fn circular(centre: EntityId) -> RecipeKind {
+        RecipeKind::Circular {
+            centre,
+            count: "4".to_owned(),
+            angle: "360".to_owned(),
+            symmetric: false,
+            rotate: true,
+        }
+    }
+
+    fn add(sk: &mut Sketcher, kind: RecipeKind, sources: &[EntityId]) -> RecipeId {
+        sk.apply(&Command::AddRecipe {
+            kind,
+            sources: sources.to_vec(),
+        })
+        .unwrap()
+        .recipes[0]
+    }
+
+    fn include(sk: &mut Sketcher, id: RecipeId, fill: bool, style: bool) {
+        sk.apply(&Command::SetRecipeInclude { id, fill, style })
+            .unwrap();
+    }
+
+    fn fill_source(sk: &mut Sketcher, l: &[EntityId], fill: Option<RegionFill>) {
+        let key = RegionKey {
+            bounds: l.iter().map(|e| e.get()).collect(),
+            index: 0,
+        };
+        assert!(sk.regions().iter().any(|r| r.key == key));
+        sk.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill,
+        })
+        .unwrap();
+    }
+
+    fn painted(sk: &Sketcher) -> Vec<[u8; 3]> {
+        let f = sk.region_fills().iter().flatten();
+        f.filter_map(RegionFill::painted).collect()
+    }
+
+    /// #536: copies take the source's fill while Include region fill is on,
+    /// follow a later change and a new count, and a copy's own fill wins.
+    #[test]
+    fn copies_follow_the_sources_fill() {
+        let (mut sk, l, o) = rect();
+        for kind in [linear("4", "5"), circular(o)] {
+            let id = add(&mut sk, kind.clone(), &l);
+            fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+            assert_eq!(sk.regions().len(), 4);
+            assert_eq!(painted(&sk), [RED], "off: the source only");
+            include(&mut sk, id, true, true);
+            assert_eq!(painted(&sk), [RED; 4]);
+            assert_eq!(sk.document().region_fills().len(), 1, "nothing stored");
+            let mut half = RegionFill::colour([0, 0, 9]);
+            half.opacity = 0.5;
+            fill_source(&mut sk, &l, Some(half));
+            assert_eq!(painted(&sk), [[0, 0, 9]; 4], "follows");
+            assert!(
+                sk.region_fills()
+                    .iter()
+                    .flatten()
+                    .all(|f| (f.opacity - 0.5).abs() < 1e-12)
+            );
+            // Saved and loaded, it is the same.
+            let text = crate::file::save(sk.document()).unwrap();
+            let back = Sketcher::new(crate::file::load(&text).unwrap());
+            assert_eq!(painted(&back), [[0, 0, 9]; 4]);
+            // A copy's own fill (or no fill) wins; removing it follows again.
+            let copy = sk
+                .regions()
+                .iter()
+                .map(|r| r.key.clone())
+                .find(|k| k.bounds != l.iter().map(|e| e.get()).collect::<Vec<_>>())
+                .unwrap();
+            let set = |sk: &mut Sketcher, fill| {
+                sk.apply(&Command::SetRegionFill {
+                    regions: vec![copy.clone()],
+                    fill,
+                })
+                .unwrap();
+            };
+            set(
+                &mut sk,
+                Some(RegionFill {
+                    fill: Fill::None,
+                    opacity: 1.0,
+                    gradient: None,
+                }),
+            );
+            assert_eq!(painted(&sk).len(), 3);
+            set(&mut sk, None);
+            assert_eq!(painted(&sk).len(), 4);
+            include(&mut sk, id, false, true);
+            assert_eq!(painted(&sk).len(), 1);
+            sk.undo().unwrap();
+            assert_eq!(painted(&sk).len(), 4, "one undo step");
+            if matches!(kind, RecipeKind::Linear { .. }) {
+                sk.apply(&Command::EditRecipe {
+                    id,
+                    kind: linear("7", "5"),
+                })
+                .unwrap();
+                assert_eq!(painted(&sk).len(), 7, "new copies too");
+            }
+            sk.apply(&Command::RemoveRecipe { id }).unwrap();
+            assert_eq!(painted(&sk).len(), 1);
+        }
+    }
+
+    /// A Rotate with shape gradient turns with circular copies; a
+    /// page-aligned one doesn't.
+    #[test]
+    fn gradients_turn_with_circular_copies() {
+        for turn in [true, false] {
+            let (mut sk, l, o) = rect();
+            let id = add(&mut sk, circular(o), &l);
+            include(&mut sk, id, true, true);
+            let mut g = Gradient::linear_from(RED);
+            g.rotate_with_shape = turn;
+            let mut f = RegionFill::colour(RED);
+            f.gradient = Some(Box::new(g));
+            fill_source(&mut sk, &l, Some(f));
+            let mut angles: Vec<i64> = sk
+                .region_fills()
+                .iter()
+                .flatten()
+                .map(|f| {
+                    f.gradient
+                        .as_ref()
+                        .unwrap()
+                        .frame_angle
+                        .to_degrees()
+                        .round() as i64
+                })
+                .map(|a| a.rem_euclid(360))
+                .collect();
+            angles.sort_unstable();
+            let want = if turn { [0, 90, 180, 270] } else { [0; 4] };
+            assert_eq!(angles, want);
+        }
+    }
+
+    /// Copies that overlap (so their regions are bounded by curves of both)
+    /// still take the fill inside each copy, and nothing outside.
+    #[test]
+    fn overlapping_copies_take_the_fill_inside_each() {
+        let (mut sk, l, _) = rect();
+        fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+        let id = add(&mut sk, linear("3", "1.5"), &l);
+        include(&mut sk, id, true, true);
+        // Three 4 × 2 rectangles 1.5 apart: 4 × 5 of filled area in all.
+        let area: f64 = sk
+            .regions()
+            .iter()
+            .zip(sk.region_fills())
+            .filter(|(_, f)| f.as_ref().is_some_and(|f| f.painted().is_some()))
+            .map(|(r, _)| r.area().abs())
+            .sum();
+        assert!((area - 20.0).abs() < 1e-6, "{area}");
+    }
+
+    /// Exploding keeps the fills the copies showed, as their own.
+    #[test]
+    fn exploding_keeps_the_fills() {
+        let (mut sk, l, _) = rect();
+        let id = add(&mut sk, linear("3", "5"), &l);
+        include(&mut sk, id, true, true);
+        fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+        sk.apply(&Command::ExplodeRecipe { id }).unwrap();
+        assert_eq!(painted(&sk), [RED; 3]);
+        fill_source(&mut sk, &l, None);
+        assert_eq!(painted(&sk), [RED; 2], "their own now");
+    }
+
+    /// A pattern of a pattern's copies: the fill comes from the first source.
+    #[test]
+    fn patterns_of_patterns_follow() {
+        let (mut sk, l, _) = rect();
+        let a = add(&mut sk, linear("2", "5"), &l);
+        include(&mut sk, a, true, true);
+        fill_source(&mut sk, &l, Some(RegionFill::colour(RED)));
+        let copies: Vec<EntityId> = sk
+            .document()
+            .recipe(a)
+            .unwrap()
+            .instances()
+            .filter(|e| sk.document().line(*e).is_some())
+            .collect();
+        let b = add(&mut sk, linear("2", "40"), &copies);
+        include(&mut sk, b, true, true);
+        assert_eq!(painted(&sk), [RED; 3]);
+    }
+
+    /// #536: Include style on follows the source (as patterns always did);
+    /// off gives copies the default style, and new ones too.
+    #[test]
+    fn copies_follow_the_sources_style_or_not() {
+        let (mut sk, l, _) = rect();
+        let wide = |sk: &mut Sketcher, w: f64| {
+            sk.apply(&Command::SetStyle {
+                entities: l.clone(),
+                patch: StylePatch {
+                    width: Some(w),
+                    ..StylePatch::default()
+                },
+            })
+            .unwrap();
+        };
+        wide(&mut sk, 2.0);
+        let id = add(&mut sk, linear("3", "5"), &l);
+        let widths = |sk: &Sketcher| -> Vec<f64> {
+            let d = sk.document();
+            let mut w: Vec<f64> = d
+                .recipe(id)
+                .unwrap()
+                .instances()
+                .filter(|e| d.line(*e).is_some())
+                .map(|e| d.entity(e).unwrap().style.width)
+                .collect();
+            w.dedup();
+            w
+        };
+        assert_eq!(widths(&sk), [2.0]);
+        wide(&mut sk, 3.0);
+        assert_eq!(widths(&sk), [3.0], "follows");
+        include(&mut sk, id, false, false);
+        let plain = Style::default().width;
+        assert_eq!(widths(&sk), [plain]);
+        wide(&mut sk, 4.0);
+        assert_eq!(widths(&sk), [plain], "no longer follows");
+        sk.apply(&Command::EditRecipe {
+            id,
+            kind: linear("5", "5"),
+        })
+        .unwrap();
+        assert_eq!(widths(&sk), [plain], "new copies too");
+        include(&mut sk, id, false, true);
+        assert_eq!(widths(&sk), [4.0], "takes the source's again");
+        sk.undo().unwrap();
+        assert_eq!(widths(&sk), [plain], "one undo step");
+    }
+
+    #[test]
+    fn only_patterns_have_the_options() {
+        let (mut sk, l, _) = rect();
+        let id = add(
+            &mut sk,
+            RecipeKind::Offset {
+                distance: 1.0,
+                sharp: true,
+                expr: None,
+            },
+            &l,
+        );
+        assert!(
+            sk.apply(&Command::SetRecipeInclude {
+                id,
+                fill: true,
+                style: true
+            })
+            .is_err()
+        );
+    }
 }
