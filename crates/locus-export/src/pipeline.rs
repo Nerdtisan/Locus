@@ -1135,14 +1135,19 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
         return Vec::new();
     }
     let regions = locus_doc::regions::regions(doc);
-    let fills = locus_doc::region_fill::resolve(doc, &regions);
-    regions
+    let mut fills = locus_doc::region_fill::resolve(doc, &regions);
+    // Letters over the shapes they lie on (#538); otherwise by key, as
+    // always, so files stay the same.
+    let (letters, shapes): (Vec<usize>, Vec<usize>) =
+        (0..regions.len()).partition(|i| locus_doc::text_regions::is_text(doc, &regions[*i]));
+    shapes
         .into_iter()
-        .zip(fills)
-        .filter_map(|(r, fill)| {
-            let fill = fill?;
+        .chain(letters)
+        .filter_map(|i| {
+            let r = &regions[i];
+            let fill = fills[i].take()?;
             let colour = fill.painted()?;
-            let layer = locus_doc::regions::layer_of(doc, &r)?;
+            let layer = locus_doc::regions::layer_of(doc, r)?;
             let l = layers.iter_mut().find(|l| l.id == layer)?;
             let hatch = fill
                 .gradient
@@ -1154,13 +1159,13 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
                     )
                 })
                 .and_then(|g| {
-                    let f = locus_doc::gradient::region_frame(&r, g)?;
-                    Some(crate::gradient_hatch::hatch(&r, g, &f, fill.opacity))
+                    let f = locus_doc::gradient::region_frame(r, g)?;
+                    Some(crate::gradient_hatch::hatch(r, g, &f, fill.opacity))
                 });
             if matches!(l.operation, Operation::Engrave(_)) {
                 if let Some(hatch) = hatch {
                     l.gradient_areas.push(crate::gradient_hatch::GradientArea {
-                        loops: crate::gradient_hatch::area_of(&r).loops,
+                        loops: crate::gradient_hatch::area_of(r).loops,
                         hatch,
                     });
                 }
@@ -1174,7 +1179,7 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
             let gradient = fill
                 .gradient
                 .as_deref()
-                .and_then(|g| locus_doc::gradient::region_frame(&r, g).map(|f| (g.clone(), f)));
+                .and_then(|g| locus_doc::gradient::region_frame(r, g).map(|f| (g.clone(), f)));
             Some(ExportFill {
                 layer,
                 paths,

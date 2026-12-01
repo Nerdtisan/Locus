@@ -93,7 +93,7 @@ impl AppState {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)] // a missing fixture should fail loudly
+#[allow(clippy::expect_used, clippy::unwrap_used)] // a missing fixture should fail loudly
 mod tests {
     use super::*;
     use crate::settings::Units;
@@ -142,5 +142,39 @@ mod tests {
             c.text_dialog(ui, ui.max_rect());
         });
         assert!(c.tools.text_dialog.is_none());
+    }
+
+    /// #538: Create regions goes through the text's own edit: on in the
+    /// settings, on in the document, one undo step, kept by later edits.
+    #[test]
+    fn create_regions_is_one_undoable_edit() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::Text);
+        c.tools.text_settings.content = "oo".to_owned();
+        c.tool_event(
+            ToolEvent::Click(Pick::free(Vec2::new(0.0, 0.0))),
+            None,
+            Units::Mm,
+        );
+        let id = c.tools.text_dialog.unwrap();
+        assert!(c.regions().is_empty(), "off by default");
+        let (stored, anchor, dir) = c
+            .document()
+            .text(id)
+            .map(|(t, a, d)| (t.clone(), a, d))
+            .unwrap();
+        let mut s = crate::views::text_ui::TextSettings::from_data(&stored);
+        s.regions = true;
+        c.commit_text_edit(id, anchor, dir, &stored, &s).unwrap();
+        assert_eq!(c.regions().len(), 2);
+        let stored = c.document().text(id).unwrap().0.clone();
+        let mut s = crate::views::text_ui::TextSettings::from_data(&stored);
+        s.content = "ooo".to_owned();
+        c.commit_text_edit(id, anchor, dir, &stored, &s).unwrap();
+        assert_eq!(c.regions().len(), 3);
+        c.undo();
+        c.undo();
+        assert!(c.regions().is_empty());
     }
 }

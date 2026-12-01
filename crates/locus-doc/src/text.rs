@@ -43,6 +43,11 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Content, font and style of a text entity, plus the cached layout.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextData {
@@ -63,6 +68,11 @@ pub struct TextData {
     /// its glyphs bent along that path ([`crate::path_text`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<Box<crate::path_text::TextPath>>,
+    /// Make a region of each closed outline (#538, format v34), so letters
+    /// can be filled, engraved as areas and used in booleans
+    /// ([`crate::text_regions`]). Omitted while false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_regions: bool,
 }
 
 impl TextData {
@@ -88,6 +98,7 @@ impl TextData {
             tracking: 0.0,
             layout: TextGeometry::default(),
             path: None,
+            create_regions: false,
         };
         t.check_style()?;
         t.layout = t.lay_out(provider)?;

@@ -2163,6 +2163,49 @@ fn revalue(doc: &mut Document, patches: &mut Vec<Patch>) -> Result<(), DocError>
     Ok(())
 }
 
+/// Move the fills of a text's letters along when its words change (#538):
+/// see [`crate::text_regions::carry`].
+fn carry_letter_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
+    let mut out = Vec::new();
+    for p in step {
+        let Patch::Entity {
+            id,
+            before: Some(b),
+            after: Some(a),
+        } = p
+        else {
+            continue;
+        };
+        let (Geom::Text { text: was, .. }, Geom::Text { text: now, .. }) = (&b.geom, &a.geom)
+        else {
+            continue;
+        };
+        let moves = crate::text_regions::carry(*id, was, now);
+        // All taken away first, so a fill never lands on one yet to move.
+        let mut moving = Vec::new();
+        for (from, to) in moves {
+            if let Some(f) = doc.region_fills.get(&from).cloned() {
+                let p = Patch::RegionFill {
+                    key: from,
+                    before: Some(f.clone()),
+                    after: None,
+                };
+                record(doc, &mut out, p);
+                moving.extend(to.map(|to| (to, f)));
+            }
+        }
+        for (key, f) in moving {
+            let p = Patch::RegionFill {
+                before: doc.region_fills.get(&key).cloned(),
+                key,
+                after: Some(f),
+            };
+            record(doc, &mut out, p);
+        }
+    }
+    out
+}
+
 /// Move the fills of regions whose curves `step` regenerated to the regions
 /// now in their place (#515, [`crate::region_fill::carry`]). `step` holds
 /// the patches already applied; the returned ones are applied too and
@@ -2171,6 +2214,7 @@ fn carry_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     if doc.region_fills.is_empty() {
         return Vec::new();
     }
+    let mut out = carry_letter_fills(doc, step);
     let changed: std::collections::BTreeSet<EntityId> = step
         .iter()
         .filter_map(|p| match p {
@@ -2185,13 +2229,12 @@ fn carry_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
                 .any(|b| changed.contains(&EntityId::new(*b)))
         })
     {
-        return Vec::new();
+        return out;
     }
     let mut before = doc.clone();
     for p in step.iter().rev() {
         p.set(&mut before, false);
     }
-    let mut out = Vec::new();
     for (from, to) in crate::region_fill::carry(doc, &before, &changed) {
         if let Some(f) = doc.region_fills.get(&from).cloned() {
             record(

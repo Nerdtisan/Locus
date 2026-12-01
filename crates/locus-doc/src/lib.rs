@@ -39,6 +39,7 @@ pub mod regions;
 pub mod solve;
 pub mod style;
 pub mod text;
+pub mod text_regions;
 pub mod transform;
 
 #[cfg(test)]
