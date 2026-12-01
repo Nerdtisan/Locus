@@ -266,6 +266,44 @@ impl Widget for Checkbox<'_> {
     }
 }
 
+/// A number field's edit: the value while it is dragged, then the value to
+/// commit, once, when it is let go or typed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edit {
+    Live(f64),
+    Done(f64),
+}
+
+/// A number that can be dragged or typed (#560), for values whose commit is
+/// one undo step: a drag reports [`Edit::Live`] as it goes and one
+/// [`Edit::Done`] on release. `salt` tells fields of one parent apart.
+pub fn number(
+    ui: &mut Ui,
+    salt: &str,
+    value: f64,
+    enabled: bool,
+    build: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
+) -> (Response, Option<Edit>) {
+    let id = ui.id().with(("number", salt));
+    let held: Option<f64> = ui.data(|d| d.get_temp(id));
+    let mut v = held.unwrap_or(value);
+    let field = build(egui::DragValue::new(&mut v).update_while_editing(false));
+    let r = ui.add_enabled(enabled, field);
+    let held = if r.changed() { Some(v) } else { held };
+    let edit = match held {
+        Some(v) if r.dragged() => {
+            ui.data_mut(|d| d.insert_temp(id, v));
+            Some(Edit::Live(v))
+        }
+        Some(v) => {
+            ui.data_mut(|d| d.remove::<f64>(id));
+            Some(Edit::Done(v))
+        }
+        None => None,
+    };
+    (r, edit)
+}
+
 /// `ui.add(Checkbox::new(checked, text))`: the app's only check box.
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
     ui.add(Checkbox::new(checked, text))

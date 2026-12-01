@@ -5,7 +5,7 @@
 
 use crate::state::AppState;
 use crate::views::style::Shared;
-use egui::{DragValue, Pos2, Sense, Stroke, Ui, vec2};
+use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
     Brush, BrushId, BrushKind, BrushUse, Command, Document, EntityId, StylePatch, Variation,
 };
@@ -39,18 +39,27 @@ pub(crate) fn new_nib(doc: &Document) -> Brush {
     }
 }
 
-/// A typed number, committed when the field is left: one undo step.
-fn typed<'a>(
-    v: &'a mut f64,
+/// A number committed when it is let go or typed: one undo step (#560).
+fn typed(
+    ui: &mut Ui,
+    salt: &str,
+    v: &mut f64,
+    speed: f64,
     range: core::ops::RangeInclusive<f64>,
-    suffix: &'a str,
-) -> DragValue<'a> {
-    DragValue::new(v)
-        .speed(0.0)
-        .range(range)
-        .max_decimals(3)
-        .update_while_editing(false)
-        .suffix(suffix)
+    suffix: &str,
+    tip: &str,
+) -> bool {
+    let (r, edit) = crate::theme::number(ui, salt, *v, true, |f| {
+        f.speed(speed).range(range).max_decimals(3).suffix(suffix)
+    });
+    r.on_hover_text(tip);
+    match edit {
+        Some(crate::theme::Edit::Done(x)) if x != *v => {
+            *v = x;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// The nib, drawn at its angle in a small box.
@@ -95,22 +104,16 @@ pub(crate) fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
         preview(ui, angle, roundness);
         egui::Grid::new("nib-fields").num_columns(2).show(ui, |ui| {
             ui.weak("Angle");
-            changed |= ui
-                .add(typed(&mut deg, -720.0..=720.0, "°"))
-                .on_hover_text("The nib's angle on the page")
-                .changed();
+            let tip = "The nib's angle on the page";
+            changed |= typed(ui, "angle", &mut deg, 0.5, -720.0..=720.0, "°", tip);
             ui.end_row();
             ui.weak("Roundness");
-            changed |= ui
-                .add(typed(&mut pc, 0.0..=100.0, " %"))
-                .on_hover_text("0 % is a flat nib, 100 % a round one")
-                .changed();
+            let tip = "0 % is a flat nib, 100 % a round one";
+            changed |= typed(ui, "round", &mut pc, 0.5, 0.0..=100.0, " %", tip);
             ui.end_row();
             ui.weak("Size");
-            changed |= ui
-                .add(typed(&mut mm, MIN_NIB_SIZE..=MAX_NIB_SIZE, " mm"))
-                .on_hover_text("The nib's width")
-                .changed();
+            let size = MIN_NIB_SIZE..=MAX_NIB_SIZE;
+            changed |= typed(ui, "size", &mut mm, 0.05, size, " mm", "The nib's width");
             ui.end_row();
             ui.weak("Variation");
             ui.horizontal(|ui| {
@@ -128,7 +131,8 @@ pub(crate) fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
                 }
                 if let Variation::Random { amount } = &mut var {
                     let mut p = *amount * 100.0;
-                    if ui.add(typed(&mut p, 0.0..=100.0, " %")).changed() {
+                    let tip = "How far the size may vary";
+                    if typed(ui, "vary", &mut p, 0.5, 0.0..=100.0, " %", tip) {
                         *amount = (p / 100.0).clamp(0.0, 1.0);
                         changed = true;
                     }
@@ -190,11 +194,15 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
         let mut pc = u.scale * 100.0;
         ui.weak("Scale");
         let range = MIN_BRUSH_SCALE * 100.0..=MAX_BRUSH_SCALE * 100.0;
-        if ui
-            .add(typed(&mut pc, range, " %"))
-            .on_hover_text("For these objects only")
-            .changed()
-        {
+        if typed(
+            ui,
+            "scale",
+            &mut pc,
+            0.5,
+            range,
+            " %",
+            "For these objects only",
+        ) {
             ask = Some(Ask::Use(Some(BrushUse {
                 scale: pc / 100.0,
                 ..u.clone()
