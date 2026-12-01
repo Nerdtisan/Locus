@@ -316,6 +316,29 @@ mod hatch {
     }
 
     /// Cut and Score ignore it, and a hostile spacing makes no hatch.
+    /// #599: Always writes the lines in SVG and PDF too, in place of the
+    /// gradient; a solid fill beside it stays.
+    #[test]
+    fn always_is_lines_in_every_format() {
+        let mut g = hatched();
+        let d = with_operation(g.clone(), Operation::Draw);
+        let svg = |d: &Document| {
+            String::from_utf8(locus_export::to_svg_model(&prepare(d, false).model)).unwrap()
+        };
+        assert!(svg(&d).contains("linearGradient"));
+        let pdf_before = locus_export::to_pdf_model(&prepare(&d, false).model);
+        g.hatch_always = true;
+        let d = with_operation(g, Operation::Draw);
+        let text = svg(&d);
+        assert!(!text.contains("linearGradient") && !text.contains("id=\"fills\""));
+        let m = prepare(&d, false).model;
+        assert!(m.fills.is_empty() && xs(&m).len() > 10);
+        // As many lines as a plotter draws.
+        let plot = prepare_for(&d, false, Some(&plotter())).model;
+        assert_eq!(xs(&m).len(), xs(&plot).len());
+        assert_ne!(locus_export::to_pdf_model(&m), pdf_before);
+    }
+
     #[test]
     fn other_layers_ignore_it_and_the_limits_hold() {
         for op in [

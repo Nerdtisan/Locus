@@ -836,7 +836,7 @@ fn legend_ui(ui: &mut Ui, app: &mut AppState, profile: Option<&locus_export::Mac
         });
     }
     for n in &app.view.machine_notes {
-        ui.weak(n);
+        crate::views::gradient_ui::wrapped(ui, egui::RichText::new(n).weak());
     }
     if !app.stroke_preview() && app.view.machine.iter().any(|p| p.band > 0.0) {
         ui.weak(

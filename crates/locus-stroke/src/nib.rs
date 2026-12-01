@@ -325,8 +325,7 @@ pub(crate) fn mesh(
             let (mut l0, mut r0) = (at(sp.ta, 1.0), at(sp.ta, -1.0));
             for t in ts {
                 let (l1, r1) = (at(t, 1.0), at(t, -1.0));
-                out.push([l0, r0, r1]);
-                out.push([l0, r1, l1]);
+                crate::fill::strip((l0, r0), (l1, r1), out);
                 (l0, r0) = (l1, r1);
             }
             bounded(out)?;
