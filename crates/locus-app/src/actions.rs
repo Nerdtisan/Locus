@@ -1488,9 +1488,10 @@ impl Registry {
             Op::ExplodeRecipe => {
                 Enabled::when(!canvas.selected_recipes().is_empty(), a.hint.clone())
             }
-            Op::ExpandStyle { .. } => {
-                Enabled::when(!canvas.selected_stroked_curves().is_empty(), a.hint.clone())
-            }
+            Op::ExpandStyle { .. } => match canvas.can_expand() {
+                Ok(()) => Enabled::Yes,
+                Err(why) => Enabled::No(why.into()),
+            },
             Op::ToggleConstruction => {
                 Enabled::when(canvas.construction_toggle().is_some(), a.hint.clone())
             }
@@ -2115,6 +2116,11 @@ mod tests {
         assert!(key.modifiers.shift);
         assert!(r.enabled(act, &app).yes(), "enabled on a Bézier");
         let before = app.document().entities().len();
+        assert_eq!(app.can_expand(), Ok(()));
+        app.clear_selection();
+        assert!(app.can_expand().is_err(), "a reason with nothing selected");
+        assert!(!r.enabled(act, &app).yes());
+        app.select_entities(&[bez]);
         app.expand_selection(locus_doc::expand::DEFAULT_EXPAND_TOL, false);
         assert!(app.document().entity(bez).is_none(), "expanded");
         let outline = app

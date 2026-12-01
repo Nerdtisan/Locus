@@ -95,6 +95,36 @@ impl AppState {
         out.into_iter().collect()
     }
 
+    /// Can Expand to geometry run on the selection, or why not (#562)?
+    ///
+    /// # Errors
+    /// The reason, for the button's tooltip.
+    pub fn can_expand(&self) -> Result<(), String> {
+        let doc = self.doc.sketcher.document();
+        let ids = self.expand_targets();
+        if ids.is_empty() {
+            return Err("Select a line, arc, circle or Bézier".to_owned());
+        }
+        let drawn: Vec<_> = ids
+            .iter()
+            .filter_map(|id| doc.entity(*id).map(|e| (*id, e)))
+            .filter(|(_, e)| !e.construction)
+            .collect();
+        if drawn.is_empty() {
+            return Err("Construction lines have no stroke to expand".to_owned());
+        }
+        if drawn.iter().any(|(id, _)| doc.driven_by(*id).is_some()) {
+            return Err("Part of a pattern, offset or plugin object: explode it first".to_owned());
+        }
+        if drawn
+            .iter()
+            .any(|(_, e)| doc.layer(e.layer).is_some_and(|l| l.locked))
+        {
+            return Err("The layer is locked".to_owned());
+        }
+        Ok(())
+    }
+
     /// Whether a modifier object's output was made from older source
     /// geometry (its plugin is missing or failed).
     pub fn plugin_object_stale(&self, rid: RecipeId) -> bool {
