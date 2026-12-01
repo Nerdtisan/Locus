@@ -60,22 +60,15 @@ impl AppState {
         self.view.stroke_on = on;
     }
 
-    pub(crate) fn draw_stroke_preview(&self, frame: &crate::render::Frame<'_>, dark: bool) {
+    pub(crate) fn draw_stroke_preview(&self, frame: &crate::render::Frame<'_>) {
         if !self.view.stroke_on {
             return;
         }
         let doc = self.doc.sketcher.document();
-        let colour = if dark {
-            Color32::from_rgba_unmultiplied(255, 190, 80, 90)
-        } else {
-            Color32::from_rgba_unmultiplied(230, 120, 0, 90)
-        };
         // Caps and joins (#428): cached triangles, rebuilt when the scene is.
         let mut cache = self.doc.stroke_mesh.borrow_mut();
-        if cache.stamp != self.doc.scene_stamp || cache.tris.is_empty() {
-            cache.tris = super::strokes::triangles(doc, &self.doc.scene);
-            cache.stamp = self.doc.scene_stamp;
-        }
-        frame.draw_triangles(&cache.tris, colour);
+        cache.refresh(self.doc.scene_stamp, doc, &self.doc.scene);
+        // The blend picture has the strokes of Draw layers in it already.
+        frame.draw_triangles(cache.parts(self.blend_shown()));
     }
 }

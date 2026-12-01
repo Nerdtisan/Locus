@@ -675,8 +675,7 @@ pub(crate) fn mesh(
             let (mut l0, mut r0) = p.sides(k, ta);
             for t in ts {
                 let (l1, r1) = p.sides(k, t);
-                out.push([l0, r0, r1]);
-                out.push([l0, r1, l1]);
+                crate::fill::strip((l0, r0), (l1, r1), out);
                 (l0, r0) = (l1, r1);
             }
             budget(out)?;

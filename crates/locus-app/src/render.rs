@@ -264,10 +264,10 @@ impl Frame<'_> {
 
     /// Filled triangles given in world mm (the stroke preview, #428); those
     /// wholly outside the view are skipped.
-    pub fn draw_triangles(&self, tris: &[[Vec2; 3]], colour: Color32) {
+    pub fn draw_triangles<'a>(&self, parts: impl Iterator<Item = (&'a [[Vec2; 3]], Color32)>) {
         let (lo, hi) = self.visible(4.0);
         let mut mesh = egui::Mesh::default();
-        for t in tris {
+        for (t, colour) in parts.flat_map(|(tris, c)| tris.iter().map(move |t| (t, c))) {
             let all = |f: &dyn Fn(&Vec2) -> bool| t.iter().all(f);
             if all(&|p| p.x < lo.x)
                 || all(&|p| p.x > hi.x)
