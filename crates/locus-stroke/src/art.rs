@@ -897,7 +897,7 @@ pub(crate) fn mesh(
         for m in pen.map(rail, p)? {
             if let Some(w) = m.width {
                 for c in chains_of(&m) {
-                    crate::mesh(&c, w, &crate::LineStyle::default(), tol, limits, out)?;
+                    crate::raw_mesh(&c, w, &crate::LineStyle::default(), tol, limits, out)?;
                 }
             } else {
                 let polys: Vec<Vec<Vec2>> = m

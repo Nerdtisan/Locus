@@ -567,9 +567,9 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
 }
 
 /// Canvas triangles for `chain` at `width` and `style`, within `tol` mm of the
-/// outline: a strip per piece, fans and polygons for joins and caps. No
-/// boolean, so overlapping parts (tight inner corners) are covered twice;
-/// that only shows with opacity below 1 (ADR 0019, S3). Appends to `out`.
+/// outline: a strip per piece, fans and polygons for joins and caps, then
+/// one sweep so that every point is covered once and a translucent stroke
+/// is even (#600, ADR 0019 S3). Appends to `out`.
 ///
 /// # Errors
 /// As [`expand`], and [`StrokeError::Limit`] past `limits.triangles`.
@@ -581,11 +581,51 @@ pub fn mesh(
     limits: &Limits,
     out: &mut Vec<[Vec2; 3]>,
 ) -> Result<(), StrokeError> {
+    mesh_all(core::slice::from_ref(chain), width, style, tol, limits, out)
+}
+
+/// [`mesh`] for several paths of one object (a text's outlines), which
+/// together cover each point once.
+///
+/// # Errors
+/// As [`mesh`]; `out` is then as it was.
+pub fn mesh_all(
+    chains: &[Chain],
+    width: f64,
+    style: &LineStyle,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) -> Result<(), StrokeError> {
+    let start = out.len();
+    for c in chains {
+        if let Err(e) = raw_mesh(c, width, style, tol, limits, out) {
+            out.truncate(start);
+            return Err(e);
+        }
+    }
+    fill::once(out, start);
+    Ok(())
+}
+
+/// [`mesh`] before the sweep: overlapping parts are covered more than once,
+/// for callers that merge the triangles themselves.
+///
+/// # Errors
+/// As [`mesh`].
+pub fn raw_mesh(
+    chain: &Chain,
+    width: f64,
+    style: &LineStyle,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) -> Result<(), StrokeError> {
     check(chain, width, style, limits)?;
     if !style.extra.is_empty() {
         for ls in layer_strokes(chain, width, style, limits)? {
             for c in &ls.chains {
-                mesh(c, ls.width, &ls.line, tol, limits, out)?;
+                raw_mesh(c, ls.width, &ls.line, tol, limits, out)?;
             }
         }
         return Ok(());
@@ -614,7 +654,7 @@ pub fn mesh(
             ..style.clone()
         };
         for c in dashes(chain, &d, limits)? {
-            mesh(&c, width, &solid, tol, limits, out)?;
+            raw_mesh(&c, width, &solid, tol, limits, out)?;
         }
         return Ok(());
     }
@@ -662,8 +702,7 @@ pub fn mesh(
         let (mut a0, mut b0) = side(0.0);
         for k in 1..=steps {
             let (a1, b1) = side(k as f64 / steps as f64);
-            out.push([a0, a1, b1]);
-            out.push([a0, b1, b0]);
+            fill::strip((a0, b0), (a1, b1), out);
             (a0, b0) = (a1, b1);
         }
         budget(out)?;

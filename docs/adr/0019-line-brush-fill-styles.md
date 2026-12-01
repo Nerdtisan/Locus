@@ -310,7 +310,8 @@ The w(θ) formula in this ADR offsets along the normal by the nib's support h(n)
    - The strip is cached per entity in world space. The key is the hashes of the geometry, the style and the brush, plus a zoom bucket, because the tolerance is in screen pixels.
    - It is drawn as `Arc<Mesh>` under a layer transform, so a pan or zoom inside the bucket rebuilds nothing.
    - This is the fallback the ADR already allowed, and it meets the 50 ms budget with room to spare: 16.6 ms native and 44 ms wasm for 500 paths.
-   - **Known limit:** strips overlap at tight inner corners and swallowtails, so a stroke with opacity < 1 looks slightly darker there. The cleaned outline is still used for hit-testing, export and Machine preview.
+   - ~~**Known limit:** strips overlap at tight inner corners and swallowtails, so a stroke with opacity < 1 looks slightly darker there.~~ **Superseded by #600:** after the strips one sweep (`locus_stroke`'s `fill`) turns them into trapezoids that cover each point once, whose inner seams are all horizontal and so watertight on a GPU. Each object's triangles are kept until the object itself changes. 500 strokes of four Béziers each (2.3 times S3's triangles) take 33 ms plain, 70 ms with a flat nib and 120 ms with a profile (5–8, 29 and 80 ms before the sweep); a round-ended nib takes 400 ms (96 before). Only changed objects pay on an edit. The cleaned outline is still used for hit-testing, export and Machine preview.
+   - The Stroke width view shows each object in **its own colour at its own opacity**, in layer order (owner, #600); the orange tint it had meant only "stroke width".
 2. **Export, Expand and Machine preview:**
    - These use the exact pipeline above. It is within T on every fixture and on all 500 random strokes.
    - It takes about 8–11 ms per variable-width stroke natively and about 3.6× that in wasm. It runs off the UI thread on the desktop and in chunks on the web, as auto trace does.

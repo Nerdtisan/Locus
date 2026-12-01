@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Wide translucent lines (#574): Machine preview's pen and kerf bands and
 //! the styled halo, drawn as one even shape. egui's thick polylines overlap
-//! themselves at joins, and so do the triangles of `locus_stroke::mesh` at
+//! themselves at joins, and so do the triangles of `locus_stroke::raw_mesh` at
 //! tight inner corners; at 30 % that shows. So the stroke's triangles are cut
 //! into pixel rows, and each row's spans are merged before drawing: every
 //! point is covered once, whatever the path does.
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, pos2};
 use locus_geom::Vec2;
-use locus_stroke::{Chain, Limits, LineStyle, mesh};
+use locus_stroke::{Chain, Limits, LineStyle, raw_mesh};
 
 /// Screen flatness of a band's outline, points.
 const FLAT_PT: f64 = 0.1;
@@ -48,7 +48,7 @@ pub(crate) fn triangles(
     };
     let tol = (FLAT_PT / pt_per_mm.max(1e-6)).clamp(1e-4, 10.0);
     let mut out = Vec::new();
-    if mesh(chain, width, &style, tol, &Limits::default(), &mut out).is_err() {
+    if raw_mesh(chain, width, &style, tol, &Limits::default(), &mut out).is_err() {
         out.clear(); // over the limits (§6.2.1): export reports it
     }
     out
