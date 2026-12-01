@@ -2448,6 +2448,203 @@ mod tests {
         assert!(!d.is_drawing());
     }
 
+    /// Everything drawn that isn't construction or a point: what a user
+    /// selects to delete a shape.
+    fn drawn(s: &Sketcher) -> Vec<EntityId> {
+        s.document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| !e.construction && !matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn delete(s: &mut Sketcher, ids: &[EntityId]) {
+        let cmd = locus_doc::delete::delete_entities(s.document(), ids).unwrap();
+        s.apply(&cmd).unwrap();
+    }
+
+    fn centre_rect(s: &mut Sketcher, centre: Pick) {
+        let mut d = Draft::new(Tool::RectCentre);
+        click(&mut d, s, centre);
+        click(&mut d, s, at(20.0, 10.0)).unwrap();
+    }
+
+    /// #603: a shape deleted whole takes the helpers its tool made, in one
+    /// undo step, from a saved and reopened file too.
+    #[test]
+    fn deleting_a_shape_takes_its_helpers() {
+        let polygon = |s: &mut Sketcher, outside: bool| {
+            let mut d = Draft::new(Tool::Polygon);
+            d.circumscribed = outside;
+            click(&mut d, s, at(0.0, 0.0));
+            click(&mut d, s, at(10.0, 0.0)).unwrap();
+        };
+        type Make<'a> = Box<dyn Fn(&mut Sketcher) + 'a>;
+        let clicks = |tool: Tool, pts: &'static [(f64, f64)]| -> Make<'static> {
+            Box::new(move |s| {
+                let mut d = Draft::new(tool);
+                for (x, y) in pts {
+                    click(&mut d, s, at(*x, *y));
+                }
+            })
+        };
+        let shapes: Vec<(&str, Make<'_>)> = vec![
+            ("centre", Box::new(|s| centre_rect(s, at(0.0, 0.0)))),
+            (
+                "centre on the origin",
+                Box::new(|s| centre_rect(s, Pick::at_origin())),
+            ),
+            ("polygon", Box::new(|s| polygon(s, false))),
+            ("polygon outside", Box::new(|s| polygon(s, true))),
+            (
+                "edge polygon",
+                clicks(Tool::PolygonEdge, &[(0.0, 0.0), (10.0, 0.0), (5.0, 8.0)]),
+            ),
+            (
+                "corner",
+                clicks(Tool::RectCorner, &[(0.0, 0.0), (10.0, 5.0)]),
+            ),
+            (
+                "3-point",
+                clicks(Tool::RectThree, &[(0.0, 0.0), (10.0, 5.0), (3.0, 9.0)]),
+            ),
+            (
+                "slot",
+                clicks(Tool::Slot, &[(0.0, 0.0), (20.0, 0.0), (20.0, 3.0)]),
+            ),
+            (
+                "2-point circle",
+                clicks(Tool::Circle2, &[(0.0, 0.0), (10.0, 0.0)]),
+            ),
+            (
+                "3-point circle",
+                clicks(Tool::Circle3, &[(0.0, 0.0), (10.0, 0.0), (4.0, 7.0)]),
+            ),
+        ];
+        for (name, make) in shapes {
+            let mut s = Sketcher::new(Document::new());
+            make(&mut s);
+            assert!(!drawn(&s).is_empty(), "{name}");
+            let saved = locus_doc::file::save(s.document()).unwrap();
+            let mut s = Sketcher::new(locus_doc::file::load(&saved).unwrap());
+            let before = s.document().entities().clone();
+            let held = s.document().constraints().clone();
+            let all = drawn(&s);
+            delete(&mut s, &all);
+            assert!(s.document().entities().is_empty(), "{name} leaves helpers");
+            assert!(s.document().constraints().is_empty(), "{name}");
+            s.undo().unwrap();
+            assert_eq!(s.document().entities(), &before, "{name}: one step");
+            assert_eq!(s.document().constraints(), &held, "{name}");
+        }
+    }
+
+    /// #603: part of a shape leaves the helpers; a centre another shape or
+    /// a constraint uses stays, and so does a construction line of the
+    /// user's own.
+    #[test]
+    fn helpers_in_use_stay() {
+        let centre_of = |s: &Sketcher| {
+            s.document()
+                .constraints()
+                .values()
+                .find_map(|c| match c {
+                    Constraint::Midpoint { point, .. } => Some(*point),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let has = |s: &Sketcher, id| s.document().entity(id).is_some();
+        // One side, and two.
+        for n in [1, 2, 3] {
+            let mut s = Sketcher::new(Document::new());
+            centre_rect(&mut s, at(0.0, 0.0));
+            let c = centre_of(&s);
+            let sides = drawn(&s);
+            delete(&mut s, &sides[..n]);
+            assert!(has(&s, c), "{n} sides");
+            assert!(s.document().entities().iter().any(|(_, e)| e.construction));
+        }
+        // The centre is a circle's centre too.
+        let mut s = Sketcher::new(Document::new());
+        centre_rect(&mut s, at(0.0, 0.0));
+        let (c, sides) = (centre_of(&s), drawn(&s));
+        let circle = s
+            .apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Circle {
+                    center: c,
+                    radius: 3.0,
+                },
+            })
+            .unwrap()
+            .entities[0];
+        delete(&mut s, &sides);
+        assert!(has(&s, c) && has(&s, circle));
+        assert_eq!(s.document().entities().len(), 2, "the diagonal went");
+        // Dimensioned to a point elsewhere, or fixed away from the origin.
+        for fix in [false, true] {
+            let mut s = Sketcher::new(Document::new());
+            centre_rect(&mut s, at(5.0, 5.0));
+            let (c, sides) = (centre_of(&s), drawn(&s));
+            let constraint = if fix {
+                Constraint::Fix { point: c }
+            } else {
+                let other = s
+                    .apply(&Command::AddEntity {
+                        layer: Document::default_layer(),
+                        construction: false,
+                        style: Default::default(),
+                        geom: Geom::Point {
+                            pos: Vec2::new(50.0, 50.0),
+                        },
+                    })
+                    .unwrap()
+                    .entities[0];
+                Constraint::Distance {
+                    a: c,
+                    b: other,
+                    dim: Dimension::driving(60.0),
+                }
+            };
+            s.apply(&Command::AddConstraint { constraint }).unwrap();
+            delete(&mut s, &sides);
+            assert!(has(&s, c), "fix {fix}");
+        }
+        // A construction line of the user's, from end to end of a V.
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(Tool::Line);
+        for (x, y) in [(0.0, 0.0), (10.0, 10.0), (20.0, 0.0)] {
+            click(&mut d, &mut s, at(x, y));
+        }
+        let vee = drawn(&s);
+        let end = |id, first| match s.document().entity(id).unwrap().geom {
+            Geom::Line { start, end } => {
+                if first {
+                    start
+                } else {
+                    end
+                }
+            }
+            _ => unreachable!(),
+        };
+        let (a, b) = (end(vee[0], true), end(vee[1], false));
+        let own = s
+            .apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: true,
+                style: Default::default(),
+                geom: Geom::Line { start: a, end: b },
+            })
+            .unwrap()
+            .entities[0];
+        delete(&mut s, &vee);
+        assert!(has(&s, own));
+    }
+
     /// #334 (Fusion): a value typed then Enter locks the field being typed
     /// in and places the rectangle, the mouse setting the other side; Tab
     /// switches fields without placing; a centred rectangle's fields read

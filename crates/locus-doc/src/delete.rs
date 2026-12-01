@@ -11,11 +11,21 @@
 //! Recipes go with them (#365): deleting a recipe's output (an offset, a
 //! pattern copy) removes that recipe, and deleting a source removes the
 //! recipes built on it, and any recipe built on their output in turn.
+//!
+//! **Helpers** (#603) go with the shape a tool made them for: a centre
+//! rectangle's diagonal and centre, a polygon's circle and centre, a 2-point
+//! circle's diameter, a 3-point circle's points and a text's baseline. They
+//! are recognised by structure, not by a stored link, so older files work
+//! too: construction curves tied to the deleted shape exactly as its tool
+//! ties them ([`helpers`]). A helper something else uses stays. The same
+//! structure drawn by hand counts as well, as nothing tells it apart.
 
 use crate::command::Command;
+use crate::constraint::Constraint;
 use crate::document::Document;
-use crate::entity::EntityKind;
+use crate::entity::{EntityKind, Geom};
 use crate::ids::{ConstraintId, EntityId, RecipeId};
+use locus_geom::{EXPORT_TOL, Vec2};
 use std::collections::BTreeSet;
 
 /// A planned delete: the one-step command, and the recipes it removes that
@@ -82,6 +92,8 @@ pub fn delete_plan(doc: &Document, ids: &[EntityId]) -> Option<DeletePlan> {
         .filter_map(|r| doc.recipe(*r))
         .flat_map(|r| r.constraints.iter().copied())
         .collect();
+    let (curves, loose) = helpers(doc, &gone);
+    gone.extend(curves);
     // Points only the doomed curves used would be left dangling.
     let curve_points: BTreeSet<EntityId> = gone
         .iter()
@@ -90,6 +102,12 @@ pub fn delete_plan(doc: &Document, ids: &[EntityId]) -> Option<DeletePlan> {
         .collect();
     for p in curve_points {
         if !gone.contains(&p) && doc.dependents(p).0.iter().all(|e| gone.contains(e)) {
+            gone.insert(p);
+        }
+    }
+    // Helpers' own points, unless something else uses them.
+    for p in loose {
+        if !gone.contains(&p) && unused(doc, p, &gone) {
             gone.insert(p);
         }
     }
@@ -155,14 +173,146 @@ pub fn delete_plan(doc: &Document, ids: &[EntityId]) -> Option<DeletePlan> {
     })
 }
 
+/// The construction curves that tools made for the curves in `gone`, and
+/// points that were only there for them. A curve is listed only if nothing
+/// but the deleted shape uses it; the points still have to be checked.
+fn helpers(doc: &Document, gone: &BTreeSet<EntityId>) -> (Vec<EntityId>, Vec<EntityId>) {
+    let shape: Vec<(EntityId, &crate::entity::Entity)> = gone
+        .iter()
+        .filter_map(|i| doc.entity(*i).map(|e| (*i, e)))
+        .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+        .collect();
+    let points: BTreeSet<EntityId> = shape
+        .iter()
+        .flat_map(|(_, e)| e.geom.point_refs())
+        .collect();
+    // How many of the shape's own curves end at a point.
+    let ends = |p: EntityId| {
+        shape
+            .iter()
+            .filter(|(_, e)| !e.construction && e.geom.point_refs().contains(&p))
+            .count()
+    };
+    let (mut curves, mut loose) = (Vec::new(), Vec::new());
+    for (id, e) in doc.entities().iter() {
+        let tied = e.construction
+            && !gone.contains(&id)
+            // A locked or other layer's curve isn't this shape's.
+            && shape.iter().any(|(_, s)| s.layer == e.layer)
+            && doc.driven_by(id).is_none()
+            && doc.recipes_involving(id).is_empty();
+        if !tied {
+            continue;
+        }
+        let used: Vec<&Constraint> = doc
+            .dependents(id)
+            .1
+            .into_iter()
+            .filter_map(|c| doc.constraint(c))
+            .collect();
+        let mid = used.iter().find_map(|c| match c {
+            Constraint::Midpoint { point, line } if *line == id => Some(*point),
+            _ => None,
+        });
+        let made = match e.geom {
+            Geom::Line { start, end } => {
+                // A text's baseline.
+                let text = shape.iter().any(|(_, s)| {
+                    matches!(s.geom, Geom::Text { anchor, dir, .. }
+                        if anchor == start && dir == end)
+                });
+                // A centre rectangle's diagonal: its ends are corners.
+                let diagonal = mid.is_some() && ends(start) >= 2 && ends(end) >= 2;
+                // A 2-point circle's diameter, through its centre.
+                let diameter = mid.is_some_and(|m| {
+                    shape
+                        .iter()
+                        .any(|(_, s)| matches!(s.geom, Geom::Circle { center, .. } if center == m))
+                });
+                text || diagonal || diameter
+            }
+            Geom::Circle { .. } => {
+                // A polygon's circle: through its corners, or touched by its
+                // sides, three or more.
+                let n = used
+                    .iter()
+                    .filter(|c| match c {
+                        Constraint::PointOnCurve { point, curve } => {
+                            *curve == id && points.contains(point)
+                        }
+                        Constraint::Tangent { a, b } => {
+                            (*b == id && gone.contains(a)) || (*a == id && gone.contains(b))
+                        }
+                        _ => false,
+                    })
+                    .count();
+                n >= 3
+            }
+            _ => false,
+        };
+        if !made || !doc.dependents(id).0.iter().all(|d| gone.contains(d)) {
+            continue;
+        }
+        let own = e.geom.point_refs();
+        let inside = |q: &EntityId| {
+            *q == id || gone.contains(q) || points.contains(q) || own.contains(q) || mid == Some(*q)
+        };
+        if used.iter().all(|c| c.references().iter().all(inside)) {
+            curves.push(id);
+            loose.extend(own.into_iter().chain(mid));
+        }
+    }
+    // A 3-point circle's three points, on it and nothing else.
+    for (id, e) in &shape {
+        if e.construction || !matches!(e.geom, Geom::Circle { .. }) {
+            continue;
+        }
+        let on: BTreeSet<EntityId> = doc
+            .dependents(*id)
+            .1
+            .into_iter()
+            .filter_map(|c| match doc.constraint(c) {
+                Some(Constraint::PointOnCurve { point, curve }) if curve == id => Some(*point),
+                _ => None,
+            })
+            .collect();
+        let free = |p: &EntityId| doc.dependents(*p).0.is_empty() && unused(doc, *p, gone);
+        if on.len() == 3 && on.iter().all(free) {
+            loose.extend(on);
+        }
+    }
+    (curves, loose)
+}
+
+/// Does nothing but what is in `gone` use point `p`? Being fixed at the
+/// origin, as a tool does to a point placed there (#335), doesn't count.
+fn unused(doc: &Document, p: EntityId, gone: &BTreeSet<EntityId>) -> bool {
+    let (entities, constraints) = doc.dependents(p);
+    let at_origin = || {
+        doc.point_pos(p)
+            .is_some_and(|q| q.distance(Vec2::ZERO) <= EXPORT_TOL)
+    };
+    entities.iter().all(|e| gone.contains(e))
+        && doc.recipes_involving(p).is_empty()
+        && constraints
+            .into_iter()
+            .filter_map(|c| doc.constraint(c))
+            .all(|c| match c {
+                Constraint::Fix { .. } => at_origin(),
+                // Tied to something that goes, and to nothing that stays.
+                c => {
+                    let mut others = c.references().into_iter().filter(|q| *q != p);
+                    others.any(|q| gone.contains(&q))
+                        && c.references().iter().all(|q| *q == p || gone.contains(q))
+                }
+            })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::command::Editor;
-    use crate::constraint::Constraint;
-    use crate::entity::Geom;
-    use locus_geom::Vec2;
 
     fn add(ed: &mut Editor, geom: Geom) -> EntityId {
         ed.apply(&Command::AddEntity {
