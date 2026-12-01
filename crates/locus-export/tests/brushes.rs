@@ -7,7 +7,7 @@
 
 use locus_doc::{
     ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, Command, Document, Editor,
-    EntityId, Geom, LayerProps, Operation, StrokeStyles, Style, expand::ExpandMode,
+    EntityId, Geom, LayerProps, Operation, PatternFit, StrokeStyles, Style, expand::ExpandMode,
 };
 use locus_export::{MachineProfile, prepare_for, to_dxf_model, to_pdf_model, to_svg_model};
 use locus_geom::Vec2;
@@ -126,6 +126,43 @@ fn a_styled_machine_layer_cuts_its_outline() {
     let paths = &m.layers[0].paths;
     assert_eq!(paths.len(), 2);
     assert!(paths.iter().all(|p| p.closed));
+}
+
+/// #433: a pattern's tiles reach each format as artwork does.
+#[test]
+fn a_pattern_repeats_its_tile_in_every_format() {
+    let (mut ed, _) = doc(Operation::Draw);
+    let id = *ed.document().brushes().keys().next().unwrap();
+    let BrushKind::Art { art, .. } = brush().kind else {
+        unreachable!()
+    };
+    ed.apply(&Command::EditBrush {
+        id,
+        brush: Brush {
+            kind: BrushKind::Pattern {
+                side: art,
+                outer: None,
+                inner: None,
+                start: None,
+                end: None,
+                fit: PatternFit::Stretch,
+                spacing: 1.0,
+                colour: ArtColour::Keep,
+            },
+            ..brush()
+        },
+    })
+    .unwrap();
+    let m = model(&ed, None);
+    let svg = String::from_utf8(to_svg_model(&m)).unwrap();
+    assert!(svg.contains("fill=\"#ff0000\""), "{svg}");
+    // Three tiles on 30 mm: three boxes and three lines' outlines.
+    assert_eq!(m.as_written(None).layers[0].paths.len(), 6);
+    assert!(!to_dxf_model(&m).is_empty() && !to_pdf_model(&m).is_empty());
+    let plotter = locus_export::profile::find("hpgl", &[]).unwrap();
+    let m = model(&ed, Some(&plotter));
+    let drawn = |p: &&locus_export::ExportPath| p.segs.len() == 1 && !p.closed;
+    assert!(m.layers[0].paths.iter().filter(drawn).count() >= 3);
 }
 
 #[test]

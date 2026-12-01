@@ -670,6 +670,15 @@ Also:
 - **Bundled:** Arrow and Leaf. `.locusbrush` files may now be 16 MB.
 - **Fixes it turned up:** `locus-region` dropped pieces up to SNAP long without joining their ends, so two in a row opened the loop and it was lost (ADR 0008); it missed crossings with arcs of 10⁵ mm radius; a fitted cubic so flat that its arc's centre was 10¹¹ mm away had ends out by more than SNAP, and is a line now.
 
+### Built in #433 (2026-12-01)
+
+- **Tiles:** `BrushKind::Pattern { side, outer, inner, start, end, fit, spacing, colour }`, format v40; `.locusbrush` files with one are version 2. All but the side tile are optional. A tile's +x runs along the path and its top is on the path's left, so a corner that turns right is an outer corner; Flip across swaps them, Flip along swaps the ends.
+- **Corners** (`locus_stroke::pattern`): the path is cut where it turns by more than 15° and that kind of corner has a tile. The tile sits whole on the bisector and takes half its length from each side. At a corner without a tile the tiles either side are mitred along the bisector, as a picture frame's are, so edges meet inside and out. (Bending tiles round the corner was tried first: it mangled a chain's links and left gaps in a rope's edges.) A mitre is at most 3 times as long as it is high. A closed path's tiles start at a corner.
+- **Fits:** Stretch is the nearest whole count, tiles and spacing stretched alike. Add space keeps the tiles' size and shares the rest as gaps. Approximate keeps size and spacing, as many as fit, centred on the span; a smooth closed path takes the nearest whole count. Illustrator moves the path instead there; here it stays where it was drawn, for a machine's sake. A span shorter than a tile has one, squeezed.
+- **Bounds:** 10 000 tiles a path (§6.2.1). 1000 tiles expand in 9 ms, 10 000 in 170 ms; the canvas mesh takes 3 and 48 ms.
+- **UI:** New from selection asks for the Type. A pattern's tiles are slots with a picture, **Set from selection** and Clear, before and after it is made. **Bundled:** Rope, Chain, Stitch, and Frame, which has corner tiles.
+- **Fix it turned up:** the bounds of a circle in a placed artwork left out two of its box's corners.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

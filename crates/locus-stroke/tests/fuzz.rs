@@ -11,8 +11,8 @@ use locus_geom::Vec2;
 use locus_region::Seg;
 use locus_stroke::{
     Align, ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, BrushUse, Cap, Chain,
-    Dash, DashAlign, Join, Limits, LineStyle, OutPiece, StrokeLayer, Variation, WidthPoint,
-    WidthProfile, art_parts, bounds, expand, mesh, outline,
+    Dash, DashAlign, Join, Limits, LineStyle, OutPiece, PatternFit, StrokeLayer, Variation,
+    WidthPoint, WidthProfile, art_parts, bounds, expand, mesh, outline,
 };
 use proptest::prelude::*;
 
@@ -461,41 +461,76 @@ fn shape_strategy() -> impl Strategy<Value = ArtShape> {
     prop_oneof![poly, curve, disc]
 }
 
-fn artwork_strategy() -> impl Strategy<Value = LineStyle> {
-    (
-        prop::collection::vec(shape_strategy(), 1..4),
-        any::<(bool, bool, bool)>(),
-        (0.0f64..6.0, 0.0f64..6.0),
-        0.2f64..2.0,
-    )
-        .prop_map(
-            |(shapes, (stretch, along, across), (start_len, end_len), scale)| {
-                let mut u = BrushUse::new(1);
-                (u.flip_along, u.flip_across, u.scale) = (along, across, scale);
-                u.resolved = Some(std::sync::Arc::new(Brush {
-                    name: String::new(),
-                    uid: 0,
-                    kind: BrushKind::Art {
-                        art: Artwork {
-                            length: 10.0,
-                            shapes,
-                        },
-                        fit: if stretch {
-                            ArtFit::Stretch
-                        } else {
-                            ArtFit::Proportional
-                        },
-                        start_len,
-                        end_len,
-                        colour: ArtColour::Keep,
-                    },
-                }));
-                LineStyle {
-                    brush: Some(u),
-                    ..LineStyle::default()
-                }
-            },
+fn tile_strategy() -> impl Strategy<Value = Artwork> {
+    prop::collection::vec(shape_strategy(), 1..3).prop_map(|shapes| Artwork {
+        length: 10.0,
+        shapes,
+    })
+}
+
+fn artwork_kind() -> impl Strategy<Value = BrushKind> {
+    prop_oneof![
+        (
+            prop::collection::vec(shape_strategy(), 1..4),
+            any::<bool>(),
+            (0.0f64..6.0, 0.0f64..6.0),
         )
+            .prop_map(|(shapes, stretch, (start_len, end_len))| BrushKind::Art {
+                art: Artwork {
+                    length: 10.0,
+                    shapes,
+                },
+                fit: if stretch {
+                    ArtFit::Stretch
+                } else {
+                    ArtFit::Proportional
+                },
+                start_len,
+                end_len,
+                colour: ArtColour::Keep,
+            }),
+        (
+            tile_strategy(),
+            prop::collection::vec(prop::option::of(tile_strategy()), 4),
+            0..3usize,
+            prop_oneof![Just(0.0), 0.0f64..5.0],
+        )
+            .prop_map(|(side, mut others, fit, spacing)| {
+                let mut next = || others.pop().flatten();
+                BrushKind::Pattern {
+                    side,
+                    outer: next(),
+                    inner: next(),
+                    start: next(),
+                    end: next(),
+                    fit: [
+                        PatternFit::Stretch,
+                        PatternFit::AddSpace,
+                        PatternFit::Approximate,
+                    ][fit],
+                    spacing,
+                    colour: ArtColour::Keep,
+                }
+            }),
+    ]
+}
+
+fn artwork_strategy() -> impl Strategy<Value = LineStyle> {
+    (artwork_kind(), any::<(bool, bool)>(), 0.2f64..2.0).prop_map(
+        |(kind, (along, across), scale)| {
+            let mut u = BrushUse::new(1);
+            (u.flip_along, u.flip_across, u.scale) = (along, across, scale);
+            u.resolved = Some(std::sync::Arc::new(Brush {
+                name: String::new(),
+                uid: 0,
+                kind,
+            }));
+            LineStyle {
+                brush: Some(u),
+                ..LineStyle::default()
+            }
+        },
+    )
 }
 
 proptest! {

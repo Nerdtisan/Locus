@@ -32,6 +32,7 @@ mod fill;
 mod measure;
 mod multi;
 mod nib;
+mod pattern;
 mod profile;
 mod style;
 mod vary;
@@ -39,7 +40,7 @@ mod vary;
 pub use art::{ArtPart, ArtSeg, ArtShape, Artwork, MAX_ART_PIECES, MAX_ART_SIZE, MIN_ART_LENGTH};
 pub use brush::{
     ArtColour, ArtFit, Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE,
-    MIN_BRUSH_SCALE, MIN_NIB_SIZE, Nib, Variation,
+    MAX_PATTERN_SPACING, MIN_BRUSH_SCALE, MIN_NIB_SIZE, Nib, PatternFit, Variation,
 };
 pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
@@ -355,7 +356,7 @@ pub fn expand(
         return Ok(nib::clean(chain, &n, EXPORT_TOL, limits)?.area);
     }
     // Artwork on the path (#431).
-    if let Some(r) = brushed::with(chain, style, |rail, p| {
+    if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
         art::clean(rail, p, EXPORT_TOL, limits)
     }) {
         return Ok(r?.area);
@@ -464,7 +465,9 @@ pub fn outline(
     if let Some(n) = style.nib() {
         return Ok(vary::map_back(&nib::clean(chain, &n, tol, limits)?, tol));
     }
-    if let Some(r) = brushed::with(chain, style, |rail, p| art::outline(rail, p, tol, limits)) {
+    if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
+        art::outline(rail, p, tol, limits)
+    }) {
         return r;
     }
     let Some(prof) = style.varying() else {
@@ -499,8 +502,10 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
     if let Some(n) = style.nib() {
         return nib::bounds(chain, &n);
     }
-    if let Some(b) = brushed::with(chain, style, art::bounds) {
-        return b;
+    // Past the bounds (§6.2.1) there is nothing to draw, so no extent.
+    let limits = Limits::default();
+    if let Some(b) = brushed::with(chain, style, &limits, |rail, p| Ok(art::bounds(rail, p))) {
+        return b.ok().flatten();
     }
     let w = if width.is_finite() {
         width.max(0.0)
@@ -636,8 +641,10 @@ pub fn raw_mesh(
     }
     if style.draws_artwork() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
-        return brushed::with(chain, style, |rail, p| art::mesh(rail, p, tol, limits, out))
-            .unwrap_or(Ok(()));
+        return brushed::with(chain, style, limits, |rail, p| {
+            art::mesh(rail, p, tol, limits, out)
+        })
+        .unwrap_or(Ok(()));
     }
     if let Some(prof) = style.varying() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };

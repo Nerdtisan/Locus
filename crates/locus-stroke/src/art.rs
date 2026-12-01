@@ -135,8 +135,8 @@ impl ArtSeg {
             Self::Line { a, b } => vec![a, b],
             Self::Cubic { p0, c0, c1, p1 } => vec![p0, c0, c1, p1],
             Self::Arc { center, radius, .. } => {
-                let r = Vec2::new(radius, radius);
-                vec![center - r, center + r]
+                let (r, q) = (Vec2::new(radius, radius), Vec2::new(radius, -radius));
+                vec![center - r, center + r, center - q, center + q]
             }
         }
     }
@@ -194,15 +194,21 @@ impl Artwork {
         self.shapes.iter().flat_map(|s| s.loops.iter().flatten())
     }
 
+    /// Is there nothing in it to draw?
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.segs().next().is_none()
+    }
+
     /// # Errors
-    /// [`StrokeError`] for too much artwork, none, or a number out of range.
+    /// [`StrokeError`] for too much artwork or a number out of range.
     pub fn validate(&self) -> Result<(), StrokeError> {
         let bad = |what, value| Err(StrokeError::BadValue { what, value });
         if !(self.length.is_finite() && (MIN_ART_LENGTH..=MAX_ART_SIZE).contains(&self.length)) {
             return bad("artwork length", self.length);
         }
         let n = self.segs().count();
-        if n == 0 || n > MAX_ART_PIECES || self.shapes.len() > MAX_ART_PIECES {
+        if n > MAX_ART_PIECES || self.shapes.len() > MAX_ART_PIECES {
             return Err(StrokeError::Limit {
                 what: "artwork pieces",
                 count: n.max(self.shapes.len()),
@@ -307,7 +313,7 @@ impl<'a> Rail<'a> {
     }
 
     /// The point and tangent at length `s`.
-    #[expect(dead_code, reason = "scatter (#432) and pattern corners (#433)")]
+    #[expect(dead_code, reason = "scatter (#432)")]
     pub fn at(&self, s: f64) -> Option<(Vec2, Vec2)> {
         let k = self.piece(s);
         let seg = self.chain.segs.get(k)?;
@@ -321,6 +327,8 @@ impl<'a> Rail<'a> {
 pub(crate) enum Lie {
     /// Bent along the path from length `s0` to `s1`, `k` times its height,
     /// with the first `start` and last `end` mm of it at that scale too.
+    /// Each end may be mitred (#433): at height `y` left of the path it
+    /// starts `miter.0 * y` further on and ends `miter.1 * y` earlier.
     Along {
         s0: f64,
         s1: f64,
@@ -328,8 +336,8 @@ pub(crate) enum Lie {
         start: f64,
         end: f64,
         flip: (bool, bool),
+        miter: (f64, f64),
     },
-    #[expect(dead_code, reason = "scatter (#432) and pattern corners (#433)")]
     /// Placed whole: its middle at `at`, turned and scaled.
     Rigid {
         at: Vec2,
@@ -374,17 +382,16 @@ fn knots(len: f64, s0: f64, s1: f64, k: f64, start: f64, end: f64) -> [(f64, f64
     [(0.0, s0), (xa, s0 + a), (len - xb, s1 - b), (len, s1)]
 }
 
-/// `v` interpolated from the first to the second coordinate of `k` (which
-/// rise), or back.
-fn lookup(k: &[(f64, f64); 4], v: f64, back: bool) -> f64 {
-    let get = |p: (f64, f64)| if back { (p.1, p.0) } else { p };
+/// `v` interpolated from the first to the second coordinate of `k`, which
+/// rise.
+fn lookup(k: &[(f64, f64); 4], v: f64) -> f64 {
     for w in k.windows(2) {
-        let (a, b) = (get(w[0]), get(w[1]));
+        let (a, b) = (w[0], w[1]);
         if v <= b.0 && b.0 > a.0 {
             return a.1 + (b.1 - a.1) * ((v - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
         }
     }
-    get(k[3]).1
+    k[3].1
 }
 
 /// Collects mapped pieces as lines and arcs, remembering fitted cubics.
@@ -549,6 +556,7 @@ impl<'l> Pen<'l> {
             start,
             end,
             flip,
+            miter,
         } = place.lie
         else {
             return Ok(Vec::new());
@@ -557,11 +565,16 @@ impl<'l> Pen<'l> {
         // Flipped artwork keeps its protected ends with it.
         let (start, end) = if flip.0 { (end, start) } else { (start, end) };
         let kn = knots(len, s0, s1, k, start, end);
+        // The length along the path and the height of a point.
         let local = |p: Vec2| {
             let x = if flip.0 { len - p.x } else { p.x };
-            (x.clamp(0.0, len), if flip.1 { -p.y * k } else { p.y * k })
+            let y = if flip.1 { -p.y * k } else { p.y * k };
+            let s = lookup(&kn, x.clamp(0.0, len));
+            let f = (s - s0) / (s1 - s0);
+            (s + y * (miter.0 * (1.0 - f) - miter.1 * f), y)
         };
-        // Where the path's pieces meet, as x.
+        let mitred = miter != (0.0, 0.0);
+        // Where the path's pieces meet.
         let (i0, i1) = (
             rail.cum.partition_point(|c| *c <= s0 + GAP),
             rail.cum.partition_point(|c| *c < s1 - GAP),
@@ -571,10 +584,13 @@ impl<'l> Pen<'l> {
             .get(i0..i1.max(i0))
             .unwrap_or(&[])
             .iter()
-            .map(|c| lookup(&kn, *c, true))
-            .chain([kn[1].0, kn[2].0])
-            .filter(|x| *x > 0.0 && *x < len)
+            .copied()
+            .chain([kn[1].1, kn[2].1])
+            .filter(|s| *s > s0 && *s < s1)
             .collect();
+        if mitred {
+            joints.extend([s0, s1]);
+        }
         joints.sort_by(f64::total_cmp);
         joints.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
 
@@ -587,13 +603,15 @@ impl<'l> Pen<'l> {
             for w in cuts.windows(2) {
                 let (ta, tb) = (w[0], w[1]);
                 let mid = local(seg.at(ta.midpoint(tb))).0;
-                let p = rail.piece(lookup(&kn, mid, false));
+                // A mitred end runs on past the path's corner, on its piece.
+                let own = s0.midpoint(s1).min(s0 + GAP);
+                let p = rail.piece(mid.clamp(own, (s1 - GAP).max(own)));
                 let Some(on) = rail.chain.segs.get(p) else {
                     continue;
                 };
                 let image = |t: f64| {
-                    let (x, y) = local(seg.at(t));
-                    on_piece(rail, on, p, lookup(&kn, x, false), y)
+                    let (s, y) = local(seg.at(t));
+                    on_piece(rail, on, p, s, y)
                 };
                 let (qa, qb) = (local(seg.at(ta)), local(seg.at(tb)));
                 first.get_or_insert((p, Vec2::new(qa.0, qa.1)));
@@ -601,7 +619,10 @@ impl<'l> Pen<'l> {
                     self.turn(rail, from, p, qa.1, &mut out)?;
                 }
                 self.to(image(ta), &mut out)?;
-                match exact(rail, seg, on, p, &kn, qa, qb) {
+                let level = (qa.1 - qb.1).abs() <= 1e-12;
+                let across = (seg.at(ta).x - seg.at(tb).x).abs() <= 1e-12;
+                let straight = matches!(seg, ArtSeg::Line { .. }) && (!mitred || level || across);
+                match straight.then(|| exact(rail, on, p, qa, qb)).flatten() {
                     Some(Some(e)) => self.seg(e, &mut out)?,
                     Some(None) => {}
                     None => {
@@ -672,7 +693,12 @@ impl<'l> Pen<'l> {
 /// The image of height `y` at length `s`, which is on piece `p`.
 fn on_piece(rail: &Rail<'_>, seg: &Seg, p: usize, s: f64, y: f64) -> Vec2 {
     let t = rail.param(p, s);
-    seg.at(t) + seg.tangent(t).perp() * inner(seg, y)
+    let (Some(a), Some(b)) = (rail.cum.get(p), rail.cum.get(p + 1)) else {
+        return seg.at(t);
+    };
+    // Past the piece's ends (a mitre): straight on.
+    let on = s - s.clamp(*a, b.max(*a));
+    seg.at(t) + seg.tangent(t) * on + seg.tangent(t).perp() * inner(seg, y)
 }
 
 /// `y` stopped at the centre on an arc's inner side.
@@ -684,22 +710,17 @@ fn inner(seg: &Seg, y: f64) -> f64 {
     }
 }
 
-/// The exact image of a straight piece of artwork from `qa` to `qb`, when it
-/// has one: along a line, or level with an arc. `Some(None)` has no length.
+/// The exact image of a straight piece of artwork from length and height
+/// `qa` to `qb`, when it has one: along a line, or level with an arc.
+/// `Some(None)` has no length.
 fn exact(
     rail: &Rail<'_>,
-    seg: &ArtSeg,
     on: &Seg,
     p: usize,
-    kn: &[(f64, f64); 4],
     qa: (f64, f64),
     qb: (f64, f64),
 ) -> Option<Option<Seg>> {
-    if !matches!(seg, ArtSeg::Line { .. }) {
-        return None;
-    }
-    let s = |x: f64| lookup(kn, x, false);
-    let image = |q: (f64, f64)| on_piece(rail, on, p, s(q.0), q.1);
+    let image = |q: (f64, f64)| on_piece(rail, on, p, q.0, q.1);
     let straight = || {
         let (a, b) = (image(qa), image(qb));
         Some((a.distance(b) > GAP).then_some(Seg::Line { a, b }))
@@ -719,9 +740,17 @@ fn exact(
             if (qa.1 - qb.1).abs() > 1e-12 {
                 return None;
             }
+            // A mitre leaves the arc where the piece ends.
+            let ends = (rail.cum.get(p)?, rail.cum.get(p + 1)?);
+            if [qa.0, qb.0]
+                .iter()
+                .any(|s| *s < ends.0 - GAP || *s > ends.1 + GAP)
+            {
+                return None;
+            }
             let y = inner(on, qa.1);
             let r = if sweep > 0.0 { radius - y } else { radius + y };
-            let (ta, tb) = (rail.param(p, s(qa.0)), rail.param(p, s(qb.0)));
+            let (ta, tb) = (rail.param(p, qa.0), rail.param(p, qb.0));
             let sw = sweep * (tb - ta);
             Some((r * sw.abs() > GAP).then_some(Seg::Arc {
                 center,
@@ -733,7 +762,7 @@ fn exact(
     }
 }
 
-/// Parameters 0, 1 and where `seg`'s x passes a joint, in order.
+/// Parameters 0, 1 and where `seg` passes a joint of the path, in order.
 fn cuts(seg: &ArtSeg, joints: &[f64], local: &dyn Fn(Vec2) -> (f64, f64)) -> Vec<f64> {
     let x = |t: f64| local(seg.at(t)).0;
     let n = if matches!(seg, ArtSeg::Line { .. }) {
@@ -941,7 +970,11 @@ pub(crate) fn bounds(rail: &Rail<'_>, places: &[Place<'_>]) -> Option<Aabb> {
         .map(|p| {
             let (across, round) = p.art.reach();
             match p.lie {
-                Lie::Along { k, .. } => grown(path, across * k),
+                // A mitre reaches further out, along the path's direction.
+                Lie::Along { k, miter, .. } => {
+                    let m = miter.0.abs().max(miter.1.abs());
+                    grown(path, across * k * m.hypot(1.0))
+                }
                 Lie::Rigid { at, k, .. } => grown(Aabb::from_points(at, at), round * k),
             }
         })

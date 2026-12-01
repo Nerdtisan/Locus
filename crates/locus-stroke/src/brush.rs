@@ -52,6 +52,19 @@ pub enum ArtFit {
     Proportional,
 }
 
+/// How a pattern brush fits its tiles to a span of the path (#433).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PatternFit {
+    /// The nearest whole count, the tiles stretched to fill the span.
+    #[default]
+    Stretch,
+    /// Tiles at their own size, the rest shared between them as gaps.
+    AddSpace,
+    /// Tiles at their own size and spacing, centred on the span. A smooth
+    /// closed path has a whole count, stretched by what little it needs.
+    Approximate,
+}
+
 /// What colour artwork is painted in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ArtColour {
@@ -90,6 +103,84 @@ pub enum BrushKind {
         #[serde(default)]
         colour: ArtColour,
     },
+    /// Tiles repeated along the path (#433). A tile's +x runs along the
+    /// path and its top (+y) is on the path's left.
+    Pattern {
+        side: Artwork,
+        /// At corners where the top is outside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outer: Option<Artwork>,
+        /// At corners where the top is inside.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner: Option<Artwork>,
+        /// At an open path's start and end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<Artwork>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<Artwork>,
+        #[serde(default)]
+        fit: PatternFit,
+        /// Between side tiles, mm of artwork.
+        #[serde(default)]
+        spacing: f64,
+        #[serde(default)]
+        colour: ArtColour,
+    },
+}
+
+/// Largest gap between a pattern brush's tiles, mm.
+pub const MAX_PATTERN_SPACING: f64 = 1000.0;
+
+impl BrushKind {
+    /// Every artwork in it.
+    #[must_use]
+    pub fn artworks(&self) -> Vec<&Artwork> {
+        match self {
+            Self::Calligraphic { .. } => Vec::new(),
+            Self::Art { art, .. } => vec![art],
+            Self::Pattern {
+                side,
+                outer,
+                inner,
+                start,
+                end,
+                ..
+            } => [
+                Some(side),
+                outer.as_ref(),
+                inner.as_ref(),
+                start.as_ref(),
+                end.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
+
+    pub(crate) fn artworks_mut(&mut self) -> Vec<&mut Artwork> {
+        match self {
+            Self::Calligraphic { .. } => Vec::new(),
+            Self::Art { art, .. } => vec![art],
+            Self::Pattern {
+                side,
+                outer,
+                inner,
+                start,
+                end,
+                ..
+            } => [
+                Some(side),
+                outer.as_mut(),
+                inner.as_mut(),
+                start.as_mut(),
+                end.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
 }
 
 fn is_fixed(v: &Variation) -> bool {
@@ -151,18 +242,30 @@ impl Brush {
                 }
             }
             BrushKind::Art {
-                art,
-                start_len,
-                end_len,
-                ..
+                start_len, end_len, ..
             } => {
-                art.validate()?;
                 for v in [start_len, end_len] {
                     if !(v.is_finite() && (0.0..=MAX_ART_SIZE).contains(v)) {
                         return bad("protected length", *v);
                     }
                 }
             }
+            BrushKind::Pattern { spacing, .. } => {
+                if !(spacing.is_finite() && (0.0..=MAX_PATTERN_SPACING).contains(spacing)) {
+                    return bad("tile spacing", *spacing);
+                }
+            }
+        }
+        // One colour's part of a brush may leave a tile empty, never all.
+        let arts = self.kind.artworks();
+        for a in &arts {
+            a.validate()?;
+        }
+        if !arts.is_empty() && arts.iter().all(|a| a.is_empty()) {
+            return Err(StrokeError::Limit {
+                what: "artwork pieces",
+                count: 0,
+            });
         }
         Ok(())
     }

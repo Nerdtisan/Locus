@@ -381,6 +381,7 @@ Export is always one-way. Native file is the source of truth.
 - Layer blending and links (format v35, #459): `Layer.blend`, `opacity` and `regions { cut_by, knockout_by }`, and `layers_interact`, all omitted at their defaults. An opacity outside 0–1, a link to a missing layer or to the layer itself, or links out of order are refused.
 - Mirror and offset options (format v36, #563): `include_fill` and `include_style` on mirrors, `include_fill` and `offset_style` (omitted while unset) on offsets.
 - Artwork brushes (format v39, #431): `BrushKind::Art` with its artwork, at most 2 000 pieces.
+- Pattern brushes (format v40, #433): `BrushKind::Pattern` with a side tile and optional corner and end tiles, at most 10 000 tiles a path.
 - Plotted strokes (format v38, #578): `Layer.plot_fill`, omitted at its default.
 - Cut-out letters (format v37, #564): `TextData.cut_out`, omitted while false. With it, the regions behind the letters on their layer lose the letters from their areas (fills, booleans, gradient hatch); counters stay the shape's, and the shape stays one region under its key, so fills never move. An Engrave layer's own hatch is unchanged: its Even-odd overlap already leaves letters inside a shape empty.
 - The job's placement on the machine bed (`placement`, an offset in mm; format v18, #443) is omitted while unset, so a v17 file migrates unchanged.
