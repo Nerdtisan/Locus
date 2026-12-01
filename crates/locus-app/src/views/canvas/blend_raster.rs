@@ -167,6 +167,11 @@ impl AppState {
         Some((tex, of, lo, hi))
     }
 
+    /// Does the picture stand in for the plain fills and strokes?
+    pub(crate) fn blend_shown(&self) -> bool {
+        self.view.blend.shown.is_some()
+    }
+
     /// Show the picture, if there is one: `true` when it stands in for the
     /// plain fills.
     pub(crate) fn draw_blend(&self, painter: &Painter, rect: Rect) -> bool {

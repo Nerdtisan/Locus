@@ -1,20 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Brush files and the bundled starter brushes (#435, ADR 0019 decision 1).
-//! A `.locusbrush` file is JSON: `{ "locusbrush": 1, "brushes": [...] }`. It
+//! A `.locusbrush` file is JSON: `{ "locusbrush": 1, "brushes": [...] }`,
+//! whose number is that of the newest kind of brush in it. It
 //! is untrusted input: the size is checked before parsing, the count and
 //! every number after, and nothing panics.
 
 use locus_geom::Vec2;
-use locus_stroke::{ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, Variation};
+use locus_stroke::{
+    ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, PatternFit, Span, Variation,
+};
 use serde::{Deserialize, Serialize};
 
 /// Largest `.locusbrush` file read.
 pub const MAX_BRUSH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most brushes in one file, and in a user's library (as in a document).
 pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
-/// The newest file version read and the one written.
-const VERSION: u32 = 1;
+/// The newest file version read.
+const VERSION: u32 = 3;
+
+/// The file version that first had a kind of brush: what a file with it is
+/// written as, so an older build says it is too old rather than that the
+/// file is broken.
+fn since(kind: &BrushKind) -> u32 {
+    match kind {
+        BrushKind::Calligraphic { .. } | BrushKind::Art { .. } => 1,
+        BrushKind::Pattern { .. } => 2,
+        BrushKind::Scatter { .. } => 3,
+    }
+}
 
 /// Why a brush file was refused. Never names the file or its content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -87,7 +101,7 @@ pub fn write(brushes: &[Brush]) -> Result<String, BrushFileError> {
         return Err(BrushFileError::BadBrush(i + 1));
     }
     serde_json::to_string_pretty(&File {
-        locusbrush: VERSION,
+        locusbrush: brushes.iter().map(|b| since(&b.kind)).max().unwrap_or(1),
         brushes: brushes.to_vec(),
     })
     .map_err(|_| BrushFileError::NotABrushFile)
@@ -120,6 +134,39 @@ pub fn starters() -> Vec<Brush> {
             colour: ArtColour::Keep,
         },
     };
+    let pattern = |uid, name: &str, side, corner: Option<Artwork>| Brush {
+        name: name.to_owned(),
+        uid,
+        kind: BrushKind::Pattern {
+            side,
+            outer: corner.clone(),
+            inner: corner,
+            start: None,
+            end: None,
+            fit: PatternFit::Stretch,
+            spacing: 0.0,
+            colour: ArtColour::Keep,
+        },
+    };
+    let span = |min, max| Span { min, max };
+    let scatter = |uid, name: &str, art, n: [Span; 4], along| {
+        let [size, spacing, offset, rotation] = n;
+        Brush {
+            name: name.to_owned(),
+            uid,
+            kind: BrushKind::Scatter {
+                art,
+                size,
+                spacing,
+                offset,
+                rotation: span(rotation.min.to_radians(), rotation.max.to_radians()),
+                along,
+                colour: ArtColour::Keep,
+            },
+        }
+    };
+    let one = Span::fixed(1.0);
+    let none = Span::fixed(0.0);
     vec![
         nib(1, "Broad nib 45°", 45.0, 0.1, 3.0),
         nib(2, "Italic nib 30°", 30.0, 0.15, 1.5),
@@ -128,6 +175,30 @@ pub fn starters() -> Vec<Brush> {
         nib(5, "Round pen", 0.0, 1.0, 1.0),
         art(6, "Arrow", arrow(), 0.0, 5.0),
         art(7, "Leaf", leaf(), 0.0, 0.0),
+        pattern(8, "Rope", rope(), None),
+        pattern(9, "Chain", chain(), None),
+        pattern(10, "Stitch", stitch(), None),
+        pattern(11, "Frame", frame_side(), Some(frame_corner())),
+        scatter(12, "Dots", dot(), [one, Span::fixed(2.0), none, none], true),
+        scatter(
+            13,
+            "Leaves",
+            small_leaf(),
+            [
+                span(0.6, 1.2),
+                span(1.5, 3.0),
+                span(-1.5, 1.5),
+                span(-70.0, 70.0),
+            ],
+            true,
+        ),
+        scatter(
+            14,
+            "Spatter",
+            dot(),
+            [span(0.2, 1.4), span(0.3, 1.0), span(-2.5, 2.5), none],
+            true,
+        ),
     ]
 }
 
@@ -184,6 +255,125 @@ fn leaf() -> Artwork {
             side(a, -2.7, b, 5.0, 12.0),
             side(b, 2.7, a, 12.0, 5.0),
         ]])],
+    }
+}
+
+/// A path stroked `width` wide in the stroke's colour.
+fn stroked(path: Vec<ArtSeg>, closed: bool, width: f64) -> ArtShape {
+    ArtShape {
+        loops: vec![path],
+        closed,
+        width: Some(width),
+        colour: None,
+    }
+}
+
+fn line(a: (f64, f64), b: (f64, f64)) -> ArtSeg {
+    ArtSeg::Line {
+        a: Vec2::new(a.0, a.1),
+        b: Vec2::new(b.0, b.1),
+    }
+}
+
+/// Two edges and a strand across, 3 mm a turn.
+fn rope() -> Artwork {
+    let strand = ArtSeg::Cubic {
+        p0: Vec2::new(0.2, -1.0),
+        c0: Vec2::new(1.7, -1.0),
+        c1: Vec2::new(1.3, 1.0),
+        p1: Vec2::new(2.8, 1.0),
+    };
+    Artwork {
+        length: 3.0,
+        shapes: vec![
+            stroked(vec![line((0.0, 1.0), (3.0, 1.0))], false, 0.3),
+            stroked(vec![line((0.0, -1.0), (3.0, -1.0))], false, 0.3),
+            stroked(vec![strand], false, 0.3),
+        ],
+    }
+}
+
+/// A link seen from the front, between halves of links seen edge on.
+fn chain() -> Artwork {
+    let end = |x: f64, start: f64| ArtSeg::Arc {
+        center: Vec2::new(x, 0.0),
+        radius: 1.0,
+        start,
+        sweep: core::f64::consts::PI,
+    };
+    let q = core::f64::consts::FRAC_PI_2;
+    Artwork {
+        length: 5.0,
+        shapes: vec![
+            stroked(
+                vec![
+                    line((1.8, -1.0), (3.2, -1.0)),
+                    end(3.2, -q),
+                    line((3.2, 1.0), (1.8, 1.0)),
+                    end(1.8, q),
+                ],
+                true,
+                0.5,
+            ),
+            stroked(vec![line((0.0, 0.0), (1.2, 0.0))], false, 0.5),
+            stroked(vec![line((3.8, 0.0), (5.0, 0.0))], false, 0.5),
+        ],
+    }
+}
+
+/// A stitch 3 mm long in every 4.
+fn stitch() -> Artwork {
+    Artwork {
+        length: 4.0,
+        shapes: vec![stroked(vec![line((0.5, 0.0), (3.5, 0.0))], false, 0.6)],
+    }
+}
+
+/// A dot 1 mm across.
+fn dot() -> Artwork {
+    Artwork {
+        length: 1.0,
+        shapes: vec![filled(vec![vec![ArtSeg::Arc {
+            center: Vec2::new(0.5, 0.0),
+            radius: 0.5,
+            start: 0.0,
+            sweep: core::f64::consts::TAU,
+        }]])],
+    }
+}
+
+/// A pointed leaf 5 mm long.
+fn small_leaf() -> Artwork {
+    let mut a = leaf();
+    a.length = 5.0;
+    for s in a.shapes.iter_mut().flat_map(|s| &mut s.loops).flatten() {
+        *s = s.placed(0.25, (false, false), 0.0, Vec2::ZERO);
+    }
+    a
+}
+
+/// A double line.
+fn frame_side() -> Artwork {
+    let edge = |y| stroked(vec![line((0.0, y), (4.0, y))], false, 0.3);
+    Artwork {
+        length: 4.0,
+        shapes: vec![edge(0.8), edge(-0.8)],
+    }
+}
+
+/// A ring with a dot, for the corners.
+fn frame_corner() -> Artwork {
+    let circle = |radius| {
+        vec![ArtSeg::Arc {
+            center: Vec2::new(1.5, 0.0),
+            radius,
+            start: 0.0,
+            sweep: core::f64::consts::TAU,
+        }]
+    };
+    Artwork {
+        length: 3.0,
+        shapes: vec![stroked(circle(1.5), true, 0.3), filled(vec![circle(0.5)])],
     }
 }
 
@@ -249,8 +439,11 @@ mod tests {
     #[test]
     fn files_round_trip() {
         let text = write(&starters()).unwrap();
-        assert!(text.contains("\"locusbrush\": 1"));
+        assert!(text.contains("\"locusbrush\": 3"));
         assert_eq!(parse(&text).unwrap(), starters());
+        // Without newer kinds an older build reads it.
+        let old = write(&starters()[..7]).unwrap();
+        assert!(old.contains("\"locusbrush\": 1"));
         // Deterministic (SPEC §10).
         assert_eq!(write(&parse(&text).unwrap()).unwrap(), text);
     }
@@ -271,15 +464,15 @@ mod tests {
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 1", "\"locusbrush\": 2"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 4"),
                 E::TooNew,
             ),
             (
-                good.replace("\"locusbrush\": 1", "\"locusbrush\": 0"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 0"),
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 1", "\"locusbrush\": -1"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": -1"),
                 E::NotABrushFile,
             ),
             (
