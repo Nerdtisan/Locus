@@ -26,11 +26,11 @@ use crate::command::{Command, Editor};
 use crate::constraint::Constraint;
 use crate::document::Document;
 use crate::entity::Geom;
-use crate::ids::{ConstraintId, EntityId};
+use crate::ids::{ConstraintId, EntityId, RecipeId};
 use crate::modify::{Builder, ModifyError, Plan, retarget};
-use crate::recipe::RecipeKind;
+use crate::recipe::{Axis, RecipeKind};
 use crate::solve::Sketcher;
-use locus_geom::{SOLVER_TOL, Vec2};
+use locus_geom::{Aabb, SOLVER_TOL, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A rigid motion or a uniform scale.
@@ -138,7 +138,11 @@ impl Transform {
 ///
 /// A mirror's copy goes the opposite way from its source, so on its own it
 /// is refused; with its source it simply follows.
-fn movable(doc: &Document, sel: &[EntityId]) -> Result<Vec<EntityId>, ModifyError> {
+/// Returns the real geometry, and the recipes whose copies were selected.
+fn movable(
+    doc: &Document,
+    sel: &[EntityId],
+) -> Result<(Vec<EntityId>, BTreeSet<RecipeId>), ModifyError> {
     let driven = doc.driven_entities();
     let mut seen = BTreeSet::new();
     let mut out = BTreeSet::new();
@@ -162,8 +166,8 @@ fn movable(doc: &Document, sel: &[EntityId]) -> Result<Vec<EntityId>, ModifyErro
             }
         }
     }
-    for rid in recipes {
-        let Some(r) = doc.recipe(rid) else { continue };
+    for rid in &recipes {
+        let Some(r) = doc.recipe(*rid) else { continue };
         if matches!(r.kind, RecipeKind::Mirror { .. })
             && !r.sources.iter().any(|s| seen.contains(s))
         {
@@ -172,7 +176,222 @@ fn movable(doc: &Document, sel: &[EntityId]) -> Result<Vec<EntityId>, ModifyErro
             ));
         }
     }
-    Ok(out.into_iter().collect())
+    Ok((out.into_iter().collect(), recipes))
+}
+
+/// What Rotate and Scale do to a pattern in the selection (#558).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PatternMode {
+    /// Whole when any of the pattern's copies is selected, else whatever
+    /// the transform does to its source.
+    #[default]
+    Auto,
+    /// The arrangement turns or scales about the pivot as one rigid object:
+    /// a linear pattern's directions (and spacings, scaled) and a circular
+    /// one's centre go with it.
+    Whole,
+    /// Every copy turns or scales in place about its own centre; the
+    /// arrangement stays put and the pivot isn't used.
+    Each,
+}
+
+/// The patterns in a selection: those with a copy selected, and those with
+/// only (some of) their source.
+#[must_use]
+pub fn patterns_in(doc: &Document, sel: &[EntityId]) -> (Vec<RecipeId>, Vec<RecipeId>) {
+    let Ok((real, reached)) = movable(doc, sel) else {
+        return (Vec::new(), Vec::new());
+    };
+    let real: BTreeSet<EntityId> = real.into_iter().collect();
+    let mut by_copy = Vec::new();
+    let mut by_source = Vec::new();
+    for (rid, r) in doc.recipes() {
+        if !r.kind.is_pattern() {
+            continue;
+        }
+        if reached.contains(rid) {
+            by_copy.push(*rid);
+        } else if crate::recipe::closure(doc, &r.sources)
+            .iter()
+            .any(|s| real.contains(s))
+        {
+            by_source.push(*rid);
+        }
+    }
+    (by_copy, by_source)
+}
+
+/// The centre of `sources`' bounding box.
+fn centre_of(doc: &Document, sources: &[EntityId]) -> Option<Vec2> {
+    sources
+        .iter()
+        .filter_map(|id| match doc.entity(*id)?.geom {
+            Geom::Point { pos } => Some(Aabb::from_point(pos)),
+            Geom::Line { .. } => doc.line(*id).map(|l| Aabb::from_points(l.a, l.b)),
+            Geom::Circle { .. } => doc.circle(*id).map(|c| {
+                let r = Vec2::new(c.radius, c.radius);
+                Aabb::from_points(c.center - r, c.center + r)
+            }),
+            Geom::Arc { .. } => doc.arc(*id).map(|a| a.bbox()),
+            Geom::Bezier { .. } => doc.cubic(*id).map(|c| c.bbox()),
+            Geom::Text { .. } => doc.text_geometry(*id)?.bbox(),
+        })
+        .reduce(Aabb::union)
+        .map(|b| b.min.lerp(b.max, 0.5))
+}
+
+/// How an in-place transform treats the patterns it reaches.
+#[derive(Debug, Default)]
+struct Arranged {
+    /// The centre each entity turns about, instead of the transform's own
+    /// ([`PatternMode::Each`]).
+    centres: BTreeMap<EntityId, Vec2>,
+    /// Patterns to turn as a whole, and their kind afterwards.
+    whole: Vec<RecipeId>,
+}
+
+impl Arranged {
+    /// The transform of `id`.
+    fn of(&self, id: EntityId, t: &Transform) -> Transform {
+        let Some(c) = self.centres.get(&id) else {
+            // What follows only such entities turns with them.
+            return *t;
+        };
+        match *t {
+            Transform::Rotate { angle, .. } => Transform::Rotate { center: *c, angle },
+            Transform::Scale { factor, .. } => Transform::Scale { center: *c, factor },
+            t => t,
+        }
+    }
+}
+
+/// `expr` negated, as an expression.
+fn negated(expr: &str) -> String {
+    let e = expr.trim();
+    if let Ok(v) = e.parse::<f64>() {
+        return format!("{}", -v);
+    }
+    match e.strip_prefix("-(").and_then(|x| x.strip_suffix(')')) {
+        Some(x) => x.to_owned(),
+        None => format!("-({e})"),
+    }
+}
+
+/// A guide line only `recipe` uses, which may be turned with it.
+fn own_guide(doc: &Document, line: EntityId, recipe: RecipeId) -> bool {
+    let Some(e) = doc.entity(line) else {
+        return false;
+    };
+    let Geom::Line { start, end } = e.geom else {
+        return false;
+    };
+    let alone = |id: EntityId| {
+        let (ents, cons) = doc.dependents(id);
+        cons.is_empty()
+            && ents.iter().all(|x| *x == line)
+            && doc.recipes_involving(id).iter().all(|r| *r == recipe)
+    };
+    e.construction
+        && doc.driven_by(line).is_none()
+        && alone(line)
+        && [start, end].into_iter().all(|p| {
+            // Both directions' guides may start at one point.
+            let (ents, cons) = doc.dependents(p);
+            cons.is_empty()
+                && ents.iter().all(|x| {
+                    *x == line
+                        || doc.recipe(recipe).is_some_and(|r| {
+                            r.kind.references().contains(x)
+                                && doc.entity(*x).is_some_and(|e| e.construction)
+                        })
+                })
+        })
+}
+
+/// Pattern `rid`'s kind after it turns or scales by `t` as a whole. Guide
+/// lines for directions that need one are added to `b`; `all` is what moves.
+fn turned_kind(
+    doc: &Document,
+    rid: RecipeId,
+    t: &Transform,
+    all: &BTreeSet<EntityId>,
+    b: &mut Builder<'_>,
+) -> Option<RecipeKind> {
+    let r = doc.recipe(rid)?;
+    let RecipeKind::Linear { dir1, dir2 } = &r.kind else {
+        return None; // a circular one's centre is among what moves
+    };
+    let mut dirs: Vec<crate::recipe::LinearDir> =
+        std::iter::once(dir1).chain(dir2).cloned().collect();
+    match *t {
+        Transform::Scale { factor, .. } => {
+            for d in &mut dirs {
+                d.spacing = match d.spacing.trim().parse::<f64>() {
+                    Ok(v) => format!("{}", v * factor),
+                    Err(_) => format!("({}) * {factor}", d.spacing.trim()),
+                };
+            }
+        }
+        Transform::Rotate { angle, .. } => {
+            let q = angle / core::f64::consts::FRAC_PI_2;
+            #[allow(clippy::cast_possible_truncation)]
+            let quarter = ((q - q.round()).abs() < 1e-9).then(|| (q.round() as i64).rem_euclid(4));
+            let mut start = None;
+            for d in &mut dirs {
+                if let Axis::Line(l) = d.axis
+                    && all.contains(&l)
+                {
+                    continue;
+                }
+                let was = match d.axis {
+                    Axis::X => Vec2::new(1.0, 0.0),
+                    Axis::Y => Vec2::new(0.0, 1.0),
+                    Axis::Line(l) => {
+                        let l = doc.line(l)?;
+                        (l.b - l.a).normalized(f64::EPSILON)?
+                    }
+                };
+                // A whole number of quarter turns keeps to X and Y.
+                let page = match (&d.axis, quarter) {
+                    (Axis::X, Some(k)) => Some(k),
+                    (Axis::Y, Some(k)) => Some(k + 1),
+                    _ => None,
+                };
+                if let Some(k) = page {
+                    let k = k.rem_euclid(4);
+                    d.axis = if k % 2 == 0 { Axis::X } else { Axis::Y };
+                    if k >= 2 {
+                        d.spacing = negated(&d.spacing);
+                    }
+                    continue;
+                }
+                // Any other direction is a construction line the user can
+                // see and turn.
+                let len = crate::expr::evaluate(&d.spacing, doc.parameters())
+                    .ok()
+                    .map(f64::abs)
+                    .filter(|v| v.is_finite() && *v > SOLVER_TOL)
+                    .unwrap_or(10.0);
+                let from = t.point(centre_of(doc, &r.sources)?);
+                let a =
+                    *start.get_or_insert_with(|| b.guide(&r.sources, Geom::Point { pos: from }));
+                let end = b.guide(
+                    &r.sources,
+                    Geom::Point {
+                        pos: from + was.rotated(angle) * len,
+                    },
+                );
+                d.axis = Axis::Line(b.guide(&r.sources, Geom::Line { start: a, end }));
+            }
+        }
+        Transform::Move(_) | Transform::Stretch { .. } => return None,
+    }
+    let mut dirs = dirs.into_iter();
+    let next = RecipeKind::Linear {
+        dir1: dirs.next()?,
+        dir2: dirs.next(),
+    };
+    (next != r.kind).then_some(next)
 }
 
 /// The selected entities, plus every point a selected curve is built from.
@@ -227,6 +446,20 @@ pub fn transform(
     t: Transform,
     copy: bool,
 ) -> Result<Plan, ModifyError> {
+    transform_patterns(doc, sel, t, copy, PatternMode::Auto)
+}
+
+/// [`transform`], saying what Rotate and Scale do to patterns (#558).
+///
+/// # Errors
+/// As [`transform`].
+pub fn transform_patterns(
+    doc: &Document,
+    sel: &[EntityId],
+    t: Transform,
+    copy: bool,
+    patterns: PatternMode,
+) -> Result<Plan, ModifyError> {
     // A free X/Y scale is for references (#463); shapes keep their circles.
     if !t.valid() || matches!(t, Transform::Stretch { .. }) {
         return Err(ModifyError::BadSize);
@@ -234,7 +467,54 @@ pub fn transform(
     if copy {
         Ok(copy_plan(doc, &closure(doc, sel)?, t))
     } else {
-        in_place(doc, &closure(doc, &movable(doc, sel)?)?, t)
+        let (real, _) = movable(doc, sel)?;
+        let mut all = closure(doc, &real)?;
+        let mut arranged = Arranged::default();
+        let (by_copy, by_source) = patterns_in(doc, sel);
+        let whole = match patterns {
+            PatternMode::Auto => by_copy,
+            PatternMode::Whole => [by_copy, by_source].concat(),
+            PatternMode::Each => {
+                // Moving is the same either way.
+                for rid in by_copy.into_iter().chain(by_source) {
+                    let Some(r) = doc.recipe(rid) else { continue };
+                    if let Some(c) = centre_of(doc, &r.sources) {
+                        for s in crate::recipe::closure(doc, &r.sources) {
+                            arranged.centres.entry(s).or_insert(c);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        };
+        for rid in &whole {
+            let Some(r) = doc.recipe(*rid) else { continue };
+            // What the arrangement hangs on goes with it.
+            let mut with: Vec<EntityId> = Vec::new();
+            match &r.kind {
+                RecipeKind::Circular { centre, .. } => with.push(*centre),
+                RecipeKind::Linear { dir1, dir2 } if matches!(t, Transform::Rotate { .. }) => {
+                    for d in std::iter::once(dir1).chain(dir2) {
+                        if let Axis::Line(l) = d.axis
+                            && own_guide(doc, l, *rid)
+                        {
+                            with.push(l);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for id in with {
+                if doc.driven_by(id).is_none()
+                    && let Some(e) = doc.entity(id)
+                {
+                    all.insert(id);
+                    all.extend(e.geom.point_refs());
+                }
+            }
+        }
+        arranged.whole = whole;
+        in_place(doc, &all, t, &arranged)
     }
 }
 
@@ -264,11 +544,23 @@ fn pin(
     all: &BTreeSet<EntityId>,
     followers: &BTreeSet<EntityId>,
     t: &Transform,
+    arranged: &Arranged,
 ) -> Result<Sketcher, ModifyError> {
+    // What follows entities that all turn about one other centre (a
+    // polygon's construction circle) starts there too.
+    let mut centres = arranged.centres.values();
+    let first = centres.next().copied();
+    let shared = first.filter(|c| {
+        centres.all(|x| x == c) && all.iter().all(|a| arranged.centres.contains_key(a))
+    });
+    let of = |id: EntityId| match (shared, all.contains(&id), all.iter().next()) {
+        (Some(_), false, Some(any)) => arranged.of(*any, t),
+        _ => arranged.of(id, t),
+    };
     let mut cmds: Vec<Command> = all
         .iter()
         .chain(followers)
-        .filter_map(|&id| moved(doc, id, t).map(|geom| Command::ModifyEntity { id, geom }))
+        .filter_map(|&id| moved(doc, id, &of(id)).map(|geom| Command::ModifyEntity { id, geom }))
         .collect();
     for &id in all {
         match doc.entity(id).map(|e| &e.geom) {
@@ -374,7 +666,12 @@ fn blocked(
     }
 }
 
-fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Plan, ModifyError> {
+fn in_place(
+    doc: &Document,
+    all: &BTreeSet<EntityId>,
+    t: Transform,
+    arranged: &Arranged,
+) -> Result<Plan, ModifyError> {
     // A fix holds a point where it is, so it forbids moving that point.
     let fixed: Vec<ConstraintId> = doc
         .constraints()
@@ -384,7 +681,7 @@ fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Pl
                 all.contains(point)
                     && doc
                         .point_pos(*point)
-                        .is_some_and(|p| t.point(p).distance(p) > SOLVER_TOL)
+                        .is_some_and(|p| arranged.of(*point, &t).point(p).distance(p) > SOLVER_TOL)
             }
             _ => false,
         })
@@ -408,8 +705,9 @@ fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Pl
     }
     // Constraints added from here on are scratch pins, not the user's.
     let first_temp = ed.document().next_id();
-    let pinned =
-        |start: &Editor, followers: &BTreeSet<EntityId>| pin(doc, start, all, followers, &t);
+    let pinned = |start: &Editor, followers: &BTreeSet<EntityId>| {
+        pin(doc, start, all, followers, &t, arranged)
+    };
     let mut sk = pinned(&ed, &BTreeSet::new())?;
     let solved = |sk: &Sketcher| sk.state().converged && sk.state().conflicts.is_empty();
     if !solved(&sk) {
@@ -431,6 +729,17 @@ fn in_place(doc: &Document, all: &BTreeSet<EntityId>, t: Transform) -> Result<Pl
     // the solve put them).
     let solved = sk.document();
     let mut b = Builder::new(doc, *all.iter().next().ok_or(ModifyError::EmptySelection)?);
+    // Guide lines first: their IDs are predicted, and `adjust` takes some.
+    let kinds: Vec<(RecipeId, RecipeKind)> = arranged
+        .whole
+        .iter()
+        .filter_map(|rid| Some((*rid, turned_kind(doc, *rid, &t, all, &mut b)?)))
+        .collect();
+    b.commands.extend(
+        kinds
+            .into_iter()
+            .map(|(id, kind)| Command::EditRecipe { id, kind }),
+    );
     b.commands.extend(adjust);
     // Recipe copies can't be written; they follow when their sources are
     // (#537).
@@ -1089,6 +1398,253 @@ mod tests {
             .collect();
         assert_eq!(copies.len(), 5 * 8);
         (sk, l, copies)
+    }
+
+    /// The lines of the source and every copy, as `a` and `b` points.
+    fn lines(sk: &Sketcher, ids: &[EntityId]) -> Vec<(Vec2, Vec2)> {
+        ids.iter()
+            .map(|id| sk.document().line(*id).map(|l| (l.a, l.b)).unwrap())
+            .collect()
+    }
+
+    /// An octagon pattern as `kind` makes it, with its source and copies.
+    fn patterned(kind: impl Fn(&mut Sketcher) -> RecipeKind) -> (Sketcher, Vec<EntityId>, usize) {
+        let mut d = Document::new();
+        let o = pt(&mut d, 0.0, 0.0);
+        let circle = add(
+            &mut d,
+            Geom::Circle {
+                center: o,
+                radius: 5.0,
+            },
+        );
+        if let Some(e) = d.entities.get_mut(circle) {
+            e.construction = true;
+        }
+        let p: Vec<_> = (0..8)
+            .map(|i| {
+                let a = 0.3 + f64::from(i) * core::f64::consts::FRAC_PI_4;
+                pt(&mut d, 5.0 * a.cos(), 5.0 * a.sin())
+            })
+            .collect();
+        let l: Vec<_> = (0..8).map(|i| line(&mut d, p[i], p[(i + 1) % 8])).collect();
+        for q in &p {
+            con(
+                &mut d,
+                Constraint::PointOnCurve {
+                    point: *q,
+                    curve: circle,
+                },
+            );
+        }
+        let mut sk = Sketcher::new(d);
+        let kind = kind(&mut sk);
+        sk.apply(&Command::AddRecipe {
+            kind,
+            sources: l.clone(),
+        })
+        .unwrap();
+        let copies: Vec<_> = sk
+            .document()
+            .driven_entities()
+            .into_keys()
+            .filter(|id| sk.document().line(*id).is_some())
+            .collect();
+        let n = l.len();
+        (sk, l.into_iter().chain(copies).collect(), n)
+    }
+
+    fn linear(second: bool) -> RecipeKind {
+        use crate::recipe::LinearDir;
+        let dir = |axis, count: &str, spacing: &str| LinearDir {
+            axis,
+            count: count.to_owned(),
+            spacing: spacing.to_owned(),
+            symmetric: false,
+        };
+        RecipeKind::Linear {
+            dir1: dir(Axis::X, "4", "12"),
+            dir2: second.then(|| dir(Axis::Y, "3", "-11")),
+        }
+    }
+
+    fn circular(sk: &mut Sketcher, rotate: bool) -> RecipeKind {
+        let centre = sk
+            .apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                geom: Geom::Point { pos: v(30.0, 4.0) },
+                style: Default::default(),
+            })
+            .unwrap()
+            .entities[0];
+        RecipeKind::Circular {
+            centre,
+            count: "5".to_owned(),
+            angle: "360".to_owned(),
+            symmetric: false,
+            rotate,
+        }
+    }
+
+    /// Every kind of pattern, for #558's tests.
+    fn kinds() -> Vec<(Sketcher, Vec<EntityId>, usize)> {
+        vec![
+            patterned(|_| linear(false)),
+            patterned(|_| linear(true)),
+            patterned(|sk| circular(sk, true)),
+            patterned(|sk| circular(sk, false)),
+        ]
+    }
+
+    /// #558: Whole pattern turns every copy about the pivot as one rigid
+    /// object, at any angle and pivot, twice over, and undoes in one step.
+    #[test]
+    fn a_whole_pattern_turns_rigidly() {
+        for (n, (mut sk, ids, _)) in kinds().into_iter().enumerate() {
+            let start = lines(&sk, &ids);
+            for (center, deg) in [
+                (v(18.0, -11.0), 30.0),
+                (v(18.0, -11.0), -12.5),
+                (v(-40.0, 7.0), 90.0),
+                (v(0.0, 0.0), 180.0),
+            ] {
+                let t = Transform::Rotate {
+                    center,
+                    angle: f64::to_radians(deg),
+                };
+                let before = lines(&sk, &ids);
+                // A copy alone stands for the pattern; so does all of it.
+                for sel in [&ids[..], &ids[ids.len() - 1..]] {
+                    let plan = transform(sk.document(), sel, t, false)
+                        .unwrap_or_else(|e| panic!("{n} {deg}: {e:?}"));
+                    sk.apply(&plan.command).unwrap();
+                    for (now, was) in lines(&sk, &ids).iter().zip(&before) {
+                        let d = now.0.distance(t.point(was.0)) + now.1.distance(t.point(was.1));
+                        assert!(d < 1e-4, "{n} {deg}: {now:?} {was:?}");
+                    }
+                    if sel.len() == ids.len() {
+                        sk.undo().unwrap();
+                    }
+                }
+                let text = crate::file::save(sk.document()).unwrap();
+                let back = Sketcher::new(crate::file::load(&text).unwrap());
+                for (a, b) in lines(&back, &ids).iter().zip(lines(&sk, &ids)) {
+                    assert!(a.0.distance(b.0) < 1e-6);
+                }
+            }
+            for _ in 0..4 {
+                sk.undo().unwrap();
+            }
+            for (a, b) in lines(&sk, &ids).iter().zip(&start) {
+                assert!(a.0.distance(b.0) < 1e-9, "{n}");
+            }
+            // Turned twice by odd angles, it has one guide line each way.
+            for _ in 0..2 {
+                let t = Transform::Rotate {
+                    center: v(5.0, 5.0),
+                    angle: 0.3,
+                };
+                let plan = transform(sk.document(), &ids, t, false).unwrap();
+                sk.apply(&plan.command).unwrap();
+            }
+            let guides = sk
+                .document()
+                .entities()
+                .iter()
+                .filter(|(i, e)| e.construction && sk.document().line(*i).is_some())
+                .count();
+            assert!(guides <= 2, "{n}: {guides}");
+        }
+    }
+
+    /// Regression (#558): Each shape turns every copy in place; nothing
+    /// moves sideways. (The pivot was the whole selection's centre, so the
+    /// source swung round it and took the arrangement along.)
+    #[test]
+    fn each_shape_turns_in_place() {
+        for (n, (mut sk, ids, per)) in kinds().into_iter().enumerate() {
+            let middle = |ls: &[(Vec2, Vec2)]| {
+                ls.iter().fold(Vec2::ZERO, |a, l| a + l.0) * (1.0 / ls.len() as f64)
+            };
+            let before = lines(&sk, &ids);
+            let t = Transform::Rotate {
+                center: v(200.0, -90.0),
+                angle: 0.4,
+            };
+            let plan =
+                transform_patterns(sk.document(), &ids, t, false, PatternMode::Each).unwrap();
+            sk.apply(&plan.command).unwrap();
+            let now = lines(&sk, &ids);
+            let mut turned = 0;
+            for (a, b) in before.chunks(per).zip(now.chunks(per)) {
+                assert!(middle(a).distance(middle(b)) < 1e-3, "{n}: in place");
+                let c = middle(a);
+                let want = Transform::Rotate {
+                    center: c,
+                    angle: 0.4,
+                };
+                turned += usize::from(b[0].0.distance(want.point(a[0].0)) < 1e-2);
+            }
+            assert_eq!(turned, now.len() / per, "{n}: every copy turned");
+            sk.undo().unwrap();
+            assert!(lines(&sk, &ids)[0].0.distance(before[0].0) < 1e-9);
+        }
+    }
+
+    /// Scale has the same choice: the whole pattern with its spacing, or
+    /// each shape in place.
+    #[test]
+    fn scaling_a_pattern_keeps_it_together() {
+        for (n, (mut sk, ids, per)) in kinds().into_iter().enumerate() {
+            let before = lines(&sk, &ids);
+            let t = Transform::Scale {
+                center: v(7.0, 3.0),
+                factor: 2.0,
+            };
+            let plan = transform(sk.document(), &ids, t, false).unwrap();
+            sk.apply(&plan.command).unwrap();
+            for (now, was) in lines(&sk, &ids).iter().zip(&before) {
+                assert!(now.0.distance(t.point(was.0)) < 1e-4, "{n}");
+            }
+            sk.undo().unwrap();
+            let plan =
+                transform_patterns(sk.document(), &ids, t, false, PatternMode::Each).unwrap();
+            sk.apply(&plan.command).unwrap();
+            let middle = |ls: &[(Vec2, Vec2)]| {
+                ls.iter().fold(Vec2::ZERO, |a, l| a + l.0) * (1.0 / ls.len() as f64)
+            };
+            for (a, b) in before.chunks(per).zip(lines(&sk, &ids).chunks(per)) {
+                assert!(middle(a).distance(middle(b)) < 1e-2, "{n}: in place");
+            }
+        }
+    }
+
+    /// Moving a circular pattern by a copy moves its centre too, so it stays
+    /// one arrangement.
+    #[test]
+    fn a_circular_pattern_moves_with_its_centre() {
+        let (mut sk, ids, _) = patterned(|sk| circular(sk, true));
+        let before = lines(&sk, &ids);
+        let d = v(13.0, -4.0);
+        let plan = transform(
+            sk.document(),
+            &ids[ids.len() - 1..],
+            Transform::Move(d),
+            false,
+        );
+        sk.apply(&plan.unwrap().command).unwrap();
+        for (now, was) in lines(&sk, &ids).iter().zip(&before) {
+            assert!(now.0.distance(was.0 + d) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn negated_expressions_stay_readable() {
+        assert_eq!(negated("10.25"), "-10.25");
+        assert_eq!(negated("-10.276"), "10.276");
+        assert_eq!(negated("pitch / 2"), "-(pitch / 2)");
+        assert_eq!(negated("-(pitch / 2)"), "pitch / 2");
     }
 
     /// Regression (#537): moving a whole pattern, its source, or any copy

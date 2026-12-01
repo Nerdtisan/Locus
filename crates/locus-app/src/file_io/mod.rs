@@ -879,6 +879,17 @@ impl FileIo {
         canvas: &mut AppState,
         settings: &mut Settings,
     ) {
+        self.export_panel_sized(ctx, canvas, settings, [560.0, 680.0]);
+    }
+
+    /// [`Self::export_panel`], opening at `size` points the first time.
+    fn export_panel_sized(
+        &mut self,
+        ctx: &egui::Context,
+        canvas: &mut AppState,
+        settings: &mut Settings,
+        size: [f32; 2],
+    ) {
         let checks = self.checks.clone();
         let Some(panel) = self.export.as_mut() else {
             return;
@@ -906,7 +917,8 @@ impl FileIo {
             .get(&panel.format)
             .map_or_else(|| "Export".to_owned(), |e| e.name().to_owned());
         crate::dialog::Dialog::new(format!("Export {title}"))
-            .default_size([520.0, 460.0])
+            .default_size(size)
+            .min_size(EXPORT_MIN_SIZE)
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -921,37 +933,6 @@ impl FileIo {
                         &mut picked_error,
                         &mut self.profiles,
                     );
-                }
-                // Where the job lands on the bed (#443): the same view and
-                // placement as the Machine preview pane.
-                if let Some(bed) = panel.profile.as_ref().and_then(|p| p.bed) {
-                    egui::CollapsingHeader::new("Placement on the bed")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            let paths = crate::views::canvas::machine_paths(&panel.prepared.model);
-                            let offset = locus_export::prepare::placement(
-                                canvas.document(),
-                                panel.profile.as_ref(),
-                            )
-                            .map_or(locus_geom::Vec2::ZERO, |(o, _)| o);
-                            if crate::views::machine_panel::placement_ui(
-                                ui,
-                                &mut self.bed_view,
-                                canvas,
-                                settings.units,
-                                &bed,
-                                &paths,
-                                offset,
-                                200.0,
-                            ) {
-                                panel.prepared = locus_export::prepare_for(
-                                    canvas.document(),
-                                    panel.fixed,
-                                    panel.profile.as_ref(),
-                                );
-                                panel.profile_changed = true;
-                            }
-                        });
                 }
                 // A new profile or placement re-prepared the model: re-run
                 // the plugin checks.
@@ -969,8 +950,10 @@ impl FileIo {
                 for f in &panel.prepared.fixes {
                     ui.weak(format!("Fixed: {}", f.message));
                 }
+                // The findings scroll, leaving room for the buttons (#559).
                 egui::ScrollArea::vertical()
-                    .max_height(260.0)
+                    .id_salt("export-findings")
+                    .max_height((ui.available_height() - 150.0).clamp(40.0, 180.0))
                     .show(ui, |ui| {
                         for issue in &panel.prepared.report.issues {
                             let colour = match issue.severity {
@@ -1062,6 +1045,52 @@ impl FileIo {
                         act = Some(Do::Cancel);
                     }
                 });
+                // Where the job lands on the bed (#443): the same view and
+                // placement as the Machine preview pane, below everything
+                // else and taking all the room left (#559).
+                if let Some(bed) = panel.profile.as_ref().and_then(|p| p.bed) {
+                    ui.separator();
+                    let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        // One state for every format's window, remembered.
+                        egui::Id::new("locus.export.placement"),
+                        true,
+                    );
+                    let _ = header
+                        .show_header(ui, |ui| ui.label("Placement on the bed"))
+                        .body_unindented(|ui| {
+                            let room = ui.available_height();
+                            egui::ScrollArea::vertical()
+                                .id_salt("export-placement")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let paths =
+                                        crate::views::canvas::machine_paths(&panel.prepared.model);
+                                    let offset = locus_export::prepare::placement(
+                                        canvas.document(),
+                                        panel.profile.as_ref(),
+                                    )
+                                    .map_or(locus_geom::Vec2::ZERO, |(o, _)| o);
+                                    if crate::views::machine_panel::placement_ui(
+                                        ui,
+                                        &mut self.bed_view,
+                                        canvas,
+                                        settings.units,
+                                        &bed,
+                                        &paths,
+                                        offset,
+                                        crate::views::machine_panel::BedLayout::Fill(room),
+                                    ) {
+                                        panel.prepared = locus_export::prepare_for(
+                                            canvas.document(),
+                                            panel.fixed,
+                                            panel.profile.as_ref(),
+                                        );
+                                        panel.profile_changed = true;
+                                    }
+                                });
+                        });
+                }
             });
         if let Some(ids) = select {
             canvas.select_entities(&ids);
@@ -1260,6 +1289,9 @@ fn large_image_text(plan: &locus_import::raster::ImportPlan, file_bytes: usize) 
         file_bytes as f64 / (1024.0 * 1024.0),
     )
 }
+
+/// The smallest export window: its buttons always fit (#559).
+const EXPORT_MIN_SIZE: [f32; 2] = [400.0, 320.0];
 
 /// Open pre-export panel.
 #[derive(Debug)]
@@ -1669,5 +1701,68 @@ mod tests {
         push_recent(&mut r, PathBuf::from("f10"));
         assert_eq!(r[0], PathBuf::from("f10"));
         assert_eq!(r.iter().filter(|p| p.as_os_str() == "f10").count(), 1);
+    }
+
+    /// #559: in the export window the bed preview grows with the window,
+    /// comes below the buttons, and the buttons stay in sight at the
+    /// smallest size too. In real egui frames.
+    #[test]
+    fn the_export_preview_grows_with_the_window() {
+        use egui::accesskit::Role;
+        let mut settings = Settings::default();
+        let mut canvas = AppState::default(); // the demo sketch
+        assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
+        canvas.view.profile_offer = None;
+        let mut sizes = Vec::new();
+        for (w, h) in [(400.0, 320.0), (560.0, 680.0), (1100.0, 950.0)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut files = FileIo::new(&ctx, None);
+            files.open_export(&canvas, &settings);
+            assert!(files.export.is_some());
+            let title = "Export SVG";
+            let mut out = None;
+            for _ in 0..6 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w + 40.0, h + 80.0),
+                    )),
+                    ..Default::default()
+                };
+                out = Some(ctx.run_ui(input, |ui| {
+                    // The window at the size the user left it.
+                    let ctx = ui.ctx().clone();
+                    files.export_panel_sized(&ctx, &mut canvas, &mut settings, [w, h]);
+                }));
+            }
+            let id = egui::Id::new(("locus-dialog", title));
+            let window = ctx.memory(|m| m.area_rect(id)).expect("the window");
+            let bed = files.bed_view.drawn().expect("the bed");
+            let tree = out
+                .and_then(|o| o.platform_output.accesskit_update)
+                .expect("accesskit");
+            for label in ["Apply auto-fixes", "Export…", "Cancel"] {
+                let b = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| {
+                        n.role() == Role::Button && n.label().is_some_and(|l| l == label)
+                    })
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("{label} in {w} × {h}"));
+                assert!(
+                    b.y1 as f32 <= window.bottom() && b.x1 as f32 <= window.right(),
+                    "{label} in sight at {w} × {h}: {b:?} {window:?}"
+                );
+                assert!(b.y1 as f32 <= bed.top(), "the bed is below {label}");
+            }
+            sizes.push(bed.size());
+        }
+        assert!(sizes[0].y >= 139.0, "a sensible least size: {sizes:?}");
+        assert!(
+            sizes[2].x > sizes[1].x + 300.0 && sizes[2].y > sizes[1].y + 150.0,
+            "{sizes:?}"
+        );
     }
 }

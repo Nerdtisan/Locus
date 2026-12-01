@@ -35,6 +35,7 @@ pub struct Dialog<'open> {
     collapsible: bool,
     anchor: Option<(Align2, Vec2)>,
     default_size: Option<Vec2>,
+    min_size: Vec2,
 }
 
 impl<'open> Dialog<'open> {
@@ -46,6 +47,7 @@ impl<'open> Dialog<'open> {
             collapsible: true,
             anchor: None,
             default_size: None,
+            min_size: MIN_SIZE,
         }
     }
 
@@ -93,6 +95,12 @@ impl<'open> Dialog<'open> {
         self
     }
 
+    /// The smallest it can be made (#559).
+    pub fn min_size(mut self, size: impl Into<Vec2>) -> Self {
+        self.min_size = size.into().max(MIN_SIZE);
+        self
+    }
+
     /// Draw the dialog. `None` when it is closed or not drawn.
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if self.open.as_deref() == Some(&false) {
@@ -120,7 +128,7 @@ impl<'open> Dialog<'open> {
         }
         if self.resizable {
             // egui keeps a resized window's size (persisted with memory).
-            w = w.default_size(size);
+            w = w.default_size(size).min_size(self.min_size);
         } else {
             // A fixed dialog fits its content's height; its width is set,
             // or its text would wrap into a narrow column.
@@ -156,7 +164,9 @@ impl<'open> Dialog<'open> {
         let open_key = Id::new(id).with("open-size");
         let default = self.initial_size();
         let size = ctx.data_mut(|d| {
-            *d.get_temp_mut_or_insert_with(open_key, || opening_size(default, remembered))
+            *d.get_temp_mut_or_insert_with(open_key, || {
+                opening_size(default, remembered).max(self.min_size)
+            })
         });
         // Centred on the main window when it first opens; remembered so
         // the builder doesn't change (which would move the window) while
@@ -173,7 +183,7 @@ impl<'open> Dialog<'open> {
             .with_title(self.title.clone())
             .with_position(pos)
             .with_inner_size(size)
-            .with_min_inner_size(MIN_SIZE)
+            .with_min_inner_size(self.min_size)
             .with_resizable(self.resizable)
             .with_close_button(self.open.is_some())
             .with_minimize_button(false);

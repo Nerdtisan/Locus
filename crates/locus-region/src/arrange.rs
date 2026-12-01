@@ -108,10 +108,13 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
     let h = c.distance(foot);
     if h > r + SNAP {
         Vec::new()
-    } else if h >= r - SNAP {
-        vec![foot]
     } else {
-        let k = (r * r - h * h).sqrt();
+        // Two crossings are one only when they coincide (see circle_circle).
+        let k2 = r * r - h * h;
+        if k2 <= SNAP * SNAP {
+            return vec![foot];
+        }
+        let k = k2.sqrt();
         vec![foot - u * k, foot + u * k]
     }
 }
@@ -124,11 +127,12 @@ fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
     let u = (c1 - c0) / d;
     let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
     let h2 = r0 * r0 - a * a;
-    // A crossing whose lens is shallower than SNAP is a tangency: one point.
-    // Measured on the smaller circle, whichever comes first: on the larger
-    // one two crossings well apart would merge into a point that may lie
-    // past the end of either piece, and the crossing is lost (#430).
-    if h2 <= 2.0 * SNAP * r0.min(r1) {
+    // Two crossings are one only when they coincide within SNAP. A lens can be
+    // shallower than SNAP and still microns long: merging its ends into the
+    // middle gives a point that may lie past the end of either piece, and
+    // then the crossing is lost and with it a whole loop (#430). The lens's
+    // two sides are the same edge to the arrangement, which keeps one.
+    if h2 <= SNAP * SNAP {
         return vec![c0 + u * (r0 * a.signum())];
     }
     let h = h2.sqrt();
@@ -204,6 +208,8 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by(|&i, &j| bbs[i].min.x.total_cmp(&bbs[j].min.x));
     let sorted: Vec<Aabb> = order.iter().map(|&i| bbs[i]).collect();
+    // Pairs that meet in some way, for the second pass below.
+    let mut met: Vec<(usize, usize)> = Vec::new();
     for (oi, &i) in order.iter().enumerate() {
         let bi = sorted[oi];
         for (oj, bj) in sorted.iter().enumerate().skip(oi + 1) {
@@ -215,6 +221,7 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             }
             let j = order[oj];
             let (si, sj) = (&pieces[i].seg, &pieces[j].seg);
+            let before = (cuts[i].len(), cuts[j].len());
             for q in crossings(si, sj) {
                 cuts[i].push(q);
                 cuts[j].push(q);
@@ -227,6 +234,24 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             for q in [si.start(), si.end()] {
                 if sj.distance(q) <= SNAP {
                     cuts[j].push(q);
+                }
+            }
+            if before != (cuts[i].len(), cuts[j].len()) {
+                met.push((i, j));
+            }
+        }
+    }
+    // A piece is also cut where two others cross within SNAP of it: their
+    // vertex lies on it. Left whole, it runs along pieces that are cut there
+    // without sharing their vertices, coincident edges don't match up, and a
+    // loop is lost (#430).
+    let found: Vec<usize> = cuts.iter().map(Vec::len).collect();
+    for &(i, j) in &met {
+        for (a, b) in [(i, j), (j, i)] {
+            for k in 0..found[b] {
+                let q = cuts[b][k];
+                if pieces[a].seg.distance(q) <= SNAP && !cuts[a].contains(&q) {
+                    cuts[a].push(q);
                 }
             }
         }
@@ -257,11 +282,12 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
             }
             let key = (v0.min(v1), v0.max(v1));
             let mid = seg.at(0.5);
+            // Coincident whatever they are: a short line and a flat arc between
+            // the same vertices enclose less than the vertices were moved by,
+            // so nothing can tell their two sides apart (#430).
             let dup = by_ends.get(&key).is_some_and(|ids| {
-                ids.iter().any(|&k| {
-                    edges[k].edge.seg.is_arc() == seg.is_arc()
-                        && edges[k].edge.seg.at(0.5).distance(mid) <= 10.0 * SNAP
-                })
+                ids.iter()
+                    .any(|&k| edges[k].edge.seg.at(0.5).distance(mid) <= 10.0 * SNAP)
             });
             if !dup {
                 by_ends.entry(key).or_default().push(edges.len());
