@@ -565,6 +565,8 @@ impl AppState {
                             if focus {
                                 super::corner_dialog::focus_all(ui, &r, out.state, &c.text.offset);
                             }
+                            let step = crate::theme::DragStep::length(units, -1e6);
+                            crate::theme::drag_text(ui, &r, &mut c.text.offset, step);
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 ok = true;
                             }
@@ -602,11 +604,27 @@ impl AppState {
                             });
                             let mut changed = false;
                             row(ui, "Distance", |ui| {
-                                // Typed, not dragged: each change is one undo step.
-                                changed |= ui
-                                .add(egui::DragValue::new(&mut d).speed(0.0).max_decimals(3).suffix(" mm"))
-                                .on_hover_text("Click to type, or double-click the label on the canvas for an expression")
-                                .changed();
+                                // One undo step, when a drag is let go (#588).
+                                let (r, e) = crate::theme::number(ui, "offset", d, true, |f| {
+                                    f.speed(0.1).max_decimals(3).suffix(" mm")
+                                });
+                                r.on_hover_text("Drag or click to type, or double-click the label on the canvas for an expression");
+                                if let Some(crate::theme::Edit::Done(v)) = e
+                                    && v != d
+                                {
+                                    d = v;
+                                    changed = true;
+                                }
+                            });
+                            row(ui, "Direction", |ui| {
+                                if ui
+                                    .button("Flip")
+                                    .on_hover_text("Offset to the other side, keeping the distance")
+                                    .clicked()
+                                {
+                                    d = -d;
+                                    changed = true;
+                                }
                             });
                             row(ui, "Corners", |ui| {
                                 if let Some(v) =

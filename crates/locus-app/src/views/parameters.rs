@@ -6,6 +6,7 @@
 //! so typing is not one undo step per keystroke.
 
 use crate::state::AppState;
+use crate::theme::{DragStep, Edit};
 use egui::{TextEdit, Ui};
 use locus_doc::Command;
 use std::collections::BTreeMap;
@@ -49,7 +50,17 @@ impl ParametersView {
                         if r.has_focus() || r.changed() {
                             st.drafts.insert(key.clone(), text.clone());
                         }
-                        if r.lost_focus() {
+                        // A value (not a name) can be dragged: one edit (#588).
+                        let drag = (which == 1)
+                            .then(|| {
+                                let step = DragStep::length(crate::settings::Units::Mm, -1e6);
+                                crate::theme::drag_text(ui, &r, &mut text, step)
+                            })
+                            .flatten();
+                        if let Some(Edit::Live(_)) = drag {
+                            st.drafts.insert(key.clone(), text.clone());
+                        }
+                        if r.lost_focus() || matches!(drag, Some(Edit::Done(_))) {
                             st.drafts.remove(&key);
                             if text != current {
                                 return Some(text);

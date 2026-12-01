@@ -239,6 +239,12 @@ impl AppState {
                             focus_all(ui, &r, out.state, text);
                         }
                         first = false;
+                        let step = if suffix == "°" {
+                            crate::theme::DragStep::degrees()
+                        } else {
+                            crate::theme::DragStep::length(units, 0.0)
+                        };
+                        crate::theme::drag_text(ui, &r, text, step);
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             ok = true;
                         }
