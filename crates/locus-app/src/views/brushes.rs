@@ -15,7 +15,7 @@ use crate::state::AppState;
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 use locus_doc::brush_art::{ArtDir, artwork};
 use locus_doc::{
-    ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit,
+    ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit, Span,
 };
 use locus_export::brushes as library;
 
@@ -55,6 +55,7 @@ pub struct BrushesView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Type {
     Art,
+    Scatter,
     Pattern,
 }
 
@@ -63,6 +64,7 @@ impl Type {
         match self {
             Self::Art => "Art",
             Self::Pattern => "Pattern",
+            Self::Scatter => "Scatter",
         }
     }
 
@@ -75,6 +77,16 @@ impl Type {
                 start_len: 0.0,
                 end_len: 0.0,
                 colour: ArtColour::Keep,
+            },
+            // Copies half their length apart.
+            Self::Scatter => BrushKind::Scatter {
+                size: Span::fixed(1.0),
+                spacing: Span::fixed(art.length * 1.5),
+                offset: Span::fixed(0.0),
+                rotation: Span::fixed(0.0),
+                along: true,
+                colour: ArtColour::Keep,
+                art,
             },
             Self::Pattern => BrushKind::Pattern {
                 side: art,
@@ -94,7 +106,7 @@ impl Type {
 fn main_art(kind: &mut BrushKind) -> Option<&mut Artwork> {
     match kind {
         BrushKind::Calligraphic { .. } => None,
-        BrushKind::Art { art, .. } => Some(art),
+        BrushKind::Art { art, .. } | BrushKind::Scatter { art, .. } => Some(art),
         BrushKind::Pattern { side, .. } => Some(side),
     }
 }
@@ -233,7 +245,7 @@ impl AppState {
     /// current style's.
     pub(crate) fn apply_doc_brush(&mut self, id: BrushId) {
         let ids = crate::views::style::styled(self.document(), &self.selected());
-        self.brush_ask(&ids, Ask::Use(Some(BrushUse::new(id.get()))));
+        self.brush_ask(&ids, Ask::Use(Some(brush_ui::new_use(self.document(), id))));
     }
 
     /// The same for a library brush: its document copy if there is one, else
@@ -433,13 +445,14 @@ impl BrushesView {
         let (mut create, mut cancel) = (false, false);
         ui.horizontal(|ui| {
             ui.weak("Type");
-            let types = [(Type::Art, "Art"), (Type::Pattern, "Pattern")];
+            let types = [Type::Art, Type::Scatter, Type::Pattern].map(|t| (t, t.name()));
             if let Some(of) = crate::theme::segmented(ui, d.of, &types) {
                 d.retype(app, of);
             }
         });
         ui.weak(match d.of {
             Type::Art => "One copy, stretched along the whole path.",
+            Type::Scatter => "Copies along the path, evenly or at random.",
             Type::Pattern => "Tiles repeated along the path, with corner and end tiles.",
         });
         if reading(ui, &mut d.dir, &mut d.fill_closed) {
@@ -531,7 +544,10 @@ impl BrushesView {
             ui.weak("Bundled, read only. Duplicate it to change it.");
         } else {
             edited = self.name_field(ui, pick, &brush);
-            if matches!(brush.kind, BrushKind::Pattern { .. }) {
+            if matches!(
+                brush.kind,
+                BrushKind::Pattern { .. } | BrushKind::Scatter { .. }
+            ) {
                 reading(ui, &mut self.tile.0, &mut self.tile.1);
             }
             let (dir, fill_closed) = self.tile;
@@ -815,6 +831,27 @@ mod tests {
         assert!(tile(&app, ArtDir::Right, false).is_ok());
         app.select_entities(&[]);
         assert!(tile(&app, ArtDir::Right, false).is_err());
+    }
+
+    /// #432: each time a random brush is applied it gets a seed of its own.
+    #[test]
+    fn a_random_brush_is_seeded_anew_each_time_it_is_applied() {
+        let (mut app, l) = app_with_line();
+        let leaves = library::starters()
+            .into_iter()
+            .find(|b| b.name == "Leaves")
+            .unwrap();
+        app.apply_library_brush(&leaves);
+        let id = *app.document().brushes().keys().next().unwrap();
+        let seed = |app: &AppState| {
+            let e = app.document().entity(l).unwrap();
+            e.style.line.brush.as_ref().unwrap().seed
+        };
+        let first = seed(&app);
+        app.apply_doc_brush(id);
+        assert_ne!(seed(&app), first);
+        app.undo();
+        assert_eq!(seed(&app), first, "one undo step");
     }
 
     #[test]

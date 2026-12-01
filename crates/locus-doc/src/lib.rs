@@ -64,8 +64,8 @@ pub use image::{ImageFormat, ImagePlacement, RefImage};
 pub use layer_links::{BlendMode, RegionLinks};
 pub use locus_stroke::{
     Align, ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, BrushUse, Cap, Dash,
-    DashAlign, Join, LineStyle, PatternFit, ProfilePreset, StrokeLayer, Variation, WidthPoint,
-    WidthProfile,
+    DashAlign, Join, LineStyle, PatternFit, ProfilePreset, Span, StrokeLayer, Variation,
+    WidthPoint, WidthProfile,
 };
 pub use operation::{
     Compensation, CutParams, DragKnifeParams, EngraveMode, EngraveParams, Operation, OperationKind,

@@ -313,7 +313,6 @@ impl<'a> Rail<'a> {
     }
 
     /// The point and tangent at length `s`.
-    #[expect(dead_code, reason = "scatter (#432)")]
     pub fn at(&self, s: f64) -> Option<(Vec2, Vec2)> {
         let k = self.piece(s);
         let seg = self.chain.segs.get(k)?;
