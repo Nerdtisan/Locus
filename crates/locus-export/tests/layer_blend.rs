@@ -159,6 +159,62 @@ fn machine_layers_ignore_blending() {
     assert_eq!(to_svg_model(&model(&ed)), before);
 }
 
+/// #597: with both layers filled, Cut by writes the pieces and Knock out by
+/// the hole, each under the other layer's own fill; with only one filled
+/// too, and nothing when the linked layer is hidden or apart.
+#[test]
+fn links_work_whichever_layers_are_filled() {
+    let paths = |m: &ExportModel, l: LayerId| -> Vec<usize> {
+        let fills = m.fills.iter().filter(|f| f.layer == l);
+        let mut v: Vec<usize> = fills
+            .flat_map(|f| f.paths.iter().map(|p| p.segs.len()))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    for both in [true, false] {
+        for (cut, knock) in [(true, false), (false, true)] {
+            let (mut ed, l2) = doc();
+            if !both {
+                let keys: Vec<_> = locus_doc::regions::regions(ed.document())
+                    .into_iter()
+                    .filter(|r| locus_doc::regions::layer_of(ed.document(), r) == Some(l2))
+                    .map(|r| r.key)
+                    .collect();
+                ed.apply(&Command::SetRegionFill {
+                    regions: keys,
+                    fill: None,
+                })
+                .unwrap();
+            }
+            let one = |on: bool| if on { vec![l2] } else { Vec::new() };
+            ed.apply(&Command::SetLayerRegions {
+                id: L1,
+                links: RegionLinks {
+                    cut_by: one(cut),
+                    knockout_by: one(knock),
+                },
+            })
+            .unwrap();
+            let m = model(&ed);
+            // The L and, when only cut, the corner piece.
+            let want: &[usize] = if cut { &[4, 6] } else { &[6] };
+            assert_eq!(paths(&m, L1), want, "{both} {cut}");
+            let own: &[usize] = if both { &[4] } else { &[] };
+            assert_eq!(paths(&m, l2), own, "the linked layer is unchanged");
+            ed.apply(&Command::SetLayerProps {
+                id: l2,
+                props: LayerProps {
+                    visible: Some(false),
+                    ..LayerProps::default()
+                },
+            })
+            .unwrap();
+            assert_eq!(paths(&model(&ed), L1), [4], "hidden: no effect");
+        }
+    }
+}
+
 #[test]
 fn knockouts_shape_fills_and_engraving() {
     let (mut ed, l2) = doc();

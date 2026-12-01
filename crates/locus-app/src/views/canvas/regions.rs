@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Screen-space flatness for fills and outlines, in points.
-const FLAT_PT: f64 = 0.25;
+pub(crate) const FLAT_PT: f64 = 0.25;
 
 /// The hatch on the canvas: the scene and selection it is for, its lines.
 type Hatch = (u64, Vec<RegionKey>, Arc<Vec<HatchShown>>);
@@ -113,16 +113,16 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
 }
 
 /// Colours of the region overlays, by theme.
-struct Tints {
+pub(crate) struct Tints {
     hover: Color32,
     selected: Color32,
-    target: Color32,
-    tool: Color32,
+    pub(crate) target: Color32,
+    pub(crate) tool: Color32,
     result: Color32,
 }
 
 impl Tints {
-    fn new(dark: bool) -> Self {
+    pub(crate) fn new(dark: bool) -> Self {
         let result = if dark {
             Color32::from_rgb(45, 200, 190)
         } else {
@@ -263,7 +263,7 @@ fn crossings(seg: &locus_region::Seg, y: f64, out: &mut Vec<(f64, i32)>) {
     }
 }
 
-fn outline(painter: &Painter, view: &View, rect: Rect, loops: &[Loop], stroke: Stroke) {
+pub(crate) fn outline(painter: &Painter, view: &View, rect: Rect, loops: &[Loop], stroke: Stroke) {
     let sag = FLAT_PT / view.pt_per_mm;
     for l in loops {
         let mut pts: Vec<Pos2> = l
@@ -294,7 +294,8 @@ impl AppState {
     /// innermost.
     pub(crate) fn region_at(&self, w: Vec2) -> Option<RegionKey> {
         let doc = self.doc.sketcher.document();
-        let active = self.doc.active_layer;
+        // The layer See the result shows (#597), else the active one.
+        let active = self.seen_result().unwrap_or(self.doc.active_layer);
         self.regions()
             .iter()
             .filter(|r| r.contains(w))
@@ -612,13 +613,20 @@ impl AppState {
         // Style fills (#338): each region in its objects' fill colour, as it
         // exports, while Show fills is on.
         // Blended layers are one picture (#459), in place of the fills.
-        if self.view.display.fills && !self.draw_blend(painter, rect) {
+        // See the result (#597): without the linked layers' fills, plain.
+        let hidden = self.hidden_fills();
+        if self.view.display.fills && (!hidden.is_empty() || !self.draw_blend(painter, rect)) {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
             let filled = locus_doc::regions::paint_order(doc, self.regions());
             let knocked = self.doc.sketcher.knocked_out();
             for i in filled {
                 let r = &self.regions()[i];
+                if !hidden.is_empty()
+                    && locus_doc::regions::layer_of(doc, r).is_some_and(|l| hidden.contains(&l))
+                {
+                    continue;
+                }
                 // What knockouts leave of it (#459).
                 let loops = match knocked.get(i) {
                     Some(Some(a)) => a.loops.clone(),
@@ -696,6 +704,7 @@ impl AppState {
             }
             self.draw_hatch(painter, rect, dark);
         }
+        self.draw_links(painter, rect, dark);
         if let Some(k) = &self.selection.regions.hover
             && !(self.selection.regions.selected.contains(k) && self.fill_shown(k))
         {

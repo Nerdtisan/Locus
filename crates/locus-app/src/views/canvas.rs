@@ -27,6 +27,7 @@ pub(crate) mod dialog;
 mod gradient_handles;
 mod group_drag;
 pub(crate) mod images;
+pub(crate) mod link_view;
 mod machine;
 mod manipulator;
 mod mirror_tool;
