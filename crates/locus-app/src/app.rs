@@ -107,6 +107,7 @@ pub struct App {
     plugins: crate::web_plugins::WebPlugins,
     #[cfg(not(target_arch = "wasm32"))]
     mcp: crate::mcp::Mcp,
+    preferences: crate::views::preferences::Preferences,
 }
 
 impl App {
@@ -163,6 +164,7 @@ impl App {
             plugins: crate::plugins::Plugins::default(),
             #[cfg(target_arch = "wasm32")]
             plugins: crate::web_plugins::WebPlugins::new(&cc.egui_ctx),
+            preferences: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             mcp: crate::mcp::Mcp::load(&cc.egui_ctx, cc.storage),
         };
@@ -377,6 +379,7 @@ impl App {
                 // The registry disables it on the web (SPEC §16).
                 #[cfg(target_arch = "wasm32")]
                 Shell::Mcp => {}
+                Shell::Preferences => self.preferences.open(),
                 Shell::Save => self.files.save_now(&self.state),
                 // At the pointer, as Fusion's shortcut box (design §6.1).
                 Shell::ToolSearch => {
@@ -638,6 +641,14 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     ui.close();
                 }
             });
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Preferences…").shortcut_text("Ctrl+,"))
+                .clicked()
+            {
+                self.preferences.open();
+                ui.close();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();
@@ -993,6 +1004,11 @@ impl eframe::App for App {
         }
         self.shell_requests(ui.ctx());
         self.state.trace_dialog(ui.ctx());
+        match self.preferences.show(ui.ctx(), &mut self.settings) {
+            Some(crate::views::preferences::Ask::Mcp) => self.state.view.shell.push(Shell::Mcp),
+            Some(crate::views::preferences::Ask::Profiles) => self.files.open_profiles(),
+            None => {}
+        }
         self.sync_machine_pane();
         egui::Panel::bottom("status")
             .frame(crate::theme::bar(ui, tk.panel_2))

@@ -114,6 +114,10 @@ pub struct Sketcher {
     regions: Vec<locus_region::Region>,
     /// Each region's fill, by [`crate::region_fill::resolve`] (#457).
     fills: Vec<Option<crate::region_fill::RegionFill>>,
+    /// What knockouts leave of each filled region (#459).
+    knocked: Vec<Option<locus_region::Area>>,
+    /// What cut-out letters leave of each region (#564).
+    cut: Vec<Option<locus_region::Area>>,
     results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
     /// Region work kept between refreshes: Béziers' arcs (#505) and
     /// unchanged layers' regions (#512).
@@ -134,6 +138,8 @@ impl Sketcher {
             drag: None,
             regions: Vec::new(),
             fills: Vec::new(),
+            knocked: Vec::new(),
+            cut: Vec::new(),
             results: BTreeMap::new(),
             pieces: crate::regions::RegionCache::default(),
         };
@@ -575,10 +581,12 @@ impl Sketcher {
         let doc = self.editor.document();
         self.regions = crate::regions::regions_with(doc, &mut self.pieces);
         self.fills = crate::region_fill::resolve(doc, &self.regions);
+        self.cut = crate::text_regions::cut_out(doc, &self.regions);
+        self.knocked = crate::layer_links::knocked_out(doc, &self.regions, &self.fills, &self.cut);
         self.results = doc
             .booleans()
             .iter()
-            .map(|(id, b)| (*id, b.evaluate(&self.regions)))
+            .map(|(id, b)| (*id, b.evaluate(&self.regions, &self.cut)))
             .collect();
     }
 
@@ -596,6 +604,20 @@ impl Sketcher {
     #[must_use]
     pub fn regions(&self) -> &[locus_region::Region] {
         &self.regions
+    }
+
+    /// What cut-out letters leave of each region's area (#564), by region;
+    /// `None` where they take nothing.
+    #[must_use]
+    pub fn cut_out(&self) -> &[Option<locus_region::Area>] {
+        &self.cut
+    }
+
+    /// What is left to paint of each region after knockouts (#459), by
+    /// region; `None` where nothing is taken away.
+    #[must_use]
+    pub fn knocked_out(&self) -> &[Option<locus_region::Area>] {
+        &self.knocked
     }
 
     /// Each region's fill, in the order of [`Self::regions`] (#457).

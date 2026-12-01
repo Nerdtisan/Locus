@@ -55,10 +55,10 @@ pub(crate) fn area_of(r: &Region) -> Area {
     }
 }
 
-/// The hatch for `g` on region `r`, or nothing when the gradient doesn't ask
+/// The hatch for `g` on `area` (even-odd), or nothing when the gradient doesn't ask
 /// for one or the hatch is over the limits.
 #[must_use]
-pub fn hatch(r: &Region, g: &Gradient, frame: &Frame, opacity: f64) -> Vec<ExportPath> {
+pub fn hatch(area: Area, g: &Gradient, frame: &Frame, opacity: f64) -> Vec<ExportPath> {
     let GradientMachine::Hatch {
         min_spacing,
         max_spacing,
@@ -72,7 +72,7 @@ pub fn hatch(r: &Region, g: &Gradient, frame: &Frame, opacity: f64) -> Vec<Expor
     }
     let angle = angle.to_radians();
     let nrm = Vec2::from_angle(angle).perp();
-    let lines = scan_even_odd(area_of(r), min_spacing, angle);
+    let lines = scan_even_odd(area, min_spacing, angle);
     let step = (min_spacing / 2.0).max(0.05);
     let total: f64 = lines
         .iter()

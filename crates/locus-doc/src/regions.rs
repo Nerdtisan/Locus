@@ -26,6 +26,8 @@ pub struct RegionCache {
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     layers: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
     texts: crate::text_regions::TextCache,
+    /// Layers cut by others (#459): the curves together, and the pieces.
+    cut: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
 }
 
 /// The curves regions are built from: lines, circles, arcs and Béziers (as arcs) that are not
@@ -108,14 +110,55 @@ pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
             Some((was, rs)) if was == curves => rs,
             _ => locus_region::detect(&curves),
         };
-        out.extend(rs.iter().cloned());
         layers.insert(layer, (curves, rs));
     }
+    let mut cut = std::collections::HashMap::new();
+    for (layer, (own, rs)) in &layers {
+        // Layers whose curves cut this one's (#459). Hidden layers don't:
+        // hiding a layer hides its regions too.
+        let mut curves = own.clone();
+        let n = curves.len();
+        for other in doc.cutters(*layer) {
+            curves.extend(layers.get(&other).into_iter().flat_map(|(c, _)| c.clone()));
+        }
+        if curves.len() == n {
+            out.extend(rs.iter().cloned());
+            continue;
+        }
+        curves.sort_by_key(|c| c.key);
+        let pieces = match cache.cut.remove(layer) {
+            Some((was, p)) if was == curves => p,
+            _ => cut_pieces(doc, *layer, &curves, rs),
+        };
+        out.extend(pieces.iter().cloned());
+        cut.insert(*layer, (curves, pieces));
+    }
+    cache.cut = cut;
     // Layers with no curves now are forgotten.
     cache.layers = layers;
     crate::text_regions::add(doc, &mut cache.texts, &mut out);
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
+}
+
+/// `layer`'s regions `own`, divided by every curve in `curves` (its own and
+/// its cutters'): the faces that lie inside its own regions.
+fn cut_pieces(
+    doc: &Document,
+    layer: crate::LayerId,
+    curves: &[Curve],
+    own: &[Region],
+) -> Vec<Region> {
+    locus_region::detect(curves)
+        .into_iter()
+        .filter(|r| {
+            crate::region_fill::interior_point(r).is_some_and(|p| own.iter().any(|o| o.contains(p)))
+        })
+        .map(|r| Region {
+            key: crate::layer_links::tag(doc, r.key, layer),
+            ..r
+        })
+        .collect()
 }
 
 /// The regions as they were built before #457: every layer's curves
@@ -125,9 +168,13 @@ pub(crate) fn regions_across_layers(doc: &Document) -> Vec<Region> {
     locus_region::detect(&region_curves(doc))
 }
 
-/// The layer a region belongs to: that of its outline's curves.
+/// The layer a region belongs to: the one its key names (a piece cut by
+/// another layer, #459), else that of its outline's curves.
 #[must_use]
 pub fn layer_of(doc: &Document, r: &Region) -> Option<crate::LayerId> {
+    if let Some(l) = crate::layer_links::tagged_layer(doc, &r.key) {
+        return Some(l);
+    }
     let e = r.outer.edges.first()?;
     doc.entity(crate::EntityId::new(e.source)).map(|e| e.layer)
 }
@@ -171,8 +218,25 @@ pub(crate) fn rebuild(doc: &Document, key: &locus_region::RegionKey) -> Option<R
     if curves.is_empty() {
         return None;
     }
+    let tag = crate::layer_links::tagged_layer(doc, key);
+    // A piece of a layer that isn't cut any more is gone (#459).
+    if let Some(l) = tag
+        && !curves.iter().all(|c| {
+            doc.entity(crate::EntityId::new(c.key))
+                .is_some_and(|e| e.layer == l || doc.cutters(l).contains(&e.layer))
+        })
+    {
+        return None;
+    }
     locus_region::detect(&curves)
         .into_iter()
+        .map(|r| match tag {
+            Some(l) => Region {
+                key: crate::layer_links::tag(doc, r.key, l),
+                ..r
+            },
+            None => r,
+        })
         .find(|r| r.key == *key)
 }
 

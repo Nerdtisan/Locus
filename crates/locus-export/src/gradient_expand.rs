@@ -67,7 +67,7 @@ pub fn expand_gradient(
     match what {
         ExpandGradient::Bands(n) => bands(doc, r, fill, g, &frame, layer, n),
         ExpandGradient::Hatch => {
-            let lines = hatch(r, g, &frame, fill.opacity);
+            let lines = hatch(area_of(r), g, &frame, fill.opacity);
             if lines.is_empty() {
                 return Err("This gradient has no hatch: choose Hatch under On machines".to_owned());
             }

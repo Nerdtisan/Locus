@@ -296,6 +296,19 @@ impl LayersView {
                             ));
                         }
                     }
+                    if !plan.linked_from.is_empty() {
+                        // It cuts them or knocks out their fills (#459).
+                        let doc = app.document();
+                        let names: Vec<&str> = plan
+                            .linked_from
+                            .iter()
+                            .filter_map(|l| doc.layer(*l).map(|l| l.name.as_str()))
+                            .collect();
+                        ui.label(format!(
+                            "It no longer cuts or knocks out: {}.",
+                            names.join(", ")
+                        ));
+                    }
                     if !plan.blocked_by.is_empty() {
                         ui.colored_label(
                             ui.visuals().error_fg_color,
@@ -486,6 +499,49 @@ fn icon_toggle(ui: &mut Ui, icon: &str, on: bool, enabled: bool, tip: &str) -> e
     r.on_hover_text(tip)
 }
 
+/// The row's note of how a layer looks and what acts on it (#459): its blend
+/// mode, opacity and links, with the links in words. `None` at the defaults.
+fn look_chip(doc: &Document, l: &locus_doc::document::Layer) -> Option<(String, String)> {
+    let mut parts = Vec::new();
+    let mut tip = Vec::new();
+    if matches!(l.operation, Operation::Draw) {
+        if !l.blend.is_normal() {
+            parts.push(l.blend.name().to_owned());
+        }
+        if l.opacity < 1.0 {
+            parts.push(format!("{:.0}%", l.opacity * 100.0));
+        }
+        if !parts.is_empty() {
+            tip.push("Visual only: machines ignore it".to_owned());
+        }
+    }
+    let names = |v: &[LayerId]| -> String {
+        let n: Vec<&str> = v
+            .iter()
+            .filter_map(|id| doc.layer(*id).map(|l| l.name.as_str()))
+            .collect();
+        n.join(", ")
+    };
+    if !l.regions.is_empty() {
+        parts.push("linked".to_owned());
+        if !l.regions.cut_by.is_empty() {
+            tip.push(format!("Cut by {}", names(&l.regions.cut_by)));
+        }
+        if !l.regions.knockout_by.is_empty() {
+            tip.push(format!("Knocked out by {}", names(&l.regions.knockout_by)));
+        }
+    }
+    (!parts.is_empty()).then(|| {
+        (
+            parts.join(" · "),
+            tip.join(
+                "
+",
+            ),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layer_row(
     ui: &mut Ui,
@@ -574,6 +630,11 @@ fn layer_row(
                 }));
             }
             operation_chip(ui, l, st, want, id, row.machine);
+            // Blending and links (#459, design §8).
+            if let Some((text, tip)) = look_chip(doc, l) {
+                ui.label(egui::RichText::new(text).small().weak())
+                    .on_hover_text(tip);
+            }
             // The name gets the space the icons leave, truncated, so a
             // narrow Browser never draws the icons over it (#358).
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

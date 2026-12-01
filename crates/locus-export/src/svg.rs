@@ -82,7 +82,20 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
     if !model.fills.is_empty() {
         out.push_str("  <g id=\"fills\" data-name=\"Fills\">\n");
         let mut gradients = 0usize;
+        let mut group = None;
         for f in &model.fills {
+            // A blended layer's fills are a group of their own (#459).
+            let layer = model.layers.iter().find(|l| l.id == f.layer);
+            let want = layer.filter(|l| l.blended()).map(|l| l.id);
+            if group != want {
+                if group.is_some() {
+                    out.push_str("    </g>\n");
+                }
+                if let Some(l) = layer.filter(|l| l.blended()) {
+                    let _ = writeln!(out, "    <g{}>", blend_attrs(l));
+                }
+                group = want;
+            }
             let mut d = String::new();
             for p in &f.paths {
                 write_loop(&mut d, p, &map);
@@ -142,6 +155,9 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
             }
             let _ = writeln!(out, "    <path {attrs} d=\"{}\"/>", d.trim_start());
         }
+        if group.is_some() {
+            out.push_str("    </g>\n");
+        }
         out.push_str("  </g>\n");
     }
     for layer in &model.layers {
@@ -150,7 +166,8 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
         }
         let _ = writeln!(
             out,
-            "  <g id=\"layer-{id}\" data-name=\"{name}\" data-operation=\"{op:?}\">",
+            "  <g id=\"layer-{id}\" data-name=\"{name}\" data-operation=\"{op:?}\"{blend}>",
+            blend = blend_attrs(layer),
             id = layer.id,
             name = escape(&layer.name),
             op = layer.operation.kind(),
@@ -210,6 +227,23 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
 ",
     );
     out.into_bytes()
+}
+
+/// A layer group's blend mode and opacity (#459); nothing at the defaults.
+fn blend_attrs(l: &crate::pipeline::ExportLayer) -> String {
+    let mut s = String::new();
+    if l.opacity < 1.0 {
+        let _ = write!(s, " opacity=\"{}\"", num(l.opacity));
+    }
+    if !l.blend.is_normal() {
+        // CSS spells the modes in lower case.
+        let _ = write!(
+            s,
+            " style=\"mix-blend-mode:{}\"",
+            l.blend.name().to_lowercase()
+        );
+    }
+    s
 }
 
 /// Presentation attributes for one shape (SPEC §7, #284): a Draw layer's

@@ -41,6 +41,8 @@ pub struct ViewState {
     pub(crate) profile_offer: Option<crate::views::machine_profile::LayerOffer>,
     /// Draw pen width / kerf at true scale under the sketch (#240).
     pub(crate) stroke_on: bool,
+    /// The layer blending preview (#459, #565).
+    pub(crate) blend: crate::views::canvas::BlendRaster,
     /// Screen rectangles of the dimension labels drawn last frame.
     pub(crate) dim_rects: Vec<(ConstraintId, egui::Rect)>,
     /// Screen rectangles of the constraint symbols drawn last frame (#329).
@@ -106,6 +108,7 @@ impl Default for ViewState {
             machine_offset: locus_geom::Vec2::ZERO,
             profile_offer: None,
             stroke_on: false,
+            blend: Default::default(),
             dim_rects: Vec::new(),
             glyph_rects: Vec::new(),
             glyph_menu: None,

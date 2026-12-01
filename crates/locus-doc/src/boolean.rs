@@ -60,13 +60,17 @@ impl Boolean {
     ///
     /// # Errors
     /// [`BooleanError::MissingRegions`] when a source region is gone.
-    pub fn evaluate(&self, regions: &[Region]) -> Result<Area, BooleanError> {
+    pub fn evaluate(&self, regions: &[Region], cut: &[Option<Area>]) -> Result<Area, BooleanError> {
         let mut missing = Vec::new();
         let mut gather = |keys: &[RegionKey]| {
             let mut area = Area::default();
             for k in keys {
                 match regions.binary_search_by(|r| r.key.cmp(k)) {
-                    Ok(i) => area.loops.extend(regions[i].to_area().loops),
+                    // Less the letters cut out of it (#564).
+                    Ok(i) => area.loops.extend(match cut.get(i) {
+                        Some(Some(a)) => a.loops.clone(),
+                        _ => regions[i].to_area().loops,
+                    }),
                     Err(_) => missing.push(k.clone()),
                 }
             }
@@ -117,7 +121,7 @@ mod tests {
             tools: vec![],
         };
         b.validate().unwrap();
-        let out = b.evaluate(&rs).unwrap();
+        let out = b.evaluate(&rs, &[]).unwrap();
         assert_eq!(out.loops.len(), 1);
         assert!((out.area() - (16.0 + 3.0 * core::f64::consts::PI)).abs() < 1e-9);
         assert_eq!(out.edges().filter(|e| e.seg.is_arc()).count(), 1);
@@ -136,7 +140,7 @@ mod tests {
             tools: vec![gone.clone()],
         };
         assert_eq!(
-            b.evaluate(&rs),
+            b.evaluate(&rs, &[]),
             Err(BooleanError::MissingRegions(vec![gone]))
         );
     }

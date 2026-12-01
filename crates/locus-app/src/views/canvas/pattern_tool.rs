@@ -293,17 +293,14 @@ impl AppState {
             .ok_or_else(|| "Pick the centre point".to_owned())?;
         let d = &self.tools.pattern;
         let (fill, style) = (d.include_fill, d.include_style);
-        let label = format!("Add {}", kind.name().to_lowercase());
         let add = Command::AddRecipe { kind, sources };
-        if !fill && style {
-            return Ok(add); // what a recipe starts with
-        }
-        // The recipe takes the next ID, as a new recipe always does.
-        let id = locus_doc::RecipeId::new(self.doc.sketcher.document().next_id());
-        Ok(Command::Compound {
-            label,
-            commands: vec![add, Command::SetRecipeInclude { id, fill, style }],
-        })
+        Ok(crate::views::recipes::with_include(
+            self.doc.sketcher.document(),
+            add,
+            fill,
+            style,
+            true,
+        ))
     }
 
     fn pattern_handles(&self, circular: bool, units: Units) -> Option<Handles> {
@@ -993,12 +990,12 @@ impl AppState {
                     });
                 }
                 // What the copies take from their source (#536).
-                use crate::views::recipes::{INCLUDE_FILL_HINT, INCLUDE_STYLE_HINT};
                 row(ui, "Include", |ui| {
-                    crate::theme::checkbox(ui, &mut d.include_fill, "Region fill")
-                        .on_hover_text(INCLUDE_FILL_HINT);
-                    crate::theme::checkbox(ui, &mut d.include_style, "Style")
-                        .on_hover_text(INCLUDE_STYLE_HINT)
+                    crate::views::recipes::include_boxes(
+                        ui,
+                        &mut d.include_fill,
+                        &mut d.include_style,
+                    );
                 });
                 match d.pick {
                     PatternPick::Centre => {

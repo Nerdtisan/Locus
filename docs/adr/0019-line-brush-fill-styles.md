@@ -454,6 +454,12 @@ Owner clarification on #459 (2026-11-19): an **Interact / Don't interact** switc
 - A link can't point to the layer itself, and **cycles are allowed** because cut-by only reads curves, never derived regions.
 - **Blending and opacity are visual only.** They never change machine paths (§7). Machine preview ignores blend modes, but shows knockouts and cut-by because they change hatching.
 
+### As built (#459, 2026-12-01)
+
+- `locus_doc::layer_links`; `regions_with` detects a layer's curves with its cutters' and keeps the faces inside the layer's own regions. A key with another layer's entity also carries its layer's ID (layers and entities share one ID counter), so two layers' pieces never collide.
+- Export: SVG `mix-blend-mode` and `opacity`, PDF transparency groups (`/BM`, `/CA`), PNG groups; Draw layers only. A blended layer is two groups, its fills and its strokes, so fills stay under every stroke.
+- **Canvas (owner decision 2026-12-01, #565): Raster preview.** egui's painter has no blend modes, so the fills (and strokes, while Stroke width is on) are drawn by the PNG writer's own code into one picture of the view, at most 4 MP, redrawn when the view settles. The renderer is chosen in the new **Preferences** window; GPU blending is greyed out until its own spike and ADR.
+
 ## Decision 7: OS font enumeration (#477)
 
 ### Options
@@ -621,6 +627,7 @@ Also:
 - **Engine (`locus_stroke::nib`):** the S2 model. Paths are lines and arcs, so nib flips, 90° cuts and side cusps (ρ(n) = R) are found exactly rather than sampled. Lines, flat nibs and round nibs have exact sides. The nib's copies sit at corners and ends whatever the cap and join, so those rows say "Set by the brush" too: the design (§3) kept caps and joins for calligraphic brushes, which can't be combined with the approved sweep.
 - **Export:** a *shaped* stroke (profile or nib) is written as its filled outline; Styled machine layers follow it. As for #426, DXF and HPGL on Draw layers keep the centreline, and outline + hatch for pen plotters is not built.
 - **`locus-region` fix (ADR 0008):** `circle_circle` judged a tangency by its first circle's radius, so a long side leaving a nib almost tangentially lost a crossing and the union dropped a loop.
+- **Defaults (owner test, 2026-12-01):** a new nib starts at twice the stroke's width, 2 mm at least. It was always 2 mm, so it made the owner's 3.57 mm stroke thinner. While Stroke width is off, the Style section says the shape isn't shown and offers to show it.
 - **Variation:** Fixed and Random (per object, from the use's seed). Pressure is stored but strokes as Fixed until paths carry pressure (#434).
 
 ### Built in #435 (2026-12-01)

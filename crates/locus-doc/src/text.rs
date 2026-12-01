@@ -73,6 +73,11 @@ pub struct TextData {
     /// ([`crate::text_regions`]). Omitted while false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub create_regions: bool,
+    /// With [`Self::create_regions`]: the letters are cut out of the areas
+    /// of the regions behind them on their layer (#564, format v37), instead
+    /// of being painted over them. Omitted while false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_out: bool,
 }
 
 impl TextData {
@@ -99,6 +104,7 @@ impl TextData {
             layout: TextGeometry::default(),
             path: None,
             create_regions: false,
+            cut_out: false,
         };
         t.check_style()?;
         t.layout = t.lay_out(provider)?;

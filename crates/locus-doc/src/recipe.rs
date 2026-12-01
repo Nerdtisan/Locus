@@ -256,17 +256,25 @@ pub struct Recipe {
     /// while false. (`suppressed` above is single pattern copies.)
     #[serde(default, skip_serializing_if = "is_false")]
     pub feature_suppressed: bool,
-    /// Patterns: the copies' regions take the fill, opacity and gradient of
-    /// the source's regions, and follow them (#536, format v33, see
-    /// [`crate::region_fill::resolve`]). Omitted while false, as in older
+    /// Patterns, and mirrors and offsets since v36 (#563): the copies' regions
+    /// take the fill, opacity and gradient of the source's regions, and
+    /// follow them (#536, format v33, see [`crate::region_fill::resolve`]).
+    /// An offset of a closed chain: the region its own curves bound takes
+    /// the fill of the one the source's bound. Omitted while false, as in older
     /// files, whose copies had no fill of their own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub include_fill: bool,
-    /// Patterns: the copies take the source's style and follow it (#536,
+    /// Patterns and mirrors: the copies take the source's style and follow
+    /// it (#536,
     /// format v33); otherwise they have the default style. Omitted while
     /// true, which is how every older pattern worked.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub include_style: bool,
+    /// Offsets: whether the curves take the source's style and follow it
+    /// (#563, format v36), or have the default style. `None`, as in older
+    /// files: they took it when made and go their own way since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_style: Option<bool>,
 }
 
 const fn yes() -> bool {
@@ -284,6 +292,25 @@ fn is_false(v: &bool) -> bool {
 }
 
 impl Recipe {
+    /// Whether its copies follow the source's style.
+    #[must_use]
+    pub fn follows_style(&self) -> bool {
+        match self.kind {
+            RecipeKind::Offset { .. } => self.offset_style == Some(true),
+            _ => self.include_style,
+        }
+    }
+
+    /// Whether it has the Include options (#536, #563).
+    #[must_use]
+    pub fn can_include(&self) -> bool {
+        self.kind.is_pattern()
+            || matches!(
+                self.kind,
+                RecipeKind::Mirror { .. } | RecipeKind::Offset { .. }
+            )
+    }
+
     /// The entity IDs of the copies that currently exist. A non-solved
     /// offset keeps one flat list in `pool[0]`, of which the first `active`
     /// exist (`crate::offset`).
@@ -392,12 +419,18 @@ impl Xf {
         }
     }
 
-    /// How far the copy is turned, radians.
-    pub(crate) fn turn(self) -> f64 {
+    /// Turn or flip a **Rotate with shape** gradient as the copy is.
+    pub(crate) fn turn(self, g: &mut crate::gradient::Gradient) {
         match self {
-            Self::Rotate { angle, .. } => angle,
-            Self::Reflect { .. } | Self::Translate(_) => 0.0,
+            Self::Rotate { angle, .. } => g.frame_angle += angle,
+            Self::Reflect { a, b } => {
+                let d = b - a;
+                g.frame_angle = 2.0 * d.y.atan2(d.x) - g.frame_angle;
+                g.frame_flip = !g.frame_flip;
+            }
+            Self::Translate(_) => {}
         }
+        g.frame_angle = crate::image::wrap_angle(g.frame_angle);
     }
 
     /// Reflections reverse orientation, so a counter-clockwise arc must swap

@@ -18,6 +18,7 @@ use locus_geom::{Aabb, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
 mod ai;
 mod bed;
+mod blend_raster;
 pub(crate) mod calibrate_tool;
 mod corner_dialog;
 mod corner_handle;
@@ -41,6 +42,7 @@ mod text_dialog;
 mod width_panel;
 mod width_tool;
 
+pub(crate) use blend_raster::BlendRaster;
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
 pub(crate) use dialog::count;
@@ -349,6 +351,7 @@ impl AppState {
         if display.grid {
             grid::draw(&painter, &self.view.camera, rect, dark);
         }
+        self.refresh_blend(ui.ctx(), rect, settings);
         // Reference images under everything else (#390).
         self.draw_images(ui.ctx(), &painter, rect, dark);
         let frame = Frame {

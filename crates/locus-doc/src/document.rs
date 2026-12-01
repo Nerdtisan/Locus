@@ -11,6 +11,7 @@ use crate::constraint::Constraint;
 use crate::entity::{Entity, EntityKind, Geom};
 use crate::error::DocError;
 use crate::ids::{BooleanId, ConstraintId, EntityId, LayerId, MAX_ID, RecipeId};
+use crate::layer_links::{BlendMode, RegionLinks};
 use crate::operation::Operation;
 use crate::recipe::Recipe;
 use crate::style::StrokeStyles;
@@ -35,6 +36,20 @@ pub struct Layer {
     /// format v25). Omitted at its default, Centreline.
     #[serde(default, skip_serializing_if = "StrokeStyles::is_default")]
     pub stroke_styles: StrokeStyles,
+    /// How its fills and strokes combine with what is under them (#459):
+    /// visual only, machines ignore it. Omitted at Normal.
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend: BlendMode,
+    /// The layer's opacity, `0..=1` (#459): visual only. Omitted at 1.
+    #[serde(
+        default = "crate::layer_links::opaque",
+        skip_serializing_if = "crate::layer_links::is_opaque"
+    )]
+    pub opacity: f64,
+    /// Layers that cut its regions or knock out its fills (#459). Omitted
+    /// while there are none.
+    #[serde(default, skip_serializing_if = "RegionLinks::is_empty")]
+    pub regions: RegionLinks,
 }
 
 /// A named document parameter (SPEC §5). Stored with its last evaluated value;
@@ -115,6 +130,8 @@ pub struct LayerDeletion {
     /// Patterns and plugin objects built on the layer's geometry. They go
     /// with it, instances included (even ones on other layers).
     pub recipes: Vec<RecipeId>,
+    /// Layers it cuts or knocks out (#459): their links to it go.
+    pub linked_from: Vec<LayerId>,
 }
 
 /// Longest accepted machine-profile id.
@@ -188,6 +205,8 @@ pub struct Document {
     pub(crate) region_fills: BTreeMap<locus_region::RegionKey, crate::region_fill::RegionFill>,
     /// The brushes its objects are drawn with (#430, #435, format v32).
     pub(crate) brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    pub(crate) layers_interact: bool,
 }
 
 impl Default for Document {
@@ -211,6 +230,9 @@ impl Document {
             locked: false,
             export_enabled: true,
             stroke_styles: Default::default(),
+            blend: BlendMode::Normal,
+            opacity: 1.0,
+            regions: RegionLinks::default(),
         };
         Self {
             units: Unit::Mm,
@@ -228,6 +250,7 @@ impl Document {
             placement: None,
             region_fills: BTreeMap::new(),
             brushes: BTreeMap::new(),
+            layers_interact: false,
             recipe_order: Vec::new(),
         }
     }
@@ -691,6 +714,12 @@ impl Document {
         let mut out = LayerDeletion {
             entities: doomed.iter().copied().collect(),
             recipes: recipes.iter().copied().collect(),
+            linked_from: self
+                .layers
+                .iter()
+                .filter(|(_, l)| l.regions.names(layer))
+                .map(|(id, _)| *id)
+                .collect(),
             ..LayerDeletion::default()
         };
         let owned: BTreeSet<ConstraintId> = recipes
@@ -811,6 +840,7 @@ impl Document {
                 "a layer name must be 1 to 128 characters".to_owned(),
             ));
         }
+        crate::layer_links::check_opacity(l.opacity)?;
         l.operation.validate()
     }
 
