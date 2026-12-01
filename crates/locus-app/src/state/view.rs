@@ -41,6 +41,8 @@ pub struct ViewState {
     pub(crate) profile_offer: Option<crate::views::machine_profile::LayerOffer>,
     /// Draw pen width / kerf at true scale under the sketch (#240).
     pub(crate) stroke_on: bool,
+    /// What a layer's links do, marked on the canvas (#597).
+    pub(crate) links: crate::views::canvas::link_view::LinkView,
     /// The layer blending preview (#459, #565).
     pub(crate) blend: crate::views::canvas::BlendRaster,
     /// Screen rectangles of the dimension labels drawn last frame.
@@ -122,6 +124,7 @@ impl Default for ViewState {
             pan_mode: false,
             shell: Vec::new(),
             brush_export: Vec::new(),
+            links: Default::default(),
             browser_layer: None,
             images: Default::default(),
         }

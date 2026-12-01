@@ -356,22 +356,43 @@ impl AppState {
             )
         });
         let mut links = l.regions.clone();
-        layer_list(
+        let facts = self.link_facts(id);
+        // Marked on the canvas while a row is hovered, and for a moment
+        // after a tick (#597).
+        let mut hovered = layer_list(
             ui,
             ("Cut by", id),
-            "These layers' shapes divide this layer's regions",
+            "These layers' outlines split this layer's regions into pieces. Each piece keeps the same fill until you fill it differently",
             !interact,
             &others,
             &mut links.cut_by,
         );
-        layer_list(
+        AppState::link_notes(ui, &facts.cut);
+        hovered |= layer_list(
             ui,
             ("Knock out by", id),
-            "These layers' closed shapes are taken out of this layer's fills and engraving",
+            "These layers' closed shapes are taken out of this layer's fills and engraving. A fill of their own above it covers the hole",
             true,
             &others,
             &mut links.knockout_by,
         );
+        AppState::link_notes(ui, &facts.knock);
+        if hovered {
+            self.mark_links(ui, id, false);
+        }
+        if interact || !l.regions.is_empty() {
+            let mut on = self.see_result(id);
+            row(ui, "", |ui| {
+                if crate::theme::checkbox(ui, &mut on, "See the result")
+                    .on_hover_text(
+                        "Hide the linked layers' fills on the canvas while this layer is picked here. Nothing in the document changes; blending isn't shown meanwhile",
+                    )
+                    .changed()
+                {
+                    self.set_see_result(id, on);
+                }
+            });
+        }
         // Both directions at once (design §8).
         let mut both = None;
         if !interact {
@@ -405,6 +426,8 @@ impl AppState {
         let links = links.sorted();
         if links != l.regions {
             self.apply_reporting(&Command::SetLayerRegions { id, links });
+            self.link_facts(id);
+            self.mark_links(ui, id, true);
         }
     }
 
@@ -1097,7 +1120,7 @@ fn layer_list(
     on: bool,
     others: &[(locus_doc::LayerId, String)],
     picked: &mut Vec<locus_doc::LayerId>,
-) {
+) -> bool {
     use crate::views::canvas::dialog::{count, row};
     row(ui, id.0, |ui| {
         ui.add_enabled_ui(on, |ui| {
@@ -1120,10 +1143,15 @@ fn layer_list(
                     }
                 })
                 .response
-                .on_hover_text(tip)
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(260.0);
+                    crate::views::canvas::link_view::picture(ui, id.0 != "Cut by");
+                    ui.label(tip);
+                })
+                .hovered()
         })
         .inner
-    });
+    })
 }
 
 /// An entity kind's name, as the Inspector header shows it.
