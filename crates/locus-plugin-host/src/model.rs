@@ -169,4 +169,112 @@ mod tests {
             }
         }
     }
+
+    /// #586: three Bézier pieces joined smoothly (as the pen's dragged
+    /// points are) reach a plotter smooth at their joins too, and still do
+    /// after a join is dragged; a clicked point is a corner there, as drawn.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn smooth_bezier_joins_stay_smooth() {
+        use locus_geom::Vec2 as V;
+        let mut sk = locus_doc::Sketcher::new(Document::new());
+        let mut add = |geom| {
+            sk.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: locus_doc::Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        // An S like the owner's (mm).
+        let at = [(-34.0, 12.7), (167.3, 17.0), (-43.7, 97.9), (119.2, 148.2)];
+        let out = [
+            V::new(40.0, -20.0),
+            V::new(-60.0, 46.0),
+            V::new(-20.0, 40.0),
+        ];
+        let p: Vec<_> = at
+            .iter()
+            .map(|(x, y)| {
+                add(Geom::Point {
+                    pos: V::new(*x, *y),
+                })
+            })
+            .collect();
+        let mut curves = Vec::new();
+        for i in 0..3 {
+            let a = V::new(at[i].0, at[i].1) + out[i];
+            let b = V::new(at[i + 1].0, at[i + 1].1)
+                - out.get(i + 1).copied().unwrap_or(V::new(40.0, 10.0));
+            let c0 = add(Geom::Point { pos: a });
+            let c1 = add(Geom::Point { pos: b });
+            curves.push(add(Geom::Bezier {
+                start: p[i],
+                start_ctrl: c0,
+                end_ctrl: c1,
+                end: p[i + 1],
+            }));
+        }
+        for w in curves.windows(2) {
+            sk.apply(&Command::AddConstraint {
+                constraint: locus_doc::Constraint::Tangent { a: w[0], b: w[1] },
+            })
+            .unwrap();
+        }
+        // The largest turn between neighbouring pieces, degrees.
+        let worst = |doc: &Document| {
+            let m = to_model(&locus_export::prepare(doc, false).model);
+            let path = &m.layers[0].paths;
+            assert_eq!(path.len(), 1, "one chain");
+            let dirs: Vec<(f64, f64)> = path[0]
+                .segments
+                .iter()
+                .map(|s| {
+                    let (a, b, c) = match &s.shape {
+                        Shape::Line { a, b } => (a, b, None),
+                        Shape::Arc { center, start, end } => (start, end, Some(center)),
+                        Shape::Circle { .. } => panic!("no circles"),
+                    };
+                    let dir = |p: &Vec2| match c {
+                        Some(c) => (p.x - c.x).atan2(-(p.y - c.y)),
+                        None => (b.y - a.y).atan2(b.x - a.x),
+                    };
+                    let back = std::f64::consts::PI;
+                    if s.reversed {
+                        (dir(b) + back, dir(a) + back)
+                    } else {
+                        (dir(a), dir(b))
+                    }
+                })
+                .collect();
+            dirs.windows(2)
+                .map(|w| {
+                    let d = w[1].0 - w[0].1;
+                    d.sin().atan2(d.cos()).abs().to_degrees()
+                })
+                .fold(0.0, f64::max)
+        };
+        assert!(worst(sk.document()) < 0.1, "{}", worst(sk.document()));
+        sk.begin_drag(p[1]).unwrap();
+        for k in 1..=10 {
+            let f = f64::from(k);
+            sk.drag_to(V::new(167.3 - 3.0 * f, 17.0 + 2.0 * f)).unwrap();
+        }
+        sk.end_drag().unwrap();
+        assert!(worst(sk.document()) < 0.1, "{}", worst(sk.document()));
+        // Without the tangency, a handle moved on its own is a corner.
+        let free: Vec<_> = sk.document().constraints().keys().copied().collect();
+        for id in free {
+            sk.apply(&Command::RemoveConstraint { id }).unwrap();
+        }
+        let Geom::Bezier { start_ctrl, .. } = sk.document().entity(curves[1]).unwrap().geom else {
+            panic!("a Bézier")
+        };
+        sk.begin_drag(start_ctrl).unwrap();
+        sk.drag_to(V::new(130.0, 30.0)).unwrap();
+        sk.end_drag().unwrap();
+        assert!(worst(sk.document()) > 2.0);
+    }
 }
