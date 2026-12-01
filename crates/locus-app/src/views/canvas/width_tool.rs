@@ -800,7 +800,7 @@ impl AppState {
         };
         let pal = frame.pal;
         // Whatever the Stroke width view says: the tool shows its stroke.
-        frame.draw_triangles(tris, pal.selected.gamma_multiply(0.3));
+        frame.draw_triangles(std::iter::once((tris, pal.selected.gamma_multiply(0.3))));
         let s = |w: Vec2| frame.view.to_screen(w, frame.rect);
         let hs = self.width_handles(shown);
         let line = egui::Stroke::new(1.0, pal.selected);
