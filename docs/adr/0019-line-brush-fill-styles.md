@@ -454,6 +454,12 @@ Owner clarification on #459 (2026-11-19): an **Interact / Don't interact** switc
 - A link can't point to the layer itself, and **cycles are allowed** because cut-by only reads curves, never derived regions.
 - **Blending and opacity are visual only.** They never change machine paths (§7). Machine preview ignores blend modes, but shows knockouts and cut-by because they change hatching.
 
+### As built (#459, 2026-12-01)
+
+- `locus_doc::layer_links`; `regions_with` detects a layer's curves with its cutters' and keeps the faces inside the layer's own regions. A key with another layer's entity also carries its layer's ID (layers and entities share one ID counter), so two layers' pieces never collide.
+- Export: SVG `mix-blend-mode` and `opacity`, PDF transparency groups (`/BM`, `/CA`), PNG groups; Draw layers only. A blended layer is two groups, its fills and its strokes, so fills stay under every stroke.
+- **Canvas (owner decision 2026-12-01, #565): Raster preview.** egui's painter has no blend modes, so the fills (and strokes, while Stroke width is on) are drawn by the PNG writer's own code into one picture of the view, at most 4 MP, redrawn when the view settles. The renderer is chosen in the new **Preferences** window; GPU blending is greyed out until its own spike and ADR.
+
 ## Decision 7: OS font enumeration (#477)
 
 ### Options

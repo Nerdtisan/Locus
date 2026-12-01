@@ -90,6 +90,13 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     let mut extra: Vec<String> = Vec::new();
     let mut shading_refs = String::new();
     let mut mask_refs = String::new();
+    // Blended layers (#459) are drawn as transparency groups, which need
+    // the page's resources: an object of their own, filled in at the end.
+    let blended = layers.iter().any(|l| l.blended());
+    if blended {
+        extra.push(String::new());
+    }
+    let mut groups = String::new();
     let page_box = format!(
         "[{} {} {} {}]",
         num(origin.x),
@@ -112,6 +119,11 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
             continue;
         }
         let _ = writeln!(content, "/OC /L{i} BDC");
+        let start = content.len();
+        let outside = alpha;
+        if l.blended() {
+            alpha = 1.0;
+        }
         for f in fills {
             if f.opacity != alpha
                 && let Some(k) = alphas.iter().position(|a| *a == f.opacity)
@@ -189,10 +201,31 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
             outline(&mut content);
             content.push_str("f*\n");
         }
+        if l.blended() {
+            alpha = outside;
+            let body = content.split_off(start);
+            content.push_str(&transparency_group(
+                l,
+                &body,
+                &page_box,
+                extra_base,
+                &mut extra,
+                &mut groups,
+                &mut mask_refs,
+            ));
+        }
         content.push_str("EMC\n");
     }
     for (i, l) in layers.iter().enumerate() {
         let _ = writeln!(content, "/OC /L{i} BDC");
+        let start = content.len();
+        // A group starts from the page's first state, and leaves it alone.
+        let outside = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash);
+        if l.blended() {
+            (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
+                (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
+            let _ = writeln!(content, "{} w 1 J 1 j", num(width * PT_PER_MM));
+        }
         let _ = writeln!(content, "{} RG", rgb(l.colour));
         let mut stroke = l.colour;
         for p in &l.paths {
@@ -283,6 +316,19 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
             }
             content.push_str(if p.closed { "h S\n" } else { "S\n" });
         }
+        if l.blended() {
+            (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) = outside;
+            let body = content.split_off(start);
+            content.push_str(&transparency_group(
+                l,
+                &body,
+                &page_box,
+                extra_base,
+                &mut extra,
+                &mut groups,
+                &mut mask_refs,
+            ));
+        }
         content.push_str("EMC\n");
     }
     let gs_obj = |k: usize| 5 + layers.len() + k;
@@ -300,6 +346,14 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
         format!("/Shading << {shading_refs}>> ")
     };
 
+    let groups = if groups.is_empty() {
+        String::new()
+    } else {
+        format!("/XObject << {groups}>> ")
+    };
+    if blended {
+        extra[0] = format!("<< {ext_g_state}{shadings}>>");
+    }
     let ids: Vec<String> = (0..layers.len())
         .map(|i| format!("{} 0 R", ocg(i)))
         .collect();
@@ -314,7 +368,7 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
         ),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [{} {} {} {}] /Contents 4 0 R /Resources << /Properties << {props}>> {ext_g_state}{shadings}>> >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{} {} {} {}] /Contents 4 0 R /Resources << /Properties << {props}>> {ext_g_state}{shadings}{groups}>> >>",
             num(origin.x),
             num(origin.y),
             num(origin.x + w * PT_PER_MM),
@@ -621,6 +675,35 @@ fn pdf_string(s: &str) -> String {
         o.push('>');
         o
     }
+}
+
+/// `body` (a blended layer's fills or strokes, #459) as a transparency
+/// group in the layer's blend mode and opacity: the content that draws it.
+#[allow(clippy::too_many_arguments)]
+fn transparency_group(
+    l: &crate::pipeline::ExportLayer,
+    body: &str,
+    page_box: &str,
+    extra_base: usize,
+    extra: &mut Vec<String>,
+    groups: &mut String,
+    states: &mut String,
+) -> String {
+    let n = groups.matches(" 0 R").count();
+    let form = extra_base + extra.len();
+    extra.push(format!(
+        "<< /Type /XObject /Subtype /Form /BBox {page_box} /Group << /S /Transparency >> /Resources {extra_base} 0 R /Length {} >>\nstream\n{body}endstream",
+        body.len()
+    ));
+    let state = extra_base + extra.len();
+    extra.push(format!(
+        "<< /Type /ExtGState /BM /{} /CA {a} /ca {a} >>",
+        l.blend.name(),
+        a = num(l.opacity)
+    ));
+    let _ = write!(groups, "/Fm{n} {form} 0 R ");
+    let _ = write!(states, "/BM{n} {state} 0 R ");
+    format!("q /BM{n} gs /Fm{n} Do Q\n")
 }
 
 #[cfg(test)]

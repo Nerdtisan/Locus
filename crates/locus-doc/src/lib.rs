@@ -26,6 +26,7 @@ pub mod gradient;
 pub mod ids;
 pub mod image;
 pub mod joins;
+pub mod layer_links;
 pub mod modify;
 pub mod offset;
 pub mod operation;
@@ -58,6 +59,7 @@ pub use explode::Exploded;
 pub use file::FileError;
 pub use ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, RecipeId};
 pub use image::{ImageFormat, ImagePlacement, RefImage};
+pub use layer_links::{BlendMode, RegionLinks};
 pub use locus_stroke::{
     Align, Brush, BrushKind, BrushUse, Cap, Dash, DashAlign, Join, LineStyle, ProfilePreset,
     StrokeLayer, Variation, WidthPoint, WidthProfile,

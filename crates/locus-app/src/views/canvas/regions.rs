@@ -457,12 +457,19 @@ impl AppState {
         };
         // Style fills (#338): each region in its objects' fill colour, as it
         // exports, while Show fills is on.
-        if self.view.display.fills {
+        // Blended layers are one picture (#459), in place of the fills.
+        if self.view.display.fills && !self.draw_blend(painter, rect) {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
             let filled = locus_doc::regions::paint_order(doc, self.regions());
-            let filled = filled.into_iter().map(|i| &self.regions()[i]);
-            for r in filled {
+            let knocked = self.doc.sketcher.knocked_out();
+            for i in filled {
+                let r = &self.regions()[i];
+                // What knockouts leave of it (#459).
+                let loops = match knocked.get(i) {
+                    Some(Some(a)) => a.loops.clone(),
+                    _ => region_loops(r),
+                };
                 // A gradient (#436), sampled per piece of each span.
                 if let Some((g, frame, opacity)) = self.region_gradient(r) {
                     let at = |w: Vec2| {
@@ -474,9 +481,9 @@ impl AppState {
                             (a * 255.0).round() as u8,
                         )
                     };
-                    fill_with(painter, view, rect, &region_loops(r), &at, true);
+                    fill_with(painter, view, rect, &loops, &at, true);
                 } else if let Some(c) = self.region_fill(r) {
-                    fill(painter, view, rect, &region_loops(r), c);
+                    fill(painter, view, rect, &loops, c);
                 }
             }
         }

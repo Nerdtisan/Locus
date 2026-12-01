@@ -145,6 +145,21 @@ pub enum Command {
         id: LayerId,
         locked: bool,
     },
+    /// A layer's blend mode and opacity (#459): visual only.
+    SetLayerBlend {
+        id: LayerId,
+        blend: crate::layer_links::BlendMode,
+        opacity: f64,
+    },
+    /// The layers that cut a layer's regions and knock out its fills (#459).
+    SetLayerRegions {
+        id: LayerId,
+        links: crate::layer_links::RegionLinks,
+    },
+    /// Whether every layer cuts every other layer's regions (#459).
+    SetLayersInteract {
+        on: bool,
+    },
     /// Delete a layer together with its geometry and every constraint that
     /// touches that geometry, as one atomic step (SPEC §4 rule 4). Preview it
     /// with [`Document::layer_deletion`]. Undo restores layer, geometry and
@@ -372,6 +387,10 @@ impl Command {
             Command::ReorderLayer { .. } => "Reorder layers".to_owned(),
             Command::MoveToLayer { .. } => "Move to layer".to_owned(),
             Command::DeleteLayer { .. } => "Delete layer".to_owned(),
+            Command::SetLayerBlend { .. } => "Change layer blending".to_owned(),
+            Command::SetLayerRegions { .. } => "Change layer regions".to_owned(),
+            Command::SetLayersInteract { on: true } => "Layers interact".to_owned(),
+            Command::SetLayersInteract { on: false } => "Layers don't interact".to_owned(),
             Command::SetLayerLocked { locked: true, .. } => "Lock layer".to_owned(),
             Command::SetLayerLocked { locked: false, .. } => "Unlock layer".to_owned(),
             Command::AddBoolean { .. } => "Add boolean".to_owned(),
@@ -490,6 +509,7 @@ pub(crate) enum Patch {
         after: Option<Parameter>,
     },
     /// The timeline's feature order (#446).
+    LayersInteract { before: bool, after: bool },
     RecipeOrder {
         before: Vec<RecipeId>,
         after: Vec<RecipeId>,
@@ -564,6 +584,9 @@ impl Patch {
             }
             Patch::Profile { before, after } => {
                 doc.profile = if forward { after } else { before }.clone();
+            }
+            Patch::LayersInteract { before, after } => {
+                doc.layers_interact = if forward { *after } else { *before };
             }
             Patch::RecipeOrder { before, after } => {
                 doc.recipe_order = if forward { after } else { before }.clone();
@@ -1097,6 +1120,9 @@ fn exec(
                 locked: false,
                 export_enabled: true,
                 stroke_styles: Default::default(),
+                blend: Default::default(),
+                opacity: 1.0,
+                regions: Default::default(),
             };
             Document::check_layer(&layer)?;
             let id = LayerId::new(doc.alloc_id()?);
@@ -1200,6 +1226,32 @@ fn exec(
                 );
             }
         }
+        Command::SetLayerBlend { id, blend, opacity } => {
+            crate::layer_links::check_opacity(*opacity)?;
+            let before = doc.layer(*id).ok_or(DocError::UnknownLayer(*id))?.clone();
+            let after = Layer {
+                blend: *blend,
+                opacity: *opacity,
+                ..before.clone()
+            };
+            record_layer(doc, patches, *id, before, after);
+        }
+        Command::SetLayerRegions { id, links } => {
+            let before = doc.layer(*id).ok_or(DocError::UnknownLayer(*id))?.clone();
+            let links = links.clone().sorted();
+            links.check(doc, *id)?;
+            let after = Layer {
+                regions: links,
+                ..before.clone()
+            };
+            record_layer(doc, patches, *id, before, after);
+        }
+        Command::SetLayersInteract { on } => {
+            let before = doc.layers_interact;
+            if before != *on {
+                record(doc, patches, Patch::LayersInteract { before, after: *on });
+            }
+        }
         Command::DeleteLayer { id } => {
             let plan = doc.layer_deletion(*id)?;
             doc.check_unlocked(*id)?;
@@ -1260,6 +1312,15 @@ fn exec(
                         after: None,
                     },
                 );
+            }
+            for other in &plan.linked_from {
+                if let Some(before) = doc.layer(*other).cloned() {
+                    let after = Layer {
+                        regions: before.regions.clone().without(*id),
+                        ..before.clone()
+                    };
+                    record_layer(doc, patches, *other, before, after);
+                }
             }
             let before = doc.layer(*id).cloned();
             record(
@@ -2258,6 +2319,24 @@ fn carry_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
         }
     }
     out
+}
+
+/// Record a layer's change, if it is one.
+fn record_layer(
+    doc: &mut Document,
+    patches: &mut Vec<Patch>,
+    id: LayerId,
+    before: Layer,
+    after: Layer,
+) {
+    if before != after {
+        let p = Patch::Layer {
+            id,
+            before: Some(before),
+            after: Some(after),
+        };
+        record(doc, patches, p);
+    }
 }
 
 pub(crate) fn record(doc: &mut Document, patches: &mut Vec<Patch>, p: Patch) {
