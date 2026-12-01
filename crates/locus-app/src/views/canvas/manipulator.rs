@@ -21,8 +21,11 @@ use crate::settings::Units;
 use crate::state::AppState;
 use crate::tools::Tool;
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, Vec2 as EVec2};
+use locus_doc::EntityId;
+use locus_doc::transform::PatternMode;
 use locus_doc::transform::Transform;
 use locus_geom::{Arc, Circle, Cubic, Line, Vec2};
+use std::collections::HashMap;
 
 /// Arrow length, ring radius and handle sizes, in screen points.
 const ARROW_PT: f32 = 70.0;
@@ -53,6 +56,15 @@ pub(crate) fn moved_shape(s: &Shape, t: &Transform) -> Shape {
             c1: p(c.c1),
             p1: p(c.p1),
         }),
+    }
+}
+
+/// `t` about another centre.
+fn about(t: &Transform, c: Vec2) -> Transform {
+    match *t {
+        Transform::Rotate { angle, .. } => Transform::Rotate { center: c, angle },
+        Transform::Scale { factor, .. } => Transform::Scale { center: c, factor },
+        t => t,
     }
 }
 
@@ -199,9 +211,45 @@ impl AppState {
         }
     }
 
+    /// The centre of the pattern shape (the source's or one copy's) each
+    /// selected curve belongs to (#558): what Each shape turns it about.
+    fn shape_centres(&self) -> HashMap<EntityId, Vec2> {
+        let doc = self.doc.sketcher.document();
+        let sel: Vec<EntityId> = self.selection.items.iter().collect();
+        let (by_copy, by_source) = locus_doc::transform::patterns_in(doc, &sel);
+        // Which shape each entity belongs to.
+        let mut shape: HashMap<EntityId, usize> = HashMap::new();
+        let mut n = 0;
+        for rid in by_copy.into_iter().chain(by_source) {
+            let Some(r) = doc.recipe(rid) else { continue };
+            for set in std::iter::once(&r.sources).chain(&r.pool) {
+                for id in set {
+                    shape.entry(*id).or_insert(n);
+                }
+                n += 1;
+            }
+        }
+        let mut boxes: HashMap<usize, locus_geom::Aabb> = HashMap::new();
+        for i in &self.doc.scene.items {
+            if matches!(i.shape, Shape::Point(_)) {
+                continue;
+            }
+            if let Some(k) = shape.get(&i.id) {
+                boxes
+                    .entry(*k)
+                    .and_modify(|b| *b = b.union(i.bbox))
+                    .or_insert(i.bbox);
+            }
+        }
+        shape
+            .into_iter()
+            .filter_map(|(id, k)| boxes.get(&k).map(|b| (id, b.min.lerp(b.max, 0.5))))
+            .collect()
+    }
+
     /// The manipulator for `mode` on the current selection, if there is one.
     pub(crate) fn gizmo(&self, mode: TransformMode, rect: Rect) -> Option<Gizmo> {
-        let center = self.selection_center()?;
+        let center = self.transform_center(mode)?;
         let t = &self.tools.transform;
         let at = match mode {
             TransformMode::Move => center + Vec2::new(t.dx, t.dy),
@@ -276,7 +324,7 @@ impl AppState {
             self.pick_and_select(ui, resp, rect, units, false);
             return;
         };
-        let center = self.selection_center().unwrap_or(Vec2::ZERO);
+        let center = self.transform_center(mode).unwrap_or(Vec2::ZERO);
         let world = |p: Pos2| self.view.camera.to_world(p, rect);
         if resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = super::press_pos(ui, resp)
@@ -393,13 +441,22 @@ impl AppState {
         let Some(g) = self.gizmo(mode, frame.rect) else {
             return;
         };
-        let center = self.selection_center().unwrap_or(Vec2::ZERO);
+        let center = self.transform_center(mode).unwrap_or(Vec2::ZERO);
         let t = &self.tools.transform;
         if !t.is_identity(mode) {
             let xf = t.transform(mode, center);
             let doc = self.doc.sketcher.document();
             // A reference moves whole (#463): all its curves and its image.
             let reference = self.reference_target();
+            // Each shape of a pattern turns about its own centre (#558).
+            let each = if mode != TransformMode::Move
+                && !t.copy
+                && self.pattern_mode() == Some(PatternMode::Each)
+            {
+                self.shape_centres()
+            } else {
+                HashMap::new()
+            };
             let mut ghost: Vec<Shape> = self
                 .doc
                 .scene
@@ -410,7 +467,10 @@ impl AppState {
                     None => self.selection.items.contains(i.id),
                 })
                 .filter(|i| !matches!(i.shape, Shape::Point(_)))
-                .flat_map(|i| moved_shapes(&i.shape, &xf))
+                .flat_map(|i| {
+                    let own = each.get(&i.id).map(|c| about(&xf, *c));
+                    moved_shapes(&i.shape, &own.unwrap_or(xf))
+                })
                 .collect();
             if let Some(img) = reference.and_then(|l| doc.image(l)) {
                 let c = img.corners().map(|p| xf.point(p));
@@ -469,6 +529,9 @@ impl AppState {
         let selected = self.selection.items.iter().count();
         // A picked reference is placed as a whole (#463).
         let reference = self.reference_target();
+        let pattern = (mode != TransformMode::Move && reference.is_none())
+            .then(|| self.pattern_mode())
+            .flatten();
         let has_target = selected > 0 || reference.is_some();
         let mut clear = false;
         let icon = match mode {
@@ -533,8 +596,25 @@ impl AppState {
                         } else {
                             "Base point"
                         };
+                        // A pattern as a whole, or each of its shapes (#558).
+                        if let Some(now) = pattern
+                            && let Some(pick) = dialog::row(ui, "Pattern", |ui| {
+                                dialog::segmented(
+                                    ui,
+                                    now,
+                                    &[
+                                        (PatternMode::Whole, "Whole pattern"),
+                                        (PatternMode::Each, "Each shape"),
+                                    ],
+                                )
+                            })
+                        {
+                            t.pattern = Some(pick);
+                        }
+                        let each = pattern == Some(PatternMode::Each) && !t.copy;
                         dialog::row(ui, pivot, |ui| {
                             let text = match t.pivot {
+                                _ if each => "Each shape's centre".to_owned(),
                                 None => "Selection centre".to_owned(),
                                 Some(p) => {
                                     format!("{}, {}", units.format_len(p.x), units.format_len(p.y))
@@ -874,5 +954,76 @@ mod tests {
             panic!("a circle stays a circle");
         };
         assert!(m.center.approx_eq(Vec2::new(3.0, 3.0), 1e-12) && (m.radius - 6.0).abs() < 1e-12);
+    }
+
+    /// #558: the toggle's defaults, and a typed and a dragged angle on a
+    /// linear pattern, each one undo step that shifts nothing sideways.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn rotating_a_pattern_offers_whole_or_each() {
+        use locus_doc::{Axis, Command, LinearDir, RecipeKind};
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(8.0, 4.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let lines = |c: &AppState| -> Vec<EntityId> {
+            let d = c.document();
+            d.entities()
+                .iter()
+                .filter(|(i, e)| d.line(*i).is_some() && !e.construction)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let source = lines(&c);
+        assert!(c.apply_reporting(&Command::AddRecipe {
+            kind: RecipeKind::Linear {
+                dir1: LinearDir {
+                    axis: Axis::X,
+                    count: "4".to_owned(),
+                    spacing: "12".to_owned(),
+                    symmetric: false,
+                },
+                dir2: None,
+            },
+            sources: source.clone(),
+        }));
+        assert_eq!(c.pattern_mode(), None, "nothing selected");
+        c.selection.items.set_all(source.iter().copied());
+        assert_eq!(c.pattern_mode(), Some(PatternMode::Each), "the source only");
+        c.selection.items.set_all(lines(&c));
+        assert_eq!(c.pattern_mode(), Some(PatternMode::Whole));
+        let middle = |c: &AppState| {
+            let d = c.document();
+            let ls = lines(c);
+            ls.iter().fold(Vec2::ZERO, |a, i| {
+                let l = d.line(*i).unwrap();
+                a + l.a.lerp(l.b, 0.5)
+            }) * (1.0 / ls.len() as f64)
+        };
+        let before = middle(&c);
+        for mode in [PatternMode::Whole, PatternMode::Each] {
+            c.selection.items.set_all(lines(&c));
+            c.set_modify(Modify::Transform(TransformMode::Rotate));
+            c.tools.transform.pattern = Some(mode);
+            // Typed, then as a drag on the ring sets it.
+            for deg in [25.0, 40.5] {
+                c.selection.items.set_all(lines(&c));
+                c.tools.transform.angle_deg = deg;
+                assert!(
+                    c.apply_transform(TransformMode::Rotate, Units::Mm),
+                    "{:?}",
+                    c.doc.notice
+                );
+                assert!(
+                    middle(&c).distance(before) < 1e-3,
+                    "{mode:?} {deg}: not sideways"
+                );
+                c.undo();
+                assert!(middle(&c).distance(before) < 1e-9);
+            }
+        }
     }
 }

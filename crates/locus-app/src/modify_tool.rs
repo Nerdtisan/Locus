@@ -6,7 +6,7 @@
 
 use locus_doc::corner::{self, ChamferSize};
 use locus_doc::modify::{self, ModifyError, Plan};
-use locus_doc::transform::Transform;
+use locus_doc::transform::{PatternMode, Transform};
 use locus_doc::{Document, EntityId};
 use locus_geom::Vec2;
 
@@ -363,6 +363,9 @@ pub struct TransformSettings {
     /// The free scale's axis, radians: a reference image's own edges, else
     /// the page's. Set by the canvas each frame.
     pub axes: f64,
+    /// Rotate and Scale on a pattern: whole, or each shape (#558). `None`
+    /// until the user picks, which depends on what is selected.
+    pub pattern: Option<PatternMode>,
 }
 
 impl Default for TransformSettings {
@@ -379,6 +382,7 @@ impl Default for TransformSettings {
             uniform: true,
             factor_y: 1.0,
             axes: 0.0,
+            pattern: None,
         }
     }
 }

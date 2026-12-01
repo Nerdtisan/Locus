@@ -391,6 +391,22 @@ impl<'a> Builder<'a> {
         EntityId::new(self.alloc())
     }
 
+    /// Adds `geom` as construction on the layer of the first of `of`.
+    pub(crate) fn guide(&mut self, of: &[EntityId], geom: Geom) -> EntityId {
+        let layer = of
+            .first()
+            .and_then(|id| self.doc.entity(*id))
+            .map_or(self.layer, |e| e.layer);
+        let point = matches!(geom, Geom::Point { .. });
+        self.commands.push(Command::AddEntity {
+            layer,
+            construction: !point,
+            geom,
+            style: Style::default(),
+        });
+        EntityId::new(self.alloc())
+    }
+
     /// Adds `geom` on the same layer, and with the same construction flag
     /// and style, as entity `like`.
     pub(crate) fn add_like(&mut self, like: EntityId, geom: Geom) -> EntityId {
