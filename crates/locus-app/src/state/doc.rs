@@ -18,6 +18,9 @@ pub struct Refusal {
     pub as_driven: Option<Command>,
     /// Banner text for a refusal that isn't a new constraint (a transform).
     pub message: Option<String>,
+    /// A refused move of the selection: the offer to do it without the
+    /// constraints (#591).
+    pub(crate) without: Option<crate::views::canvas::MoveWithout>,
 }
 
 pub struct DocState {

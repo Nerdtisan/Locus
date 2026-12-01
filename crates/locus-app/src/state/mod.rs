@@ -445,9 +445,23 @@ impl AppState {
         let center = self.transform_center(mode).unwrap_or(Vec2::ZERO);
         let t = self.tools.transform.transform(mode, center);
         let patterns = self.pattern_mode().unwrap_or_default();
-        let doc = self.doc.sketcher.document();
         let copy = self.tools.transform.copy;
-        match locus_doc::transform::transform_patterns(doc, &sel, t, copy, patterns) {
+        self.apply_plan(&sel, t, copy, patterns, mode.label(), units)
+    }
+
+    /// Transform `sel` by `t`, reporting what it removed or what holds it
+    /// ([`Self::apply_transform`], and dragging a selection, #591).
+    pub(crate) fn apply_plan(
+        &mut self,
+        sel: &[EntityId],
+        t: locus_doc::transform::Transform,
+        copy: bool,
+        patterns: locus_doc::transform::PatternMode,
+        label: &str,
+        units: Units,
+    ) -> bool {
+        let doc = self.doc.sketcher.document();
+        match locus_doc::transform::transform_patterns(doc, sel, t, copy, patterns) {
             Ok(plan) => {
                 let names: Vec<String> = plan
                     .dropped
@@ -460,7 +474,7 @@ impl AppState {
                     let s = if names.len() == 1 { "" } else { "s" };
                     self.doc.notice = Some(format!(
                         "{}: removed {} constraint{s} that no longer hold: {}",
-                        mode.label(),
+                        label,
                         names.len(),
                         names.join("; ")
                     ));
@@ -481,7 +495,8 @@ impl AppState {
                 });
                 self.doc.refusal = Some(Refusal {
                     constraints: cs,
-                    entities: sel,
+                    entities: sel.to_vec(),
+                    without: None,
                     redundant: false,
                     as_driven: None,
                     message: Some(if n == 1 {
@@ -501,7 +516,8 @@ impl AppState {
                 self.doc.notice = Some(why.clone());
                 self.doc.refusal = Some(Refusal {
                     constraints: Vec::new(),
-                    entities: sel,
+                    entities: sel.to_vec(),
+                    without: None,
                     redundant: false,
                     as_driven: None,
                     message: Some(why),
@@ -521,8 +537,19 @@ impl AppState {
             Some(n) => n.clone(),
             None => self
                 .corner_hint()
+                .or_else(|| self.group_hint())
                 .unwrap_or_else(|| self.tools.host.tool().prompt().into_owned()),
         }
+    }
+
+    /// What a drag does over a selection of several entities (#591).
+    fn group_hint(&self) -> Option<String> {
+        if self.tool() != crate::tools::Tool::Select || self.modify().is_some() {
+            return None;
+        }
+        let hover = self.selection.hover;
+        let on = hover.is_some() && self.group_at(hover, Vec2::ZERO).is_some();
+        on.then(|| "Drag to move the whole selection; Alt + drag pulls just this part".to_owned())
     }
 
     /// Fillet / Chamfer status-bar hints for resizing (#445): what a click
@@ -698,6 +725,7 @@ impl AppState {
                             _ => None,
                         },
                         message: None,
+                        without: None,
                     }),
                     _ => None,
                 };

@@ -25,6 +25,7 @@ mod corner_dialog;
 mod corner_handle;
 pub(crate) mod dialog;
 mod gradient_handles;
+mod group_drag;
 pub(crate) mod images;
 mod machine;
 mod manipulator;
@@ -49,9 +50,11 @@ pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
 pub(crate) use dialog::count;
 pub(crate) use gradient_handles::GradientDrag;
+pub(crate) use group_drag::{GroupDrag, MoveWithout};
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{MachinePath, hatch_ignored, legend, paths as machine_paths};
+pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
 pub(crate) use offset_tool::OffsetDraft;
@@ -90,7 +93,7 @@ impl AppState {
                 r.constraints.len()
             )
         };
-        let (mut add, mut dismiss) = (false, false);
+        let (mut add, mut free, mut dismiss) = (false, false, false);
         egui::Area::new(egui::Id::new("refusal"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top() + egui::vec2(12.0, 12.0))
@@ -115,6 +118,15 @@ impl AppState {
                         {
                             add = true;
                         }
+                        if let Some(m) = &r.without {
+                            free = ui
+                                .button("Remove what holds it and move")
+                                .on_hover_text(format!(
+                                    "Removes {} and moves the selection, as one undo step",
+                                    m.names
+                                ))
+                                .clicked();
+                        }
                         dismiss = ui.button("Dismiss").clicked();
                     });
                 });
@@ -122,6 +134,10 @@ impl AppState {
         if add && let Some(cmd) = r.as_driven {
             self.doc.refusal = None;
             self.apply_reporting(&cmd);
+        } else if free && let Some(m) = r.without {
+            self.doc.refusal = None;
+            self.doc.notice = None;
+            self.move_without(&m);
         } else if dismiss {
             self.doc.refusal = None;
         }
@@ -420,6 +436,7 @@ impl AppState {
                 .on_hover_text_at_pointer(format!("{} constraint", symbol.name));
         }
         self.draw_tool_overlay(&frame, &painter);
+        self.draw_group_drag(&frame);
         if let Some(mode) = self.transform_mode() {
             self.draw_manipulator(&frame, mode);
         }
@@ -1063,13 +1080,38 @@ impl AppState {
                 return;
             }
         }
+        if self.tools.group.is_some() {
+            if self.group_frame(ui, resp, rect, units) {
+                return;
+            }
+            // A press that never moved: a click on what was pressed.
+            if !resp.double_clicked_by(PointerButton::Primary) {
+                let hit = resp.interact_pointer_pos().and_then(|p| pick_at(self, p));
+                if hit.is_some() {
+                    self.selection.items.click(hit, mods);
+                }
+                return;
+            }
+        }
         if resp.drag_started_by(PointerButton::Primary) {
             // The press, not where the drag threshold was crossed.
             let origin = ui.input(|i| i.pointer.press_origin());
+            // A whole selection moves together (#591); Alt drags one part.
+            let alone = mods.add || mods.toggle || ui.input(|i| i.modifiers.alt);
+            let group = origin.filter(|_| drag_geometry && !alone).and_then(|o| {
+                let w = self.view.camera.to_world(o, rect);
+                self.group_at(pick_at(self, o), w).map(|ids| (ids, w))
+            });
             match origin
                 .filter(|_| drag_geometry)
                 .and_then(|o| pick_at(self, o).map(|id| (o, id)))
             {
+                _ if group.is_some() => {
+                    if let Some((ids, w)) = group {
+                        self.begin_group_drag(ids, w);
+                    }
+                    return;
+                }
                 Some((o, id)) if self.begin_drag(id, self.view.camera.to_world(o, rect)) => {
                     self.selection.items.set_all([id]);
                 }
