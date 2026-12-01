@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 40;
+pub const CURRENT_VERSION: u32 = 41;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2060,8 +2060,67 @@ impl From<FileV39> for FileV40 {
     }
 }
 
-/// The newest on-disk shape. When adding v41, point this at `FileV41`.
-type Latest = FileV40;
+/// v41: pattern brushes (#433): `BrushKind::Pattern`. The shape is v40's; the
+/// version stops an older build from failing on a brush it cannot read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV41 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV40> for FileV41 {
+    fn from(f: FileV40) -> Self {
+        FileV41 {
+            format_version: 41,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v42, point this at `FileV42`.
+type Latest = FileV41;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -2148,8 +2207,10 @@ pub fn load(text: &str) -> Result<Document, FileError> {
         return Err(FileError::TooLarge(text.len()));
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
-    let latest: Latest =
-        if header.format_version == CURRENT_VERSION {
+    let latest: Latest = if header.format_version == CURRENT_VERSION {
+        parse::<FileV41>(text)?
+    } else {
+        FileV41::from(if header.format_version == 40 {
             parse::<FileV40>(text)?
         } else {
             FileV40::from(if header.format_version == 39 {
@@ -2302,7 +2363,8 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                     },
                 )))))
             })
-        };
+        })
+    };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
     into_document(
@@ -4353,21 +4415,72 @@ mod tests {
     }
 
     #[test]
-    fn v40_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v40_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v40/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 40"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v40());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v41() -> Document {
+        // `sample_v40()` with a pattern brush (#433).
+        let mut ed = Editor::new(sample_v40());
+        let tile = |y: f64| locus_stroke::Artwork {
+            length: 2.0,
+            shapes: vec![locus_stroke::ArtShape {
+                loops: vec![vec![locus_stroke::ArtSeg::Line {
+                    a: Vec2::new(0.0, -y),
+                    b: Vec2::new(2.0, y),
+                }]],
+                closed: false,
+                width: Some(0.5),
+                colour: None,
+            }],
+        };
+        ed.apply(&Command::AddBrush {
+            brush: locus_stroke::Brush {
+                name: "Rope".to_owned(),
+                uid: 8,
+                kind: locus_stroke::BrushKind::Pattern {
+                    side: tile(1.0),
+                    outer: Some(tile(0.5)),
+                    inner: None,
+                    start: None,
+                    end: Some(tile(0.25)),
+                    fit: locus_stroke::PatternFit::AddSpace,
+                    spacing: 0.75,
+                    colour: locus_stroke::ArtColour::Tint,
+                },
+            },
+            apply: Vec::new(),
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v41_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v41/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v40()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v41()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 40"));
-        assert!(text.contains("hatch_always: true"));
-        assert_eq!(load(&text).unwrap(), sample_v40());
+        assert!(text.contains("format_version: 41"));
+        assert!(text.contains("Pattern("));
+        assert_eq!(load(&text).unwrap(), sample_v41());
         assert_eq!(
-            save(&sample_v40()).unwrap(),
+            save(&sample_v41()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

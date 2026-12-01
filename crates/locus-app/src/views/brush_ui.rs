@@ -7,10 +7,12 @@ use crate::state::AppState;
 use crate::views::style::Shared;
 use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
-    ArtColour, ArtFit, Brush, BrushId, BrushKind, BrushUse, Command, Document, EntityId,
-    StylePatch, Variation,
+    ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, Document, EntityId,
+    PatternFit, StylePatch, Variation,
 };
-use locus_stroke::{MAX_BRUSH_SCALE, MAX_NIB_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE};
+use locus_stroke::{
+    MAX_BRUSH_SCALE, MAX_NIB_SIZE, MAX_PATTERN_SPACING, MIN_BRUSH_SCALE, MIN_NIB_SIZE,
+};
 
 /// What the Brush row asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,12 +99,188 @@ pub(crate) fn preview(ui: &mut Ui, angle: f64, roundness: f64) {
     resp.on_hover_text("The nib: it keeps this angle all along the path");
 }
 
-/// The fields of a brush; the edited definition when one changed.
-pub(crate) fn fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
+/// Makes artwork of the selected shapes, or says why it can't.
+pub(crate) type FromSelection<'a> = &'a dyn Fn() -> Result<Artwork, String>;
+
+/// The fields of a brush; the edited definition when one changed. Without
+/// `make` (the Style section) a pattern's tiles are shown but not set.
+pub(crate) fn fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -> Option<Brush> {
     match brush.kind {
         BrushKind::Calligraphic { .. } => nib_fields(ui, brush),
         BrushKind::Art { .. } => art_fields(ui, brush),
+        BrushKind::Pattern { .. } => pattern_fields(ui, brush, make),
     }
+}
+
+/// A row of choices with hints; did it change?
+fn choice<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, of: &[(T, &str, &str)]) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for &(x, label, tip) in of {
+            if ui
+                .selectable_label(*v == x, label)
+                .on_hover_text(tip)
+                .clicked()
+                && *v != x
+            {
+                *v = x;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// The fields of a pattern brush (#433): fit, spacing, colours and tiles.
+fn pattern_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -> Option<Brush> {
+    let mut kind = brush.kind.clone();
+    let BrushKind::Pattern {
+        side,
+        outer,
+        inner,
+        start,
+        end,
+        fit,
+        spacing,
+        colour,
+    } = &mut kind
+    else {
+        return None;
+    };
+    let mut changed = false;
+    egui::Grid::new("pattern-fields")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.weak("Fit");
+            let fits = [
+                (
+                    PatternFit::Stretch,
+                    "Stretch",
+                    "The nearest whole number of tiles, stretched or squeezed to fill each side",
+                ),
+                (
+                    PatternFit::AddSpace,
+                    "Add space",
+                    "Tiles at their own size, with even gaps between them",
+                ),
+                (
+                    PatternFit::Approximate,
+                    "Approximate",
+                    "Tiles at their own size and spacing, centred on each side of the path",
+                ),
+            ];
+            changed |= choice(ui, fit, &fits);
+            ui.end_row();
+            ui.weak("Spacing");
+            let tip = "Gap between side tiles, before the brush's scale";
+            let range = 0.0..=MAX_PATTERN_SPACING;
+            changed |= typed(ui, "spacing", spacing, 0.05, range, " mm", tip);
+            ui.end_row();
+            ui.weak("Colours");
+            changed |= colour_row(ui, colour);
+            ui.end_row();
+        });
+    ui.weak("Tiles");
+    // The side tile is always there: shown as a slot that can't be cleared.
+    let mut whole = Some(side.clone());
+    egui::Grid::new("pattern-tiles")
+        .num_columns(4)
+        .show(ui, |ui| {
+            let slots: [(&str, &str, &mut Option<Artwork>, bool); 5] = [
+                ("Side", "Repeated along the path", &mut whole, false),
+                (
+                    "Outer corner",
+                    "On corners where the tiles' top (left of the path) is outside",
+                    outer,
+                    true,
+                ),
+                (
+                    "Inner corner",
+                    "On corners where the tiles' top (left of the path) is inside",
+                    inner,
+                    true,
+                ),
+                ("Start", "At the start of an open path", start, true),
+                ("End", "At the end of an open path", end, true),
+            ];
+            for (name, tip, slot, clears) in slots {
+                ui.weak(name).on_hover_text(tip);
+                match slot {
+                    Some(art) => tile_picture(ui, name, art),
+                    None => {
+                        ui.weak("none").on_hover_text(if name.ends_with("corner") {
+                            "Without a corner tile the side tiles are mitred to meet there"
+                        } else {
+                            "Without an end tile the side tiles run to the path's end"
+                        });
+                    }
+                }
+                if let Some(make) = make {
+                    let set = ui.small_button("Set from selection").on_hover_text(
+                        "Select the shapes on the canvas, then click: they become this tile",
+                    );
+                    if set.clicked() {
+                        match make() {
+                            Ok(art) => {
+                                *slot = Some(art);
+                                changed = true;
+                            }
+                            Err(e) => ui.data_mut(|d| {
+                                d.insert_temp(egui::Id::new(TILE_ERROR), e);
+                            }),
+                        }
+                    }
+                    if clears && slot.is_some() && ui.small_button("Clear").clicked() {
+                        *slot = None;
+                        changed = true;
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(art) = whole {
+        *side = art;
+    }
+    if changed {
+        ui.data_mut(|d| d.remove::<String>(egui::Id::new(TILE_ERROR)));
+    }
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(egui::Id::new(TILE_ERROR))) {
+        ui.colored_label(ui.visuals().warn_fg_color, e);
+    }
+    if make.is_none() {
+        ui.weak("Set the tiles in the Brushes pane (B).");
+    }
+    changed.then(|| Brush {
+        kind,
+        ..brush.clone()
+    })
+}
+
+/// Why a tile could not be set.
+const TILE_ERROR: &str = "brush-tile-error";
+
+/// A tile on its own, on a straight path.
+fn tile_picture(ui: &mut Ui, salt: &str, art: &Artwork) {
+    let b = Brush {
+        name: String::new(),
+        uid: 0,
+        kind: BrushKind::Art {
+            art: art.clone(),
+            fit: ArtFit::Stretch,
+            start_len: 0.0,
+            end_len: 0.0,
+            colour: ArtColour::Keep,
+        },
+    };
+    ui.push_id(salt, |ui| {
+        let path = locus_region::Seg::Line {
+            a: locus_geom::Vec2::ZERO,
+            b: locus_geom::Vec2::new(art.length, 0.0),
+        };
+        let make = || meshed(&b, vec![path], art.length);
+        drawn(ui, &b, vec2(48.0, 26.0), make)
+            .on_hover_text("The tile; the path runs left to right");
+    });
 }
 
 /// The fields of an art brush (#431).
@@ -170,8 +348,10 @@ fn art_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
 /// The artwork's own colours, or the stroke's.
 fn colour_row(ui: &mut Ui, colour: &mut ArtColour) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        for (v, label, tip) in [
+    changed |= choice(
+        ui,
+        colour,
+        &[
             (
                 ArtColour::Keep,
                 "Artwork's own",
@@ -182,18 +362,8 @@ fn colour_row(ui: &mut Ui, colour: &mut ArtColour) -> bool {
                 "Stroke colour",
                 "Painted in each object's stroke colour",
             ),
-        ] {
-            if ui
-                .selectable_label(*colour == v, label)
-                .on_hover_text(tip)
-                .clicked()
-                && *colour != v
-            {
-                *colour = v;
-                changed = true;
-            }
-        }
-    });
+        ],
+    );
     changed
 }
 
@@ -206,6 +376,16 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
         preview(ui, angle, roundness);
         return;
     }
+    drawn(ui, brush, size, || sample(brush)).on_hover_text("How it looks along a curve");
+}
+
+/// Triangles in a box `size` large, made once for a brush.
+fn drawn(
+    ui: &mut Ui,
+    brush: &Brush,
+    size: egui::Vec2,
+    make: impl FnOnce() -> Vec<[locus_geom::Vec2; 3]>,
+) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(r);
     p.rect_filled(r, 3.0, ui.visuals().extreme_bg_color);
@@ -215,14 +395,14 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     let kept = ui
         .data(|d| d.get_temp::<Kept>(key))
         .filter(|k| k.0 == *brush)
-        .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), sample(brush))));
+        .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), make())));
     ui.data_mut(|d| d.insert_temp(key, kept.clone()));
     let pts = || kept.1.iter().flatten();
     let Some(b) = pts()
         .map(|p| locus_geom::Aabb::from_points(*p, *p))
         .reduce(locus_geom::Aabb::union)
     else {
-        return;
+        return resp;
     };
     let room = r.shrink(4.0);
     let k = (f64::from(room.width()) / b.width().max(1e-9))
@@ -241,7 +421,7 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
         mesh.add_triangle(i, i + 1, i + 2);
     }
     p.add(mesh);
-    resp.on_hover_text("How it looks along a curve");
+    resp
 }
 
 /// The brush along an S-curve about as long as suits its artwork.
@@ -250,6 +430,26 @@ fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
     let len = match &brush.kind {
         BrushKind::Calligraphic { size, .. } => size * 10.0,
         BrushKind::Art { art, .. } => art.length * 1.2,
+        BrushKind::Pattern {
+            side,
+            outer,
+            inner,
+            spacing,
+            ..
+        } => {
+            let len = (side.length + spacing) * 7.0;
+            if outer.is_some() || inner.is_some() {
+                // One corner each way.
+                let p = [(0.0, 0.0), (0.4, 0.0), (0.4, -0.3), (0.8, -0.3)];
+                let p = p.map(|(x, y)| Vec2::new(x, y) * (len * 1.5));
+                let segs = p
+                    .windows(2)
+                    .map(|w| locus_region::Seg::Line { a: w[0], b: w[1] })
+                    .collect();
+                return meshed(brush, segs, len);
+            }
+            len
+        }
     };
     // Two arcs of 100°, one each way.
     let sweep = 100f64.to_radians();
@@ -268,8 +468,13 @@ fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
         start: (-out).angle(),
         sweep,
     };
+    meshed(brush, vec![first, second], len)
+}
+
+/// The brush along `segs`, for a picture that shows about `len` mm.
+fn meshed(brush: &Brush, segs: Vec<locus_region::Seg>, len: f64) -> Vec<[locus_geom::Vec2; 3]> {
     let chain = locus_stroke::Chain {
-        segs: vec![first, second],
+        segs,
         closed: false,
     };
     let mut u = BrushUse::new(0);
@@ -444,7 +649,7 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
             }
         });
     }
-    if let Some(b) = fields(ui, brush) {
+    if let Some(b) = fields(ui, brush, None) {
         ask = Some(Ask::Edit(BrushId::new(u.brush), b));
     }
     let n = doc.brush_users(BrushId::new(u.brush)).len();

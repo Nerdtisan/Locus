@@ -382,6 +382,7 @@ Export is always one-way. Native file is the source of truth.
 - Mirror and offset options (format v36, #563): `include_fill` and `include_style` on mirrors, `include_fill` and `offset_style` (omitted while unset) on offsets.
 - Hatch lines (format v40, #599): `Gradient.hatch_always`, omitted while false. With it, a hatched gradient on an exported Draw layer is written as its lines in SVG, PDF and PNG too, in place of the gradient; otherwise lines are written only where the machine or the format needs them.
 - Artwork brushes (format v39, #431): `BrushKind::Art` with its artwork, at most 2 000 pieces.
+- Pattern brushes (format v41, #433): `BrushKind::Pattern` with a side tile and optional corner and end tiles, at most 10 000 tiles a path.
 - Plotted strokes (format v38, #578): `Layer.plot_fill`, omitted at its default.
 - Cut-out letters (format v37, #564): `TextData.cut_out`, omitted while false. With it, the regions behind the letters on their layer lose the letters from their areas (fills, booleans, gradient hatch); counters stay the shape's, and the shape stays one region under its key, so fills never move. An Engrave layer's own hatch is unchanged: its Even-odd overlap already leaves letters inside a shape empty.
 - The job's placement on the machine bed (`placement`, an offset in mm; format v18, #443) is omitted while unset, so a v17 file migrates unchanged.
