@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 38;
+pub const CURRENT_VERSION: u32 = 39;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -1942,8 +1942,67 @@ impl From<FileV37> for FileV38 {
     }
 }
 
-/// The newest on-disk shape. When adding v39, point this at `FileV39`.
-type Latest = FileV38;
+/// v39: artwork brushes (#431): `BrushKind::Art`. The shape is v38's; the
+/// version stops an older build from failing on a brush it cannot read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV39 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV38> for FileV39 {
+    fn from(f: FileV38) -> Self {
+        FileV39 {
+            format_version: 39,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v40, point this at `FileV40`.
+type Latest = FileV39;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -2031,15 +2090,19 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV38>(text)?
+        parse::<FileV39>(text)?
+    } else if header.format_version == 38 {
+        FileV39::from(parse::<FileV38>(text)?)
     } else if header.format_version == 37 {
-        FileV38::from(parse::<FileV37>(text)?)
+        FileV39::from(FileV38::from(parse::<FileV37>(text)?))
     } else if header.format_version == 36 {
-        FileV38::from(FileV37::from(parse::<FileV36>(text)?))
+        FileV39::from(FileV38::from(FileV37::from(parse::<FileV36>(text)?)))
     } else if header.format_version == 35 {
-        FileV38::from(FileV37::from(FileV36::from(parse::<FileV35>(text)?)))
+        FileV39::from(FileV38::from(FileV37::from(FileV36::from(
+            parse::<FileV35>(text)?,
+        ))))
     } else {
-        FileV38::from(FileV37::from(FileV36::from(FileV35::from(
+        FileV39::from(FileV38::from(FileV37::from(FileV36::from(FileV35::from(
             if header.format_version == 34 {
                 parse::<FileV34>(text)?
             } else if header.format_version == 33 {
@@ -2162,7 +2225,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                     },
                 ))))
             },
-        ))))
+        )))))
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -4125,21 +4188,69 @@ mod tests {
     }
 
     #[test]
-    fn v38_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v38_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v38/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 38"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v38());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v39() -> Document {
+        // `sample_v38()` with an art brush (#431).
+        let mut ed = Editor::new(sample_v38());
+        let art = locus_stroke::Artwork {
+            length: 4.0,
+            shapes: vec![locus_stroke::ArtShape {
+                loops: vec![vec![locus_stroke::ArtSeg::Line {
+                    a: Vec2::new(0.0, -1.0),
+                    b: Vec2::new(4.0, 1.0),
+                }]],
+                closed: false,
+                width: Some(0.5),
+                colour: Some([10, 20, 30]),
+            }],
+        };
+        ed.apply(&Command::AddBrush {
+            brush: locus_stroke::Brush {
+                name: "Arrow".to_owned(),
+                uid: 0,
+                kind: locus_stroke::BrushKind::Art {
+                    art,
+                    fit: locus_stroke::ArtFit::Stretch,
+                    start_len: 1.0,
+                    end_len: 0.5,
+                    colour: locus_stroke::ArtColour::Keep,
+                },
+            },
+            apply: Vec::new(),
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v39_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v39/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v38()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v39()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 38"));
-        assert!(text.contains("plot_fill: Outline"));
-        assert_eq!(load(&text).unwrap(), sample_v38());
+        assert!(text.contains("format_version: 39"));
+        assert!(text.contains("Art("));
+        assert_eq!(load(&text).unwrap(), sample_v39());
         assert_eq!(
-            save(&sample_v38()).unwrap(),
+            save(&sample_v39()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

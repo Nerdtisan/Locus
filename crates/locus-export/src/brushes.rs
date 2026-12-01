@@ -5,7 +5,8 @@
 //! is untrusted input: the size is checked before parsing, the count and
 //! every number after, and nothing panics.
 
-use locus_stroke::{Brush, BrushKind, Variation};
+use locus_geom::Vec2;
+use locus_stroke::{ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, Variation};
 use serde::{Deserialize, Serialize};
 
 /// Largest `.locusbrush` file read.
@@ -108,13 +109,82 @@ pub fn starters() -> Vec<Brush> {
             variation: Variation::Fixed,
         },
     };
+    let art = |uid, name: &str, art, start_len, end_len| Brush {
+        name: name.to_owned(),
+        uid,
+        kind: BrushKind::Art {
+            art,
+            fit: ArtFit::Stretch,
+            start_len,
+            end_len,
+            colour: ArtColour::Keep,
+        },
+    };
     vec![
         nib(1, "Broad nib 45°", 45.0, 0.1, 3.0),
         nib(2, "Italic nib 30°", 30.0, 0.15, 1.5),
         nib(3, "Flat marker", 0.0, 0.0, 5.0),
         nib(4, "Quill", 55.0, 0.35, 1.0),
         nib(5, "Round pen", 0.0, 1.0, 1.0),
+        art(6, "Arrow", arrow(), 0.0, 5.0),
+        art(7, "Leaf", leaf(), 0.0, 0.0),
     ]
+}
+
+/// A filled shape in the stroke's colour.
+fn filled(loops: Vec<Vec<ArtSeg>>) -> ArtShape {
+    ArtShape {
+        loops,
+        closed: true,
+        width: None,
+        colour: None,
+    }
+}
+
+fn polygon(p: &[(f64, f64)]) -> Vec<ArtSeg> {
+    (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            ArtSeg::Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            }
+        })
+        .collect()
+}
+
+/// A shaft 1 mm wide with a head 5 mm long, kept unstretched.
+fn arrow() -> Artwork {
+    Artwork {
+        length: 20.0,
+        shapes: vec![filled(vec![polygon(&[
+            (0.0, -0.5),
+            (15.0, -0.5),
+            (15.0, -2.0),
+            (20.0, 0.0),
+            (15.0, 2.0),
+            (15.0, 0.5),
+            (0.0, 0.5),
+        ])])],
+    }
+}
+
+/// A pointed leaf, 4 mm at its widest.
+fn leaf() -> Artwork {
+    let (a, b) = (Vec2::ZERO, Vec2::new(20.0, 0.0));
+    let side = |p0, y: f64, p1, x0: f64, x1: f64| ArtSeg::Cubic {
+        p0,
+        c0: Vec2::new(x0, y),
+        c1: Vec2::new(x1, y),
+        p1,
+    };
+    Artwork {
+        length: 20.0,
+        shapes: vec![filled(vec![vec![
+            side(a, -2.7, b, 5.0, 12.0),
+            side(b, 2.7, a, 12.0, 5.0),
+        ]])],
+    }
 }
 
 /// Is `uid` a bundled brush?
@@ -262,11 +332,12 @@ mod tests {
     #[test]
     fn a_library_gives_every_brush_its_own_uid_once() {
         let mut lib = Vec::new();
-        assert_eq!(add_to_library(&mut lib, &starters()), 5);
+        let n = starters().len();
+        assert_eq!(add_to_library(&mut lib, &starters()), n);
         assert_eq!(add_to_library(&mut lib, &starters()), 0, "not twice");
         let mut uids: Vec<u64> = lib.iter().map(|b| b.uid).collect();
         uids.dedup();
-        assert_eq!(uids.len(), 5);
+        assert_eq!(uids.len(), n);
         assert!(uids.iter().all(|u| *u >= FIRST_USER_UID));
         // A hostile uid near the top doesn't overflow the next one.
         lib[0].uid = u64::MAX;
@@ -276,6 +347,6 @@ mod tests {
         bad[1].uid = bad[2].uid;
         bad[3].uid = 1;
         bad[4].name = "x".repeat(5000);
-        assert_eq!(clean_library(bad).len(), 2);
+        assert_eq!(clean_library(bad).len(), n - 3);
     }
 }

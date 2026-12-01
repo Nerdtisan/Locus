@@ -21,6 +21,9 @@ use locus_stroke::{Chain, Limits, LineStyle, PathMap, art_parts, dashes, sub_cha
 pub const MAX_PLOT_LINES: usize = 50_000;
 /// Bounds the work of one stroke: rows or samples times outline pieces.
 const MAX_WORK: f64 = 2e7;
+/// A traced edge the pen leaves bare for less than this many pens is a
+/// corner, not a thin part.
+const CORNER_PENS: f64 = 4.0;
 /// The hatch's angle.
 const ANGLE: f64 = core::f64::consts::FRAC_PI_4;
 
@@ -112,7 +115,8 @@ fn stroke(path: &ExportPath, paint: &Paint, pen: f64, fill: bool) -> Option<Plot
                 );
                 continue;
             }
-            // A shape thinner than the pen in places is traced there.
+            // A shape thinner than the pen in places is traced there. Sharp
+            // corners aren't: the pen would ink past them.
             let edge: Vec<Chain> = p
                 .area
                 .loops
@@ -122,7 +126,7 @@ fn stroke(path: &ExportPath, paint: &Paint, pen: f64, fill: bool) -> Option<Plot
                     closed: true,
                 })
                 .collect();
-            let one = job.area(&p.area, Some(edge))?;
+            let one = job.area(&p.area, Some(edge), true)?;
             all.lines.extend(one.lines);
             all.hatch = match (all.hatch, one.hatch) {
                 (Some(mut a), Some(b)) => {
@@ -144,7 +148,7 @@ fn stroke(path: &ExportPath, paint: &Paint, pen: f64, fill: bool) -> Option<Plot
     } else {
         None
     };
-    job.area(&area, thin)
+    job.area(&area, thin, false)
 }
 
 /// What is drawn, and with which pen.
@@ -166,8 +170,8 @@ impl Job<'_> {
     }
 
     /// `area` as outline and hatch, with `thin` drawn where they leave it
-    /// bare.
-    fn area(&self, area: &Area, thin: Option<Vec<Chain>>) -> Option<Plotted> {
+    /// bare; `traced` when that is the shape's own edge.
+    fn area(&self, area: &Area, thin: Option<Vec<Chain>>, traced: bool) -> Option<Plotted> {
         let pen = self.pen;
         let inset = locus_region::offset(area, -pen / 2.0, Join::Round);
         let mut lines: Vec<ExportPath> = inset
@@ -211,6 +215,10 @@ impl Job<'_> {
             lines.extend(
                 thin_parts(runs, &inked, pen)
                     .iter()
+                    .filter(|c| {
+                        let traced = traced && !inked.is_empty();
+                        !traced || PathMap::new(c).length() > CORNER_PENS * pen
+                    })
                     .filter_map(|c| chain_path(c, self.entity, self.ink(false))),
             );
         }
