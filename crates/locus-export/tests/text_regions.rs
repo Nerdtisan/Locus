@@ -119,3 +119,56 @@ fn an_edit_elsewhere_reuses_the_letters() {
     .unwrap();
     assert_eq!(sk.regions(), &before[..]);
 }
+
+/// #564: cut out, the background is written with letter-shaped holes, and
+/// the counters are part of it, in the model, SVG and PNG alike.
+#[test]
+fn cut_out_letters_are_holes_in_the_background() {
+    let mut ed = Editor::new(doc("oB"));
+    let (id, mut geom) = ed
+        .document()
+        .entities()
+        .iter()
+        .find(|(_, e)| matches!(e.geom, Geom::Text { .. }))
+        .map(|(id, e)| (id, e.geom.clone()))
+        .unwrap();
+    if let Geom::Text { text, .. } = &mut geom {
+        text.cut_out = true;
+    }
+    ed.apply(&Command::ModifyEntity { id, geom }).unwrap();
+    let model = locus_export::prepare(ed.document(), false).model;
+    let paths: Vec<usize> = model.fills.iter().map(|f| f.paths.len()).collect();
+    // The rectangle, two letters and three counters; then the letters.
+    assert_eq!(paths, [6, 2, 3]);
+    let svg = String::from_utf8(locus_export::to_svg_model(&model)).unwrap();
+    assert!(svg.contains("fill-rule=\"evenodd\""));
+    // Without the letters' own fill, the hole shows the page.
+    let letters: Vec<RegionKey> = locus_doc::regions::regions(ed.document())
+        .into_iter()
+        .filter(|r| r.key.bounds == [id.get()])
+        .map(|r| r.key)
+        .collect();
+    let first = locus_doc::regions::regions(ed.document())
+        .into_iter()
+        .find(|r| r.key == letters[0])
+        .unwrap();
+    ed.apply(&Command::SetRegionFill {
+        regions: letters,
+        fill: None,
+    })
+    .unwrap();
+    let m = locus_export::prepare(ed.document(), false).model;
+    let b = first.outer.bbox().unwrap();
+    let mid = b.min.lerp(b.max, 0.5);
+    let at = |p: Vec2| {
+        let (lo, hi) = (p - Vec2::new(0.1, 0.1), p + Vec2::new(0.1, 0.1));
+        let px = locus_export::png::view(&m, lo, hi, (3, 3), false).unwrap();
+        [px[16], px[17], px[18], px[19]]
+    };
+    assert_eq!(at(mid), [0, 0, 200, 255], "the counter");
+    assert_eq!(
+        at(Vec2::new(b.min.x + 0.6, mid.y)),
+        [0, 0, 0, 0],
+        "the letter"
+    );
+}

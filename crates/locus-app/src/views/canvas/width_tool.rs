@@ -24,8 +24,7 @@ use egui::{Color32, PointerButton, Pos2, Rect};
 use locus_doc::{Command, EntityId, Geom, LineStyle, StylePatch};
 use locus_geom::Vec2;
 use locus_stroke::{
-    Chain, Limits, MAX_SIDE_FACTOR, MAX_WIDTH_POINTS, PathMap, WidthPoint, WidthProfile, chains,
-    mesh,
+    Chain, Limits, MAX_SIDE_FACTOR, MAX_WIDTH_POINTS, PathMap, WidthPoint, WidthProfile, mesh,
 };
 
 /// World tolerance of the preview mesh, mm (as the Stroke width view).
@@ -309,18 +308,6 @@ fn outline_tris(
     tris
 }
 
-/// Does `item` (a curve's pieces) lie on `chain`? `chains` keeps each
-/// piece's end points, possibly swapped, so matching them is enough.
-fn on_chain(chain: &Chain, item: &[locus_region::Seg]) -> bool {
-    let same = |a: Vec2, b: Vec2| a.distance(b) < 1e-6;
-    item.iter().all(|s| {
-        chain.segs.iter().any(|c| {
-            (same(s.start(), c.start()) && same(s.end(), c.end()))
-                || (same(s.start(), c.end()) && same(s.end(), c.start()))
-        })
-    })
-}
-
 /// A side's handle position: `half` × `factor` from the path point `p`
 /// along the normal `n` (left of travel), on the left or right.
 fn handle_pos(p: Vec2, n: Vec2, factor: f64, half: f64, side: Side) -> Vec2 {
@@ -382,39 +369,27 @@ impl AppState {
                 none()
             });
         };
-        let key = key_of(first);
-        let mut members = vec![first];
-        if !line.strokes_alone() {
-            members.extend(
-                crate::chain::chain(doc, first)
-                    .into_iter()
-                    .filter(|m| *m != first && key_of(*m) == key && !pieces(*m).is_empty()),
-            );
-        }
-        // In document order, as the canvas, export and Expand chain them, so
-        // the profile runs the same way along the path here (#526).
-        members.sort_unstable();
-        let items: Vec<(EntityId, Vec<locus_region::Seg>)> = members
-            .iter()
-            .flat_map(|id| pieces(*id).into_iter().map(move |s| (*id, s)))
-            .collect();
-        let first_segs: Vec<&Vec<locus_region::Seg>> = items
-            .iter()
-            .filter(|(id, _)| *id == first)
-            .map(|(_, s)| s)
-            .collect();
-        // The chain through the first curve (a branch splits a stroke).
-        let Some(chain) = chains(items.iter().map(|(_, s)| s.clone()).collect())
-            .into_iter()
-            .find(|c| first_segs.iter().all(|s| on_chain(c, s)))
-        else {
+        // As the canvas, export and Expand run it, so the profile runs the
+        // same way along the path here (#526, #579).
+        let Some(stroke) = doc.stroke_of(first) else {
             return Err(none());
         };
+        let mut chain = Chain {
+            segs: Vec::new(),
+            closed: stroke.closed,
+        };
         let mut ids: Vec<EntityId> = Vec::new();
-        for (id, s) in &items {
-            if on_chain(&chain, s) && !ids.contains(id) {
-                ids.push(*id);
+        for (id, back) in stroke.curves {
+            for s in pieces(id) {
+                if back {
+                    chain
+                        .segs
+                        .extend(s.iter().rev().map(locus_region::Seg::reversed));
+                } else {
+                    chain.segs.extend(s);
+                }
             }
+            ids.push(id);
         }
         let map = PathMap::new(&chain);
         if map.length() <= 0.0 {
