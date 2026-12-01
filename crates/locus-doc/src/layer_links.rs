@@ -235,27 +235,30 @@ pub fn knockouts<'a>(doc: &Document, layer: LayerId, regions: &'a [Region]) -> V
         .collect()
 }
 
-/// What is left to paint of each filled region after its layer's knockouts;
+/// What is left to paint of each filled region after the letters cut out of
+/// it (`cut`, [`crate::text_regions::cut_out`]) and its layer's knockouts;
 /// `None` where nothing is taken away. One entry per region.
 #[must_use]
 pub fn knocked_out(
     doc: &Document,
     regions: &[Region],
     fills: &[Option<RegionFill>],
+    cut: &[Option<Area>],
 ) -> Vec<Option<Area>> {
     let mut by_layer: std::collections::BTreeMap<LayerId, Vec<&Region>> =
         std::collections::BTreeMap::new();
     regions
         .iter()
         .zip(fills)
-        .map(|(r, f)| {
+        .enumerate()
+        .map(|(i, (r, f))| {
             f.as_ref()?.painted()?;
             let layer = crate::regions::layer_of(doc, r)?;
             let outs = by_layer
                 .entry(layer)
                 .or_insert_with(|| knockouts(doc, layer, regions));
             let b = r.outer.bbox()?;
-            let mut left: Option<Area> = None;
+            let mut left: Option<Area> = cut.get(i).cloned().flatten();
             for k in outs.iter() {
                 let apart = k.outer.bbox().is_none_or(|c| {
                     c.max.x <= b.min.x

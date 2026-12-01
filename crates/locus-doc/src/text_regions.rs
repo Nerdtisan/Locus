@@ -13,6 +13,13 @@
 //! a shape drawn near the text, and region detection never sees a long
 //! text's many curves (#512).
 //!
+//! With **Cut out** ([`TextData::cut_out`], #564) the shapes' regions behind
+//! the letters, on the same layer, lose the letters from their **areas**
+//! ([`cut_out`]): their fills, booleans and gradient hatch have
+//! letter-shaped holes, and a counter (the inside of an "o") is still the
+//! shape's. The shape stays one region under its own key, so no fill ever
+//! moves as the text is edited, or the choice is changed.
+//!
 //! An edit to the words renumbers the outlines. [`carry`] moves stored
 //! fills along: outlines with the same shape in the same order are the same
 //! letter.
@@ -20,12 +27,12 @@
 use std::collections::BTreeMap;
 
 use locus_geom::{Aabb, EXPORT_TOL, Piece, Vec2};
-use locus_region::{Edge, Loop, Region, RegionKey, SNAP, Seg};
+use locus_region::{Area, Edge, Loop, Region, RegionKey, SNAP, Seg};
 use locus_text::Contour;
 
 use crate::document::Document;
 use crate::entity::Geom;
-use crate::ids::EntityId;
+use crate::ids::{EntityId, LayerId};
 use crate::text::{TextData, frame};
 
 /// Most outlines one text makes regions of. A longer text makes none, and
@@ -298,6 +305,78 @@ pub(crate) fn add(doc: &Document, cache: &mut TextCache, out: &mut Vec<Region>) 
         kept.insert(id, c);
     }
     cache.0 = kept;
+}
+
+/// What cut-out letters leave of each region (#564): its area less the
+/// letters of the texts on its layer that are cut out; `None` where they
+/// take nothing. One entry per region. Letters themselves are never cut.
+#[must_use]
+pub fn cut_out(doc: &Document, regions: &[Region]) -> Vec<Option<Area>> {
+    struct Letter<'a> {
+        region: &'a Region,
+        bbox: Aabb,
+    }
+    let mut letters: BTreeMap<LayerId, Vec<Letter<'_>>> = BTreeMap::new();
+    let mut text = vec![false; regions.len()];
+    for (region, t) in regions.iter().zip(&mut text) {
+        let source = region.outer.edges.first().map(|e| EntityId::new(e.source));
+        let Some(e) = source.and_then(|id| doc.entity(id)) else {
+            continue;
+        };
+        if let Geom::Text { text, .. } = &e.geom {
+            *t = true;
+            if let Some(bbox) = region.outer.bbox().filter(|_| text.cut_out) {
+                letters
+                    .entry(e.layer)
+                    .or_default()
+                    .push(Letter { region, bbox });
+            }
+        }
+    }
+    if letters.is_empty() {
+        return vec![None; regions.len()];
+    }
+    let touch = |a: &Aabb, b: &Aabb| {
+        a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+    };
+    regions
+        .iter()
+        .zip(&text)
+        .map(|(r, is_letter)| {
+            if *is_letter {
+                return None;
+            }
+            let on_layer = letters.get(&crate::regions::layer_of(doc, r)?)?;
+            let b = r.outer.bbox()?;
+            let edges: Vec<(Aabb, &Edge)> = std::iter::once(&r.outer)
+                .chain(&r.holes)
+                .flat_map(|l| &l.edges)
+                .map(|e| (e.seg.bbox(), e))
+                .collect();
+            let mut area = r.to_area();
+            let mut crossing = Vec::new();
+            let mut any = false;
+            for l in on_layer.iter().filter(|l| touch(&l.bbox, &b)) {
+                // A letter whose box no edge of the shape comes near is
+                // wholly inside or outside: no boolean needed, however long
+                // the text (#512).
+                if edges.iter().any(|(e, _)| touch(e, &l.bbox)) {
+                    crossing.push(l.region);
+                } else if r.contains(l.region.outer.edges[0].seg.at(0.5)) {
+                    let loops = std::iter::once(&l.region.outer).chain(&l.region.holes);
+                    area.loops.extend(loops.map(Loop::reversed));
+                    any = true;
+                }
+            }
+            if !crossing.is_empty() {
+                let cut = crossing.iter().map(|l| l.to_area()).collect::<Vec<_>>();
+                let cut = locus_region::union_all(&cut);
+                area = locus_region::boolean(&area, &cut, locus_region::BoolOp::Subtract);
+                any = true;
+            }
+            any.then_some(area)
+        })
+        .collect()
 }
 
 /// An outline's shape, whatever its size and place: its contours measured
@@ -614,6 +693,185 @@ mod tests {
         };
         let mut sk2 = Sketcher::new(sk.document().clone());
         assert!(sk2.apply(&Command::AddBoolean { boolean: b }).is_ok());
+    }
+
+    /// A filled 100 × 100 square behind the text, whose letters are filled
+    /// too.
+    fn on_a_square(content: &str, at: (f64, f64)) -> (Sketcher, EntityId) {
+        let (sk, id) = placed(content);
+        let mut d = sk.document().clone();
+        let (x, y) = at;
+        let p = [
+            pt(&mut d, x, y),
+            pt(&mut d, x + 100.0, y),
+            pt(&mut d, x + 100.0, y + 100.0),
+            pt(&mut d, x, y + 100.0),
+        ];
+        for i in 0..4 {
+            line(&mut d, p[i], p[(i + 1) % 4]);
+        }
+        let mut sk = Sketcher::new(d);
+        for i in 0..sk.regions().len() {
+            fill(&mut sk, i, [i as u8 + 1, 0, 0]);
+        }
+        (sk, id)
+    }
+
+    fn square_area(sk: &Sketcher) -> f64 {
+        let d = sk.document();
+        let i = sk.regions().iter().position(|r| !is_text(d, r)).unwrap();
+        match &sk.knocked_out()[i] {
+            Some(a) => a.loops.iter().map(Loop::area).sum(),
+            None => sk.regions()[i].area(),
+        }
+    }
+
+    fn letters_area(sk: &Sketcher) -> f64 {
+        let d = sk.document();
+        let of_text = sk.regions().iter().filter(|r| is_text(d, r));
+        of_text.map(Region::area).sum()
+    }
+
+    /// #564: Cut out takes exactly the letters out of the square (counters
+    /// stay), inside it and across its edge; fills survive switching,
+    /// editing and moving; one undo step each.
+    #[test]
+    fn letters_are_cut_out_of_the_shapes_behind() {
+        for at in [(-20.0, -20.0), (5.0, -20.0)] {
+            let (mut sk, id) = on_a_square("oBx", at);
+            let fills = painted(&sk);
+            assert!((square_area(&sk) - 10_000.0).abs() < 1e-6, "Separate");
+            edit(&mut sk, id, |t| t.cut_out = true);
+            let cut = 10_000.0 - square_area(&sk);
+            let all = letters_area(&sk);
+            if at.0 < 0.0 {
+                assert!((cut - all).abs() < 1e-6, "{cut} {all}");
+            } else {
+                assert!(cut > 0.2 * all && cut < all - 1.0, "only what is over it");
+            }
+            assert_eq!(painted(&sk), fills);
+            assert_eq!(sk.regions().len(), 4, "still one square");
+            edit(&mut sk, id, |t| "oxBo".clone_into(&mut t.content));
+            assert!((square_area(&sk) - 10_000.0).abs() > 1.0);
+            sk.undo().unwrap();
+            edit(&mut sk, id, |t| t.cut_out = false);
+            assert!((square_area(&sk) - 10_000.0).abs() < 1e-6);
+            assert_eq!(painted(&sk), fills, "and back");
+            sk.undo().unwrap();
+            assert!((10_000.0 - square_area(&sk) - cut).abs() < 1e-6, "one step");
+        }
+    }
+
+    /// A counter is still the square's; the letter isn't.
+    #[test]
+    fn counters_stay_the_shapes() {
+        let (mut sk, id) = on_a_square("o", (-20.0, -20.0));
+        edit(&mut sk, id, |t| t.cut_out = true);
+        let d = sk.document();
+        let i = sk.regions().iter().position(|r| !is_text(d, r)).unwrap();
+        let area = sk.knocked_out()[i].clone().unwrap();
+        let o = sk.regions().iter().find(|r| is_text(d, r)).unwrap();
+        let b = o.outer.bbox().unwrap();
+        let inside = |q: Vec2| area.loops.iter().filter(|l| l.winding(q) != 0).count() % 2 == 1;
+        assert!(inside(b.min.lerp(b.max, 0.5)), "the counter");
+        let stroke = Vec2::new(b.min.x + 0.6, (b.min.y + b.max.y) / 2.0);
+        assert!(o.contains(stroke) && !inside(stroke), "the letter");
+        assert!(inside(b.min - Vec2::new(1.0, 1.0)), "around it");
+    }
+
+    /// Overlapping letters (on a tight path) are cut once, and booleans use
+    /// the cut area.
+    #[test]
+    fn overlapping_letters_and_booleans() {
+        let (mut sk, id) = on_a_square("ooo", (-20.0, -20.0));
+        edit(&mut sk, id, |t| {
+            t.cut_out = true;
+            t.tracking = -6.0;
+        });
+        let cut = 10_000.0 - square_area(&sk);
+        assert!(cut > 10.0 && cut < letters_area(&sk) + 1e-6);
+        let d = sk.document();
+        let key = |text: bool| {
+            let mut rs = sk.regions().iter();
+            rs.find(|r| is_text(d, r) == text).unwrap().key.clone()
+        };
+        let boolean = crate::boolean::Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![key(false)],
+            tools: Vec::new(),
+        };
+        let mut sk = Sketcher::new(d.clone());
+        sk.apply(&Command::AddBoolean { boolean }).unwrap();
+        let (_, area) = sk.boolean_results().iter().next().unwrap();
+        let got: f64 = area.as_ref().unwrap().loops.iter().map(Loop::area).sum();
+        assert!(
+            (got - square_area(&sk)).abs() < 1.0,
+            "{got} {}",
+            square_area(&sk)
+        );
+    }
+
+    /// Other layers' shapes aren't cut, and neither is anything while the
+    /// text makes no regions.
+    #[test]
+    fn only_its_own_layer_is_cut() {
+        let (mut sk, id) = on_a_square("o", (-20.0, -20.0));
+        edit(&mut sk, id, |t| {
+            t.cut_out = true;
+            t.create_regions = false;
+        });
+        assert!(sk.knocked_out().iter().all(Option::is_none));
+        edit(&mut sk, id, |t| t.create_regions = true);
+        assert!(sk.knocked_out().iter().any(Option::is_some));
+        let l2 = sk
+            .apply(&Command::AddLayer {
+                name: "Two".to_owned(),
+                colour: [0, 0, 0],
+                operation: crate::operation::Operation::Draw,
+            })
+            .unwrap()
+            .layers[0];
+        sk.apply(&Command::MoveToLayer {
+            entities: vec![id],
+            layer: l2,
+        })
+        .unwrap();
+        assert!((square_area(&sk) - 10_000.0).abs() < 1e-6);
+    }
+
+    /// A long text inside a shape takes no boolean: it stays quick (#512).
+    #[test]
+    fn a_long_text_is_cut_without_booleans() {
+        let (sk, id) = placed(&"Letters o ".repeat(12));
+        let mut d = sk.document().clone();
+        let p = [
+            pt(&mut d, -900.0, -900.0),
+            pt(&mut d, 9000.0, -900.0),
+            pt(&mut d, 9000.0, 900.0),
+            pt(&mut d, -900.0, 900.0),
+        ];
+        for i in 0..4 {
+            line(&mut d, p[i], p[(i + 1) % 4]);
+        }
+        let mut sk = Sketcher::new(d);
+        let i = (0..sk.regions().len())
+            .find(|i| !is_text(sk.document(), &sk.regions()[*i]))
+            .unwrap();
+        fill(&mut sk, i, [1, 1, 1]);
+        edit(&mut sk, id, |t| t.cut_out = true);
+        let whole = 9900.0 * 1800.0;
+        assert!((whole - square_area(&sk) - letters_area(&sk)).abs() < 1e-3);
+        // Composed, not computed: the letters' own edges.
+        let d = sk.document();
+        let i = sk.regions().iter().position(|r| !is_text(d, r)).unwrap();
+        let loops = sk.knocked_out()[i].as_ref().unwrap().loops.len();
+        let letters: usize = sk
+            .regions()
+            .iter()
+            .filter(|r| is_text(d, r))
+            .map(|r| 1 + r.holes.len())
+            .sum();
+        assert_eq!(loops, 1 + letters);
     }
 
     #[test]

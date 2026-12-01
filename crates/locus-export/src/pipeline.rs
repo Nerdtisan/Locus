@@ -1221,7 +1221,10 @@ fn collect_fills(
     };
     let mut knocked = match drawn {
         Some(d) => d.knocked.to_vec(),
-        None => locus_doc::layer_links::knocked_out(doc, regions, &fills),
+        None => {
+            let cut = locus_doc::text_regions::cut_out(doc, regions);
+            locus_doc::layer_links::knocked_out(doc, regions, &fills, &cut)
+        }
     };
     // As the canvas paints them: by layer, and letters over the shapes they
     // lie on (#538).
