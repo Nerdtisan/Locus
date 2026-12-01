@@ -14,7 +14,9 @@ use crate::settings::Settings;
 use crate::state::AppState;
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 use locus_doc::brush_art::{ArtDir, artwork};
-use locus_doc::{ArtColour, ArtFit, Brush, BrushId, BrushKind, BrushUse, Command};
+use locus_doc::{
+    ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit, Span,
+};
 use locus_export::brushes as library;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +47,112 @@ pub struct BrushesView {
     confirm: Option<BrushId>,
     /// The brush being made from the selection.
     draft: Option<Draft>,
+    /// How a tile set from the selection is read (#433).
+    tile: (ArtDir, bool),
+}
+
+/// The kinds of brush made from artwork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Art,
+    Scatter,
+    Pattern,
+}
+
+impl Type {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Art => "Art",
+            Self::Pattern => "Pattern",
+            Self::Scatter => "Scatter",
+        }
+    }
+
+    /// A brush of this kind with `art`, its options at their defaults.
+    fn kind(self, art: Artwork) -> BrushKind {
+        match self {
+            Self::Art => BrushKind::Art {
+                art,
+                fit: ArtFit::Stretch,
+                start_len: 0.0,
+                end_len: 0.0,
+                colour: ArtColour::Keep,
+            },
+            // Copies half their length apart.
+            Self::Scatter => BrushKind::Scatter {
+                size: Span::fixed(1.0),
+                spacing: Span::fixed(art.length * 1.5),
+                offset: Span::fixed(0.0),
+                rotation: Span::fixed(0.0),
+                along: true,
+                colour: ArtColour::Keep,
+                art,
+            },
+            Self::Pattern => BrushKind::Pattern {
+                side: art,
+                outer: None,
+                inner: None,
+                start: None,
+                end: None,
+                fit: PatternFit::Stretch,
+                spacing: 0.0,
+                colour: ArtColour::Keep,
+            },
+        }
+    }
+}
+
+/// A brush's main artwork.
+fn main_art(kind: &mut BrushKind) -> Option<&mut Artwork> {
+    match kind {
+        BrushKind::Calligraphic { .. } => None,
+        BrushKind::Art { art, .. } | BrushKind::Scatter { art, .. } => Some(art),
+        BrushKind::Pattern { side, .. } => Some(side),
+    }
+}
+
+/// Which way runs along the path, and whether closed shapes are filled; did
+/// it change?
+fn reading(ui: &mut Ui, dir: &mut ArtDir, fill_closed: &mut bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.weak("Along the path");
+        for (v, label, tip) in [
+            (
+                ArtDir::Right,
+                "→",
+                "Left to right on the page runs along the path",
+            ),
+            (
+                ArtDir::Up,
+                "↑",
+                "Bottom to top on the page runs along the path",
+            ),
+            (
+                ArtDir::Left,
+                "←",
+                "Right to left on the page runs along the path",
+            ),
+            (
+                ArtDir::Down,
+                "↓",
+                "Top to bottom on the page runs along the path",
+            ),
+        ] {
+            if ui
+                .selectable_label(*dir == v, label)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                *dir = v;
+                changed = true;
+            }
+        }
+    });
+    changed
+        | crate::theme::checkbox(ui, fill_closed, "Fill closed shapes")
+            .on_hover_text("Closed shapes become solid; a region's own fill is always kept")
+            .changed()
 }
 
 /// New from selection (#431): what is asked before the brush is made.
@@ -53,6 +161,7 @@ struct Draft {
     ids: Vec<locus_doc::EntityId>,
     dir: ArtDir,
     fill_closed: bool,
+    of: Type,
     brush: Result<Brush, String>,
 }
 
@@ -62,6 +171,7 @@ impl Draft {
             ids,
             dir: ArtDir::Right,
             fill_closed: false,
+            of: Type::Art,
             brush: Err(String::new()),
         };
         d.rebuild(app);
@@ -75,27 +185,42 @@ impl Draft {
             Err(e) => Err(e.to_string()),
             Ok(art) => Ok(match self.brush.as_ref().ok().cloned() {
                 Some(mut b) => {
-                    if let BrushKind::Art { art: a, .. } = &mut b.kind {
+                    if let Some(a) = main_art(&mut b.kind) {
                         *a = art;
                     }
                     b
                 }
                 None => Brush {
-                    name: (1..)
-                        .map(|i| format!("Art {i}"))
-                        .find(|n| doc.brushes().values().all(|b| b.name != *n))
-                        .unwrap_or_default(),
+                    name: self.name(app),
                     uid: 0,
-                    kind: BrushKind::Art {
-                        art,
-                        fit: ArtFit::Stretch,
-                        start_len: 0.0,
-                        end_len: 0.0,
-                        colour: ArtColour::Keep,
-                    },
+                    kind: self.of.kind(art),
                 },
             }),
         };
+    }
+
+    /// "Art 1", the first that is free.
+    fn name(&self, app: &AppState) -> String {
+        (1..)
+            .map(|i| format!("{} {i}", self.of.name()))
+            .find(|n| app.document().brushes().values().all(|b| b.name != *n))
+            .unwrap_or_default()
+    }
+
+    /// Makes it another kind of brush, with the same artwork.
+    fn retype(&mut self, app: &AppState, of: Type) {
+        let old = self.name(app);
+        self.of = of;
+        let new = self.name(app);
+        if let Ok(b) = &mut self.brush
+            && let Some(art) = main_art(&mut b.kind)
+        {
+            b.kind = of.kind(art.clone());
+            // A name of its own stays.
+            if b.name == old {
+                b.name = new;
+            }
+        }
     }
 }
 
@@ -120,7 +245,7 @@ impl AppState {
     /// current style's.
     pub(crate) fn apply_doc_brush(&mut self, id: BrushId) {
         let ids = crate::views::style::styled(self.document(), &self.selected());
-        self.brush_ask(&ids, Ask::Use(Some(BrushUse::new(id.get()))));
+        self.brush_ask(&ids, Ask::Use(Some(brush_ui::new_use(self.document(), id))));
     }
 
     /// The same for a library brush: its document copy if there is one, else
@@ -179,6 +304,15 @@ impl AppState {
         settings.brushes.push(b.clone());
         self.apply_reporting(&Command::EditBrush { id, brush: b });
     }
+}
+
+/// The selected shapes as a tile.
+fn tile(app: &AppState, dir: ArtDir, fill_closed: bool) -> Result<Artwork, String> {
+    let ids = app.brush_sources();
+    if ids.is_empty() {
+        return Err("Select the shapes for the tile first".to_owned());
+    }
+    artwork(app.document(), &ids, dir, fill_closed).map_err(|e| e.to_string())
 }
 
 /// A copy's name: "Nib 1 copy".
@@ -310,45 +444,23 @@ impl BrushesView {
         ui.label(RichText::new("New brush from selection").strong());
         let (mut create, mut cancel) = (false, false);
         ui.horizontal(|ui| {
-            ui.weak("Along the path");
-            for (v, label, tip) in [
-                (
-                    ArtDir::Right,
-                    "→",
-                    "Left to right on the page runs along the path",
-                ),
-                (
-                    ArtDir::Up,
-                    "↑",
-                    "Bottom to top on the page runs along the path",
-                ),
-                (
-                    ArtDir::Left,
-                    "←",
-                    "Right to left on the page runs along the path",
-                ),
-                (
-                    ArtDir::Down,
-                    "↓",
-                    "Top to bottom on the page runs along the path",
-                ),
-            ] {
-                if ui
-                    .selectable_label(d.dir == v, label)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    d.dir = v;
-                    d.rebuild(app);
-                }
+            ui.weak("Type");
+            let types = [Type::Art, Type::Scatter, Type::Pattern].map(|t| (t, t.name()));
+            if let Some(of) = crate::theme::segmented(ui, d.of, &types) {
+                d.retype(app, of);
             }
         });
-        if crate::theme::checkbox(ui, &mut d.fill_closed, "Fill closed shapes")
-            .on_hover_text("Closed shapes become solid; a region's own fill is always kept")
-            .changed()
-        {
+        ui.weak(match d.of {
+            Type::Art => "One copy, stretched along the whole path.",
+            Type::Scatter => "Copies along the path, evenly or at random.",
+            Type::Pattern => "Tiles repeated along the path, with corner and end tiles.",
+        });
+        if reading(ui, &mut d.dir, &mut d.fill_closed) {
             d.rebuild(app);
         }
+        let (dir, fill_closed) = (d.dir, d.fill_closed);
+        let make = || tile(app, dir, fill_closed);
+        let mut side = None;
         match &mut d.brush {
             Err(e) => {
                 ui.label(e.as_str());
@@ -364,10 +476,17 @@ impl BrushesView {
                             .desired_width(160.0),
                     );
                 });
-                if let Some(new) = brush_ui::fields(ui, b) {
+                if let Some(mut new) = brush_ui::fields(ui, b, Some(&make)) {
+                    if main_art(&mut new.kind) != main_art(&mut b.kind) {
+                        side = Some(app.brush_sources());
+                    }
                     *b = new;
                 }
             }
+        }
+        // The side tile set again: the arrows now turn those shapes.
+        if let Some(ids) = side {
+            d.ids = ids;
         }
         ui.horizontal(|ui| {
             create = ui
@@ -425,7 +544,16 @@ impl BrushesView {
             ui.weak("Bundled, read only. Duplicate it to change it.");
         } else {
             edited = self.name_field(ui, pick, &brush);
-            if let Some(b) = brush_ui::fields(ui, edited.as_ref().unwrap_or(&brush)) {
+            if matches!(
+                brush.kind,
+                BrushKind::Pattern { .. } | BrushKind::Scatter { .. }
+            ) {
+                reading(ui, &mut self.tile.0, &mut self.tile.1);
+            }
+            let (dir, fill_closed) = self.tile;
+            let make = || tile(app, dir, fill_closed);
+            let of = edited.as_ref().unwrap_or(&brush);
+            if let Some(b) = brush_ui::fields(ui, of, Some(&make)) {
                 edited = Some(b);
             }
         }
@@ -684,6 +812,46 @@ mod tests {
         let uid = settings.brushes[0].uid;
         v.delete(&mut app, &mut settings, Pick::Lib(uid));
         assert!(settings.brushes.is_empty());
+    }
+
+    /// #433: New from selection makes either type of the same artwork, under
+    /// its own default name, and a tile comes from what is selected now.
+    #[test]
+    fn a_draft_changes_type_and_tiles_come_from_the_selection() {
+        let (mut app, l) = app_with_line();
+        let mut d = Draft::new(&app, vec![l]);
+        let art = main_art(&mut d.brush.clone().unwrap().kind).cloned();
+        d.retype(&app, Type::Pattern);
+        let mut b = d.brush.clone().unwrap();
+        assert_eq!(b.name, "Pattern 1");
+        assert_eq!(main_art(&mut b.kind).cloned(), art);
+        assert!(b.validate().is_ok());
+        d.rebuild(&app);
+        assert!(matches!(d.brush.unwrap().kind, BrushKind::Pattern { .. }));
+        assert!(tile(&app, ArtDir::Right, false).is_ok());
+        app.select_entities(&[]);
+        assert!(tile(&app, ArtDir::Right, false).is_err());
+    }
+
+    /// #432: each time a random brush is applied it gets a seed of its own.
+    #[test]
+    fn a_random_brush_is_seeded_anew_each_time_it_is_applied() {
+        let (mut app, l) = app_with_line();
+        let leaves = library::starters()
+            .into_iter()
+            .find(|b| b.name == "Leaves")
+            .unwrap();
+        app.apply_library_brush(&leaves);
+        let id = *app.document().brushes().keys().next().unwrap();
+        let seed = |app: &AppState| {
+            let e = app.document().entity(l).unwrap();
+            e.style.line.brush.as_ref().unwrap().seed
+        };
+        let first = seed(&app);
+        app.apply_doc_brush(id);
+        assert_ne!(seed(&app), first);
+        app.undo();
+        assert_eq!(seed(&app), first, "one undo step");
     }
 
     #[test]

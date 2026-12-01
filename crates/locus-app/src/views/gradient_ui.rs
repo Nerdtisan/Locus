@@ -49,6 +49,11 @@ pub(crate) struct GradientPatch {
     reverse: bool,
     /// What machines do with it.
     machine: Option<GradientMachine>,
+    /// Write the hatch as lines in every format (#599).
+    always: Option<bool>,
+    /// Makes every region without a gradient one, filled first if it isn't,
+    /// with this on machines (#599); the others keep their own.
+    pub(crate) make: Option<GradientMachine>,
     /// Makes a solid region a (linear) gradient: a preset was picked.
     start: bool,
 }
@@ -69,6 +74,14 @@ impl GradientPatch {
         }
     }
 
+    /// Lines in every format (#599).
+    pub(crate) fn always_lines() -> Self {
+        Self {
+            always: Some(true),
+            ..Self::default()
+        }
+    }
+
     /// Back to a solid colour.
     fn is_solid(&self) -> bool {
         self.kind == Some(Type::Solid)
@@ -83,7 +96,9 @@ impl GradientPatch {
         // Only choosing a type or a preset makes a solid region a gradient.
         let mut out = match g {
             Some(g) => g.clone(),
-            None if self.kind.is_some() || self.start => Gradient::linear_from(base),
+            None if self.kind.is_some() || self.start || self.make.is_some() => {
+                Gradient::linear_from(base)
+            }
             None => return None,
         };
         if let Some(t) = self.kind {
@@ -114,8 +129,11 @@ impl GradientPatch {
         if let Some(s) = &self.stops {
             out.stops.clone_from(s);
         }
-        if let Some(m) = self.machine {
+        if let Some(m) = self.machine.or(self.make.filter(|_| g.is_none())) {
             out.machine = m;
+        }
+        if let Some(a) = self.always {
+            out.hatch_always = a;
         }
         if self.reverse {
             for s in &mut out.stops {
@@ -128,12 +146,14 @@ impl GradientPatch {
 
     /// Keep what was edited before and add this frame's edits.
     pub(crate) fn merge(&mut self, e: GradientPatch) {
-        if e.is_solid() || self.is_solid() && (e.kind.is_some() || e.start) {
+        if e.is_solid() || self.is_solid() && (e.kind.is_some() || e.start || e.make.is_some()) {
             *self = e;
             return;
         }
         self.kind = e.kind.or(self.kind);
         self.start |= e.start;
+        self.make = e.make.or(self.make);
+        self.always = e.always.or(self.always);
         self.rotate = e.rotate.or(self.rotate);
         self.angle = e.angle.or(self.angle);
         self.ratio = e.ratio.or(self.ratio);
@@ -239,12 +259,65 @@ pub(crate) fn fields(
         .collect();
     if let Some(g) = gs.first() {
         gradient_rows(ui, &gs, g, &mut out);
+        skipped_row(ui, shown.len(), &gs, &mut out);
     }
     // What this frame shows for the first one tells a real edit from none.
     let before = first.gradient.as_deref();
     let changed = out != GradientPatch::default()
         && (shown.len() > 1 || out.apply(before, base).as_ref() != before);
     changed.then_some(out)
+}
+
+/// `add` within what shows of the pane: a wide row above widens the column
+/// past the edge, and anything that wraps with it (#599).
+fn fitted(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let width = (ui.clip_rect().right() - ui.cursor().left()).min(ui.available_width());
+    ui.scope(|ui| {
+        ui.set_max_width(width.max(60.0));
+        add(ui);
+    });
+}
+
+/// `text` wrapped to what shows of the pane.
+pub(crate) fn wrapped(ui: &mut Ui, text: impl Into<egui::RichText>) {
+    fitted(ui, |ui| {
+        ui.add(egui::Label::new(text.into()).wrap());
+    });
+}
+
+/// The selected regions without a gradient, which its settings skip (#599).
+fn skipped_row(ui: &mut Ui, total: usize, gs: &[&Gradient], out: &mut GradientPatch) {
+    let n = total - gs.len();
+    if n == 0 {
+        return;
+    }
+    let hatched = gs.iter().find(|g| is_hatched(g));
+    let what = if hatched.is_some() {
+        "Hatch needs a gradient"
+    } else {
+        "These settings need a gradient"
+    };
+    let warn = ui.visuals().warn_fg_color;
+    wrapped(
+        ui,
+        egui::RichText::new(format!("{what}: {n} of {total} regions skipped.")).color(warn),
+    );
+    let label = if n == 1 {
+        "Make it a gradient"
+    } else {
+        "Make them gradients"
+    };
+    if ui
+        .small_button(label)
+        .on_hover_text("From its own colour to white, with the hatch of the others")
+        .clicked()
+    {
+        out.make = Some(hatched.map_or(GradientMachine::None, |g| g.machine));
+    }
+}
+
+fn is_hatched(g: &Gradient) -> bool {
+    matches!(g.machine, GradientMachine::Hatch { .. })
 }
 
 fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
@@ -547,8 +620,7 @@ const HATCH: GradientMachine = GradientMachine::Hatch {
 /// machine profile to run on yet, so it is shown off with that reason (ADR
 /// 0019 decision 4).
 fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
-    let hatched = |g: &Gradient| matches!(g.machine, GradientMachine::Hatch { .. });
-    let shared = same(gs.iter().map(|g| hatched(g)));
+    let shared = same(gs.iter().map(|g| is_hatched(g)));
     ui.horizontal_wrapped(|ui| {
         ui.label("On machines");
         let choices = [(Some(false), "None"), (Some(true), "Hatch")];
@@ -624,17 +696,93 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
     if same(gs.iter().map(|g| g.machine)).is_none() {
         differ(ui);
     }
+    let always = same(gs.iter().map(|g| g.hatch_always));
+    fitted(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+        ui.label("Lines");
+        for (v, label, tip) in [
+            (
+                false,
+                "When needed",
+                "Lines where the machine or the format can't draw a gradient; SVG, PDF and PNG keep the gradient",
+            ),
+            (
+                true,
+                "Always",
+                "Lines in every format, SVG, PDF and PNG too, in place of the gradient",
+            ),
+        ] {
+            if ui
+                .selectable_label(always == Some(v), label)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                out.always = Some(v);
+            }
+        }
+        if always.is_none() {
+            differ(ui);
+        }
+    });
+    });
+}
+
+/// Are a hatched gradient's lines written for this layer and profile? The
+/// rule the note, the preview's legend and the canvas share (#599).
+pub(crate) fn hatch_written(
+    op: &Operation,
+    always: bool,
+    profile: Option<&MachineProfile>,
+) -> bool {
+    if crate::views::canvas::hatch_ignored(op) || !op.is_exportable() {
+        return false;
+    }
+    always
+        || matches!(op, Operation::Engrave(_))
+        || profile.is_some_and(|p| p.machine == MachineKind::Plotter || !p.keeps_fills())
+}
+
+/// Why they aren't, on a layer that could draw them.
+pub(crate) fn hatch_kept(layer: &str, profile: Option<&MachineProfile>) -> String {
+    match profile {
+        Some(p) => format!(
+            "{layer}'s hatched gradient stays a gradient, with no lines: {} writes {}.",
+            p.name,
+            p.format.to_uppercase()
+        ),
+        None => format!(
+            "{layer}'s hatched gradient stays a gradient in SVG, PDF and PNG (no machine profile is set); DXF and HPGL draw lines."
+        ),
+    }
+}
+
+/// A layer with hatched gradients in the selection.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HatchUse {
+    pub layer: LayerId,
+    pub name: String,
+    pub op: Operation,
+    /// Lines: Always.
+    pub always: bool,
+    pub regions: usize,
+}
+
+/// What a hatch note's button asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum HatchFix {
+    Operation(LayerId, OperationKind),
+    /// Lines: Always, on the selected regions.
+    Always,
 }
 
 /// Where one layer's hatch is drawn with the profile in use (#572), and the
 /// operations that would draw it when this one doesn't.
 pub(crate) fn hatch_note(
-    layer: &str,
-    op: &Operation,
+    u: &HatchUse,
     profile: Option<&MachineProfile>,
 ) -> (String, Vec<OperationKind>) {
-    let kind = op.kind();
-    if crate::views::canvas::hatch_ignored(op) || !op.is_exportable() {
+    let (layer, kind) = (&u.name, u.op.kind());
+    if crate::views::canvas::hatch_ignored(&u.op) || !u.op.is_exportable() {
         let machine = profile.map_or(MachineKind::Generic, |p| p.machine);
         let to = [OperationKind::Engrave, OperationKind::Draw]
             .into_iter()
@@ -648,6 +796,9 @@ pub(crate) fn hatch_note(
             to,
         );
     }
+    if !hatch_written(&u.op, u.always, profile) {
+        return (hatch_kept(layer, profile), Vec::new());
+    }
     let why = match (kind, profile) {
         (OperationKind::Engrave, _) => "an Engrave layer: drawn as lines.".to_owned(),
         (_, Some(p)) if p.machine == MachineKind::Plotter => {
@@ -657,43 +808,52 @@ pub(crate) fn hatch_note(
             "your profile writes {}: drawn as lines.",
             p.format.to_uppercase()
         ),
-        (_, Some(p)) => format!(
-            "your profile writes {}, which keeps the gradient: no lines.",
-            p.format.to_uppercase()
-        ),
-        (_, None) => {
-            "no machine profile: SVG, PDF and PNG keep the gradient, DXF and HPGL draw lines."
-                .to_owned()
-        }
+        _ => "drawn as lines in every format.".to_owned(),
     };
     (format!("{layer}: {why}"), Vec::new())
 }
 
-/// The hatch's note for each layer in `layers`, with a button per operation
-/// that would draw it. Returns the layer to change.
+/// The hatch's note for each use, with a button per way to get the lines.
 pub(crate) fn hatch_notes(
     ui: &mut Ui,
-    layers: &[(LayerId, String, Operation)],
+    uses: &[HatchUse],
     profile: Option<&MachineProfile>,
-) -> Option<(LayerId, OperationKind)> {
+) -> Option<HatchFix> {
     let mut out = None;
-    for (id, name, op) in layers {
-        let (text, to) = hatch_note(name, op, profile);
-        if to.is_empty() && !text.ends_with("ignored.") {
-            ui.weak(text);
+    let total: usize = uses.iter().map(|u| u.regions).sum();
+    for u in uses {
+        let (mut text, to) = hatch_note(u, profile);
+        if total > 1 {
+            let s = if u.regions == 1 { "" } else { "s" };
+            text = format!("{} region{s}. {text}", u.regions);
+        }
+        if hatch_written(&u.op, u.always, profile) {
+            wrapped(ui, egui::RichText::new(text).weak());
             continue;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(ui.visuals().warn_fg_color, text);
-            for k in to {
-                if ui
-                    .small_button(format!("Make it {}", k.name()))
-                    .on_hover_text("Change the whole layer's operation")
-                    .clicked()
-                {
-                    out = Some((*id, k));
+        let warn = ui.visuals().warn_fg_color;
+        wrapped(ui, egui::RichText::new(text).color(warn));
+        fitted(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for k in &to {
+                    if ui
+                        .small_button(format!("Make it {}", k.name()))
+                        .on_hover_text("Change the whole layer's operation")
+                        .clicked()
+                    {
+                        out = Some(HatchFix::Operation(u.layer, *k));
+                    }
                 }
-            }
+                let ignored = crate::views::canvas::hatch_ignored(&u.op) || !u.op.is_exportable();
+                if !ignored
+                    && ui
+                        .small_button("Always write lines")
+                        .on_hover_text("Lines in every format, in place of the gradient")
+                        .clicked()
+                {
+                    out = Some(HatchFix::Always);
+                }
+            });
         });
     }
     out
@@ -918,21 +1078,34 @@ mod tests {
             p
         };
         let cut = OperationKind::Cut.default_operation();
-        let (text, to) = hatch_note("Layer 1", &cut, None);
+        let u = |name: &str, op: Operation, always: bool| HatchUse {
+            layer: locus_doc::Document::default_layer(),
+            name: name.to_owned(),
+            op,
+            always,
+            regions: 1,
+        };
+        let (text, to) = hatch_note(&u("Layer 1", cut, false), None);
         assert_eq!(text, "Layer 1 is a Cut layer, so this hatch is ignored.");
         assert_eq!(to, [OperationKind::Engrave, OperationKind::Draw]);
         // Only what the machine can run.
-        let (_, to) = hatch_note("L", &cut, Some(&find("cricut", "svg")));
+        let (_, to) = hatch_note(&u("L", cut, false), Some(&find("cricut", "svg")));
         assert!(!to.contains(&OperationKind::Engrave), "{to:?}");
         let says = |op: OperationKind, p: Option<&MachineProfile>| {
-            let (t, to) = hatch_note("L", &op.default_operation(), p);
+            let (t, to) = hatch_note(&u("L", op.default_operation(), false), p);
             assert!(to.is_empty());
             t
         };
         let dxf = find("lightburn", "dxf");
         assert!(says(OperationKind::Draw, Some(&dxf)).contains("writes DXF: drawn"));
         let svg = find("generic-svg", "svg");
-        assert!(says(OperationKind::Draw, Some(&svg)).contains("keeps the gradient"));
+        assert!(says(OperationKind::Draw, Some(&svg)).contains("writes SVG"));
+        assert!(says(OperationKind::Draw, Some(&svg)).contains("stays a gradient"));
+        for p in [None, Some(&svg)] {
+            let draw = OperationKind::Draw.default_operation();
+            let (t, _) = hatch_note(&u("L", draw, true), p);
+            assert!(t.contains("lines in every format"), "{t}");
+        }
         assert!(says(OperationKind::Draw, None).contains("no machine profile"));
         assert!(says(OperationKind::Engrave, None).contains("drawn as lines"));
     }
@@ -1011,5 +1184,73 @@ mod tests {
                 assert!(at.right() <= width, "{label} at {at:?} in {width}");
             }
         }
+    }
+
+    /// #599: with a solid and an empty region selected too, the Inspector
+    /// says they're skipped, and Make them gradients gives all the hatch.
+    #[test]
+    fn regions_without_a_gradient_are_named_and_made_gradients() {
+        let mut g = red();
+        g.machine = HATCH;
+        let shown = [
+            Some(RegionFill {
+                gradient: Some(Box::new(g)),
+                ..RegionFill::colour([200, 0, 0])
+            }),
+            Some(RegionFill::colour([0, 0, 200])),
+            None,
+        ];
+        for width in [320.0, 150.0] {
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let use_ = HatchUse {
+                    layer: locus_doc::Document::default_layer(),
+                    name: "Layer 1".to_owned(),
+                    op: OperationKind::Draw.default_operation(),
+                    always: false,
+                    regions: 1,
+                };
+                let svg = locus_export::profile::find("generic-svg", &[]).unwrap();
+                let out = ctx.run_ui(input, |ui| {
+                    fields(ui, &shown, [0; 3]);
+                    hatch_notes(ui, std::slice::from_ref(&use_), Some(&svg));
+                });
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos.x + t.galley.size().x))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            for what in [
+                "2 of 3 regions skipped",
+                "Make them gradients",
+                "stays a gradient",
+                "Always",
+            ] {
+                let (_, right) = texts.iter().find(|(t, _)| t.contains(what)).unwrap();
+                assert!(*right <= width, "{what} ends at {right} in {width}");
+            }
+        }
+        let make = GradientPatch {
+            make: Some(HATCH),
+            ..GradientPatch::default()
+        };
+        let made = make.apply(None, [0, 0, 200]).unwrap();
+        assert_eq!((made.machine, made.stops[0].colour), (HATCH, [0, 0, 200]));
+        let kept = make.apply(Some(&red()), [0; 3]).unwrap();
+        assert_eq!(kept, red(), "a gradient is left as it is");
     }
 }

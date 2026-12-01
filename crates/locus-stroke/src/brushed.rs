@@ -3,20 +3,31 @@
 //! Brushes that draw artwork on a path (#431, ADR 0019): where each copy of
 //! the artwork goes. [`crate::art`] then bends and paints them.
 
-use crate::art::{ArtPart, Lie, Place, Rail};
+use crate::art::{ArtPart, Artwork, Lie, Place, Rail};
 use crate::brush::{ArtColour, ArtFit, Brush, BrushKind, BrushUse};
+use crate::pattern::Tiles;
 use crate::{Chain, Limits, LineStyle, StrokeError};
 use std::sync::Arc;
 
 /// The copies `brush` draws along `rail`, in paint order.
-fn places<'a>(rail: &Rail<'_>, u: &BrushUse, brush: &'a Brush) -> Vec<Place<'a>> {
+fn places<'a>(
+    rail: &Rail<'_>,
+    u: &BrushUse,
+    brush: &'a Brush,
+    limits: &Limits,
+) -> Result<Vec<Place<'a>>, StrokeError> {
     let flip = (u.flip_along, u.flip_across);
     let total = rail.total();
     if !(total.is_finite() && total > 0.0) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    match &brush.kind {
+    Ok(match &brush.kind {
         BrushKind::Calligraphic { .. } => Vec::new(),
+        BrushKind::Scatter { .. } => crate::scatter::places(rail, u, &brush.kind, limits)?,
+        BrushKind::Pattern { .. } => match Tiles::of(&brush.kind, u) {
+            Some(t) => t.places(rail, limits)?,
+            None => Vec::new(),
+        },
         BrushKind::Art {
             art,
             fit,
@@ -38,10 +49,11 @@ fn places<'a>(rail: &Rail<'_>, u: &BrushUse, brush: &'a Brush) -> Vec<Place<'a>>
                     start,
                     end,
                     flip,
+                    miter: (0.0, 0.0),
                 },
             }]
         }
-    }
+    })
 }
 
 impl LineStyle {
@@ -93,12 +105,13 @@ impl LineStyle {
 pub(crate) fn with<R>(
     chain: &Chain,
     style: &LineStyle,
-    f: impl FnOnce(&Rail<'_>, &[Place<'_>]) -> R,
-) -> Option<R> {
+    limits: &Limits,
+    f: impl FnOnce(&Rail<'_>, &[Place<'_>]) -> Result<R, StrokeError>,
+) -> Option<Result<R, StrokeError>> {
     let (u, b) = style.artwork()?;
-    let rail = Rail::new(chain);
-    let p = places(&rail, u, b);
-    Some(f(&rail, &p))
+    let turned = Tiles::of(&b.kind, u).and_then(|t| t.start_chain(chain));
+    let rail = Rail::new(turned.as_ref().unwrap_or(chain));
+    Some(places(&rail, u, b, limits).and_then(|p| f(&rail, &p)))
 }
 
 /// The artwork `style` draws along `chain`, shape by shape in paint order,
@@ -113,7 +126,7 @@ pub fn art_parts(
     tol: f64,
     limits: &Limits,
 ) -> Option<Result<Vec<ArtPart>, StrokeError>> {
-    with(chain, style, |rail, places| {
+    with(chain, style, limits, |rail, places| {
         crate::art::parts(rail, places, tol, limits)
     })
 }
@@ -122,7 +135,9 @@ impl BrushKind {
     fn tinted(&self) -> bool {
         match self {
             Self::Calligraphic { .. } => true,
-            Self::Art { colour, .. } => *colour == ArtColour::Tint,
+            Self::Art { colour, .. }
+            | Self::Pattern { colour, .. }
+            | Self::Scatter { colour, .. } => *colour == ArtColour::Tint,
         }
     }
 
@@ -132,10 +147,13 @@ impl BrushKind {
         if self.tinted() {
             return vec![None];
         }
-        match self {
-            Self::Calligraphic { .. } => vec![None],
-            Self::Art { art, .. } => art.colours(),
+        let mut out = Vec::new();
+        for c in self.artworks().into_iter().flat_map(Artwork::colours) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
         }
+        out
     }
 
     fn only(&self, colour: Option<[u8; 3]>) -> Self {
@@ -143,9 +161,8 @@ impl BrushKind {
         if self.tinted() {
             return k;
         }
-        match &mut k {
-            Self::Calligraphic { .. } => {}
-            Self::Art { art, .. } => *art = art.only(colour),
+        for art in k.artworks_mut() {
+            *art = art.only(colour);
         }
         k
     }

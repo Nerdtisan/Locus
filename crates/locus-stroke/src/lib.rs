@@ -32,14 +32,17 @@ mod fill;
 mod measure;
 mod multi;
 mod nib;
+mod pattern;
 mod profile;
+mod scatter;
 mod style;
 mod vary;
 
 pub use art::{ArtPart, ArtSeg, ArtShape, Artwork, MAX_ART_PIECES, MAX_ART_SIZE, MIN_ART_LENGTH};
 pub use brush::{
     ArtColour, ArtFit, Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE,
-    MIN_BRUSH_SCALE, MIN_NIB_SIZE, Nib, Variation,
+    MAX_PATTERN_SPACING, MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE,
+    MIN_SCATTER_SIZE, MIN_SCATTER_SPACING, Nib, PatternFit, Span, Variation,
 };
 pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
@@ -355,7 +358,7 @@ pub fn expand(
         return Ok(nib::clean(chain, &n, EXPORT_TOL, limits)?.area);
     }
     // Artwork on the path (#431).
-    if let Some(r) = brushed::with(chain, style, |rail, p| {
+    if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
         art::clean(rail, p, EXPORT_TOL, limits)
     }) {
         return Ok(r?.area);
@@ -464,7 +467,9 @@ pub fn outline(
     if let Some(n) = style.nib() {
         return Ok(vary::map_back(&nib::clean(chain, &n, tol, limits)?, tol));
     }
-    if let Some(r) = brushed::with(chain, style, |rail, p| art::outline(rail, p, tol, limits)) {
+    if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
+        art::outline(rail, p, tol, limits)
+    }) {
         return r;
     }
     let Some(prof) = style.varying() else {
@@ -499,8 +504,10 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
     if let Some(n) = style.nib() {
         return nib::bounds(chain, &n);
     }
-    if let Some(b) = brushed::with(chain, style, art::bounds) {
-        return b;
+    // Past the bounds (§6.2.1) there is nothing to draw, so no extent.
+    let limits = Limits::default();
+    if let Some(b) = brushed::with(chain, style, &limits, |rail, p| Ok(art::bounds(rail, p))) {
+        return b.ok().flatten();
     }
     let w = if width.is_finite() {
         width.max(0.0)
@@ -567,9 +574,9 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
 }
 
 /// Canvas triangles for `chain` at `width` and `style`, within `tol` mm of the
-/// outline: a strip per piece, fans and polygons for joins and caps. No
-/// boolean, so overlapping parts (tight inner corners) are covered twice;
-/// that only shows with opacity below 1 (ADR 0019, S3). Appends to `out`.
+/// outline: a strip per piece, fans and polygons for joins and caps, then
+/// one sweep so that every point is covered once and a translucent stroke
+/// is even (#600, ADR 0019 S3). Appends to `out`.
 ///
 /// # Errors
 /// As [`expand`], and [`StrokeError::Limit`] past `limits.triangles`.
@@ -581,11 +588,51 @@ pub fn mesh(
     limits: &Limits,
     out: &mut Vec<[Vec2; 3]>,
 ) -> Result<(), StrokeError> {
+    mesh_all(core::slice::from_ref(chain), width, style, tol, limits, out)
+}
+
+/// [`mesh`] for several paths of one object (a text's outlines), which
+/// together cover each point once.
+///
+/// # Errors
+/// As [`mesh`]; `out` is then as it was.
+pub fn mesh_all(
+    chains: &[Chain],
+    width: f64,
+    style: &LineStyle,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) -> Result<(), StrokeError> {
+    let start = out.len();
+    for c in chains {
+        if let Err(e) = raw_mesh(c, width, style, tol, limits, out) {
+            out.truncate(start);
+            return Err(e);
+        }
+    }
+    fill::once(out, start);
+    Ok(())
+}
+
+/// [`mesh`] before the sweep: overlapping parts are covered more than once,
+/// for callers that merge the triangles themselves.
+///
+/// # Errors
+/// As [`mesh`].
+pub fn raw_mesh(
+    chain: &Chain,
+    width: f64,
+    style: &LineStyle,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) -> Result<(), StrokeError> {
     check(chain, width, style, limits)?;
     if !style.extra.is_empty() {
         for ls in layer_strokes(chain, width, style, limits)? {
             for c in &ls.chains {
-                mesh(c, ls.width, &ls.line, tol, limits, out)?;
+                raw_mesh(c, ls.width, &ls.line, tol, limits, out)?;
             }
         }
         return Ok(());
@@ -596,8 +643,10 @@ pub fn mesh(
     }
     if style.draws_artwork() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
-        return brushed::with(chain, style, |rail, p| art::mesh(rail, p, tol, limits, out))
-            .unwrap_or(Ok(()));
+        return brushed::with(chain, style, limits, |rail, p| {
+            art::mesh(rail, p, tol, limits, out)
+        })
+        .unwrap_or(Ok(()));
     }
     if let Some(prof) = style.varying() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
@@ -614,7 +663,7 @@ pub fn mesh(
             ..style.clone()
         };
         for c in dashes(chain, &d, limits)? {
-            mesh(&c, width, &solid, tol, limits, out)?;
+            raw_mesh(&c, width, &solid, tol, limits, out)?;
         }
         return Ok(());
     }
@@ -662,8 +711,7 @@ pub fn mesh(
         let (mut a0, mut b0) = side(0.0);
         for k in 1..=steps {
             let (a1, b1) = side(k as f64 / steps as f64);
-            out.push([a0, a1, b1]);
-            out.push([a0, b1, b0]);
+            fill::strip((a0, b0), (a1, b1), out);
             (a0, b0) = (a1, b1);
         }
         budget(out)?;

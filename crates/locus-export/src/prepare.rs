@@ -49,10 +49,9 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
         p.apply(&mut model);
     }
     // A pen plotter draws lines, not fills: a hatched gradient is its lines
-    // (#436, ADR 0019 decision 4).
-    if profile.is_some_and(|p| p.machine == MachineKind::Plotter) {
-        model.hatch_fills();
-    }
+    // (#436, ADR 0019 decision 4). So is one set to lines in every format
+    // (#599).
+    model.hatch_fills(profile.is_some_and(|p| p.machine == MachineKind::Plotter));
     let fixes = if auto_fix {
         autofix(&mut model)
     } else {
