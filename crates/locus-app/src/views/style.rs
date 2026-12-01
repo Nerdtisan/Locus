@@ -96,11 +96,14 @@ impl Shared {
 }
 
 /// A row the brush replaces (design §3: a nib shapes the width, ends,
-/// corners and dashes): says so instead of its fields.
-fn set_by_the_brush(ui: &mut Ui, s: &Shared) -> bool {
+/// corners and dashes): says so, and how to get it back, instead of its
+/// fields (#561).
+fn set_by_the_brush(ui: &mut Ui, s: &Shared, why: &str) -> bool {
     let brushed = matches!(s.brush, Some(Some(_)));
     if brushed {
-        ui.weak("Set by the brush");
+        ui.weak("Set by the brush").on_hover_text(format!(
+            "With a brush, {why}. Set Brush to None to choose here."
+        ));
         ui.end_row();
     }
     brushed
@@ -630,7 +633,7 @@ fn machine_row(doc: &Document, ids: &[EntityId]) -> Option<String> {
 /// The Caps & joins row (design §3, #428): cap, join, miter limit, align.
 fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
     ui.label("Cap");
-    if set_by_the_brush(ui, s) {
+    if set_by_the_brush(ui, s, "the nib itself shapes the ends and corners") {
         return;
     }
     ui.horizontal(|ui| {
@@ -738,39 +741,46 @@ const DASH_PRESETS: [(&str, &[f64]); 5] = [
 /// Mirror and Reseed. The points are edited on the canvas with the Width
 /// tool (Shift+W).
 fn profile_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
-    ui.label("Profile");
-    if set_by_the_brush(ui, s) {
+    ui.label("Width shape");
+    if set_by_the_brush(ui, s, "its nib sets the width along the path") {
         return;
     }
     ui.vertical(|ui| {
         let current = s.profile.clone().flatten();
-        ui.horizontal(|ui| {
-            let name = match (&s.profile, &current) {
-                (None, _) => "—",
-                (_, Some(p)) => p.preset().map_or("Custom", ProfilePreset::label),
-                (Some(_), None) => "Uniform",
-            };
-            egui::ComboBox::from_id_salt("style-profile-preset")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for p in ProfilePreset::ALL {
-                        if ui.selectable_label(name == p.label(), p.label()).clicked() {
-                            out.profile = Some(match p {
-                                ProfilePreset::Uniform => None,
-                                // A new seed each time it's picked; the
-                                // chain / This curve choice is kept.
-                                _ => Some(WidthProfile {
-                                    alone: current.as_ref().is_some_and(|c| c.alone),
-                                    ..p.profile(next_seed(current.as_ref()))
-                                }),
-                            });
-                        }
+        ui.spacing_mut().item_spacing.x = 3.0;
+        // Every shape in sight, as a picture of the stroke (#561). Two rows:
+        // a grid cell has no width to wrap at.
+        for row in ProfilePreset::ALL.chunks(4) {
+            ui.horizontal(|ui| {
+                for &p in row {
+                    let shape = p.profile(7);
+                    let on = match (&s.profile, &current) {
+                        (None, _) => false,
+                        (_, Some(c)) => c.preset() == Some(p),
+                        (Some(_), None) => p == ProfilePreset::Uniform,
+                    };
+                    if shape_button(ui, &shape, on, p.label()).clicked() {
+                        out.profile = Some(match p {
+                            ProfilePreset::Uniform => None,
+                            // A new seed each time it's picked; the chain /
+                            // This curve choice is kept.
+                            _ => Some(WidthProfile {
+                                alone: current.as_ref().is_some_and(|c| c.alone),
+                                ..p.profile(next_seed(current.as_ref()))
+                            }),
+                        });
                     }
-                });
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if current.as_ref().is_some_and(|c| c.preset().is_none()) {
+                ui.weak("Custom");
+            }
             mixed(ui, s.profile.is_none());
         });
+        ui.weak("Shift+W (Width tool): drag the stroke's edges to shape it");
         let Some(p) = current else {
-            ui.weak("Shift+W (Width tool): drag the stroke's edges to shape it");
             return;
         };
         profile_graph(ui, &p);
@@ -840,6 +850,43 @@ fn next_seed(current: Option<&WidthProfile>) -> u64 {
         .wrapping_add(0x9E37_79B9_7F4A_7C15)
 }
 
+/// A width shape as a picture button: the stroke it makes, its name in the
+/// tooltip (#561).
+fn shape_button(ui: &mut Ui, p: &WidthProfile, on: bool, name: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(34.0, 20.0), egui::Sense::click());
+    let v = ui.style().interact_selectable(&r, on);
+    ui.painter().rect(
+        rect,
+        3.0,
+        v.weak_bg_fill,
+        v.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(egui::vec2(4.0, 3.5));
+    let top = p.max_factor().max(1.0);
+    let n = 24;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=n {
+        let t = f64::from(i) / f64::from(n);
+        let (l, r) = p.at(t);
+        #[allow(clippy::cast_possible_truncation)]
+        let y = |f: f64| (f / top) as f32 * inner.height() * 0.5;
+        #[allow(clippy::cast_possible_truncation)]
+        let x = inner.left() + inner.width() * t as f32;
+        let c = inner.center().y;
+        mesh.colored_vertex(egui::pos2(x, c - y(l).max(0.4)), v.text_color());
+        mesh.colored_vertex(egui::pos2(x, c + y(r).max(0.4)), v.text_color());
+        if i > 0 {
+            let k = 2 * u32::try_from(i).unwrap_or(0);
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k, k + 1);
+        }
+    }
+    ui.painter().add(mesh);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name));
+    r.on_hover_text(name)
+}
+
 /// The profile as a small graph: the left side above the axis, the right
 /// side below, over the path's length; dots at the width points.
 fn profile_graph(ui: &mut Ui, p: &WidthProfile) {
@@ -880,7 +927,7 @@ fn profile_graph(ui: &mut Ui, p: &WidthProfile) {
 /// pairs, the phase and Align to corners.
 fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
     ui.label("Dashes");
-    if set_by_the_brush(ui, s) {
+    if set_by_the_brush(ui, s, "a brushed stroke is solid") {
         return;
     }
     ui.vertical(|ui| {
@@ -1534,6 +1581,77 @@ mod tests {
         );
         for id in sides {
             assert_eq!(profile_of(&c, id), None);
+        }
+    }
+
+    /// #561: every width shape is a button in sight: clicking along the row
+    /// reaches each preset, and with a brush set the row says why it's off.
+    #[test]
+    fn every_width_shape_is_a_button() {
+        let shared = |brush| Shared {
+            profile: Some(None),
+            brush: Some(brush),
+            ..Shared::default()
+        };
+        let run = |s: &Shared, click: Option<egui::Pos2>, ctx: &egui::Context| {
+            let mut out = StylePatch::default();
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(500.0, 200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut patch = StylePatch::default();
+                let _ = ctx.run_ui(input, |ui| {
+                    egui::Grid::new("g").show(ui, |ui| {
+                        profile_row(ui, s, &mut patch, &|_, _| {});
+                    });
+                });
+                if patch.profile.is_some() {
+                    out = patch;
+                }
+            };
+            frame(Vec::new());
+            if let Some(pos) = click {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                frame(vec![button(true)]);
+                frame(vec![button(false)]);
+            }
+            out
+        };
+        let ctx = egui::Context::default();
+        let mut found = Vec::new();
+        for y in [10.0, 34.0] {
+            for i in 0..100 {
+                #[allow(clippy::cast_precision_loss)]
+                let at = egui::pos2(i as f32 * 5.0, y);
+                if let Some(Some(p)) = run(&shared(None), Some(at), &ctx).profile
+                    && let Some(p) = p.preset()
+                    && !found.contains(&p)
+                {
+                    found.push(p);
+                }
+            }
+        }
+        for p in ProfilePreset::ALL {
+            if p != ProfilePreset::Uniform {
+                assert!(found.contains(&p), "{p:?} not in {found:?}");
+            }
+        }
+        let brushed = shared(Some(locus_doc::BrushUse::new(3)));
+        for i in 0..50 {
+            #[allow(clippy::cast_precision_loss)]
+            let at = egui::pos2(i as f32 * 10.0, 12.0);
+            assert!(run(&brushed, Some(at), &ctx).profile.is_none());
         }
     }
 }
