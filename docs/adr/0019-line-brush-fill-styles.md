@@ -614,6 +614,15 @@ Also:
   - The Inspector graph is read-only. Points are edited on the canvas with the Width tool. The design's docked dialog (editable graph, Save as preset) is left for the Brushes library (#435).
   - A closed path's t = 0 and t = 1 are not forced equal. Its presets taper at the seam.
 
+### Built in #430 (2026-11-30)
+
+- **Model:** `Document.brushes: BTreeMap<BrushId, Brush>` (format v32, at most 256, ids from the shared counter) and `LineStyle.brush: Option<BrushUse>`. `Brush { name, uid, kind }`; the first kind is `Calligraphic { angle, roundness, size, variation }`. Commands `AddBrush { brush, apply }`, `EditBrush` and `RemoveBrush { replace_with_plain }`, each one undo step.
+- **Resolution:** the engine never looks brushes up. `Document::drawn_style` fills in `BrushUse::resolved` (never saved, ignored by `==`) and clears the dash and profile, which the brush replaces; the canvas, export and Expand all draw that style. An unresolved brush strokes as a plain line. The object's own dash and profile are kept for when the brush is taken off.
+- **Engine (`locus_stroke::nib`):** the S2 model. Paths are lines and arcs, so nib flips, 90° cuts and side cusps (ρ(n) = R) are found exactly rather than sampled. Lines, flat nibs and round nibs have exact sides. The nib's copies sit at corners and ends whatever the cap and join, so those rows say "Set by the brush" too: the design (§3) kept caps and joins for calligraphic brushes, which can't be combined with the approved sweep.
+- **Export:** a *shaped* stroke (profile or nib) is written as its filled outline; Styled machine layers follow it. As for #426, DXF and HPGL on Draw layers keep the centreline, and outline + hatch for pen plotters is not built.
+- **`locus-region` fix (ADR 0008):** `circle_circle` judged a tangency by its first circle's radius, so a long side leaving a nib almost tangentially lost a crossing and the union dropped a loop.
+- **Variation:** Fixed and Random (per object, from the use's seed). Pressure is stored but strokes as Fixed until paths carry pressure (#434).
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

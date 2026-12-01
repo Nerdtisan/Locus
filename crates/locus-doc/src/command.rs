@@ -21,7 +21,7 @@ use crate::document::Parameter;
 use crate::document::{Document, Layer};
 use crate::entity::{Entity, EntityKind, Geom};
 use crate::error::DocError;
-use crate::ids::{BooleanId, ConstraintId, EntityId, LayerId, RecipeId};
+use crate::ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, RecipeId};
 use crate::operation::Operation;
 use crate::params;
 use crate::recipe::{self, Recipe, RecipeKind};
@@ -74,6 +74,26 @@ pub enum Command {
     SetStyle {
         entities: Vec<EntityId>,
         patch: StylePatch,
+    },
+    /// Add a brush to the document and draw `apply` with it (#430, #435), as
+    /// one undo step. The document assigns the ID (see [`Applied::brushes`]).
+    AddBrush {
+        brush: locus_stroke::Brush,
+        #[serde(default)]
+        apply: Vec<EntityId>,
+    },
+    /// Change a brush for every object drawn with it.
+    EditBrush {
+        id: BrushId,
+        brush: locus_stroke::Brush,
+    },
+    /// Remove a brush. Refused while objects use it, unless
+    /// `replace_with_plain`: they go back to their plain stroke in the same
+    /// step.
+    RemoveBrush {
+        id: BrushId,
+        #[serde(default)]
+        replace_with_plain: bool,
     },
     AddConstraint {
         constraint: Constraint,
@@ -227,6 +247,13 @@ pub enum Command {
     RemoveRecipe {
         id: RecipeId,
     },
+    /// Set what a pattern's copies take from their source (#536): the
+    /// source's region fills, and its style. Both are followed while on.
+    SetRecipeInclude {
+        id: RecipeId,
+        fill: bool,
+        style: bool,
+    },
     /// Change a recipe's parameters (e.g. an offset's distance); the kind
     /// must stay the same and the sources are kept. The instances follow.
     /// Suppress or restore a whole feature from the timeline (#446, ADR
@@ -330,6 +357,9 @@ impl Command {
             }
             .to_owned(),
             Command::SetStyle { .. } => "Set style".to_owned(),
+            Command::AddBrush { .. } => "Add brush".to_owned(),
+            Command::EditBrush { .. } => "Edit brush".to_owned(),
+            Command::RemoveBrush { .. } => "Delete brush".to_owned(),
             Command::AddConstraint { constraint } => {
                 format!("Add {} constraint", constraint.name())
             }
@@ -369,6 +399,7 @@ impl Command {
             Command::SetRecipeSuppressed {
                 suppressed: false, ..
             } => "Unsuppress feature".to_owned(),
+            Command::SetRecipeInclude { .. } => "Change what copies include".to_owned(),
             Command::SetInstanceSuppressed { suppressed, .. } => if *suppressed {
                 "Suppress instance"
             } else {
@@ -401,6 +432,7 @@ pub struct Applied {
     pub layers: Vec<LayerId>,
     pub booleans: Vec<BooleanId>,
     pub recipes: Vec<RecipeId>,
+    pub brushes: Vec<BrushId>,
 }
 
 /// New values for a layer's editable properties; `None` leaves a field alone.
@@ -422,6 +454,11 @@ pub struct LayerProps {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Patch {
+    Brush {
+        id: BrushId,
+        before: Option<locus_stroke::Brush>,
+        after: Option<locus_stroke::Brush>,
+    },
     Entity {
         id: EntityId,
         before: Option<Entity>,
@@ -538,6 +575,12 @@ impl Patch {
                 match if forward { after } else { before } {
                     Some(f) => doc.region_fills.insert(key.clone(), f.clone()),
                     None => doc.region_fills.remove(key),
+                };
+            }
+            Patch::Brush { id, before, after } => {
+                match if forward { after } else { before }.clone() {
+                    Some(b) => doc.brushes.insert(*id, b),
+                    None => doc.brushes.remove(id),
                 };
             }
             Patch::Image {
@@ -747,7 +790,13 @@ fn exec(
                 doc.check_unlocked(e.layer)?;
                 targets.push(*id);
                 // Instances follow their source (SPEC §6.2.1: associative).
-                targets.extend(recipe::instances_of(doc, *id).into_iter().map(|(i, _)| i));
+                // Not those of a pattern that doesn't include it (#536).
+                targets.extend(
+                    recipe::instances_of(doc, *id)
+                        .into_iter()
+                        .filter(|(_, r)| doc.recipe(*r).is_none_or(|r| r.include_style))
+                        .map(|(i, _)| i),
+                );
             }
             targets.sort_unstable();
             targets.dedup();
@@ -760,6 +809,7 @@ fn exec(
                     ..before.clone()
                 };
                 after.style.validate()?;
+                doc.check_brush_ref(&after.style)?;
                 if after != before {
                     record(
                         doc,
@@ -773,6 +823,14 @@ fn exec(
                 }
             }
         }
+        Command::AddBrush { brush, apply } => {
+            crate::brush::add(doc, patches, out, brush, apply)?;
+        }
+        Command::EditBrush { id, brush } => crate::brush::edit(doc, patches, *id, brush)?,
+        Command::RemoveBrush {
+            id,
+            replace_with_plain,
+        } => crate::brush::remove(doc, patches, *id, *replace_with_plain)?,
         Command::AddConstraint { constraint } => {
             constraint.validate(doc)?;
             let id = ConstraintId::new(doc.alloc_id()?);
@@ -1441,12 +1499,25 @@ fn exec(
         }
         Command::ExplodeRecipe { id } => {
             let before = doc.recipe(*id).ok_or(DocError::UnknownRecipe(*id))?.clone();
+            // Fills the copies took from their source become their own
+            // (#536), so exploding changes nothing that is drawn.
+            for (key, fill) in crate::region_fill::taken_by_copies(doc, &before) {
+                let p = Patch::RegionFill {
+                    key,
+                    before: None,
+                    after: Some(fill),
+                };
+                record(doc, patches, p);
+            }
             let p = Patch::Recipe {
                 id: *id,
                 before: Some(before),
                 after: None,
             };
             record(doc, patches, p);
+        }
+        Command::SetRecipeInclude { id, fill, style } => {
+            crate::pattern::set_include(doc, *id, *fill, *style, patches)?;
         }
         Command::RemoveRecipe { id } => remove_recipe(doc, *id, patches)?,
         Command::EditRecipe { id, kind } => {
@@ -1646,6 +1717,8 @@ fn add_recipe(
             suppressed: std::collections::BTreeSet::new(),
             feature_suppressed: false,
             constraints: Vec::new(),
+            include_fill: false,
+            include_style: true,
         };
         record(
             doc,
@@ -1746,6 +1819,8 @@ fn add_recipe(
         suppressed: std::collections::BTreeSet::new(),
         feature_suppressed: false,
         constraints: owned,
+        include_fill: false,
+        include_style: true,
     };
     record(
         doc,

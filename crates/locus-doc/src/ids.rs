@@ -54,6 +54,10 @@ id_type!(
     LayerId
 );
 id_type!(
+    /// Identifies one of the document's brushes (#430, ADR 0019).
+    BrushId
+);
+id_type!(
     /// Identifies a boolean recipe (SPEC §6.3).
     BooleanId
 );

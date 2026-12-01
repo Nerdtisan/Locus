@@ -151,12 +151,7 @@ impl Style {
                 value: self.opacity,
             });
         }
-        self.line.validate().map_err(|e| match e {
-            locus_stroke::StrokeError::BadValue { what, value } => {
-                DocError::BadValue { what, value }
-            }
-            other => DocError::Invalid(other.to_string()),
-        })?;
+        self.line.validate()?;
         // Fills belong to regions since format v19 (#451): an object has
         // none, so no fill can hide another object's line.
         if self.fill != Fill::None {
@@ -207,6 +202,9 @@ impl Style {
             // A uniform profile is no profile: nothing extra is saved.
             self.line.profile = p.clone().filter(|p| !p.is_uniform());
         }
+        if let Some(b) = &patch.brush {
+            self.line.brush.clone_from(b);
+        }
         self
     }
 }
@@ -237,6 +235,8 @@ pub struct StylePatch {
     pub extra: Option<Vec<locus_stroke::StrokeLayer>>,
     /// Width profile (#426): `Some(None)` makes the width uniform.
     pub profile: Option<Option<locus_stroke::WidthProfile>>,
+    /// Brush (#430): `Some(None)` goes back to the plain stroke.
+    pub brush: Option<Option<locus_stroke::BrushUse>>,
 }
 
 impl StylePatch {
@@ -256,6 +256,7 @@ impl StylePatch {
             dash: Some(style.line.dash),
             extra: Some(style.line.extra.clone()),
             profile: Some(style.line.profile.clone()),
+            brush: Some(style.line.brush.clone()),
         }
     }
 

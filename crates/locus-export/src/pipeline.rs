@@ -716,7 +716,7 @@ pub fn collect(doc: &Document) -> ExportModel {
             && !e.style.is_default()
             && let Some((layer, _)) = layers.iter_mut().find(|(l, _)| l.id == e.layer)
         {
-            layer.styles.insert(eid, e.style.clone());
+            layer.styles.insert(eid, doc.drawn_style(e));
         }
         if matches!(e.geom, Geom::Text { .. }) {
             // Text exports as the geometry cached in the document (SPEC §9,

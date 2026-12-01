@@ -6,6 +6,7 @@
 //! `AppState::apply_reporting` or run a registry action (SPEC §11).
 
 pub mod browser;
+pub(crate) mod brush_ui;
 pub mod canvas;
 pub mod constraints;
 pub(crate) mod gradient_ui;
