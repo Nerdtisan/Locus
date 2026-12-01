@@ -648,6 +648,15 @@ Also:
 - **Whole chain** now stops where a stroke would: at another width or colour too, not only at a branch.
 - **Expand** of part of a stroke expands each picked run, respecting junctions with curves that aren't picked.
 
+### Built in #578 (2026-12-01)
+
+- **Pen plotters draw strokes wider than the pen as outline + hatch** (`locus_export::plot`), for one width, width profiles, nibs, dashes and extra strokes. It runs in `prepare_for` for a Plotter profile, so every format it writes and Machine preview share it.
+- **The pen** is the profile's pen width; a profile that sets none uses a new object's width, 0.4 mm. Machine preview says which.
+- The outline is inset half a pen. The hatch is at 45°, a pen apart, and only where the outline leaves paper showing. Where a taper or nib is thinner than the pen, the path itself is drawn once.
+- **Layer Inspector and Machine preview:** **Filled strokes**: Outline + hatch (default), Outline or Centreline (`Layer.plot_fill`, format v38, `SetLayerProps`).
+- At most 50 000 hatch lines per job. A stroke past that keeps its outline, with an export warning. The checks (§8) run on the drawing's own paths, before this.
+- **Unchanged:** other machines, and HPGL or DXF without a plotter profile, whose pen isn't known: they keep the centreline.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

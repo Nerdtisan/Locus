@@ -71,5 +71,5 @@ pub use operation::{
 };
 pub use recipe::{Axis, LinearDir, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind};
 pub use solve::{ConstraintGroup, DragFrame, LockReport, Sketcher, SolveState, Status};
-pub use style::{Fill, Stroke, StrokeStyles, Style, StylePatch};
+pub use style::{DEFAULT_WIDTH, Fill, PlotFill, Stroke, StrokeStyles, Style, StylePatch};
 pub use text::TextData;

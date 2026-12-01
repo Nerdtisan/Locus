@@ -271,6 +271,18 @@ pub struct MachineProfile {
 }
 
 impl MachineProfile {
+    /// The width of the pen a plotter profile draws wide strokes with
+    /// (#578): the profile's pen width, or a new object's width when it
+    /// sets none. `None` for other machines.
+    #[must_use]
+    pub fn plot_pen(&self) -> Option<f64> {
+        (self.machine == MachineKind::Plotter).then(|| {
+            self.defaults
+                .pen_width_mm
+                .unwrap_or(locus_doc::DEFAULT_WIDTH)
+        })
+    }
+
     /// Does the profile's format keep fills and gradients? DXF, HPGL and
     /// plugin formats write lines only.
     #[must_use]

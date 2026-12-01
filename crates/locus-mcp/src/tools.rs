@@ -646,6 +646,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::DuplicateSegment => "duplicate_segment",
         K::Degenerate => "degenerate",
         K::OutsideBed => "outside_bed",
+        K::PlotFill => "plot_fill",
     }
 }
 
@@ -1220,6 +1221,7 @@ fn set_layer_props(
         visible: a.visible,
         export_enabled: a.export_enabled,
         stroke_styles: Default::default(),
+        plot_fill: Default::default(),
     };
     let mut cmds = Vec::new();
     if a.locked == Some(false) {

@@ -23,6 +23,7 @@ pub mod order;
 pub mod overlap;
 pub mod pdf;
 pub mod pipeline;
+pub mod plot;
 pub mod png;
 pub mod prepare;
 pub mod profile;

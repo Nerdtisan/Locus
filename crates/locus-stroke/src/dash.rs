@@ -203,6 +203,14 @@ pub(crate) fn slice(chain: &Chain, lens: &[f64], a: f64, b: f64) -> Chain {
     }
 }
 
+/// The part of `chain` between arc lengths `a` and `b` mm, exact for lines
+/// and arcs.
+#[must_use]
+pub fn sub_chain(chain: &Chain, a: f64, b: f64) -> Chain {
+    let lens: Vec<f64> = chain.segs.iter().map(Seg::length).collect();
+    slice(chain, &lens, a, b)
+}
+
 /// One pen path per dash of `chain` under `dash`, in path order.
 ///
 /// # Errors

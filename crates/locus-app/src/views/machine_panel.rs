@@ -744,7 +744,7 @@ impl MachinePanel {
                 }
             }
             ui.separator();
-            legend_ui(ui, app);
+            legend_ui(ui, app, profile.as_ref());
         });
         manage
     }
@@ -752,9 +752,11 @@ impl MachinePanel {
 
 /// Each layer's operation in its colour (#420) and why the preview may look
 /// like the sketch (#423).
-fn legend_ui(ui: &mut Ui, app: &mut AppState) {
+fn legend_ui(ui: &mut Ui, app: &mut AppState, profile: Option<&locus_export::MachineProfile>) {
     let dark = ui.visuals().dark_mode;
     let mut switch: Option<(locus_doc::LayerId, locus_doc::StrokeStyles)> = None;
+    let mut fill: Option<(locus_doc::LayerId, locus_doc::PlotFill)> = None;
+    let plotter = profile.is_some_and(|p| p.plot_pen().is_some());
     for row in crate::views::canvas::legend(app.document()) {
         ui.horizontal(|ui| {
             let c = crate::views::op_chip::colour(row.kind, dark);
@@ -806,7 +808,23 @@ fn legend_ui(ui: &mut Ui, app: &mut AppState) {
                     }
                 }
             }
+            // Wide strokes on a pen plotter (#578).
+            if let Some(cur) = row.plot_fill.filter(|_| plotter) {
+                for (v, label, tip) in crate::views::properties::PLOT_FILLS {
+                    if ui
+                        .selectable_label(cur == v, egui::RichText::new(label).small())
+                        .on_hover_text(tip)
+                        .clicked()
+                        && cur != v
+                    {
+                        fill = Some((row.id, v));
+                    }
+                }
+            }
         });
+    }
+    if let Some((id, v)) = fill {
+        app.set_plot_fill(id, v);
     }
     if let Some((id, v)) = switch {
         app.apply_reporting(&locus_doc::Command::SetLayerProps {
