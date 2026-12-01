@@ -37,6 +37,7 @@ pub mod reference;
 pub mod region_fill;
 pub mod regions;
 pub mod solve;
+pub mod strokes;
 pub mod style;
 pub mod text;
 pub mod text_regions;

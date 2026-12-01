@@ -87,10 +87,9 @@ impl AppState {
             if e.construction || e.style.line.varying().is_none() || e.style.line.strokes_alone() {
                 continue;
             }
-            out.extend(crate::chain::chain(doc, id).into_iter().filter(|m| {
-                doc.entity(*m)
-                    .is_some_and(|o| o.layer == e.layer && o.style == e.style)
-            }));
+            if let Some(s) = doc.stroke_of(id) {
+                out.extend(s.curves.into_iter().map(|(m, _)| m));
+            }
         }
         out.into_iter().collect()
     }

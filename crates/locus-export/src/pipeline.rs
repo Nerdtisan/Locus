@@ -49,6 +49,14 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// The ends other curves can join; `None` for a circle or a curve
+    /// closed on itself.
+    #[must_use]
+    pub fn open_ends(&self) -> Option<(Vec2, Vec2)> {
+        self.ends()
+            .filter(|(a, b)| a.distance(*b) > locus_region::SNAP)
+    }
+
     #[must_use]
     pub fn bbox(&self) -> Aabb {
         match self {
@@ -398,34 +406,89 @@ impl ExportLayer {
     /// Chain segments into paths, never joining two objects whose styles
     /// differ on a layer that writes object styles (they would be written
     /// as one path, in one style), nor, on a Styled machine layer, two
-    /// objects whose line styles differ (each follows its own strokes). A
-    /// curve whose profile strokes alone (#527, **This curve**) is a path
-    /// of its own. Elsewhere this is plain [`chain`].
+    /// objects whose line styles differ (each follows its own strokes).
+    ///
+    /// Styled strokes run by the one rule of [`locus_stroke::walk`] (#579),
+    /// as the canvas draws them. A plain stroke (round, centred, one width)
+    /// looks the same however it is walked, and a machine's centreline has
+    /// no ends to draw: those use [`chain`], which runs on through junctions
+    /// for fewer pen lifts.
     #[must_use]
     pub fn chain(&self, segs: Vec<PathSeg>) -> Vec<ExportPath> {
+        struct Curve {
+            seg: PathSeg,
+            profile: Option<locus_stroke::WidthProfile>,
+            plain: bool,
+        }
         let drawn = self.uses_object_style();
-        let styled = self.stroke_styles == StrokeStyles::Styled;
-        if !drawn && !styled {
+        if !drawn && self.stroke_styles != StrokeStyles::Styled {
             return chain(segs);
         }
         // Group in first-seen order, so the output stays deterministic.
-        type Key = (Option<Style>, Option<EntityId>);
-        let mut groups: Vec<(Key, Vec<PathSeg>)> = Vec::new();
-        for s in segs {
-            let st = self.style_of(s.entity);
-            let alone = st.line.strokes_alone().then_some(s.entity);
-            // On a machine layer only line styles change what it cuts.
-            let key: Key = if drawn || st.line.machine_styled() {
-                (Some(st), alone)
+        let mut groups: Vec<(Style, Vec<Curve>)> = Vec::new();
+        for seg in segs {
+            let st = self.style_of(seg.entity);
+            let plain = if drawn {
+                st.line.is_default()
             } else {
-                (None, None)
+                // On a machine layer only line styles change what it cuts.
+                !st.line.machine_styled()
             };
-            match groups.iter_mut().find(|(g, _)| *g == key) {
-                Some((_, v)) => v.push(s),
-                None => groups.push((key, vec![s])),
+            let (base, profile) = locus_doc::strokes::split_profile(&st);
+            let c = Curve {
+                seg,
+                profile,
+                plain,
+            };
+            match groups.iter_mut().find(|(g, _)| *g == base) {
+                Some((_, v)) => v.push(c),
+                None => groups.push((base, vec![c])),
             }
         }
-        groups.into_iter().flat_map(|(_, v)| chain(v)).collect()
+        let mut out = Vec::new();
+        // A machine layer cuts plain curves together, whatever their style.
+        let mut together = Vec::new();
+        for (_, curves) in groups {
+            let ends: Vec<_> = curves.iter().map(|c| c.seg.shape.open_ends()).collect();
+            let joins = |i: usize, j: usize| {
+                let (a, b) = (&curves[i], &curves[j]);
+                !a.plain
+                    && !b.plain
+                    && locus_doc::strokes::profiles_join(a.profile.as_ref(), b.profile.as_ref())
+            };
+            let mut plain = Vec::new();
+            for w in locus_stroke::walk(&ends, joins) {
+                if let [(i, _)] = w.items[..]
+                    && curves[i].plain
+                {
+                    plain.push(i);
+                    continue;
+                }
+                out.push(ExportPath {
+                    segs: w
+                        .items
+                        .iter()
+                        .map(|&(i, back)| PathSeg {
+                            reversed: back,
+                            ..curves[i].seg
+                        })
+                        .collect(),
+                    closed: w.closed,
+                    paint: None,
+                });
+            }
+            plain.sort_unstable();
+            let plain = plain.into_iter().map(|i| curves[i].seg);
+            if drawn {
+                out.extend(chain(plain.collect()));
+            } else {
+                together.extend(plain);
+            }
+        }
+        // Back in document order, so a join doesn't depend on the styles.
+        together.sort_by_key(|s| s.entity);
+        out.extend(chain(together));
+        out
     }
 
     /// Rebuild `paths` from the current segments (after an edit).
