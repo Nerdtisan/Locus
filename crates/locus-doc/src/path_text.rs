@@ -453,41 +453,60 @@ pub fn bend(
     pts: &[Vec2],
     closed: bool,
 ) -> Vec<Contour> {
+    bend_glyphs(tp, align, tracking, pts, closed)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+}
+
+/// [`bend`] glyph by glyph: `None` for each one left out.
+#[must_use]
+pub(crate) fn bend_glyphs(
+    tp: &TextPath,
+    align: Align,
+    tracking: f64,
+    pts: &[Vec2],
+    closed: bool,
+) -> Vec<Option<Vec<Contour>>> {
     let cum = lengths(pts);
     let total = cum.last().copied().unwrap_or(0.0);
     if total <= f64::EPSILON || pts.len() < 2 {
-        return Vec::new();
+        return vec![None; tp.run.glyphs.len()];
     }
     let at = |s: f64| point_at(pts, &cum, s);
     let lift = match tp.side {
         PathSide::Above => 0.0,
         PathSide::Below => -tp.run.ascent,
     };
-    let mut out = Vec::new();
-    for g in &tp.run.glyphs {
-        let half = (g.advance - tracking) / 2.0;
-        let Some(mid) = middle(tp, align, tracking, total, closed, g) else {
-            continue;
-        };
-        let (p, u) = at(mid);
-        let n = Vec2::new(-u.y, u.x);
-        let map = |q: Vec2| p + u * (q.x - half) + n * (q.y + lift);
-        for c in &g.contours {
-            let mut m = Contour::new(map(c.start), c.closed);
-            for s in &c.segs {
-                m.segs.push(match *s {
-                    Seg::Line { end } => Seg::Line { end: map(end) },
-                    Seg::Cubic { c0, c1, end } => Seg::Cubic {
-                        c0: map(c0),
-                        c1: map(c1),
-                        end: map(end),
-                    },
-                });
-            }
-            out.push(m);
-        }
-    }
-    out
+    tp.run
+        .glyphs
+        .iter()
+        .map(|g| {
+            let half = (g.advance - tracking) / 2.0;
+            let mid = middle(tp, align, tracking, total, closed, g)?;
+            let (p, u) = at(mid);
+            let n = Vec2::new(-u.y, u.x);
+            let map = |q: Vec2| p + u * (q.x - half) + n * (q.y + lift);
+            let set = |c: &Contour| {
+                let mut m = Contour::new(map(c.start), c.closed);
+                m.segs = c
+                    .segs
+                    .iter()
+                    .map(|s| match *s {
+                        Seg::Line { end } => Seg::Line { end: map(end) },
+                        Seg::Cubic { c0, c1, end } => Seg::Cubic {
+                            c0: map(c0),
+                            c1: map(c1),
+                            end: map(end),
+                        },
+                    })
+                    .collect();
+                m
+            };
+            Some(g.contours.iter().map(set).collect())
+        })
+        .collect()
 }
 
 #[cfg(test)]

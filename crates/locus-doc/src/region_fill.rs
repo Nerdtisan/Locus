@@ -135,6 +135,11 @@ pub(crate) fn carry(
         if live.contains(k) || crate::regions::rebuild(doc, k).is_some() {
             continue;
         }
+        // A letter's fill stays with its letter (#538,
+        // `text_regions::carry`), even one its path has no room for now.
+        if matches!(k.bounds[..], [id] if before.text(EntityId::new(id)).is_some()) {
+            continue;
+        }
         let Some(old) = crate::regions::rebuild(before, k) else {
             continue;
         };

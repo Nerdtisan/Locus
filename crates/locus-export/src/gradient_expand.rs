@@ -58,6 +58,12 @@ pub fn expand_gradient(
         return Err("The region's layer is locked".to_owned());
     }
     let frame = region_frame(r, g).ok_or("The region is too thin for a gradient")?;
+    if matches!(what, ExpandGradient::Bands(_)) && locus_doc::text_regions::is_text(doc, r) {
+        // Letters aren't split by other curves (#538).
+        return Err(
+            "A letter's gradient can't be split into bands; Expand to hatch works".to_owned(),
+        );
+    }
     match what {
         ExpandGradient::Bands(n) => bands(doc, r, fill, g, &frame, layer, n),
         ExpandGradient::Hatch => {

@@ -460,16 +460,8 @@ impl AppState {
         if self.view.display.fills {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
-            let rank: std::collections::HashMap<_, _> = doc
-                .layer_order()
-                .into_iter()
-                .enumerate()
-                .map(|(i, l)| (l, i))
-                .collect();
-            let mut filled: Vec<&Region> = self.regions().iter().collect();
-            filled.sort_by_key(|r| {
-                locus_doc::regions::layer_of(doc, r).and_then(|l| rank.get(&l).copied())
-            });
+            let filled = locus_doc::regions::paint_order(doc, self.regions());
+            let filled = filled.into_iter().map(|i| &self.regions()[i]);
             for r in filled {
                 // A gradient (#436), sampled per piece of each span.
                 if let Some((g, frame, opacity)) = self.region_gradient(r) {
