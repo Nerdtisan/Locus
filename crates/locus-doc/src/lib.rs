@@ -10,6 +10,7 @@
 
 pub mod boolean;
 pub mod brush;
+pub mod brush_art;
 pub mod command;
 pub mod constraint;
 pub mod corner;
@@ -62,8 +63,8 @@ pub use ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, RecipeId};
 pub use image::{ImageFormat, ImagePlacement, RefImage};
 pub use layer_links::{BlendMode, RegionLinks};
 pub use locus_stroke::{
-    Align, Brush, BrushKind, BrushUse, Cap, Dash, DashAlign, Join, LineStyle, ProfilePreset,
-    StrokeLayer, Variation, WidthPoint, WidthProfile,
+    Align, ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, BrushUse, Cap, Dash,
+    DashAlign, Join, LineStyle, ProfilePreset, StrokeLayer, Variation, WidthPoint, WidthProfile,
 };
 pub use operation::{
     Compensation, CutParams, DragKnifeParams, EngraveMode, EngraveParams, Operation, OperationKind,

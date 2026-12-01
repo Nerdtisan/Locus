@@ -848,6 +848,30 @@ mod tests {
         assert_eq!(counts(&r), (78, 0, 1));
     }
 
+    /// #431: a corner made of pieces each too short to arrange (under SNAP)
+    /// keeps its loop, however many there are.
+    #[test]
+    fn runs_of_tiny_edges_keep_the_loop() {
+        for n in [2, 3, 5, 40] {
+            let mut pts: Vec<Vec2> = vec![v(0.0, 0.0), v(10.0, 0.0)];
+            for k in 0..=n {
+                pts.push(v(10.0 - 7e-7 * f64::from(k), 10.0));
+            }
+            pts.push(v(0.0, 10.0));
+            let segs = (0..pts.len())
+                .map(|i| Seg::Line {
+                    a: pts[i],
+                    b: pts[(i + 1) % pts.len()],
+                })
+                .collect();
+            let mut a = lp(segs);
+            for pass in 0..3 {
+                a = boolean(&a, &Area::default(), BoolOp::Union);
+                assert!((a.area() - 100.0).abs() < 1e-3, "{n} {pass} {}", a.area());
+            }
+        }
+    }
+
     #[test]
     fn near_coincident_edges_leave_no_slivers() {
         let r = boolean(

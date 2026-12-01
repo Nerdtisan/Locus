@@ -9,7 +9,7 @@ use locus_stroke::{Brush, BrushKind, Variation};
 use serde::{Deserialize, Serialize};
 
 /// Largest `.locusbrush` file read.
-pub const MAX_BRUSH_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_BRUSH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most brushes in one file, and in a user's library (as in a document).
 pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
 /// The newest file version read and the one written.

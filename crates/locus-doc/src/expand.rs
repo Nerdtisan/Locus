@@ -19,7 +19,7 @@ use crate::recipe::MAX_INSTANCE_ENTITIES;
 use crate::strokes::DocStroke;
 use crate::style::{DEFAULT_WIDTH, Style};
 use locus_region::Seg;
-use locus_stroke::{Chain, Limits, LineStyle, OutPiece, dashes, layer_strokes, outline};
+use locus_stroke::{Chain, Limits, LineStyle, OutPiece, art_parts, dashes, layer_strokes, outline};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -122,7 +122,28 @@ pub(crate) fn plan(
         // extra stroke in its own colour and pen.
         let mut per_stroke: Vec<StrokeOut> = Vec::new();
         for chain in paths {
-            let strokes = layer_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
+            let mut strokes =
+                layer_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
+            // An artwork brush (#431) is one output per colour it paints.
+            let colours = style.line.artwork_colours();
+            if colours.iter().any(Option::is_some) {
+                let n = colours.len();
+                let own = strokes.remove(0);
+                for s in &mut strokes {
+                    s.index += n - 1;
+                }
+                let split = colours
+                    .iter()
+                    .enumerate()
+                    .map(|(index, c)| locus_stroke::LayerStroke {
+                        index,
+                        colour: *c,
+                        line: own.line.artwork_only(*c),
+                        ..own.clone()
+                    })
+                    .collect::<Vec<_>>();
+                strokes.splice(0..0, split);
+            }
             for ls in strokes {
                 let mut out = Vec::new();
                 for c in &ls.chains {
@@ -135,20 +156,30 @@ pub(crate) fn plan(
                                 emit_outline(l, &mut out);
                             }
                         }
+                        // An artwork brush's pen paths are its stroked
+                        // shapes and its filled shapes' outlines (#431).
+                        ExpandMode::Centrelines if ls.line.draws_artwork() => {
+                            let parts = art_parts(c, &ls.line, tol, &limits)
+                                .unwrap_or(Ok(Vec::new()))
+                                .map_err(err)?;
+                            for p in parts {
+                                for path in &p.paths {
+                                    emit(&edges_of(&path.segs), path.closed, &mut out);
+                                }
+                                if p.width.is_none() {
+                                    for l in &p.area.loops {
+                                        emit(&l.edges, true, &mut out);
+                                    }
+                                }
+                            }
+                        }
                         ExpandMode::Centrelines => {
                             let runs = match &ls.line.dash {
                                 Some(d) => dashes(c, d, &limits).map_err(err)?,
                                 None => vec![c.clone()],
                             };
                             for run in runs {
-                                let edges: Vec<locus_region::Edge> = run
-                                    .segs
-                                    .iter()
-                                    // A dot has no length to draw as a curve.
-                                    .filter(|s| s.length() > locus_region::SNAP)
-                                    .map(|s| locus_region::Edge { seg: *s, source: 0 })
-                                    .collect();
-                                emit(&edges, run.closed, &mut out);
+                                emit(&edges_of(&run.segs), run.closed, &mut out);
                             }
                         }
                     }
@@ -189,41 +220,31 @@ pub(crate) fn plan(
     Ok((result, sources))
 }
 
-/// The parts of a stroke that are picked: all of it, or each run of picked
-/// curves, which is then a path of its own.
+/// Pieces to emit: a dot has no length to draw as a curve.
+fn edges_of(segs: &[Seg]) -> Vec<locus_region::Edge> {
+    segs.iter()
+        .filter(|s| s.length() > locus_region::SNAP)
+        .map(|s| locus_region::Edge { seg: *s, source: 0 })
+        .collect()
+}
+
+/// The parts of a stroke that are picked, as paths.
 fn picked_runs(s: &DocStroke, picked: &BTreeMap<EntityId, Vec<Seg>>) -> Vec<Chain> {
-    let mut curves = s.curves.clone();
-    let mut closed = s.closed;
-    if let Some(gap) = curves.iter().position(|(id, _)| !picked.contains_key(id)) {
-        // A loop with a gap runs from the gap round.
-        if closed {
-            curves.rotate_left(gap);
-        }
-        closed = false;
-    }
-    let mut out: Vec<Chain> = Vec::new();
-    let mut open = false;
-    for (id, back) in curves {
-        let Some(segs) = picked.get(&id) else {
-            open = false;
-            continue;
-        };
-        if !open {
-            out.push(Chain {
-                segs: Vec::new(),
-                closed,
-            });
-            open = true;
-        }
-        if let Some(c) = out.last_mut() {
-            if back {
-                c.segs.extend(segs.iter().rev().map(Seg::reversed));
-            } else {
-                c.segs.extend_from_slice(segs);
+    s.runs(&|id| picked.contains_key(&id))
+        .into_iter()
+        .map(|(run, closed)| {
+            let mut segs: Vec<Seg> = Vec::new();
+            for (id, back) in run {
+                let Some(p) = picked.get(&id) else { continue };
+                if back {
+                    segs.extend(p.iter().rev().map(Seg::reversed));
+                } else {
+                    segs.extend_from_slice(p);
+                }
             }
-        }
-    }
-    out
+            Chain { segs, closed }
+        })
+        .collect()
 }
 
 /// One closed outline loop as entities: lines and arcs as [`emit`] writes

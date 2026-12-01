@@ -13,6 +13,7 @@
 //! [`Brush::validate`] bounds every number, and nothing here panics.
 
 use crate::StrokeError;
+use crate::art::{Artwork, MAX_ART_SIZE};
 use crate::profile::SplitMix64;
 use locus_geom::Vec2;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,26 @@ pub enum Variation {
     Pressure { amount: f64 },
 }
 
+/// How an art brush fits its artwork to a path (#431).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArtFit {
+    /// Stretched to the path's length, at its own height.
+    #[default]
+    Stretch,
+    /// Scaled to the path's length, height and all.
+    Proportional,
+}
+
+/// What colour artwork is painted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArtColour {
+    /// Its own colours.
+    #[default]
+    Keep,
+    /// The object's stroke colour.
+    Tint,
+}
+
 /// What a brush draws.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BrushKind {
@@ -54,6 +75,20 @@ pub enum BrushKind {
         size: f64,
         #[serde(default, skip_serializing_if = "is_fixed")]
         variation: Variation,
+    },
+    /// One artwork stretched along the path (#431).
+    Art {
+        art: Artwork,
+        #[serde(default)]
+        fit: ArtFit,
+        /// Lengths at the artwork's start and end that Stretch keeps at the
+        /// artwork's own scale, mm of artwork.
+        #[serde(default)]
+        start_len: f64,
+        #[serde(default)]
+        end_len: f64,
+        #[serde(default)]
+        colour: ArtColour,
     },
 }
 
@@ -112,6 +147,19 @@ impl Brush {
                         if !(amount.is_finite() && (0.0..=1.0).contains(amount)) {
                             return bad("size variation", *amount);
                         }
+                    }
+                }
+            }
+            BrushKind::Art {
+                art,
+                start_len,
+                end_len,
+                ..
+            } => {
+                art.validate()?;
+                for v in [start_len, end_len] {
+                    if !(v.is_finite() && (0.0..=MAX_ART_SIZE).contains(v)) {
+                        return bad("protected length", *v);
                     }
                 }
             }
@@ -201,7 +249,10 @@ impl BrushUse {
             roundness,
             size,
             variation,
-        } = b.kind;
+        } = b.kind
+        else {
+            return None;
+        };
         let k = match variation {
             // Never down to nothing: at least a twentieth of the size.
             Variation::Random { amount } => {

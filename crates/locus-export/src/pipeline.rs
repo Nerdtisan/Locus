@@ -363,6 +363,30 @@ impl ExportLayer {
         )
     }
 
+    /// `path` once per colour its artwork brush paints (#431), each with the
+    /// artwork of that colour; as it is when there is only the stroke's.
+    fn art_colour_paths(&self, path: ExportPath) -> Vec<ExportPath> {
+        let paint = self.paint(&path);
+        let colours = paint.line.artwork_colours();
+        if colours.iter().all(Option::is_none) {
+            return vec![path];
+        }
+        colours
+            .into_iter()
+            .map(|c| ExportPath {
+                paint: Some(Paint {
+                    stroke: c.unwrap_or(paint.stroke),
+                    line: LineStyle {
+                        extra: Vec::new(),
+                        ..paint.line.artwork_only(c)
+                    },
+                    ..paint.clone()
+                }),
+                ..path.clone()
+            })
+            .collect()
+    }
+
     /// The extra strokes of `path` (#429) as paths of their own, each at its
     /// offset with its own width, colour, pen, dash and cap; the object's
     /// own stroke is `path` itself. Empty without extras, or when they can't
@@ -689,6 +713,23 @@ impl ExportModel {
             let mut out = Vec::new();
             for p in std::mem::take(&mut l.paths) {
                 let line = l.paint(&p).line;
+                // A lines-only writer draws an artwork brush's outlines
+                // (#431): the path alone would say nothing of it.
+                if !corners_only
+                    && line.draws_artwork()
+                    && let Some(outlines) = l.outline(&p)
+                {
+                    let paint = Paint {
+                        width: 0.0,
+                        line: LineStyle::default(),
+                        ..l.paint(&p)
+                    };
+                    out.extend(outlines.into_iter().map(|o| ExportPath {
+                        paint: Some(paint.clone()),
+                        ..o
+                    }));
+                    continue;
+                }
                 // A visual writer draws a profiled stroke's dashes in its
                 // outline (#426): each dash takes its part of the profile.
                 let split = line
@@ -745,7 +786,7 @@ impl ExportModel {
                 } else {
                     Vec::new()
                 };
-                out.push(p);
+                out.extend(l.art_colour_paths(p));
                 out.extend(extra);
             }
             l.paths = out;

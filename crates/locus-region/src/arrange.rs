@@ -69,6 +69,8 @@ pub(crate) struct Arrangement {
 struct Pool {
     pts: Vec<Vec2>,
     grid: FxMap<(i64, i64), Vec<usize>>,
+    /// The vertex each is one with ([`Pool::join`]).
+    root: Vec<usize>,
 }
 
 impl Pool {
@@ -89,15 +91,71 @@ impl Pool {
                 if let Some(ids) = self.grid.get(&(kx + dx, ky + dy))
                     && let Some(&i) = ids.iter().find(|&&i| self.pts[i].distance(q) <= SNAP)
                 {
-                    return i;
+                    return self.find(i);
                 }
             }
         }
         self.pts.push(q);
         let i = self.pts.len() - 1;
+        self.root.push(i);
         self.grid.entry((kx, ky)).or_default().push(i);
         i
     }
+
+    fn find(&self, mut i: usize) -> usize {
+        while self.root[i] != i {
+            i = self.root[i];
+        }
+        i
+    }
+
+    /// Makes two points one vertex.
+    fn join(&mut self, p: Vec2, q: Vec2) {
+        let (a, b) = (self.get(p), self.get(q));
+        self.root[a.max(b)] = a.min(b);
+    }
+}
+
+/// The edges long enough to arrange, and the two ends of each one dropped.
+/// Pieces up to SNAP long are dropped, but their ends stay one vertex: two
+/// of them in a row would otherwise leave a gap of two SNAPs, which opens
+/// the loop, and it is lost (#431). A run of them that is longer together is
+/// one line.
+fn arrangeable(input: &[Edge]) -> (Vec<Edge>, Vec<(Vec2, Vec2)>) {
+    let mut out: Vec<Edge> = Vec::with_capacity(input.len());
+    let mut dropped = Vec::new();
+    let mut run: Option<Edge> = None;
+    let ends = |e: &Edge| (e.seg.start(), e.seg.end());
+    for e in input.iter().filter(|e| finite(&e.seg)) {
+        let short = e.seg.length() <= SNAP;
+        // Does it go on from the run?
+        let (joined, from) = match &run {
+            Some(r) if r.seg.end().distance(e.seg.start()) <= SNAP => (true, r.seg.start()),
+            _ => (false, e.seg.start()),
+        };
+        if !(short && joined) {
+            dropped.extend(run.take().as_ref().map(ends));
+        }
+        if !short {
+            out.push(*e);
+            continue;
+        }
+        let line = Edge {
+            seg: Seg::Line {
+                a: from,
+                b: e.seg.end(),
+            },
+            source: e.source,
+        };
+        if line.seg.length() > SNAP {
+            out.push(line);
+            run = None;
+        } else {
+            run = Some(line);
+        }
+    }
+    dropped.extend(run.as_ref().map(ends));
+    (out, dropped)
 }
 
 fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
@@ -181,9 +239,9 @@ fn crossings(s: &Seg, o: &Seg) -> Vec<Vec2> {
 /// (lowest index) is kept with its source.
 pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     // Arcs longer than a half turn are halved so no piece wraps on itself.
+    let (input, dropped) = arrangeable(input);
     let pieces: Vec<Edge> = input
         .iter()
-        .filter(|e| finite(&e.seg) && e.seg.length() > SNAP)
         .flat_map(|e| match e.seg {
             Seg::Arc { sweep, .. } if sweep.abs() > PI => {
                 vec![
@@ -259,7 +317,11 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     let mut pool = Pool {
         pts: Vec::new(),
         grid: FxMap::default(),
+        root: Vec::new(),
     };
+    for (p, q) in dropped {
+        pool.join(p, q);
+    }
     let mut edges: Vec<GEdge> = Vec::new();
     let mut by_ends: FxMap<(usize, usize), Vec<usize>> = FxMap::default();
     for (e, cs) in pieces.iter().zip(&cuts) {

@@ -72,6 +72,16 @@ impl AppState {
             .collect()
     }
 
+    /// The selected lines, arcs, circles and Béziers that aren't
+    /// construction: what a brush can be made from (#431).
+    pub(crate) fn brush_sources(&self) -> Vec<EntityId> {
+        let doc = self.doc.sketcher.document();
+        self.selected_stroked_curves()
+            .into_iter()
+            .filter(|id| doc.entity(*id).is_some_and(|e| !e.construction))
+            .collect()
+    }
+
     /// What Expand to geometry expands: the selected stroked curves, each
     /// with the rest of its stroke when a width profile runs along the whole
     /// chain (a part of it would expand to another shape than is drawn,

@@ -23,9 +23,12 @@
 // Tests may unwrap; library code may not (CLAUDE.md, Code Style).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+mod art;
 mod brush;
+mod brushed;
 mod chain;
 mod dash;
+mod fill;
 mod measure;
 mod multi;
 mod nib;
@@ -33,10 +36,12 @@ mod profile;
 mod style;
 mod vary;
 
+pub use art::{ArtPart, ArtSeg, ArtShape, Artwork, MAX_ART_PIECES, MAX_ART_SIZE, MIN_ART_LENGTH};
 pub use brush::{
-    Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE, MIN_BRUSH_SCALE,
-    MIN_NIB_SIZE, Nib, Variation,
+    ArtColour, ArtFit, Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE,
+    MIN_BRUSH_SCALE, MIN_NIB_SIZE, Nib, Variation,
 };
+pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
 pub use dash::{CORNER_TURN, Dash, DashAlign, MAX_DASH_LEN, MAX_DASH_PAIRS, dashes, sub_chain};
 pub use measure::PathMap;
@@ -349,6 +354,12 @@ pub fn expand(
     if let Some(n) = style.nib() {
         return Ok(nib::clean(chain, &n, EXPORT_TOL, limits)?.area);
     }
+    // Artwork on the path (#431).
+    if let Some(r) = brushed::with(chain, style, |rail, p| {
+        art::clean(rail, p, EXPORT_TOL, limits)
+    }) {
+        return Ok(r?.area);
+    }
     // A width profile (#426): the cleaned variable-width outline, centred.
     if let Some(prof) = style.varying() {
         let mut areas = Vec::new();
@@ -453,6 +464,9 @@ pub fn outline(
     if let Some(n) = style.nib() {
         return Ok(vary::map_back(&nib::clean(chain, &n, tol, limits)?, tol));
     }
+    if let Some(r) = brushed::with(chain, style, |rail, p| art::outline(rail, p, tol, limits)) {
+        return r;
+    }
     let Some(prof) = style.varying() else {
         return Ok(Outline::from_area(&expand(chain, width, style, limits)?));
     };
@@ -484,6 +498,9 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
     }
     if let Some(n) = style.nib() {
         return nib::bounds(chain, &n);
+    }
+    if let Some(b) = brushed::with(chain, style, art::bounds) {
+        return b;
     }
     let w = if width.is_finite() {
         width.max(0.0)
@@ -576,6 +593,11 @@ pub fn mesh(
     if let Some(n) = style.nib() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
         return nib::mesh(chain, &n, tol, limits, out);
+    }
+    if style.draws_artwork() {
+        let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
+        return brushed::with(chain, style, |rail, p| art::mesh(rail, p, tol, limits, out))
+            .unwrap_or(Ok(()));
     }
     if let Some(prof) = style.varying() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };

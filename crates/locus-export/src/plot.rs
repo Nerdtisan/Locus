@@ -10,13 +10,11 @@
 //! and it is only drawn where the outline alone leaves paper showing.
 
 use crate::ops::scan_even_odd;
-use crate::pipeline::{
-    ExportLayer, ExportModel, ExportPath, Paint, chain_path, outline_paths, path_chain,
-};
+use crate::pipeline::{ExportLayer, ExportModel, ExportPath, Paint, chain_path, path_chain};
 use locus_doc::{EntityId, LayerId, Operation, PlotFill};
 use locus_geom::Vec2;
 use locus_region::{Area, Edge, Join, Loop};
-use locus_stroke::{Chain, Limits, LineStyle, PathMap, dashes, sub_chain};
+use locus_stroke::{Chain, Limits, LineStyle, PathMap, art_parts, dashes, sub_chain};
 
 /// Most hatch lines in one job (SPEC §6.2.1): past it, strokes are plotted
 /// as outlines only, with a warning.
@@ -88,86 +86,143 @@ struct Plotted {
 }
 
 /// `path` as a pen draws it: outline, hatch, and the path itself where the
-/// stroke is no wider than the pen.
+/// stroke is no wider than the pen. Artwork (#431) is drawn shape by shape:
+/// its strokes as strokes, its filled shapes as outline and hatch.
 fn stroke(path: &ExportPath, paint: &Paint, pen: f64, fill: bool) -> Option<Plotted> {
     let entity = path.segs.first()?.entity;
-    let ink = |hatch| Paint {
-        width: pen,
-        line: LineStyle::default(),
-        hatch,
-        ..paint.clone()
+    let job = Job {
+        entity,
+        pen,
+        fill,
+        paint,
     };
-    let area = Area {
-        loops: outline_paths(path, paint.width, &paint.line)?
-            .iter()
-            .map(|o| Loop {
-                edges: path_chain(o)
-                    .segs
-                    .into_iter()
-                    .map(|seg| Edge {
-                        seg,
-                        source: entity.get(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-    };
-    let inset = locus_region::offset(&area, -pen / 2.0, Join::Round);
-    let mut lines: Vec<ExportPath> = inset
-        .loops
-        .iter()
-        .filter_map(|l| {
-            let c = Chain {
-                segs: l.edges.iter().map(|e| e.seg).collect(),
-                closed: true,
-            };
-            chain_path(&c, entity, ink(false))
-        })
-        .collect();
-    let mut hatch = Some(Vec::new());
-    if fill {
-        // Where the outline's pen doesn't reach, and half a pen round it.
-        let gap = locus_region::offset(&area, -pen, Join::Round);
-        if !gap.loops.is_empty() {
-            let gap = locus_region::offset(&gap, pen / 2.0, Join::Round);
-            let edges = gap.edges().count() as f64;
-            let rows = gap
+    let chain = path_chain(path);
+    let limits = Limits::default();
+    if let Some(parts) = art_parts(&chain, &paint.line, locus_geom::EXPORT_TOL, &limits) {
+        let mut all = Plotted {
+            lines: Vec::new(),
+            hatch: Some(Vec::new()),
+        };
+        for p in parts.ok()? {
+            if p.width.is_some_and(|w| w <= pen) {
+                all.lines.extend(
+                    p.paths
+                        .iter()
+                        .filter_map(|c| chain_path(c, entity, job.ink(false))),
+                );
+                continue;
+            }
+            // A shape thinner than the pen in places is traced there.
+            let edge: Vec<Chain> = p
+                .area
                 .loops
                 .iter()
-                .filter_map(Loop::bbox)
-                .reduce(locus_geom::Aabb::union)
-                .map_or(0.0, |b| b.min.distance(b.max) / pen);
-            hatch = (rows <= MAX_PLOT_LINES as f64 && rows * edges <= MAX_WORK).then(|| {
-                let mut h = scan_even_odd(gap, pen, ANGLE);
-                for p in &mut h {
-                    p.paint = Some(ink(true));
+                .map(|l| Chain {
+                    segs: l.edges.iter().map(|e| e.seg).collect(),
+                    closed: true,
+                })
+                .collect();
+            let one = job.area(&p.area, Some(edge))?;
+            all.lines.extend(one.lines);
+            all.hatch = match (all.hatch, one.hatch) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
                 }
-                h
-            });
+                _ => None,
+            };
         }
+        return Some(all);
     }
+    let area = locus_stroke::expand(&chain, paint.width, &paint.line, &limits).ok()?;
     // A plain stroke wider than the pen has no thin part.
-    if paint.line.shaped() {
-        let inked = locus_region::offset(&inset, pen / 2.0, Join::Round);
-        lines.extend(
-            thin_parts(path, &paint.line, &inked, pen)?
-                .iter()
-                .filter_map(|c| chain_path(c, entity, ink(false))),
-        );
-    }
-    Some(Plotted { lines, hatch })
+    let thin = if paint.line.shaped() {
+        Some(match &paint.line.dash {
+            Some(d) => dashes(&chain, d, &limits).ok()?,
+            None => vec![chain],
+        })
+    } else {
+        None
+    };
+    job.area(&area, thin)
 }
 
-/// The parts of the stroke's path the outline's pen leaves bare.
-fn thin_parts(path: &ExportPath, line: &LineStyle, inked: &Area, pen: f64) -> Option<Vec<Chain>> {
-    let whole = path_chain(path);
-    let runs = match &line.dash {
-        Some(d) => dashes(&whole, d, &Limits::default()).ok()?,
-        None => vec![whole],
-    };
+/// What is drawn, and with which pen.
+struct Job<'a> {
+    entity: EntityId,
+    pen: f64,
+    fill: bool,
+    paint: &'a Paint,
+}
+
+impl Job<'_> {
+    fn ink(&self, hatch: bool) -> Paint {
+        Paint {
+            width: self.pen,
+            line: LineStyle::default(),
+            hatch,
+            ..self.paint.clone()
+        }
+    }
+
+    /// `area` as outline and hatch, with `thin` drawn where they leave it
+    /// bare.
+    fn area(&self, area: &Area, thin: Option<Vec<Chain>>) -> Option<Plotted> {
+        let pen = self.pen;
+        let inset = locus_region::offset(area, -pen / 2.0, Join::Round);
+        let mut lines: Vec<ExportPath> = inset
+            .loops
+            .iter()
+            .filter_map(|l| {
+                let c = Chain {
+                    segs: l.edges.iter().map(|e| e.seg).collect(),
+                    closed: true,
+                };
+                chain_path(&c, self.entity, self.ink(false))
+            })
+            .collect();
+        let mut hatch = Some(Vec::new());
+        if self.fill {
+            // Where the outline's pen doesn't reach, and half a pen round it.
+            let gap = locus_region::offset(area, -pen, Join::Round);
+            if !gap.loops.is_empty() {
+                let mut gap = locus_region::offset(&gap, pen / 2.0, Join::Round);
+                for e in gap.loops.iter_mut().flat_map(|l| &mut l.edges) {
+                    e.source = self.entity.get();
+                }
+                let edges = gap.edges().count() as f64;
+                let rows = gap
+                    .loops
+                    .iter()
+                    .filter_map(Loop::bbox)
+                    .reduce(locus_geom::Aabb::union)
+                    .map_or(0.0, |b| b.min.distance(b.max) / pen);
+                hatch = (rows <= MAX_PLOT_LINES as f64 && rows * edges <= MAX_WORK).then(|| {
+                    let mut h = scan_even_odd(gap, pen, ANGLE);
+                    for p in &mut h {
+                        p.paint = Some(self.ink(true));
+                    }
+                    h
+                });
+            }
+        }
+        if let Some(runs) = thin {
+            let inked = locus_region::offset(&inset, pen / 2.0, Join::Round);
+            lines.extend(
+                thin_parts(runs, &inked, pen)
+                    .iter()
+                    .filter_map(|c| chain_path(c, self.entity, self.ink(false))),
+            );
+        }
+        Some(Plotted { lines, hatch })
+    }
+}
+
+/// The parts of `runs` the outline's pen leaves bare.
+fn thin_parts(runs: Vec<Chain>, inked: &Area, pen: f64) -> Vec<Chain> {
     let edges: Vec<&Edge> = inked.edges().collect();
     if edges.is_empty() {
-        return Some(runs);
+        return runs;
     }
     let slack = pen * 0.02;
     let bare = |q: Vec2| {
@@ -211,7 +266,7 @@ fn thin_parts(path: &ExportPath, line: &LineStyle, inked: &Area, pen: f64) -> Op
             None => {}
         }
     }
-    Some(out)
+    out
 }
 
 #[cfg(test)]
