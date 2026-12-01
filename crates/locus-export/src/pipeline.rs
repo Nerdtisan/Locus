@@ -722,7 +722,7 @@ impl ExportModel {
     fn split(&self, corners_only: bool, hatch: bool) -> ExportModel {
         let mut m = self.with_extra_strokes();
         if hatch {
-            m.hatch_fills();
+            m.hatch_fills(true);
         }
         for l in &mut m.layers {
             if !l.uses_object_style() {
@@ -765,9 +765,15 @@ impl ExportModel {
     }
 
     /// Draw every hatched gradient's lines (#436) as paths of its layer,
-    /// before the layer's own, in place of the fill.
-    pub fn hatch_fills(&mut self) {
-        for f in &mut self.fills {
+    /// before the layer's own, in place of the fill: every one, or only those
+    /// set to lines in every format (#599).
+    pub fn hatch_fills(&mut self, all: bool) {
+        let mut lined = std::collections::BTreeSet::new();
+        for (i, f) in self.fills.iter_mut().enumerate() {
+            let always = f.gradient.as_ref().is_some_and(|(g, _)| g.hatch_always);
+            if f.hatch.is_empty() || !(all || always) {
+                continue;
+            }
             let Some(l) = self.layers.iter_mut().find(|l| l.id == f.layer) else {
                 continue;
             };
@@ -780,12 +786,15 @@ impl ExportModel {
                     ..l.paint(p)
                 });
             }
-            f.gradient = f.gradient.take().filter(|_| lines.is_empty());
-            f.opacity = if lines.is_empty() { f.opacity } else { 0.0 };
+            lined.insert(i);
             lines.append(&mut l.paths);
             l.paths = lines;
         }
-        self.fills.retain(|f| f.opacity > 0.0);
+        let mut i = 0;
+        self.fills.retain(|_| {
+            i += 1;
+            !lined.contains(&(i - 1))
+        });
     }
 
     /// This model with every Draw-layer path's extra strokes (#429) added as
