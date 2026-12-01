@@ -609,9 +609,15 @@ impl<'l> Pen<'l> {
                 let Some(on) = rail.chain.segs.get(p) else {
                     continue;
                 };
+                // Only a mitre runs past its piece: artwork that folds back
+                // over a joint between two samples stops at it.
+                let past = (
+                    mitred && rail.cum.get(p).is_some_and(|c| *c <= s0 + GAP),
+                    mitred && rail.cum.get(p + 1).is_some_and(|c| *c >= s1 - GAP),
+                );
                 let image = |t: f64| {
                     let (s, y) = local(seg.at(t));
-                    on_piece(rail, on, p, s, y)
+                    on_piece(rail, on, p, s, y, past)
                 };
                 let (qa, qb) = (local(seg.at(ta)), local(seg.at(tb)));
                 first.get_or_insert((p, Vec2::new(qa.0, qa.1)));
@@ -622,7 +628,7 @@ impl<'l> Pen<'l> {
                 let level = (qa.1 - qb.1).abs() <= 1e-12;
                 let across = (seg.at(ta).x - seg.at(tb).x).abs() <= 1e-12;
                 let straight = matches!(seg, ArtSeg::Line { .. }) && (!mitred || level || across);
-                match straight.then(|| exact(rail, on, p, qa, qb)).flatten() {
+                match straight.then(|| exact(rail, on, p, qa, qb, past)).flatten() {
                     Some(Some(e)) => self.seg(e, &mut out)?,
                     Some(None) => {}
                     None => {
@@ -690,14 +696,17 @@ impl<'l> Pen<'l> {
     }
 }
 
-/// The image of height `y` at length `s`, which is on piece `p`.
-fn on_piece(rail: &Rail<'_>, seg: &Seg, p: usize, s: f64, y: f64) -> Vec2 {
+/// The image of height `y` at length `s`, which is on piece `p`, or straight
+/// on past its start or end where `past` says so (a mitre).
+fn on_piece(rail: &Rail<'_>, seg: &Seg, p: usize, s: f64, y: f64, past: (bool, bool)) -> Vec2 {
     let t = rail.param(p, s);
     let (Some(a), Some(b)) = (rail.cum.get(p), rail.cum.get(p + 1)) else {
         return seg.at(t);
     };
-    // Past the piece's ends (a mitre): straight on.
-    let on = s - s.clamp(*a, b.max(*a));
+    let mut on = s - s.clamp(*a, b.max(*a));
+    if (on < 0.0 && !past.0) || (on > 0.0 && !past.1) {
+        on = 0.0;
+    }
     seg.at(t) + seg.tangent(t) * on + seg.tangent(t).perp() * inner(seg, y)
 }
 
@@ -719,8 +728,9 @@ fn exact(
     p: usize,
     qa: (f64, f64),
     qb: (f64, f64),
+    past: (bool, bool),
 ) -> Option<Option<Seg>> {
-    let image = |q: (f64, f64)| on_piece(rail, on, p, q.0, q.1);
+    let image = |q: (f64, f64)| on_piece(rail, on, p, q.0, q.1, past);
     let straight = || {
         let (a, b) = (image(qa), image(qb));
         Some((a.distance(b) > GAP).then_some(Seg::Line { a, b }))
