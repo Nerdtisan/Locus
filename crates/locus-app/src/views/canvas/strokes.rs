@@ -520,14 +520,16 @@ mod tests {
         let alone = rect_tris(true);
         assert!(!chained.is_empty() && !alone.is_empty());
         assert_ne!(chained, alone);
-        // Four sides each taper to nothing at both ends; one closed chain
-        // tapers once over its whole length, so it covers more area.
-        let area = |tris: &[[Vec2; 3]]| {
-            tris.iter()
-                .map(|t| ((t[1] - t[0]).cross(t[2] - t[0]) / 2.0).abs())
-                .sum::<f64>()
+        // Four sides each taper to nothing at every corner; one closed chain
+        // is at its widest half way round.
+        let covers = |tris: &[[Vec2; 3]]| {
+            let p = Vec2::new(10.3, 10.3);
+            tris.iter().any(|t| {
+                let s = [0, 1, 2].map(|k| (t[(k + 1) % 3] - t[k]).cross(p - t[k]));
+                s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+            })
         };
-        assert!(area(&alone) < area(&chained));
+        assert!(covers(&chained) && !covers(&alone));
     }
 
     /// One curve of a junction: its ends, and what runs between them.
