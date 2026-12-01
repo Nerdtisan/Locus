@@ -1063,7 +1063,7 @@ pub static BUILTIN: &[Action] = &[
         "Stroke width",
         Group::Inspect,
         &["pen width", "kerf"],
-        "Draw the pen width of Draw layers and the kerf of Cut layers at true scale, so the edges a dimension can measure to are visible",
+        "Draw the pen width of Draw layers and the kerf of Cut layers at true scale in each object's own colour and opacity, so the edges a dimension can measure to are visible",
         &[],
         KeyScope::Global,
         Op::Toggle(Flag::StrokeWidth),
