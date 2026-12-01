@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The strokes a document's curves make (SPEC §4, #579): which curves run on
+//! into each other, by the one rule of [`locus_stroke::walk`].
+//!
+//! Curves of one layer and one style, the width profile aside, share
+//! junctions. Two that meet alone are one stroke when their profiles match
+//! too and neither strokes alone (#527, **This curve**). Leaving the profile
+//! out of the junction means putting a profile on a branch never changes
+//! how its neighbours run.
+
+use crate::document::Document;
+use crate::entity::{Entity, Geom};
+use crate::ids::{EntityId, LayerId};
+use crate::style::Style;
+use locus_geom::Vec2;
+use locus_stroke::{LineStyle, WidthProfile, walk};
+
+/// One stroke: its curves in travel order, each with whether it is
+/// travelled backwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocStroke {
+    pub layer: LayerId,
+    /// The curves' style as drawn ([`Document::drawn_style`]).
+    pub style: Style,
+    pub curves: Vec<(EntityId, bool)>,
+    pub closed: bool,
+}
+
+/// `style` without its width profile, and the profile that strokes: what
+/// decides whether curves share junctions, and whether two join.
+#[must_use]
+pub fn split_profile(style: &Style) -> (Style, Option<WidthProfile>) {
+    let profile = style.line.varying().cloned();
+    let base = Style {
+        line: LineStyle {
+            profile: None,
+            ..style.line.clone()
+        },
+        ..style.clone()
+    };
+    (base, profile)
+}
+
+/// Do two curves of one base style, meeting alone, make one stroke?
+#[must_use]
+pub fn profiles_join(a: Option<&WidthProfile>, b: Option<&WidthProfile>) -> bool {
+    a == b && !a.is_some_and(|p| p.alone)
+}
+
+struct Curve {
+    id: EntityId,
+    profile: Option<WidthProfile>,
+    style: Style,
+    ends: Option<(Vec2, Vec2)>,
+}
+
+/// A curve's ends in its own direction; the inner `None` is closed on
+/// itself. The outer `None` isn't a curve that strokes.
+fn ends(doc: &Document, id: EntityId, e: &Entity) -> Option<Option<(Vec2, Vec2)>> {
+    if e.construction {
+        return None;
+    }
+    let (a, b) = match e.geom {
+        Geom::Point { .. } | Geom::Text { .. } => return None,
+        Geom::Circle { .. } => return doc.circle(id).map(|_| None),
+        Geom::Line { .. } => doc.line(id).map(|l| (l.a, l.b))?,
+        Geom::Arc { start, end, .. } | Geom::Bezier { start, end, .. } => {
+            (doc.point_pos(start)?, doc.point_pos(end)?)
+        }
+    };
+    Some((a.distance(b) > locus_region::SNAP).then_some((a, b)))
+}
+
+/// Curves sharing junctions, in first-seen order.
+fn groups(doc: &Document) -> Vec<(LayerId, Style, Vec<Curve>)> {
+    let mut out: Vec<(LayerId, Style, Vec<Curve>)> = Vec::new();
+    for (id, e) in doc.entities().iter() {
+        let Some(ends) = ends(doc, id, e) else {
+            continue;
+        };
+        let style = doc.drawn_style(e);
+        let (base, profile) = split_profile(&style);
+        let c = Curve {
+            id,
+            profile,
+            style,
+            ends,
+        };
+        match out.iter_mut().find(|(l, s, _)| *l == e.layer && *s == base) {
+            Some((_, _, v)) => v.push(c),
+            None => out.push((e.layer, base, vec![c])),
+        }
+    }
+    out
+}
+
+impl Document {
+    /// Every stroke of the document's curves, text and construction aside.
+    #[must_use]
+    pub fn strokes(&self) -> Vec<DocStroke> {
+        let mut out = Vec::new();
+        for (layer, _, curves) in groups(self) {
+            let e: Vec<_> = curves.iter().map(|c| c.ends).collect();
+            let joins = |i: usize, j: usize| {
+                profiles_join(curves[i].profile.as_ref(), curves[j].profile.as_ref())
+            };
+            for w in walk(&e, joins) {
+                let Some(first) = w.items.first().map(|(i, _)| &curves[*i]) else {
+                    continue;
+                };
+                out.push(DocStroke {
+                    layer,
+                    style: first.style.clone(),
+                    curves: w.items.iter().map(|&(i, b)| (curves[i].id, b)).collect(),
+                    closed: w.closed,
+                });
+            }
+        }
+        out
+    }
+
+    /// The stroke `id` is part of; `None` when it doesn't stroke.
+    #[must_use]
+    pub fn stroke_of(&self, id: EntityId) -> Option<DocStroke> {
+        self.strokes()
+            .into_iter()
+            .find(|s| s.curves.iter().any(|(c, _)| *c == id))
+    }
+
+    /// The curves a **Whole chain** profile set on `id` runs along (#527):
+    /// its stroke if every curve had that profile. Empty when `id` doesn't
+    /// stroke.
+    #[must_use]
+    pub fn profile_chain(&self, id: EntityId) -> Vec<EntityId> {
+        let Some((_, _, curves)) = groups(self)
+            .into_iter()
+            .find(|(_, _, v)| v.iter().any(|c| c.id == id))
+        else {
+            return Vec::new();
+        };
+        let e: Vec<_> = curves.iter().map(|c| c.ends).collect();
+        walk(&e, |_, _| true)
+            .into_iter()
+            .map(|w| w.items.iter().map(|&(i, _)| curves[i].id).collect())
+            .find(|v: &Vec<EntityId>| v.contains(&id))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::command::{Command, Editor};
+    use locus_stroke::ProfilePreset;
+
+    fn tapered(alone: bool) -> Style {
+        let mut s = Style::default();
+        s.line.profile = Some(WidthProfile {
+            alone,
+            ..ProfilePreset::TaperEnd.profile(0)
+        });
+        s
+    }
+
+    /// Lines out of the origin, one per style.
+    fn star(styles: &[Style]) -> (Editor, Vec<EntityId>) {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom, style: Style| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let o = add(Geom::Point { pos: Vec2::ZERO }, Style::default());
+        let mut ids = Vec::new();
+        for (i, s) in styles.iter().enumerate() {
+            let pos = Vec2::new(10.0 * (i as f64 - 1.0), 10.0);
+            let end = add(Geom::Point { pos }, Style::default());
+            ids.push(add(Geom::Line { start: o, end }, s.clone()));
+        }
+        (ed, ids)
+    }
+
+    fn sizes(ed: &Editor) -> Vec<usize> {
+        ed.document()
+            .strokes()
+            .iter()
+            .map(|s| s.curves.len())
+            .collect()
+    }
+
+    #[test]
+    fn two_curves_join_and_three_end() {
+        let p = Style::default();
+        let (ed, ids) = star(&[p.clone(), p.clone()]);
+        assert_eq!(sizes(&ed), [2]);
+        assert_eq!(ed.document().profile_chain(ids[1]).len(), 2);
+        let (ed, ids) = star(&[p.clone(), p.clone(), p]);
+        assert_eq!(sizes(&ed), [1, 1, 1]);
+        assert_eq!(ed.document().profile_chain(ids[1]), [ids[1]]);
+    }
+
+    /// A profile on one branch leaves the others as they ran (#579).
+    #[test]
+    fn a_profile_on_a_branch_keeps_the_junction() {
+        let p = Style::default();
+        let (ed, _) = star(&[tapered(false), p.clone(), p]);
+        assert_eq!(sizes(&ed), [1, 1, 1]);
+    }
+
+    /// Another style's curve is no part of the stroke.
+    #[test]
+    fn another_style_is_no_junction() {
+        let p = Style::default();
+        let thick = Style {
+            width: 3.0,
+            ..Style::default()
+        };
+        let (ed, _) = star(&[p.clone(), thick, p]);
+        let mut n = sizes(&ed);
+        n.sort_unstable();
+        assert_eq!(n, [1, 2]);
+    }
+
+    #[test]
+    fn alone_curves_stroke_alone() {
+        let (ed, ids) = star(&[tapered(true), tapered(true)]);
+        assert_eq!(sizes(&ed), [1, 1]);
+        // Whole chain would run through both.
+        assert_eq!(ed.document().profile_chain(ids[0]).len(), 2);
+        let (ed, _) = star(&[tapered(false), tapered(false)]);
+        assert_eq!(sizes(&ed), [2]);
+    }
+}

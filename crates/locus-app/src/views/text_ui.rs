@@ -31,6 +31,8 @@ pub struct TextSettings {
     pub tracking: f64,
     /// Make regions of the letters (#538).
     pub regions: bool,
+    /// Cut the letters out of the regions behind them (#564).
+    pub cut_out: bool,
 }
 
 impl Default for TextSettings {
@@ -43,6 +45,7 @@ impl Default for TextSettings {
             line_spacing: 1.0,
             tracking: 0.0,
             regions: false,
+            cut_out: false,
         }
     }
 }
@@ -57,6 +60,7 @@ impl TextSettings {
             line_spacing: t.line_spacing,
             tracking: t.tracking,
             regions: t.create_regions,
+            cut_out: t.cut_out,
         }
     }
 
@@ -70,12 +74,13 @@ impl TextSettings {
             self.line_spacing,
             fonts,
         )?;
-        if self.tracking == 0.0 && !self.regions {
+        if self.tracking == 0.0 && !self.regions && !self.cut_out {
             Ok(t)
         } else {
             t.edited(fonts, |t| {
                 t.tracking = self.tracking;
                 t.create_regions = self.regions;
+                t.cut_out = self.cut_out;
             })
         }
     }
@@ -99,6 +104,7 @@ impl TextSettings {
             t.line_spacing = self.line_spacing;
             t.tracking = self.tracking;
             t.create_regions = self.regions;
+            t.cut_out = self.cut_out;
         })
     }
 }
@@ -479,7 +485,27 @@ fn regions_row(ui: &mut egui::Ui, s: &mut TextSettings, cat: &FontCatalog) -> bo
     if single {
         ui.weak("Single-line fonts have no closed outlines to make regions from.");
     }
-    r.changed()
+    let mut changed = r.changed();
+    // Over the shapes behind, or cut out of them (#564).
+    if s.regions && !single {
+        ui.horizontal(|ui| {
+            ui.label("Shapes behind");
+            let pick = crate::theme::segmented(
+                ui,
+                s.cut_out,
+                &[(false, "Separate"), (true, "Cut out")],
+            );
+            if let Some(v) = pick.filter(|v| *v != s.cut_out) {
+                s.cut_out = v;
+                changed = true;
+            }
+        })
+        .response
+        .on_hover_text(
+            "Separate: letters are painted over filled shapes. Cut out: filled shapes on this layer get letter-shaped holes.",
+        );
+    }
+    changed
 }
 
 /// Height of one row in the font list, points.

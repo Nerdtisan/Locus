@@ -285,7 +285,7 @@ impl AppState {
                 return false;
             }
         };
-        let cmd = Command::AddRecipe {
+        let add = Command::AddRecipe {
             kind: RecipeKind::Offset {
                 distance,
                 sharp: self.tools.corner.sharp,
@@ -293,6 +293,14 @@ impl AppState {
             },
             sources: draft.sources,
         };
+        let c = &self.tools.corner;
+        let cmd = crate::views::recipes::with_include(
+            self.doc.sketcher.document(),
+            add,
+            c.offset_fill,
+            c.offset_style,
+            false,
+        );
         let ok = self.apply_reporting(&cmd);
         if ok {
             // The new offset's arrow stays where the draft's was (#444).
@@ -541,6 +549,13 @@ impl AppState {
                                         "Offset every curve joined end to end with the picked one",
                                     )
                                     .changed();
+                        });
+                        row(ui, "Include", |ui| {
+                            crate::views::recipes::include_boxes(
+                                ui,
+                                &mut c.offset_fill,
+                                &mut c.offset_style,
+                            );
                         });
                         row(ui, "Distance", |ui| {
                             let out = egui::TextEdit::singleline(&mut c.text.offset)

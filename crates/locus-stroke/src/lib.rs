@@ -37,7 +37,7 @@ pub use brush::{
     Brush, BrushKind, BrushUse, MAX_BRUSH_NAME, MAX_BRUSH_SCALE, MAX_NIB_SIZE, MIN_BRUSH_SCALE,
     MIN_NIB_SIZE, Nib, Variation,
 };
-pub use chain::{Chain, chains};
+pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
 pub use dash::{CORNER_TURN, Dash, DashAlign, MAX_DASH_LEN, MAX_DASH_PAIRS, dashes};
 pub use measure::PathMap;
 pub use multi::{LayerStroke, MAX_STROKE_LAYERS, StrokeLayer, layer_strokes, offset_chain};

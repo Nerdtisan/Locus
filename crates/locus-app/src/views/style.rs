@@ -141,13 +141,8 @@ fn profile_targets(doc: &Document, ids: &[EntityId], patch: &StylePatch) -> Vec<
         .is_some_and(|p| !p.as_ref().is_some_and(|p| p.alone));
     if chained {
         for id in ids {
-            let Some(layer) = doc.entity(*id).map(|e| e.layer) else {
-                continue;
-            };
-            for m in crate::chain::chain(doc, *id) {
-                if doc.entity(m).is_some_and(|e| e.layer == layer) {
-                    push(m, &mut out);
-                }
+            for m in doc.profile_chain(*id) {
+                push(m, &mut out);
             }
         }
     }
@@ -237,6 +232,21 @@ impl AppState {
             .unwrap_or_default();
         let shown = Shared::of(&styles).with(&pending);
         let ask = super::brush_ui::row(ui, doc, &shown);
+        // The canvas draws plain lines until Stroke width is on, so a brush
+        // or a width shape seems to do nothing (owner test, #430).
+        let mut show = false;
+        let shaped = styles
+            .iter()
+            .any(|s| s.line.brush.is_some() || s.line.varying().is_some());
+        if shaped && !self.stroke_preview() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Shown as a thin line: Stroke width is off.");
+                show = ui
+                    .small_button("Show stroke width")
+                    .on_hover_text("Draw strokes at their true width (View ▸ Stroke width)")
+                    .clicked();
+            });
+        }
         let edit = fields(ui, shown, layer_colour);
         merge(&mut pending, &edit);
         if machine {
@@ -263,6 +273,9 @@ impl AppState {
             .on_hover_text("For the whole layer: cut the path itself, or the styled strokes (dashes perforate, extra strokes cut in parallel, wide strokes cut their outline)");
         }
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        if show {
+            self.set_stroke_preview(true);
+        }
         if let Some(ask) = ask {
             self.brush_ask(&ids, ask);
         }

@@ -627,6 +627,7 @@ Also:
 - **Engine (`locus_stroke::nib`):** the S2 model. Paths are lines and arcs, so nib flips, 90° cuts and side cusps (ρ(n) = R) are found exactly rather than sampled. Lines, flat nibs and round nibs have exact sides. The nib's copies sit at corners and ends whatever the cap and join, so those rows say "Set by the brush" too: the design (§3) kept caps and joins for calligraphic brushes, which can't be combined with the approved sweep.
 - **Export:** a *shaped* stroke (profile or nib) is written as its filled outline; Styled machine layers follow it. As for #426, DXF and HPGL on Draw layers keep the centreline, and outline + hatch for pen plotters is not built.
 - **`locus-region` fix (ADR 0008):** `circle_circle` judged a tangency by its first circle's radius, so a long side leaving a nib almost tangentially lost a crossing and the union dropped a loop.
+- **Defaults (owner test, 2026-12-01):** a new nib starts at twice the stroke's width, 2 mm at least. It was always 2 mm, so it made the owner's 3.57 mm stroke thinner. While Stroke width is off, the Style section says the shape isn't shown and offers to show it.
 - **Variation:** Fixed and Random (per object, from the use's seed). Pressure is stored but strokes as Fixed until paths carry pressure (#434).
 
 ### Built in #435 (2026-12-01)
@@ -636,6 +637,16 @@ Also:
 - **Links:** `Brush.uid` ties a document copy to its library twin. Bundled starters use 1–5, the user's start at 1000, 0 is unlinked. Applying a library brush reuses the document's copy when it has one.
 - **`.locusbrush`** (`locus_export::brushes`): `{ "locusbrush": 1, "brushes": [...] }`; size, version, count and every brush are checked, and the error names only the brush's position.
 - **Not built:** dragging a brush onto a path; brushes from selected artwork and the rope, chain, stitch, dots and leaves starters (they need #431–#433); Save as preset and the graph editor for width profiles (left from #426).
+
+### Built in #579 (2026-12-01)
+
+- **One rule for how strokes run** (`locus_stroke::walk`; `Document::strokes` for a document), used by the canvas, export and so Machine preview, Expand, the Width tool and **Whole chain**:
+  - Curves of one layer and one style, the width profile aside, share junctions. Two that meet alone, within `EXPORT_TOL`, are one stroke when their profiles match and neither is **This curve**.
+  - Where three or more ends meet, every curve ends there, with a cap. A loop with a tail is an open stroke from the junction round to it.
+  - A stroke runs as its oldest curve does, and a closed one starts there. Which curves join never depends on the drawing order; only a stroke of curves drawn in opposing directions takes its direction from the oldest (**Flip** turns a profile round).
+- **Plain strokes** (round, centred, one width) and machine centrelines still run on through junctions in export. They look the same either way, and it means fewer pen lifts.
+- **Whole chain** now stops where a stroke would: at another width or colour too, not only at a branch.
+- **Expand** of part of a stroke expands each picked run, respecting junctions with curves that aren't picked.
 
 ## Consequences
 

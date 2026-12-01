@@ -492,6 +492,12 @@ pub(crate) fn regenerate(
         .iter()
         .find_map(|s| doc.entity(*s).map(|e| (e.layer, e.style.clone())))
         .unwrap_or_else(|| (Document::default_layer(), Style::default()));
+    // New curves without the source's style (#563).
+    let style = if r.offset_style == Some(false) {
+        Style::default()
+    } else {
+        style
+    };
     write_flat(doc, rid, r, layer, style, &out, patches)
 }
 

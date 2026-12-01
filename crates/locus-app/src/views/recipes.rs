@@ -227,22 +227,18 @@ impl RecipesView {
                 cmds.push(Command::EditRecipe { id: rid, kind: k });
             }
         }
-        if r.kind.is_pattern() {
-            // What the copies take from their source (#536).
-            let (mut fill, mut style) = (r.include_fill, r.include_style);
-            let a = crate::theme::checkbox(ui, &mut fill, "include region fill")
-                .on_hover_text(INCLUDE_FILL_HINT)
-                .changed();
-            let b = crate::theme::checkbox(ui, &mut style, "include style")
-                .on_hover_text(INCLUDE_STYLE_HINT)
-                .changed();
-            if a || b {
+        if r.can_include() {
+            // What the copies take from their source (#536, #563).
+            let (mut fill, mut style) = (r.include_fill, r.follows_style());
+            if include_boxes(ui, &mut fill, &mut style) {
                 cmds.push(Command::SetRecipeInclude {
                     id: rid,
                     fill,
                     style,
                 });
             }
+        }
+        if r.kind.is_pattern() {
             ui.label(format!("{} copies (untick to suppress)", r.active));
             ui.horizontal_wrapped(|ui| {
                 for k in 0..r.active.min(SHOWN_COPIES) {
@@ -276,7 +272,39 @@ impl RecipesView {
     }
 }
 
-/// What the pattern options do (#536), here and in the Pattern dialog.
+/// The Include options, the same wherever they are: the timeline and the
+/// Pattern, Mirror and Offset dialogs. Returns whether either changed.
+pub(crate) fn include_boxes(ui: &mut Ui, fill: &mut bool, style: &mut bool) -> bool {
+    let a = crate::theme::checkbox(ui, fill, "Region fill")
+        .on_hover_text(INCLUDE_FILL_HINT)
+        .changed();
+    let b = crate::theme::checkbox(ui, style, "Style")
+        .on_hover_text(INCLUDE_STYLE_HINT)
+        .changed();
+    a || b
+}
+
+/// `add` (the recipe's creation) with the Include options, where they differ
+/// from what a new recipe has (`fill` off, `style` as `starts`). The recipe
+/// takes the next ID, as a new recipe always does.
+pub(crate) fn with_include(
+    doc: &locus_doc::Document,
+    add: Command,
+    fill: bool,
+    style: bool,
+    starts: bool,
+) -> Command {
+    if !fill && style == starts {
+        return add;
+    }
+    let id = RecipeId::new(doc.next_id());
+    Command::Compound {
+        label: add.label(),
+        commands: vec![add, Command::SetRecipeInclude { id, fill, style }],
+    }
+}
+
+/// What the options do (#536).
 pub(crate) const INCLUDE_FILL_HINT: &str = "The copies take the source's region fill, opacity and \
      gradient, and follow it. Filling a copy's own region overrides it.";
 pub(crate) const INCLUDE_STYLE_HINT: &str = "The copies take the source's stroke style and follow \
@@ -298,6 +326,7 @@ mod tests {
             feature_suppressed: false,
             include_fill: false,
             include_style: true,
+            offset_style: None,
         }
     }
 

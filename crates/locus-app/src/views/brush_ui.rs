@@ -22,8 +22,16 @@ pub(crate) enum Ask {
     Edit(BrushId, Brush),
 }
 
-/// A new nib: 45°, a fifth as thick as it is wide.
-pub(crate) fn new_nib(doc: &Document) -> Brush {
+/// A new nib's size for strokes `width` mm wide: twice that, so the thick
+/// parts are clearly wider than the plain stroke was and the thin ones
+/// clearly thinner, and never too fine to see (owner test, #430).
+fn nib_size(width: f64) -> f64 {
+    (2.0 * width).clamp(2.0, MAX_NIB_SIZE)
+}
+
+/// A new nib for strokes `width` mm wide: 45°, a fifth as thick as it is
+/// wide.
+pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
     let name = (1..)
         .map(|i| format!("Nib {i}"))
         .find(|name| doc.brushes().values().all(|b| b.name != *name));
@@ -33,7 +41,7 @@ pub(crate) fn new_nib(doc: &Document) -> Brush {
         kind: BrushKind::Calligraphic {
             angle: core::f64::consts::FRAC_PI_4,
             roundness: 0.2,
-            size: 2.0,
+            size: nib_size(width),
             variation: Variation::Fixed,
         },
     }
@@ -248,13 +256,21 @@ impl AppState {
                 });
             }
             Ask::New => {
-                let nib = new_nib(self.document());
+                let nib = new_nib(self.document(), self.stroke_width_of(ids));
                 self.add_brush(nib, ids);
             }
             Ask::Edit(id, brush) => {
                 self.apply_reporting(&Command::EditBrush { id, brush });
             }
         }
+    }
+
+    /// The widest stroke of `ids` (none: the current style's).
+    pub(crate) fn stroke_width_of(&self, ids: &[EntityId]) -> f64 {
+        ids.iter()
+            .filter_map(|id| self.document().entity(*id).map(|e| e.style.width))
+            .fold(None, |m: Option<f64>, w| Some(m.map_or(w, |m| m.max(w))))
+            .unwrap_or(self.doc.current_style.width)
     }
 
     /// The style new geometry is drawn with: the current style, without a
@@ -304,9 +320,24 @@ mod tests {
         b.name = "Wide".to_owned();
         app.brush_ask(&[], Ask::Edit(id, b));
         assert_eq!(app.document().brush(id).unwrap().name, "Wide");
-        assert_eq!(new_nib(app.document()).name, "Nib 1");
+        assert_eq!(new_nib(app.document(), 0.4).name, "Nib 1");
         app.undo();
         assert_eq!(app.document().brush(id).unwrap().name, "Nib 1");
-        assert_eq!(new_nib(app.document()).name, "Nib 2");
+        assert_eq!(new_nib(app.document(), 0.4).name, "Nib 2");
+    }
+
+    /// #430 (owner test): a new nib starts from the object's stroke, so a
+    /// brush never makes it thinner all along.
+    #[test]
+    fn a_new_nib_is_wider_than_the_stroke_it_replaces() {
+        assert_eq!(nib_size(0.4), 2.0);
+        assert_eq!(nib_size(3.57), 7.14);
+        assert_eq!(nib_size(1000.0), MAX_NIB_SIZE);
+        let mut app = AppState::default();
+        app.doc.current_style.width = 3.0;
+        app.brush_ask(&[], Ask::New);
+        let b = app.document().brushes().values().next().unwrap();
+        let BrushKind::Calligraphic { size, .. } = b.kind;
+        assert_eq!(size, 6.0);
     }
 }

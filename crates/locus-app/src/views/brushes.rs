@@ -219,7 +219,7 @@ impl BrushesView {
                 .clicked()
             {
                 let ids = crate::views::style::styled(app.document(), &app.selected());
-                let nib = brush_ui::new_nib(app.document());
+                let nib = brush_ui::new_nib(app.document(), app.stroke_width_of(&ids));
                 self.picked = app.add_brush(nib, &ids).map(Pick::Doc);
             }
             if ui
