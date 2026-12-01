@@ -304,6 +304,133 @@ pub fn number(
     (r, edit)
 }
 
+/// How far a drag over an expression field goes (#588).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragStep {
+    /// Change per point dragged, and what the value snaps to.
+    pub per_pt: f64,
+    pub snap: f64,
+    /// Both are this much finer with Shift (1 for whole numbers).
+    pub fine: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl DragStep {
+    /// A count of at least `min`.
+    #[must_use]
+    pub const fn count(min: f64) -> Self {
+        Self {
+            per_pt: 0.1,
+            snap: 1.0,
+            fine: 1.0,
+            min,
+            max: 1000.0,
+        }
+    }
+
+    /// Whole degrees; tenths with Shift.
+    #[must_use]
+    pub const fn degrees() -> Self {
+        Self {
+            per_pt: 0.5,
+            snap: 1.0,
+            fine: 0.1,
+            min: -360.0,
+            max: 360.0,
+        }
+    }
+
+    /// A length shown in `units`, or a plain number.
+    #[must_use]
+    pub fn length(units: crate::settings::Units, min: f64) -> Self {
+        let snap = match units {
+            crate::settings::Units::Inch => 0.01,
+            _ => 0.1,
+        };
+        Self {
+            per_pt: snap,
+            snap,
+            fine: 0.1,
+            min,
+            max: 1e6,
+        }
+    }
+}
+
+/// `text` as a plain number; `None` for an expression.
+fn plain(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Let a drag across the expression field `r` change the plain number in it
+/// (#588); a click still types, and an expression is never overwritten.
+/// `Live` while it goes, one `Done` when it is let go.
+pub fn drag_text(ui: &Ui, r: &Response, text: &mut String, step: DragStep) -> Option<Edit> {
+    if r.has_focus() || !r.enabled() {
+        return None;
+    }
+    let id = r.id.with("drag");
+    let over = ui.interact(r.rect, id, Sense::click_and_drag());
+    if over.clicked() {
+        r.request_focus();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        );
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), r.id);
+        return None;
+    }
+    if plain(text).is_some() {
+        over.clone()
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(
+                "Drag to change it (Shift for finer), or click to type a number or an expression",
+            );
+    } else {
+        over.clone()
+            .on_hover_text("An expression: click to edit it");
+    }
+    if over.drag_started() {
+        ui.data_mut(|d| match plain(text) {
+            Some(v) => {
+                d.insert_temp(id, v);
+            }
+            None => d.remove::<f64>(id),
+        });
+    }
+    // The exact value under the drag; none for an expression.
+    let at: f64 = ui.data(|d| d.get_temp(id))?;
+    if over.drag_stopped() {
+        ui.data_mut(|d| d.remove::<f64>(id));
+        return plain(text).map(Edit::Done);
+    }
+    let dx = f64::from(over.drag_delta().x);
+    if !over.dragged() || dx == 0.0 {
+        return None;
+    }
+    let fine = if ui.input(|i| i.modifiers.shift) {
+        step.fine
+    } else {
+        1.0
+    };
+    let at = (at + dx * step.per_pt * fine).clamp(step.min, step.max);
+    ui.data_mut(|d| d.insert_temp(id, at));
+    let snap = step.snap * fine;
+    let v = ((at / snap).round() * snap).clamp(step.min, step.max);
+    let mut t = format!("{v:.4}");
+    if t.contains('.') {
+        t.truncate(t.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    if t == "-0" {
+        "0".clone_into(&mut t);
+    }
+    *text = t;
+    Some(Edit::Live(v))
+}
+
 /// `ui.add(Checkbox::new(checked, text))`: the app's only check box.
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
     ui.add(Checkbox::new(checked, text))
@@ -494,5 +621,72 @@ mod tests {
         install(&ctx);
         assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill, DARK.panel);
         assert_eq!(ctx.style_of(Theme::Light).visuals.panel_fill, LIGHT.panel);
+    }
+
+    /// #588: a drag changes a plain number (Live, then one Done), Shift is
+    /// finer, a click types, and an expression is never overwritten.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_text_field_drags_its_number() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(20.0, 10.0);
+        let mut time = 0.0;
+        let mut frame = |text: &mut String, shift: bool, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(300.0, 100.0),
+                )),
+                time: Some(time),
+                modifiers: egui::Modifiers {
+                    shift,
+                    ..egui::Modifiers::NONE
+                },
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = (None, false);
+            let _ = ctx.run_ui(input, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(text).desired_width(60.0));
+                out = (drag_text(ui, &r, text, DragStep::degrees()), r.has_focus());
+            });
+            out
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = |x: f32| egui::Event::PointerMoved(at + vec2(x, 0.0));
+        for (start, shift, want) in [
+            ("79", false, "94"),
+            ("79", true, "80.5"),
+            ("sweep / 2", false, "sweep / 2"),
+        ] {
+            let mut text = start.to_owned();
+            frame(&mut text, shift, vec![]);
+            frame(&mut text, shift, vec![moved(0.0)]);
+            frame(&mut text, shift, vec![button(at, true)]);
+            let mut edits = Vec::new();
+            for x in [10.0, 20.0, 30.0] {
+                edits.extend(frame(&mut text, shift, vec![moved(x)]).0);
+            }
+            let end = at + vec2(30.0, 0.0);
+            edits.extend(frame(&mut text, shift, vec![button(end, false)]).0);
+            assert_eq!(text, want);
+            let done = edits.iter().filter(|e| matches!(e, Edit::Done(_))).count();
+            assert_eq!(done, usize::from(start != want), "{edits:?}");
+            assert!(!frame(&mut text, shift, vec![]).1, "not focused by a drag");
+        }
+        // A click types.
+        let mut text = "5".to_owned();
+        frame(&mut text, false, vec![moved(0.0)]);
+        frame(&mut text, false, vec![button(at, true)]);
+        frame(&mut text, false, vec![button(at, false)]);
+        assert!(frame(&mut text, false, vec![]).1);
+        frame(&mut text, false, vec![egui::Event::Text("a/2".to_owned())]);
+        assert_eq!(text, "a/2");
     }
 }
