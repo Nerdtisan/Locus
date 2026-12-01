@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 35;
+pub const CURRENT_VERSION: u32 = 36;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -1757,8 +1757,70 @@ impl From<FileV34> for FileV35 {
     }
 }
 
-/// The newest on-disk shape. When adding v36, point this at `FileV36`.
-type Latest = FileV35;
+/// v36: mirrors and offsets have the Include options (#563): `include_fill`
+/// and `include_style` mean the same on them, and `Recipe` gains
+/// `offset_style`, omitted while unset, so an older file's mirrors and
+/// offsets stay as they were. The shape is v35's; the version stops an older
+/// build from losing the fills.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV36 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV35> for FileV36 {
+    fn from(f: FileV35) -> Self {
+        FileV36 {
+            format_version: 36,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v37, point this at `FileV37`.
+type Latest = FileV36;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -1846,9 +1908,11 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV35>(text)?
+        parse::<FileV36>(text)?
+    } else if header.format_version == 35 {
+        FileV36::from(parse::<FileV35>(text)?)
     } else {
-        FileV35::from(if header.format_version == 34 {
+        FileV36::from(FileV35::from(if header.format_version == 34 {
             parse::<FileV34>(text)?
         } else if header.format_version == 33 {
             FileV34::from(parse::<FileV33>(text)?)
@@ -1965,7 +2029,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                     v => return Err(FileError::UnknownVersion(v)),
                 },
             ))))
-        })
+        }))
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -3800,21 +3864,80 @@ mod tests {
     }
 
     #[test]
-    fn v35_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v35_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v35/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 35"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v35());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("offset_style"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v36() -> Document {
+        // `sample_v35()` with an offset that includes fill and style.
+        use crate::recipe::RecipeKind;
+        let mut ed = Editor::new(sample_v35());
+        let at = |x: f64| Geom::Point {
+            pos: Vec2::new(x, -90.0),
+        };
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                geom,
+                style: Default::default(),
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(at(0.0));
+        let circle = add(Geom::Circle {
+            center,
+            radius: 6.0,
+        });
+        let id = ed
+            .apply(&Command::AddRecipe {
+                kind: RecipeKind::Offset {
+                    distance: 2.0,
+                    sharp: true,
+                    expr: None,
+                },
+                sources: vec![circle],
+            })
+            .unwrap()
+            .recipes[0];
+        ed.apply(&Command::SetRecipeInclude {
+            id,
+            fill: true,
+            style: true,
+        })
+        .unwrap();
+        ed.apply(&Command::ReorderRecipe { id, to: 99 }).unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v36_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v36/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v35()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v36()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 35"));
-        assert!(text.contains("layers_interact: true") && text.contains("blend: Multiply"));
-        assert_eq!(load(&text).unwrap(), sample_v35());
+        assert!(text.contains("format_version: 36"));
+        assert!(text.contains("offset_style: Some(true)"));
+        assert_eq!(load(&text).unwrap(), sample_v36());
         assert_eq!(
-            save(&sample_v35()).unwrap(),
+            save(&sample_v36()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

@@ -813,13 +813,25 @@ fn exec(
                 doc.check_unlocked(e.layer)?;
                 targets.push(*id);
                 // Instances follow their source (SPEC §6.2.1: associative).
-                // Not those of a pattern that doesn't include it (#536).
+                // Not those of a recipe that doesn't include it (#536).
                 targets.extend(
                     recipe::instances_of(doc, *id)
                         .into_iter()
                         .filter(|(_, r)| doc.recipe(*r).is_none_or(|r| r.include_style))
                         .map(|(i, _)| i),
                 );
+                // An offset that follows its source's style (#563).
+                for r in doc.recipes().values() {
+                    if matches!(r.kind, RecipeKind::Offset { .. })
+                        && r.follows_style()
+                        && r.sources.contains(id)
+                    {
+                        targets.extend(r.instances().filter(|i| {
+                            doc.entity(*i)
+                                .is_some_and(|e| e.geom.kind() != EntityKind::Point)
+                        }));
+                    }
+                }
             }
             targets.sort_unstable();
             targets.dedup();
@@ -1780,6 +1792,7 @@ fn add_recipe(
             constraints: Vec::new(),
             include_fill: false,
             include_style: true,
+            offset_style: None,
         };
         record(
             doc,
@@ -1882,6 +1895,7 @@ fn add_recipe(
         constraints: owned,
         include_fill: false,
         include_style: true,
+        offset_style: None,
     };
     record(
         doc,
@@ -1985,7 +1999,11 @@ fn restore_mirror(
             layer: src.layer,
             construction: src.construction,
             geom: recipe::copy_geom(&src.geom, xf, &rename),
-            style: src.style,
+            style: if r.include_style {
+                src.style
+            } else {
+                crate::style::Style::default()
+            },
         };
         doc.check_entity(&e)?;
         record(
