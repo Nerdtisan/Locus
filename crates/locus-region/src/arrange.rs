@@ -168,7 +168,7 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
         Vec::new()
     } else {
         // Two crossings are one only when they coincide (see circle_circle).
-        let k2 = r * r - h * h;
+        let k2 = (r - h) * (r + h);
         if k2 <= SNAP * SNAP {
             return vec![foot];
         }
@@ -178,13 +178,22 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
 }
 
 fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
+    // From the smaller circle: a flat arc's centre can be 10^5 mm off, and
+    // what is measured from there is out by more than SNAP. Squares are
+    // factored for the same reason: their difference loses every digit, and
+    // a real crossing is missed (#431).
+    let (c0, r0, c1, r1) = if r1 < r0 {
+        (c1, r1, c0, r0)
+    } else {
+        (c0, r0, c1, r1)
+    };
     let d = c0.distance(c1);
     if d <= SNAP || d > r0 + r1 + SNAP || d < (r0 - r1).abs() - SNAP {
         return Vec::new();
     }
     let u = (c1 - c0) / d;
-    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
-    let h2 = r0 * r0 - a * a;
+    let a = ((d - r1) * (d + r1) + r0 * r0) / (2.0 * d);
+    let h2 = (r0 - a) * (r0 + a);
     // Two crossings are one only when they coincide within SNAP. A lens can be
     // shallower than SNAP and still microns long: merging its ends into the
     // middle gives a point that may lie past the end of either piece, and
@@ -494,6 +503,26 @@ pub(crate) fn merge_carriers(mut edges: Vec<Edge>, same_source: bool) -> Vec<Edg
 #[cfg(test)]
 mod tangency_tests {
     use super::*;
+
+    /// #431: a circle of 0.15 mm crossing an arc flat enough that its centre
+    /// is 150 m away: both crossings, on both circles.
+    #[test]
+    fn a_flat_arc_crosses_a_small_circle() {
+        let c1 = Vec2::new(-69_225.523_111_340_78, 134_602.376_910_427_4);
+        let r1 = 151_360.891_951_078_2;
+        let on = c1 + Vec2::from_angle(-1.095_771) * r1;
+        for k in -9..=9 {
+            let n = (on - c1) / r1;
+            let (c0, r0) = (on + n * (0.015 * f64::from(k)), 0.146_240_399_290_798);
+            for v in [circle_circle(c0, r0, c1, r1), circle_circle(c1, r1, c0, r0)] {
+                assert_eq!(v.len(), 2, "{k}");
+                for q in v {
+                    assert!((q.distance(c0) - r0).abs() < 1e-9);
+                    assert!((q.distance(c1) - r1).abs() < 1e-9);
+                }
+            }
+        }
+    }
 
     /// #430: a long band side (r 57) leaves a nib's end arc (r 2.4) almost
     /// tangentially. Both orders must find the same two crossings; the first

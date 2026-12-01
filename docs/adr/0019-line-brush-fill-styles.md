@@ -667,7 +667,7 @@ Also:
 - **New from selection** (`locus_doc::brush_art`): the Brushes pane, with the direction along the path, **Fill closed shapes**, a live picture on a curve and the options, then Create. Region fills whose whole outline is selected come along. Text isn't taken (convert it first).
 - **Machines:** visual formats paint the artwork per colour; Styled layers cut its outline; DXF, HPGL and Machine preview draw its outlines (a path alone would say nothing). A pen plotter draws strokes up to the pen's width as lines, and hatches the rest. Expand gives one set of curves per colour; Expand to centrelines gives the stroked shapes' paths and the filled shapes' outlines.
 - **Bundled:** Arrow and Leaf. `.locusbrush` files may now be 16 MB.
-- **Fixes it turned up:** `locus-region` dropped pieces up to SNAP long without joining their ends, so two in a row opened the loop and it was lost (ADR 0008); a fitted cubic so flat that its arc's centre was 10¹¹ mm away had ends out by more than SNAP, and is a line now.
+- **Fixes it turned up:** `locus-region` dropped pieces up to SNAP long without joining their ends, so two in a row opened the loop and it was lost (ADR 0008); it missed crossings with arcs of 10⁵ mm radius; a fitted cubic so flat that its arc's centre was 10¹¹ mm away had ends out by more than SNAP, and is a line now.
 
 ## Consequences
 
