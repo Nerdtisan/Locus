@@ -32,7 +32,7 @@ use locus_stroke::{
 const TOL: f64 = 0.005;
 /// Closest two width points may sit, as a fraction of the path: keeps the
 /// smoothstep between them well defined and the points distinct to grab.
-const MIN_GAP: f64 = 0.002;
+pub(crate) const MIN_GAP: f64 = 0.002;
 /// A drag shorter than this (points) hasn't chosen its direction yet.
 const AXIS_PX: f64 = 4.0;
 /// How far from the stroke's edge a click still adds a point, in points.
@@ -249,9 +249,10 @@ pub(crate) struct WidthDraft {
     live: Option<(WidthProfile, Vec<[Vec2; 3]>)>,
     /// A just-committed profile that is uniform (extra points all at the
     /// plain width). The document stores such a profile as none (§4), so
-    /// the tool remembers its points, for this scene and selection only,
-    /// and they show until the first real width change.
-    local: Option<(u64, Vec<EntityId>, WidthProfile)>,
+    /// the tool remembers its points for this selection, and they show until
+    /// the first real width change. Not tied to the scene: anything may
+    /// rebuild that, and the points would vanish (#560).
+    local: Option<(Vec<EntityId>, WidthProfile)>,
 }
 
 impl WidthDraft {
@@ -264,6 +265,10 @@ impl WidthDraft {
 
     pub(crate) fn target(&self) -> Option<&WidthTarget> {
         self.target.as_ref()
+    }
+
+    pub(crate) fn clear_preview(&mut self) {
+        self.live = None;
     }
 
     pub(crate) fn dragging(&self) -> bool {
@@ -418,12 +423,12 @@ impl AppState {
         let selection: Vec<EntityId> = self.selection.items.iter().collect();
         let mut profile = line.profile.clone().unwrap_or_else(plain);
         if profile.is_uniform()
-            && let Some((_, _, kept)) = self
+            && let Some((_, kept)) = self
                 .tools
                 .width
                 .local
                 .as_ref()
-                .filter(|(stamp, sel, _)| *stamp == self.doc.scene_stamp && *sel == selection)
+                .filter(|(sel, _)| *sel == selection)
         {
             profile = kept.clone();
         }
@@ -470,6 +475,15 @@ impl AppState {
         }
     }
 
+    /// Show `p` without committing it (a number field being dragged).
+    pub(crate) fn width_preview(&mut self, p: WidthProfile) {
+        let Some(t) = self.tools.width.target.as_ref() else {
+            return;
+        };
+        let tris = outline_tris(&t.chain, t.width, &t.line, &p);
+        self.tools.width.live = Some((p, tris));
+    }
+
     /// Commit `p` as one undo step on every entity of the chain.
     pub(crate) fn width_commit(&mut self, p: WidthProfile) -> bool {
         let Some(t) = self.tools.width.target.as_ref() else {
@@ -511,16 +525,14 @@ impl AppState {
         let ok = self.apply_reporting(&cmd);
         if ok {
             let selection = self.selection.items.iter().collect();
-            self.tools.width.local = p
-                .is_uniform()
-                .then_some((self.doc.scene_stamp, selection, p));
+            self.tools.width.local = p.is_uniform().then_some((selection, p));
         }
         ok
     }
 
     /// Handle positions of `profile`: point index, side, world position.
     /// Only the sides the Sides switch edits (#524).
-    fn width_handles(&self, profile: &WidthProfile) -> Vec<(usize, Side, Vec2)> {
+    pub(crate) fn width_handles(&self, profile: &WidthProfile) -> Vec<(usize, Side, Vec2)> {
         let Some(t) = self.tools.width.target.as_ref() else {
             return Vec::new();
         };
@@ -1156,6 +1168,46 @@ mod tests {
         c.width_drag_to(Vec2::new(15.0, 1.0), false, false);
         assert!(!c.width_release());
         assert_eq!(c.doc.sketcher.document(), &before);
+    }
+
+    /// #560: the panel's Add point works whichever point is selected, again
+    /// and again, on open and closed strokes.
+    #[test]
+    fn the_panel_adds_a_point_beside_any_point() {
+        for closed in [false, true] {
+            for preset in [None, Some(locus_stroke::ProfilePreset::TaperBoth)] {
+                for which in 0..3 {
+                    let mut c = if closed {
+                        let (mut c, sides) = rect_tool(false);
+                        c.selection.items.set_all([sides[0]]);
+                        c.set_modify(crate::modify_tool::Modify::Width);
+                        c
+                    } else {
+                        line_tool().0
+                    };
+                    c.width_sync();
+                    if let Some(p) = preset {
+                        assert!(c.width_commit(p.profile(0)));
+                        c.width_sync();
+                    }
+                    for round in 0..3 {
+                        let n = c.tools.width.target.as_ref().unwrap().profile.points.len();
+                        let at = [0, n / 2, n - 1][which];
+                        c.tools.width.focus = Some(at);
+                        c.width_add_point();
+                        let now = c.tools.width.target.as_ref().unwrap().profile.points.len();
+                        assert_eq!(
+                            now,
+                            n + 1,
+                            "closed {closed} {preset:?} point {at} of {n}, round {round}: {:?}",
+                            c.doc.notice
+                        );
+                        let f = c.tools.width.focus.unwrap();
+                        assert!(f > 0 && f < now - 1, "the new point is selected");
+                    }
+                }
+            }
+        }
     }
 
     /// #525: with Ctrl a drag only slides its own point, whichever way it

@@ -733,6 +733,12 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.dot((10.5, 8.5));
             d.line((5.5, 11.5), (10.5, 11.5));
         }
+        "view.brushes" => {
+            // A brush: handle, ferrule and tip.
+            d.line((14.0, 2.0), (8.0, 8.0));
+            d.poly(&[(6.5, 7.0), (9.0, 9.5), (7.0, 12.0), (4.0, 9.0)], true);
+            d.poly(&[(4.0, 9.0), (7.0, 12.0), (2.0, 14.0)], true);
+        }
         "view.shortcuts" => {
             // A keyboard.
             d.rect(1.5, 4.0, 14.5, 12.5);

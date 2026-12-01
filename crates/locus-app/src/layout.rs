@@ -59,11 +59,14 @@ pub enum Tab {
     /// Undo history and the features' timeline (#446). Not in the default
     /// layout; View ▸ Panes opens it.
     History,
+    /// The document's brushes and the user's library (#435). Not in the
+    /// default layout; B opens it.
+    Brushes,
 }
 
 impl Tab {
     /// Every pane but the canvas, in View ▸ Panes order.
-    pub const PANES: [Tab; 8] = [
+    pub const PANES: [Tab; 9] = [
         Tab::Browser,
         Tab::Palette,
         Tab::Inspector,
@@ -72,6 +75,7 @@ impl Tab {
         Tab::Shortcuts,
         Tab::MachinePreview,
         Tab::History,
+        Tab::Brushes,
     ];
 
     pub fn title(self) -> &'static str {
@@ -85,6 +89,7 @@ impl Tab {
             Tab::Shortcuts => "Shortcuts",
             Tab::MachinePreview => "Machine preview",
             Tab::History => "History",
+            Tab::Brushes => "Brushes",
         }
     }
 
@@ -107,6 +112,12 @@ impl Tab {
             ],
             // Beside the sketch, so the bed gets room at a useful size.
             Tab::MachinePreview => &[Place::RightOfCanvas],
+            // With the styles it sets (design §2).
+            Tab::Brushes => &[
+                Place::Below(Tab::Inspector),
+                Place::Below(Tab::Palette),
+                Place::RightOfCanvas,
+            ],
             // Under the Browser, as Fusion keeps its timeline near the tree.
             Tab::History => &[
                 Place::Below(Tab::Parameters),

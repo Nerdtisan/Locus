@@ -67,6 +67,20 @@ pub(crate) fn solve_pill(ui: &mut egui::Ui, state: &AppState) {
         });
 }
 
+/// How closely Expand to geometry follows curved strokes.
+fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
+    use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
+    ui.add(
+        egui::DragValue::new(&mut settings.expand_tol)
+            .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
+            .speed(0.001)
+            .suffix(" mm"),
+    )
+    .on_hover_text(
+        "How closely Expand to geometry follows curved strokes. Smaller is more exact, with more nodes to edit. Export always uses 0.001 mm.",
+    );
+}
+
 impl AppState {
     /// The Inspector (M5 design §2.1, #331): changes with the selection.
     /// Nothing selected: Document and the current Style. Curves: a header
@@ -131,6 +145,7 @@ impl AppState {
             self.construction_row(ui);
             ui.separator();
             self.style_ui(ui);
+            self.expand_row(ui, settings);
             return;
         }
         self.tools.text_edit = None;
@@ -143,6 +158,7 @@ impl AppState {
         if !regions {
             ui.separator();
             self.style_ui(ui);
+            self.expand_row(ui, settings);
         }
         ui.separator();
         self.constraints_section(ui, settings.units);
@@ -737,17 +753,32 @@ impl AppState {
             }
         });
         // Expand to geometry's tolerance (#428, owner default 0.01 mm).
-        row(ui, "Expand tolerance", |ui| {
-            use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
-            ui.add(
-                egui::DragValue::new(&mut settings.expand_tol)
-                    .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
-                    .speed(0.001)
-                    .suffix(" mm"),
-            )
-            .on_hover_text(
-                "How closely Expand to geometry follows curved strokes. Smaller is more exact, with more nodes to edit. Export always uses 0.001 mm.",
-            );
+        row(ui, "Expand tolerance", |ui| expand_tolerance(ui, settings));
+    }
+
+    /// Expand to geometry, in sight (#562): the button, why it can't run,
+    /// and its tolerance beside it.
+    fn expand_row(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        let can = self.can_expand();
+        let key = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::E,
+        ));
+        ui.horizontal_wrapped(|ui| {
+            let r = ui
+                .add_enabled(can.is_ok(), egui::Button::new("Expand to geometry"))
+                .on_hover_text(format!(
+                    "Turn this stroke into editable curves of its outline ({key})"
+                ));
+            let clicked = r.clicked();
+            if let Err(why) = &can {
+                r.on_disabled_hover_text(why);
+            }
+            ui.weak("within");
+            expand_tolerance(ui, settings);
+            if clicked {
+                self.expand_selection(settings.expand_tol, false);
+            }
         });
     }
 

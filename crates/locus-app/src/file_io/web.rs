@@ -39,6 +39,8 @@ pub enum Msg {
     PickedReference(Result<Option<(String, Vec<u8>)>, String>),
     /// File ▸ Machine profiles ▸ Import: a profile `.json` (#286).
     PickedProfile(Result<Option<(String, String)>, String>),
+    /// A `.locusbrush` file's name and text (#435).
+    PickedBrushes(Result<Option<(String, String)>, String>),
     /// The autosaved document text found at startup, if any.
     Restore(Option<String>),
     AutosaveDone(Result<(), String>),
@@ -123,6 +125,21 @@ impl Web {
                 Err(_) => Err("Could not open the file picker.".to_owned()),
             };
             Msg::PickedProfile(res)
+        });
+    }
+
+    /// Show the file picker for a `.locusbrush` file (#435); its text is
+    /// untrusted and checked when it arrives.
+    pub fn pick_brushes(&self) {
+        self.spawn(async {
+            let res = match pick_text(".locusbrush").await {
+                Ok(v) => match v.as_string() {
+                    None => Ok(None),
+                    Some(json) => parse_picked(&json).map(Some),
+                },
+                Err(_) => Err("Could not open the file picker.".to_owned()),
+            };
+            Msg::PickedBrushes(res)
         });
     }
 
