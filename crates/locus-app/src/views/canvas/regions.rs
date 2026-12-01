@@ -76,6 +76,28 @@ pub(crate) fn op_name(op: BoolOp) -> &'static str {
     }
 }
 
+/// What each side of a boolean is (#592): the targets, then the tools.
+fn sides(op: BoolOp) -> (&'static str, &'static str) {
+    match op {
+        BoolOp::Union => ("Shapes", "Add"),
+        BoolOp::Subtract => ("Keep", "Cut away"),
+        BoolOp::Intersect => ("Keep", "Only inside"),
+    }
+}
+
+/// Why a boolean came out empty (#592).
+fn empty_reason(op: BoolOp) -> &'static str {
+    match op {
+        BoolOp::Union => "Nothing left: the shapes have no area.",
+        BoolOp::Subtract => "Nothing left: what you keep is entirely inside what you cut away.",
+        BoolOp::Intersect => "Nothing left: the two sides don't overlap.",
+    }
+}
+
+fn is_empty(area: &Area) -> bool {
+    area.loops.is_empty()
+}
+
 fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
@@ -412,6 +434,28 @@ impl AppState {
         ))
     }
 
+    /// Exchange the sides of the combine being set up (#592).
+    pub(crate) fn swap_combine(&mut self) {
+        if let Some(c) = &mut self.selection.regions.combine
+            && !c.tools.is_empty()
+        {
+            let tools: BTreeSet<RegionKey> = c.targets.iter().cloned().collect();
+            c.targets = std::mem::replace(&mut c.tools, tools).into_iter().collect();
+        }
+    }
+
+    /// Exchange the sides of a stored boolean, one undo step (#592).
+    pub(crate) fn swap_boolean(&mut self, id: BooleanId) {
+        if let Some(b) = self.doc.sketcher.document().boolean(id).cloned() {
+            let boolean = Boolean {
+                op: b.op,
+                targets: b.tools,
+                tools: b.targets,
+            };
+            self.apply_boolean(Some(id), boolean);
+        }
+    }
+
     pub(crate) fn finish_combine(&mut self) {
         if let Some((editing, b)) = self.combine_recipe() {
             if b.validate().is_err() {
@@ -633,10 +677,26 @@ impl AppState {
             };
             ui.separator();
             ui.strong(format!("{verb} {}", op_name(op)));
+            let (keep, cut) = sides(op);
+            ui.label(format!("{keep} (blue): {}", c.targets.len()));
             ui.label(format!(
-                "{} target region(s) in blue. Click tool regions ({picked} picked, red).",
-                c.targets.len()
+                "{cut} (red): {picked}. Click regions to pick them."
             ));
+            let area = self.combine_recipe().and_then(|(_, b)| {
+                b.validate().ok()?;
+                b.evaluate(self.regions(), self.doc.sketcher.cut_out()).ok()
+            });
+            if area.as_ref().is_some_and(is_empty) {
+                ui.colored_label(ui.visuals().warn_fg_color, empty_reason(op));
+            }
+            if op == BoolOp::Subtract
+                && ui
+                    .add_enabled(picked > 0, egui::Button::new("Swap"))
+                    .on_hover_text("Exchange what is kept and what is cut away")
+                    .clicked()
+            {
+                self.swap_combine();
+            }
             ui.horizontal(|ui| {
                 if ui.button("Apply  ⏎").clicked() {
                     self.finish_combine();
@@ -667,31 +727,39 @@ impl AppState {
         }
         ui.separator();
         ui.strong("Booleans");
-        let rows: Vec<(BooleanId, String, Option<String>)> = self
+        let rows: Vec<(BooleanId, String, Option<String>, bool)> = self
             .doc
             .sketcher
             .document()
             .booleans()
             .iter()
             .map(|(id, b)| {
+                let (keep, cut) = sides(b.op);
                 let label = format!(
-                    "{} · {} target(s), {} tool(s)",
+                    "{} · {} {}, {} {}",
                     op_name(b.op),
+                    keep.to_lowercase(),
                     b.targets.len(),
+                    cut.to_lowercase(),
                     b.tools.len()
                 );
-                let err = match self.doc.sketcher.boolean_results().get(id) {
-                    Some(Err(e)) => Some(e.to_string()),
-                    _ => None,
+                let (err, swap) = match self.doc.sketcher.boolean_results().get(id) {
+                    Some(Err(e)) => (Some(e.to_string()), false),
+                    Some(Ok(a)) if is_empty(a) => {
+                        let swap = b.op == BoolOp::Subtract;
+                        (Some(empty_reason(b.op).to_owned()), swap)
+                    }
+                    _ => (None, false),
                 };
-                (*id, label, err)
+                (*id, label, err, swap)
             })
             .collect();
         if rows.is_empty() {
             ui.weak("None yet. Select regions, then Union, Subtract or Intersect.");
         }
         let mut want: Option<(BooleanId, bool)> = None;
-        for (id, label, err) in rows {
+        let mut swapped = None;
+        for (id, label, err, swap) in rows {
             ui.horizontal(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
                 if ui.selectable_label(focused, label).clicked() {
@@ -706,7 +774,18 @@ impl AppState {
             });
             if let Some(e) = err {
                 ui.colored_label(ui.visuals().error_fg_color, format!("  ⚠ {e}"));
+                if swap
+                    && ui
+                        .small_button("Swap")
+                        .on_hover_text("Exchange what is kept and what is cut away")
+                        .clicked()
+                {
+                    swapped = Some(id);
+                }
             }
+        }
+        if let Some(id) = swapped {
+            self.swap_boolean(id);
         }
         match want {
             Some((id, true)) => {
@@ -999,5 +1078,98 @@ mod tests {
         }
         // No fill, no hatch.
         assert!(c.hatch_lines(std::slice::from_ref(&key)).is_empty());
+    }
+
+    /// #592: a subtract that leaves nothing says so and swaps, while it is
+    /// set up and once it is made; an intersect that does says so too.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_empty_boolean_says_so_and_swaps() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        let rect = |c: &mut AppState, a: Vec2, b: Vec2| {
+            for p in [a, b] {
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+        };
+        rect(&mut c, Vec2::ZERO, Vec2::new(40.0, 40.0));
+        rect(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 20.0));
+        c.set_tool(Tool::Select);
+        // The inner square, and the ring round it.
+        let by_area = |small: bool, c: &AppState| {
+            let mut rs: Vec<&Region> = c.regions().iter().collect();
+            rs.sort_by(|a, b| a.area().total_cmp(&b.area()));
+            rs[usize::from(!small) * (rs.len() - 1)].key.clone()
+        };
+        let (inner, ring) = (by_area(true, &c), by_area(false, &c));
+        let says = |c: &mut AppState, what: &str| {
+            let ctx = egui::Context::default();
+            let mut texts = String::new();
+            for _ in 0..2 {
+                let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+            }
+            texts.contains(what)
+        };
+        // The same region on both sides leaves nothing.
+        c.selection.regions.selected.insert(inner.clone());
+        c.start_combine(BoolOp::Subtract);
+        assert!(says(&mut c, "Keep (blue): 1") && says(&mut c, "Cut away (red): 0"));
+        c.combine_click(Some(inner.clone()));
+        assert!(says(&mut c, "Nothing left") && says(&mut c, "Swap"));
+        c.combine_click(Some(inner.clone()));
+        c.combine_click(Some(ring.clone()));
+        c.swap_combine();
+        let sides = c.combine_recipe().unwrap().1;
+        assert_eq!(
+            (&sides.targets, &sides.tools),
+            (&vec![ring], &vec![inner.clone()])
+        );
+        c.cancel_combine();
+        // Stored: the Browser says it and swaps it.
+        c.apply_boolean(
+            None,
+            Boolean {
+                op: BoolOp::Subtract,
+                targets: vec![inner.clone()],
+                tools: vec![inner.clone(), by_area(false, &c)],
+            },
+        );
+        let id = *c.document().booleans().keys().next().unwrap();
+        let area = |c: &AppState| -> f64 {
+            let r = &c.doc.sketcher.boolean_results()[&id];
+            r.as_ref().unwrap().loops.iter().map(Loop::area).sum()
+        };
+        assert!(area(&c).abs() < 1e-9 && says(&mut c, "Nothing left"));
+        c.swap_boolean(id);
+        assert!(
+            (area(&c) - 1500.0).abs() < 1e-6,
+            "the cut-out: {}",
+            area(&c)
+        );
+        assert!(!says(&mut c, "Nothing left"));
+        c.undo();
+        assert!(area(&c).abs() < 1e-9, "one step");
+        c.apply_boolean(
+            Some(id),
+            Boolean {
+                op: BoolOp::Intersect,
+                targets: vec![inner],
+                tools: vec![by_area(false, &c)],
+            },
+        );
+        assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
     }
 }

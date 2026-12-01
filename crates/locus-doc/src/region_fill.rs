@@ -98,6 +98,34 @@ pub fn interior_point(r: &locus_region::Region) -> Option<locus_geom::Vec2> {
     None
 }
 
+/// The fills whose region can never come back (#592): one of the curves in
+/// its key is gone for good. Ids are never reused, so nothing else can match
+/// the key either. A pattern's suppressed or inactive copies come back under
+/// their own ids, so those stay.
+pub(crate) fn orphans(doc: &Document) -> Vec<RegionKey> {
+    let here = |b: u64| {
+        doc.entity(EntityId::new(b)).is_some() || doc.layer(crate::LayerId::new(b)).is_some()
+    };
+    let gone: Vec<&RegionKey> = doc
+        .region_fills
+        .keys()
+        .filter(|k| !k.bounds.iter().all(|b| here(*b)))
+        .collect();
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let pooled: std::collections::BTreeSet<u64> = doc
+        .recipes()
+        .values()
+        .flat_map(|r| r.pool.iter().flatten())
+        .map(|id| id.get())
+        .collect();
+    gone.into_iter()
+        .filter(|k| !k.bounds.iter().all(|b| here(*b) || pooled.contains(b)))
+        .cloned()
+        .collect()
+}
+
 /// Fills to move after an edit changed curves they are keyed by (#515):
 /// an offset, pattern or mirror that regenerates gives its region new
 /// bounding curves, so its stored key stops matching and, unlike a split
