@@ -115,6 +115,24 @@ impl Shape {
         }
     }
 
+    /// [`Self::pieces`] in travel order, each with whether it runs backwards
+    /// (`true` for a Bézier's clockwise arcs: every arc is stored CCW), so
+    /// the pieces join end to end.
+    #[must_use]
+    pub fn pieces_oriented(&self) -> Vec<(Shape, bool)> {
+        match self {
+            Shape::Cubic(c) => c
+                .to_pieces_oriented(EXPORT_TOL)
+                .into_iter()
+                .map(|(p, back)| match p {
+                    Piece::Line(l) => (Shape::Line(l), back),
+                    Piece::Arc(a) => (Shape::Arc(a), back),
+                })
+                .collect(),
+            other => vec![(*other, false)],
+        }
+    }
+
     /// Intersection points with another shape (collinear overlaps excluded).
     /// A Bézier is compared through its arc approximation.
     #[must_use]
