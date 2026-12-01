@@ -8,7 +8,7 @@
 
 use locus_geom::Vec2;
 use locus_stroke::{
-    ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, PatternFit, Variation,
+    ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, PatternFit, Span, Variation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +17,7 @@ pub const MAX_BRUSH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most brushes in one file, and in a user's library (as in a document).
 pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
 /// The newest file version read.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The file version that first had a kind of brush: what a file with it is
 /// written as, so an older build says it is too old rather than that the
@@ -26,6 +26,7 @@ fn since(kind: &BrushKind) -> u32 {
     match kind {
         BrushKind::Calligraphic { .. } | BrushKind::Art { .. } => 1,
         BrushKind::Pattern { .. } => 2,
+        BrushKind::Scatter { .. } => 3,
     }
 }
 
@@ -147,6 +148,25 @@ pub fn starters() -> Vec<Brush> {
             colour: ArtColour::Keep,
         },
     };
+    let span = |min, max| Span { min, max };
+    let scatter = |uid, name: &str, art, n: [Span; 4], along| {
+        let [size, spacing, offset, rotation] = n;
+        Brush {
+            name: name.to_owned(),
+            uid,
+            kind: BrushKind::Scatter {
+                art,
+                size,
+                spacing,
+                offset,
+                rotation: span(rotation.min.to_radians(), rotation.max.to_radians()),
+                along,
+                colour: ArtColour::Keep,
+            },
+        }
+    };
+    let one = Span::fixed(1.0);
+    let none = Span::fixed(0.0);
     vec![
         nib(1, "Broad nib 45°", 45.0, 0.1, 3.0),
         nib(2, "Italic nib 30°", 30.0, 0.15, 1.5),
@@ -159,6 +179,26 @@ pub fn starters() -> Vec<Brush> {
         pattern(9, "Chain", chain(), None),
         pattern(10, "Stitch", stitch(), None),
         pattern(11, "Frame", frame_side(), Some(frame_corner())),
+        scatter(12, "Dots", dot(), [one, Span::fixed(2.0), none, none], true),
+        scatter(
+            13,
+            "Leaves",
+            small_leaf(),
+            [
+                span(0.6, 1.2),
+                span(1.5, 3.0),
+                span(-1.5, 1.5),
+                span(-70.0, 70.0),
+            ],
+            true,
+        ),
+        scatter(
+            14,
+            "Spatter",
+            dot(),
+            [span(0.2, 1.4), span(0.3, 1.0), span(-2.5, 2.5), none],
+            true,
+        ),
     ]
 }
 
@@ -289,6 +329,29 @@ fn stitch() -> Artwork {
     }
 }
 
+/// A dot 1 mm across.
+fn dot() -> Artwork {
+    Artwork {
+        length: 1.0,
+        shapes: vec![filled(vec![vec![ArtSeg::Arc {
+            center: Vec2::new(0.5, 0.0),
+            radius: 0.5,
+            start: 0.0,
+            sweep: core::f64::consts::TAU,
+        }]])],
+    }
+}
+
+/// A pointed leaf 5 mm long.
+fn small_leaf() -> Artwork {
+    let mut a = leaf();
+    a.length = 5.0;
+    for s in a.shapes.iter_mut().flat_map(|s| &mut s.loops).flatten() {
+        *s = s.placed(0.25, (false, false), 0.0, Vec2::ZERO);
+    }
+    a
+}
+
 /// A double line.
 fn frame_side() -> Artwork {
     let edge = |y| stroked(vec![line((0.0, y), (4.0, y))], false, 0.3);
@@ -376,7 +439,7 @@ mod tests {
     #[test]
     fn files_round_trip() {
         let text = write(&starters()).unwrap();
-        assert!(text.contains("\"locusbrush\": 2"));
+        assert!(text.contains("\"locusbrush\": 3"));
         assert_eq!(parse(&text).unwrap(), starters());
         // Without newer kinds an older build reads it.
         let old = write(&starters()[..7]).unwrap();
@@ -401,15 +464,15 @@ mod tests {
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 2", "\"locusbrush\": 3"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 4"),
                 E::TooNew,
             ),
             (
-                good.replace("\"locusbrush\": 2", "\"locusbrush\": 0"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 0"),
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 2", "\"locusbrush\": -1"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": -1"),
                 E::NotABrushFile,
             ),
             (

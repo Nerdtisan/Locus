@@ -679,6 +679,14 @@ Also:
 - **UI:** New from selection asks for the Type. A pattern's tiles are slots with a picture, **Set from selection** and Clear, before and after it is made. **Bundled:** Rope, Chain, Stitch, and Frame, which has corner tiles.
 - **Fix it turned up:** the bounds of a circle in a placed artwork left out two of its box's corners.
 
+### Built in #432 (2026-12-01)
+
+- **Copies:** `BrushKind::Scatter { art, size, spacing, offset, rotation, along, colour }`, format v42 (`.locusbrush` version 3). Each number is a `Span`: fixed when its ends are equal, else drawn per copy. Spacing and offset are mm, so they read as any other dimension; size is a multiple of the artwork's own. Rotation is from the path's direction (`along`) or the page.
+- **Placement** (`locus_stroke::scatter`): copies go on until the next would be nearer the path's end than not; then all the spacings are stretched so that the last copy is exactly at the end. A closed path leaves out that last one, so it comes out even. A path too short for two has one in the middle.
+- **Random:** SplitMix64 from the use's seed. Every copy draws size, spacing, offset and rotation in that order, fixed or not. Each time a random brush is applied it takes the next unused seed; **Reseed** (one undo step) changes it.
+- **Bounds:** 10 000 copies a path (§6.2.1), else `StrokeError::Limit`.
+- **UI:** Type Scatter in New from selection; Fixed or Random for each number; the artwork can be set again from the selection. **Bundled:** Dots, Leaves and Spatter.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

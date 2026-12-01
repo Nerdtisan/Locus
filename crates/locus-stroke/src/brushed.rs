@@ -23,6 +23,7 @@ fn places<'a>(
     }
     Ok(match &brush.kind {
         BrushKind::Calligraphic { .. } => Vec::new(),
+        BrushKind::Scatter { .. } => crate::scatter::places(rail, u, &brush.kind, limits)?,
         BrushKind::Pattern { .. } => match Tiles::of(&brush.kind, u) {
             Some(t) => t.places(rail, limits)?,
             None => Vec::new(),
@@ -134,7 +135,9 @@ impl BrushKind {
     fn tinted(&self) -> bool {
         match self {
             Self::Calligraphic { .. } => true,
-            Self::Art { colour, .. } | Self::Pattern { colour, .. } => *colour == ArtColour::Tint,
+            Self::Art { colour, .. }
+            | Self::Pattern { colour, .. }
+            | Self::Scatter { colour, .. } => *colour == ArtColour::Tint,
         }
     }
 

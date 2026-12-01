@@ -126,7 +126,59 @@ pub enum BrushKind {
         #[serde(default)]
         colour: ArtColour,
     },
+    /// Copies placed along the path (#432), each number fixed or drawn per
+    /// copy from the use's seed.
+    Scatter {
+        art: Artwork,
+        /// Times the artwork's own size.
+        size: Span,
+        /// Between copies along the path, mm.
+        spacing: Span,
+        /// To the path's left, mm.
+        offset: Span,
+        /// Radians CCW.
+        rotation: Span,
+        /// Rotation is from the path's direction, else from the page's +x.
+        #[serde(default)]
+        along: bool,
+        #[serde(default)]
+        colour: ArtColour,
+    },
 }
+
+/// A scatter brush's number: fixed when its ends are equal, else drawn for
+/// each copy between them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Span {
+    #[must_use]
+    pub fn fixed(v: f64) -> Self {
+        Self { min: v, max: v }
+    }
+
+    #[must_use]
+    pub fn is_fixed(&self) -> bool {
+        self.min == self.max
+    }
+
+    fn within(&self, lo: f64, hi: f64) -> bool {
+        self.min.is_finite()
+            && self.max.is_finite()
+            && lo <= self.min
+            && self.min <= self.max
+            && self.max <= hi
+    }
+}
+
+/// Bounds of a scatter brush's numbers.
+pub const MIN_SCATTER_SIZE: f64 = 0.01;
+pub const MAX_SCATTER_SIZE: f64 = 100.0;
+pub const MIN_SCATTER_SPACING: f64 = 0.01;
+pub const MAX_SCATTER_OFFSET: f64 = 1000.0;
 
 /// Largest gap between a pattern brush's tiles, mm.
 pub const MAX_PATTERN_SPACING: f64 = 1000.0;
@@ -137,7 +189,7 @@ impl BrushKind {
     pub fn artworks(&self) -> Vec<&Artwork> {
         match self {
             Self::Calligraphic { .. } => Vec::new(),
-            Self::Art { art, .. } => vec![art],
+            Self::Art { art, .. } | Self::Scatter { art, .. } => vec![art],
             Self::Pattern {
                 side,
                 outer,
@@ -158,10 +210,28 @@ impl BrushKind {
         }
     }
 
+    /// Does it look different for another seed?
+    #[must_use]
+    pub fn is_random(&self) -> bool {
+        match self {
+            Self::Calligraphic { variation, .. } => matches!(variation, Variation::Random { .. }),
+            Self::Art { .. } | Self::Pattern { .. } => false,
+            Self::Scatter {
+                size,
+                spacing,
+                offset,
+                rotation,
+                ..
+            } => ![size, spacing, offset, rotation]
+                .iter()
+                .all(|s| s.is_fixed()),
+        }
+    }
+
     pub(crate) fn artworks_mut(&mut self) -> Vec<&mut Artwork> {
         match self {
             Self::Calligraphic { .. } => Vec::new(),
-            Self::Art { art, .. } => vec![art],
+            Self::Art { art, .. } | Self::Scatter { art, .. } => vec![art],
             Self::Pattern {
                 side,
                 outer,
@@ -247,6 +317,26 @@ impl Brush {
                 for v in [start_len, end_len] {
                     if !(v.is_finite() && (0.0..=MAX_ART_SIZE).contains(v)) {
                         return bad("protected length", *v);
+                    }
+                }
+            }
+            BrushKind::Scatter {
+                size,
+                spacing,
+                offset,
+                rotation,
+                ..
+            } => {
+                let o = MAX_SCATTER_OFFSET;
+                let turn = 4.0 * core::f64::consts::PI;
+                for (what, v, lo, hi) in [
+                    ("scatter size", size, MIN_SCATTER_SIZE, MAX_SCATTER_SIZE),
+                    ("scatter spacing", spacing, MIN_SCATTER_SPACING, o),
+                    ("scatter offset", offset, -o, o),
+                    ("scatter rotation", rotation, -turn, turn),
+                ] {
+                    if !v.within(lo, hi) {
+                        return bad(what, v.max);
                     }
                 }
             }
