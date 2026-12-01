@@ -708,16 +708,52 @@ fn layer_exported(layer: &locus_doc::Layer) -> bool {
 /// document it did not validate). Layers with nothing to write are omitted.
 #[must_use]
 pub fn collect(doc: &Document) -> ExportModel {
+    collect_by(doc, None)
+}
+
+/// The visible layers as the canvas draws them (#459): whatever their
+/// operation and Export switch, each with its objects' styles and fills.
+/// `regions`, `fills` and `knocked` are the sketch's, so nothing is detected
+/// again ([`locus_doc::Sketcher`]).
+#[must_use]
+pub fn collect_visible(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    fills: &[Option<locus_doc::region_fill::RegionFill>],
+    knocked: &[Option<locus_region::Area>],
+) -> ExportModel {
+    let drawn = Drawn {
+        regions,
+        fills,
+        knocked,
+    };
+    collect_by(doc, Some(&drawn))
+}
+
+/// The sketch's regions, for [`collect_visible`].
+struct Drawn<'a> {
+    regions: &'a [locus_region::Region],
+    fills: &'a [Option<locus_doc::region_fill::RegionFill>],
+    knocked: &'a [Option<locus_region::Area>],
+}
+
+fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
     let mut layers: Vec<(ExportLayer, Vec<PathSeg>)> = doc
         .layers()
         .iter()
-        .filter(|(_, l)| layer_exported(l))
+        .filter(|(_, l)| match drawn {
+            None => layer_exported(l),
+            Some(_) => l.visible && l.operation.is_exportable(),
+        })
         .map(|(id, l)| {
             let mut el = ExportLayer::new(*id, l.name.clone(), l.colour, l.operation);
             el.stroke_styles = l.stroke_styles;
             if el.uses_object_style() {
                 el.blend = l.blend;
                 el.opacity = l.opacity.clamp(0.0, 1.0);
+            }
+            if drawn.is_some() {
+                el.operation = Operation::Draw;
             }
             (el, Vec::new())
         })
@@ -790,7 +826,7 @@ pub fn collect(doc: &Document) -> ExportModel {
             (!l.paths.is_empty() || !l.degenerate.is_empty()).then_some(l)
         })
         .collect();
-    let fills = collect_fills(doc, &mut layers);
+    let fills = collect_fills(doc, &mut layers, drawn);
     ExportModel {
         layers,
         fills,
@@ -1150,7 +1186,11 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
 ///
 /// A gradient that asks for hatch on machines (#436) also gets its lines: on
 /// the fill of a Draw layer, or as an area of an Engrave layer.
-fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> {
+fn collect_fills(
+    doc: &Document,
+    layers: &mut [ExportLayer],
+    drawn: Option<&Drawn<'_>>,
+) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
         matches!(l.operation, Operation::Engrave(_))
             && doc
@@ -1160,19 +1200,32 @@ fn collect_fills(doc: &Document, layers: &mut [ExportLayer]) -> Vec<ExportFill> 
     if doc.region_fills().is_empty() && !layers.iter().any(engraved) {
         return Vec::new();
     }
-    let regions = locus_doc::regions::regions(doc);
+    let detected;
+    let regions: &[locus_region::Region] = match drawn {
+        Some(d) => d.regions,
+        None => {
+            detected = locus_doc::regions::regions(doc);
+            &detected
+        }
+    };
     // Engrave layers' own fill leaves out what knocks it out (#459).
     for l in layers.iter_mut().filter(|l| engraved(l)) {
-        l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, &regions)
+        l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, regions)
             .into_iter()
             .map(|r| crate::gradient_hatch::area_of(r).loops)
             .collect();
     }
-    let mut fills = locus_doc::region_fill::resolve(doc, &regions);
-    let mut knocked = locus_doc::layer_links::knocked_out(doc, &regions, &fills);
+    let mut fills = match drawn {
+        Some(d) => d.fills.to_vec(),
+        None => locus_doc::region_fill::resolve(doc, regions),
+    };
+    let mut knocked = match drawn {
+        Some(d) => d.knocked.to_vec(),
+        None => locus_doc::layer_links::knocked_out(doc, regions, &fills),
+    };
     // As the canvas paints them: by layer, and letters over the shapes they
     // lie on (#538).
-    locus_doc::regions::paint_order(doc, &regions)
+    locus_doc::regions::paint_order(doc, regions)
         .into_iter()
         .filter_map(|i| {
             let r = &regions[i];

@@ -20,6 +20,7 @@ pub mod nav_bar;
 pub mod op_chip;
 pub mod palette;
 pub mod parameters;
+pub mod preferences;
 pub mod properties;
 pub mod recipes;
 pub mod ribbon;

@@ -706,6 +706,13 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
                 false,
             );
         }
+        "util.preferences" => {
+            // Sliders.
+            for (y, x) in [(4.0, 10.5), (8.0, 5.0), (12.0, 9.0)] {
+                d.line((2.0, y), (14.0, y));
+                d.line((x, y - 1.8), (x, y + 1.8));
+            }
+        }
         "output.profiles" => {
             // A machine: screen on a stand.
             d.rect(2.0, 2.5, 14.0, 10.5);

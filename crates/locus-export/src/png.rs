@@ -158,7 +158,22 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
     if opts.background == Background::White {
         pixmap.fill(Color::WHITE);
     }
-    let top = min.y + h;
+    paint(&mut pixmap, model, min, min.y + h, k, true)?;
+    pixmap
+        .encode_png()
+        .map_err(|e| ExportError::Failed(format!("Could not encode the PNG: {e}")))
+}
+
+/// Draw `model`'s fills, and its strokes if `strokes`, on `pixmap`: page
+/// point (`min.x`, `top`) at its top left, `k` pixels a millimetre.
+fn paint(
+    pixmap: &mut Pixmap,
+    model: &ExportModel,
+    min: Vec2,
+    top: f64,
+    k: f64,
+    strokes: bool,
+) -> Result<(), ExportError> {
     // Document mm (Y up) → image pixels (Y down, origin at the top-left).
     #[allow(clippy::cast_possible_truncation)]
     let map = |p: Vec2| ((p.x - min.x) * k, (top - p.y) * k);
@@ -310,7 +325,7 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
             draw(pixmap);
             return Ok(());
         }
-        let mut group = Pixmap::new(pw, ph)
+        let mut group = Pixmap::new(pixmap.width(), pixmap.height())
             .ok_or_else(|| ExportError::Failed("Could not allocate the image.".to_owned()))?;
         draw(&mut group);
         pixmap.draw_pixmap(
@@ -334,16 +349,36 @@ pub fn to_png_model(model: &ExportModel, opts: &PngOptions) -> Result<Vec<u8>, E
         rest = after;
         let draw = |p: &mut Pixmap| mine.iter().for_each(|f| draw_fill(p, f));
         match model.layers.iter().find(|l| l.id == first.layer) {
-            Some(l) => combine(&mut pixmap, l, &draw)?,
-            None => draw(&mut pixmap),
+            Some(l) => combine(pixmap, l, &draw)?,
+            None => draw(pixmap),
         }
     }
-    for layer in &model.layers {
-        combine(&mut pixmap, layer, &|p| draw_strokes(p, layer))?;
+    for layer in model.layers.iter().filter(|_| strokes) {
+        combine(pixmap, layer, &|p| draw_strokes(p, layer))?;
     }
-    pixmap
-        .encode_png()
-        .map_err(|e| ExportError::Failed(format!("Could not encode the PNG: {e}")))
+    Ok(())
+}
+
+/// The part of `model` between page points `lo` (bottom left) and `hi` (top
+/// right) as premultiplied RGBA8, `size` pixels: the canvas's layer blending
+/// preview (#459, #565), by the code that writes a PNG. `None` when it can't
+/// be drawn (nothing to show, or no memory for it).
+#[must_use]
+pub fn view(
+    model: &ExportModel,
+    lo: Vec2,
+    hi: Vec2,
+    size: (u32, u32),
+    strokes: bool,
+) -> Option<Vec<u8>> {
+    let k = f64::from(size.0) / (hi.x - lo.x);
+    if !(k.is_finite() && k > 0.0) || size.0 > MAX_SIDE || size.1 > MAX_SIDE {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(size.0, size.1)?;
+    let model = &model.dashes_as_paths(true);
+    paint(&mut pixmap, model, lo, hi.y, k, strokes).ok()?;
+    Some(pixmap.take())
 }
 
 fn skia_mode(m: locus_doc::BlendMode) -> tiny_skia::BlendMode {

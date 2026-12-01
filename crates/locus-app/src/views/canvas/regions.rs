@@ -457,7 +457,8 @@ impl AppState {
         };
         // Style fills (#338): each region in its objects' fill colour, as it
         // exports, while Show fills is on.
-        if self.view.display.fills {
+        // Blended layers are one picture (#459), in place of the fills.
+        if self.view.display.fills && !self.draw_blend(painter, rect) {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
             let filled = locus_doc::regions::paint_order(doc, self.regions());

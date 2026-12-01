@@ -325,6 +325,22 @@ impl AppState {
             &others,
             &mut links.knockout_by,
         );
+        // Both directions at once (design §8).
+        let mut both = None;
+        if !interact {
+            row(ui, "", |ui| {
+                ui.menu_button("Interact with", |ui| {
+                    for (o, name) in &others {
+                        if ui.button(name).clicked() {
+                            both = Some(*o);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Each cuts the other's regions")
+            });
+        }
         if interact {
             ui.weak("All layers interact, so Cut by isn't used.");
         }
@@ -335,10 +351,31 @@ impl AppState {
         if all != interact {
             self.apply_reporting(&Command::SetLayersInteract { on: all });
         }
+        if let Some(o) = both {
+            self.layers_interact_with(id, o);
+            return;
+        }
         let links = links.sorted();
         if links != l.regions {
             self.apply_reporting(&Command::SetLayerRegions { id, links });
         }
+    }
+
+    /// Make layers `a` and `b` cut each other's regions (#459), as one undo
+    /// step.
+    fn layers_interact_with(&mut self, a: locus_doc::LayerId, b: locus_doc::LayerId) {
+        let doc = self.doc.sketcher.document();
+        let cut = |id, by| {
+            let mut links = doc.layer(id)?.regions.clone();
+            links.cut_by.push(by);
+            let links = links.sorted();
+            Some(Command::SetLayerRegions { id, links })
+        };
+        let commands: Vec<Command> = [cut(a, b), cut(b, a)].into_iter().flatten().collect();
+        self.apply_reporting(&Command::Compound {
+            label: "Layers interact".to_owned(),
+            commands,
+        });
     }
 
     /// A layer picked in the Browser (design §2.1): name, operation,

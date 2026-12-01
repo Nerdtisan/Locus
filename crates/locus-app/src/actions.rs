@@ -231,6 +231,8 @@ pub enum Shell {
     AutoTrace,
     /// The MCP server window (desktop only, SPEC §16).
     Mcp,
+    /// The Preferences window (#565).
+    Preferences,
     /// Save the document (the app bar's Save, #324).
     Save,
     /// Open tool search at the pointer (S, design §6.1, #324).
@@ -1173,6 +1175,16 @@ pub static BUILTIN: &[Action] = &[
         &[],
         KeyScope::Global,
         Op::Shell(Shell::Mcp),
+    ),
+    a(
+        "util.preferences",
+        "Preferences…",
+        Group::View,
+        &["settings", "options", "units", "theme", "blending"],
+        "The app's own settings, in one window",
+        &[cmd(Key::Comma)],
+        KeyScope::Global,
+        Op::Shell(Shell::Preferences),
     ),
     a(
         "view.reset_layout",

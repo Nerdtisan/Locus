@@ -88,6 +88,68 @@ pub struct Settings {
     /// exists. Read leniently, like the profiles.
     #[serde(default, deserialize_with = "lenient_presets")]
     pub gradient_presets: Vec<GradientPreset>,
+    /// How layer blending is drawn on the canvas (#565). A value this
+    /// version doesn't know is the default.
+    #[serde(default, deserialize_with = "lenient_renderer")]
+    pub blend_renderer: BlendRenderer,
+}
+
+/// How blend modes and layer opacity are drawn on the canvas (#565).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendRenderer {
+    /// In software, by the code that writes a PNG.
+    #[default]
+    Raster,
+    /// By the graphics card. Not built yet.
+    Gpu,
+}
+
+impl BlendRenderer {
+    pub const ALL: [BlendRenderer; 2] = [BlendRenderer::Raster, BlendRenderer::Gpu];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            BlendRenderer::Raster => "Raster preview",
+            BlendRenderer::Gpu => "GPU blending",
+        }
+    }
+
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            BlendRenderer::Raster => {
+                "Drawn in software, matching PNG export. May redraw briefly while zooming"
+            }
+            BlendRenderer::Gpu => "Drawn by the graphics card, smooth while zooming",
+        }
+    }
+
+    /// Why it can't be used here, if it can't.
+    #[must_use]
+    pub const fn unavailable(self) -> Option<&'static str> {
+        match self {
+            BlendRenderer::Raster => None,
+            BlendRenderer::Gpu => Some("Not available yet: it needs a GPU trial first."),
+        }
+    }
+}
+
+fn lenient_renderer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BlendRenderer, D::Error> {
+    let v = serde_json::Value::deserialize(d).unwrap_or_default();
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+impl Settings {
+    /// The renderer in use: the chosen one, or Raster where it can't be
+    /// used.
+    #[must_use]
+    pub fn blending(&self) -> BlendRenderer {
+        match self.blend_renderer.unavailable() {
+            None => self.blend_renderer,
+            Some(_) => BlendRenderer::Raster,
+        }
+    }
 }
 
 /// A gradient's type and colours, by name.
@@ -198,6 +260,7 @@ impl Default for Settings {
             display: Display::default(),
             expand_tol: default_expand_tol(),
             gradient_presets: Vec::new(),
+            blend_renderer: BlendRenderer::default(),
         }
     }
 }
@@ -289,6 +352,7 @@ mod tests {
             },
             expand_tol: Default::default(),
             gradient_presets: Vec::new(),
+            blend_renderer: BlendRenderer::default(),
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
     }
@@ -366,5 +430,26 @@ mod tests {
         }
         let back: Option<Settings> = serde_json::from_value(v).ok();
         assert_eq!(back.map(|b| b.gradient_presets.len()), Some(1));
+    }
+
+    /// #565: a chosen renderer is stored; an unknown or unusable one falls
+    /// back to Raster without losing the other settings.
+    #[test]
+    fn the_blend_renderer_is_read_leniently() {
+        let s = Settings {
+            blend_renderer: BlendRenderer::Gpu,
+            auto_constrain: false,
+            ..Settings::default()
+        };
+        assert_eq!(s.blending(), BlendRenderer::Raster);
+        let mut v = serde_json::to_value(&s).unwrap_or_default();
+        let back: Option<Settings> = serde_json::from_value(v.clone()).ok();
+        assert_eq!(back.map(|b| b.blend_renderer), Some(BlendRenderer::Gpu));
+        v["blend_renderer"] = serde_json::json!("Vulkan");
+        let back: Option<Settings> = serde_json::from_value(v).ok();
+        assert_eq!(
+            back.map(|b| (b.blend_renderer, b.auto_constrain)),
+            Some((BlendRenderer::Raster, false))
+        );
     }
 }
