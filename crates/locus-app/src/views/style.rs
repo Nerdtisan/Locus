@@ -365,6 +365,29 @@ impl AppState {
                 none => *none = Some(g),
             }
         }
+        // Where a hatch would be drawn, layer by layer (#572).
+        let mut hatched: Vec<(locus_doc::LayerId, String, locus_doc::Operation)> = Vec::new();
+        for (k, f) in keys.iter().zip(&shown) {
+            let on = f
+                .as_ref()
+                .and_then(|f| f.gradient.as_deref())
+                .is_some_and(|g| {
+                    matches!(
+                        g.machine,
+                        locus_doc::gradient::GradientMachine::Hatch { .. }
+                    )
+                });
+            let layer = self
+                .region(k)
+                .filter(|_| on)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|id| doc.layer(id).map(|l| (id, l.name.clone(), l.operation)));
+            if let Some(l) = layer.filter(|l| hatched.iter().all(|h| h.0 != l.0)) {
+                hatched.push(l);
+            }
+        }
+        let profile = crate::views::machine_profile::current(doc, settings);
+        let operation = crate::views::gradient_ui::hatch_notes(ui, &hatched, profile.as_ref());
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);
         pending.merge(edit);
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
@@ -403,6 +426,16 @@ impl AppState {
         }
         if let Some(what) = expand {
             self.expand_gradients(&regions, what);
+        }
+        if let Some((id, kind)) = operation {
+            let op = crate::views::layers::operation_for(kind, profile.as_ref());
+            self.apply_reporting(&Command::SetLayerProps {
+                id,
+                props: locus_doc::LayerProps {
+                    operation: Some(op),
+                    ..locus_doc::LayerProps::default()
+                },
+            });
         }
         ui.weak("Each region has its own fill; lines always draw above fills.");
         if !settings.display.fills {

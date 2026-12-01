@@ -15,9 +15,11 @@
 use crate::state::AppState;
 use egui::{Painter, Pos2, Rect, Stroke};
 use locus_doc::StrokeStyles;
-use locus_doc::{Compensation, Document, Operation, OperationKind};
-use locus_export::{ExportModel, MachineProfile, PathSeg, Shape};
+use locus_doc::{Compensation, Document, LineStyle, Operation, OperationKind};
+use locus_export::pipeline::path_chain;
+use locus_export::{ExportModel, MachineProfile};
 use locus_geom::{EXPORT_TOL, Vec2};
+use locus_stroke::Chain;
 
 /// One polyline to draw: its operation, its true width and whether it is a
 /// hatch line (drawn thinner).
@@ -37,6 +39,10 @@ pub(crate) struct MachinePath {
     /// Follows its object's styled strokes on a Styled layer, not the
     /// centreline: drawn with a halo (owner decision 2026-11-25).
     pub styled: bool,
+    /// The cap and join the band is drawn with.
+    pub line: LineStyle,
+    /// The path as the band follows it.
+    pub chain: Chain,
 }
 
 impl MachinePath {
@@ -57,32 +63,14 @@ impl MachinePath {
     }
 }
 
-/// Arc flattening step for the preview, radians.
-const STEP: f64 = 0.05;
-
-fn push_seg(s: &PathSeg, out: &mut Vec<Vec2>) {
-    let mut pts: Vec<Vec2> = Vec::new();
-    for piece in s.shape.pieces() {
-        match piece {
-            Shape::Line(l) => pts.extend([l.a, l.b]),
-            Shape::Arc(a) => {
-                let n = (a.sweep() / STEP).ceil().max(1.0) as usize;
-                pts.extend((0..=n).map(|i| a.eval(i as f64 / n as f64)));
-            }
-            Shape::Circle(c) => {
-                let n = (core::f64::consts::TAU / STEP).ceil() as usize;
-                pts.extend((0..=n).map(|i| {
-                    c.center
-                        + Vec2::from_angle(i as f64 / n as f64 * core::f64::consts::TAU) * c.radius
-                }));
-            }
-            Shape::Cubic(c) => pts.extend(c.flatten(EXPORT_TOL)),
-        }
+/// The polyline along `chain`, in travel order.
+fn points_of(chain: &Chain) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for s in &chain.segs {
+        s.flatten_into(EXPORT_TOL, &mut out);
     }
-    if s.reversed {
-        pts.reverse();
-    }
-    out.extend(pts);
+    out.extend(chain.segs.last().map(locus_region::Seg::end));
+    out
 }
 
 /// The preview polylines of a prepared model: every exported layer.
@@ -95,13 +83,18 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
         }
         let mut ring = 0u64;
         for p in &layer.paths {
-            let mut points = Vec::new();
-            for s in &p.segs {
-                push_seg(s, &mut points);
-            }
+            // In travel order: a Bézier's clockwise arcs drawn backwards made
+            // the line double back on itself (#574).
+            let chain = path_chain(p);
+            let points = points_of(&chain);
             if points.len() < 2 {
                 continue;
             }
+            // Caps and joins: the object's on a Draw layer, round elsewhere.
+            let line = match &layer.operation {
+                Operation::Draw => layer.paint(p).line,
+                _ => LineStyle::default(),
+            };
             let band = match &layer.operation {
                 Operation::Cut(c) => c.kerf_width,
                 // A width profile's or a brush's true shape is the Stroke width view's
@@ -141,6 +134,10 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
                 }
                 _ => None,
             };
+            // A gradient's hatch on a Draw layer: a pen line per hatch line,
+            // drawn fine like an engrave fill.
+            let hatched =
+                layer.operation == Operation::Draw && p.paint.as_ref().is_some_and(|q| q.hatch);
             let styled = layer.stroke_styles == StrokeStyles::Styled
                 && p.segs.first().is_some_and(|s| {
                     layer
@@ -151,20 +148,20 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
             out.push(MachinePath {
                 points,
                 kind,
-                hatch: fill,
+                hatch: fill || hatched,
                 band,
                 row,
                 styled,
+                line,
+                chain,
             });
         }
         // An engrave fill's outline, which Fill mode doesn't mark: drawn
         // faint like the fill and never thinned, so the area always shows
         // (#531).
         for p in &layer.edges {
-            let mut points = Vec::new();
-            for s in &p.segs {
-                push_seg(s, &mut points);
-            }
+            let chain = path_chain(p);
+            let points = points_of(&chain);
             if points.len() >= 2 {
                 out.push(MachinePath {
                     points,
@@ -173,6 +170,8 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
                     band: 0.0,
                     row: None,
                     styled: false,
+                    line: LineStyle::default(),
+                    chain,
                 });
             }
         }
@@ -184,7 +183,11 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
 /// A hidden layer is still exported (export follows the layer's Export
 /// switch, not its eye), so [`layer_notes`] says so instead of drawing it.
 pub(crate) fn preview_model(doc: &Document, profile: Option<&MachineProfile>) -> ExportModel {
-    let mut model = locus_export::prepare_for(doc, false, profile).model;
+    // As the profile's format writes it (#572): dashes, extra strokes and,
+    // for DXF and HPGL, gradients' hatch.
+    let mut model = locus_export::prepare_for(doc, false, profile)
+        .model
+        .as_written(profile);
     let shown = |id: locus_doc::LayerId| doc.layer(id).is_some_and(|l| l.visible);
     model.layers.retain(|l| shown(l.id));
     model.fills.retain(|f| shown(f.layer));
@@ -197,6 +200,30 @@ fn has_line_styles(doc: &Document, layer: locus_doc::LayerId) -> bool {
     doc.entities()
         .iter()
         .any(|(_, e)| e.layer == layer && !e.construction && e.style.line.machine_styled())
+}
+
+/// Does this operation leave gradients' hatch out (ADR 0019 decision 4)?
+pub(crate) fn hatch_ignored(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::Cut(_) | Operation::Score | Operation::DragKnife(_)
+    )
+}
+
+/// Does a filled region on `layer` ask for hatch?
+fn has_hatch(doc: &Document, layer: locus_doc::LayerId) -> bool {
+    doc.region_fills().iter().any(|(k, f)| {
+        f.gradient.as_ref().is_some_and(|g| {
+            matches!(
+                g.machine,
+                locus_doc::gradient::GradientMachine::Hatch { .. }
+            )
+        }) && k
+            .bounds
+            .iter()
+            .filter_map(|b| doc.entity(locus_doc::EntityId::new(*b)))
+            .any(|e| e.layer == layer)
+    })
 }
 
 /// Per-layer notes the export model can't give (#502, #503): hidden layers
@@ -212,6 +239,13 @@ pub(crate) fn layer_notes(doc: &Document) -> Vec<String> {
             out.push(format!(
                 "{}: hidden, so not shown here, but still exported. Turn its Export off to leave it out.",
                 l.name
+            ));
+        }
+        if l.visible && exported && hatch_ignored(&l.operation) && has_hatch(doc, *id) {
+            out.push(format!(
+                "{}: a {} layer, so its gradients' hatch is ignored. Make it Engrave or Draw to mark it.",
+                l.name,
+                l.operation.kind().name()
             ));
         }
         if l.visible
@@ -375,11 +409,10 @@ impl AppState {
                 .iter()
                 .map(|q| self.view.camera.to_screen(*q - back, rect))
                 .collect();
+            let to = |q: Vec2| self.view.camera.to_screen(q - back, rect);
             if let Some(band) = band_px(p, pt_per_mm, self.view.stroke_on) {
-                painter.add(egui::Shape::line(
-                    pts.clone(),
-                    Stroke::new(band, colour.gamma_multiply(0.3)),
-                ));
+                let c = colour.gamma_multiply(0.3);
+                super::band::draw(painter, (&p.chain, &p.line), to, pt_per_mm, band, c);
             }
             // The engrave fill is faint, so its spacing reads and the
             // region's own fill shows through (#455).
@@ -391,12 +424,13 @@ impl AppState {
             if p.styled {
                 // The halo marks a path that follows its object's styled
                 // strokes (owner decision 2026-11-25).
-                painter.add(egui::Shape::line(
-                    pts.clone(),
-                    Stroke::new(w + 5.0, colour.gamma_multiply(0.25)),
-                ));
+                let (line, c) = (LineStyle::default(), colour.gamma_multiply(0.25));
+                super::band::draw(painter, (&p.chain, &line), to, pt_per_mm, w + 5.0, c);
             }
-            painter.add(egui::Shape::line(pts, Stroke::new(w, c)));
+            painter.add(egui::Shape::line(
+                super::band::thin(&pts),
+                Stroke::new(w, c),
+            ));
         }
     }
 }
@@ -863,6 +897,8 @@ mod tests {
             band: 0.0,
             row: Some((r, 0.1)),
             styled: Default::default(),
+            line: LineStyle::default(),
+            chain: Chain::default(),
         };
         // 0.1 mm at 10 pt/mm is 1 pt apart: every 4th row.
         let shown: Vec<u64> = (0..12).filter(|r| row(*r).shown_at(10.0)).collect();
@@ -1185,5 +1221,152 @@ mod tests {
         assert!(((hi - lo) - 40.2).abs() < 1e-9);
         assert!(svg.contains("width=\"40.3mm\""), "{svg}");
         assert!(svg.contains("cx=\"20.15\" cy=\"15.15\" r=\"4.9\""), "{svg}");
+    }
+
+    /// A 60 × 40 mm rectangle whose region has a hatched gradient.
+    fn hatched(op: Operation) -> Document {
+        use locus_doc::gradient::{Gradient, GradientMachine};
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let p: Vec<_> = [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)]
+            .map(|(x, y)| {
+                add(Geom::Point {
+                    pos: Vec2::new(x, y),
+                })
+            })
+            .to_vec();
+        for i in 0..4 {
+            add(Geom::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            });
+        }
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.5,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        let key = locus_doc::regions::regions(ed.document())[0].key.clone();
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                gradient: Some(Box::new(g)),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(op),
+                ..LayerProps::default()
+            },
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    /// #572: the preview draws what the profile's format writes: hatch with
+    /// a plotter, DXF or HPGL profile and on Engrave layers; not for SVG,
+    /// no profile, or a Cut layer, which says so.
+    #[test]
+    fn hatch_shows_where_it_is_written() {
+        let profile = |id: &str, format: &str| {
+            let mut p = locus_export::profile::find(id, &[]).unwrap();
+            p.format = format.to_owned();
+            Some(p)
+        };
+        let cases = [
+            (None, false),
+            (profile("generic-svg", "svg"), false),
+            (profile("lightburn", "dxf"), true),
+            (profile("cricut", "svg"), false),
+            (profile("hpgl", "hpgl"), true),
+            (profile("hpgl", "svg"), true), // a plotter, whatever it writes
+        ];
+        for (p, lines) in &cases {
+            let d = hatched(Operation::Draw);
+            let model = preview_model(&d, p.as_ref());
+            let got = paths(&model);
+            assert_eq!(got.len() > 10, *lines, "{p:?}");
+            assert_eq!(got.iter().any(|m| m.hatch), *lines, "{p:?}");
+            if p.as_ref().is_some_and(|p| !p.keeps_fills()) {
+                // Exactly the geometry the writer is given.
+                let made = locus_export::prepare_for(&d, false, p.as_ref()).model;
+                assert_eq!(model.layers, made.dashes_as_paths(false).layers);
+            }
+            let engrave = locus_doc::OperationKind::Engrave.default_operation();
+            let e = hatched(engrave);
+            assert!(paths(&preview_model(&e, p.as_ref())).len() > 10);
+            assert!(layer_notes(&e).is_empty());
+            let cut = hatched(Operation::Cut(CutParams::default()));
+            assert_eq!(paths(&preview_model(&cut, p.as_ref())).len(), 1);
+            let n = layer_notes(&cut);
+            assert!(n.iter().any(|s| s.contains("hatch is ignored")), "{n:?}");
+        }
+    }
+
+    /// #574: the preview follows a Bézier without doubling back, whichever
+    /// way it turns (the owner's S-shaped one).
+    #[test]
+    fn a_bezier_is_followed_in_travel_order() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: locus_doc::Style {
+                    width: 14.3,
+                    ..locus_doc::Style::default()
+                },
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let p = [
+            (-80.0, -10.0),
+            (-15.16, 72.7),
+            (87.22, -84.89),
+            (170.0, 20.0),
+        ]
+        .map(|(x, y)| {
+            add(Geom::Point {
+                pos: Vec2::new(x, y),
+            })
+        });
+        add(Geom::Bezier {
+            start: p[0],
+            start_ctrl: p[1],
+            end_ctrl: p[2],
+            end: p[3],
+        });
+        let got = paths(&preview_model(ed.document(), None));
+        assert_eq!(got.len(), 1);
+        let pts = &got[0].points;
+        let length: f64 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let chain: f64 = got[0]
+            .chain
+            .segs
+            .iter()
+            .map(locus_region::Seg::length)
+            .sum();
+        assert!((length - chain).abs() < 0.01, "{length} {chain}");
+        for w in pts.windows(3) {
+            assert!((w[1] - w[0]).dot(w[2] - w[1]) >= 0.0, "doubles back: {w:?}");
+        }
+        assert!(got[0].band > 14.0);
     }
 }

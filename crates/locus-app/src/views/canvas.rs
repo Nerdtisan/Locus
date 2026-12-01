@@ -17,6 +17,7 @@ use locus_geom::{Aabb, Vec2};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod ai;
+mod band;
 mod bed;
 mod blend_raster;
 pub(crate) mod calibrate_tool;
@@ -42,6 +43,7 @@ mod text_dialog;
 mod width_panel;
 mod width_tool;
 
+pub(crate) use band::{draw as draw_band, thin};
 pub(crate) use blend_raster::BlendRaster;
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
@@ -49,7 +51,7 @@ pub(crate) use dialog::count;
 pub(crate) use gradient_handles::GradientDrag;
 #[cfg(test)]
 pub(crate) use machine::preview_model;
-pub(crate) use machine::{MachinePath, legend, paths as machine_paths};
+pub(crate) use machine::{MachinePath, hatch_ignored, legend, paths as machine_paths};
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
 pub(crate) use offset_tool::OffsetDraft;

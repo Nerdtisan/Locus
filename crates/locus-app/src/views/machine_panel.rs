@@ -14,7 +14,7 @@
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::view::View;
-use crate::views::canvas::MachinePath;
+use crate::views::canvas::{MachinePath, draw_band, thin};
 use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use locus_doc::{Command, OperationKind};
 use locus_export::profile::{Bed, Origin};
@@ -411,18 +411,15 @@ fn bed_canvas(
         let c = crate::views::op_chip::colour(p.kind, dark);
         let pts: Vec<Pos2> = p.points.iter().map(|q| to(*q + shift)).collect();
         if let Some(band) = bed_band(p, scale, widths) {
-            painter.add(egui::Shape::line(
-                pts.clone(),
-                Stroke::new(band, c.gamma_multiply(0.3)),
-            ));
+            let (path, c) = ((&p.chain, &p.line), c.gamma_multiply(0.3));
+            draw_band(&painter, path, |q| to(q + shift), scale, band, c);
         }
         // The halo of a path that follows its styled strokes, as on the
         // canvas (the legend's note is about both).
         if p.styled {
-            painter.add(egui::Shape::line(
-                pts.clone(),
-                Stroke::new(5.0, c.gamma_multiply(0.25)),
-            ));
+            let (line, c) = (locus_doc::LineStyle::default(), c.gamma_multiply(0.25));
+            let path = (&p.chain, &line);
+            draw_band(&painter, path, |q| to(q + shift), scale, 5.0, c);
         }
         // Faint engrave fill (#455): its spacing reads, fills show through.
         let (width, c) = if p.hatch {
@@ -430,7 +427,7 @@ fn bed_canvas(
         } else {
             (1.25, c)
         };
-        painter.add(egui::Shape::line(pts, Stroke::new(width, c)));
+        painter.add(egui::Shape::line(thin(&pts), Stroke::new(width, c)));
     }
     if let Some(b) = visual {
         let moved = Aabb::from_points(b.min + shift, b.max + shift);
@@ -960,6 +957,8 @@ mod tests {
             band: 4.0,
             row: None,
             styled: Default::default(),
+            line: Default::default(),
+            chain: Default::default(),
         };
         let geom = job_bounds(std::slice::from_ref(&line)).unwrap();
         assert!(fit_message(geom, &bed, Units::Mm).is_none());
@@ -994,6 +993,8 @@ mod tests {
                     band: 0.3,
                     row: None,
                     styled: false,
+                    line: Default::default(),
+                    chain: Default::default(),
                 }],
                 t: 0.0,
             }
