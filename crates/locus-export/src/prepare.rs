@@ -12,7 +12,7 @@ use crate::ops::apply_operations;
 use crate::order::order;
 use crate::pipeline::{ExportModel, collect};
 use crate::profile::{MachineKind, MachineProfile};
-use crate::validate::{Report, validate_for};
+use crate::validate::{Issue, IssueKind, Report, Severity, validate_for};
 use locus_doc::Document;
 
 /// Result of preparing a document for export.
@@ -70,7 +70,22 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
         model.frame = Some(bed.rect());
     }
     // Validate before ordering: the order stage only permutes and re-starts paths.
-    let report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
+    let mut report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
+    // A pen plotter draws wide strokes as outline and hatch (#578). After
+    // the checks, which are about the drawing's own paths.
+    if let Some(pen) = profile.and_then(MachineProfile::plot_pen) {
+        for (layer, entity) in crate::plot::plot_strokes(&mut model, pen) {
+            report.issues.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::PlotFill,
+                layer,
+                entities: vec![entity],
+                message: "too many lines to fill a wide stroke: plotted as its outline only; \
+                          use a wider pen in the machine profile, or a thinner stroke"
+                    .to_owned(),
+            });
+        }
+    }
     order(&mut model);
     Prepared {
         model,
@@ -168,5 +183,60 @@ mod tests {
         assert!(!p.blocked());
         assert!(p.fixes.is_empty());
         assert!(p.model.is_empty());
+    }
+
+    /// #578: a plotter profile draws a wide stroke as outline and hatch in
+    /// the model every writer and the preview start from; the pen is the
+    /// profile's, or a new object's width; other machines are untouched.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn plotters_fill_wide_strokes() {
+        use locus_doc::{Command, Editor, Geom, Style};
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom, style| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let mut pt = |x| {
+            let pos = locus_geom::Vec2::new(x, 50.0);
+            add(Geom::Point { pos }, Style::default())
+        };
+        let (start, end) = (pt(50.0), pt(80.0));
+        let wide = Style {
+            width: 3.0,
+            ..Style::default()
+        };
+        add(Geom::Line { start, end }, wide);
+        let doc = ed.document();
+        let plotter = crate::profile::find("hpgl", &[]).unwrap();
+        assert_eq!(plotter.plot_pen(), Some(locus_doc::DEFAULT_WIDTH));
+        let p = prepare_for(doc, false, Some(&plotter));
+        assert!(p.report.issues.is_empty(), "{:?}", p.report.issues);
+        let paths = &p.model.layers[0].paths;
+        assert!(paths.len() > 10);
+        // The preview's split and every writer's keep these paths.
+        assert_eq!(&p.model.as_written(Some(&plotter)).layers[0].paths, paths);
+        assert_eq!(&p.model.dashes_as_paths(true).layers[0].paths, paths);
+        let svg = String::from_utf8(crate::to_svg_model(&p.model)).unwrap();
+        assert!(svg.contains("stroke-width=\"0.4\"") && !svg.contains("stroke-width=\"3\""));
+        // The profile's own pen is used, and a pen as wide draws one line.
+        let mut thick = plotter.clone();
+        thick.defaults.pen_width_mm = Some(1.0);
+        let q = prepare_for(doc, false, Some(&thick));
+        assert!(q.model.layers[0].paths.len() < paths.len());
+        thick.defaults.pen_width_mm = Some(3.0);
+        let q = prepare_for(doc, false, Some(&thick));
+        assert_eq!(q.model.layers[0].paths.len(), 1);
+        for other in [None, crate::profile::find("cricut", &[])] {
+            let q = prepare_for(doc, false, other.as_ref());
+            assert_eq!(q.model.layers[0].paths.len(), 1);
+        }
     }
 }

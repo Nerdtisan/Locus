@@ -105,6 +105,26 @@ impl StrokeStyles {
     }
 }
 
+/// How a pen plotter draws a Draw layer's strokes that are wider than its
+/// pen (#578, ADR 0019 decision 4; owner default 2026-11-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlotFill {
+    /// The stroke's outline, and hatch lines that fill it.
+    #[default]
+    OutlineHatch,
+    /// The outline only.
+    Outline,
+    /// Once along the path, whatever the width.
+    Centreline,
+}
+
+impl PlotFill {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The pen a Draw layer had before M5 (`DrawParams::default()`), so files that
 /// never changed it migrate to the default style and save nothing extra.
 pub const DEFAULT_WIDTH: f64 = 0.4;

@@ -30,6 +30,9 @@ pub enum IssueKind {
     Degenerate,
     /// Geometry reaches past the selected profile's machine bed (SPEC §8, #237).
     OutsideBed,
+    /// A wide stroke's plotter fill has too many lines: plotted as its
+    /// outline only (#578).
+    PlotFill,
 }
 
 #[derive(Debug, Clone, PartialEq)]

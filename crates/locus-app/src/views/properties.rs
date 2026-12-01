@@ -81,7 +81,38 @@ fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     );
 }
 
+/// The Filled strokes choices (#578): label and hint, shared by the layer's
+/// Inspector and the Machine preview pane.
+pub(crate) const PLOT_FILLS: [(locus_doc::PlotFill, &str, &str); 3] = [
+    (
+        locus_doc::PlotFill::OutlineHatch,
+        "Outline + hatch",
+        "A pen plotter draws a wide stroke's outline, then lines that fill it",
+    ),
+    (
+        locus_doc::PlotFill::Outline,
+        "Outline",
+        "A pen plotter draws a wide stroke's outline only",
+    ),
+    (
+        locus_doc::PlotFill::Centreline,
+        "Centreline",
+        "A pen plotter draws once along the path, whatever its width",
+    ),
+];
+
 impl AppState {
+    /// How a plotter draws `layer`'s wide strokes (#578): one undo step.
+    pub(crate) fn set_plot_fill(&mut self, layer: locus_doc::LayerId, v: locus_doc::PlotFill) {
+        self.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                plot_fill: Some(v),
+                ..locus_doc::LayerProps::default()
+            },
+        });
+    }
+
     /// The Inspector (M5 design §2.1, #331): changes with the selection.
     /// Nothing selected: Document and the current Style. Curves: a header
     /// with type, count and state, Layer, Construction, Geometry, Style and
@@ -465,6 +496,28 @@ impl AppState {
                         ..locus_doc::LayerProps::default()
                     },
                 });
+            }
+        }
+        // Draw layers: wide strokes on a pen plotter (#578, design §8).
+        if matches!(l.operation, locus_doc::Operation::Draw) {
+            let picked = row(ui, "Filled strokes", |ui| {
+                let mut picked = None;
+                ui.vertical(|ui| {
+                    for (v, label, tip) in PLOT_FILLS {
+                        if ui
+                            .radio(l.plot_fill == v, label)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            picked = Some(v);
+                        }
+                    }
+                    ui.weak("On a pen plotter, for strokes wider than the pen");
+                });
+                picked
+            });
+            if let Some(v) = picked.filter(|v| *v != l.plot_fill) {
+                self.set_plot_fill(id, v);
             }
         }
         self.layer_blend_rows(ui, id, &l);

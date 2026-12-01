@@ -659,7 +659,7 @@ fn machine_row(doc: &Document, ids: &[EntityId]) -> Option<String> {
     let kind = l.operation.kind();
     Some(match kind {
         OperationKind::Draw => {
-            "Draw layer: SVG, PDF and PNG draw the caps and joins; a plotter draws the centreline."
+            "Draw layer: SVG, PDF and PNG draw the caps and joins; a pen plotter draws strokes wider than its pen as the layer's Filled strokes setting says."
                 .to_owned()
         }
         OperationKind::Reference => return None,

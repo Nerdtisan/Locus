@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 37;
+pub const CURRENT_VERSION: u32 = 38;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -141,6 +141,7 @@ impl From<LayerV2> for Layer {
             locked: l.locked,
             export_enabled: l.export_enabled,
             stroke_styles: Default::default(),
+            plot_fill: Default::default(),
             blend: Default::default(),
             opacity: 1.0,
             regions: Default::default(),
@@ -1880,8 +1881,69 @@ impl From<FileV36> for FileV37 {
     }
 }
 
-/// The newest on-disk shape. When adding v38, point this at `FileV38`.
-type Latest = FileV37;
+/// v38: how a pen plotter draws wide strokes (#578): `Layer` gains
+/// `plot_fill`, omitted at its default, outline and hatch (the owner's
+/// default for every drawing). The shape is v37's; the version stops an
+/// older build from dropping the choice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV38 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV37> for FileV38 {
+    fn from(f: FileV37) -> Self {
+        FileV38 {
+            format_version: 38,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v39, point this at `FileV39`.
+type Latest = FileV38;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -1969,13 +2031,15 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV37>(text)?
+        parse::<FileV38>(text)?
+    } else if header.format_version == 37 {
+        FileV38::from(parse::<FileV37>(text)?)
     } else if header.format_version == 36 {
-        FileV37::from(parse::<FileV36>(text)?)
+        FileV38::from(FileV37::from(parse::<FileV36>(text)?))
     } else if header.format_version == 35 {
-        FileV37::from(FileV36::from(parse::<FileV35>(text)?))
+        FileV38::from(FileV37::from(FileV36::from(parse::<FileV35>(text)?)))
     } else {
-        FileV37::from(FileV36::from(FileV35::from(
+        FileV38::from(FileV37::from(FileV36::from(FileV35::from(
             if header.format_version == 34 {
                 parse::<FileV34>(text)?
             } else if header.format_version == 33 {
@@ -2098,7 +2162,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                     },
                 ))))
             },
-        )))
+        ))))
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -2501,6 +2565,7 @@ mod tests {
                     locked: false,
                     export_enabled: true,
                     stroke_styles: Default::default(),
+                    plot_fill: Default::default(),
                     blend: Default::default(),
                     opacity: 1.0,
                     regions: Default::default(),
@@ -4030,21 +4095,51 @@ mod tests {
     }
 
     #[test]
-    fn v37_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v37_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v37/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 37"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v37());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("plot_fill"), "the default isn't written");
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v38() -> Document {
+        // `sample_v37()` with one layer's strokes plotted as outlines.
+        let mut ed = Editor::new(sample_v37());
+        ed.apply(&Command::SetLayerProps {
+            id: Document::default_layer(),
+            props: crate::command::LayerProps {
+                plot_fill: Some(crate::style::PlotFill::Outline),
+                ..crate::command::LayerProps::default()
+            },
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v38_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v38/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v37()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v38()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 37"));
-        assert!(text.contains("cut_out: true"));
-        assert_eq!(load(&text).unwrap(), sample_v37());
+        assert!(text.contains("format_version: 38"));
+        assert!(text.contains("plot_fill: Outline"));
+        assert_eq!(load(&text).unwrap(), sample_v38());
         assert_eq!(
-            save(&sample_v37()).unwrap(),
+            save(&sample_v38()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

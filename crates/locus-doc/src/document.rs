@@ -14,7 +14,7 @@ use crate::ids::{BooleanId, ConstraintId, EntityId, LayerId, MAX_ID, RecipeId};
 use crate::layer_links::{BlendMode, RegionLinks};
 use crate::operation::Operation;
 use crate::recipe::Recipe;
-use crate::style::StrokeStyles;
+use crate::style::{PlotFill, StrokeStyles};
 use locus_geom::{Arc, Circle, Cubic, Line, Unit, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +36,10 @@ pub struct Layer {
     /// format v25). Omitted at its default, Centreline.
     #[serde(default, skip_serializing_if = "StrokeStyles::is_default")]
     pub stroke_styles: StrokeStyles,
+    /// Draw layers on a pen plotter: how strokes wider than the pen are
+    /// plotted (#578, format v38). Omitted at its default.
+    #[serde(default, skip_serializing_if = "PlotFill::is_default")]
+    pub plot_fill: PlotFill,
     /// How its fills and strokes combine with what is under them (#459):
     /// visual only, machines ignore it. Omitted at Normal.
     #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
@@ -230,6 +234,7 @@ impl Document {
             locked: false,
             export_enabled: true,
             stroke_styles: Default::default(),
+            plot_fill: Default::default(),
             blend: BlendMode::Normal,
             opacity: 1.0,
             regions: RegionLinks::default(),

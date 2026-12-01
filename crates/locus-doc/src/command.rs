@@ -466,6 +466,9 @@ pub struct LayerProps {
     /// Centreline or Styled, on machine layers (#428).
     #[serde(default)]
     pub stroke_styles: Option<crate::style::StrokeStyles>,
+    /// How a plotter draws wide strokes, on Draw layers (#578).
+    #[serde(default)]
+    pub plot_fill: Option<crate::style::PlotFill>,
 }
 
 /// One reversible state change: the state of an item before and after.
@@ -1132,6 +1135,7 @@ fn exec(
                 locked: false,
                 export_enabled: true,
                 stroke_styles: Default::default(),
+                plot_fill: Default::default(),
                 blend: Default::default(),
                 opacity: 1.0,
                 regions: Default::default(),
@@ -1172,6 +1176,9 @@ fn exec(
             }
             if let Some(v) = props.stroke_styles {
                 after.stroke_styles = v;
+            }
+            if let Some(v) = props.plot_fill {
+                after.plot_fill = v;
             }
             Document::check_layer(&after)?;
             if doc.image(*id).is_some() && !matches!(after.operation, Operation::Reference) {

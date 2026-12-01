@@ -338,7 +338,19 @@ pub(crate) fn notes(profile: Option<&MachineProfile>, model: &ExportModel) -> Ve
             _ => {}
         }
     }
-    if draw {
+    if let Some(pen) = profile.and_then(MachineProfile::plot_pen)
+        && draw
+    {
+        out.push(format!(
+            "Pen {} mm ({}): wider strokes are drawn as each Draw layer's Filled strokes setting says.",
+            crate::views::machine_profile::trim_mm(pen),
+            if profile.is_some_and(|p| p.defaults.pen_width_mm.is_some()) {
+                "this profile's pen width"
+            } else {
+                "this profile sets no pen width; set one under Manage profiles"
+            }
+        ));
+    } else if draw {
         out.push(
             "Draw layers have no machine compensation: shown at each object's pen width."
                 .to_owned(),
@@ -466,6 +478,8 @@ pub(crate) struct LegendRow {
     pub id: locus_doc::LayerId,
     /// Machine layers: Centreline or Styled (#502); `None` elsewhere.
     pub stroke_styles: Option<StrokeStyles>,
+    /// Draw layers: how a plotter draws wide strokes (#578).
+    pub plot_fill: Option<locus_doc::PlotFill>,
 }
 
 /// The legend's rows: every layer in export order with its operation (#420),
@@ -484,6 +498,7 @@ pub(crate) fn legend(doc: &Document) -> Vec<LegendRow> {
                 hidden: !l.visible,
                 id: *id,
                 stroke_styles: is_machine(&l.operation).then_some(l.stroke_styles),
+                plot_fill: (kind == OperationKind::Draw).then_some(l.plot_fill),
             }
         })
         .collect()

@@ -8,7 +8,8 @@
 //! model and never the [`Document`] (SPEC §11).
 
 use locus_doc::{
-    Align, Document, EntityId, Geom, LayerId, LineStyle, Operation, Stroke, StrokeStyles, Style,
+    Align, Document, EntityId, Geom, LayerId, LineStyle, Operation, PlotFill, Stroke, StrokeStyles,
+    Style,
 };
 use locus_geom::{Aabb, Arc, Circle, Cubic, EXPORT_TOL, Line, Piece, Vec2};
 use std::collections::{BTreeMap, VecDeque};
@@ -238,6 +239,8 @@ pub struct ExportLayer {
     pub styles: BTreeMap<EntityId, Style>,
     /// Machine layers: cut the centreline or the styled outline (#428).
     pub stroke_styles: StrokeStyles,
+    /// Draw layers: how a plotter draws strokes wider than its pen (#578).
+    pub plot_fill: PlotFill,
     /// The outline of an engrave fill whose mode doesn't mark it (Fill,
     /// #455): never written, kept so a preview can show where the fill is
     /// (#531: a narrow fill's hatch thins to nothing when zoomed out).
@@ -268,6 +271,7 @@ impl ExportLayer {
             hairline: DEFAULT_HAIRLINE_MM,
             styles: BTreeMap::new(),
             stroke_styles: StrokeStyles::default(),
+            plot_fill: PlotFill::default(),
             edges: Vec::new(),
             gradient_areas: Vec::new(),
             knockouts: Vec::new(),
@@ -832,6 +836,7 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         .map(|(id, l)| {
             let mut el = ExportLayer::new(*id, l.name.clone(), l.colour, l.operation);
             el.stroke_styles = l.stroke_styles;
+            el.plot_fill = l.plot_fill;
             if el.uses_object_style() {
                 el.blend = l.blend;
                 el.opacity = l.opacity.clamp(0.0, 1.0);
@@ -1169,6 +1174,19 @@ fn translated(shape: Shape, d: Vec2) -> Shape {
 
 /// One region piece as an export segment: a clockwise arc is the
 /// counter-clockwise arc travelled backwards.
+/// `c`'s pieces as a path of `entity`, drawn in `paint`.
+pub(crate) fn chain_path(
+    c: &locus_stroke::Chain,
+    entity: EntityId,
+    paint: Paint,
+) -> Option<ExportPath> {
+    (!c.segs.is_empty()).then(|| ExportPath {
+        segs: c.segs.iter().map(|s| seg_path(*s, entity)).collect(),
+        closed: c.closed,
+        paint: Some(paint),
+    })
+}
+
 fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
     let (shape, reversed) = match seg {
         locus_region::Seg::Line { a, b } => (Shape::Line(Line::new(a, b)), false),
