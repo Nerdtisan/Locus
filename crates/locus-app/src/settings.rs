@@ -218,6 +218,28 @@ impl Settings {
         self.gradient_presets.push(p);
         true
     }
+
+    /// Rename preset `i`; `false` for a name that can't be used or is taken.
+    pub fn rename_gradient(&mut self, i: usize, name: &str) -> bool {
+        let name = name.trim();
+        let taken = self
+            .gradient_presets
+            .iter()
+            .enumerate()
+            .any(|(k, p)| k != i && p.name == name);
+        let Some(p) = self.gradient_presets.get_mut(i).filter(|_| !taken) else {
+            return false;
+        };
+        let renamed = GradientPreset {
+            name: name.to_owned(),
+            ..p.clone()
+        };
+        let ok = renamed.valid();
+        if ok {
+            *p = renamed;
+        }
+        ok
+    }
 }
 
 fn default_expand_tol() -> f64 {

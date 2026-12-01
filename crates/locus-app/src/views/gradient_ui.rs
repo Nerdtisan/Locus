@@ -25,6 +25,16 @@ pub(crate) enum Type {
 }
 
 impl Type {
+    fn name(self) -> &'static str {
+        match self {
+            Type::Solid => "Solid",
+            Type::Linear => "Linear",
+            Type::Radial => "Radial",
+            Type::Elliptical => "Elliptical",
+            Type::Conic => "Conic",
+        }
+    }
+
     fn of(g: Option<&Gradient>) -> Self {
         match g.map(|g| g.kind) {
             None => Type::Solid,
@@ -238,13 +248,13 @@ pub(crate) fn fields(
     ui.horizontal(|ui| {
         ui.label("Type");
         let choices = [
-            (Type::Solid, "Solid"),
-            (Type::Linear, "Linear"),
-            (Type::Radial, "Radial"),
-            (Type::Elliptical, "Elliptical"),
-            (Type::Conic, "Conic"),
-        ];
-        let choices = choices.map(|(t, l)| (Some(t), l));
+            Type::Solid,
+            Type::Linear,
+            Type::Radial,
+            Type::Elliptical,
+            Type::Conic,
+        ]
+        .map(|t| (Some(t), t.name()));
         if let Some(t) = crate::theme::segmented(ui, kind, &choices) {
             out.kind = t;
         }
@@ -490,39 +500,162 @@ fn built_in() -> Vec<(&'static str, Gradient)> {
     ]
 }
 
-/// Presets ▾: apply one, keep the first region's gradient as one, or delete
-/// one of the user's. A preset sets the colours; each region keeps its own
-/// type and ends, unless the preset was saved with its type (#580).
+/// What a preset keeps of the gradients in the selection, each once: their
+/// type and colours (#598).
+fn distinct(shown: &[Option<RegionFill>]) -> Vec<Gradient> {
+    let mut out: Vec<Gradient> = Vec::new();
+    for g in shown
+        .iter()
+        .flatten()
+        .filter(|f| f.painted().is_some())
+        .filter_map(|f| f.gradient.as_deref())
+    {
+        if !out.iter().any(|o| o.kind == g.kind && o.stops == g.stops) {
+            out.push(g.clone());
+        }
+    }
+    out
+}
+
+/// A gradient's colours along its length, as a small picture.
+fn strip(ui: &mut Ui, g: &Gradient) -> egui::Response {
+    const N: u16 = 24;
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(36.0, 12.0), egui::Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, 2.0, egui::Color32::WHITE);
+    for i in 0..N {
+        let (c, a) = g.colour((f64::from(i) + 0.5) / f64::from(N));
+        // On white, as it prints.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let [red, green, blue] =
+            c.map(|v| (v * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8);
+        let w = r.width() / f32::from(N);
+        let x = r.left() + f32::from(i) * w;
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x, r.top()),
+                egui::pos2(x + w + 0.5, r.bottom()).min(r.max),
+            ),
+            0.0,
+            egui::Color32::from_rgb(red, green, blue),
+        );
+    }
+    p.rect_stroke(
+        r,
+        2.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    resp
+}
+
+/// What a preset sets besides colours.
+fn sets(g: &Gradient, with_type: bool) -> &'static str {
+    if with_type {
+        Type::of(Some(g)).name()
+    } else {
+        "Colours"
+    }
+}
+
+/// A preset's row: its colours, its name and what it sets. A click picks it.
+fn preset_row(ui: &mut Ui, name: &str, g: &Gradient, with_type: bool) -> bool {
+    let mut picked = strip(ui, g).clicked();
+    picked |= ui.button(name).clicked();
+    ui.weak(sets(g, with_type)).on_hover_text(if with_type {
+        "Picking it sets the colours and this type"
+    } else {
+        "Picking it sets the colours only: the gradient keeps its type"
+    });
+    picked
+}
+
+/// The Presets menu's text boxes and choices between frames.
+#[derive(Debug, Clone, Default)]
+struct PresetMenu {
+    name: String,
+    with_type: bool,
+    /// Which of the selection's gradients to save.
+    which: usize,
+    /// The preset being renamed, and its new name.
+    rename: Option<(usize, String)>,
+}
+
+/// Presets ▾: apply one, keep one of the selection's gradients as one, or
+/// update, rename or delete one of the user's. A preset sets the colours;
+/// each region keeps its own type and ends, unless the preset was saved with
+/// its type (#580). Every row shows its colours and type (#598).
 pub(crate) fn presets_row(
     ui: &mut Ui,
     shown: &[Option<RegionFill>],
     settings: &mut crate::settings::Settings,
 ) -> Option<GradientPatch> {
-    let first = shown.iter().flatten().find(|f| f.painted().is_some())?;
-    let current = first.gradient.as_deref().cloned();
+    shown.iter().flatten().find(|f| f.painted().is_some())?;
+    let choices = distinct(shown);
+    let id = egui::Id::new("locus.gradient.preset_name");
+    let mut state: PresetMenu = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    // The first preset's gradient while the choice no longer exists.
+    let which = state.which.min(choices.len().saturating_sub(1));
+    let current = choices.get(which).cloned();
     let mut pick: Option<(Gradient, bool)> = None;
     let mut delete = None;
+    let mut update = None;
+    let mut renamed = None;
     // It holds a text box, so only a click outside or a pick closes it (#570).
     let menu = egui::containers::menu::MenuButton::new("Presets ▾").config(
         egui::containers::menu::MenuConfig::new()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
     );
     menu.ui(ui, |ui| {
-        ui.set_min_width(180.0);
+        ui.set_min_width(240.0);
         for (name, g) in built_in() {
-            if ui.button(name).clicked() {
-                pick = Some((g, false));
-                ui.close();
-            }
+            ui.horizontal(|ui| {
+                if preset_row(ui, name, &g, false) {
+                    pick = Some((g, false));
+                    ui.close();
+                }
+            });
         }
         if !settings.gradient_presets.is_empty() {
             ui.separator();
         }
         for (i, p) in settings.gradient_presets.iter().enumerate() {
             ui.horizontal(|ui| {
-                if ui.button(&p.name).clicked() {
+                if let Some((_, name)) = state.rename.as_mut().filter(|(k, _)| *k == i) {
+                    strip(ui, &p.gradient);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(name)
+                            .id(id.with("rename"))
+                            .char_limit(crate::settings::MAX_PRESET_NAME)
+                            .desired_width(110.0),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Rename").clicked() || enter {
+                        renamed = Some((i, name.clone()));
+                    }
+                    return;
+                }
+                if preset_row(ui, &p.name, &p.gradient, p.with_type) {
                     pick = Some((p.gradient.clone(), p.with_type));
                     ui.close();
+                }
+                if let Some(g) = &current
+                    && ui
+                        .small_button("Update")
+                        .on_hover_text(format!(
+                            "Save the {} gradient below over this preset",
+                            Type::of(Some(g)).name()
+                        ))
+                        .clicked()
+                {
+                    update = Some(i);
+                }
+                if ui
+                    .small_button("Rename")
+                    .on_hover_text("Rename this preset")
+                    .clicked()
+                {
+                    state.rename = Some((i, p.name.clone()));
                 }
                 if ui
                     .small_button("✕")
@@ -533,35 +666,74 @@ pub(crate) fn presets_row(
                 }
             });
         }
-        if let Some(g) = &current {
-            ui.separator();
-            let id = egui::Id::new("locus.gradient.preset_name");
-            let (mut name, mut with_type): (String, bool) =
-                ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let Some(g) = &current else { return };
+        ui.separator();
+        if choices.len() > 1 {
+            ui.label("The selected regions differ. Save which?");
+            for (i, c) in choices.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let on = strip(ui, c).clicked();
+                    let name = Type::of(Some(c)).name();
+                    if ui.selectable_label(i == which, name).clicked() || on {
+                        state.which = i;
+                    }
+                });
+            }
+        } else {
             ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut name)
-                        .id(id.with("edit"))
-                        .hint_text("Save as…")
-                        .char_limit(crate::settings::MAX_PRESET_NAME)
-                        .desired_width(110.0),
-                );
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Save").clicked() || enter)
-                    && settings.keep_gradient(&name, g, with_type)
-                {
-                    name.clear();
-                }
+                strip(ui, g);
+                ui.weak(Type::of(Some(g)).name());
             });
-            crate::theme::checkbox(ui, &mut with_type, "Colours and type").on_hover_text(
-                "Off: the preset sets colours only. On: it also sets the gradient's type.",
+        }
+        let exists = settings
+            .gradient_presets
+            .iter()
+            .any(|p| p.name == state.name.trim());
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut state.name)
+                    .id(id.with("edit"))
+                    .hint_text("Save as…")
+                    .char_limit(crate::settings::MAX_PRESET_NAME)
+                    .desired_width(110.0),
             );
-            ui.data_mut(|d| d.insert_temp(id, (name, with_type)));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let save = if exists { "Replace" } else { "Save" };
+            if (ui.button(save).clicked() || enter)
+                && settings.keep_gradient(&state.name, g, state.with_type)
+            {
+                state.name.clear();
+            }
+        });
+        crate::theme::checkbox(ui, &mut state.with_type, "Colours and type").on_hover_text(
+            "Off: the preset sets colours only. On: it also sets the gradient's type.",
+        );
+        ui.weak(if state.with_type {
+            format!(
+                "Saves the colours and the type {}.",
+                Type::of(Some(g)).name()
+            )
+        } else {
+            "Saves the colours only.".to_owned()
+        });
+        if exists {
+            let warn = ui.visuals().warn_fg_color;
+            ui.colored_label(warn, "Replaces the preset with this name.");
         }
     });
+    if let (Some(i), Some(g)) = (update, &current) {
+        settings.gradient_presets[i].gradient = g.clone();
+    }
+    if let Some((i, name)) = renamed
+        && settings.rename_gradient(i, &name)
+    {
+        state.rename = None;
+    }
     if let Some(i) = delete {
         settings.gradient_presets.remove(i);
+        state.rename = None;
     }
+    ui.data_mut(|d| d.insert_temp(id, state));
     pick.map(|(g, with_type)| GradientPatch::from_preset(&g, with_type))
 }
 
@@ -1030,6 +1202,123 @@ mod tests {
             frame(&mut settings, e);
         }
         assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    /// #598: in the real menu, with a Linear and a Conic region selected:
+    /// both are named, the one picked is the one saved, with its type, and
+    /// saving over a name replaces it.
+    #[test]
+    fn a_mixed_selection_saves_the_gradient_picked() {
+        type Texts = Vec<(String, egui::Rect)>;
+        type Frame<'a> = dyn FnMut(&mut crate::settings::Settings, Vec<egui::Event>) -> Texts + 'a;
+        let ctx = egui::Context::default();
+        let mut settings = crate::settings::Settings::default();
+        let of = |kind, colour| {
+            let mut g = Gradient::linear_from(colour);
+            g.kind = kind;
+            Some(RegionFill {
+                gradient: Some(Box::new(g)),
+                ..RegionFill::colour(colour)
+            })
+        };
+        let shown = vec![
+            Some(RegionFill::colour([1, 2, 3])),
+            of(GradientKind::Linear, [200, 0, 0]),
+            of(GradientKind::Conic, [0, 0, 200]),
+        ];
+        let mut time = 0.0;
+        let mut frame = |settings: &mut crate::settings::Settings, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                presets_row(ui, &shown, settings);
+            });
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |at: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(at), press(true)],
+                vec![press(false)],
+                vec![],
+                vec![],
+            ]
+        };
+        let edit = egui::Id::new("locus.gradient.preset_name").with("edit");
+        frame(&mut settings, vec![]);
+        for e in click(egui::pos2(20.0, 12.0)) {
+            frame(&mut settings, e);
+        }
+        let press = |what: &str, settings: &mut crate::settings::Settings, frame: &mut Frame| {
+            let texts = frame(settings, vec![]);
+            let at = texts.iter().rfind(|(t, _)| t == what);
+            let at = at.unwrap_or_else(|| panic!("{what} in {texts:?}")).1;
+            for e in click(at.center()) {
+                frame(settings, e);
+            }
+        };
+        let type_name = |settings: &mut crate::settings::Settings, frame: &mut Frame| {
+            frame(settings, vec![]);
+            let at = ctx.read_response(edit).unwrap().rect.center();
+            for e in click(at) {
+                frame(settings, e);
+            }
+            frame(settings, vec![egui::Event::Text("Mine".to_owned())]);
+        };
+        press("Colours and type", &mut settings, &mut frame);
+        press("Conic", &mut settings, &mut frame);
+        type_name(&mut settings, &mut frame);
+        press("Save", &mut settings, &mut frame);
+        let p = settings.gradient_presets[0].clone();
+        assert_eq!((p.gradient.kind, p.with_type), (GradientKind::Conic, true));
+        // Over it, from the other one.
+        press("Linear", &mut settings, &mut frame);
+        type_name(&mut settings, &mut frame);
+        press("Replace", &mut settings, &mut frame);
+        assert_eq!(settings.gradient_presets.len(), 1);
+        let p = settings.gradient_presets[0].clone();
+        assert_eq!((p.gradient.kind, p.with_type), (GradientKind::Linear, true));
+        // Update from the Conic one again.
+        press("Conic", &mut settings, &mut frame);
+        press("Update", &mut settings, &mut frame);
+        assert_eq!(
+            settings.gradient_presets[0].gradient.kind,
+            GradientKind::Conic
+        );
+    }
+
+    /// #598: renaming keeps names unique and valid.
+    #[test]
+    fn presets_are_renamed() {
+        let mut s = crate::settings::Settings::default();
+        assert!(s.keep_gradient("A", &red(), true) && s.keep_gradient("B", &red(), false));
+        assert!(!s.rename_gradient(0, "B") && !s.rename_gradient(0, "  "));
+        assert!(!s.rename_gradient(9, "C"));
+        assert!(s.rename_gradient(0, " C ") && s.rename_gradient(0, "C"));
+        assert_eq!(s.gradient_presets[0].name, "C");
+        assert!(s.gradient_presets[0].with_type);
     }
 
     /// Held edits build up; Reverse twice is nothing; solid drops the rest.
