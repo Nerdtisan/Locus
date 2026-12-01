@@ -24,6 +24,7 @@ use crate::render::Frame;
 use crate::scene::Shape;
 use crate::settings::Units;
 use crate::state::{AppState, format_value, parse_number, to_stored};
+use crate::theme::DragStep;
 use egui::{Align2, FontId, PointerButton, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::{Axis, Command, Document, Editor, EntityId, Geom, LinearDir, RecipeKind};
 use locus_geom::Vec2;
@@ -75,6 +76,8 @@ pub struct PatternDraft {
     pub c_count: String,
     pub c_angle: String,
     pub rotate: bool,
+    /// Circular: the copies run both ways from the source (#588).
+    pub c_symmetric: bool,
     /// What the copies take from their source (#536).
     pub include_fill: bool,
     pub include_style: bool,
@@ -85,8 +88,9 @@ pub struct PatternDraft {
     drag: Option<Drag>,
     /// A handle was clicked: the dialog focuses its field (#337).
     pub focus: Option<Drag>,
-    /// The preview for a key (the command's debug text).
-    preview: Option<(String, Vec<Shape>)>,
+    /// The preview for a key (the scene and the command's debug text), or
+    /// why the pattern would be refused (#588).
+    preview: Option<(String, Result<Vec<Shape>, String>)>,
 }
 
 impl Default for PatternDraft {
@@ -105,6 +109,7 @@ impl Default for PatternDraft {
             c_count: "6".to_owned(),
             c_angle: "360".to_owned(),
             rotate: true,
+            c_symmetric: false,
             include_fill: true,
             include_style: true,
             centre_on_grid: false,
@@ -130,7 +135,7 @@ impl PatternDraft {
                 centre: self.centre?,
                 count: self.c_count.trim().to_owned(),
                 angle: self.c_angle.trim().to_owned(),
-                symmetric: false,
+                symmetric: self.c_symmetric,
                 rotate: self.rotate,
             })
         } else {
@@ -232,15 +237,33 @@ fn step_count(text: &mut String, by: i64, doc: &Document) {
     }
 }
 
-/// The copies a recipe would make, from a scratch copy of the document.
+/// The copies a recipe would make, from a scratch copy of the document;
+/// nothing when it would be refused.
 pub(crate) fn recipe_preview(doc: &Document, cmd: &Command) -> Vec<Shape> {
+    try_recipe_preview(doc, cmd).unwrap_or_default()
+}
+
+/// [`recipe_preview`], or why the document refuses the recipe (#588).
+fn try_recipe_preview(doc: &Document, cmd: &Command) -> Result<Vec<Shape>, String> {
     let first_new = doc.next_id();
     let mut ed = Editor::new(doc.clone());
-    if ed.apply(cmd).is_err() {
-        return Vec::new();
-    }
+    ed.apply(cmd).map_err(|e| e.to_string())?;
     let after = ed.document();
-    after
+    // Patterned points have no outline of their own: dots (#588).
+    let points = match cmd {
+        Command::AddRecipe { sources, .. } => sources.as_slice(),
+        Command::Compound { commands, .. } => match commands.first() {
+            Some(Command::AddRecipe { sources, .. }) => sources.as_slice(),
+            _ => &[],
+        },
+        _ => &[],
+    }
+    .iter()
+    .all(|id| {
+        doc.entity(*id)
+            .is_some_and(|e| matches!(e.geom, Geom::Point { .. }))
+    });
+    Ok(after
         .entities()
         .iter()
         .filter(|(id, _)| id.get() >= first_new)
@@ -254,9 +277,10 @@ pub(crate) fn recipe_preview(doc: &Document, cmd: &Command) -> Vec<Shape> {
                 .text_geometry(id)
                 .map(|g| crate::scene::text_shapes(&g))
                 .unwrap_or_default(),
+            Geom::Point { pos } if points => vec![Shape::Point(pos)],
             _ => Vec::new(),
         })
-        .collect()
+        .collect())
 }
 
 /// Where the handles are, in world mm.
@@ -270,6 +294,15 @@ struct Handles {
     /// Circular: centre, radius to the selection, start angle, total sweep
     /// (radians) and count.
     arc: Option<(Vec2, f64, f64, f64, i64)>,
+    /// Circular and symmetric: how far the sweep starts before the source,
+    /// radians (#588).
+    back: f64,
+}
+
+/// How many of `n` symmetric copies come before the source, as `locus_doc`
+/// lays them out.
+fn before(n: i64) -> i64 {
+    (n - 1).max(0) / 2
 }
 
 impl AppState {
@@ -328,11 +361,22 @@ impl AppState {
             let c = doc.point_pos(d.centre?)?;
             let r = start.distance(c);
             let a0 = (start - c).y.atan2((start - c).x);
-            let sweep = num(&d.c_angle)?.to_radians();
+            // Degrees, whatever the length unit.
+            let sweep = parse_number(&d.c_angle)
+                .or_else(|| locus_doc::expr::evaluate(&d.c_angle, doc.parameters()).ok())?
+                .to_radians();
+            let n = count(&d.c_count)?;
+            let full = sweep.abs() >= std::f64::consts::TAU - 1e-9;
+            let back = if d.c_symmetric && !full {
+                circ_step(sweep, n) * before(n) as f64
+            } else {
+                0.0
+            };
             return Some(Handles {
                 start,
                 dirs: [None, None],
-                arc: Some((c, r, a0, sweep, count(&d.c_count)?)),
+                arc: Some((c, r, a0, sweep, n)),
+                back,
             });
         }
         let one = |a: &Axis, s: &str, n: &str| Some((axis(a)?, num(s)?, count(n)?));
@@ -345,6 +389,7 @@ impl AppState {
                     .flatten(),
             ],
             arc: None,
+            back: 0.0,
         })
     }
 
@@ -403,7 +448,8 @@ impl AppState {
             ));
         }
         if let Some((c, r, a0, sweep, _)) = h.arc {
-            let end = c + Vec2::new((a0 + sweep).cos(), (a0 + sweep).sin()) * r;
+            let last = a0 - h.back + sweep;
+            let end = c + Vec2::new(last.cos(), last.sin()) * r;
             let tip = s(end);
             let out_dir = (tip - s(c)).normalized();
             let a = tip + out_dir * BUTTON_OFF_PT;
@@ -673,11 +719,17 @@ impl AppState {
                 d.c_count = n.to_string();
             }
             Drag::Angle => {
-                let Some((c, _, a0, _, _)) = h.arc else {
+                let Some((c, _, a0, _, n)) = h.arc else {
                     return;
                 };
                 let a = (w - c).y.atan2((w - c).x);
                 let mut deg = (a - a0).to_degrees().rem_euclid(360.0);
+                // The knob is at the last copy; symmetric, only part of the
+                // sweep lies that way.
+                let after = n - 1 - before(n);
+                if d.c_symmetric && after > 0 {
+                    deg = (deg * (n - 1) as f64 / after as f64).min(360.0);
+                }
                 let step = if coarse { 15.0 } else { 1.0 };
                 deg = (deg / step).round() * step;
                 if deg < 5.0 || deg > 355.0 {
@@ -713,7 +765,8 @@ impl AppState {
             self.tools.pattern.preview = None;
             return;
         };
-        let key = format!("{cmd:?}");
+        // The sketch can change under the tool (undo): then it is stale.
+        let key = format!("{} {cmd:?}", self.doc.scene_stamp);
         if self
             .tools
             .pattern
@@ -723,13 +776,13 @@ impl AppState {
         {
             return;
         }
-        let shapes = recipe_preview(self.doc.sketcher.document(), &cmd);
+        let shapes = try_recipe_preview(self.doc.sketcher.document(), &cmd);
         self.tools.pattern.preview = Some((key, shapes));
     }
 
     /// The preview, the handles and their read-outs.
     pub(crate) fn draw_pattern_draft(&self, frame: &Frame<'_>, circular: bool) {
-        if let Some((_, shapes)) = &self.tools.pattern.preview {
+        if let Some((_, Ok(shapes))) = &self.tools.pattern.preview {
             frame.draw_preview(shapes);
         }
         // Where a centre click would land on the grid (#368).
@@ -776,13 +829,14 @@ impl AppState {
             let steps = 64;
             let pts: Vec<Pos2> = (0..=steps)
                 .map(|k| {
-                    let a = a0 + sweep * f64::from(k) / f64::from(steps);
+                    let a = a0 - h.back + sweep * f64::from(k) / f64::from(steps);
                     s(cc + Vec2::new(a.cos(), a.sin()) * r)
                 })
                 .collect();
             p.add(egui::Shape::line(pts, Stroke::new(1.5, c)));
             p.circle_filled(s(cc), 3.0, c);
-            let end = s(cc + Vec2::new((a0 + sweep).cos(), (a0 + sweep).sin()) * r);
+            let last = a0 - h.back + sweep;
+            let end = s(cc + Vec2::new(last.cos(), last.sin()) * r);
             p.circle_filled(end, 7.0, c);
             p.text(
                 end + EVec2::new(10.0, -14.0),
@@ -828,7 +882,19 @@ impl AppState {
         units: Units,
     ) {
         let selected = self.selection.items.iter().count();
-        let error = self.new_pattern_command(circular, units).err();
+        // A pattern the document refuses says why and can't be added (#588).
+        let refused = match &self.tools.pattern.preview {
+            Some((_, Err(why))) => Some(why.clone()),
+            _ => None,
+        };
+        let error = self.new_pattern_command(circular, units).err().or(refused);
+        // The selection may be points only: they aren't curves.
+        let doc = self.doc.sketcher.document();
+        let points = selected > 0
+            && self.selection.items.iter().all(|id| {
+                doc.entity(id)
+                    .is_some_and(|e| matches!(e.geom, Geom::Point { .. }))
+            });
         let (mut ok, mut cancel, mut switch) = (false, false, None);
         let unit = units.label();
         let mut clear = false;
@@ -856,6 +922,8 @@ impl AppState {
                 row(ui, "Objects", |ui| {
                     let text = if selected == 0 {
                         "Select geometry".to_owned()
+                    } else if points {
+                        super::dialog::count(selected, "point", "points")
                     } else {
                         super::dialog::count(selected, "curve", "curves")
                     };
@@ -874,6 +942,13 @@ impl AppState {
                     if focus == Some(me) {
                         r.request_focus();
                     }
+                    // Drag the number, or click to type (#588).
+                    let step = match me {
+                        Drag::Count(_) | Drag::CircCount => DragStep::count(2.0),
+                        Drag::Angle => DragStep::degrees(),
+                        Drag::Spacing(_) => DragStep::length(units, -1e6),
+                    };
+                    crate::theme::drag_text(ui, &r, text, step);
                     r
                 };
                 if circular {
@@ -908,6 +983,12 @@ impl AppState {
                     row(ui, "Total angle", |ui| {
                         field(ui, &mut d.c_angle, 72.0, Drag::Angle);
                         ui.weak("°");
+                    });
+                    row(ui, "Symmetric", |ui| {
+                        let opts = [(false, "One way"), (true, "Both ways")];
+                        if let Some(v) = segmented(ui, d.c_symmetric, &opts) {
+                            d.c_symmetric = v;
+                        }
                     });
                     row(ui, "", |ui| {
                         crate::theme::checkbox(ui, &mut d.rotate, "Rotate instances")
@@ -1006,7 +1087,7 @@ impl AppState {
                     }
                     PatternPick::Objects => {}
                 }
-                ui.weak("Fields take numbers or expressions (pitch/2). Dragging on the canvas updates them.");
+                ui.weak("Drag a field or the handles, or type a number or expression (pitch/2).");
                 if let Some(why) = &error {
                     ui.colored_label(ui.visuals().error_fg_color, why);
                 }
@@ -1071,7 +1152,15 @@ mod tests {
         c.tools.pattern.count1 = "3".to_owned();
         c.tools.pattern.spacing1 = "30".to_owned();
         c.refresh_pattern_preview(false, Units::Mm);
-        let shapes = &c.tools.pattern.preview.as_ref().expect("a preview").1;
+        let shapes = &c
+            .tools
+            .pattern
+            .preview
+            .as_ref()
+            .expect("a preview")
+            .1
+            .as_ref()
+            .expect("shapes");
         assert_eq!(shapes.len(), 8, "two copies of four lines");
         let b = bbox_of(shapes).expect("shapes");
         assert!((b.max.x - 80.0).abs() < 1e-6, "{b:?}");
@@ -1249,7 +1338,15 @@ mod tests {
         d.count2 = "2".to_owned();
         d.spacing2 = "50".to_owned();
         c.refresh_pattern_preview(false, Units::Mm);
-        let shapes = &c.tools.pattern.preview.as_ref().expect("a preview").1;
+        let shapes = &c
+            .tools
+            .pattern
+            .preview
+            .as_ref()
+            .expect("a preview")
+            .1
+            .as_ref()
+            .expect("shapes");
         assert_eq!(shapes.len(), 4 * (3 * 2 - 1), "every copy previews");
         assert!(c.pattern_ok(false, Units::Mm), "{:?}", c.doc.notice);
         let doc = c.doc.sketcher.document();
@@ -1285,7 +1382,15 @@ mod tests {
         d.second = false;
         d.symmetric = true;
         c.refresh_pattern_preview(false, Units::Mm);
-        let shapes = &c.tools.pattern.preview.as_ref().expect("a preview").1;
+        let shapes = &c
+            .tools
+            .pattern
+            .preview
+            .as_ref()
+            .expect("a preview")
+            .1
+            .as_ref()
+            .expect("shapes");
         // A count of 3, symmetric: one copy each way.
         assert_eq!(shapes.len(), 4 * 2, "one copy each way");
         assert!(c.pattern_ok(false, Units::Mm), "{:?}", c.doc.notice);
@@ -1492,7 +1597,12 @@ mod tests {
             c.set_modify(Modify::Pattern(circular));
             c.selection.items.set_all([t]);
             c.refresh_pattern_preview(circular, Units::Mm);
-            let preview = c.tools.pattern.preview.as_ref().map_or(0, |(_, s)| s.len());
+            let preview = c
+                .tools
+                .pattern
+                .preview
+                .as_ref()
+                .map_or(0, |(_, s)| s.as_ref().map_or(0, Vec::len));
             assert!(preview > 0, "circular {circular}: a preview of the copies");
             assert!(
                 c.pattern_ok(circular, Units::Mm),
@@ -1619,7 +1729,15 @@ mod tests {
             d.count1 = "5".to_owned();
             d.spacing1 = "-30".to_owned();
             c.refresh_pattern_preview(circular, Units::Mm);
-            let shapes = &c.tools.pattern.preview.as_ref().expect("a preview").1;
+            let shapes = &c
+                .tools
+                .pattern
+                .preview
+                .as_ref()
+                .expect("a preview")
+                .1
+                .as_ref()
+                .expect("shapes");
             assert!(!shapes.is_empty(), "circular {circular}");
             assert_eq!(shapes.len() % 4, 0, "whole copies: {}", shapes.len());
             let previewed = shapes.len();
@@ -1638,5 +1756,96 @@ mod tests {
                 assert_eq!(made, 4 * 4, "four copies of four lines");
             }
         }
+    }
+
+    /// #588: a circular pattern previews every copy of construction and
+    /// normal curves and of points, one way and both ways, in any length
+    /// unit, and says why when it would be refused.
+    #[test]
+    fn a_circular_pattern_previews_or_says_why() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let mut add = |construction, geom| {
+            let before = c.document().next_id();
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction,
+                geom,
+                style: Default::default(),
+            }));
+            EntityId::new(before)
+        };
+        let mut pt = |x, y| {
+            add(
+                false,
+                Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            )
+        };
+        let (centre, a, b, mid) = (pt(0.0, 0.0), pt(30.0, 0.0), pt(40.0, 0.0), pt(50.0, 0.0));
+        let line = Geom::Line { start: a, end: b };
+        let circle = Geom::Circle {
+            center: mid,
+            radius: 5.0,
+        };
+        let sources = [
+            add(false, line.clone()),
+            add(true, line),
+            add(false, circle.clone()),
+            add(true, circle),
+            a, // a point alone
+        ];
+        c.set_modify(Modify::Pattern(true));
+        for src in sources {
+            c.select_entities(&[src]);
+            for (on, angles) in [(false, 0.0..=79.5), (true, -32.0..=48.0)] {
+                for units in [Units::Mm, Units::Inch] {
+                    let d = &mut c.tools.pattern;
+                    d.centre = Some(centre);
+                    d.c_count = "6".to_owned();
+                    d.c_angle = "79".to_owned();
+                    d.c_symmetric = on;
+                    c.refresh_pattern_preview(true, units);
+                    let shapes = c.tools.pattern.preview.clone().expect("a preview").1;
+                    let shapes = shapes.expect("not refused");
+                    assert_eq!(shapes.len(), 5, "{src:?}");
+                    for s in &shapes {
+                        let p = match s {
+                            Shape::Point(p) => *p,
+                            Shape::Line(l) => l.a,
+                            Shape::Circle(k) => k.center,
+                            _ => Vec2::ZERO,
+                        };
+                        let deg = p.y.atan2(p.x).to_degrees();
+                        assert!(angles.contains(&deg) && deg.abs() > 1.0, "{deg}");
+                    }
+                    // The knob is at the last copy.
+                    let h = c.pattern_handles(true, units).expect("handles");
+                    let (_, _, a0, sweep, _) = h.arc.expect("an arc");
+                    let last = (a0 - h.back + sweep).to_degrees();
+                    assert!((last - if on { 47.4 } else { 79.0 }).abs() < 1e-6);
+                }
+            }
+            // Refused: nothing to draw, and the reason.
+            c.tools.pattern.c_angle = "0".to_owned();
+            c.refresh_pattern_preview(true, Units::Mm);
+            let why = c.tools.pattern.preview.clone().expect("a preview").1;
+            assert!(why.is_err_and(|e| e.contains("non-zero angle")));
+        }
+        // It commits as it previews.
+        c.tools.pattern.c_angle = "79".to_owned();
+        assert!(c.pattern_ok(true, Units::Mm));
+        let made = c.document().recipes().values().next().cloned();
+        let both = |k: &RecipeKind| {
+            matches!(
+                k,
+                RecipeKind::Circular {
+                    symmetric: true,
+                    ..
+                }
+            )
+        };
+        assert!(made.is_some_and(|r| both(&r.kind)));
     }
 }

@@ -11,9 +11,10 @@
 
 use crate::settings::Units;
 use crate::state::{AppState, to_display, to_stored};
+use crate::theme::{DragStep, Edit};
 use crate::views::icons;
 use egui::{TextEdit, Ui};
-use locus_doc::{Command, EntityId, Recipe, RecipeId, RecipeKind};
+use locus_doc::{Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind};
 use std::collections::BTreeMap;
 
 /// How many suppress checkboxes one pattern shows (the rest stay usable via
@@ -193,7 +194,17 @@ impl RecipesView {
                 if resp.has_focus() || resp.changed() {
                     self.drafts.insert(key, t.clone());
                 }
-                if resp.lost_focus() {
+                // A drag over it is one edit, when it is let go (#588).
+                let step = match label {
+                    l if l.starts_with("count") => DragStep::count(2.0),
+                    l if l.starts_with("angle") => DragStep::degrees(),
+                    _ => DragStep::length(units, -1e6),
+                };
+                let drag = crate::theme::drag_text(ui, &resp, &mut t, step);
+                if let Some(Edit::Live(_)) = drag {
+                    self.drafts.insert(key, t.clone());
+                }
+                if resp.lost_focus() || matches!(drag, Some(Edit::Done(_))) {
                     self.drafts.remove(&key);
                     if t != current {
                         cmds.push(Command::EditRecipe {
@@ -207,6 +218,9 @@ impl RecipesView {
                     }
                 }
             });
+        }
+        if let Some(kind) = linear_options(ui, &r.kind) {
+            cmds.push(Command::EditRecipe { id: rid, kind });
         }
         if let RecipeKind::Circular {
             symmetric, rotate, ..
@@ -270,6 +284,56 @@ impl RecipesView {
             }
         });
     }
+}
+
+/// A rectangular pattern's other options, as when it is made (#588): each
+/// direction's axis and Symmetric, and whether there is a second one. The
+/// kind they change it to. A picked direction line stays until X or Y is
+/// chosen: picking one needs the canvas.
+fn linear_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
+    let RecipeKind::Linear { dir1, dir2 } = kind else {
+        return None;
+    };
+    let (mut one, mut two) = (dir1.clone(), dir2.clone());
+    let mut second = two.is_some();
+    let row = |ui: &mut Ui, label: &str, d: &mut LinearDir| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let now = match d.axis {
+                Axis::X => 0u8,
+                Axis::Y => 1,
+                Axis::Line(_) => 2,
+            };
+            let line = [(0, "X"), (1, "Y"), (2, "Line")];
+            let opts = if now == 2 { &line[..] } else { &line[..2] };
+            match crate::theme::segmented(ui, now, opts) {
+                Some(0) => d.axis = Axis::X,
+                Some(1) => d.axis = Axis::Y,
+                _ => {}
+            }
+            crate::theme::checkbox(ui, &mut d.symmetric, "symmetric");
+        });
+    };
+    row(ui, "direction 1", &mut one);
+    crate::theme::checkbox(ui, &mut second, "second direction");
+    if second && two.is_none() {
+        two = Some(LinearDir {
+            axis: Axis::Y,
+            count: "2".to_owned(),
+            spacing: "20".to_owned(),
+            symmetric: false,
+        });
+    } else if !second {
+        two = None;
+    }
+    if let Some(d) = &mut two {
+        row(ui, "direction 2", d);
+    }
+    let next = RecipeKind::Linear {
+        dir1: one,
+        dir2: two,
+    };
+    (next != *kind).then_some(next)
 }
 
 /// The Include options, the same wherever they are: the timeline and the

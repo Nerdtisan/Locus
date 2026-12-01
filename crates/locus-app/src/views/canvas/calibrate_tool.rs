@@ -310,8 +310,11 @@ impl AppState {
                 }
                 row(ui, "Real distance", |ui| {
                     ui.add_enabled_ui(d.b.is_some(), |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.distance).desired_width(80.0))
+                        let r = ui
+                            .add(egui::TextEdit::singleline(&mut d.distance).desired_width(80.0))
                             .on_hover_text("The true distance between the two points");
+                        let step = crate::theme::DragStep::length(units, 0.0);
+                        crate::theme::drag_text(ui, &r, &mut d.distance, step);
                         ui.weak(units.label());
                     });
                 });
