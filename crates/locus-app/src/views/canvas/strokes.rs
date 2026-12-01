@@ -2,25 +2,53 @@
 //! The Stroke width view with caps and joins (#428, ADR 0019 S3): each
 //! object's stroke as triangles from `locus-stroke`, curves joined end to
 //! end as export joins them. Built in world millimetres once per scene and
-//! kept until the document changes, so panning and zooming only map points.
+//! kept until the object changes, so panning and zooming only map points.
+//! Each object shows in its own colour at its own opacity, every point of it
+//! covered once (#600).
 
 use crate::scene::{Scene, Shape};
+use egui::Color32;
+use locus_doc::Stroke as StrokeColour;
 use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
-use locus_stroke::{Chain, Limits, chains, mesh};
+use locus_stroke::{Chain, Limits, chains, mesh_all};
 use std::collections::{BTreeMap, HashMap};
 
 /// World tolerance of the canvas mesh, mm: under half a pixel up to
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
 const TOL: f64 = 0.005;
 
-/// Triangles of the stroke preview, cached per scene.
+/// Triangles by colour, in paint order; `None` is the stroke's own.
+type Tris = Vec<(Option<[u8; 3]>, Vec<[Vec2; 3]>)>;
+
+/// What one object's triangles were made of.
+#[derive(Debug, Clone, PartialEq)]
+struct Of {
+    width: f64,
+    line: LineStyle,
+    /// One path, or a text's outlines.
+    chains: Vec<Chain>,
+}
+
+/// One object's stroke.
+#[derive(Debug, Clone)]
+struct Drawn {
+    of: Of,
+    tris: Tris,
+    colour: [u8; 3],
+    opacity: f64,
+    /// On a Draw layer: not a kerf.
+    ink: bool,
+}
+
+/// Triangles of the stroke preview, cached per scene and per object.
 #[derive(Debug, Default)]
 pub(crate) struct StrokeMesh {
     /// The scene stamp the triangles were built for.
-    pub stamp: u64,
-    pub tris: Vec<[Vec2; 3]>,
+    stamp: Option<u64>,
+    /// With each object's first curve, bottom layer first, as fills paint.
+    drawn: Vec<(EntityId, Drawn)>,
 }
 
 pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
@@ -57,9 +85,64 @@ pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
     }
 }
 
-/// The preview's triangles: Draw layers with each object's width and line
-/// style; Cut layers with their kerf as a round beam (as before M6).
-pub(crate) fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
+impl StrokeMesh {
+    /// Brings the triangles up to date: Draw layers with each object's width
+    /// and line style; Cut layers with their kerf as a round beam (as before
+    /// M6). Objects that didn't change keep theirs.
+    pub(crate) fn refresh(&mut self, stamp: u64, doc: &Document, scene: &Scene) {
+        if self.stamp == Some(stamp) {
+            return;
+        }
+        self.stamp = Some(stamp);
+        let mut was: HashMap<EntityId, Drawn> = self.drawn.drain(..).collect();
+        let rank: HashMap<LayerId, usize> = doc
+            .layer_order()
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (l, i))
+            .collect();
+        let mut objects = objects(doc, scene);
+        objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
+        for (id, layer, style, of) in objects {
+            let Some(l) = doc.layer(layer) else { continue };
+            let tris = match was.remove(&id) {
+                Some(d) if d.of == of => d.tris,
+                _ => triangles(&of),
+            };
+            let drawn = Drawn {
+                of,
+                tris,
+                colour: match style.stroke {
+                    StrokeColour::ByLayer => l.colour,
+                    StrokeColour::Colour(c) => c,
+                },
+                opacity: style.opacity,
+                ink: matches!(l.operation, Operation::Draw),
+            };
+            self.drawn.push((id, drawn));
+        }
+    }
+
+    /// The triangles by colour, in paint order; only kerfs when `kerfs`.
+    pub(crate) fn parts(&self, kerfs: bool) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
+        self.drawn
+            .iter()
+            .map(|(_, d)| d)
+            .filter(move |d| !(kerfs && d.ink))
+            .flat_map(|d| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let a = (d.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                d.tris.iter().map(move |(c, t)| {
+                    let [r, g, b] = c.unwrap_or(d.colour);
+                    (t.as_slice(), Color32::from_rgba_unmultiplied(r, g, b, a))
+                })
+            })
+    }
+}
+
+/// Every object with a stroke to show: its first curve, layer, style and
+/// what its triangles are made of.
+fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
     let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
@@ -78,19 +161,20 @@ pub(crate) fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
             shown.insert(item.id, s);
         }
     }
-    let line_of = |layer: LayerId, style: Style| match doc.layer(layer).map(|l| &l.operation) {
-        Some(Operation::Draw) => style.line,
+    let line_of = |layer: LayerId, style: &Style| match doc.layer(layer).map(|l| &l.operation) {
+        Some(Operation::Draw) => style.line.clone(),
         _ => LineStyle::default(),
     };
-    let mut paths: Vec<(f64, LineStyle, Chain)> = Vec::new();
+    let mut out = Vec::new();
     for s in doc.strokes() {
         let mut chain = Chain {
             segs: Vec::new(),
             closed: s.closed,
         };
-        let mut width = 0.0;
+        let (mut width, mut first) = (0.0, None);
         for (id, back) in &s.curves {
             let Some(segs) = shown.get(id) else { continue };
+            first.get_or_insert(*id);
             width = doc.stroke_width(*id);
             if *back {
                 chain.segs.extend(segs.iter().rev().map(Seg::reversed));
@@ -99,27 +183,47 @@ pub(crate) fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
             }
         }
         // A layer is shown or hidden whole, and so is a stroke.
-        if !chain.segs.is_empty() {
-            paths.push((width, line_of(s.layer, s.style), chain));
+        if let Some(id) = first {
+            let of = Of {
+                width,
+                line: line_of(s.layer, &s.style),
+                chains: vec![chain],
+            };
+            out.push((id, s.layer, s.style, of));
         }
     }
     for (id, items) in text {
         let Some(e) = doc.entity(id) else { continue };
-        let line = line_of(e.layer, doc.drawn_style(e));
-        let width = doc.stroke_width(id);
-        paths.extend(chains(items).into_iter().map(|c| (width, line.clone(), c)));
+        let style = doc.drawn_style(e);
+        let of = Of {
+            width: doc.stroke_width(id),
+            line: line_of(e.layer, &style),
+            chains: chains(items),
+        };
+        out.push((id, e.layer, style, of));
     }
+    out
+}
+
+/// One object's triangles.
+fn triangles(of: &Of) -> Tris {
+    let styles: Vec<_> = if of.line.draws_artwork() {
+        let colours = of.line.artwork_colours().into_iter();
+        colours.map(|c| (c, of.line.artwork_only(c))).collect()
+    } else {
+        vec![(None, of.line.clone())]
+    };
     let limits = Limits::default();
-    let mut tris = Vec::new();
-    for (w, line, chain) in paths {
+    let mut out = Vec::new();
+    for (c, line) in styles {
+        let mut tris = Vec::new();
         // A stroke over the bounds is left out of the preview; export
         // reports it (§6.2.1).
-        let mark = tris.len();
-        if mesh(&chain, w, &line, TOL, &limits, &mut tris).is_err() {
-            tris.truncate(mark);
+        if mesh_all(&of.chains, of.width, &line, TOL, &limits, &mut tris).is_ok() {
+            out.push((c, tris));
         }
     }
-    tris
+    out
 }
 
 /// The paths the selection's extra strokes follow (#429): each extra
@@ -206,6 +310,75 @@ mod tests {
     use locus_doc::{Cap, Command, Editor, Geom};
     use locus_stroke::{ProfilePreset, WidthProfile};
     use std::collections::BTreeSet;
+
+    /// All the preview's triangles.
+    fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
+        let mut m = StrokeMesh::default();
+        m.refresh(1, doc, scene);
+        m.parts(false).flat_map(|(t, _)| t.to_vec()).collect()
+    }
+
+    /// #600: each object shows in its own colour and opacity, and only the
+    /// objects that changed are made again.
+    #[test]
+    fn objects_keep_their_colour_and_unchanged_ones_their_triangles() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let add = |ed: &mut Editor, y: f64, style: Style| {
+            let mut pt = |x: f64| {
+                ed.apply(&Command::AddEntity {
+                    layer,
+                    construction: false,
+                    style: Style::default(),
+                    geom: Geom::Point {
+                        pos: Vec2::new(x, y),
+                    },
+                })
+                .unwrap()
+                .entities[0]
+            };
+            let (start, end) = (pt(0.0), pt(10.0));
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom: Geom::Line { start, end },
+            })
+            .unwrap()
+            .entities[0]
+        };
+        add(&mut ed, 0.0, Style::default());
+        let red = Style {
+            stroke: StrokeColour::Colour([200, 10, 20]),
+            opacity: 0.5,
+            ..Style::default()
+        };
+        let id = add(&mut ed, 5.0, red);
+        let show = |m: &mut StrokeMesh, ed: &Editor, stamp| {
+            let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
+            m.refresh(stamp, ed.document(), &scene);
+            m.parts(false)
+                .map(|(t, c)| (t.as_ptr(), c))
+                .collect::<Vec<_>>()
+        };
+        let mut m = StrokeMesh::default();
+        let a = show(&mut m, &ed, 1);
+        let [r, g, b] = ed.document().layer(layer).unwrap().colour;
+        assert_eq!(a[0].1, Color32::from_rgba_unmultiplied(r, g, b, 255));
+        assert_eq!(a[1].1, Color32::from_rgba_unmultiplied(200, 10, 20, 128));
+        ed.apply(&Command::SetStyle {
+            entities: vec![id],
+            patch: locus_doc::StylePatch {
+                width: Some(3.0),
+                ..locus_doc::StylePatch::default()
+            },
+        })
+        .unwrap();
+        let b = show(&mut m, &ed, 2);
+        assert_eq!(a[0], b[0], "kept");
+        assert_ne!(a[1].0, b[1].0);
+        assert_eq!(m.parts(true).count(), 0, "a Draw layer has no kerf");
+    }
 
     /// A 10 mm line, 2 mm wide, with square caps: the preview reaches 1 mm
     /// past each end (#428).
