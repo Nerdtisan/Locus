@@ -141,13 +141,8 @@ fn profile_targets(doc: &Document, ids: &[EntityId], patch: &StylePatch) -> Vec<
         .is_some_and(|p| !p.as_ref().is_some_and(|p| p.alone));
     if chained {
         for id in ids {
-            let Some(layer) = doc.entity(*id).map(|e| e.layer) else {
-                continue;
-            };
-            for m in crate::chain::chain(doc, *id) {
-                if doc.entity(m).is_some_and(|e| e.layer == layer) {
-                    push(m, &mut out);
-                }
+            for m in doc.profile_chain(*id) {
+                push(m, &mut out);
             }
         }
     }

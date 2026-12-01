@@ -638,6 +638,16 @@ Also:
 - **`.locusbrush`** (`locus_export::brushes`): `{ "locusbrush": 1, "brushes": [...] }`; size, version, count and every brush are checked, and the error names only the brush's position.
 - **Not built:** dragging a brush onto a path; brushes from selected artwork and the rope, chain, stitch, dots and leaves starters (they need #431–#433); Save as preset and the graph editor for width profiles (left from #426).
 
+### Built in #579 (2026-12-01)
+
+- **One rule for how strokes run** (`locus_stroke::walk`; `Document::strokes` for a document), used by the canvas, export and so Machine preview, Expand, the Width tool and **Whole chain**:
+  - Curves of one layer and one style, the width profile aside, share junctions. Two that meet alone, within `EXPORT_TOL`, are one stroke when their profiles match and neither is **This curve**.
+  - Where three or more ends meet, every curve ends there, with a cap. A loop with a tail is an open stroke from the junction round to it.
+  - A stroke runs as its oldest curve does, and a closed one starts there. Which curves join never depends on the drawing order; only a stroke of curves drawn in opposing directions takes its direction from the oldest (**Flip** turns a profile round).
+- **Plain strokes** (round, centred, one width) and machine centrelines still run on through junctions in export. They look the same either way, and it means fewer pen lifts.
+- **Whole chain** now stops where a stroke would: at another width or colour too, not only at a branch.
+- **Expand** of part of a stroke expands each picked run, respecting junctions with curves that aren't picked.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

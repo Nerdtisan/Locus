@@ -5,10 +5,11 @@
 //! kept until the document changes, so panning and zooming only map points.
 
 use crate::scene::{Scene, Shape};
-use locus_doc::{Document, LayerId, LineStyle, Operation};
+use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
-use locus_stroke::{Limits, chains, mesh};
+use locus_stroke::{Chain, Limits, chains, mesh};
+use std::collections::{BTreeMap, HashMap};
 
 /// World tolerance of the canvas mesh, mm: under half a pixel up to
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
@@ -59,47 +60,63 @@ pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
 /// The preview's triangles: Draw layers with each object's width and line
 /// style; Cut layers with their kerf as a round beam (as before M6).
 pub(crate) fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
-    // Group by layer, width and style in first-seen order (deterministic).
-    let mut groups: Vec<(LayerId, f64, LineStyle, Vec<Vec<Seg>>)> = Vec::new();
+    // Each curve's pieces, as the scene shows it; text apart, whose contours
+    // are strokes of their own.
+    let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
+    let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     for item in &scene.items {
-        if item.construction {
+        if item.construction || doc.stroke_width(item.id) <= 0.0 {
             continue;
         }
-        let Some(e) = doc.entity(item.id) else {
-            continue;
-        };
-        let w = doc.stroke_width(item.id);
-        if w <= 0.0 {
-            continue;
-        }
-        let line = match doc.layer(e.layer).map(|l| &l.operation) {
-            Some(Operation::Draw) => doc.drawn_style(e).line,
-            _ => LineStyle::default(),
-        };
         let s = segs(&item.shape);
         if s.is_empty() {
             continue;
         }
-        // A curve whose profile strokes alone (#527) is a group of its own.
-        let alone = line.strokes_alone();
-        match groups
-            .iter_mut()
-            .find(|(l, gw, gs, _)| !alone && *l == e.layer && *gw == w && *gs == line)
-        {
-            Some((_, _, _, v)) => v.push(s),
-            None => groups.push((e.layer, w, line, vec![s])),
+        if item.text {
+            text.entry(item.id).or_default().push(s);
+        } else {
+            shown.insert(item.id, s);
         }
+    }
+    let line_of = |layer: LayerId, style: Style| match doc.layer(layer).map(|l| &l.operation) {
+        Some(Operation::Draw) => style.line,
+        _ => LineStyle::default(),
+    };
+    let mut paths: Vec<(f64, LineStyle, Chain)> = Vec::new();
+    for s in doc.strokes() {
+        let mut chain = Chain {
+            segs: Vec::new(),
+            closed: s.closed,
+        };
+        let mut width = 0.0;
+        for (id, back) in &s.curves {
+            let Some(segs) = shown.get(id) else { continue };
+            width = doc.stroke_width(*id);
+            if *back {
+                chain.segs.extend(segs.iter().rev().map(Seg::reversed));
+            } else {
+                chain.segs.extend_from_slice(segs);
+            }
+        }
+        // A layer is shown or hidden whole, and so is a stroke.
+        if !chain.segs.is_empty() {
+            paths.push((width, line_of(s.layer, s.style), chain));
+        }
+    }
+    for (id, items) in text {
+        let Some(e) = doc.entity(id) else { continue };
+        let line = line_of(e.layer, doc.drawn_style(e));
+        let width = doc.stroke_width(id);
+        paths.extend(chains(items).into_iter().map(|c| (width, line.clone(), c)));
     }
     let limits = Limits::default();
     let mut tris = Vec::new();
-    for (_, w, line, items) in groups {
-        for chain in chains(items) {
-            // A stroke over the bounds is left out of the preview; export
-            // reports it (§6.2.1).
-            let mark = tris.len();
-            if mesh(&chain, w, &line, TOL, &limits, &mut tris).is_err() {
-                tris.truncate(mark);
-            }
+    for (w, line, chain) in paths {
+        // A stroke over the bounds is left out of the preview; export
+        // reports it (§6.2.1).
+        let mark = tris.len();
+        if mesh(&chain, w, &line, TOL, &limits, &mut tris).is_err() {
+            tris.truncate(mark);
         }
     }
     tris
@@ -186,7 +203,7 @@ impl crate::state::AppState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use locus_doc::{Cap, Command, Editor, Geom, Style};
+    use locus_doc::{Cap, Command, Editor, Geom};
     use locus_stroke::{ProfilePreset, WidthProfile};
     use std::collections::BTreeSet;
 
@@ -338,5 +355,222 @@ mod tests {
                 .sum::<f64>()
         };
         assert!(area(&alone) < area(&chained));
+    }
+
+    /// One curve of a junction: its ends, and what runs between them.
+    #[derive(Clone, Copy)]
+    enum C {
+        Line((f64, f64), (f64, f64)),
+        /// Counter-clockwise about the first point.
+        Arc((f64, f64), (f64, f64), (f64, f64)),
+        Bezier((f64, f64), (f64, f64), (f64, f64), (f64, f64)),
+    }
+
+    /// The curves drawn in `order`, 2 mm wide, tapering along each stroke.
+    fn junction(curves: &[C], order: &[usize]) -> Editor {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        })
+        .unwrap();
+        let mut style = Style {
+            width: 2.0,
+            ..Style::default()
+        };
+        style.line.cap = Cap::Butt;
+        style.line.profile = Some(ProfilePreset::TaperEnd.profile(0));
+        let mut at: Vec<((f64, f64), EntityId)> = Vec::new();
+        let add = |ed: &mut Editor, geom, style: Style| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        for &i in order {
+            let mut pt = |ed: &mut Editor, p: (f64, f64)| match at.iter().find(|(q, _)| *q == p) {
+                Some((_, id)) => *id,
+                None => {
+                    let pos = Vec2::new(p.0, p.1);
+                    let id = add(ed, Geom::Point { pos }, Style::default());
+                    at.push((p, id));
+                    id
+                }
+            };
+            let geom = match curves[i] {
+                C::Line(a, b) => Geom::Line {
+                    start: pt(&mut ed, a),
+                    end: pt(&mut ed, b),
+                },
+                C::Arc(c, a, b) => Geom::Arc {
+                    center: pt(&mut ed, c),
+                    start: pt(&mut ed, a),
+                    end: pt(&mut ed, b),
+                },
+                C::Bezier(a, ac, bc, b) => Geom::Bezier {
+                    start: pt(&mut ed, a),
+                    start_ctrl: pt(&mut ed, ac),
+                    end_ctrl: pt(&mut ed, bc),
+                    end: pt(&mut ed, b),
+                },
+            };
+            add(&mut ed, geom, style.clone());
+        }
+        ed
+    }
+
+    const STEP: f64 = 0.1;
+
+    /// The samples of a 24 mm square the canvas covers.
+    fn canvas_covers(doc: &Document) -> BTreeSet<(i32, i32)> {
+        let scene = Scene::build(doc, &BTreeSet::new(), &BTreeSet::new());
+        let mut out = BTreeSet::new();
+        for t in triangles(doc, &scene) {
+            let b = locus_geom::Aabb::from_points(t[0], t[1])
+                .union(locus_geom::Aabb::from_points(t[2], t[2]));
+            let (lo, hi) = (b.min, b.max);
+            let cell = |v: f64| (v / STEP) as i32;
+            for i in cell(lo.x) - 1..=cell(hi.x) + 1 {
+                for j in cell(lo.y) - 1..=cell(hi.y) + 1 {
+                    let p = sample(i, j);
+                    let s = [0, 1, 2].map(|k| (t[(k + 1) % 3] - t[k]).cross(p - t[k]));
+                    if s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0) {
+                        out.insert((i, j));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Off the grid the test curves sit on.
+    fn sample(i: i32, j: i32) -> Vec2 {
+        Vec2::new(f64::from(i) * STEP + 0.0131, f64::from(j) * STEP + 0.0173)
+    }
+
+    /// The samples the exported outlines cover.
+    fn export_covers(doc: &Document) -> BTreeSet<(i32, i32)> {
+        let m = locus_export::collect(doc);
+        let mut out = BTreeSet::new();
+        for l in &m.layers {
+            for p in &l.paths {
+                let loops: Vec<Vec<Vec2>> = l
+                    .outline(p)
+                    .unwrap()
+                    .iter()
+                    .map(|o| {
+                        let mut pts = Vec::new();
+                        for s in &locus_export::pipeline::path_chain(o).segs {
+                            s.flatten_into(1e-3, &mut pts);
+                        }
+                        pts
+                    })
+                    .collect();
+                for i in -120..120 {
+                    for j in -120..120 {
+                        let q = sample(i, j);
+                        let crossings: usize = loops
+                            .iter()
+                            .map(|v| {
+                                (0..v.len())
+                                    .filter(|&k| {
+                                        let (a, b) = (v[k], v[(k + 1) % v.len()]);
+                                        (a.y > q.y) != (b.y > q.y)
+                                            && q.x < a.x + (q.y - a.y) / (b.y - a.y) * (b.x - a.x)
+                                    })
+                                    .count()
+                            })
+                            .sum();
+                        if crossings % 2 == 1 {
+                            out.insert((i, j));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// #579: at T, Y and X junctions, a loop with a tail and where a line,
+    /// an arc and a Bézier meet, the canvas covers what export writes, and
+    /// neither depends on the order the curves were drawn in.
+    #[test]
+    fn canvas_and_export_agree_at_junctions() {
+        let o = (0.0, 0.0);
+        let cases: Vec<(&str, Vec<C>)> = vec![
+            (
+                "T",
+                vec![
+                    C::Line((-10.0, 0.0), o),
+                    C::Line(o, (10.0, 0.0)),
+                    C::Line(o, (0.0, -8.0)),
+                ],
+            ),
+            (
+                "Y",
+                vec![
+                    C::Line((0.0, -8.0), o),
+                    C::Line(o, (-6.0, 6.0)),
+                    C::Line(o, (6.0, 6.0)),
+                ],
+            ),
+            (
+                "X",
+                vec![
+                    C::Line((-8.0, 0.0), o),
+                    C::Line(o, (8.0, 0.0)),
+                    C::Line((0.0, -8.0), o),
+                    C::Line(o, (0.0, 8.0)),
+                ],
+            ),
+            (
+                "loop with a tail",
+                vec![
+                    C::Line(o, (6.0, 0.0)),
+                    C::Line((6.0, 0.0), (6.0, 6.0)),
+                    C::Line((6.0, 6.0), (0.0, 6.0)),
+                    C::Line((0.0, 6.0), o),
+                    C::Line(o, (-8.0, -3.0)),
+                ],
+            ),
+            (
+                "line, arc and Bézier",
+                vec![
+                    C::Line((-8.0, 0.0), o),
+                    C::Arc((0.0, 5.0), o, (5.0, 5.0)),
+                    C::Bezier(o, (2.0, -5.0), (6.0, -1.0), (9.0, -6.0)),
+                ],
+            ),
+        ];
+        for (name, curves) in cases {
+            let n = curves.len();
+            let mut first: Option<BTreeSet<(i32, i32)>> = None;
+            for r in 0..n {
+                // Rotations, each also backwards.
+                let mut order: Vec<usize> = (0..n).map(|k| (k + r) % n).collect();
+                for _ in 0..2 {
+                    let ed = junction(&curves, &order);
+                    let canvas = canvas_covers(ed.document());
+                    let export = export_covers(ed.document());
+                    let apart = canvas.symmetric_difference(&export).count();
+                    assert!(
+                        apart * 200 < canvas.len(),
+                        "{name} {order:?}: {apart} of {}",
+                        canvas.len()
+                    );
+                    let f = first.get_or_insert_with(|| canvas.clone());
+                    assert_eq!(*f, canvas, "{name} {order:?}");
+                    order.reverse();
+                }
+            }
+        }
     }
 }
