@@ -91,6 +91,10 @@ pub struct Gradient {
     pub stops: Vec<Stop>,
     #[serde(default, skip_serializing_if = "is_none")]
     pub machine: GradientMachine,
+    /// Write the hatch as lines in every format (#599), not only where the
+    /// machine or the format needs lines.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hatch_always: bool,
     /// Turn and flip with Rotate and Mirror (default on).
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub rotate_with_shape: bool,
@@ -123,6 +127,7 @@ impl Gradient {
                 },
             ],
             machine: GradientMachine::None,
+            hatch_always: false,
             rotate_with_shape: true,
             frame_angle: 0.0,
             frame_flip: false,

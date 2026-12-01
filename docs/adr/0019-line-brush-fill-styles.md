@@ -310,7 +310,8 @@ The w(θ) formula in this ADR offsets along the normal by the nib's support h(n)
    - The strip is cached per entity in world space. The key is the hashes of the geometry, the style and the brush, plus a zoom bucket, because the tolerance is in screen pixels.
    - It is drawn as `Arc<Mesh>` under a layer transform, so a pan or zoom inside the bucket rebuilds nothing.
    - This is the fallback the ADR already allowed, and it meets the 50 ms budget with room to spare: 16.6 ms native and 44 ms wasm for 500 paths.
-   - **Known limit:** strips overlap at tight inner corners and swallowtails, so a stroke with opacity < 1 looks slightly darker there. The cleaned outline is still used for hit-testing, export and Machine preview.
+   - ~~**Known limit:** strips overlap at tight inner corners and swallowtails, so a stroke with opacity < 1 looks slightly darker there.~~ **Superseded by #600:** after the strips one sweep (`locus_stroke`'s `fill`) turns them into trapezoids that cover each point once, whose inner seams are all horizontal and so watertight on a GPU. Each object's triangles are kept until the object itself changes. 500 strokes of four Béziers each (2.3 times S3's triangles) take 33 ms plain, 70 ms with a flat nib and 120 ms with a profile (5–8, 29 and 80 ms before the sweep); a round-ended nib takes 400 ms (96 before). Only changed objects pay on an edit. The cleaned outline is still used for hit-testing, export and Machine preview.
+   - The Stroke width view shows each object in **its own colour at its own opacity**, in layer order (owner, #600); the orange tint it had meant only "stroke width".
 2. **Export, Expand and Machine preview:**
    - These use the exact pipeline above. It is within T on every fixture and on all 500 random strokes.
    - It takes about 8–11 ms per variable-width stroke natively and about 3.6× that in wasm. It runs off the UI thread on the desktop and in chunks on the web, as auto trace does.
@@ -668,6 +669,23 @@ Also:
 - **Machines:** visual formats paint the artwork per colour; Styled layers cut its outline; DXF, HPGL and Machine preview draw its outlines (a path alone would say nothing). A pen plotter draws strokes up to the pen's width as lines, and hatches the rest. Expand gives one set of curves per colour; Expand to centrelines gives the stroked shapes' paths and the filled shapes' outlines.
 - **Bundled:** Arrow and Leaf. `.locusbrush` files may now be 16 MB.
 - **Fixes it turned up:** `locus-region` dropped pieces up to SNAP long without joining their ends, so two in a row opened the loop and it was lost (ADR 0008); it missed crossings with arcs of 10⁵ mm radius; a fitted cubic so flat that its arc's centre was 10¹¹ mm away had ends out by more than SNAP, and is a line now.
+
+### Built in #433 (2026-12-01)
+
+- **Tiles:** `BrushKind::Pattern { side, outer, inner, start, end, fit, spacing, colour }`, format v41; `.locusbrush` files with one are version 2. All but the side tile are optional. A tile's +x runs along the path and its top is on the path's left, so a corner that turns right is an outer corner; Flip across swaps them, Flip along swaps the ends.
+- **Corners** (`locus_stroke::pattern`): the path is cut where it turns by more than 15° and that kind of corner has a tile. The tile sits whole on the bisector and takes half its length from each side. At a corner without a tile the tiles either side are mitred along the bisector, as a picture frame's are, so edges meet inside and out. (Bending tiles round the corner was tried first: it mangled a chain's links and left gaps in a rope's edges.) A mitre is at most 3 times as long as it is high. A closed path's tiles start at a corner.
+- **Fits:** Stretch is the nearest whole count, tiles and spacing stretched alike. Add space keeps the tiles' size and shares the rest as gaps. Approximate keeps size and spacing, as many as fit, centred on the span; a smooth closed path takes the nearest whole count. Illustrator moves the path instead there; here it stays where it was drawn, for a machine's sake. A span shorter than a tile has one, squeezed.
+- **Bounds:** 10 000 tiles a path (§6.2.1). 1000 tiles expand in 9 ms, 10 000 in 170 ms; the canvas mesh takes 3 and 48 ms.
+- **UI:** New from selection asks for the Type. A pattern's tiles are slots with a picture, **Set from selection** and Clear, before and after it is made. **Bundled:** Rope, Chain, Stitch, and Frame, which has corner tiles.
+- **Fix it turned up:** the bounds of a circle in a placed artwork left out two of its box's corners.
+
+### Built in #432 (2026-12-01)
+
+- **Copies:** `BrushKind::Scatter { art, size, spacing, offset, rotation, along, colour }`, format v42 (`.locusbrush` version 3). Each number is a `Span`: fixed when its ends are equal, else drawn per copy. Spacing and offset are mm, so they read as any other dimension; size is a multiple of the artwork's own. Rotation is from the path's direction (`along`) or the page.
+- **Placement** (`locus_stroke::scatter`): copies go on until the next would be nearer the path's end than not; then all the spacings are stretched so that the last copy is exactly at the end. A closed path leaves out that last one, so it comes out even. A path too short for two has one in the middle.
+- **Random:** SplitMix64 from the use's seed. Every copy draws size, spacing, offset and rotation in that order, fixed or not. Each time a random brush is applied it takes the next unused seed; **Reseed** (one undo step) changes it.
+- **Bounds:** 10 000 copies a path (§6.2.1), else `StrokeError::Limit`.
+- **UI:** Type Scatter in New from selection; Fixed or Random for each number; the artwork can be set again from the selection. **Bundled:** Dots, Leaves and Spatter.
 
 ## Consequences
 

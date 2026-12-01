@@ -23,7 +23,17 @@ use std::sync::Arc;
 const FLAT_PT: f64 = 0.25;
 
 /// The hatch on the canvas: the scene and selection it is for, its lines.
-type Hatch = (u64, Vec<RegionKey>, Arc<Vec<(Vec2, Vec2)>>);
+type Hatch = (u64, Vec<RegionKey>, Arc<Vec<HatchShown>>);
+
+/// One region's gradient hatch on the canvas.
+pub(crate) struct HatchShown {
+    op: locus_doc::Operation,
+    /// Lines: Always.
+    always: bool,
+    /// The region's top-left corner.
+    at: Vec2,
+    pub(crate) lines: Vec<(Vec2, Vec2)>,
+}
 
 /// A combine in progress: targets fixed, tools being picked.
 #[derive(Debug, Clone)]
@@ -516,19 +526,41 @@ impl AppState {
             }
         };
         let grey = if dark { 235 } else { 40 };
-        let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(grey, grey, grey, 150));
         let view = &self.view.camera;
-        for (a, b) in lines.iter() {
-            let ends = [view.to_screen(*a, rect), view.to_screen(*b, rect)];
-            if rect.intersects(Rect::from_two_pos(ends[0], ends[1])) {
-                painter.line_segment(ends, stroke);
+        let profile = self.view.machine_profile.as_ref();
+        for h in lines.iter().filter(|h| !h.lines.is_empty()) {
+            // Dimmed and named when the profile doesn't draw it (#599).
+            let drawn = crate::views::gradient_ui::hatch_written(&h.op, h.always, profile);
+            let alpha = if drawn { 150 } else { 55 };
+            let stroke = Stroke::new(
+                0.75,
+                Color32::from_rgba_unmultiplied(grey, grey, grey, alpha),
+            );
+            for (a, b) in &h.lines {
+                let ends = [view.to_screen(*a, rect), view.to_screen(*b, rect)];
+                if rect.intersects(Rect::from_two_pos(ends[0], ends[1])) {
+                    painter.line_segment(ends, stroke);
+                }
+            }
+            if !drawn {
+                let what = profile.map_or_else(
+                    || "Hatch: only in DXF and HPGL".to_owned(),
+                    |p| format!("Hatch: not drawn in {}", p.format.to_uppercase()),
+                );
+                let ink = Color32::from_gray(if dark { 220 } else { 60 });
+                let galley = painter.layout_no_wrap(what, egui::FontId::proportional(11.0), ink);
+                let at = view.to_screen(h.at, rect) + egui::vec2(4.0, 4.0);
+                let back = Color32::from_rgba_unmultiplied(255 - grey, 255 - grey, 255 - grey, 190);
+                let frame = Rect::from_min_size(at, galley.size()).expand(2.0);
+                painter.rect_filled(frame, 3.0, back);
+                painter.galley(at, galley, ink);
             }
         }
     }
 
     /// Where the machine would draw `keys`' hatch; nothing on layers that
     /// leave it out.
-    pub(crate) fn hatch_lines(&self, keys: &[RegionKey]) -> Vec<(Vec2, Vec2)> {
+    pub(crate) fn hatch_lines(&self, keys: &[RegionKey]) -> Vec<HatchShown> {
         let doc = self.doc.sketcher.document();
         let knocked = self.doc.sketcher.knocked_out();
         let mut out = Vec::new();
@@ -537,12 +569,12 @@ impl AppState {
                 continue;
             };
             let r = &self.regions()[i];
-            let ignored = locus_doc::regions::layer_of(doc, r)
+            let layer = locus_doc::regions::layer_of(doc, r)
                 .and_then(|l| doc.layer(l))
-                .is_none_or(|l| {
-                    super::machine::hatch_ignored(&l.operation) || !l.operation.is_exportable()
+                .filter(|l| {
+                    !super::machine::hatch_ignored(&l.operation) && l.operation.is_exportable()
                 });
-            let Some((g, frame, opacity)) = self.region_gradient(r).filter(|_| !ignored) else {
+            let (Some(layer), Some((g, frame, opacity))) = (layer, self.region_gradient(r)) else {
                 continue;
             };
             let area = match knocked.get(i) {
@@ -550,7 +582,16 @@ impl AppState {
                 _ => r.to_area(),
             };
             let hatch = locus_export::gradient_hatch::hatch(area, &g, &frame, opacity);
-            out.extend(hatch.iter().map(|p| (p.start(), p.end())));
+            let at = r
+                .outer
+                .bbox()
+                .map_or(Vec2::ZERO, |b| Vec2::new(b.min.x, b.max.y));
+            out.push(HatchShown {
+                op: layer.operation,
+                always: g.hatch_always,
+                at,
+                lines: hatch.iter().map(|p| (p.start(), p.end())).collect(),
+            });
         }
         out
     }
