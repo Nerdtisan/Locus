@@ -46,18 +46,22 @@ pub(crate) struct GradientPatch {
     reverse: bool,
     /// What machines do with it.
     machine: Option<GradientMachine>,
+    /// Makes a solid region a (linear) gradient: a preset was picked.
+    start: bool,
 }
 
 impl GradientPatch {
-    /// The edit that makes a gradient like `g`: its type and colours.
-    fn from_preset(g: &Gradient) -> Self {
+    /// The edit that gives a gradient `g`'s colours, and its type only
+    /// `with_type` (#580).
+    fn from_preset(g: &Gradient, with_type: bool) -> Self {
         Self {
-            kind: Some(Type::of(Some(g))),
+            kind: with_type.then(|| Type::of(Some(g))),
             ratio: match g.kind {
-                GradientKind::Elliptical { ratio } => Some(ratio),
+                GradientKind::Elliptical { ratio } if with_type => Some(ratio),
                 _ => None,
             },
             stops: Some(g.stops.clone()),
+            start: true,
             ..Self::default()
         }
     }
@@ -73,10 +77,10 @@ impl GradientPatch {
             return None;
         }
         let was = Type::of(g);
-        // Only choosing a type makes a solid region a gradient.
+        // Only choosing a type or a preset makes a solid region a gradient.
         let mut out = match g {
             Some(g) => g.clone(),
-            None if self.kind.is_some() => Gradient::linear_from(base),
+            None if self.kind.is_some() || self.start => Gradient::linear_from(base),
             None => return None,
         };
         if let Some(t) = self.kind {
@@ -121,11 +125,12 @@ impl GradientPatch {
 
     /// Keep what was edited before and add this frame's edits.
     pub(crate) fn merge(&mut self, e: GradientPatch) {
-        if e.is_solid() || self.is_solid() && e.kind.is_some() {
+        if e.is_solid() || self.is_solid() && (e.kind.is_some() || e.start) {
             *self = e;
             return;
         }
         self.kind = e.kind.or(self.kind);
+        self.start |= e.start;
         self.rotate = e.rotate.or(self.rotate);
         self.angle = e.angle.or(self.angle);
         self.ratio = e.ratio.or(self.ratio);
@@ -410,8 +415,8 @@ fn built_in() -> Vec<(&'static str, Gradient)> {
 }
 
 /// Presets ▾: apply one, keep the first region's gradient as one, or delete
-/// one of the user's. A preset sets the type and the colours; each region
-/// keeps its own ends.
+/// one of the user's. A preset sets the colours; each region keeps its own
+/// type and ends, unless the preset was saved with its type (#580).
 pub(crate) fn presets_row(
     ui: &mut Ui,
     shown: &[Option<RegionFill>],
@@ -419,13 +424,18 @@ pub(crate) fn presets_row(
 ) -> Option<GradientPatch> {
     let first = shown.iter().flatten().find(|f| f.painted().is_some())?;
     let current = first.gradient.as_deref().cloned();
-    let mut pick: Option<Gradient> = None;
+    let mut pick: Option<(Gradient, bool)> = None;
     let mut delete = None;
-    ui.menu_button("Presets ▾", |ui| {
+    // It holds a text box, so only a click outside or a pick closes it (#570).
+    let menu = egui::containers::menu::MenuButton::new("Presets ▾").config(
+        egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+    );
+    menu.ui(ui, |ui| {
         ui.set_min_width(180.0);
         for (name, g) in built_in() {
             if ui.button(name).clicked() {
-                pick = Some(g);
+                pick = Some((g, false));
                 ui.close();
             }
         }
@@ -435,7 +445,7 @@ pub(crate) fn presets_row(
         for (i, p) in settings.gradient_presets.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui.button(&p.name).clicked() {
-                    pick = Some(p.gradient.clone());
+                    pick = Some((p.gradient.clone(), p.with_type));
                     ui.close();
                 }
                 if ui
@@ -450,26 +460,33 @@ pub(crate) fn presets_row(
         if let Some(g) = &current {
             ui.separator();
             let id = egui::Id::new("locus.gradient.preset_name");
-            let mut name: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            let (mut name, mut with_type): (String, bool) =
+                ui.data(|d| d.get_temp(id)).unwrap_or_default();
             ui.horizontal(|ui| {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut name)
+                        .id(id.with("edit"))
                         .hint_text("Save as…")
                         .char_limit(crate::settings::MAX_PRESET_NAME)
                         .desired_width(110.0),
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Save").clicked() || enter) && settings.keep_gradient(&name, g) {
+                if (ui.button("Save").clicked() || enter)
+                    && settings.keep_gradient(&name, g, with_type)
+                {
                     name.clear();
                 }
             });
-            ui.data_mut(|d| d.insert_temp(id, name));
+            crate::theme::checkbox(ui, &mut with_type, "Colours and type").on_hover_text(
+                "Off: the preset sets colours only. On: it also sets the gradient's type.",
+            );
+            ui.data_mut(|d| d.insert_temp(id, (name, with_type)));
         }
     });
     if let Some(i) = delete {
         settings.gradient_presets.remove(i);
     }
-    pick.map(|g| GradientPatch::from_preset(&g))
+    pick.map(|(g, with_type)| GradientPatch::from_preset(&g, with_type))
 }
 
 /// Expand the selected regions' gradients to geometry (one undo step).
@@ -640,20 +657,134 @@ mod tests {
         assert_eq!(solid.apply(Some(&red()), [0; 3]), None);
     }
 
-    /// Presets are valid, and set colours without moving the ends.
+    /// Presets are valid, and set colours without moving the ends or, unless
+    /// saved with it, the type (#580). A solid region becomes Linear.
     #[test]
-    fn presets_keep_the_ends() {
-        let mut g = red();
-        g.to = Vec2::new(0.4, 0.9);
-        for (name, p) in built_in() {
-            assert!(p.validate().is_ok(), "{name}");
-            let out = GradientPatch::from_preset(&p)
-                .apply(Some(&g), [0; 3])
-                .unwrap();
-            assert_eq!((out.to, &out.stops), (g.to, &p.stops));
-            let new = GradientPatch::from_preset(&p).apply(None, [0; 3]).unwrap();
+    fn presets_keep_the_type_and_the_ends() {
+        let kinds = [
+            GradientKind::Linear,
+            GradientKind::Radial,
+            GradientKind::Elliptical { ratio: 0.4 },
+            GradientKind::Conic,
+        ];
+        let mut presets: Vec<_> = built_in().into_iter().map(|(_, g)| (g, false)).collect();
+        let mut conic = red();
+        conic.kind = GradientKind::Conic;
+        presets.extend([(conic.clone(), false), (conic, true)]);
+        for (p, with_type) in presets {
+            assert!(p.validate().is_ok());
+            let patch = GradientPatch::from_preset(&p, with_type);
+            for kind in kinds {
+                let mut g = Gradient::linear_from([0, 0, 200]);
+                g.kind = kind;
+                g.from = Vec2::new(0.3, 0.2);
+                g.to = Vec2::new(0.4, 0.9);
+                let out = patch.apply(Some(&g), [0; 3]).unwrap();
+                assert_eq!(out.kind, if with_type { p.kind } else { kind });
+                assert_eq!(out.stops, p.stops);
+                if !with_type {
+                    assert_eq!((out.from, out.to), (g.from, g.to));
+                }
+            }
+            let new = patch.apply(None, [0; 3]).unwrap();
             assert_eq!(new.stops, p.stops);
+            assert_eq!(
+                new.kind,
+                if with_type {
+                    p.kind
+                } else {
+                    GradientKind::Linear
+                }
+            );
+            // After Solid, too.
+            let mut held = GradientPatch {
+                kind: Some(Type::Solid),
+                ..GradientPatch::default()
+            };
+            held.merge(patch);
+            assert_eq!(held.apply(Some(&red()), [0; 3]).unwrap().stops, p.stops);
         }
+    }
+
+    /// #570: the Presets menu stays open while its Save as box is clicked
+    /// and typed in, saves on Enter, and closes on a pick.
+    #[test]
+    fn the_presets_menu_keeps_open_for_its_text_box() {
+        let ctx = egui::Context::default();
+        let mut settings = crate::settings::Settings::default();
+        let shown = vec![Some(RegionFill {
+            gradient: Some(Box::new(red())),
+            ..RegionFill::colour([200, 0, 0])
+        })];
+        let mut time = 0.0;
+        let mut frame = |settings: &mut crate::settings::Settings, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut out = None;
+            let _ = ctx.run_ui(input, |ui| {
+                out = presets_row(ui, &shown, settings);
+            });
+            out
+        };
+        let click = |at: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(at), press(true)],
+                vec![press(false)],
+                vec![],
+                vec![],
+            ]
+        };
+        let edit = egui::Id::new("locus.gradient.preset_name").with("edit");
+        frame(&mut settings, vec![]);
+        for e in click(egui::pos2(20.0, 12.0)) {
+            frame(&mut settings, e);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "opened");
+        let at = ctx.read_response(edit).unwrap().rect.center();
+        for e in click(at) {
+            frame(&mut settings, e);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "a click in the box");
+        assert!(ctx.memory(|m| m.has_focus(edit)));
+        frame(&mut settings, vec![egui::Event::Text("Mine".to_owned())]);
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut settings, vec![enter(true)]);
+        frame(&mut settings, vec![enter(false)]);
+        let saved = &settings.gradient_presets;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            (saved[0].name.as_str(), saved[0].with_type),
+            ("Mine", false)
+        );
+        // A restart reads it back.
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.gradient_presets, settings.gradient_presets);
+        // Outside closes it.
+        for e in click(egui::pos2(580.0, 580.0)) {
+            frame(&mut settings, e);
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
     }
 
     /// Held edits build up; Reverse twice is nothing; solid drops the rest.

@@ -156,11 +156,14 @@ impl Settings {
     }
 }
 
-/// A gradient's type and colours, by name.
+/// A gradient's colours, and its type when asked for, by name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GradientPreset {
     pub name: String,
     pub gradient: locus_doc::gradient::Gradient,
+    /// Picking it sets the type too (#580); colours only otherwise.
+    #[serde(default)]
+    pub with_type: bool,
 }
 
 /// Most presets kept, and the longest name.
@@ -191,10 +194,16 @@ fn lenient_presets<'de, D: serde::Deserializer<'de>>(
 impl Settings {
     /// Keep `gradient` as preset `name`, over one of that name. `false` for
     /// a name that can't be used, or when there are too many.
-    pub fn keep_gradient(&mut self, name: &str, gradient: &locus_doc::gradient::Gradient) -> bool {
+    pub fn keep_gradient(
+        &mut self,
+        name: &str,
+        gradient: &locus_doc::gradient::Gradient,
+        with_type: bool,
+    ) -> bool {
         let p = GradientPreset {
             name: name.trim().to_owned(),
             gradient: gradient.clone(),
+            with_type,
         };
         if !p.valid() {
             return false;
@@ -467,13 +476,13 @@ mod tests {
     fn gradient_presets_are_kept_and_read_leniently() {
         let mut s = Settings::default();
         let g = locus_doc::gradient::Gradient::linear_from([1, 2, 3]);
-        assert!(s.keep_gradient(" Mine ", &g));
+        assert!(s.keep_gradient(" Mine ", &g, false));
         let mut other = g.clone();
         other.rotate_with_shape = false;
-        assert!(s.keep_gradient("Mine", &other));
+        assert!(s.keep_gradient("Mine", &other, false));
         assert_eq!(s.gradient_presets.len(), 1);
         assert_eq!(s.gradient_presets[0].gradient, other);
-        assert!(!s.keep_gradient("", &g) && !s.keep_gradient(&"x".repeat(99), &g));
+        assert!(!s.keep_gradient("", &g, false) && !s.keep_gradient(&"x".repeat(99), &g, true));
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         let back: Option<Settings> = serde_json::from_value(v.clone()).ok();
         assert_eq!(back.map(|b| b.gradient_presets), Some(s.gradient_presets));
