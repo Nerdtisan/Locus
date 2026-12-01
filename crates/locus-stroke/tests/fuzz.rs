@@ -10,8 +10,9 @@ use core::f64::consts::PI;
 use locus_geom::Vec2;
 use locus_region::Seg;
 use locus_stroke::{
-    Align, Brush, BrushKind, BrushUse, Cap, Chain, Dash, DashAlign, Join, Limits, LineStyle,
-    OutPiece, StrokeLayer, Variation, WidthPoint, WidthProfile, bounds, expand, mesh, outline,
+    Align, ArtColour, ArtFit, ArtSeg, ArtShape, Artwork, Brush, BrushKind, BrushUse, Cap, Chain,
+    Dash, DashAlign, Join, Limits, LineStyle, OutPiece, StrokeLayer, Variation, WidthPoint,
+    WidthProfile, art_parts, bounds, expand, mesh, outline,
 };
 use proptest::prelude::*;
 
@@ -421,5 +422,138 @@ fn a_nib_about_as_thin_as_the_tolerance_keeps_its_outline() {
         let a = expand(&chain, 0.05, &st, &Limits::default()).unwrap();
         // The path crosses the nib's 5 mm edge.
         assert!(a.area() > 0.1, "{roundness}: {}", a.area());
+    }
+}
+
+/// One shape of artwork 10 mm long: a wobbly polygon, or a stroked curve.
+fn shape_strategy() -> impl Strategy<Value = ArtShape> {
+    let pt = || (0.0f64..=10.0, -4.0f64..4.0).prop_map(|(x, y)| Vec2::new(x, y));
+    let poly = prop::collection::vec(pt(), 3..7).prop_map(|p| ArtShape {
+        loops: vec![
+            (0..p.len())
+                .map(|i| ArtSeg::Line {
+                    a: p[i],
+                    b: p[(i + 1) % p.len()],
+                })
+                .collect(),
+        ],
+        closed: true,
+        width: None,
+        colour: None,
+    });
+    let curve = (pt(), pt(), pt(), pt(), 0.05f64..2.0).prop_map(|(p0, c0, c1, p1, w)| ArtShape {
+        loops: vec![vec![ArtSeg::Cubic { p0, c0, c1, p1 }]],
+        closed: false,
+        width: Some(w),
+        colour: Some([1, 2, 3]),
+    });
+    let disc = (pt(), 0.1f64..3.0, any::<bool>()).prop_map(|(center, radius, fill)| ArtShape {
+        loops: vec![vec![ArtSeg::Arc {
+            center,
+            radius,
+            start: 0.0,
+            sweep: core::f64::consts::TAU,
+        }]],
+        closed: true,
+        width: (!fill).then_some(0.3),
+        colour: None,
+    });
+    prop_oneof![poly, curve, disc]
+}
+
+fn artwork_strategy() -> impl Strategy<Value = LineStyle> {
+    (
+        prop::collection::vec(shape_strategy(), 1..4),
+        any::<(bool, bool, bool)>(),
+        (0.0f64..6.0, 0.0f64..6.0),
+        0.2f64..2.0,
+    )
+        .prop_map(
+            |(shapes, (stretch, along, across), (start_len, end_len), scale)| {
+                let mut u = BrushUse::new(1);
+                (u.flip_along, u.flip_across, u.scale) = (along, across, scale);
+                u.resolved = Some(std::sync::Arc::new(Brush {
+                    name: String::new(),
+                    uid: 0,
+                    kind: BrushKind::Art {
+                        art: Artwork {
+                            length: 10.0,
+                            shapes,
+                        },
+                        fit: if stretch {
+                            ArtFit::Stretch
+                        } else {
+                            ArtFit::Proportional
+                        },
+                        start_len,
+                        end_len,
+                        colour: ArtColour::Keep,
+                    },
+                }));
+                LineStyle {
+                    brush: Some(u),
+                    ..LineStyle::default()
+                }
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(match std::env::var_os("PROPTEST_CASES") {
+        Some(_) => ProptestConfig::default(),
+        None => ProptestConfig::with_cases(100),
+    })]
+    /// #431: artwork on any path is closed, finite, inside its bounds, and
+    /// no smaller than any one of its shapes (a lost loop would be).
+    #[test]
+    fn artwork_is_total_and_bounded(
+        parts in prop::collection::vec(seg_strategy(), 1..5),
+        closed in any::<bool>(),
+        style in artwork_strategy(),
+    ) {
+        let chain = build(&parts, closed);
+        let limits = Limits::default();
+        let out = expand(&chain, 1.0, &style, &limits).unwrap();
+        let a = out.area();
+        prop_assert!(a.is_finite() && a >= -1e-6);
+        let each = art_parts(&chain, &style, 1e-3, &limits).unwrap().unwrap();
+        for p in &each {
+            // Parts under the export tolerance wide are dropped (specks),
+            // so a disc as small may be too: compare what is left.
+            let one = p.area.area();
+            prop_assert!(a >= one * 0.999 - 1e-2, "{a} < {one}");
+            // A stroked shape is at least the disc its pen starts from.
+            if let Some(w) = p.width
+                && !p.paths.is_empty()
+            {
+                let disc = core::f64::consts::PI * w * w / 4.0;
+                prop_assert!(one >= disc * 0.99 - 1e-3, "{one} < {disc}");
+            }
+        }
+        for l in &out.loops {
+            let k = l.edges.len();
+            for i in 0..k {
+                let (e, f) = (&l.edges[i].seg, &l.edges[(i + 1) % k].seg);
+                prop_assert!(e.end().distance(f.start()) <= 1e-5);
+            }
+        }
+        if let Some(bb) = bounds(&chain, 1.0, &style) {
+            for e in out.edges() {
+                for t in [0.0, 0.5, 1.0] {
+                    let q = e.seg.at(t);
+                    prop_assert!(bb.contains(q, 1e-6), "{q:?} outside {bb:?}");
+                }
+            }
+        }
+        let o = outline(&chain, 1.0, &style, 0.01, &limits).unwrap();
+        for l in &o.loops {
+            let k = l.len();
+            for i in 0..k {
+                prop_assert!(l[i].end().distance(l[(i + 1) % k].start()) <= 1e-5);
+            }
+        }
+        let mut tris = Vec::new();
+        mesh(&chain, 1.0, &style, 0.01, &limits, &mut tris).unwrap();
+        prop_assert!(tris.iter().flatten().all(|p| p.is_finite()));
     }
 }

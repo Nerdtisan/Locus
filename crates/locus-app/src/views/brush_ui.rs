@@ -7,7 +7,8 @@ use crate::state::AppState;
 use crate::views::style::Shared;
 use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
-    Brush, BrushId, BrushKind, BrushUse, Command, Document, EntityId, StylePatch, Variation,
+    ArtColour, ArtFit, Brush, BrushId, BrushKind, BrushUse, Command, Document, EntityId,
+    StylePatch, Variation,
 };
 use locus_stroke::{MAX_BRUSH_SCALE, MAX_NIB_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE};
 
@@ -96,15 +97,209 @@ pub(crate) fn preview(ui: &mut Ui, angle: f64, roundness: f64) {
     resp.on_hover_text("The nib: it keeps this angle all along the path");
 }
 
-/// The fields of a calligraphic brush; the edited definition when one
-/// changed.
-pub(crate) fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
+/// The fields of a brush; the edited definition when one changed.
+pub(crate) fn fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
+    match brush.kind {
+        BrushKind::Calligraphic { .. } => nib_fields(ui, brush),
+        BrushKind::Art { .. } => art_fields(ui, brush),
+    }
+}
+
+/// The fields of an art brush (#431).
+fn art_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
+    let mut kind = brush.kind.clone();
+    let BrushKind::Art {
+        art,
+        fit,
+        start_len,
+        end_len,
+        colour,
+    } = &mut kind
+    else {
+        return None;
+    };
+    let mut changed = false;
+    egui::Grid::new("art-fields").num_columns(2).show(ui, |ui| {
+        ui.weak("Fit");
+        ui.horizontal(|ui| {
+            for (v, label, tip) in [
+                (
+                    ArtFit::Stretch,
+                    "Stretch",
+                    "Stretched to the path's length, at the artwork's own height",
+                ),
+                (
+                    ArtFit::Proportional,
+                    "Proportional",
+                    "Scaled to the path's length, height and all",
+                ),
+            ] {
+                if ui
+                    .selectable_label(*fit == v, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && *fit != v
+                {
+                    *fit = v;
+                    changed = true;
+                }
+            }
+        });
+        ui.end_row();
+        if *fit == ArtFit::Stretch {
+            ui.weak("Keep start");
+            let most = 0.0..=art.length;
+            let tip = "This much of the artwork's start isn't stretched (an arrow's tail)";
+            changed |= typed(ui, "art-start", start_len, 0.05, most.clone(), " mm", tip);
+            ui.end_row();
+            ui.weak("Keep end");
+            let tip = "This much of the artwork's end isn't stretched (an arrow's head)";
+            changed |= typed(ui, "art-end", end_len, 0.05, most, " mm", tip);
+            ui.end_row();
+        }
+        ui.weak("Colours");
+        changed |= colour_row(ui, colour);
+        ui.end_row();
+    });
+    changed.then(|| Brush {
+        kind,
+        ..brush.clone()
+    })
+}
+
+/// The artwork's own colours, or the stroke's.
+fn colour_row(ui: &mut Ui, colour: &mut ArtColour) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        for (v, label, tip) in [
+            (
+                ArtColour::Keep,
+                "Artwork's own",
+                "Painted in the colours it was drawn in",
+            ),
+            (
+                ArtColour::Tint,
+                "Stroke colour",
+                "Painted in each object's stroke colour",
+            ),
+        ] {
+            if ui
+                .selectable_label(*colour == v, label)
+                .on_hover_text(tip)
+                .clicked()
+                && *colour != v
+            {
+                *colour = v;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// A brush's picture along an S-curve, or a nib's shape, `size` large.
+pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
+    if let BrushKind::Calligraphic {
+        angle, roundness, ..
+    } = brush.kind
+    {
+        preview(ui, angle, roundness);
+        return;
+    }
+    let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 3.0, ui.visuals().extreme_bg_color);
+    // Meshed once and kept until the brush changes.
+    type Kept = std::sync::Arc<(Brush, Vec<[locus_geom::Vec2; 3]>)>;
+    let key = resp.id.with("brush-picture");
+    let kept = ui
+        .data(|d| d.get_temp::<Kept>(key))
+        .filter(|k| k.0 == *brush)
+        .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), sample(brush))));
+    ui.data_mut(|d| d.insert_temp(key, kept.clone()));
+    let pts = || kept.1.iter().flatten();
+    let Some(b) = pts()
+        .map(|p| locus_geom::Aabb::from_points(*p, *p))
+        .reduce(locus_geom::Aabb::union)
+    else {
+        return;
+    };
+    let room = r.shrink(4.0);
+    let k = (f64::from(room.width()) / b.width().max(1e-9))
+        .min(f64::from(room.height()) / b.height().max(1e-9));
+    let mid = b.min.lerp(b.max, 0.5);
+    let mut mesh = egui::Mesh::default();
+    for t in &kept.1 {
+        let Ok(i) = u32::try_from(mesh.vertices.len()) else {
+            break;
+        };
+        for q in t {
+            #[allow(clippy::cast_possible_truncation)]
+            let d = vec2(((q.x - mid.x) * k) as f32, -((q.y - mid.y) * k) as f32);
+            mesh.colored_vertex(r.center() + d, ui.visuals().strong_text_color());
+        }
+        mesh.add_triangle(i, i + 1, i + 2);
+    }
+    p.add(mesh);
+    resp.on_hover_text("How it looks along a curve");
+}
+
+/// The brush along an S-curve about as long as suits its artwork.
+fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
+    use locus_geom::Vec2;
+    let len = match &brush.kind {
+        BrushKind::Calligraphic { size, .. } => size * 10.0,
+        BrushKind::Art { art, .. } => art.length * 1.2,
+    };
+    // Two arcs of 100°, one each way.
+    let sweep = 100f64.to_radians();
+    let radius = len * 0.5 / sweep;
+    let first = locus_region::Seg::Arc {
+        center: Vec2::ZERO,
+        radius,
+        start: core::f64::consts::FRAC_PI_2 + sweep * 0.5,
+        sweep: -sweep,
+    };
+    let join = first.end();
+    let out = join * (1.0 / radius);
+    let second = locus_region::Seg::Arc {
+        center: join + out * radius,
+        radius,
+        start: (-out).angle(),
+        sweep,
+    };
+    let chain = locus_stroke::Chain {
+        segs: vec![first, second],
+        closed: false,
+    };
+    let mut u = BrushUse::new(0);
+    u.resolved = Some(std::sync::Arc::new(brush.clone()));
+    let style = locus_doc::LineStyle {
+        brush: Some(u),
+        ..locus_doc::LineStyle::default()
+    };
+    let mut tris = Vec::new();
+    let limits = locus_stroke::Limits {
+        triangles: 40_000,
+        ..locus_stroke::Limits::default()
+    };
+    if locus_stroke::mesh(&chain, 1.0, &style, len / 400.0, &limits, &mut tris).is_err() {
+        tris.clear();
+    }
+    tris
+}
+
+/// The fields of a calligraphic brush.
+fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
     let BrushKind::Calligraphic {
         angle,
         roundness,
         size,
         variation,
-    } = brush.kind;
+    } = brush.kind
+    else {
+        return None;
+    };
     let (mut deg, mut pc) = (angle.to_degrees(), roundness * 100.0);
     let (mut mm, mut var) = (size, variation);
     let mut changed = false;
@@ -216,8 +411,14 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
                 ..u.clone()
             })));
         }
-        let BrushKind::Calligraphic { variation, .. } = brush.kind;
-        if matches!(variation, Variation::Random { .. })
+        let random = matches!(
+            brush.kind,
+            BrushKind::Calligraphic {
+                variation: Variation::Random { .. },
+                ..
+            }
+        );
+        if random
             && ui
                 .button("Reseed")
                 .on_hover_text("Another random size")
@@ -229,13 +430,27 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
             })));
         }
     });
-    if let Some(b) = nib_fields(ui, brush) {
+    if !matches!(brush.kind, BrushKind::Calligraphic { .. }) {
+        ui.horizontal(|ui| {
+            let mut next = u.clone();
+            let along = crate::theme::checkbox(ui, &mut next.flip_along, "Flip along")
+                .on_hover_text("The artwork runs the other way along the path")
+                .changed();
+            let across = crate::theme::checkbox(ui, &mut next.flip_across, "Flip across")
+                .on_hover_text("The artwork is mirrored to the other side of the path")
+                .changed();
+            if along || across {
+                ask = Some(Ask::Use(Some(next)));
+            }
+        });
+    }
+    if let Some(b) = fields(ui, brush) {
         ask = Some(Ask::Edit(BrushId::new(u.brush), b));
     }
     let n = doc.brush_users(BrushId::new(u.brush)).len();
     if n > 1 {
         ui.weak(format!(
-            "Editing the nib changes all {n} objects drawn with it."
+            "Editing the brush changes all {n} objects drawn with it."
         ));
     }
     ask
@@ -337,7 +552,6 @@ mod tests {
         app.doc.current_style.width = 3.0;
         app.brush_ask(&[], Ask::New);
         let b = app.document().brushes().values().next().unwrap();
-        let BrushKind::Calligraphic { size, .. } = b.kind;
-        assert_eq!(size, 6.0);
+        assert!(matches!(b.kind, BrushKind::Calligraphic { size, .. } if size == 6.0));
     }
 }

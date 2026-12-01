@@ -69,6 +69,8 @@ pub(crate) struct Arrangement {
 struct Pool {
     pts: Vec<Vec2>,
     grid: FxMap<(i64, i64), Vec<usize>>,
+    /// The vertex each is one with ([`Pool::join`]).
+    root: Vec<usize>,
 }
 
 impl Pool {
@@ -89,15 +91,71 @@ impl Pool {
                 if let Some(ids) = self.grid.get(&(kx + dx, ky + dy))
                     && let Some(&i) = ids.iter().find(|&&i| self.pts[i].distance(q) <= SNAP)
                 {
-                    return i;
+                    return self.find(i);
                 }
             }
         }
         self.pts.push(q);
         let i = self.pts.len() - 1;
+        self.root.push(i);
         self.grid.entry((kx, ky)).or_default().push(i);
         i
     }
+
+    fn find(&self, mut i: usize) -> usize {
+        while self.root[i] != i {
+            i = self.root[i];
+        }
+        i
+    }
+
+    /// Makes two points one vertex.
+    fn join(&mut self, p: Vec2, q: Vec2) {
+        let (a, b) = (self.get(p), self.get(q));
+        self.root[a.max(b)] = a.min(b);
+    }
+}
+
+/// The edges long enough to arrange, and the two ends of each one dropped.
+/// Pieces up to SNAP long are dropped, but their ends stay one vertex: two
+/// of them in a row would otherwise leave a gap of two SNAPs, which opens
+/// the loop, and it is lost (#431). A run of them that is longer together is
+/// one line.
+fn arrangeable(input: &[Edge]) -> (Vec<Edge>, Vec<(Vec2, Vec2)>) {
+    let mut out: Vec<Edge> = Vec::with_capacity(input.len());
+    let mut dropped = Vec::new();
+    let mut run: Option<Edge> = None;
+    let ends = |e: &Edge| (e.seg.start(), e.seg.end());
+    for e in input.iter().filter(|e| finite(&e.seg)) {
+        let short = e.seg.length() <= SNAP;
+        // Does it go on from the run?
+        let (joined, from) = match &run {
+            Some(r) if r.seg.end().distance(e.seg.start()) <= SNAP => (true, r.seg.start()),
+            _ => (false, e.seg.start()),
+        };
+        if !(short && joined) {
+            dropped.extend(run.take().as_ref().map(ends));
+        }
+        if !short {
+            out.push(*e);
+            continue;
+        }
+        let line = Edge {
+            seg: Seg::Line {
+                a: from,
+                b: e.seg.end(),
+            },
+            source: e.source,
+        };
+        if line.seg.length() > SNAP {
+            out.push(line);
+            run = None;
+        } else {
+            run = Some(line);
+        }
+    }
+    dropped.extend(run.as_ref().map(ends));
+    (out, dropped)
 }
 
 fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
@@ -110,7 +168,7 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
         Vec::new()
     } else {
         // Two crossings are one only when they coincide (see circle_circle).
-        let k2 = r * r - h * h;
+        let k2 = (r - h) * (r + h);
         if k2 <= SNAP * SNAP {
             return vec![foot];
         }
@@ -120,13 +178,22 @@ fn line_circle(a: Vec2, b: Vec2, c: Vec2, r: f64) -> Vec<Vec2> {
 }
 
 fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
+    // From the smaller circle: a flat arc's centre can be 10^5 mm off, and
+    // what is measured from there is out by more than SNAP. Squares are
+    // factored for the same reason: their difference loses every digit, and
+    // a real crossing is missed (#431).
+    let (c0, r0, c1, r1) = if r1 < r0 {
+        (c1, r1, c0, r0)
+    } else {
+        (c0, r0, c1, r1)
+    };
     let d = c0.distance(c1);
     if d <= SNAP || d > r0 + r1 + SNAP || d < (r0 - r1).abs() - SNAP {
         return Vec::new();
     }
     let u = (c1 - c0) / d;
-    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
-    let h2 = r0 * r0 - a * a;
+    let a = ((d - r1) * (d + r1) + r0 * r0) / (2.0 * d);
+    let h2 = (r0 - a) * (r0 + a);
     // Two crossings are one only when they coincide within SNAP. A lens can be
     // shallower than SNAP and still microns long: merging its ends into the
     // middle gives a point that may lie past the end of either piece, and
@@ -181,9 +248,9 @@ fn crossings(s: &Seg, o: &Seg) -> Vec<Vec2> {
 /// (lowest index) is kept with its source.
 pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     // Arcs longer than a half turn are halved so no piece wraps on itself.
+    let (input, dropped) = arrangeable(input);
     let pieces: Vec<Edge> = input
         .iter()
-        .filter(|e| finite(&e.seg) && e.seg.length() > SNAP)
         .flat_map(|e| match e.seg {
             Seg::Arc { sweep, .. } if sweep.abs() > PI => {
                 vec![
@@ -259,7 +326,11 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     let mut pool = Pool {
         pts: Vec::new(),
         grid: FxMap::default(),
+        root: Vec::new(),
     };
+    for (p, q) in dropped {
+        pool.join(p, q);
+    }
     let mut edges: Vec<GEdge> = Vec::new();
     let mut by_ends: FxMap<(usize, usize), Vec<usize>> = FxMap::default();
     for (e, cs) in pieces.iter().zip(&cuts) {
@@ -432,6 +503,26 @@ pub(crate) fn merge_carriers(mut edges: Vec<Edge>, same_source: bool) -> Vec<Edg
 #[cfg(test)]
 mod tangency_tests {
     use super::*;
+
+    /// #431: a circle of 0.15 mm crossing an arc flat enough that its centre
+    /// is 150 m away: both crossings, on both circles.
+    #[test]
+    fn a_flat_arc_crosses_a_small_circle() {
+        let c1 = Vec2::new(-69_225.523_111_340_78, 134_602.376_910_427_4);
+        let r1 = 151_360.891_951_078_2;
+        let on = c1 + Vec2::from_angle(-1.095_771) * r1;
+        for k in -9..=9 {
+            let n = (on - c1) / r1;
+            let (c0, r0) = (on + n * (0.015 * f64::from(k)), 0.146_240_399_290_798);
+            for v in [circle_circle(c0, r0, c1, r1), circle_circle(c1, r1, c0, r0)] {
+                assert_eq!(v.len(), 2, "{k}");
+                for q in v {
+                    assert!((q.distance(c0) - r0).abs() < 1e-9);
+                    assert!((q.distance(c1) - r1).abs() < 1e-9);
+                }
+            }
+        }
+    }
 
     /// #430: a long band side (r 57) leaves a nib's end arc (r 2.4) almost
     /// tangentially. Both orders must find the same two crossings; the first

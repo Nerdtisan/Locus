@@ -27,6 +27,39 @@ pub struct DocStroke {
     pub closed: bool,
 }
 
+/// A part of a stroke: its curves, each with whether it is travelled
+/// backwards, and whether the part is closed.
+pub type Run = (Vec<(EntityId, bool)>, bool);
+
+impl DocStroke {
+    /// The parts whose curves are all `picked`: all of it, or each run of
+    /// them, which is then a path of its own.
+    pub fn runs(&self, picked: &dyn Fn(EntityId) -> bool) -> Vec<Run> {
+        let mut curves = self.curves.clone();
+        let mut closed = self.closed;
+        if let Some(gap) = curves.iter().position(|(id, _)| !picked(*id)) {
+            // A loop with a gap runs from the gap round.
+            if closed {
+                curves.rotate_left(gap);
+            }
+            closed = false;
+        }
+        let mut out: Vec<Run> = Vec::new();
+        let mut open = false;
+        for c in curves {
+            let on = picked(c.0);
+            if on && !open {
+                out.push((Vec::new(), closed));
+            }
+            open = on;
+            if let Some((run, _)) = out.last_mut().filter(|_| on) {
+                run.push(c);
+            }
+        }
+        out
+    }
+}
+
 /// `style` without its width profile, and the profile that strokes: what
 /// decides whether curves share junctions, and whether two join.
 #[must_use]

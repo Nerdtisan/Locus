@@ -119,7 +119,7 @@ impl LineStyle {
     /// its filled outline.
     #[must_use]
     pub fn shaped(&self) -> bool {
-        self.varying().is_some() || self.nib().is_some()
+        self.varying().is_some() || self.nib().is_some() || self.draws_artwork()
     }
 
     /// Does a curve with this style stroke on its own, never joined into a

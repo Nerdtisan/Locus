@@ -263,7 +263,19 @@ pub(crate) fn lower(c: &Cubic, tol: f64, source: u64, out: &mut Vec<Edge>) {
                     start: a.start_angle(),
                     sweep: a.sweep(),
                 };
-                if back { s.reversed() } else { s }
+                // An arc flatter than anything can tell is a line: its centre
+                // is so far off (10^11 mm) that its ends are out by more than
+                // SNAP, and the loop would be lost (#431).
+                let sagitta = a.radius() * (1.0 - (a.sweep() * 0.5).cos());
+                if sagitta <= 0.1 * locus_region::SNAP {
+                    let (p, q) = (a.start, a.end);
+                    let (a, b) = if back { (q, p) } else { (p, q) };
+                    Seg::Line { a, b }
+                } else if back {
+                    s.reversed()
+                } else {
+                    s
+                }
             }
         };
         out.push(Edge { seg, source });

@@ -13,7 +13,8 @@ use crate::actions::Shell;
 use crate::settings::Settings;
 use crate::state::AppState;
 use egui::{RichText, ScrollArea, TextEdit, Ui};
-use locus_doc::{Brush, BrushId, BrushKind, BrushUse, Command};
+use locus_doc::brush_art::{ArtDir, artwork};
+use locus_doc::{ArtColour, ArtFit, Brush, BrushId, BrushKind, BrushUse, Command};
 use locus_export::brushes as library;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,6 +43,60 @@ pub struct BrushesView {
     name: Option<(Pick, String)>,
     /// A used brush that asked to be deleted.
     confirm: Option<BrushId>,
+    /// The brush being made from the selection.
+    draft: Option<Draft>,
+}
+
+/// New from selection (#431): what is asked before the brush is made.
+#[derive(Debug)]
+struct Draft {
+    ids: Vec<locus_doc::EntityId>,
+    dir: ArtDir,
+    fill_closed: bool,
+    brush: Result<Brush, String>,
+}
+
+impl Draft {
+    fn new(app: &AppState, ids: Vec<locus_doc::EntityId>) -> Self {
+        let mut d = Self {
+            ids,
+            dir: ArtDir::Right,
+            fill_closed: false,
+            brush: Err(String::new()),
+        };
+        d.rebuild(app);
+        d
+    }
+
+    /// The artwork again, keeping the name and options.
+    fn rebuild(&mut self, app: &AppState) {
+        let doc = app.document();
+        self.brush = match artwork(doc, &self.ids, self.dir, self.fill_closed) {
+            Err(e) => Err(e.to_string()),
+            Ok(art) => Ok(match self.brush.as_ref().ok().cloned() {
+                Some(mut b) => {
+                    if let BrushKind::Art { art: a, .. } = &mut b.kind {
+                        *a = art;
+                    }
+                    b
+                }
+                None => Brush {
+                    name: (1..)
+                        .map(|i| format!("Art {i}"))
+                        .find(|n| doc.brushes().values().all(|b| b.name != *n))
+                        .unwrap_or_default(),
+                    uid: 0,
+                    kind: BrushKind::Art {
+                        art,
+                        fit: ArtFit::Stretch,
+                        start_len: 0.0,
+                        end_len: 0.0,
+                        colour: ArtColour::Keep,
+                    },
+                },
+            }),
+        };
+    }
 }
 
 /// The library as shown: the bundled starters, then the user's own.
@@ -222,6 +277,15 @@ impl BrushesView {
                 let nib = brush_ui::new_nib(app.document(), app.stroke_width_of(&ids));
                 self.picked = app.add_brush(nib, &ids).map(Pick::Doc);
             }
+            let ids = app.brush_sources();
+            if ui
+                .add_enabled(!ids.is_empty(), egui::Button::new("New from selection"))
+                .on_hover_text("Make a brush that draws the selected shapes along a path")
+                .on_disabled_hover_text("Select the shapes to make a brush from first")
+                .clicked()
+            {
+                self.draft = Some(Draft::new(app, ids));
+            }
             if ui
                 .button("Import…")
                 .on_hover_text("Add the brushes of a .locusbrush file to the library")
@@ -230,16 +294,104 @@ impl BrushesView {
                 app.view.shell.push(Shell::ImportBrushes);
             }
         });
+        if self.draft.is_some() {
+            self.draft_ui(ui, app);
+            return;
+        }
         self.details(ui, app, settings);
+    }
+
+    /// New from selection: the options, a preview, then Create or Cancel.
+    fn draft_ui(&mut self, ui: &mut Ui, app: &mut AppState) {
+        let Some(mut d) = self.draft.take() else {
+            return;
+        };
+        ui.separator();
+        ui.label(RichText::new("New brush from selection").strong());
+        let (mut create, mut cancel) = (false, false);
+        ui.horizontal(|ui| {
+            ui.weak("Along the path");
+            for (v, label, tip) in [
+                (
+                    ArtDir::Right,
+                    "→",
+                    "Left to right on the page runs along the path",
+                ),
+                (
+                    ArtDir::Up,
+                    "↑",
+                    "Bottom to top on the page runs along the path",
+                ),
+                (
+                    ArtDir::Left,
+                    "←",
+                    "Right to left on the page runs along the path",
+                ),
+                (
+                    ArtDir::Down,
+                    "↓",
+                    "Top to bottom on the page runs along the path",
+                ),
+            ] {
+                if ui
+                    .selectable_label(d.dir == v, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    d.dir = v;
+                    d.rebuild(app);
+                }
+            }
+        });
+        if crate::theme::checkbox(ui, &mut d.fill_closed, "Fill closed shapes")
+            .on_hover_text("Closed shapes become solid; a region's own fill is always kept")
+            .changed()
+        {
+            d.rebuild(app);
+        }
+        match &mut d.brush {
+            Err(e) => {
+                ui.label(e.as_str());
+            }
+            Ok(b) => {
+                let width = ui.available_width().clamp(80.0, 260.0);
+                brush_ui::picture(ui, b, egui::vec2(width, 90.0));
+                ui.horizontal(|ui| {
+                    ui.weak("Name");
+                    ui.add(
+                        TextEdit::singleline(&mut b.name)
+                            .char_limit(locus_stroke::MAX_BRUSH_NAME)
+                            .desired_width(160.0),
+                    );
+                });
+                if let Some(new) = brush_ui::fields(ui, b) {
+                    *b = new;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            create = ui
+                .add_enabled(d.brush.is_ok(), egui::Button::new("Create brush"))
+                .on_hover_text("Add it to this document; then select a path and click it")
+                .clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+        if create && let Ok(b) = d.brush.clone() {
+            let current = app.doc.current_style.line.brush.clone();
+            self.picked = app.add_brush(b, &[]).map(Pick::Doc);
+            // The artwork stays as it is, and drawing goes on as before.
+            app.doc.current_style.line.brush = current;
+            app.doc.notice =
+                Some("Brush made: select a path and click the brush to use it".to_owned());
+        } else if !cancel {
+            self.draft = Some(d);
+        }
     }
 
     /// One brush in the list; was it clicked?
     fn row(&self, ui: &mut Ui, pick: Pick, b: &Brush, tag: &str) -> bool {
         ui.horizontal(|ui| {
-            let BrushKind::Calligraphic {
-                angle, roundness, ..
-            } = b.kind;
-            brush_ui::preview(ui, angle, roundness);
+            brush_ui::picture(ui, b, egui::vec2(64.0, 34.0));
             let on = self.picked == Some(pick);
             let hit = ui
                 .selectable_label(on, &b.name)
@@ -273,7 +425,7 @@ impl BrushesView {
             ui.weak("Bundled, read only. Duplicate it to change it.");
         } else {
             edited = self.name_field(ui, pick, &brush);
-            if let Some(b) = brush_ui::nib_fields(ui, edited.as_ref().unwrap_or(&brush)) {
+            if let Some(b) = brush_ui::fields(ui, edited.as_ref().unwrap_or(&brush)) {
                 edited = Some(b);
             }
         }
