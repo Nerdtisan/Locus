@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 40;
+pub const CURRENT_VERSION: u32 = 41;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2001,8 +2001,8 @@ impl From<FileV38> for FileV39 {
     }
 }
 
-/// v40: pattern brushes (#433): `BrushKind::Pattern`. The shape is v39's; the
-/// version stops an older build from failing on a brush it cannot read.
+/// v40: gradients whose hatch is always lines (#599):
+/// `Gradient.hatch_always`. The shape is v39's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct FileV40 {
     format_version: u32,
@@ -2060,8 +2060,67 @@ impl From<FileV39> for FileV40 {
     }
 }
 
-/// The newest on-disk shape. When adding v41, point this at `FileV41`.
-type Latest = FileV40;
+/// v41: pattern brushes (#433): `BrushKind::Pattern`. The shape is v40's; the
+/// version stops an older build from failing on a brush it cannot read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV41 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV40> for FileV41 {
+    fn from(f: FileV40) -> Self {
+        FileV41 {
+            format_version: 41,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v42, point this at `FileV42`.
+type Latest = FileV41;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -2149,146 +2208,162 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV40>(text)?
-    } else if header.format_version == 39 {
-        FileV40::from(parse::<FileV39>(text)?)
-    } else if header.format_version == 38 {
-        FileV40::from(FileV39::from(parse::<FileV38>(text)?))
-    } else if header.format_version == 37 {
-        FileV40::from(FileV39::from(FileV38::from(parse::<FileV37>(text)?)))
-    } else if header.format_version == 36 {
-        FileV40::from(FileV39::from(FileV38::from(FileV37::from(
-            parse::<FileV36>(text)?,
-        ))))
-    } else if header.format_version == 35 {
-        FileV40::from(FileV39::from(FileV38::from(FileV37::from(FileV36::from(
-            parse::<FileV35>(text)?,
-        )))))
+        parse::<FileV41>(text)?
     } else {
-        FileV40::from(FileV39::from(FileV38::from(FileV37::from(FileV36::from(
-            FileV35::from(if header.format_version == 34 {
-                parse::<FileV34>(text)?
-            } else if header.format_version == 33 {
-                FileV34::from(parse::<FileV33>(text)?)
-            } else if header.format_version == 32 {
-                FileV34::from(FileV33::from(parse::<FileV32>(text)?))
-            } else if header.format_version == 31 {
-                FileV34::from(FileV33::from(FileV32::from(parse::<FileV31>(text)?)))
-            } else {
-                FileV34::from(FileV33::from(FileV32::from(FileV31::from(
-                    match header.format_version {
-                        0 => return Err(FileError::UnknownVersion(0)),
-                        1 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
-                            FileV5::from(FileV4::from(FileV3::from(FileV2::from(
-                                parse::<FileV1>(text)?,
-                            )))),
-                        ))))),
-                        2 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
-                            FileV5::from(FileV4::from(FileV3::from(parse::<FileV2>(text)?))),
-                        ))))),
-                        3 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
-                            FileV5::from(FileV4::from(parse::<FileV3>(text)?)),
-                        ))))),
-                        4 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
-                            FileV5::from(parse::<FileV4>(text)?),
-                        ))))),
-                        5 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(FileV6::from(
-                            parse::<FileV5>(text)?,
-                        ))))),
-                        6 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
-                            parse::<FileV6>(text)?,
-                        )))),
-                        7 => v9_to_latest(FileV9::from(FileV8::from(parse::<FileV7>(text)?))),
-                        8 => v9_to_latest(FileV9::from(parse::<FileV8>(text)?)),
-                        9 => v9_to_latest(parse::<FileV9>(text)?),
-                        10 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(
-                            FileV12::from(FileV11::from(parse::<FileV10>(text)?)),
-                        )))),
-                        11 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(
-                            FileV12::from(parse::<FileV11>(text)?),
-                        )))),
-                        12 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(parse::<
-                            FileV12,
-                        >(
-                            text
-                        )?)))),
-                        13 => v15_to_latest(FileV15::from(FileV14::from(parse::<FileV13>(text)?))),
-                        14 => v15_to_latest(FileV15::from(parse::<FileV14>(text)?)),
-                        15 => v15_to_latest(parse::<FileV15>(text)?),
-                        16 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(FileV21::from(FileV20::from(FileV19::from(
-                                    FileV18::from(FileV17::from(parse::<FileV16>(text)?)),
-                                )))),
-                            )))),
-                        )))),
-                        17 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(FileV21::from(FileV20::from(FileV19::from(
-                                    FileV18::from(parse::<FileV17>(text)?),
-                                )))),
-                            )))),
-                        )))),
-                        18 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(FileV21::from(FileV20::from(FileV19::from(
-                                    parse::<FileV18>(text)?,
-                                )))),
-                            )))),
-                        )))),
-                        19 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(FileV21::from(FileV20::from(parse::<FileV19>(
-                                    text,
-                                )?))),
-                            )))),
-                        )))),
-                        20 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(FileV21::from(parse::<FileV20>(text)?)),
-                            )))),
-                        )))),
-                        21 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                FileV22::from(parse::<FileV21>(text)?),
-                            )))),
-                        )))),
-                        22 => {
-                            FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                                FileV26::from(FileV25::from(FileV24::from(FileV23::from(
-                                    parse::<FileV22>(text)?,
-                                )))),
-                            ))))
-                        }
-                        23 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(FileV24::from(parse::<FileV23>(text)?))),
-                        )))),
-                        24 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(FileV25::from(parse::<FileV24>(text)?)),
-                        )))),
-                        25 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
-                            FileV26::from(parse::<FileV25>(text)?),
-                        )))),
-                        26 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(parse::<
-                            FileV26,
-                        >(
-                            text
-                        )?)))),
-                        27 => FileV30::from(FileV29::from(FileV28::from(parse::<FileV27>(text)?))),
-                        28 => FileV30::from(FileV29::from(parse::<FileV28>(text)?)),
-                        29 => FileV30::from(parse::<FileV29>(text)?),
-                        30 => parse::<FileV30>(text)?,
-                        v if v > CURRENT_VERSION => {
-                            return Err(FileError::FutureVersion {
-                                found: v,
-                                supported: CURRENT_VERSION,
-                            });
-                        }
-                        v => return Err(FileError::UnknownVersion(v)),
-                    },
+        FileV41::from(if header.format_version == 40 {
+            parse::<FileV40>(text)?
+        } else {
+            FileV40::from(if header.format_version == 39 {
+                parse::<FileV39>(text)?
+            } else if header.format_version == 38 {
+                FileV39::from(parse::<FileV38>(text)?)
+            } else if header.format_version == 37 {
+                FileV39::from(FileV38::from(parse::<FileV37>(text)?))
+            } else if header.format_version == 36 {
+                FileV39::from(FileV38::from(FileV37::from(parse::<FileV36>(text)?)))
+            } else if header.format_version == 35 {
+                FileV39::from(FileV38::from(FileV37::from(FileV36::from(
+                    parse::<FileV35>(text)?,
                 ))))
-            }),
-        )))))
+            } else {
+                FileV39::from(FileV38::from(FileV37::from(FileV36::from(FileV35::from(
+                    if header.format_version == 34 {
+                        parse::<FileV34>(text)?
+                    } else if header.format_version == 33 {
+                        FileV34::from(parse::<FileV33>(text)?)
+                    } else if header.format_version == 32 {
+                        FileV34::from(FileV33::from(parse::<FileV32>(text)?))
+                    } else if header.format_version == 31 {
+                        FileV34::from(FileV33::from(FileV32::from(parse::<FileV31>(text)?)))
+                    } else {
+                        FileV34::from(FileV33::from(FileV32::from(FileV31::from(
+                            match header.format_version {
+                                0 => return Err(FileError::UnknownVersion(0)),
+                                1 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
+                                    FileV6::from(FileV5::from(FileV4::from(FileV3::from(
+                                        FileV2::from(parse::<FileV1>(text)?),
+                                    )))),
+                                )))),
+                                2 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
+                                    FileV6::from(FileV5::from(FileV4::from(FileV3::from(
+                                        parse::<FileV2>(text)?,
+                                    )))),
+                                )))),
+                                3 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
+                                    FileV6::from(FileV5::from(FileV4::from(parse::<FileV3>(
+                                        text,
+                                    )?))),
+                                )))),
+                                4 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
+                                    FileV6::from(FileV5::from(parse::<FileV4>(text)?)),
+                                )))),
+                                5 => v9_to_latest(FileV9::from(FileV8::from(FileV7::from(
+                                    FileV6::from(parse::<FileV5>(text)?),
+                                )))),
+                                6 => {
+                                    v9_to_latest(FileV9::from(FileV8::from(FileV7::from(parse::<
+                                        FileV6,
+                                    >(
+                                        text
+                                    )?))))
+                                }
+                                7 => {
+                                    v9_to_latest(FileV9::from(FileV8::from(parse::<FileV7>(text)?)))
+                                }
+                                8 => v9_to_latest(FileV9::from(parse::<FileV8>(text)?)),
+                                9 => v9_to_latest(parse::<FileV9>(text)?),
+                                10 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(
+                                    FileV12::from(FileV11::from(parse::<FileV10>(text)?)),
+                                )))),
+                                11 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(
+                                    FileV12::from(parse::<FileV11>(text)?),
+                                )))),
+                                12 => v15_to_latest(FileV15::from(FileV14::from(FileV13::from(
+                                    parse::<FileV12>(text)?,
+                                )))),
+                                13 => v15_to_latest(FileV15::from(FileV14::from(
+                                    parse::<FileV13>(text)?,
+                                ))),
+                                14 => v15_to_latest(FileV15::from(parse::<FileV14>(text)?)),
+                                15 => v15_to_latest(parse::<FileV15>(text)?),
+                                16 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(FileV21::from(FileV20::from(FileV19::from(
+                                            FileV18::from(FileV17::from(parse::<FileV16>(text)?)),
+                                        )))),
+                                    )))),
+                                )))),
+                                17 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(FileV21::from(FileV20::from(FileV19::from(
+                                            FileV18::from(parse::<FileV17>(text)?),
+                                        )))),
+                                    )))),
+                                )))),
+                                18 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(FileV21::from(FileV20::from(FileV19::from(
+                                            parse::<FileV18>(text)?,
+                                        )))),
+                                    )))),
+                                )))),
+                                19 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(FileV21::from(FileV20::from(parse::<
+                                            FileV19,
+                                        >(
+                                            text
+                                        )?))),
+                                    )))),
+                                )))),
+                                20 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(FileV21::from(parse::<FileV20>(text)?)),
+                                    )))),
+                                )))),
+                                21 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        FileV22::from(parse::<FileV21>(text)?),
+                                    )))),
+                                )))),
+                                22 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(FileV23::from(
+                                        parse::<FileV22>(text)?,
+                                    )))),
+                                )))),
+                                23 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(FileV24::from(parse::<FileV23>(
+                                        text,
+                                    )?))),
+                                )))),
+                                24 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(FileV25::from(parse::<FileV24>(text)?)),
+                                )))),
+                                25 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    FileV26::from(parse::<FileV25>(text)?),
+                                )))),
+                                26 => FileV30::from(FileV29::from(FileV28::from(FileV27::from(
+                                    parse::<FileV26>(text)?,
+                                )))),
+                                27 => FileV30::from(FileV29::from(FileV28::from(
+                                    parse::<FileV27>(text)?,
+                                ))),
+                                28 => FileV30::from(FileV29::from(parse::<FileV28>(text)?)),
+                                29 => FileV30::from(parse::<FileV29>(text)?),
+                                30 => parse::<FileV30>(text)?,
+                                v if v > CURRENT_VERSION => {
+                                    return Err(FileError::FutureVersion {
+                                        found: v,
+                                        supported: CURRENT_VERSION,
+                                    });
+                                }
+                                v => return Err(FileError::UnknownVersion(v)),
+                            },
+                        ))))
+                    },
+                )))))
+            })
+        })
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -4318,8 +4393,45 @@ mod tests {
     }
 
     pub(crate) fn sample_v40() -> Document {
-        // `sample_v39()` with a pattern brush (#433).
+        // `sample_v39()` with a gradient hatched in every format (#599).
         let mut ed = Editor::new(sample_v39());
+        let key = crate::regions::regions(ed.document())[0].key.clone();
+        let mut g = crate::gradient::Gradient::linear_from([0, 0, 0]);
+        g.machine = crate::gradient::GradientMachine::Hatch {
+            min_spacing: 0.5,
+            max_spacing: 2.0,
+            angle: 30.0,
+        };
+        g.hatch_always = true;
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(crate::region_fill::RegionFill {
+                gradient: Some(Box::new(g)),
+                ..crate::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v40_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v40/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 40"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v40());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v41() -> Document {
+        // `sample_v40()` with a pattern brush (#433).
+        let mut ed = Editor::new(sample_v40());
         let tile = |y: f64| locus_stroke::Artwork {
             length: 2.0,
             shapes: vec![locus_stroke::ArtShape {
@@ -4354,21 +4466,21 @@ mod tests {
     }
 
     #[test]
-    fn v40_fixture_is_current_and_loads() {
+    fn v41_fixture_is_current_and_loads() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/v40/plate.locus"
+            "/tests/fixtures/v41/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v40()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v41()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 40"));
+        assert!(text.contains("format_version: 41"));
         assert!(text.contains("Pattern("));
-        assert_eq!(load(&text).unwrap(), sample_v40());
+        assert_eq!(load(&text).unwrap(), sample_v41());
         assert_eq!(
-            save(&sample_v40()).unwrap(),
+            save(&sample_v41()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

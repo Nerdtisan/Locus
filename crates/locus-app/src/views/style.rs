@@ -379,28 +379,45 @@ impl AppState {
             }
         }
         // Where a hatch would be drawn, layer by layer (#572).
-        let mut hatched: Vec<(locus_doc::LayerId, String, locus_doc::Operation)> = Vec::new();
+        use crate::views::gradient_ui::{HatchFix, HatchUse};
+        let mut hatched: Vec<HatchUse> = Vec::new();
         for (k, f) in keys.iter().zip(&shown) {
-            let on = f
-                .as_ref()
-                .and_then(|f| f.gradient.as_deref())
-                .is_some_and(|g| {
-                    matches!(
-                        g.machine,
-                        locus_doc::gradient::GradientMachine::Hatch { .. }
-                    )
-                });
+            let g = f.as_ref().and_then(|f| f.gradient.as_deref()).filter(|g| {
+                matches!(
+                    g.machine,
+                    locus_doc::gradient::GradientMachine::Hatch { .. }
+                )
+            });
             let layer = self
                 .region(k)
-                .filter(|_| on)
                 .and_then(|r| locus_doc::regions::layer_of(doc, r))
-                .and_then(|id| doc.layer(id).map(|l| (id, l.name.clone(), l.operation)));
-            if let Some(l) = layer.filter(|l| hatched.iter().all(|h| h.0 != l.0)) {
-                hatched.push(l);
+                .and_then(|id| doc.layer(id).map(|l| (id, l)));
+            let (Some(g), Some((id, l))) = (g, layer) else {
+                continue;
+            };
+            match hatched
+                .iter_mut()
+                .find(|h| h.layer == id && h.always == g.hatch_always)
+            {
+                Some(h) => h.regions += 1,
+                None => hatched.push(HatchUse {
+                    layer: id,
+                    name: l.name.clone(),
+                    op: l.operation,
+                    always: g.hatch_always,
+                    regions: 1,
+                }),
             }
         }
         let profile = crate::views::machine_profile::current(doc, settings);
-        let operation = crate::views::gradient_ui::hatch_notes(ui, &hatched, profile.as_ref());
+        let fix = crate::views::gradient_ui::hatch_notes(ui, &hatched, profile.as_ref());
+        if fix == Some(HatchFix::Always) {
+            let always = crate::views::gradient_ui::GradientPatch::always_lines();
+            match &mut edit.gradient {
+                Some(e) => e.merge(always),
+                none => *none = Some(always),
+            }
+        }
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);
         pending.merge(edit);
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
@@ -440,7 +457,7 @@ impl AppState {
         if let Some(what) = expand {
             self.expand_gradients(&regions, what);
         }
-        if let Some((id, kind)) = operation {
+        if let Some(HatchFix::Operation(id, kind)) = fix {
             let op = crate::views::layers::operation_for(kind, profile.as_ref());
             self.apply_reporting(&Command::SetLayerProps {
                 id,
@@ -515,6 +532,9 @@ impl FillPatch {
         }
         if let Some(o) = self.opacity {
             r.opacity = o.clamp(0.0, 1.0);
+        }
+        if self.gradient.as_ref().is_some_and(|g| g.make.is_some()) && r.painted().is_none() {
+            r.fill = r.fill.switched(true, Some(fallback));
         }
         // Only a fill that is on has a gradient to edit.
         if let Some(g) = self.gradient.as_ref().filter(|_| r.painted().is_some()) {

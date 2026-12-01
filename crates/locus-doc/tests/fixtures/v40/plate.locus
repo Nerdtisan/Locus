@@ -1,7 +1,7 @@
 (
   format_version: 40,
   units: Mm,
-  next_id: 83,
+  next_id: 82,
   parameters: {
     "plate": (
       expr: "width / 2",
@@ -2286,14 +2286,12 @@
       ],
       index: 0,
     ), (
-      fill: Colour((255, 0, 0)),
-      opacity: 0.4,
+      fill: Colour((0, 0, 0)),
+      opacity: 1.0,
       gradient: Some((
-        kind: Elliptical(
-          ratio: 0.5,
-        ),
+        kind: Linear,
         from: (
-          x: 0.5,
+          x: 0.0,
           y: 0.5,
         ),
         to: (
@@ -2303,7 +2301,7 @@
         stops: [
           (
             pos: 0.0,
-            colour: (30, 90, 200),
+            colour: (0, 0, 0),
             opacity: 1.0,
           ),
           (
@@ -2312,8 +2310,12 @@
             opacity: 1.0,
           ),
         ],
-        rotate_with_shape: false,
-        frame_angle: 0.25,
+        machine: Hatch(
+          min_spacing: 0.5,
+          max_spacing: 2.0,
+          angle: 30.0,
+        ),
+        hatch_always: true,
       )),
     )),
     ((
@@ -2385,81 +2387,6 @@
         start_len: 1.0,
         end_len: 0.5,
         colour: Keep,
-      ),
-    ),
-    82: (
-      name: "Rope",
-      uid: 8,
-      kind: Pattern(
-        side: (
-          length: 2.0,
-          shapes: [
-            (
-              loops: [
-                [
-                  Line(
-                    a: (
-                      x: 0.0,
-                      y: -1.0,
-                    ),
-                    b: (
-                      x: 2.0,
-                      y: 1.0,
-                    ),
-                  ),
-                ],
-              ],
-              width: Some(0.5),
-            ),
-          ],
-        ),
-        outer: Some((
-          length: 2.0,
-          shapes: [
-            (
-              loops: [
-                [
-                  Line(
-                    a: (
-                      x: 0.0,
-                      y: -0.5,
-                    ),
-                    b: (
-                      x: 2.0,
-                      y: 0.5,
-                    ),
-                  ),
-                ],
-              ],
-              width: Some(0.5),
-            ),
-          ],
-        )),
-        end: Some((
-          length: 2.0,
-          shapes: [
-            (
-              loops: [
-                [
-                  Line(
-                    a: (
-                      x: 0.0,
-                      y: -0.25,
-                    ),
-                    b: (
-                      x: 2.0,
-                      y: 0.25,
-                    ),
-                  ),
-                ],
-              ],
-              width: Some(0.5),
-            ),
-          ],
-        )),
-        fit: AddSpace,
-        spacing: 0.75,
-        colour: Tint,
       ),
     ),
   },

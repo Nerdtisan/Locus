@@ -210,14 +210,16 @@ pub(crate) fn hatch_ignored(op: &Operation) -> bool {
     )
 }
 
-/// Does a filled region on `layer` ask for hatch?
-fn has_hatch(doc: &Document, layer: locus_doc::LayerId) -> bool {
+/// Does a filled region on `layer` ask for hatch that `of` (its Always) is
+/// true for?
+fn has_hatch(doc: &Document, layer: locus_doc::LayerId, of: impl Fn(bool) -> bool) -> bool {
     doc.region_fills().iter().any(|(k, f)| {
         f.gradient.as_ref().is_some_and(|g| {
-            matches!(
-                g.machine,
-                locus_doc::gradient::GradientMachine::Hatch { .. }
-            )
+            of(g.hatch_always)
+                && matches!(
+                    g.machine,
+                    locus_doc::gradient::GradientMachine::Hatch { .. }
+                )
         }) && k
             .bounds
             .iter()
@@ -229,7 +231,7 @@ fn has_hatch(doc: &Document, layer: locus_doc::LayerId) -> bool {
 /// Per-layer notes the export model can't give (#502, #503): hidden layers
 /// that still export, and machine layers on Centreline that ignore their
 /// objects' line styles.
-pub(crate) fn layer_notes(doc: &Document) -> Vec<String> {
+pub(crate) fn layer_notes(doc: &Document, profile: Option<&MachineProfile>) -> Vec<String> {
     let mut layers: Vec<_> = doc.layers().iter().collect();
     layers.sort_by_key(|(id, l)| (l.export_order, id.get()));
     let mut out = Vec::new();
@@ -241,11 +243,20 @@ pub(crate) fn layer_notes(doc: &Document) -> Vec<String> {
                 l.name
             ));
         }
-        if l.visible && exported && hatch_ignored(&l.operation) && has_hatch(doc, *id) {
+        if l.visible && exported && hatch_ignored(&l.operation) && has_hatch(doc, *id, |_| true) {
             out.push(format!(
                 "{}: a {} layer, so its gradients' hatch is ignored. Make it Engrave or Draw to mark it.",
                 l.name,
                 l.operation.kind().name()
+            ));
+        }
+        // A hatch the format keeps as a gradient (#599).
+        let kept =
+            |always| !crate::views::gradient_ui::hatch_written(&l.operation, always, profile);
+        if l.visible && exported && l.operation == Operation::Draw && has_hatch(doc, *id, kept) {
+            out.push(format!(
+                "{} Choose Lines: Always in its Fill to draw them.",
+                crate::views::gradient_ui::hatch_kept(&l.name, profile)
             ));
         }
         if l.visible
@@ -396,7 +407,7 @@ impl AppState {
                 locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
             self.view.machine = paths(&model);
             self.view.machine_notes = notes(profile, &model);
-            self.view.machine_notes.extend(layer_notes(doc));
+            self.view.machine_notes.extend(layer_notes(doc, profile));
             self.view
                 .machine_notes
                 .extend(empty_layer_notes(doc, &model));
@@ -553,7 +564,7 @@ mod tests {
         for profile in [None, Some(&lb)] {
             assert!(paths(&preview_model(ed.document(), profile)).is_empty());
         }
-        let n = layer_notes(ed.document());
+        let n = layer_notes(ed.document(), None);
         assert!(
             n.iter()
                 .any(|s| s.contains("hidden") && s.contains("still exported")),
@@ -581,7 +592,7 @@ mod tests {
         };
         st.line.dash = locus_doc::Dash::new(&[8.0, 3.0], 0.0, locus_doc::DashAlign::Exact).ok();
         wide_line(&mut ed, cut, st);
-        let n = layer_notes(ed.document());
+        let n = layer_notes(ed.document(), None);
         assert!(
             n.iter().any(|s| s.contains("Cut: cuts centrelines")),
             "{n:?}"
@@ -601,7 +612,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !layer_notes(ed.document())
+            !layer_notes(ed.document(), None)
                 .iter()
                 .any(|s| s.contains("centrelines"))
         );
@@ -1316,6 +1327,29 @@ mod tests {
             let got = paths(&model);
             assert_eq!(got.len() > 10, *lines, "{p:?}");
             assert_eq!(got.iter().any(|m| m.hatch), *lines, "{p:?}");
+            // #599: the legend says when it draws none.
+            let says = layer_notes(&d, p.as_ref());
+            assert_eq!(
+                says.iter().any(|s| s.contains("stays a gradient")),
+                !lines,
+                "{says:?}"
+            );
+            // Always: lines whatever the profile, and nothing to explain.
+            let mut ed = Editor::new(d.clone());
+            let (key, mut fill) = d
+                .region_fills()
+                .first_key_value()
+                .map(|(k, f)| (k.clone(), f.clone()))
+                .unwrap();
+            fill.gradient.as_mut().unwrap().hatch_always = true;
+            ed.apply(&Command::SetRegionFill {
+                regions: vec![key],
+                fill: Some(fill),
+            })
+            .unwrap();
+            let always = ed.into_document();
+            assert!(paths(&preview_model(&always, p.as_ref())).len() > 10);
+            assert!(layer_notes(&always, p.as_ref()).is_empty());
             if p.as_ref().is_some_and(|p| !p.keeps_fills()) {
                 // Exactly the geometry the writer is given.
                 let made = locus_export::prepare_for(&d, false, p.as_ref()).model;
@@ -1324,10 +1358,10 @@ mod tests {
             let engrave = locus_doc::OperationKind::Engrave.default_operation();
             let e = hatched(engrave);
             assert!(paths(&preview_model(&e, p.as_ref())).len() > 10);
-            assert!(layer_notes(&e).is_empty());
+            assert!(layer_notes(&e, p.as_ref()).is_empty());
             let cut = hatched(Operation::Cut(CutParams::default()));
             assert_eq!(paths(&preview_model(&cut, p.as_ref())).len(), 1);
-            let n = layer_notes(&cut);
+            let n = layer_notes(&cut, p.as_ref());
             assert!(n.iter().any(|s| s.contains("hatch is ignored")), "{n:?}");
         }
     }
