@@ -188,6 +188,12 @@ pub enum Command {
     RemoveBoolean {
         id: BooleanId,
     },
+    /// Turn a boolean's result into a real shape, change its outline style
+    /// or Keep sources, or (with `None`) back into an overlay (#602).
+    SetBooleanResult {
+        id: BooleanId,
+        result: Option<crate::boolean::BooleanResult>,
+    },
     /// Add or change a named parameter (SPEC §5). The expression is checked
     /// (syntax, unknown names, cycles) and every dependent value is
     /// re-evaluated, all as one undo step.
@@ -396,6 +402,7 @@ impl Command {
             Command::AddBoolean { .. } => "Add boolean".to_owned(),
             Command::EditBoolean { .. } => "Edit boolean".to_owned(),
             Command::RemoveBoolean { .. } => "Remove boolean".to_owned(),
+            Command::SetBooleanResult { .. } => "Boolean result".to_owned(),
             Command::SetParameter { name, .. } => format!("Set parameter {name}"),
             Command::SetProfile { .. } => "Set machine profile".to_owned(),
             Command::SetPlacement { .. } => "Place job on bed".to_owned(),
@@ -1496,7 +1503,11 @@ fn exec(
         }
         Command::AddBoolean { boolean } => {
             boolean.validate()?;
+            if let Some(r) = &boolean.result {
+                r.validate(doc)?;
+            }
             let id = BooleanId::new(doc.alloc_id()?);
+            crate::boolean::check_chain(doc, id, boolean)?;
             let p = Patch::Boolean {
                 id,
                 before: None,
@@ -1507,15 +1518,40 @@ fn exec(
         }
         Command::EditBoolean { id, boolean } => {
             boolean.validate()?;
+            if let Some(r) = &boolean.result {
+                r.validate(doc)?;
+            }
             let before = doc
                 .boolean(*id)
                 .ok_or(DocError::UnknownBoolean(*id))?
                 .clone();
+            crate::boolean::check_chain(doc, *id, boolean)?;
             if before != *boolean {
                 let p = Patch::Boolean {
                     id: *id,
                     before: Some(before),
                     after: Some(boolean.clone()),
+                };
+                record(doc, patches, p);
+            }
+        }
+        Command::SetBooleanResult { id, result } => {
+            if let Some(r) = result {
+                r.validate(doc)?;
+            }
+            let before = doc
+                .boolean(*id)
+                .ok_or(DocError::UnknownBoolean(*id))?
+                .clone();
+            if before.result != *result {
+                let after = crate::boolean::Boolean {
+                    result: result.clone(),
+                    ..before.clone()
+                };
+                let p = Patch::Boolean {
+                    id: *id,
+                    before: Some(before),
+                    after: Some(after),
                 };
                 record(doc, patches, p);
             }

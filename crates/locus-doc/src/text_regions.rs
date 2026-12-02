@@ -194,10 +194,12 @@ pub fn problem(t: &TextData) -> Option<&'static str> {
 /// Does region `r` come from a text's letters?
 #[must_use]
 pub fn is_text(doc: &Document, r: &Region) -> bool {
-    r.outer.edges.first().is_some_and(|e| {
-        doc.entity(EntityId::new(e.source))
-            .is_some_and(|e| matches!(e.geom, Geom::Text { .. }))
-    })
+    // A boolean's result keeps its sources' edges (#602), letters' too.
+    crate::boolean::result_of(doc, &r.key).is_none()
+        && r.outer.edges.first().is_some_and(|e| {
+            doc.entity(EntityId::new(e.source))
+                .is_some_and(|e| matches!(e.geom, Geom::Text { .. }))
+        })
 }
 
 /// Text `id`'s regions on the page, in outline order.
@@ -319,6 +321,12 @@ pub fn cut_out(doc: &Document, regions: &[Region]) -> Vec<Option<Area>> {
     let mut letters: BTreeMap<LayerId, Vec<Letter<'_>>> = BTreeMap::new();
     let mut text = vec![false; regions.len()];
     for (region, t) in regions.iter().zip(&mut text) {
+        // A boolean's result (#602) was made from its sources less their
+        // cut-out letters already: like a letter, nothing is cut from it.
+        if crate::boolean::result_of(doc, &region.key).is_some() {
+            *t = true;
+            continue;
+        }
         let source = region.outer.edges.first().map(|e| EntityId::new(e.source));
         let Some(e) = source.and_then(|id| doc.entity(id)) else {
             continue;
@@ -690,6 +698,7 @@ mod tests {
             op: locus_region::BoolOp::Union,
             targets: vec![key(0)],
             tools: vec![key(1)],
+            result: None,
         };
         let mut sk2 = Sketcher::new(sk.document().clone());
         assert!(sk2.apply(&Command::AddBoolean { boolean: b }).is_ok());
@@ -799,6 +808,7 @@ mod tests {
             op: locus_region::BoolOp::Union,
             targets: vec![key(false)],
             tools: Vec::new(),
+            result: None,
         };
         let mut sk = Sketcher::new(d.clone());
         sk.apply(&Command::AddBoolean { boolean }).unwrap();
