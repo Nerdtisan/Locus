@@ -544,7 +544,10 @@ impl AppState {
                 view.to_screen(h.bbox.min, rect),
                 view.to_screen(h.bbox.max, rect),
             );
-            let seen = Rect::from_two_pos(a, b).intersect(rect);
+            // Clear of the rulers' coordinate labels along the top and
+            // left edges, which are drawn over the canvas.
+            let clear = Rect::from_min_max(rect.min + egui::vec2(44.0, 18.0), rect.max);
+            let seen = Rect::from_two_pos(a, b).intersect(clear);
             if !seen.is_positive() {
                 return;
             }
