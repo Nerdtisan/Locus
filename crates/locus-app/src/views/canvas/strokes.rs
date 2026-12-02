@@ -19,6 +19,11 @@ use std::collections::{BTreeMap, HashMap};
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
 const TOL: f64 = 0.005;
 
+/// Narrower than this many pixels, a plain or dashed stroke shows as a
+/// one-pixel line faded by its width (#617): its triangles would fall
+/// between the samples and parts of the line would vanish.
+const HAIRLINE_PX: f64 = 1.0;
+
 /// Triangles by colour, in paint order; `None` is the stroke's own.
 type Tris = Vec<(Option<[u8; 3]>, Vec<[Vec2; 3]>)>;
 
@@ -55,6 +60,26 @@ struct Drawn {
     opacity: f64,
     /// On a Draw layer: not a kerf.
     ink: bool,
+    /// Its centrelines (dashes apart) in world mm, made the first time it
+    /// shows as a hairline.
+    centre: Option<Vec<Vec<Vec2>>>,
+}
+
+impl Drawn {
+    /// Shown as a hairline at `px_per_mm` physical pixels a millimetre?
+    /// Only strokes whose look is their centreline: no brush, extra
+    /// strokes or width profile.
+    fn hairline(&self, px_per_mm: f64) -> bool {
+        let l = &self.of.line;
+        self.of.width * px_per_mm < HAIRLINE_PX
+            && l.brush.is_none()
+            && l.extra.is_empty()
+            && l.varying().is_none()
+    }
+
+    fn alpha(&self) -> f64 {
+        self.opacity.clamp(0.0, 1.0)
+    }
 }
 
 /// Triangles of the stroke preview, cached per scene and per object.
@@ -133,26 +158,89 @@ impl StrokeMesh {
                 },
                 opacity: style.opacity,
                 ink: matches!(l.operation, Operation::Draw),
+                centre: None,
             };
             self.drawn.push((id, drawn));
         }
     }
 
     /// The triangles by colour, in paint order; only kerfs when `kerfs`.
-    pub(crate) fn parts(&self, kerfs: bool) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
+    /// Strokes thinner than a pixel at `px_per_mm` are left to
+    /// [`StrokeMesh::hairlines`].
+    pub(crate) fn parts(
+        &self,
+        kerfs: bool,
+        px_per_mm: f64,
+    ) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
         self.drawn
             .iter()
             .map(|(_, d)| d)
-            .filter(move |d| !(kerfs && d.ink))
+            .filter(move |d| !(kerfs && d.ink) && !d.hairline(px_per_mm))
             .flat_map(|d| {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let a = (d.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a = (d.alpha() * 255.0).round() as u8;
                 d.tris.iter().map(move |(c, t)| {
                     let [r, g, b] = c.unwrap_or(d.colour);
                     (t.as_slice(), Color32::from_rgba_unmultiplied(r, g, b, a))
                 })
             })
     }
+}
+
+impl StrokeMesh {
+    /// The strokes thinner than a pixel at `px_per_mm` (#617): centrelines
+    /// in world mm, each with its colour faded by how much of a pixel the
+    /// stroke covers, so a thin line fades instead of breaking up.
+    pub(crate) fn hairlines(
+        &mut self,
+        kerfs: bool,
+        px_per_mm: f64,
+    ) -> Vec<(&[Vec<Vec2>], Color32)> {
+        let mut out = Vec::new();
+        for (_, d) in &mut self.drawn {
+            if (kerfs && d.ink) || !d.hairline(px_per_mm) {
+                continue;
+            }
+            let of = &d.of;
+            let centre = d.centre.get_or_insert_with(|| centrelines(of));
+            let a = (d.of.width * px_per_mm / HAIRLINE_PX).clamp(0.0, 1.0);
+            let [r, g, b] = d.colour;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let a = (a * d.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.push((
+                centre.as_slice(),
+                Color32::from_rgba_unmultiplied(r, g, b, a),
+            ));
+        }
+        out
+    }
+}
+
+/// An object's centrelines in world mm: its dashes, or its whole paths.
+fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
+    let limits = Limits::default();
+    let mut out = Vec::new();
+    for c in &of.chains {
+        let runs = match &of.line.dash {
+            Some(d) => locus_stroke::dashes(c, d, &limits).unwrap_or_default(),
+            None => vec![c.clone()],
+        };
+        for r in runs {
+            let mut pts: Vec<Vec2> = Vec::new();
+            for seg in &r.segs {
+                seg.flatten_into(TOL, &mut pts);
+            }
+            // `flatten_into` leaves each piece's end to the next one.
+            if let Some(last) = r.segs.last() {
+                pts.push(last.end());
+            }
+            pts.dedup();
+            if pts.len() > 1 {
+                out.push(pts);
+            }
+        }
+    }
+    out
 }
 
 /// Every object with a stroke to show: its first curve, layer, style and
@@ -326,7 +414,9 @@ mod tests {
     fn triangles(doc: &Document, scene: &Scene) -> Vec<[Vec2; 3]> {
         let mut m = StrokeMesh::default();
         m.refresh(1, doc, scene);
-        m.parts(false).flat_map(|(t, _)| t.to_vec()).collect()
+        m.parts(false, f64::INFINITY)
+            .flat_map(|(t, _)| t.to_vec())
+            .collect()
     }
 
     /// The definition edit #615 makes to each kind of brush: one field that
@@ -409,7 +499,10 @@ mod tests {
                 stamp += 1;
                 let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
                 m.refresh(stamp, ed.document(), &scene);
-                let kept: Vec<_> = m.parts(false).flat_map(|(t, _)| t.to_vec()).collect();
+                let kept: Vec<_> = m
+                    .parts(false, f64::INFINITY)
+                    .flat_map(|(t, _)| t.to_vec())
+                    .collect();
                 assert_eq!(kept, triangles(ed.document(), &scene), "{}", brush.name);
                 kept
             };
@@ -466,7 +559,7 @@ mod tests {
         let show = |m: &mut StrokeMesh, ed: &Editor, stamp| {
             let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
             m.refresh(stamp, ed.document(), &scene);
-            m.parts(false)
+            m.parts(false, f64::INFINITY)
                 .map(|(t, c)| (t.as_ptr(), c))
                 .collect::<Vec<_>>()
         };
@@ -486,7 +579,11 @@ mod tests {
         let b = show(&mut m, &ed, 2);
         assert_eq!(a[0], b[0], "kept");
         assert_ne!(a[1].0, b[1].0);
-        assert_eq!(m.parts(true).count(), 0, "a Draw layer has no kerf");
+        assert_eq!(
+            m.parts(true, f64::INFINITY).count(),
+            0,
+            "a Draw layer has no kerf"
+        );
     }
 
     /// A 10 mm line, 2 mm wide, with square caps: the preview reaches 1 mm
@@ -853,6 +950,149 @@ mod tests {
                     let f = first.get_or_insert_with(|| canvas.clone());
                     assert_eq!(*f, canvas, "{name} {order:?}");
                     order.reverse();
+                }
+            }
+        }
+    }
+
+    /// #617: under a pixel wide, a plain or dashed stroke leaves the
+    /// triangles and shows as a whole hairline faded by its width (a dashed
+    /// one as its dashes); a brush keeps its triangles.
+    #[test]
+    fn strokes_under_a_pixel_are_faded_hairlines() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        })
+        .unwrap();
+        let pt = |ed: &mut Editor, x: f64, y: f64| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Style::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let (a, b) = (pt(&mut ed, 0.0, 0.0), pt(&mut ed, 30.0, 9.0));
+        let (c, d) = (pt(&mut ed, 0.0, 20.0), pt(&mut ed, 30.0, 20.0));
+        let thin = Style {
+            width: 0.1,
+            ..Style::default()
+        };
+        let mut dashed = Style {
+            width: 0.2,
+            ..Style::default()
+        };
+        dashed.line.dash = Some(
+            locus_stroke::Dash::new(&[1.0, 1.0], 0.0, locus_stroke::DashAlign::default()).unwrap(),
+        );
+        for (start, end, style) in [(a, b, thin), (c, d, dashed)] {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom: Geom::Line { start, end },
+            })
+            .unwrap();
+        }
+        let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
+        let mut m = StrokeMesh::default();
+        m.refresh(1, ed.document(), &scene);
+        // At 3 px/mm both are under a pixel.
+        assert_eq!(m.parts(false, 3.0).count(), 0);
+        let hair = m.hairlines(false, 3.0);
+        assert_eq!(hair.len(), 2);
+        let (lines, colour) = &hair[0];
+        assert_eq!(lines.len(), 1, "one whole line");
+        assert_eq!(colour.a(), 77, "0.3 of a pixel");
+        assert!(hair[1].0.len() >= 14, "the dashes, {}", hair[1].0.len());
+        // At 20 px/mm both are triangles again.
+        assert!(m.hairlines(false, 20.0).is_empty());
+        assert_eq!(m.parts(false, 20.0).count(), 2);
+    }
+
+    /// #617: the canvas loses no line at 3 to 40 px/mm: a 0.1 mm line, a
+    /// dashed 0.2 mm line, and Rope and Frame, flat and slanted. No pixel a
+    /// quarter covered or more is left blank with the window's samples.
+    #[test]
+    fn thin_lines_never_drop_out() {
+        use crate::render::coverage::{lost, pattern};
+        let samples = pattern(crate::render::MSAA_SAMPLES);
+        let line = |w: f64, line: LineStyle| Of::new(w, line, Vec::new());
+        let mut cases: Vec<(String, Of)> = vec![
+            ("0.1 mm".to_owned(), line(0.1, LineStyle::default())),
+            (
+                "dashed".to_owned(),
+                line(
+                    0.2,
+                    LineStyle {
+                        dash: Some(
+                            locus_stroke::Dash::new(
+                                &[1.0, 0.6],
+                                0.0,
+                                locus_stroke::DashAlign::default(),
+                            )
+                            .unwrap(),
+                        ),
+                        ..LineStyle::default()
+                    },
+                ),
+            ),
+        ];
+        for b in locus_export::brushes::starters() {
+            if matches!(b.name.as_str(), "Rope" | "Frame") {
+                let mut u = locus_stroke::BrushUse::new(1);
+                u.resolved = Some(std::sync::Arc::new(b.clone()));
+                let style = LineStyle {
+                    brush: Some(u),
+                    ..LineStyle::default()
+                };
+                cases.push((b.name.clone(), line(1.0, style)));
+            }
+        }
+        for (name, mut of) in cases {
+            for slope in [0.0, 0.3] {
+                let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(30.0, 30.0 * slope));
+                of.chains = vec![Chain {
+                    segs: vec![Seg::Line { a, b }],
+                    closed: false,
+                }];
+                let tris: Vec<[Vec2; 3]> = super::triangles(&of)
+                    .into_iter()
+                    .flat_map(|(_, t)| t)
+                    .collect();
+                assert!(!tris.is_empty(), "{name}");
+                for zoom in [3.0, 5.0, 10.0, 40.0] {
+                    if of.line.brush.is_none() && of.width * zoom < HAIRLINE_PX {
+                        // A hairline: see the next test.
+                        continue;
+                    }
+                    // Off the pixel grid, as the view rarely sits on it.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let px: Vec<[egui::Pos2; 3]> = tris
+                        .iter()
+                        .map(|t| {
+                            t.map(|p| {
+                                egui::pos2(
+                                    ((p.x + 5.0) * zoom + 0.37) as f32,
+                                    ((20.0 - p.y) * zoom + 20.29) as f32,
+                                )
+                            })
+                        })
+                        .collect();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let (w, h) = ((45.0 * zoom) as usize, (30.0 * zoom + 40.0) as usize);
+                    let n = lost(&px, w, h, samples, 0.25);
+                    assert_eq!(n, 0, "{name} slope {slope} at {zoom} px/mm: {n} lost");
                 }
             }
         }

@@ -1084,7 +1084,7 @@ mod tests {
         let drawn = |app: &AppState| {
             let mut m = app.doc.stroke_mesh.borrow_mut();
             m.refresh(app.doc.scene_stamp, app.document(), &app.doc.scene);
-            m.parts(false)
+            m.parts(false, f64::INFINITY)
                 .flat_map(|(t, _)| t.to_vec())
                 .collect::<Vec<_>>()
         };
@@ -1103,7 +1103,7 @@ mod tests {
         let fresh = {
             let mut m = crate::views::canvas::StrokeMesh::default();
             m.refresh(0, app.document(), &app.doc.scene);
-            m.parts(false)
+            m.parts(false, f64::INFINITY)
                 .flat_map(|(t, _)| t.to_vec())
                 .collect::<Vec<_>>()
         };

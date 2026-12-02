@@ -17,6 +17,109 @@ use std::collections::BTreeSet;
 
 /// A constraint symbol's badge size, its offset from the anchor and the
 /// spacing of several symbols on one anchor (screen points; mockup: 16).
+/// Samples per pixel the window is drawn with (#617): stroke previews are
+/// bare triangles (#600), so without multisampling an edge is jagged and a
+/// line under a pixel wide can vanish between pixel centres. Four samples
+/// keep any line of a quarter pixel or more, and add no seams between the
+/// "covered once" triangles. The web build has no multisampling in eframe
+/// 0.35, so it draws as before.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) const MSAA_SAMPLES: u16 = 4;
+
+/// How a GPU decides which pixels a triangle covers (#617): the sample
+/// points of each pixel, as offsets from its top-left corner.
+#[cfg(test)]
+pub(crate) mod coverage {
+    use egui::Pos2;
+
+    /// One sample at the pixel centre: no multisampling.
+    pub(crate) const CENTRE: &[(f32, f32)] = &[(0.5, 0.5)];
+
+    /// The standard 4x pattern (D3D/Vulkan), in sixteenths from the centre.
+    pub(crate) const FOUR: &[(f32, f32)] = &[
+        (0.5 - 2.0 / 16.0, 0.5 - 6.0 / 16.0),
+        (0.5 + 6.0 / 16.0, 0.5 - 2.0 / 16.0),
+        (0.5 - 6.0 / 16.0, 0.5 + 2.0 / 16.0),
+        (0.5 + 2.0 / 16.0, 0.5 + 6.0 / 16.0),
+    ];
+
+    /// The samples for `n` per pixel.
+    pub(crate) fn pattern(n: u16) -> &'static [(f32, f32)] {
+        if n >= 4 { FOUR } else { CENTRE }
+    }
+
+    fn inside(t: &[Pos2; 3], x: f32, y: f32) -> bool {
+        let e = |a: Pos2, b: Pos2| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        let s = [e(t[0], t[1]), e(t[1], t[2]), e(t[2], t[0])];
+        s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+    }
+
+    /// Covered fraction of each pixel of a `w` x `h` image, with `samples`.
+    pub(crate) fn raster(
+        tris: &[[Pos2; 3]],
+        w: usize,
+        h: usize,
+        samples: &[(f32, f32)],
+    ) -> Vec<f32> {
+        let mut hit = vec![0u32; w * h];
+        for t in tris {
+            let lo = |f: fn(&Pos2) -> f32| t.iter().map(f).fold(f32::INFINITY, f32::min);
+            let hi = |f: fn(&Pos2) -> f32| t.iter().map(f).fold(f32::NEG_INFINITY, f32::max);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let span = |a: f32, b: f32, n: usize| {
+                (a.floor().max(0.0) as usize)..((b.ceil().max(0.0) as usize).min(n))
+            };
+            for j in span(lo(|p| p.y), hi(|p| p.y), h) {
+                for i in span(lo(|p| p.x), hi(|p| p.x), w) {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x, y) = (i as f32, j as f32);
+                    for (k, (dx, dy)) in samples.iter().enumerate() {
+                        // Each point once (#600): a sample counts once.
+                        if inside(t, x + dx, y + dy) {
+                            hit[j * w + i] |= 1 << k;
+                        }
+                    }
+                }
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let n = samples.len() as f32;
+        #[allow(clippy::cast_precision_loss)]
+        hit.into_iter().map(|b| b.count_ones() as f32 / n).collect()
+    }
+
+    /// The true covered fraction, 8 x 8 samples a pixel.
+    pub(crate) fn truth(tris: &[[Pos2; 3]], w: usize, h: usize) -> Vec<f32> {
+        let mut out = vec![0.0; w * h];
+        for a in 0..8u8 {
+            let s: Vec<(f32, f32)> = (0..8u8)
+                .map(|b| ((f32::from(a) + 0.5) / 8.0, (f32::from(b) + 0.5) / 8.0))
+                .collect();
+            for (o, v) in out.iter_mut().zip(raster(tris, w, h, &s)) {
+                *o += v / 8.0;
+            }
+        }
+        out
+    }
+
+    /// Pixels at least `min` covered that the samples miss entirely: a line
+    /// lost there.
+    pub(crate) fn lost(
+        tris: &[[Pos2; 3]],
+        w: usize,
+        h: usize,
+        samples: &[(f32, f32)],
+        min: f32,
+    ) -> usize {
+        let got = raster(tris, w, h, samples);
+        truth(tris, w, h)
+            .iter()
+            .zip(got)
+            .filter(|(t, g)| **t >= min && *g == 0.0)
+            .count()
+    }
+}
+
 const GLYPH_SIZE: f32 = 16.0;
 const GLYPH_GAP: f32 = 12.0;
 const GLYPH_PITCH: f32 = 18.0;
