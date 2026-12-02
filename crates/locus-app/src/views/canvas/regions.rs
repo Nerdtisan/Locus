@@ -22,8 +22,8 @@ use std::sync::Arc;
 /// Screen-space flatness for fills and outlines, in points.
 pub(crate) const FLAT_PT: f64 = 0.25;
 
-/// The hatch on the canvas: the scene and selection it is for, its lines.
-type Hatch = (u64, Vec<RegionKey>, Arc<Vec<HatchShown>>);
+/// The hatch on the canvas: the scene it is for, its lines.
+type Hatch = (u64, Arc<Vec<HatchShown>>);
 
 /// One region's gradient hatch on the canvas.
 pub(crate) struct HatchShown {
@@ -31,9 +31,12 @@ pub(crate) struct HatchShown {
     op: locus_doc::Operation,
     /// Lines: Always.
     always: bool,
-    /// The region's top-left corner.
-    at: Vec2,
-    pub(crate) lines: Vec<(Vec2, Vec2)>,
+    /// The region's bounds: its label stays inside what shows of them.
+    bbox: locus_geom::Aabb,
+    /// The closest spacing, mm: lines closer than ~2 px fade to a tint.
+    spacing: f64,
+    /// Each line, and whether the gradient under it is light (drawn dark).
+    pub(crate) lines: Vec<(Vec2, Vec2, bool)>,
     /// Too dense to make (#620): no lines, and every view says so.
     pub(crate) too_dense: Option<locus_export::gradient_hatch::TooDense>,
 }
@@ -509,84 +512,104 @@ impl AppState {
         self.view.display.fills && self.resolved_fill(k).is_some_and(|f| f.painted().is_some())
     }
 
-    /// The selected regions' hatch, kept until the document or the
-    /// selection changes: the canvas and the Inspector share it (#620).
-    pub(crate) fn selected_hatch(&self, ctx: &egui::Context) -> Arc<Vec<HatchShown>> {
-        let keys: Vec<RegionKey> = self.selection.regions.selected.iter().cloned().collect();
+    /// Every hatched region's hatch, kept until the document changes: the
+    /// canvas and the Inspector share it (#620).
+    pub(crate) fn shown_hatch(&self, ctx: &egui::Context) -> Arc<Vec<HatchShown>> {
         let stamp = self.doc.scene_stamp;
         let id = egui::Id::new("locus.gradient.hatch");
         let kept: Option<Hatch> = ctx.data(|d| d.get_temp(id));
         match kept {
-            Some((s, k, l)) if s == stamp && k == keys => l,
+            Some((s, l)) if s == stamp => l,
             _ => {
+                let keys: Vec<RegionKey> = self.regions().iter().map(|r| r.key.clone()).collect();
                 let l = Arc::new(self.hatch_lines(&keys));
-                let kept: Hatch = (stamp, keys, l.clone());
+                let kept: Hatch = (stamp, l.clone());
                 ctx.data_mut(|d| d.insert_temp(id, kept));
                 l
             }
         }
     }
 
-    /// The selected regions' gradient hatch (#572), faint, so choosing Hatch
-    /// or its spacing shows at once; too dense, a label says so (#620).
-    fn draw_hatch(&self, painter: &Painter, rect: Rect, dark: bool) {
-        if self.selection.regions.selected.is_empty() {
-            return;
-        }
-        let lines = self.selected_hatch(painter.ctx());
-        let grey = if dark { 235 } else { 40 };
+    /// Every hatched region's gradient hatch (#572, #620), faint, selected
+    /// or not, so choosing Hatch or its spacing shows at once. Each line is
+    /// dark on light parts of the gradient and light on dark ones; lines
+    /// closer than about two pixels fade to an even tint. A label, kept on
+    /// screen while the region is, says when the hatch isn't drawn.
+    fn draw_hatch(&self, painter: &Painter, rect: Rect) {
+        let shown = self.shown_hatch(painter.ctx());
         let view = &self.view.camera;
         let profile = self.view.machine_profile.as_ref();
-        let label = |what: String, at: Vec2| {
-            let ink = Color32::from_gray(if dark { 220 } else { 60 });
-            let galley = painter.layout_no_wrap(what, egui::FontId::proportional(11.0), ink);
-            let at = view.to_screen(at, rect) + egui::vec2(4.0, 4.0);
-            let back = Color32::from_rgba_unmultiplied(255 - grey, 255 - grey, 255 - grey, 190);
-            let frame = Rect::from_min_size(at, galley.size()).expand(2.0);
-            painter.rect_filled(frame, 3.0, back);
+        let label = |what: String, h: &HatchShown| {
+            let (a, b) = (
+                view.to_screen(h.bbox.min, rect),
+                view.to_screen(h.bbox.max, rect),
+            );
+            // Clear of the rulers' coordinate labels along the top and
+            // left edges, which are drawn over the canvas.
+            let clear = Rect::from_min_max(rect.min + egui::vec2(44.0, 18.0), rect.max);
+            let seen = Rect::from_two_pos(a, b).intersect(clear);
+            if !seen.is_positive() {
+                return;
+            }
+            let ink = Color32::from_gray(25);
+            let galley = painter.layout(
+                what,
+                egui::FontId::proportional(12.0),
+                ink,
+                (seen.width() - 12.0).max(80.0),
+            );
+            let at = seen.min + egui::vec2(6.0, 6.0);
+            let frame = Rect::from_min_size(at, galley.size()).expand(3.0);
+            painter.rect(
+                frame,
+                3.0,
+                Color32::from_rgb(255, 244, 200),
+                Stroke::new(1.0, Color32::from_gray(90)),
+                egui::StrokeKind::Outside,
+            );
             painter.galley(at, galley, ink);
         };
-        for h in lines.iter() {
+        for h in shown.iter() {
             if let Some(e) = h.too_dense {
                 label(
                     format!(
-                        "Hatch: too dense ({} lines), none drawn. Dark spacing {:.2} mm fits",
+                        "Hatch: too dense ({} lines), none drawn. Dark spacing {:.2} mm fits.",
                         e.lines, e.fits
                     ),
-                    h.at,
+                    h,
                 );
-                continue;
-            }
-            if h.lines.is_empty() {
                 continue;
             }
             // Dimmed and named when the profile doesn't draw it (#599).
             let drawn = crate::views::gradient_ui::hatch_written(&h.op, h.always, profile);
-            let alpha = if drawn { 150 } else { 55 };
-            let stroke = Stroke::new(
-                0.75,
-                Color32::from_rgba_unmultiplied(grey, grey, grey, alpha),
-            );
-            for (a, b) in &h.lines {
+            // Even when the lines merge on screen.
+            let px = (h.spacing * view.pt_per_mm) as f32;
+            let fade = (px / 2.0).clamp(0.2, 1.0);
+            let alpha = (if drawn { 170.0 } else { 70.0 } * fade) as u8;
+            let ink = |on_light: bool| {
+                let g = if on_light { 20 } else { 245 };
+                Stroke::new(0.75, Color32::from_rgba_unmultiplied(g, g, g, alpha))
+            };
+            for (a, b, on_light) in &h.lines {
                 let ends = [view.to_screen(*a, rect), view.to_screen(*b, rect)];
                 if rect.intersects(Rect::from_two_pos(ends[0], ends[1])) {
-                    painter.line_segment(ends, stroke);
+                    painter.line_segment(ends, ink(*on_light));
                 }
             }
-            if !drawn {
+            if !drawn && !h.lines.is_empty() {
                 label(
                     profile.map_or_else(
                         || "Hatch: only in DXF and HPGL".to_owned(),
                         |p| format!("Hatch: not drawn in {}", p.format.to_uppercase()),
                     ),
-                    h.at,
+                    h,
                 );
             }
         }
     }
 
-    /// Where the machine would draw `keys`' hatch; nothing on layers that
-    /// leave it out.
+    /// Where the machine would draw `keys`' hatch, for those whose gradient
+    /// asks for one; nothing on layers that leave it out.
     pub(crate) fn hatch_lines(&self, keys: &[RegionKey]) -> Vec<HatchShown> {
         let doc = self.doc.sketcher.document();
         let knocked = self.doc.sketcher.knocked_out();
@@ -604,25 +627,37 @@ impl AppState {
             let (Some(layer), Some((g, frame, opacity))) = (layer, self.region_gradient(r)) else {
                 continue;
             };
+            let locus_doc::gradient::GradientMachine::Hatch { min_spacing, .. } = g.machine else {
+                continue;
+            };
+            let Some(bbox) = r.outer.bbox() else {
+                continue;
+            };
             let area = match knocked.get(i) {
                 Some(Some(a)) => a.clone(),
                 _ => r.to_area(),
             };
             let hatch = locus_export::gradient_hatch::hatch(area, &g, &frame, opacity);
-            let at = r
-                .outer
-                .bbox()
-                .map_or(Vec2::ZERO, |b| Vec2::new(b.min.x, b.max.y));
+            // Light under the line's middle: drawn dark.
+            let on_light = |a: Vec2, b: Vec2| {
+                let (c, al) = locus_doc::gradient::paint_at(&g, &frame, opacity, a.lerp(b, 0.5));
+                let on_white = |v: f64| (v / 255.0) * al + (1.0 - al);
+                0.2126 * on_white(c[0]) + 0.7152 * on_white(c[1]) + 0.0722 * on_white(c[2]) > 0.45
+            };
             out.push(HatchShown {
                 key: k.clone(),
                 op: layer.operation,
                 always: g.hatch_always,
-                at,
+                bbox,
+                spacing: min_spacing,
                 lines: hatch
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
-                    .map(|p| (p.start(), p.end()))
+                    .map(|p| {
+                        let (a, b) = (p.start(), p.end());
+                        (a, b, on_light(a, b))
+                    })
                     .collect(),
                 too_dense: hatch.err(),
             });
@@ -735,7 +770,7 @@ impl AppState {
                     shade(k, with_alpha(t.selected, 80));
                 }
             }
-            self.draw_hatch(painter, rect, dark);
+            self.draw_hatch(painter, rect);
         }
         self.draw_links(painter, rect, dark);
         if let Some(k) = &self.selection.regions.hover
@@ -1112,7 +1147,7 @@ mod tests {
 
     /// #582: selecting or hovering a filled region paints it as unselected
     /// does, solid or gradient, in both themes; without a fill it is still
-    /// shaded. #572: a selected hatched gradient shows its hatch.
+    /// shaded. #572, #620: a hatched gradient shows its hatch.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_selected_region_keeps_its_true_colours() {
@@ -1156,7 +1191,8 @@ mod tests {
                 let (selected, hatch) = painted(&c, dark);
                 assert_eq!(plain.is_empty(), !filled);
                 assert_eq!(plain == selected, filled);
-                assert_eq!((none, hatch > 5), (0, lines));
+                // #620: the hatch shows selected or not.
+                assert_eq!((none > 5, hatch > 5), (lines, lines));
             }
         }
         // No fill, no hatch.
@@ -1253,6 +1289,107 @@ mod tests {
                 .too_dense
                 .is_none()
         );
+    }
+
+    /// #620: the hatch reads on any gradient and at any zoom: light lines
+    /// on the dark end, dark on the light end, fainter when they merge, and
+    /// a label that stays on screen while any of the region does.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_hatch_reads_on_any_gradient_and_zoom() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_doc::gradient::{Gradient, GradientMachine};
+        use locus_doc::region_fill::RegionFill;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(-300.0, -300.0), Vec2::new(300.0, 300.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.view.display.fills = true;
+        let key = c.regions()[0].key.clone();
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.3,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(RegionFill {
+                gradient: Some(Box::new(g)),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        });
+        let h = c.hatch_lines(std::slice::from_ref(&key));
+        let light = |x0: f64, x1: f64| {
+            let near: Vec<bool> = h[0]
+                .lines
+                .iter()
+                .filter(|(a, b, _)| a.lerp(*b, 0.5).x > x0 && a.lerp(*b, 0.5).x < x1)
+                .map(|l| l.2)
+                .collect();
+            near.iter().filter(|l| **l).count() as f64 / near.len().max(1) as f64
+        };
+        assert!(light(-300.0, -200.0) < 0.05, "light lines on black");
+        assert!(light(150.0, 300.0) > 0.95, "dark lines on white");
+        // Lines and their alpha: zoomed out they merge and fade.
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let shapes = |c: &AppState| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .shapes
+        };
+        let alpha = |c: &AppState| {
+            shapes(c)
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => Some(stroke.color.a()),
+                    _ => None,
+                })
+                .max()
+                .unwrap()
+        };
+        c.view.camera.center = Vec2::ZERO;
+        c.view.camera.pt_per_mm = 10.0;
+        let near = alpha(&c);
+        c.view.camera.pt_per_mm = 0.5;
+        let far = alpha(&c);
+        assert!(far < near / 2, "{far} against {near}");
+        // Too dense, panned so the region's corner is far off screen: the
+        // label is still inside the canvas.
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.001,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(RegionFill {
+                gradient: Some(Box::new(g)),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        });
+        c.view.camera.pt_per_mm = 4.0;
+        c.view.camera.center = Vec2::new(250.0, -250.0);
+        let said: Vec<Rect> = shapes(&c)
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("too dense") => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 1, "one label, unselected too");
+        assert!(rect.contains_rect(said[0]), "{:?} in {rect:?}", said[0]);
     }
 
     /// #592: a subtract that leaves nothing says so and swaps, while it is
