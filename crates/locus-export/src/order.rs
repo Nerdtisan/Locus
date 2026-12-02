@@ -6,7 +6,10 @@
 //! 2. Within that constraint, nearest-neighbour travel ordering; paths are
 //!    reversed (open) or re-started at the closest vertex (closed) so the pen
 //!    lifts as little as possible. Paths that join end to end were already
-//!    chained by the collection stage.
+//!    chained by the collection stage. A path whose stroke depends on its
+//!    direction (a brush, a width profile, dashes, extra strokes) keeps its
+//!    direction and start, so what is written is what the canvas shows
+//!    (#636).
 //!
 //! Paint order (#422): the order is also the order viewers paint in, and the
 //! canvas draws every fill under the geometry. So on a layer with filled
@@ -41,6 +44,10 @@ pub fn travel_length(model: &ExportModel) -> f64 {
 
 fn order_layer(layer: &mut ExportLayer, pen: &mut Vec2) {
     let paths = std::mem::take(&mut layer.paths);
+    let fixed: Vec<bool> = paths
+        .iter()
+        .map(|p| layer.paint(p).line.machine_styled())
+        .collect();
     let polys: Vec<Option<Vec<Vec2>>> =
         paths.iter().map(|p| p.closed.then(|| polygon(p))).collect();
     // Depth = number of closed contours that contain the path.
@@ -64,7 +71,8 @@ fn order_layer(layer: &mut ExportLayer, pen: &mut Vec2) {
         .map(|d| -isize::try_from(d).unwrap_or(isize::MAX))
         .collect();
 
-    let mut remaining: Vec<(isize, ExportPath)> = rank.into_iter().zip(paths).collect();
+    let mut remaining: Vec<(isize, (bool, ExportPath))> =
+        rank.into_iter().zip(fixed.into_iter().zip(paths)).collect();
     let mut out = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
         // Lowest rank first; nearest neighbour inside the level.
@@ -75,22 +83,25 @@ fn order_layer(layer: &mut ExportLayer, pen: &mut Vec2) {
             .iter()
             .enumerate()
             .filter(|(_, (d, _))| *d == level)
-            .map(|(k, (_, p))| (k, entry_cost(p, *pen)))
+            .map(|(k, (_, (fixed, p)))| (k, entry_cost(p, *fixed, *pen)))
             .fold(
                 (0, f64::INFINITY),
                 |best, (k, c)| if c < best.1 { (k, c) } else { best },
             );
-        let (_, path) = remaining.remove(idx);
-        let path = orient(path, *pen);
+        let (_, (fixed, path)) = remaining.remove(idx);
+        let path = if fixed { path } else { orient(path, *pen) };
         *pen = path.end();
         out.push(path);
     }
     layer.paths = out;
 }
 
-/// Cheapest way to start this path from `pen`.
-fn entry_cost(p: &ExportPath, pen: Vec2) -> f64 {
-    if p.closed {
+/// Cheapest way to start this path from `pen`; a `fixed` one only at its
+/// own start.
+fn entry_cost(p: &ExportPath, fixed: bool, pen: Vec2) -> f64 {
+    if fixed {
+        pen.distance(p.start())
+    } else if p.closed {
         p.segs
             .iter()
             .map(|s| s.start().distance(pen))
