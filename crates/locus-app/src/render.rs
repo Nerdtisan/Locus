@@ -207,6 +207,8 @@ pub enum Emphasis {
     Conflict,
     /// Not drawn (Display ▾ Points off, #328).
     Hidden,
+    /// A source a boolean's result replaces (#602): dimmed and dashed.
+    Replaced,
 }
 
 pub struct Frame<'a> {
@@ -318,6 +320,7 @@ impl Frame<'_> {
             Emphasis::Selected => self.pal.selected,
             Emphasis::Hover => self.pal.hover,
             Emphasis::Hidden => Color32::TRANSPARENT,
+            Emphasis::Replaced => self.pal.free.gamma_multiply(0.45),
             Emphasis::None if item.construction => self.pal.construction,
             Emphasis::None if item.constrained => self.pal.constrained,
             Emphasis::None => self.pal.free,
@@ -340,11 +343,12 @@ impl Frame<'_> {
             }
             drawn += 1;
             let colour = self.colour(item, e);
-            let width = if e == Emphasis::None {
+            let width = if matches!(e, Emphasis::None | Emphasis::Replaced) {
                 STROKE_W
             } else {
                 STROKE_W + 1.2
             };
+            let dashed = item.construction || e == Emphasis::Replaced;
             let stroke = Stroke::new(width, colour);
             match item.shape {
                 Shape::Point(p) if item.owned_point && e == Emphasis::None => {
@@ -356,10 +360,10 @@ impl Frame<'_> {
                 Shape::Point(p) => {
                     self.painter.circle_filled(self.s(p), 3.4, colour);
                 }
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, item.construction),
-                Shape::Circle(c) => self.circle(c, stroke, item.construction),
-                Shape::Arc(a) => self.arc(a, stroke, item.construction),
-                Shape::Cubic(c) => self.cubic(&c, stroke, item.construction),
+                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+                Shape::Circle(c) => self.circle(c, stroke, dashed),
+                Shape::Arc(a) => self.arc(a, stroke, dashed),
+                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
             }
         }
         drawn
