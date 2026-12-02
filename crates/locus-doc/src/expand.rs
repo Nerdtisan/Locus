@@ -122,28 +122,8 @@ pub(crate) fn plan(
         // extra stroke in its own colour and pen.
         let mut per_stroke: Vec<StrokeOut> = Vec::new();
         for chain in paths {
-            let mut strokes =
-                layer_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
-            // An artwork brush (#431) is one output per colour it paints.
-            let colours = style.line.artwork_colours();
-            if colours.iter().any(Option::is_some) {
-                let n = colours.len();
-                let own = strokes.remove(0);
-                for s in &mut strokes {
-                    s.index += n - 1;
-                }
-                let split = colours
-                    .iter()
-                    .enumerate()
-                    .map(|(index, c)| locus_stroke::LayerStroke {
-                        index,
-                        colour: *c,
-                        line: own.line.artwork_only(*c),
-                        ..own.clone()
-                    })
-                    .collect::<Vec<_>>();
-                strokes.splice(0..0, split);
-            }
+            let strokes =
+                coloured_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
             for ls in strokes {
                 let mut out = Vec::new();
                 for c in &ls.chains {
@@ -218,6 +198,37 @@ pub(crate) fn plan(
         }
     }
     Ok((result, sources))
+}
+
+/// `chain`'s strokes as [`layer_strokes`] gives them, an artwork brush
+/// (#431) split into one stroke per colour it paints.
+pub(crate) fn coloured_strokes(
+    chain: &Chain,
+    width: f64,
+    line: &LineStyle,
+    limits: &Limits,
+) -> Result<Vec<locus_stroke::LayerStroke>, locus_stroke::StrokeError> {
+    let mut strokes = layer_strokes(chain, width, line, limits)?;
+    let colours = line.artwork_colours();
+    if colours.iter().any(Option::is_some) && !strokes.is_empty() {
+        let n = colours.len();
+        let own = strokes.remove(0);
+        for s in &mut strokes {
+            s.index += n - 1;
+        }
+        let split = colours
+            .iter()
+            .enumerate()
+            .map(|(index, c)| locus_stroke::LayerStroke {
+                index,
+                colour: *c,
+                line: own.line.artwork_only(*c),
+                ..own.clone()
+            })
+            .collect::<Vec<_>>();
+        strokes.splice(0..0, split);
+    }
+    Ok(strokes)
 }
 
 /// Pieces to emit: a dot has no length to draw as a curve.
