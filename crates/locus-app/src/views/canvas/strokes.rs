@@ -839,7 +839,11 @@ mod tests {
 
     /// The samples the exported outlines cover.
     fn export_covers(doc: &Document) -> BTreeSet<(i32, i32)> {
-        let m = locus_export::collect(doc);
+        covered(&locus_export::collect(doc))
+    }
+
+    /// The samples `m`'s exported outlines cover.
+    fn covered(m: &locus_export::ExportModel) -> BTreeSet<(i32, i32)> {
         let mut out = BTreeSet::new();
         for l in &m.layers {
             for p in &l.paths {
@@ -1095,6 +1099,64 @@ mod tests {
                     assert_eq!(n, 0, "{name} slope {slope} at {zoom} px/mm: {n} lost");
                 }
             }
+        }
+    }
+
+    /// #636: a random scatter brush is laid along the same path on the
+    /// canvas and in what File > Export writes (after travel ordering), on
+    /// a line, lines that end nearer the origin than they start (export
+    /// would reverse them to save travel), and a closed square.
+    #[test]
+    fn a_random_scatter_is_the_same_on_the_canvas_and_in_export() {
+        let leaves = locus_export::brushes::starters()
+            .into_iter()
+            .find(|b| b.name == "Leaves")
+            .unwrap();
+        let cases: Vec<(&str, Vec<C>)> = vec![
+            ("line", vec![C::Line((-10.0, 0.0), (10.0, 0.0))]),
+            ("line backwards", vec![C::Line((10.0, 0.0), (-10.0, 0.0))]),
+            (
+                "line towards the origin",
+                vec![C::Line((-10.0, 3.0), (1.0, 3.0))],
+            ),
+            (
+                "line back towards it",
+                vec![C::Line((10.0, -3.0), (-1.0, -3.0))],
+            ),
+            (
+                "square",
+                vec![
+                    C::Line((-8.0, -8.0), (8.0, -8.0)),
+                    C::Line((8.0, -8.0), (8.0, 8.0)),
+                    C::Line((8.0, 8.0), (-8.0, 8.0)),
+                    C::Line((-8.0, 8.0), (-8.0, -8.0)),
+                ],
+            ),
+        ];
+        for (name, curves) in cases {
+            let order: Vec<usize> = (0..curves.len()).collect();
+            let mut ed = junction(&curves, &order);
+            let lines: Vec<EntityId> = ed
+                .document()
+                .entities()
+                .iter()
+                .filter(|(_, e)| matches!(e.geom, Geom::Line { .. }))
+                .map(|(id, _)| id)
+                .collect();
+            ed.apply(&Command::AddBrush {
+                brush: leaves.clone(),
+                apply: lines,
+            })
+            .unwrap();
+            let canvas = canvas_covers(ed.document());
+            let written = locus_export::prepare_for(ed.document(), false, None).model;
+            let export = covered(&written);
+            let apart = canvas.symmetric_difference(&export).count();
+            assert!(
+                apart * 50 < canvas.len(),
+                "{name}: {apart} of {} samples differ",
+                canvas.len()
+            );
         }
     }
 }
