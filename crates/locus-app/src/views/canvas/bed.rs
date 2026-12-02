@@ -69,6 +69,17 @@ impl AppState {
         let mut cache = self.doc.stroke_mesh.borrow_mut();
         cache.refresh(self.doc.scene_stamp, doc, &self.doc.scene);
         // The blend picture has the strokes of Draw layers in it already.
-        frame.draw_triangles(cache.parts(self.blend_shown()));
+        let kerfs = self.blend_shown();
+        // Physical pixels: the samples are per pixel, not per point (#617).
+        let ppp = f64::from(frame.painter.ctx().pixels_per_point());
+        let px_per_mm = frame.view.pt_per_mm * ppp;
+        frame.draw_triangles(cache.parts(kerfs, px_per_mm));
+        #[allow(clippy::cast_possible_truncation)]
+        let hair = (1.0 / ppp) as f32;
+        for (lines, colour) in cache.hairlines(kerfs, px_per_mm) {
+            for pts in lines {
+                frame.world_polyline(pts, egui::Stroke::new(hair, colour), false);
+            }
+        }
     }
 }

@@ -320,7 +320,9 @@ fn pattern_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
             changed |= choice(ui, fit, &fits);
             ui.end_row();
             ui.weak("Spacing");
-            let tip = "Gap between side tiles, before the brush's scale";
+            // The owner, #617: lines that run through a tile (a rope's
+            // edges) stop at each gap.
+            let tip = "Gap between side tiles, before the brush's scale.                 Lines that run through a tile stop at each gap, so a                 continuous brush (a rope, a frame) shows breaks.";
             let range = 0.0..=MAX_PATTERN_SPACING;
             changed |= typed(ui, "spacing", spacing, 0.05, range, " mm", tip);
             ui.end_row();
@@ -587,31 +589,39 @@ fn drawn(
         .filter(|k| k.0 == *brush)
         .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), make())));
     ui.data_mut(|d| d.insert_temp(key, kept.clone()));
-    let pts = || kept.1.iter().flatten();
-    let Some(b) = pts()
-        .map(|p| locus_geom::Aabb::from_points(*p, *p))
-        .reduce(locus_geom::Aabb::union)
-    else {
-        return resp;
-    };
-    let room = r.shrink(4.0);
-    let k = (f64::from(room.width()) / b.width().max(1e-9))
-        .min(f64::from(room.height()) / b.height().max(1e-9));
-    let mid = b.min.lerp(b.max, 0.5);
     let mut mesh = egui::Mesh::default();
-    for t in &kept.1 {
+    for t in fitted(&kept.1, r) {
         let Ok(i) = u32::try_from(mesh.vertices.len()) else {
             break;
         };
         for q in t {
-            #[allow(clippy::cast_possible_truncation)]
-            let d = vec2(((q.x - mid.x) * k) as f32, -((q.y - mid.y) * k) as f32);
-            mesh.colored_vertex(r.center() + d, ui.visuals().strong_text_color());
+            mesh.colored_vertex(q, ui.visuals().strong_text_color());
         }
         mesh.add_triangle(i, i + 1, i + 2);
     }
     p.add(mesh);
     resp
+}
+
+/// Triangles in mm, scaled and centred into `r` with a 4 pt margin, y up.
+fn fitted(tris: &[[locus_geom::Vec2; 3]], r: egui::Rect) -> Vec<[Pos2; 3]> {
+    let Some(b) = tris
+        .iter()
+        .flatten()
+        .map(|p| locus_geom::Aabb::from_points(*p, *p))
+        .reduce(locus_geom::Aabb::union)
+    else {
+        return Vec::new();
+    };
+    let room = r.shrink(4.0);
+    let k = (f64::from(room.width()) / b.width().max(1e-9))
+        .min(f64::from(room.height()) / b.height().max(1e-9));
+    let mid = b.min.lerp(b.max, 0.5);
+    #[allow(clippy::cast_possible_truncation)]
+    let at = |q: &locus_geom::Vec2| {
+        r.center() + vec2(((q.x - mid.x) * k) as f32, -((q.y - mid.y) * k) as f32)
+    };
+    tris.iter().map(|t| t.each_ref().map(at)).collect()
 }
 
 /// How long a sample path suits the brush's artwork, mm.
@@ -969,5 +979,36 @@ mod tests {
         app.brush_ask(&[], Ask::New);
         let b = app.document().brushes().values().next().unwrap();
         assert!(matches!(b.kind, BrushKind::Calligraphic { size, .. } if size == 6.0));
+    }
+
+    /// #617: the bundled brushes' pictures, as the row (64 x 34) and the
+    /// samples (150 x 70) draw them, lose no line: no pixel at least half
+    /// covered is left blank with the window's samples. One sample at the
+    /// pixel centre (the build the owner had) loses Rope's and Frame's lines.
+    #[test]
+    fn pictures_keep_every_line() {
+        use crate::render::coverage::{CENTRE, lost, pattern};
+        let samples = pattern(crate::render::MSAA_SAMPLES);
+        let mut before = 0;
+        for b in locus_export::brushes::starters() {
+            if matches!(b.kind, BrushKind::Calligraphic { .. }) {
+                continue;
+            }
+            for (what, tris, w, h) in [
+                ("row", sample(&b), 64, 34),
+                ("curve", sample(&b), 150, 70),
+                ("straight", straight(&b), 150, 70),
+            ] {
+                #[allow(clippy::cast_precision_loss)]
+                let r = egui::Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+                let px = fitted(&tris, r);
+                let n = lost(&px, w, h, samples, 0.5);
+                assert_eq!(n, 0, "{} {what}: {n} pixels lost", b.name);
+                if matches!(b.name.as_str(), "Rope" | "Frame") {
+                    before += lost(&px, w, h, CENTRE, 0.5);
+                }
+            }
+        }
+        assert!(before > 0, "the cause: centre sampling loses lines");
     }
 }
