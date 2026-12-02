@@ -52,6 +52,7 @@ pub fn split_layers(model: &ExportModel) -> Vec<LayerFile> {
                     .filter(|t| t.0 == l.id)
                     .cloned()
                     .collect(),
+                results: model.results.clone(),
             },
         })
         .collect()
