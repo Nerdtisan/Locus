@@ -27,8 +27,23 @@ type Tris = Vec<(Option<[u8; 3]>, Vec<[Vec2; 3]>)>;
 struct Of {
     width: f64,
     line: LineStyle,
+    /// The brush's definition: `LineStyle`'s `==` compares only the use, so
+    /// without it an edited brush kept its old triangles (#615).
+    brush: Option<std::sync::Arc<locus_stroke::Brush>>,
     /// One path, or a text's outlines.
     chains: Vec<Chain>,
+}
+
+impl Of {
+    fn new(width: f64, line: LineStyle, chains: Vec<Chain>) -> Self {
+        let brush = line.brush.as_ref().and_then(|u| u.resolved.clone());
+        Self {
+            width,
+            line,
+            brush,
+            chains,
+        }
+    }
 }
 
 /// One object's stroke.
@@ -184,22 +199,18 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
         }
         // A layer is shown or hidden whole, and so is a stroke.
         if let Some(id) = first {
-            let of = Of {
-                width,
-                line: line_of(s.layer, &s.style),
-                chains: vec![chain],
-            };
+            let of = Of::new(width, line_of(s.layer, &s.style), vec![chain]);
             out.push((id, s.layer, s.style, of));
         }
     }
     for (id, items) in text {
         let Some(e) = doc.entity(id) else { continue };
         let style = doc.drawn_style(e);
-        let of = Of {
-            width: doc.stroke_width(id),
-            line: line_of(e.layer, &style),
-            chains: chains(items),
-        };
+        let of = Of::new(
+            doc.stroke_width(id),
+            line_of(e.layer, &style),
+            chains(items),
+        );
         out.push((id, e.layer, style, of));
     }
     out
@@ -316,6 +327,104 @@ mod tests {
         let mut m = StrokeMesh::default();
         m.refresh(1, doc, scene);
         m.parts(false).flat_map(|(t, _)| t.to_vec()).collect()
+    }
+
+    /// The definition edit #615 makes to each kind of brush: one field that
+    /// changes what the canvas shows.
+    fn edited(b: &locus_stroke::Brush) -> locus_stroke::Brush {
+        use locus_stroke::{ArtFit, BrushKind, Span};
+        let mut b = b.clone();
+        match &mut b.kind {
+            BrushKind::Calligraphic { size, .. } => *size *= 2.0,
+            BrushKind::Art { fit, .. } => *fit = ArtFit::Proportional,
+            BrushKind::Pattern { spacing, .. } => *spacing += 3.0,
+            BrushKind::Scatter { size, .. } => {
+                *size = Span {
+                    min: 1.15,
+                    max: 2.32,
+                }
+            }
+        }
+        b
+    }
+
+    /// #615: editing a brush's definition (not its use) changes the canvas,
+    /// for every bundled brush and both objects drawn with it, and undo
+    /// brings the old triangles back. The kept mesh must always match one
+    /// made from nothing.
+    #[test]
+    fn brush_edits_reach_the_canvas() {
+        for brush in locus_export::brushes::starters() {
+            let mut ed = Editor::new(Document::new());
+            let layer = Document::default_layer();
+            ed.apply(&Command::SetLayerProps {
+                id: layer,
+                props: locus_doc::LayerProps {
+                    operation: Some(Operation::Draw),
+                    ..locus_doc::LayerProps::default()
+                },
+            })
+            .unwrap();
+            let mut ids = Vec::new();
+            for y in [0.0, 30.0] {
+                let mut pt = |x: f64| {
+                    ed.apply(&Command::AddEntity {
+                        layer,
+                        construction: false,
+                        style: Style::default(),
+                        geom: Geom::Point {
+                            pos: Vec2::new(x, y + x / 4.0),
+                        },
+                    })
+                    .unwrap()
+                    .entities[0]
+                };
+                let (start, end) = (pt(0.0), pt(80.0));
+                let style = Style {
+                    width: 1.0,
+                    ..Style::default()
+                };
+                let line = Geom::Line { start, end };
+                ids.push(
+                    ed.apply(&Command::AddEntity {
+                        layer,
+                        construction: false,
+                        style,
+                        geom: line,
+                    })
+                    .unwrap()
+                    .entities[0],
+                );
+            }
+            let id = ed
+                .apply(&Command::AddBrush {
+                    brush: brush.clone(),
+                    apply: ids,
+                })
+                .unwrap()
+                .brushes[0];
+            let mut m = StrokeMesh::default();
+            let mut stamp = 0;
+            let mut shown = |ed: &Editor, m: &mut StrokeMesh| {
+                stamp += 1;
+                let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
+                m.refresh(stamp, ed.document(), &scene);
+                let kept: Vec<_> = m.parts(false).flat_map(|(t, _)| t.to_vec()).collect();
+                assert_eq!(kept, triangles(ed.document(), &scene), "{}", brush.name);
+                kept
+            };
+            let before = shown(&ed, &mut m);
+            assert!(!before.is_empty(), "{}", brush.name);
+            ed.apply(&Command::EditBrush {
+                id,
+                brush: edited(&brush),
+            })
+            .unwrap();
+            let after = shown(&ed, &mut m);
+            assert_ne!(before, after, "{}: the edit shows", brush.name);
+            ed.undo().unwrap();
+            assert_eq!(shown(&ed, &mut m), before, "{}: undo", brush.name);
+        }
     }
 
     /// #600: each object shows in its own colour and opacity, and only the
