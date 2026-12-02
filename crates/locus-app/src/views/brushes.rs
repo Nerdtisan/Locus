@@ -28,7 +28,7 @@ enum Show {
 }
 
 /// A brush in the pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pick {
     Doc(BrushId),
     /// By uid: bundled or the user's.
@@ -49,6 +49,11 @@ pub struct BrushesView {
     draft: Option<Draft>,
     /// How a tile set from the selection is read (#433).
     tile: (ArtDir, bool),
+    /// The kind of the last brush made from the selection (#616).
+    kind: Option<Type>,
+    /// A library brush was clicked while the document has only an edited
+    /// copy of it: its uid and that copy (#616).
+    ask: Option<(u64, BrushId)>,
 }
 
 /// The kinds of brush made from artwork.
@@ -62,9 +67,18 @@ enum Type {
 impl Type {
     fn name(self) -> &'static str {
         match self {
-            Self::Art => "Art",
-            Self::Pattern => "Pattern",
-            Self::Scatter => "Scatter",
+            Self::Art => "Art brush",
+            Self::Pattern => "Pattern brush",
+            Self::Scatter => "Scatter brush",
+        }
+    }
+
+    /// One line on what it draws.
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Art => "One copy, stretched along the whole path.",
+            Self::Scatter => "Copies along the path, evenly or at random.",
+            Self::Pattern => "Tiles repeated along the path, with corner and end tiles.",
         }
     }
 
@@ -163,16 +177,19 @@ struct Draft {
     fill_closed: bool,
     of: Type,
     brush: Result<Brush, String>,
+    /// Shown in the pane; another brush picked keeps it, hidden (#616).
+    shown: bool,
 }
 
 impl Draft {
-    fn new(app: &AppState, ids: Vec<locus_doc::EntityId>) -> Self {
+    fn new(app: &AppState, ids: Vec<locus_doc::EntityId>, of: Type) -> Self {
         let mut d = Self {
             ids,
             dir: ArtDir::Right,
             fill_closed: false,
-            of: Type::Art,
+            of,
             brush: Err(String::new()),
+            shown: true,
         };
         d.rebuild(app);
         d
@@ -199,7 +216,7 @@ impl Draft {
         };
     }
 
-    /// "Art 1", the first that is free.
+    /// "Art brush 1", the first that is free.
     fn name(&self, app: &AppState) -> String {
         (1..)
             .map(|i| format!("{} {i}", self.of.name()))
@@ -231,13 +248,39 @@ fn all_library(settings: &Settings) -> Vec<Brush> {
     v
 }
 
-/// The document's copy of library brush `uid`.
-fn doc_copy(app: &AppState, uid: u64) -> Option<BrushId> {
+/// The document's copy of library brush `b`, as the library has it.
+fn doc_copy(app: &AppState, b: &Brush) -> Option<BrushId> {
+    app.document()
+        .brushes()
+        .iter()
+        .find(|(_, d)| b.uid != 0 && *d == b)
+        .map(|(id, _)| *id)
+}
+
+/// A document copy of library brush `uid`, edited or not.
+fn linked_copy(app: &AppState, uid: u64) -> Option<BrushId> {
     app.document()
         .brushes()
         .iter()
         .find(|(_, b)| uid != 0 && b.uid == uid)
         .map(|(id, _)| *id)
+}
+
+/// The library's brush a document brush was copied from.
+fn twin(settings: &Settings, b: &Brush) -> Option<Brush> {
+    all_library(settings)
+        .into_iter()
+        .find(|t| b.uid != 0 && t.uid == b.uid)
+}
+
+/// What puts a document copy back as its library brush has it: "Restore
+/// original" for a bundled brush, else "Update from library".
+fn restore_label(uid: u64) -> &'static str {
+    if library::is_starter(uid) {
+        "Restore original"
+    } else {
+        "Update from library"
+    }
 }
 
 impl AppState {
@@ -248,15 +291,48 @@ impl AppState {
         self.brush_ask(&ids, Ask::Use(Some(brush_ui::new_use(self.document(), id))));
     }
 
-    /// The same for a library brush: its document copy if there is one, else
-    /// a new copy, added and applied in one step.
-    pub(crate) fn apply_library_brush(&mut self, b: &Brush) {
-        if let Some(id) = doc_copy(self, b.uid) {
+    /// The same for a library brush, as the library has it (#616): its
+    /// document copy when that matches, else a new copy, added and applied
+    /// in one step. When the document has only an edited copy nothing is
+    /// done and that copy is returned, for the pane to ask what to do.
+    pub(crate) fn apply_library_brush(&mut self, b: &Brush) -> Option<BrushId> {
+        if let Some(id) = doc_copy(self, b) {
             self.apply_doc_brush(id);
-            return;
+            return None;
+        }
+        if let Some(id) = linked_copy(self, b.uid) {
+            return Some(id);
         }
         let ids = crate::views::style::styled(self.document(), &self.selected());
         self.add_brush(b.clone(), &ids);
+        None
+    }
+
+    /// Put document brush `id` back as `original` and draw the selection
+    /// with it, in one undo step (#616).
+    pub(crate) fn restore_and_apply(&mut self, id: BrushId, original: Brush) {
+        let ids = crate::views::style::styled(self.document(), &self.selected());
+        let edit = Command::EditBrush {
+            id,
+            brush: original,
+        };
+        if ids.is_empty() {
+            if self.apply_reporting(&edit) {
+                self.doc.current_style.line.brush = Some(brush_ui::new_use(self.document(), id));
+            }
+            return;
+        }
+        let draw = Command::SetStyle {
+            entities: ids,
+            patch: locus_doc::StylePatch {
+                brush: Some(Some(brush_ui::new_use(self.document(), id))),
+                ..locus_doc::StylePatch::default()
+            },
+        };
+        self.apply_reporting(&Command::Compound {
+            label: "Restore brush".to_owned(),
+            commands: vec![edit, draw],
+        });
     }
 
     /// Add `brush` and draw `ids` with it (none: the current style).
@@ -330,6 +406,11 @@ fn copy_of(b: &Brush) -> Brush {
     }
 }
 
+/// A row's id, the same from frame to frame.
+fn row_id(pick: Pick) -> egui::Id {
+    egui::Id::new(("locus.brush.row", pick))
+}
+
 impl BrushesView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         ui.horizontal(|ui| {
@@ -364,8 +445,11 @@ impl BrushesView {
                     for (id, b) in app.document().brushes().iter().filter(|(_, b)| hit(b)) {
                         any = true;
                         let n = app.document().brush_users(*id).len();
-                        let uses = super::canvas::count(n, "use", "uses");
-                        if self.row(ui, Pick::Doc(*id), b, &uses) {
+                        let mut tag = super::canvas::count(n, "use", "uses");
+                        if twin(settings, b).is_some_and(|t| t != *b) {
+                            tag.push_str(", edited");
+                        }
+                        if self.row(ui, Pick::Doc(*id), b, &tag) {
                             clicked = Some(Pick::Doc(*id));
                         }
                     }
@@ -391,15 +475,23 @@ impl BrushesView {
         if let Some(p) = clicked {
             self.picked = Some(p);
             self.confirm = None;
+            self.ask = None;
+            // The draft waits, hidden, so the picked brush's fields show.
+            if let Some(d) = &mut self.draft {
+                d.shown = false;
+            }
             match p {
                 Pick::Doc(id) => app.apply_doc_brush(id),
                 Pick::Lib(uid) => {
-                    if let Some(b) = all_library(settings).into_iter().find(|b| b.uid == uid) {
-                        app.apply_library_brush(&b);
+                    if let Some(b) = all_library(settings).into_iter().find(|b| b.uid == uid)
+                        && let Some(copy) = app.apply_library_brush(&b)
+                    {
+                        self.ask = Some((uid, copy));
                     }
                 }
             }
         }
+        self.ask_ui(ui, app, settings);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -418,7 +510,7 @@ impl BrushesView {
                 .on_disabled_hover_text("Select the shapes to make a brush from first")
                 .clicked()
             {
-                self.draft = Some(Draft::new(app, ids));
+                self.draft = Some(Draft::new(app, ids, self.kind.unwrap_or(Type::Art)));
             }
             if ui
                 .button("Import…")
@@ -428,14 +520,87 @@ impl BrushesView {
                 app.view.shell.push(Shell::ImportBrushes);
             }
         });
-        if self.draft.is_some() {
-            self.draft_ui(ui, app);
-            return;
+        match &mut self.draft {
+            Some(d) if d.shown => {
+                self.draft_ui(ui, app);
+                return;
+            }
+            Some(d) => {
+                let (mut back, mut drop) = (false, false);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Unfinished: New brush from selection.");
+                    back = ui.button("Continue").clicked();
+                    drop = ui.button("Discard").clicked();
+                });
+                d.shown = back;
+                if drop {
+                    self.draft = None;
+                }
+                if back {
+                    return;
+                }
+            }
+            None => {}
         }
         self.details(ui, app, settings);
     }
 
-    /// New from selection: the options, a preview, then Create or Cancel.
+    /// The question a library brush with only an edited document copy asks
+    /// (#616): use that copy, put it back as the library has it, or add the
+    /// library's as another brush.
+    fn ask_ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &Settings) {
+        let Some((uid, copy)) = self.ask else { return };
+        let original = all_library(settings).into_iter().find(|b| b.uid == uid);
+        let (Some(original), Some(edited)) = (original, app.document().brush(copy).cloned()) else {
+            self.ask = None;
+            return;
+        };
+        ui.separator();
+        ui.label(format!(
+            "This document has an edited copy of {}. Which one?",
+            original.name
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Use the edited copy")
+                .on_hover_text("Draw the selection with this document's edited copy")
+                .clicked()
+            {
+                self.ask = None;
+                self.picked = Some(Pick::Doc(copy));
+                app.apply_doc_brush(copy);
+            }
+            if ui
+                .button(restore_label(uid))
+                .on_hover_text(
+                    "Change this document's copy back to the library's; every use in this document changes",
+                )
+                .clicked()
+            {
+                self.ask = None;
+                self.picked = Some(Pick::Doc(copy));
+                app.restore_and_apply(copy, original.clone());
+            }
+            if ui
+                .button("Add as another brush")
+                .on_hover_text(format!(
+                    "Keep the edited {} and add the library's as a second brush",
+                    edited.name
+                ))
+                .clicked()
+            {
+                self.ask = None;
+                let ids = crate::views::style::styled(app.document(), &app.selected());
+                self.picked = app.add_brush(original.clone(), &ids).map(Pick::Doc);
+            }
+            if ui.button("Cancel").clicked() {
+                self.ask = None;
+            }
+        });
+    }
+
+    /// New from selection: the kind first, then the options, a preview, then
+    /// Create or Cancel.
     fn draft_ui(&mut self, ui: &mut Ui, app: &mut AppState) {
         let Some(mut d) = self.draft.take() else {
             return;
@@ -443,18 +608,42 @@ impl BrushesView {
         ui.separator();
         ui.label(RichText::new("New brush from selection").strong());
         let (mut create, mut cancel) = (false, false);
+        // The kind as pictures, one line each (#616).
+        let w = ((ui.available_width() - 8.0) / 3.0).max(60.0);
+        let art = d.brush.as_ref().ok().and_then(|b| {
+            let mut k = b.kind.clone();
+            main_art(&mut k).cloned()
+        });
+        let mut of = None;
         ui.horizontal(|ui| {
-            ui.weak("Type");
-            let types = [Type::Art, Type::Scatter, Type::Pattern].map(|t| (t, t.name()));
-            if let Some(of) = crate::theme::segmented(ui, d.of, &types) {
-                d.retype(app, of);
+            for t in [Type::Art, Type::Scatter, Type::Pattern] {
+                let id = egui::Id::new(("locus.brush.type", t.name()));
+                let r = brush_ui::card(ui, id, d.of == t, |ui| {
+                    ui.set_width(w - 4.0);
+                    ui.vertical(|ui| {
+                        if let Some(art) = &art {
+                            let shown = Brush {
+                                name: String::new(),
+                                uid: 0,
+                                kind: t.kind(art.clone()),
+                            };
+                            brush_ui::picture(ui, &shown, egui::vec2(w - 8.0, 36.0));
+                        }
+                        let name = RichText::new(t.name()).strong();
+                        ui.add(egui::Label::new(name).selectable(false));
+                        let tip = RichText::new(t.tip()).small();
+                        ui.add(egui::Label::new(tip).wrap().selectable(false));
+                    });
+                });
+                if r.on_hover_text(t.tip()).clicked() {
+                    of = Some(t);
+                }
             }
         });
-        ui.weak(match d.of {
-            Type::Art => "One copy, stretched along the whole path.",
-            Type::Scatter => "Copies along the path, evenly or at random.",
-            Type::Pattern => "Tiles repeated along the path, with corner and end tiles.",
-        });
+        if let Some(t) = of.filter(|t| *t != d.of) {
+            d.retype(app, t);
+        }
+        self.kind = Some(d.of);
         if reading(ui, &mut d.dir, &mut d.fill_closed) {
             d.rebuild(app);
         }
@@ -466,8 +655,7 @@ impl BrushesView {
                 ui.label(e.as_str());
             }
             Ok(b) => {
-                let width = ui.available_width().clamp(80.0, 260.0);
-                brush_ui::picture(ui, b, egui::vec2(width, 90.0));
+                brush_ui::samples(ui, b, ui.available_width().clamp(120.0, 320.0));
                 ui.horizontal(|ui| {
                     ui.weak("Name");
                     ui.add(
@@ -507,19 +695,21 @@ impl BrushesView {
         }
     }
 
-    /// One brush in the list; was it clicked?
+    /// One brush in the list, picture, name and tag one click target
+    /// (#616); was it clicked?
     fn row(&self, ui: &mut Ui, pick: Pick, b: &Brush, tag: &str) -> bool {
-        ui.horizontal(|ui| {
-            brush_ui::picture(ui, b, egui::vec2(64.0, 34.0));
-            let on = self.picked == Some(pick);
-            let hit = ui
-                .selectable_label(on, &b.name)
-                .on_hover_text("Click to draw the selection with it")
-                .clicked();
-            ui.weak(tag);
-            hit
+        let on = self.picked == Some(pick);
+        brush_ui::card(ui, row_id(pick), on, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                brush_ui::picture(ui, b, egui::vec2(64.0, 34.0));
+                // Not selectable text: a click anywhere is the row's.
+                ui.add(egui::Label::new(&b.name).selectable(false));
+                ui.add(egui::Label::new(RichText::new(tag).weak()).selectable(false));
+            });
         })
-        .inner
+        .on_hover_text("Click to draw the selection with it")
+        .clicked()
     }
 
     /// The picked brush: its fields and what can be done with it.
@@ -539,10 +729,27 @@ impl BrushesView {
         };
         let locked = matches!(pick, Pick::Lib(uid) if library::is_starter(uid));
         let mut edited = None;
+        brush_ui::samples(ui, &brush, ui.available_width().clamp(120.0, 320.0));
+        // What an edit here reaches (#616).
+        let reach = match pick {
+            Pick::Lib(_) if locked => "Bundled, read only. Duplicate it to change it.".to_owned(),
+            Pick::Lib(_) => {
+                "Changes here change the library's brush; documents keep their own copies."
+                    .to_owned()
+            }
+            Pick::Doc(id) => {
+                let n = app.document().brush_users(id).len();
+                format!(
+                    "Changes here redraw {} in this document, and nothing else.",
+                    super::canvas::count(n, "use", "uses")
+                )
+            }
+        };
         if locked {
             ui.label(RichText::new(&brush.name).strong());
-            ui.weak("Bundled, read only. Duplicate it to change it.");
-        } else {
+        }
+        ui.weak(format!("{}. {reach}", brush_ui::kind_name(&brush.kind)));
+        if !locked {
             edited = self.name_field(ui, pick, &brush);
             if matches!(
                 brush.kind,
@@ -588,9 +795,7 @@ impl BrushesView {
                 app.view.shell.push(Shell::ExportBrushes);
             }
             if let Pick::Doc(id) = pick {
-                let twin = all_library(settings)
-                    .into_iter()
-                    .find(|b| brush.uid != 0 && b.uid == brush.uid);
+                let twin = twin(settings, &brush);
                 let differs = twin.as_ref().is_some_and(|t| *t != brush);
                 if twin.is_none() || differs {
                     let tip = if differs && !library::is_starter(brush.uid) {
@@ -604,8 +809,10 @@ impl BrushesView {
                 }
                 if let Some(t) = twin.filter(|_| differs)
                     && ui
-                        .button("Update from library")
-                        .on_hover_text("Change this document's copy to match the library")
+                        .button(restore_label(brush.uid))
+                        .on_hover_text(
+                            "Change this document's copy back to the library's; every use in this document changes",
+                        )
                         .clicked()
                 {
                     app.apply_reporting(&Command::EditBrush { id, brush: t });
@@ -819,11 +1026,11 @@ mod tests {
     #[test]
     fn a_draft_changes_type_and_tiles_come_from_the_selection() {
         let (mut app, l) = app_with_line();
-        let mut d = Draft::new(&app, vec![l]);
+        let mut d = Draft::new(&app, vec![l], Type::Art);
         let art = main_art(&mut d.brush.clone().unwrap().kind).cloned();
         d.retype(&app, Type::Pattern);
         let mut b = d.brush.clone().unwrap();
-        assert_eq!(b.name, "Pattern 1");
+        assert_eq!(b.name, "Pattern brush 1");
         assert_eq!(main_art(&mut b.kind).cloned(), art);
         assert!(b.validate().is_ok());
         d.rebuild(&app);
@@ -859,5 +1066,212 @@ mod tests {
         let mut b = library::starters()[0].clone();
         b.name = "é".repeat(locus_stroke::MAX_BRUSH_NAME);
         assert!(copy_of(&b).validate().is_ok());
+    }
+
+    /// Drives the real Brushes pane, a frame at a time (#616, #621).
+    struct Pane {
+        ctx: egui::Context,
+        v: BrushesView,
+        settings: Settings,
+        time: f64,
+    }
+
+    impl Pane {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                v: BrushesView::default(),
+                settings: Settings::default(),
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, app: &mut AppState, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 2400.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let (v, settings) = (&mut self.v, &mut self.settings);
+            let _ = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+        }
+
+        fn click(&mut self, app: &mut AppState, at: egui::Pos2) {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(app, vec![egui::Event::PointerMoved(at), press(true)]);
+            self.frame(app, vec![press(false)]);
+            self.frame(app, vec![]);
+        }
+
+        fn rect(&self, id: egui::Id) -> egui::Rect {
+            self.ctx.read_response(id).unwrap().rect
+        }
+    }
+
+    /// The bundled starter named `name`.
+    fn starter(name: &str) -> Brush {
+        library::starters()
+            .into_iter()
+            .find(|b| b.name == name)
+            .unwrap()
+    }
+
+    /// #616 item 4: the picture, the name and the tag are one click target;
+    /// Enter on a focused row clicks it too.
+    #[test]
+    fn the_whole_row_is_one_click_target() {
+        let (mut app, l) = app_with_line();
+        let mut p = Pane::new();
+        p.frame(&mut app, vec![]);
+        let rope = starter("Rope");
+        let id = row_id(Pick::Lib(rope.uid));
+        let r = p.rect(id);
+        // On the picture, at the row's left.
+        p.click(&mut app, egui::pos2(r.left() + 20.0, r.center().y));
+        assert_eq!(p.v.picked, Some(Pick::Lib(rope.uid)), "picture");
+        assert_eq!(app.document().brushes().len(), 1);
+        let copy = *app.document().brushes().keys().next().unwrap();
+        assert_eq!(app.document().brush_users(copy), vec![l]);
+        // On the tag of the document's row ("1 use"), towards its right.
+        let doc = row_id(Pick::Doc(copy));
+        p.frame(&mut app, vec![]);
+        let r = p.rect(doc);
+        p.v.picked = None;
+        p.click(&mut app, egui::pos2(r.right() - 10.0, r.center().y));
+        assert_eq!(p.v.picked, Some(Pick::Doc(copy)), "tag");
+        // On the name, between the two.
+        p.v.picked = None;
+        p.click(&mut app, egui::pos2(r.left() + 90.0, r.center().y));
+        assert_eq!(p.v.picked, Some(Pick::Doc(copy)), "name");
+        // The keyboard: a focused row clicks on Enter.
+        let marker = starter("Flat marker");
+        let id = row_id(Pick::Lib(marker.uid));
+        p.ctx.memory_mut(|m| m.request_focus(id));
+        p.frame(&mut app, vec![]);
+        assert!(p.ctx.memory(|m| m.has_focus(id)), "a row takes focus");
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        p.frame(&mut app, vec![enter(true)]);
+        p.frame(&mut app, vec![enter(false)]);
+        assert_eq!(p.v.picked, Some(Pick::Lib(marker.uid)), "Enter");
+    }
+
+    /// #616 item 1: clicking a bundled brush whose document copy was edited
+    /// asks, and does nothing else until answered. Restore original puts
+    /// the copy back and draws with it in one undo step; Add as another
+    /// brush keeps both, and the library row then uses the original.
+    #[test]
+    fn a_bundled_click_never_uses_an_edited_copy_unasked() {
+        let (mut app, l) = app_with_line();
+        let rope = starter("Rope");
+        assert!(app.apply_library_brush(&rope).is_none());
+        let copy = *app.document().brushes().keys().next().unwrap();
+        let mut edited = rope.clone();
+        if let BrushKind::Pattern { spacing, fit, .. } = &mut edited.kind {
+            *spacing = 14.1;
+            *fit = PatternFit::Approximate;
+        }
+        assert!(app.apply_reporting(&Command::EditBrush {
+            id: copy,
+            brush: edited.clone(),
+        }));
+        app.apply_reporting(&Command::SetStyle {
+            entities: vec![l],
+            patch: locus_doc::StylePatch {
+                brush: Some(None),
+                ..locus_doc::StylePatch::default()
+            },
+        });
+        // Through the pane: the row click asks.
+        let mut p = Pane::new();
+        p.frame(&mut app, vec![]);
+        let r = p.rect(row_id(Pick::Lib(rope.uid)));
+        p.click(&mut app, r.center());
+        assert_eq!(p.v.ask, Some((rope.uid, copy)));
+        assert_eq!(app.document().brush(copy), Some(&edited), "nothing yet");
+        assert!(app.document().brush_users(copy).is_empty());
+        // The edited copy says so in its row and offers the original.
+        assert_eq!(twin(&p.settings, &edited), Some(rope.clone()));
+        assert_eq!(restore_label(rope.uid), "Restore original");
+        // Restore original: one step.
+        app.restore_and_apply(copy, rope.clone());
+        assert_eq!(app.document().brush(copy), Some(&rope));
+        assert_eq!(app.document().brush_users(copy), vec![l]);
+        app.undo();
+        assert_eq!(app.document().brush(copy), Some(&edited));
+        assert!(app.document().brush_users(copy).is_empty(), "one undo step");
+        // Add as another brush: both stay; the library row then uses it.
+        let second = app.add_brush(rope.clone(), &[l]).unwrap();
+        assert_eq!(app.document().brushes().len(), 2);
+        assert!(app.apply_library_brush(&rope).is_none(), "no question");
+        assert_eq!(app.document().brush_users(second), vec![l]);
+        assert_eq!(app.document().brush(copy), Some(&edited), "kept");
+    }
+
+    /// #616 item 2: with New from selection open, picking a brush shows that
+    /// brush's fields; the draft waits and comes back with Continue.
+    #[test]
+    fn picking_a_brush_with_a_draft_open_shows_its_fields() {
+        let (mut app, l) = app_with_line();
+        let mut p = Pane::new();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Pattern));
+        p.frame(&mut app, vec![]);
+        let marker = starter("Flat marker");
+        let r = p.rect(row_id(Pick::Lib(marker.uid)));
+        p.click(&mut app, r.center());
+        assert_eq!(p.v.picked, Some(Pick::Lib(marker.uid)));
+        let d = p.v.draft.as_ref().unwrap();
+        assert!(!d.shown, "the draft waits");
+        assert_eq!(d.of, Type::Pattern, "unchanged");
+        p.v.draft.as_mut().unwrap().shown = true;
+        p.frame(&mut app, vec![]);
+        assert!(p.v.draft.as_ref().unwrap().shown);
+    }
+
+    /// #616 item 3: the kinds are cards; a click on one's picture makes the
+    /// draft that kind, and the next draft starts on it.
+    #[test]
+    fn the_kind_is_picked_from_cards_and_remembered() {
+        let (mut app, l) = app_with_line();
+        let mut p = Pane::new();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        p.frame(&mut app, vec![]);
+        let card = egui::Id::new(("locus.brush.type", Type::Pattern.name()));
+        let r = p.rect(card);
+        p.click(&mut app, egui::pos2(r.center().x, r.top() + 12.0));
+        let d = p.v.draft.as_ref().unwrap();
+        assert_eq!(d.of, Type::Pattern);
+        assert_eq!(d.brush.as_ref().unwrap().name, "Pattern brush 1");
+        assert_eq!(p.v.kind, Some(Type::Pattern));
+        assert_eq!(
+            Draft::new(&app, vec![l], p.v.kind.unwrap_or(Type::Art)).of,
+            Type::Pattern
+        );
+    }
+
+    /// #616 item 5: the samples along a straight line and a curve both draw.
+    #[test]
+    fn a_straight_sample_draws_too() {
+        for b in library::starters() {
+            if matches!(b.kind, BrushKind::Calligraphic { .. }) {
+                continue;
+            }
+            assert!(!brush_ui::straight(&b).is_empty(), "{}", b.name);
+        }
     }
 }

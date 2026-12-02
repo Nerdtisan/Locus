@@ -497,6 +497,66 @@ fn colour_row(ui: &mut Ui, colour: &mut ArtColour) -> bool {
     changed
 }
 
+/// What kind of brush it is, in the words the Brushes pane uses everywhere
+/// (#616): "Pattern" alone also names the Pattern tool.
+pub(crate) fn kind_name(kind: &BrushKind) -> &'static str {
+    match kind {
+        BrushKind::Calligraphic { .. } => "Nib brush",
+        BrushKind::Art { .. } => "Art brush",
+        BrushKind::Scatter { .. } => "Scatter brush",
+        BrushKind::Pattern { .. } => "Pattern brush",
+    }
+}
+
+/// An area that is one click target with everything in it (#616): hover
+/// highlight, `on` shown as selected, Tab to reach it and Enter or Space to
+/// click it. `id` must be unique in the frame.
+pub(crate) fn card(
+    ui: &mut Ui,
+    id: egui::Id,
+    on: bool,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().id(id).sense(Sense::click()), |ui| {
+        // Last frame's interaction: the background goes under the content.
+        let r = ui.response();
+        let v = ui.style().interact_selectable(&r, on);
+        let fill = if on || r.hovered() || r.has_focus() {
+            v.weak_bg_fill
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let bg = ui.painter().add(egui::Shape::Noop);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, add);
+        let rect = ui.min_rect();
+        ui.painter().set(
+            bg,
+            egui::epaint::RectShape::new(rect, 3.0, fill, v.bg_stroke, egui::StrokeKind::Inside),
+        );
+    })
+    .response
+}
+
+/// The brush along an S-curve and along a straight line (#616: a tile bent
+/// along a curve can be hard to recognise), side by side, `width` across.
+pub(crate) fn samples(ui: &mut Ui, brush: &Brush, width: f32) {
+    if let BrushKind::Calligraphic {
+        angle, roundness, ..
+    } = brush.kind
+    {
+        preview(ui, angle, roundness);
+        return;
+    }
+    let size = vec2(((width - 8.0) * 0.5).max(40.0), 70.0);
+    ui.horizontal(|ui| {
+        drawn(ui, brush, size, || sample(brush)).on_hover_text("How it looks along a curve");
+        drawn(ui, brush, size, || straight(brush))
+            .on_hover_text("How it looks along a straight line");
+    });
+}
+
 /// A brush's picture along an S-curve, or a nib's shape, `size` large.
 pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     if let BrushKind::Calligraphic {
@@ -554,10 +614,9 @@ fn drawn(
     resp
 }
 
-/// The brush along an S-curve about as long as suits its artwork.
-fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
-    use locus_geom::Vec2;
-    let len = match &brush.kind {
+/// How long a sample path suits the brush's artwork, mm.
+fn sample_len(brush: &Brush) -> f64 {
+    match &brush.kind {
         BrushKind::Calligraphic { size, .. } => size * 10.0,
         BrushKind::Art { art, .. } => art.length * 1.2,
         BrushKind::Scatter {
@@ -566,27 +625,34 @@ fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
             let gap = (spacing.min + spacing.max) * 0.5;
             (gap * 9.0).max(art.length * size.max * 3.0)
         }
-        BrushKind::Pattern {
-            side,
-            outer,
-            inner,
-            spacing,
-            ..
-        } => {
-            let len = (side.length + spacing) * 7.0;
-            if outer.is_some() || inner.is_some() {
-                // One corner each way.
-                let p = [(0.0, 0.0), (0.4, 0.0), (0.4, -0.3), (0.8, -0.3)];
-                let p = p.map(|(x, y)| Vec2::new(x, y) * (len * 1.5));
-                let segs = p
-                    .windows(2)
-                    .map(|w| locus_region::Seg::Line { a: w[0], b: w[1] })
-                    .collect();
-                return meshed(brush, segs, len);
-            }
-            len
-        }
-    };
+        BrushKind::Pattern { side, spacing, .. } => (side.length + spacing) * 7.0,
+    }
+}
+
+/// The brush along a straight line.
+pub(crate) fn straight(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
+    let len = sample_len(brush);
+    let a = locus_geom::Vec2::ZERO;
+    let b = locus_geom::Vec2::new(len, 0.0);
+    meshed(brush, vec![locus_region::Seg::Line { a, b }], len)
+}
+
+/// The brush along an S-curve about as long as suits its artwork.
+fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
+    use locus_geom::Vec2;
+    let len = sample_len(brush);
+    if let BrushKind::Pattern { outer, inner, .. } = &brush.kind
+        && (outer.is_some() || inner.is_some())
+    {
+        // One corner each way.
+        let p = [(0.0, 0.0), (0.4, 0.0), (0.4, -0.3), (0.8, -0.3)];
+        let p = p.map(|(x, y)| Vec2::new(x, y) * (len * 1.5));
+        let segs = p
+            .windows(2)
+            .map(|w| locus_region::Seg::Line { a: w[0], b: w[1] })
+            .collect();
+        return meshed(brush, segs, len);
+    }
     // Two arcs of 100°, one each way.
     let sweep = 100f64.to_radians();
     let radius = len * 0.5 / sweep;
