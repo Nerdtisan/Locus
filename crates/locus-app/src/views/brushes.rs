@@ -854,6 +854,57 @@ mod tests {
         assert_eq!(seed(&app), first, "one undo step");
     }
 
+    /// #615, the owner's case: Leaves set to Size 115 to 232 % through the
+    /// app changes the canvas strokes the next frame draws, and undo puts
+    /// the small leaves back.
+    #[test]
+    fn an_edited_brush_redraws_the_canvas() {
+        let (mut app, _) = app_with_line();
+        let layer = Document::default_layer();
+        app.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(locus_doc::Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        });
+        let leaves = library::starters()
+            .into_iter()
+            .find(|b| b.name == "Leaves")
+            .unwrap();
+        app.apply_library_brush(&leaves);
+        let id = *app.document().brushes().keys().next().unwrap();
+        let drawn = |app: &AppState| {
+            let mut m = app.doc.stroke_mesh.borrow_mut();
+            m.refresh(app.doc.scene_stamp, app.document(), &app.doc.scene);
+            m.parts(false)
+                .flat_map(|(t, _)| t.to_vec())
+                .collect::<Vec<_>>()
+        };
+        let small = drawn(&app);
+        assert!(!small.is_empty());
+        let mut b = leaves.clone();
+        if let locus_stroke::BrushKind::Scatter { size, .. } = &mut b.kind {
+            *size = locus_stroke::Span {
+                min: 1.15,
+                max: 2.32,
+            };
+        }
+        assert!(app.apply_reporting(&Command::EditBrush { id, brush: b }));
+        let large = drawn(&app);
+        assert_ne!(large, small, "the canvas follows the edit");
+        let fresh = {
+            let mut m = crate::views::canvas::StrokeMesh::default();
+            m.refresh(0, app.document(), &app.doc.scene);
+            m.parts(false)
+                .flat_map(|(t, _)| t.to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(large, fresh);
+        app.undo();
+        assert_eq!(drawn(&app), small, "undo");
+    }
+
     #[test]
     fn copies_keep_within_the_name_limit() {
         let mut b = library::starters()[0].clone();
