@@ -606,6 +606,11 @@ pub struct ExportModel {
     /// region's layer, outline entities and the limit's numbers. Export
     /// reports them; nothing is dropped silently.
     pub too_dense: Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    /// Booleans' results (#602): the ID their paths' segments carry (the
+    /// boolean's, which no entity has) and the source entities they were
+    /// made from, so an export of the selection keeps a result when any of
+    /// its sources is selected.
+    pub results: BTreeMap<EntityId, Vec<EntityId>>,
 }
 
 impl ExportModel {
@@ -663,6 +668,14 @@ impl ExportModel {
     /// The frame is dropped, so the bounds are the selection's.
     #[must_use]
     pub fn only(&self, keep: &std::collections::BTreeSet<EntityId>) -> ExportModel {
+        // A result (#602) goes with any of its sources.
+        let kept = |e: &EntityId| {
+            keep.contains(e)
+                || self
+                    .results
+                    .get(e)
+                    .is_some_and(|src| src.iter().any(|s| keep.contains(s)))
+        };
         let layers = self
             .layers
             .iter()
@@ -671,7 +684,7 @@ impl ExportModel {
                     .paths
                     .iter()
                     .flat_map(|p| p.segs.iter())
-                    .filter(|s| keep.contains(&s.entity))
+                    .filter(|s| kept(&s.entity))
                     .cloned()
                     .collect();
                 let mut out = l.clone();
@@ -687,7 +700,7 @@ impl ExportModel {
                 f.paths
                     .iter()
                     .flat_map(|p| &p.segs)
-                    .all(|s| keep.contains(&s.entity))
+                    .all(|s| kept(&s.entity))
             })
             .cloned()
             .collect();
@@ -695,6 +708,7 @@ impl ExportModel {
             layers,
             fills,
             frame: None,
+            results: self.results.clone(),
             too_dense: self
                 .too_dense
                 .iter()
@@ -930,9 +944,31 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         (order, l.id.get())
     });
 
+    // Booleans' results (#602): their sources are left out, their loops
+    // go in. Regions are only built when some boolean has a result.
+    let owned;
+    let (regions, replaced) = if doc.booleans().values().any(|b| b.result.is_some()) {
+        let rs: &[locus_region::Region] = match drawn {
+            Some(d) => d.regions,
+            None => {
+                owned = locus_doc::regions::regions(doc);
+                &owned
+            }
+        };
+        (Some(rs), locus_doc::boolean::replaced(doc, rs))
+    } else {
+        (
+            drawn.map(|d| d.regions),
+            locus_doc::boolean::Replaced::default(),
+        )
+    };
+    let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
+    if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {
+        add_results(doc, rs, &mut layers, &mut text_paths, &mut results);
+    }
     for (eid, e) in doc.entities().iter() {
-        if e.construction {
+        if e.construction || replaced.curves.contains(&eid) {
             continue;
         }
         if !matches!(e.geom, Geom::Point { .. })
@@ -994,12 +1030,60 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         })
         .collect();
     let mut too_dense = Vec::new();
-    let fills = collect_fills(doc, &mut layers, drawn, &mut too_dense);
+    let fills = collect_fills(doc, &mut layers, drawn, regions, &replaced, &mut too_dense);
     ExportModel {
         layers,
         fills,
         too_dense,
+        results,
         ..Default::default()
+    }
+}
+
+/// Each boolean result region (#602) as closed paths on its layer, drawn
+/// with the result's style. Its segments carry the boolean's ID, which no
+/// entity has, so styles and dashes apply to it as to one object; `results`
+/// maps it to the source entities.
+fn add_results(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    layers: &mut [(ExportLayer, Vec<PathSeg>)],
+    out: &mut Vec<(LayerId, ExportPath)>,
+    results: &mut BTreeMap<EntityId, Vec<EntityId>>,
+) {
+    for r in regions {
+        let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
+            continue;
+        };
+        let Some(style) = doc
+            .boolean(id)
+            .and_then(|b| b.result.as_ref())
+            .map(|res| doc.resolved(res.style.clone()))
+        else {
+            continue;
+        };
+        let Some(layer) = locus_doc::regions::layer_of(doc, r) else {
+            continue;
+        };
+        let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == layer) else {
+            continue;
+        };
+        let tag = EntityId::new(id.get());
+        if !style.is_default() {
+            l.styles.insert(tag, style);
+        }
+        let sources = results.entry(tag).or_default();
+        for lp in std::iter::once(&r.outer).chain(&r.holes) {
+            sources.extend(lp.edges.iter().map(|e| EntityId::new(e.source)));
+            if let Some(mut p) = loop_path(lp) {
+                for s in &mut p.segs {
+                    s.entity = tag;
+                }
+                out.push((layer, p));
+            }
+        }
+        sources.sort_unstable();
+        sources.dedup();
     }
 }
 
@@ -1372,6 +1456,8 @@ fn collect_fills(
     doc: &Document,
     layers: &mut [ExportLayer],
     drawn: Option<&Drawn<'_>>,
+    built: Option<&[locus_region::Region]>,
+    replaced: &locus_doc::boolean::Replaced,
     too_dense: &mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
 ) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
@@ -1384,17 +1470,20 @@ fn collect_fills(
         return Vec::new();
     }
     let detected;
-    let regions: &[locus_region::Region] = match drawn {
-        Some(d) => d.regions,
-        None => {
+    let regions: &[locus_region::Region] = match (built, drawn) {
+        (Some(rs), _) => rs,
+        (None, Some(d)) => d.regions,
+        (None, None) => {
             detected = locus_doc::regions::regions(doc);
             &detected
         }
     };
-    // Engrave layers' own fill leaves out what knocks it out (#459).
+    // Engrave layers' own fill leaves out what knocks it out (#459); a
+    // boolean's sources knock out nothing, its result does (#602).
     for l in layers.iter_mut().filter(|l| engraved(l)) {
         l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, regions)
             .into_iter()
+            .filter(|r| !replaced.regions.contains(&r.key))
             .map(|r| crate::gradient_hatch::area_of(r).loops)
             .collect();
     }
@@ -1415,6 +1504,10 @@ fn collect_fills(
         .into_iter()
         .filter_map(|i| {
             let r = &regions[i];
+            // A boolean's sources aren't painted (#602).
+            if replaced.regions.contains(&r.key) {
+                return None;
+            }
             let fill = fills[i].take()?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, r)?;
@@ -1462,7 +1555,13 @@ fn collect_fills(
             if !l.uses_object_style() {
                 return None;
             }
-            let paths: Vec<ExportPath> = area.loops.iter().filter_map(loop_path).collect();
+            let mut paths: Vec<ExportPath> = area.loops.iter().filter_map(loop_path).collect();
+            // A result's fill goes with the result (#602), as its paths do.
+            if let Some(id) = locus_doc::boolean::result_of(doc, &r.key) {
+                for s in paths.iter_mut().flat_map(|p| &mut p.segs) {
+                    s.entity = EntityId::new(id.get());
+                }
+            }
             if paths.is_empty() {
                 return None; // all knocked out
             }
