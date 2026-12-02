@@ -78,6 +78,9 @@ pub struct ViewState {
     pub browser_layer: Option<locus_doc::LayerId>,
     /// Reference images decoded for drawing, by layer (#390).
     pub(crate) images: crate::views::canvas::images::ImageCache,
+    /// The Inspector's **This curve**: a cap, join, alignment or dash edit
+    /// stays on the selected curves instead of their whole path (#619).
+    pub(crate) path_alone: bool,
 }
 
 /// A marking menu opened by right-click or a long press (design §4).
@@ -127,6 +130,7 @@ impl Default for ViewState {
             links: Default::default(),
             browser_layer: None,
             images: Default::default(),
+            path_alone: false,
         }
     }
 }

@@ -125,7 +125,12 @@ pub(crate) fn styled(doc: &Document, ids: &[EntityId]) -> Vec<EntityId> {
 /// profile that strokes along the chain (Uniform, or not **This curve**,
 /// #527), every curve of each selected curve's chain on the same layer.
 /// Deduplicated, in selection then walk order, so it is deterministic.
-fn profile_targets(doc: &Document, ids: &[EntityId], patch: &StylePatch) -> Vec<EntityId> {
+fn profile_targets(
+    doc: &Document,
+    ids: &[EntityId],
+    patch: &StylePatch,
+    path_alone: bool,
+) -> Vec<EntityId> {
     let mut out: Vec<EntityId> = Vec::new();
     let push = |id: EntityId, out: &mut Vec<EntityId>| {
         if !out.contains(&id) {
@@ -146,7 +151,43 @@ fn profile_targets(doc: &Document, ids: &[EntityId], patch: &StylePatch) -> Vec<
             }
         }
     }
+    // Cap, join, alignment and dashes belong to a whole path (#619): set on
+    // one curve, they would split it into strokes that overlap where they
+    // meet.
+    if path_wide(patch) && !path_alone {
+        for id in ids {
+            for m in doc.path_of(*id) {
+                push(m, &mut out);
+            }
+        }
+    }
     out
+}
+
+/// Does `patch` set a style that belongs to a whole path (#619)?
+fn path_wide(patch: &StylePatch) -> bool {
+    patch.cap.is_some() || patch.join.is_some() || patch.align.is_some() || patch.dash.is_some()
+}
+
+/// Do the paths of `ids` mix caps, joins, alignment or dashes (#619)?
+fn path_split(doc: &Document, ids: &[EntityId]) -> bool {
+    let key = |id: &EntityId| {
+        doc.entity(*id).map(|e| {
+            let l = &doc.drawn_style(e).line;
+            (l.cap, l.join, l.align, l.dash)
+        })
+    };
+    ids.iter().any(|id| {
+        let path = doc.path_of(*id);
+        let first = path.first().map(key);
+        path.iter().any(|m| Some(key(m)) != first)
+    })
+}
+
+/// Would a path-wide edit of `ids` reach curves that aren't selected?
+fn path_reaches_more(doc: &Document, ids: &[EntityId]) -> bool {
+    ids.iter()
+        .any(|id| doc.path_of(*id).iter().any(|m| !ids.contains(m)))
 }
 
 /// Is any of `ids` on a layer whose export ignores object style (SPEC §7:
@@ -223,6 +264,8 @@ impl AppState {
             .and_then(|e| doc.layer(e.layer))
             .map_or([0, 0, 0], |l| l.colour);
         let machine = on_machine_layer(doc, &ids);
+        let reaches = path_reaches_more(doc, &ids);
+        let split = path_split(doc, &ids);
         let key = egui::Id::new(PENDING);
         // A held edit only belongs to the selection it was made on.
         let mut pending: StylePatch = ui
@@ -249,6 +292,44 @@ impl AppState {
         }
         let edit = fields(ui, shown, layer_colour);
         merge(&mut pending, &edit);
+        // #619: cap, join, alignment and dashes reach the connected path, so
+        // it stays one stroke; This curve keeps them on the selection.
+        let mut one_style = false;
+        if reaches {
+            let alone = &mut self.view.path_alone;
+            ui.horizontal(|ui| {
+                ui.label("Cap, join, align and dashes apply to:");
+                for (v, label, hint) in [
+                    (
+                        false,
+                        "Whole path",
+                        "Every curve connected to the selection, so the path stays one even stroke",
+                    ),
+                    (
+                        true,
+                        "This curve",
+                        "Only the selected curves: where they meet the rest, the strokes overlap",
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(*alone == v, label)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        *alone = v;
+                    }
+                }
+            });
+        }
+        if split {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("This path mixes caps, joins or dashes, so it darkens where they meet.");
+                one_style = ui
+                    .small_button("Use one style for this path")
+                    .on_hover_text("Give the whole path this curve's cap, join, align and dashes")
+                    .clicked();
+            });
+        }
         if machine {
             ui.weak("Cut, Score, Engrave and Drag-knife layers export in the machine profile's colour and hairline.");
         }
@@ -275,6 +356,9 @@ impl AppState {
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if show {
             self.set_stroke_preview(true);
+        }
+        if one_style {
+            self.one_style_for_path(&ids);
         }
         if let Some(ask) = ask {
             self.brush_ask(&ids, ask);
@@ -333,8 +417,48 @@ impl AppState {
     /// step). A profile that isn't **This curve** reaches the whole chain of
     /// every selected curve (#527), so a connected outline is one stroke.
     pub(crate) fn apply_style_patch(&mut self, ids: &[EntityId], patch: StylePatch) {
-        let entities = profile_targets(self.doc.sketcher.document(), ids, &patch);
+        let entities = profile_targets(
+            self.doc.sketcher.document(),
+            ids,
+            &patch,
+            self.view.path_alone,
+        );
         self.apply_reporting(&Command::SetStyle { entities, patch });
+    }
+
+    /// **Use one style for this path** (#619): every curve of the selected
+    /// curves' paths takes the first one's cap, join, alignment and dashes,
+    /// so the path is one stroke again. One undo step.
+    pub(crate) fn one_style_for_path(&mut self, ids: &[EntityId]) {
+        let doc = self.doc.sketcher.document();
+        let Some(line) = ids
+            .first()
+            .and_then(|id| doc.entity(*id))
+            .map(|e| doc.drawn_style(e).line)
+        else {
+            return;
+        };
+        let mut entities: Vec<EntityId> = Vec::new();
+        for id in ids {
+            for m in doc.path_of(*id) {
+                if !entities.contains(&m) {
+                    entities.push(m);
+                }
+            }
+        }
+        if entities.is_empty() {
+            return;
+        }
+        self.apply_reporting(&Command::SetStyle {
+            entities,
+            patch: StylePatch {
+                cap: Some(line.cap),
+                join: Some(line.join),
+                align: Some(line.align),
+                dash: Some(line.dash),
+                ..StylePatch::default()
+            },
+        });
     }
 
     /// Selected regions (#370, #451, design §2.1): their own Fill and
@@ -1739,5 +1863,119 @@ mod tests {
             let at = egui::pos2(i as f32 * 10.0, 12.0);
             assert!(run(&brushed, Some(at), &ctx).profile.is_none());
         }
+    }
+
+    fn cap_of(c: &AppState, id: EntityId) -> Cap {
+        c.document()
+            .entity(id)
+            .map_or(Cap::Round, |e| e.style.line.cap)
+    }
+
+    fn butt() -> StylePatch {
+        StylePatch {
+            cap: Some(Cap::Butt),
+            ..StylePatch::default()
+        }
+    }
+
+    /// #619: a cap set on one side of a connected outline reaches the whole
+    /// path in one undo step, so it stays one even stroke.
+    #[test]
+    fn a_cap_on_one_side_reaches_the_whole_path() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        let before = c.document().strokes().len();
+        c.apply_style_patch(&[sides[0]], butt());
+        for id in sides {
+            assert_eq!(cap_of(&c, id), Cap::Butt);
+        }
+        assert_eq!(c.document().strokes().len(), before, "still one stroke");
+        c.undo();
+        for id in sides {
+            assert_eq!(cap_of(&c, id), Cap::Round, "one undo step");
+        }
+    }
+
+    /// #619: This curve keeps the edit on the selected side.
+    #[test]
+    fn this_curve_keeps_a_cap_on_one_side() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        c.view.path_alone = true;
+        c.apply_style_patch(&[sides[0]], butt());
+        assert_eq!(cap_of(&c, sides[0]), Cap::Butt);
+        assert_eq!(cap_of(&c, sides[1]), Cap::Round);
+    }
+
+    /// #619: a path already split by style becomes one stroke with Use one
+    /// style for this path, in one undo step.
+    #[test]
+    fn one_style_for_a_split_path() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        let one = c.document().strokes().len();
+        c.view.path_alone = true;
+        c.apply_style_patch(&[sides[2]], butt());
+        assert!(c.document().strokes().len() > one, "split");
+        c.one_style_for_path(&[sides[0]]);
+        assert_eq!(c.document().strokes().len(), one);
+        for id in sides {
+            assert_eq!(cap_of(&c, id), Cap::Round, "the selected side's style");
+        }
+        c.undo();
+        assert_eq!(cap_of(&c, sides[2]), Cap::Butt, "one undo step");
+    }
+
+    /// #619: the Inspector offers Use one style for this path on a split
+    /// path, and the button makes it one stroke.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_inspector_button_makes_a_split_path_one_style() {
+        use egui::{Event, PointerButton, RawInput, pos2, vec2};
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        c.view.path_alone = true;
+        c.apply_style_patch(&[sides[2]], butt());
+        c.select_entities(&[sides[0]]);
+        let mut settings = crate::settings::Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<Event>| {
+            t += 0.05;
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(400.0, 2400.0),
+                )),
+                time: Some(t),
+                events,
+                ..RawInput::default()
+            };
+            ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+        };
+        let _ = frame(&mut c, Vec::new());
+        let out = frame(&mut c, Vec::new());
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let at = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label()
+                    .is_some_and(|l| l == "Use one style for this path")
+            })
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32))
+            .unwrap();
+        let btn = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(&mut c, vec![Event::PointerMoved(at)]);
+        let _ = frame(&mut c, vec![btn(true)]);
+        let _ = frame(&mut c, vec![btn(false)]);
+        assert_eq!(cap_of(&c, sides[2]), Cap::Round);
     }
 }

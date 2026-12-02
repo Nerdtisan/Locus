@@ -179,6 +179,33 @@ impl Document {
             .find(|v: &Vec<EntityId>| v.contains(&id))
             .unwrap_or_default()
     }
+
+    /// The connected path `id` looks part of (#619): the curves of its
+    /// layer, colour and opacity that run on into it, whatever their cap,
+    /// join, alignment, dashes or profile. Empty when `id` doesn't stroke.
+    #[must_use]
+    pub fn path_of(&self, id: EntityId) -> Vec<EntityId> {
+        let Some(own) = self.entity(id).map(|e| (e.layer, self.drawn_style(e))) else {
+            return Vec::new();
+        };
+        let same = |e: &Entity| {
+            let s = self.drawn_style(e);
+            e.layer == own.0 && s.stroke == own.1.stroke && s.opacity == own.1.opacity
+        };
+        let mut ids = Vec::new();
+        let mut e = Vec::new();
+        for (i, ent) in self.entities().iter() {
+            if let Some(ends) = ends(self, i, ent).filter(|_| same(ent)) {
+                ids.push(i);
+                e.push(ends);
+            }
+        }
+        walk(&e, |_, _| true)
+            .into_iter()
+            .map(|w| w.items.iter().map(|&(i, _)| ids[i]).collect())
+            .find(|v: &Vec<EntityId>| v.contains(&id))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -270,5 +297,75 @@ mod tests {
         assert_eq!(ed.document().profile_chain(ids[0]).len(), 2);
         let (ed, _) = star(&[tapered(false), tapered(false)]);
         assert_eq!(sizes(&ed), [2]);
+    }
+
+    /// #619: two sides of one outline with different caps are two strokes,
+    /// but one path.
+    #[test]
+    fn a_path_runs_across_style_changes_but_not_colours() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let p: Vec<EntityId> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (20.0, 10.0)]
+            .into_iter()
+            .map(|(x, y)| {
+                add(Geom::Point {
+                    pos: Vec2::new(x, y),
+                })
+            })
+            .collect();
+        let l: Vec<EntityId> = (0..3)
+            .map(|i| {
+                add(Geom::Line {
+                    start: p[i],
+                    end: p[i + 1],
+                })
+            })
+            .collect();
+        let set = |ed: &mut Editor, id, patch| {
+            ed.apply(&Command::SetStyle {
+                entities: vec![id],
+                patch,
+            })
+            .unwrap();
+        };
+        set(
+            &mut ed,
+            l[1],
+            crate::style::StylePatch {
+                cap: Some(locus_stroke::Cap::Butt),
+                ..Default::default()
+            },
+        );
+        let doc = ed.document();
+        assert_eq!(
+            doc.strokes().len(),
+            3,
+            "the butt side is a stroke of its own"
+        );
+        let mut path = doc.path_of(l[0]);
+        path.sort();
+        assert_eq!(path, l, "one path");
+        set(
+            &mut ed,
+            l[2],
+            crate::style::StylePatch {
+                stroke: Some(crate::style::Stroke::Colour([255, 0, 0])),
+                ..Default::default()
+            },
+        );
+        let mut path = ed.document().path_of(l[1]);
+        path.sort();
+        assert_eq!(path, l[..2], "another colour is another path");
+        assert!(ed.document().path_of(p[0]).is_empty(), "a point");
     }
 }
