@@ -248,4 +248,48 @@ mod tests {
             assert_eq!(q.model.layers[0].paths.len(), 1);
         }
     }
+
+    /// #636: ordering reverses a plain line to save travel, but a line whose
+    /// stroke depends on its direction (here dashes) keeps it, so the file
+    /// draws what the canvas shows.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_styled_path_keeps_its_direction() {
+        use locus_doc::{Command, Editor, Geom, Style};
+        use locus_geom::Vec2;
+        for dashed in [false, true] {
+            let mut ed = Editor::new(Document::new());
+            let l = Document::default_layer();
+            let pt = |ed: &mut Editor, x: f64| {
+                ed.apply(&Command::AddEntity {
+                    layer: l,
+                    construction: false,
+                    style: Style::default(),
+                    geom: Geom::Point {
+                        pos: Vec2::new(x, 0.0),
+                    },
+                })
+                .unwrap()
+                .entities[0]
+            };
+            // It ends nearer the pen's start (the origin) than it starts.
+            let (a, b) = (pt(&mut ed, -10.0), pt(&mut ed, 1.0));
+            let mut style = Style::default();
+            if dashed {
+                style.line.dash =
+                    Some(locus_stroke::Dash::new(&[1.0, 0.5], 0.0, Default::default()).unwrap());
+            }
+            ed.apply(&Command::AddEntity {
+                layer: l,
+                construction: false,
+                style,
+                geom: Geom::Line { start: a, end: b },
+            })
+            .unwrap();
+            let m = prepare_for(ed.document(), false, None).model;
+            let start = m.layers[0].paths[0].start();
+            let want = if dashed { -10.0 } else { 1.0 };
+            assert!((start.x - want).abs() < 1e-9, "dashed {dashed}: {start:?}");
+        }
+    }
 }
