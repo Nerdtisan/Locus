@@ -33,6 +33,9 @@ pub enum IssueKind {
     /// A wide stroke's plotter fill has too many lines: plotted as its
     /// outline only (#578).
     PlotFill,
+    /// A gradient asks for hatch but is too dense to make (#620): written
+    /// without its lines.
+    GradientHatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]

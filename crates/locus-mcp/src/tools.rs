@@ -647,6 +647,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::Degenerate => "degenerate",
         K::OutsideBed => "outside_bed",
         K::PlotFill => "plot_fill",
+        K::GradientHatch => "gradient_hatch",
     }
 }
 

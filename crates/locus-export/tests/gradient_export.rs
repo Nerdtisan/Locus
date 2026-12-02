@@ -15,9 +15,14 @@ use locus_geom::Vec2;
 
 /// A 40 × 20 mm rectangle on the default (Draw) layer, filled with `g`.
 fn doc(g: Gradient) -> Document {
+    sized_doc(g, 40.0, 20.0)
+}
+
+/// A `w` × `h` mm rectangle on the default (Draw) layer, filled with `g`.
+fn sized_doc(g: Gradient, w: f64, h: f64) -> Document {
     let mut ed = Editor::new(Document::new());
     let l = Document::default_layer();
-    let p: Vec<_> = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]
+    let p: Vec<_> = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
         .iter()
         .map(|(x, y)| {
             ed.apply(&Command::AddEntity {
@@ -356,6 +361,65 @@ mod hatch {
         };
         let d = with_operation(g, Operation::Draw);
         assert!(xs(&prepare_for(&d, false, Some(&plotter())).model).is_empty());
+    }
+
+    /// #620: the owner's 600 x 600 mm square at 0.3 mm has its lines in
+    /// every view of the export; past the limit the report says so, with
+    /// a spacing that fits, and the gradient stays a fill.
+    #[test]
+    fn large_squares_have_their_lines_or_say_why_not() {
+        use locus_export::IssueKind;
+        let sized = |g: Gradient, side: f64| {
+            let mut ed = Editor::new(sized_doc(g, side, side));
+            ed.apply(&Command::SetLayerProps {
+                id: Document::default_layer(),
+                props: LayerProps {
+                    operation: Some(Operation::Draw),
+                    ..LayerProps::default()
+                },
+            })
+            .unwrap();
+            ed.into_document()
+        };
+        for side in [60.0, 400.0, 600.0, 1000.0] {
+            let mut g = hatched();
+            g.machine = GradientMachine::Hatch {
+                min_spacing: 0.3,
+                max_spacing: 2.0,
+                angle: 45.0,
+            };
+            g.hatch_always = true;
+            let d = sized(g.clone(), side);
+            let p = prepare(&d, false);
+            let lines = p.model.layers[0].paths.iter().filter(|p| !p.closed).count();
+            assert!(lines as f64 > side / 0.3 * 0.5, "{side} mm: {lines} lines");
+            assert!(
+                p.report
+                    .issues
+                    .iter()
+                    .all(|i| i.kind != IssueKind::GradientHatch)
+            );
+            // DXF, and a plotter, agree.
+            let plot = prepare_for(&d, false, Some(&plotter())).model;
+            assert_eq!(xs(&plot).len(), xs(&p.model).len(), "{side} mm");
+        }
+        let mut g = hatched();
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.001,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        g.hatch_always = true;
+        let p = prepare(&sized(g, 600.0), false);
+        let issue = p
+            .report
+            .issues
+            .iter()
+            .find(|i| i.kind == IssueKind::GradientHatch)
+            .expect("said");
+        assert!(issue.message.contains("too dense"), "{}", issue.message);
+        assert_eq!(issue.entities.len(), 4, "the rectangle's sides");
+        assert_eq!(p.model.fills.len(), 1, "kept as a gradient");
     }
 }
 

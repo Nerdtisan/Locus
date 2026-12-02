@@ -291,6 +291,22 @@ pub(crate) fn empty_layer_notes(doc: &Document, model: &ExportModel) -> Vec<Stri
         .collect()
 }
 
+/// Gradients too dense to hatch say so (#620): the preview has none of
+/// their lines, and the export report names them too.
+pub(crate) fn too_dense_notes(doc: &Document, model: &ExportModel) -> Vec<String> {
+    model
+        .too_dense
+        .iter()
+        .map(|(layer, _, e)| {
+            let name = doc.layer(*layer).map_or("A layer", |l| l.name.as_str());
+            format!(
+                "{name}: a gradient is too dense to hatch ({} lines), so it has no lines. Set its Dark spacing to {:.2} mm or more.",
+                e.lines, e.fits
+            )
+        })
+        .collect()
+}
+
 fn is_machine(op: &Operation) -> bool {
     matches!(
         op,
@@ -411,6 +427,7 @@ impl AppState {
             self.view
                 .machine_notes
                 .extend(empty_layer_notes(doc, &model));
+            self.view.machine_notes.extend(too_dense_notes(doc, &model));
         } else {
             self.view.machine = Vec::new();
             self.view.machine_notes = Vec::new();

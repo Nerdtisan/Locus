@@ -602,6 +602,10 @@ pub struct ExportModel {
     /// (#291) sets it to the whole design's bounds, so every layer's file has
     /// the same origin and canvas and the files line up when re-imported.
     pub frame: Option<Aabb>,
+    /// Gradients that ask for hatch but are too dense to make (#620): each
+    /// region's layer, outline entities and the limit's numbers. Export
+    /// reports them; nothing is dropped silently.
+    pub too_dense: Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
 }
 
 impl ExportModel {
@@ -691,6 +695,12 @@ impl ExportModel {
             layers,
             fills,
             frame: None,
+            too_dense: self
+                .too_dense
+                .iter()
+                .filter(|t| t.1.iter().any(|e| keep.contains(e)))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -983,10 +993,12 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             (!l.paths.is_empty() || !l.degenerate.is_empty()).then_some(l)
         })
         .collect();
-    let fills = collect_fills(doc, &mut layers, drawn);
+    let mut too_dense = Vec::new();
+    let fills = collect_fills(doc, &mut layers, drawn, &mut too_dense);
     ExportModel {
         layers,
         fills,
+        too_dense,
         ..Default::default()
     }
 }
@@ -1360,6 +1372,7 @@ fn collect_fills(
     doc: &Document,
     layers: &mut [ExportLayer],
     drawn: Option<&Drawn<'_>>,
+    too_dense: &mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
 ) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
         matches!(l.operation, Operation::Engrave(_))
@@ -1422,12 +1435,20 @@ fn collect_fills(
                 })
                 .and_then(|g| {
                     let f = locus_doc::gradient::region_frame(r, g)?;
-                    Some(crate::gradient_hatch::hatch(
-                        area.clone(),
-                        g,
-                        &f,
-                        fill.opacity,
-                    ))
+                    let h = crate::gradient_hatch::hatch(area.clone(), g, &f, fill.opacity);
+                    if let Err(e) = h {
+                        let mut ents: Vec<EntityId> = r
+                            .outer
+                            .edges
+                            .iter()
+                            .map(|e| EntityId::new(e.source))
+                            .collect();
+                        ents.dedup();
+                        too_dense.push((layer, ents, e));
+                    }
+                    // Too dense: no lines, and an Engrave layer leaves the
+                    // region out, as reported (#620).
+                    Some(h.unwrap_or_default())
                 });
             if matches!(l.operation, Operation::Engrave(_)) {
                 if let Some(hatch) = hatch {
