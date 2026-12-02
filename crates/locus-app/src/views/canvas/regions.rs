@@ -413,6 +413,7 @@ impl AppState {
                     op,
                     targets,
                     tools: Vec::new(),
+                    result: None,
                 },
             );
             return;
@@ -447,6 +448,11 @@ impl AppState {
                 op: c.op,
                 targets: c.targets.clone(),
                 tools: c.tools.iter().cloned().collect(),
+                // An edit keeps the recipe's result as it is (#602).
+                result: c
+                    .editing
+                    .and_then(|id| self.doc.sketcher.document().boolean(id))
+                    .and_then(|b| b.result.clone()),
             },
         ))
     }
@@ -468,6 +474,7 @@ impl AppState {
                 op: b.op,
                 targets: b.tools,
                 tools: b.targets,
+                result: b.result,
             };
             self.apply_boolean(Some(id), boolean);
         }
@@ -1457,6 +1464,7 @@ mod tests {
                 op: BoolOp::Subtract,
                 targets: vec![inner.clone()],
                 tools: vec![inner.clone(), by_area(false, &c)],
+                result: None,
             },
         );
         let id = *c.document().booleans().keys().next().unwrap();
@@ -1480,6 +1488,7 @@ mod tests {
                 op: BoolOp::Intersect,
                 targets: vec![inner],
                 tools: vec![by_area(false, &c)],
+                result: None,
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));

@@ -59,6 +59,7 @@ fn a_boolean_does_not_change_the_export_today() {
                 op,
                 targets: regions[..1].to_vec(),
                 tools: regions[1..].to_vec(),
+                result: None,
             },
         })
         .unwrap();

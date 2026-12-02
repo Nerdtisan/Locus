@@ -138,6 +138,9 @@ pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
     cache.layers = layers;
     crate::text_regions::add(doc, &mut cache.texts, &mut out);
     out.sort_by(|a, b| a.key.cmp(&b.key));
+    // Booleans' results are regions too (#602), so fills, export and every
+    // other reader of regions see them without asking.
+    crate::boolean::add_results(doc, &mut out);
     out
 }
 
@@ -168,15 +171,42 @@ pub(crate) fn regions_across_layers(doc: &Document) -> Vec<Region> {
     locus_region::detect(&region_curves(doc))
 }
 
-/// The layer a region belongs to: the one its key names (a piece cut by
-/// another layer, #459), else that of its outline's curves.
+/// The layer a region belongs to: a boolean's result's is its first
+/// target's (#602); else the one its key names (a piece cut by another
+/// layer, #459), else that of its outline's curves.
 #[must_use]
 pub fn layer_of(doc: &Document, r: &Region) -> Option<crate::LayerId> {
+    if crate::boolean::result_of(doc, &r.key).is_some() {
+        return key_layer(doc, &r.key);
+    }
     if let Some(l) = crate::layer_links::tagged_layer(doc, &r.key) {
         return Some(l);
     }
     let e = r.outer.edges.first()?;
     doc.entity(crate::EntityId::new(e.source)).map(|e| e.layer)
+}
+
+/// The layer of the region `key` names, from the key alone: a result's is
+/// its boolean's first target's (#602), followed through chains of results.
+#[must_use]
+pub fn key_layer(doc: &Document, key: &locus_region::RegionKey) -> Option<crate::LayerId> {
+    let mut key = key;
+    // Each step goes to another boolean; cycles are refused, this only
+    // bounds the work on a hostile document.
+    for _ in 0..=doc.booleans().len() {
+        let Some(b) = crate::boolean::result_of(doc, key).and_then(|id| doc.boolean(id)) else {
+            if let Some(l) = crate::layer_links::tagged_layer(doc, key) {
+                return Some(l);
+            }
+            return key
+                .bounds
+                .iter()
+                .find_map(|b| doc.entity(crate::EntityId::new(*b)))
+                .map(|e| e.layer);
+        };
+        key = b.targets.first()?;
+    }
+    None
 }
 
 /// The order fills are painted in: by layer, bottom first, and within a

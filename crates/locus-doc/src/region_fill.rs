@@ -103,8 +103,11 @@ pub fn interior_point(r: &locus_region::Region) -> Option<locus_geom::Vec2> {
 /// the key either. A pattern's suppressed or inactive copies come back under
 /// their own ids, so those stay.
 pub(crate) fn orphans(doc: &Document) -> Vec<RegionKey> {
+    // A boolean's result regions (#602) are keyed by the boolean.
     let here = |b: u64| {
-        doc.entity(EntityId::new(b)).is_some() || doc.layer(crate::LayerId::new(b)).is_some()
+        doc.entity(EntityId::new(b)).is_some()
+            || doc.layer(crate::LayerId::new(b)).is_some()
+            || doc.boolean(crate::BooleanId::new(b)).is_some()
     };
     let gone: Vec<&RegionKey> = doc
         .region_fills

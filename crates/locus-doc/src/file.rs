@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 42;
+pub const CURRENT_VERSION: u32 = 43;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2178,8 +2178,68 @@ impl From<FileV41> for FileV42 {
     }
 }
 
-/// The newest on-disk shape. When adding v43, point this at `FileV43`.
-type Latest = FileV42;
+/// v43: a boolean's result as a real shape (#602): `Boolean.result`, and
+/// region fills keyed by a boolean. The shape is v42's; older files load
+/// with no result, so nothing they paint or export changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV43 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+}
+
+impl From<FileV42> for FileV43 {
+    fn from(f: FileV42) -> Self {
+        FileV43 {
+            format_version: 43,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+        }
+    }
+}
+
+/// The newest on-disk shape. When adding v44, point this at `FileV44`.
+type Latest = FileV43;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -2267,9 +2327,11 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
     let latest: Latest = if header.format_version == CURRENT_VERSION {
-        parse::<FileV42>(text)?
+        parse::<FileV43>(text)?
+    } else if header.format_version == 42 {
+        FileV43::from(parse::<FileV42>(text)?)
     } else {
-        FileV42::from(if header.format_version == 41 {
+        FileV43::from(FileV42::from(if header.format_version == 41 {
             parse::<FileV41>(text)?
         } else {
             FileV41::from(if header.format_version == 40 {
@@ -2426,7 +2488,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
                     )))))
                 })
             })
-        })
+        }))
     };
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
@@ -2600,6 +2662,7 @@ pub(crate) fn validate(doc: &Document) -> Result<(), FileError> {
     for b in doc.booleans.values() {
         b.validate()?;
     }
+    crate::boolean::check_all(doc)?;
     crate::recipe::validate_all(doc)?;
     if doc.images.len() > crate::image::MAX_IMAGES {
         return Err(FileError::Invalid("too many images".to_owned()));
@@ -2877,6 +2940,7 @@ mod tests {
                 op: BoolOp::Subtract,
                 targets: vec![by_area(true), by_area(false)],
                 tools: vec![by_area(false)],
+                result: None,
             },
         );
         doc
@@ -4579,24 +4643,87 @@ mod tests {
     }
 
     #[test]
-    fn v42_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v42_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v42/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 42"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v42());
+        // A boolean from before v43 stays an overlay (#602).
+        assert!(doc.booleans().values().all(|b| b.result.is_none()));
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("result:"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v43() -> Document {
+        // `sample_v42()` with its boolean's result turned on (#602), an
+        // outline style, and a fill on the result.
+        let mut ed = Editor::new(sample_v42());
+        let id = *ed.document().booleans().keys().next().unwrap();
+        ed.apply(&Command::SetBooleanResult {
+            id,
+            result: Some(crate::boolean::BooleanResult {
+                style: crate::style::Style {
+                    width: 0.4,
+                    ..Default::default()
+                },
+                keep_sources: false,
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![locus_region::RegionKey {
+                bounds: vec![id.get()],
+                index: 0,
+            }],
+            fill: Some(crate::region_fill::RegionFill::colour([200, 30, 30])),
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v43_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v43/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v42()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v43()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 42"));
-        assert!(text.contains("Scatter("));
-        assert_eq!(load(&text).unwrap(), sample_v42());
+        assert!(text.contains("format_version: 43"));
+        assert!(text.contains("result: Some("));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v43());
+        // The result's fill survives loading (not an orphan).
+        assert_eq!(doc.region_fills.len(), sample_v43().region_fills.len());
         assert_eq!(
-            save(&sample_v42()).unwrap(),
+            save(&sample_v43()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );
+    }
+
+    /// A boolean that uses its own result, here or through another, is
+    /// refused on loading (#602).
+    #[test]
+    fn a_boolean_chain_with_a_cycle_is_refused() {
+        let mut doc = sample_v43();
+        let id = *doc.booleans.keys().next().unwrap();
+        let own = locus_region::RegionKey {
+            bounds: vec![id.get()],
+            index: 0,
+        };
+        doc.booleans.get_mut(&id).unwrap().tools.push(own);
+        let text = save(&doc).unwrap();
+        assert!(matches!(load(&text), Err(FileError::Invalid(_))));
     }
 
     /// Links and opacities in a file are untrusted.

@@ -92,6 +92,7 @@ fn subtract_follows_source_edits_and_keeps_arcs() {
                 op: BoolOp::Subtract,
                 targets,
                 tools,
+                result: None,
             },
         })
         .unwrap()
@@ -146,6 +147,7 @@ fn add_edit_remove_and_undo() {
         op: BoolOp::Union,
         targets: all.clone(),
         tools: vec![],
+        result: None,
     };
     let id = s
         .apply(&Command::AddBoolean {
@@ -161,6 +163,7 @@ fn add_edit_remove_and_undo() {
         op: BoolOp::Intersect,
         targets: all[..1].to_vec(),
         tools: all.clone(),
+        result: None,
     };
     s.apply(&Command::EditBoolean {
         id,
@@ -183,6 +186,7 @@ fn add_edit_remove_and_undo() {
             op: BoolOp::Subtract,
             targets: all,
             tools: vec![],
+            result: None,
         },
     };
     assert!(s.apply(&bad).is_err());
@@ -200,6 +204,7 @@ fn recipes_round_trip_through_the_file() {
             op: BoolOp::Union,
             targets: all,
             tools: vec![],
+            result: None,
         },
     })
     .unwrap();
@@ -208,4 +213,228 @@ fn recipes_round_trip_through_the_file() {
     assert_eq!(loaded.document(), s.document());
     assert_eq!(loaded.boolean_results(), s.boolean_results());
     assert_eq!(locus_doc::file::save(loaded.document()).unwrap(), text);
+}
+
+// --- #602: the result as a real shape --------------------------------------
+
+fn on(keep_sources: bool) -> Option<locus_doc::boolean::BooleanResult> {
+    Some(locus_doc::boolean::BooleanResult {
+        style: Default::default(),
+        keep_sources,
+    })
+}
+
+/// The plate less the circle, with its result on. Returns (boolean, circle).
+fn plate_less_circle(s: &mut Sketcher, tools: &[(f64, f64)]) -> (locus_doc::BooleanId, EntityId) {
+    let (circle, _) = plate_and_circle(s);
+    let targets = keys_at(s, &[(10.0, 10.0), (38.0, 18.0)]);
+    let tools = keys_at(s, tools);
+    let id = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Subtract,
+                targets,
+                tools,
+                result: on(false),
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    (id, circle)
+}
+
+fn result_keys(s: &Sketcher, id: locus_doc::BooleanId) -> Vec<RegionKey> {
+    s.regions()
+        .iter()
+        .filter(|r| r.key.bounds == [id.get()])
+        .map(|r| r.key.clone())
+        .collect()
+}
+
+#[test]
+fn a_result_is_a_region_on_its_first_targets_layer() {
+    let mut s = Sketcher::new(Document::new());
+    let (id, _) = plate_less_circle(&mut s, &[(38.0, 18.0), (42.0, 22.0)]);
+    assert_eq!(s.regions().len(), 4);
+    let r = s
+        .regions()
+        .iter()
+        .find(|r| r.key.bounds == [id.get()])
+        .unwrap();
+    assert_eq!(r.key.index, 0);
+    assert!((r.area() - (800.0 - 25.0 * PI / 4.0)).abs() < 1e-9);
+    assert_eq!(
+        locus_doc::regions::layer_of(s.document(), r),
+        Some(Document::default_layer())
+    );
+    // Plain `regions(doc)` (what export uses) sees it too.
+    assert_eq!(locus_doc::regions::regions(s.document()), s.regions());
+    // The overlay result is unchanged.
+    assert!(result(&s).is_ok());
+    // A result is not a letter, whatever its edges came from.
+    assert!(!locus_doc::text_regions::is_text(s.document(), r));
+}
+
+#[test]
+fn a_results_fill_is_an_ordinary_region_fill() {
+    let mut s = Sketcher::new(Document::new());
+    let (id, _) = plate_less_circle(&mut s, &[(38.0, 18.0), (42.0, 22.0)]);
+    let fill = locus_doc::region_fill::RegionFill::colour([10, 20, 30]);
+    s.apply(&Command::SetRegionFill {
+        regions: result_keys(&s, id),
+        fill: Some(fill.clone()),
+    })
+    .unwrap();
+    let i = s
+        .regions()
+        .iter()
+        .position(|r| r.key.bounds == [id.get()])
+        .unwrap();
+    assert_eq!(s.region_fills()[i], Some(fill));
+    // Saved and loaded, the fill is kept (not an orphan).
+    let text = locus_doc::file::save(s.document()).unwrap();
+    let loaded = locus_doc::file::load(&text).unwrap();
+    assert_eq!(&loaded, s.document());
+    // Removing the boolean orphans it; loading drops it.
+    s.apply(&Command::RemoveBoolean { id }).unwrap();
+    let text = locus_doc::file::save(s.document()).unwrap();
+    assert!(
+        locus_doc::file::load(&text)
+            .unwrap()
+            .region_fills()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_sources_are_replaced_unless_kept() {
+    let mut s = Sketcher::new(Document::new());
+    let (id, circle) = plate_less_circle(&mut s, &[(38.0, 18.0), (42.0, 22.0)]);
+    let rep = locus_doc::boolean::replaced(s.document(), s.regions());
+    // Every source region, and every curve (each bounds only sources).
+    assert_eq!(rep.regions.len(), 3);
+    assert_eq!(rep.curves.len(), 5);
+    assert!(rep.curves.contains(&circle));
+    assert!(rep.regions.iter().all(|k| k.bounds != [id.get()]));
+
+    s.apply(&Command::SetBooleanResult {
+        id,
+        result: on(true),
+    })
+    .unwrap();
+    assert!(locus_doc::boolean::replaced(s.document(), s.regions()).is_empty());
+    // Back to an overlay: nothing replaced, no result region.
+    s.apply(&Command::SetBooleanResult { id, result: None })
+        .unwrap();
+    assert!(locus_doc::boolean::replaced(s.document(), s.regions()).is_empty());
+    assert!(result_keys(&s, id).is_empty());
+    // Each is one undo step.
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(locus_doc::boolean::replaced(s.document(), s.regions()), rep);
+}
+
+/// A curve that also bounds a region the boolean does not use is drawn
+/// whole (owner, 2026-12-02).
+#[test]
+fn a_curve_bounding_another_region_is_kept() {
+    let mut s = Sketcher::new(Document::new());
+    // Tool: only the lens, so the circle's outer part stays.
+    let (_, circle) = plate_less_circle(&mut s, &[(38.0, 18.0)]);
+    let rep = locus_doc::boolean::replaced(s.document(), s.regions());
+    assert_eq!(rep.regions.len(), 2);
+    assert!(!rep.curves.contains(&circle));
+    // The left and bottom lines bound only replaced regions.
+    assert_eq!(rep.curves.len(), 2);
+}
+
+/// If a source goes, nothing is replaced and there is no result region:
+/// a failed boolean never drops geometry.
+#[test]
+fn a_failed_boolean_replaces_nothing() {
+    let mut s = Sketcher::new(Document::new());
+    let (id, circle) = plate_less_circle(&mut s, &[(38.0, 18.0), (42.0, 22.0)]);
+    s.apply(&Command::DeleteEntity { id: circle }).unwrap();
+    assert!(result_keys(&s, id).is_empty());
+    assert!(locus_doc::boolean::replaced(s.document(), s.regions()).is_empty());
+}
+
+/// A boolean may use another's result (#602); it is evaluated after it, and
+/// a cycle is refused.
+#[test]
+fn chains_evaluate_in_order_and_cycles_are_refused() {
+    let mut s = Sketcher::new(Document::new());
+    let (first, _) = plate_less_circle(&mut s, &[(38.0, 18.0), (42.0, 22.0)]);
+    let mut keys = result_keys(&s, first);
+    keys.extend(keys_at(&s, &[(42.0, 22.0)]));
+    let second = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Union,
+                targets: keys,
+                tools: vec![],
+                result: on(false),
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    let r = s
+        .regions()
+        .iter()
+        .find(|r| r.key.bounds == [second.get()])
+        .unwrap();
+    // The plate less the lens, and the circle's outer three quarters, which
+    // touch at two points only: two outer loops, or one pinched loop.
+    let got: f64 = s
+        .regions()
+        .iter()
+        .filter(|r| r.key.bounds == [second.get()])
+        .map(locus_region::Region::area)
+        .sum();
+    let want = 800.0 - 25.0 * PI / 4.0 + 75.0 * PI / 4.0;
+    assert!((got - want).abs() < 1e-9, "{got}");
+    // Its layer follows the chain to the plate's.
+    assert_eq!(
+        locus_doc::regions::layer_of(s.document(), r),
+        Some(Document::default_layer())
+    );
+    // The first result is now a replaced source of the second.
+    let rep = locus_doc::boolean::replaced(s.document(), s.regions());
+    assert!(rep.regions.contains(&result_keys(&s, first)[0]));
+
+    // The first using the second's result: a cycle, refused.
+    let mut b = s.document().boolean(first).unwrap().clone();
+    b.tools.extend(result_keys(&s, second));
+    let edit = Command::EditBoolean {
+        id: first,
+        boolean: b,
+    };
+    assert!(s.apply(&edit).is_err());
+    // Using its own result is refused too.
+    let mut b = s.document().boolean(second).unwrap().clone();
+    b.targets.extend(result_keys(&s, second));
+    let edit = Command::EditBoolean {
+        id: second,
+        boolean: b,
+    };
+    assert!(s.apply(&edit).is_err());
+}
+
+/// A result's outline style is checked like an object's.
+#[test]
+fn a_results_style_is_checked() {
+    let mut s = Sketcher::new(Document::new());
+    let (id, _) = plate_less_circle(&mut s, &[(38.0, 18.0)]);
+    let bad = locus_doc::boolean::BooleanResult {
+        style: locus_doc::style::Style {
+            width: -1.0,
+            ..Default::default()
+        },
+        keep_sources: false,
+    };
+    let set = Command::SetBooleanResult {
+        id,
+        result: Some(bad),
+    };
+    assert!(s.apply(&set).is_err());
 }
