@@ -13,7 +13,7 @@ use crate::actions::Shell;
 use crate::settings::Settings;
 use crate::state::AppState;
 use egui::{RichText, ScrollArea, TextEdit, Ui};
-use locus_doc::brush_art::{ArtDir, artwork};
+use locus_doc::brush_art::{ArtDir, artwork, has_line_style};
 use locus_doc::{
     ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit, Span,
 };
@@ -48,7 +48,7 @@ pub struct BrushesView {
     /// The brush being made from the selection.
     draft: Option<Draft>,
     /// How a tile set from the selection is read (#433).
-    tile: (ArtDir, bool),
+    tile: Reading,
     /// The kind of the last brush made from the selection (#616).
     kind: Option<Type>,
     /// A library brush was clicked while the document has only an edited
@@ -125,9 +125,32 @@ fn main_art(kind: &mut BrushKind) -> Option<&mut Artwork> {
     }
 }
 
-/// Which way runs along the path, and whether closed shapes are filled; did
+/// How selected shapes are read as artwork (#433, #618).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reading {
+    /// Which way on the page runs along the path.
+    dir: ArtDir,
+    /// Closed shapes become solid.
+    fill_closed: bool,
+    /// Dashes, extra strokes, caps and the like are kept as shapes (#618).
+    keep_style: bool,
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            dir: ArtDir::Right,
+            fill_closed: false,
+            keep_style: true,
+        }
+    }
+}
+
+/// Which way runs along the path, whether closed shapes are filled and,
+/// when `styled` (the selection has a line style), whether it is kept; did
 /// it change?
-fn reading(ui: &mut Ui, dir: &mut ArtDir, fill_closed: &mut bool) -> bool {
+fn reading(ui: &mut Ui, r: &mut Reading, styled: bool) -> bool {
+    let dir = &mut r.dir;
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.weak("Along the path");
@@ -163,18 +186,24 @@ fn reading(ui: &mut Ui, dir: &mut ArtDir, fill_closed: &mut bool) -> bool {
             }
         }
     });
+    changed |= crate::theme::checkbox(ui, &mut r.fill_closed, "Fill closed shapes")
+        .on_hover_text("Closed shapes become solid; a region's own fill is always kept")
+        .changed();
+    if styled {
+        changed |= crate::theme::checkbox(ui, &mut r.keep_style, "Keep line style")
+            .on_hover_text(
+                "Dashes, extra strokes, caps, joins and width profiles stay as drawn.                  Off: each line is a plain stroke at its width",
+            )
+            .changed();
+    }
     changed
-        | crate::theme::checkbox(ui, fill_closed, "Fill closed shapes")
-            .on_hover_text("Closed shapes become solid; a region's own fill is always kept")
-            .changed()
 }
 
 /// New from selection (#431): what is asked before the brush is made.
 #[derive(Debug)]
 struct Draft {
     ids: Vec<locus_doc::EntityId>,
-    dir: ArtDir,
-    fill_closed: bool,
+    read: Reading,
     of: Type,
     brush: Result<Brush, String>,
     /// Shown in the pane; another brush picked keeps it, hidden (#616).
@@ -185,8 +214,7 @@ impl Draft {
     fn new(app: &AppState, ids: Vec<locus_doc::EntityId>, of: Type) -> Self {
         let mut d = Self {
             ids,
-            dir: ArtDir::Right,
-            fill_closed: false,
+            read: Reading::default(),
             of,
             brush: Err(String::new()),
             shown: true,
@@ -198,7 +226,8 @@ impl Draft {
     /// The artwork again, keeping the name and options.
     fn rebuild(&mut self, app: &AppState) {
         let doc = app.document();
-        self.brush = match artwork(doc, &self.ids, self.dir, self.fill_closed) {
+        let r = self.read;
+        self.brush = match artwork(doc, &self.ids, r.dir, r.fill_closed, r.keep_style) {
             Err(e) => Err(e.to_string()),
             Ok(art) => Ok(match self.brush.as_ref().ok().cloned() {
                 Some(mut b) => {
@@ -383,12 +412,12 @@ impl AppState {
 }
 
 /// The selected shapes as a tile.
-fn tile(app: &AppState, dir: ArtDir, fill_closed: bool) -> Result<Artwork, String> {
+fn tile(app: &AppState, r: Reading) -> Result<Artwork, String> {
     let ids = app.brush_sources();
     if ids.is_empty() {
         return Err("Select the shapes for the tile first".to_owned());
     }
-    artwork(app.document(), &ids, dir, fill_closed).map_err(|e| e.to_string())
+    artwork(app.document(), &ids, r.dir, r.fill_closed, r.keep_style).map_err(|e| e.to_string())
 }
 
 /// A copy's name: "Nib 1 copy".
@@ -644,11 +673,12 @@ impl BrushesView {
             d.retype(app, t);
         }
         self.kind = Some(d.of);
-        if reading(ui, &mut d.dir, &mut d.fill_closed) {
+        let styled = has_line_style(app.document(), &d.ids);
+        if reading(ui, &mut d.read, styled) {
             d.rebuild(app);
         }
-        let (dir, fill_closed) = (d.dir, d.fill_closed);
-        let make = || tile(app, dir, fill_closed);
+        let read = d.read;
+        let make = || tile(app, read);
         let mut side = None;
         match &mut d.brush {
             Err(e) => {
@@ -755,10 +785,11 @@ impl BrushesView {
                 brush.kind,
                 BrushKind::Pattern { .. } | BrushKind::Scatter { .. }
             ) {
-                reading(ui, &mut self.tile.0, &mut self.tile.1);
+                let styled = has_line_style(app.document(), &app.brush_sources());
+                reading(ui, &mut self.tile, styled);
             }
-            let (dir, fill_closed) = self.tile;
-            let make = || tile(app, dir, fill_closed);
+            let read = self.tile;
+            let make = || tile(app, read);
             let of = edited.as_ref().unwrap_or(&brush);
             if let Some(b) = brush_ui::fields(ui, of, Some(&make)) {
                 edited = Some(b);
@@ -1035,9 +1066,9 @@ mod tests {
         assert!(b.validate().is_ok());
         d.rebuild(&app);
         assert!(matches!(d.brush.unwrap().kind, BrushKind::Pattern { .. }));
-        assert!(tile(&app, ArtDir::Right, false).is_ok());
+        assert!(tile(&app, Reading::default()).is_ok());
         app.select_entities(&[]);
-        assert!(tile(&app, ArtDir::Right, false).is_err());
+        assert!(tile(&app, Reading::default()).is_err());
     }
 
     /// #432: each time a random brush is applied it gets a seed of its own.
@@ -1166,6 +1197,29 @@ mod tests {
 
         fn rect(&self, id: egui::Id) -> egui::Rect {
             self.ctx.read_response(id).unwrap().rect
+        }
+
+        /// The centre of the widget labelled `label`, as a screen reader
+        /// finds it; `None` when it isn't shown.
+        fn labelled(&mut self, app: &mut AppState, label: &str) -> Option<egui::Pos2> {
+            self.ctx.enable_accesskit();
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 2400.0),
+                )),
+                time: Some(self.time),
+                ..egui::RawInput::default()
+            };
+            let (v, settings) = (&mut self.v, &mut self.settings);
+            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            let tree = out.platform_output.accesskit_update?;
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.label().is_some_and(|l| l == label))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| egui::pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32))
         }
     }
 
@@ -1324,5 +1378,34 @@ mod tests {
             }
             assert!(!brush_ui::straight(&b).is_empty(), "{}", b.name);
         }
+    }
+
+    /// #618: a dashed line offers Keep line style, on: the brush keeps each
+    /// dash. Clicking it off gives the plain stroke back.
+    #[test]
+    fn keep_line_style_is_offered_for_a_dashed_line_and_ticked() {
+        let (mut app, l) = app_with_line();
+        let mut p = Pane::new();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        assert!(p.labelled(&mut app, "Keep line style").is_none(), "plain");
+        let dash = locus_stroke::Dash::new(&[1.0, 0.5], 0.0, Default::default()).unwrap();
+        app.apply(&Command::SetStyle {
+            entities: vec![l],
+            patch: locus_doc::StylePatch {
+                dash: Some(Some(dash)),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        let shapes = |p: &Pane| match &p.v.draft.as_ref().unwrap().brush.as_ref().unwrap().kind {
+            BrushKind::Art { art, .. } => art.shapes.len(),
+            _ => 0,
+        };
+        assert!(shapes(&p) > 3, "one shape per dash");
+        let at = p.labelled(&mut app, "Keep line style").unwrap();
+        p.click(&mut app, at);
+        assert!(!p.v.draft.as_ref().unwrap().read.keep_style);
+        assert_eq!(shapes(&p), 1, "the plain line");
     }
 }

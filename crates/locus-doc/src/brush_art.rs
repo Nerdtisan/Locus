@@ -6,11 +6,15 @@
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::error::DocError;
+use crate::expand::DEFAULT_EXPAND_TOL;
 use crate::ids::EntityId;
 use crate::style::Stroke;
 use locus_geom::{Aabb, Vec2};
 use locus_region::Seg;
-use locus_stroke::{ArtSeg, ArtShape, Artwork};
+use locus_stroke::{
+    Align, ArtSeg, ArtShape, Artwork, Cap, Chain, Join, Limits, LineStyle, OutPiece, dashes,
+    outline,
+};
 use std::collections::BTreeSet;
 
 /// Which way on the page runs along the path.
@@ -115,10 +119,107 @@ fn bbox(s: &ArtSeg) -> Aabb {
     }
 }
 
+/// Does `line` draw more than an artwork's plain stroke (round caps and
+/// joins, centred) can keep (#618)?
+fn styled(line: &LineStyle) -> bool {
+    line.cap != Cap::Round
+        || line.join != Join::Round
+        || line.align != Align::Centre
+        || line.machine_styled()
+}
+
+/// Does the selection draw a line style a brush can keep (#618)? The Keep
+/// line style tick is only offered when it does.
+#[must_use]
+pub fn has_line_style(doc: &Document, ids: &[EntityId]) -> bool {
+    let picked: BTreeSet<EntityId> = ids.iter().copied().collect();
+    doc.strokes()
+        .iter()
+        .any(|s| styled(&s.style.line) && !s.runs(&|id| picked.contains(&id)).is_empty())
+}
+
+/// `segs`' stroke in `line` as artwork shapes (#618), the way Expand draws
+/// it: a plain dash stays short strokes with a width, so a pen draws one
+/// line per dash; anything else (caps, joins, alignment, profiles, brushes,
+/// dashes with flat ends) is its filled outline. Each extra stroke keeps its
+/// own colour, or `colour`.
+fn baked(
+    segs: &[Seg],
+    closed: bool,
+    width: f64,
+    line: &LineStyle,
+    colour: Option<[u8; 3]>,
+    shapes: &mut Vec<ArtShape>,
+) -> Result<(), DocError> {
+    let limits = Limits::default();
+    let err = |e: locus_stroke::StrokeError| {
+        DocError::Invalid(format!(
+            "keep line style: {e}; untick Keep line style for plain strokes"
+        ))
+    };
+    let chain = Chain {
+        segs: segs.to_vec(),
+        closed,
+    };
+    for ls in crate::expand::coloured_strokes(&chain, width, line, &limits).map_err(err)? {
+        let colour = ls.colour.or(colour);
+        let solid = LineStyle {
+            dash: None,
+            ..ls.line.clone()
+        };
+        for c in &ls.chains {
+            if styled(&solid) {
+                let o = outline(c, ls.width, &ls.line, DEFAULT_EXPAND_TOL, &limits).map_err(err)?;
+                let loops: Vec<Vec<ArtSeg>> = o
+                    .loops
+                    .iter()
+                    .map(|l| l.iter().map(out_seg).collect())
+                    .collect();
+                if !loops.is_empty() {
+                    shapes.push(ArtShape {
+                        loops,
+                        closed: true,
+                        width: None,
+                        colour,
+                    });
+                }
+                continue;
+            }
+            let runs = match &ls.line.dash {
+                Some(d) => dashes(c, d, &limits).map_err(err)?,
+                None => vec![c.clone()],
+            };
+            for run in runs.into_iter().filter(|r| !r.segs.is_empty()) {
+                shapes.push(ArtShape {
+                    loops: vec![run.segs.iter().map(art_seg).collect()],
+                    closed: run.closed,
+                    width: Some(ls.width),
+                    colour,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn out_seg(p: &OutPiece) -> ArtSeg {
+    match p {
+        OutPiece::Seg(s) => art_seg(s),
+        OutPiece::Cubic(c) => ArtSeg::Cubic {
+            p0: c.p0,
+            c0: c.c0,
+            c1: c.c1,
+            p1: c.p1,
+        },
+    }
+}
+
 /// The artwork of `ids`: their region fills, then their strokes, each with
 /// its width and colour (a stroke coloured by its layer takes the brushed
 /// object's colour). `fill_closed` also fills closed strokes that have no
-/// fill of their own. `dir` runs along the path; the artwork's middle lies
+/// fill of their own. `keep_style` keeps each stroke's line style (dashes,
+/// extra strokes, caps, joins, alignment, width profile, brush) as shapes
+/// (#618); without it a stroke is its plain path at its width. `dir` runs along the path; the artwork's middle lies
 /// on it.
 ///
 /// # Errors
@@ -128,6 +229,7 @@ pub fn artwork(
     ids: &[EntityId],
     dir: ArtDir,
     fill_closed: bool,
+    keep_style: bool,
 ) -> Result<Artwork, DocError> {
     let picked: BTreeSet<EntityId> = ids.iter().copied().collect();
     let mut shapes: Vec<ArtShape> = Vec::new();
@@ -135,6 +237,7 @@ pub fn artwork(
     let regions = crate::regions::regions(doc);
     let fills = crate::region_fill::resolve(doc, &regions);
     let mut filled: BTreeSet<EntityId> = BTreeSet::new();
+    let mut kept = false;
     for i in crate::regions::paint_order(doc, &regions) {
         let (Some(r), Some(Some(fill))) = (regions.get(i), fills.get(i)) else {
             continue;
@@ -181,6 +284,25 @@ pub fn artwork(
                     colour,
                 });
             }
+            if keep_style && s.style.width > 0.0 && styled(&s.style.line) {
+                // Béziers as biarcs within the Expand tolerance, as Expand.
+                let plain: Vec<Seg> = run
+                    .iter()
+                    .flat_map(|(id, back)| {
+                        crate::offset::pieces_within(doc, *id, *back, DEFAULT_EXPAND_TOL * 0.5)
+                    })
+                    .collect();
+                baked(
+                    &plain,
+                    closed,
+                    s.style.width,
+                    &s.style.line,
+                    colour,
+                    &mut shapes,
+                )?;
+                kept = true;
+                continue;
+            }
             shapes.push(ArtShape {
                 loops: vec![segs],
                 closed,
@@ -221,8 +343,13 @@ pub fn artwork(
             "the artwork has no length along the path: pick another direction".to_owned(),
         ));
     }
-    art.validate()?;
-    Ok(art)
+    match art.validate() {
+        // Dashes and brushes kept as shapes can be more than a brush holds.
+        Err(e @ locus_stroke::StrokeError::Limit { .. }) if kept => Err(DocError::Invalid(
+            format!("{e}: untick Keep line style for plain strokes"),
+        )),
+        r => r.map(|()| art).map_err(Into::into),
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +358,7 @@ mod tests {
     use super::*;
     use crate::command::{Command, Editor};
     use crate::style::Style;
+    use locus_stroke::LineStyle;
 
     fn add(ed: &mut Editor, geom: Geom, style: &Style) -> EntityId {
         ed.apply(&Command::AddEntity {
@@ -271,7 +399,7 @@ mod tests {
             ..Style::default()
         };
         let ids = triangle(&mut ed, &red);
-        let a = artwork(ed.document(), &ids, ArtDir::Right, false).unwrap();
+        let a = artwork(ed.document(), &ids, ArtDir::Right, false, true).unwrap();
         assert_eq!(a.length, 6.0);
         assert_eq!(a.shapes.len(), 1);
         let s = &a.shapes[0];
@@ -281,7 +409,7 @@ mod tests {
         assert!((ys.clone().fold(f64::MAX, f64::min) + 2.0).abs() < 1e-12);
         assert!((ys.fold(f64::MIN, f64::max) - 2.0).abs() < 1e-12);
         // Up the page along the path: 4 long, and its right is now below.
-        let up = artwork(ed.document(), &ids, ArtDir::Up, true).unwrap();
+        let up = artwork(ed.document(), &ids, ArtDir::Up, true, true).unwrap();
         assert!((up.length - 4.0).abs() < 1e-12);
         assert_eq!(up.shapes.len(), 2, "filled and stroked");
         assert!(up.shapes[0].width.is_none());
@@ -296,14 +424,14 @@ mod tests {
     fn a_partial_selection_copies_only_that() {
         let mut ed = Editor::new(Document::new());
         let ids = triangle(&mut ed, &Style::default());
-        let a = artwork(ed.document(), &ids[..2], ArtDir::Right, true).unwrap();
+        let a = artwork(ed.document(), &ids[..2], ArtDir::Right, true, true).unwrap();
         assert_eq!(a.shapes.len(), 1);
         assert!(!a.shapes[0].closed);
         assert_eq!(a.shapes[0].colour, None, "by layer: the stroke's colour");
         // The vertical side alone has no length that way.
-        assert!(artwork(ed.document(), &ids[2..], ArtDir::Right, false).is_err());
-        assert!(artwork(ed.document(), &ids[2..], ArtDir::Up, false).is_ok());
-        assert!(artwork(ed.document(), &[], ArtDir::Right, false).is_err());
+        assert!(artwork(ed.document(), &ids[2..], ArtDir::Right, false, true).is_err());
+        assert!(artwork(ed.document(), &ids[2..], ArtDir::Up, false, true).is_ok());
+        assert!(artwork(ed.document(), &[], ArtDir::Right, false, true).is_err());
     }
 
     #[test]
@@ -316,12 +444,129 @@ mod tests {
             fill: Some(crate::region_fill::RegionFill::colour([0, 0, 255])),
         })
         .unwrap();
-        let a = artwork(ed.document(), &ids, ArtDir::Right, true).unwrap();
+        let a = artwork(ed.document(), &ids, ArtDir::Right, true, true).unwrap();
         assert_eq!(a.shapes.len(), 2);
         assert_eq!(a.shapes[0].colour, Some([0, 0, 255]));
         assert!(a.shapes[0].width.is_none());
         // Without the whole outline, no fill.
-        let a = artwork(ed.document(), &ids[..2], ArtDir::Right, false).unwrap();
+        let a = artwork(ed.document(), &ids[..2], ArtDir::Right, false, true).unwrap();
         assert_eq!(a.shapes.len(), 1);
+    }
+
+    fn dash() -> locus_stroke::Dash {
+        locus_stroke::Dash::new(&[1.0, 0.5], 0.0, locus_stroke::DashAlign::default()).unwrap()
+    }
+
+    fn styled(line: LineStyle) -> Style {
+        Style {
+            width: 0.4,
+            line,
+            ..Style::default()
+        }
+    }
+
+    fn filled(a: &Artwork) -> usize {
+        a.shapes.iter().filter(|s| s.width.is_none()).count()
+    }
+
+    #[test]
+    fn a_plain_dash_stays_pen_strokes() {
+        // #618: each dash is its own short stroke with the width, so a pen
+        // draws one line per dash.
+        let mut ed = Editor::new(Document::new());
+        let line = LineStyle {
+            dash: Some(dash()),
+            ..LineStyle::default()
+        };
+        let ids = triangle(&mut ed, &styled(line));
+        let a = artwork(ed.document(), &ids, ArtDir::Right, false, true).unwrap();
+        assert!(a.shapes.len() > 5, "{} shapes", a.shapes.len());
+        assert!(a.shapes.iter().all(|s| s.width == Some(0.4) && !s.closed));
+        // Unticked: today's one plain stroke.
+        let plain = artwork(ed.document(), &ids, ArtDir::Right, false, false).unwrap();
+        assert_eq!(plain.shapes.len(), 1);
+    }
+
+    #[test]
+    fn caps_joins_and_alignment_are_baked_as_outlines() {
+        for line in [
+            LineStyle {
+                join: locus_stroke::Join::Bevel,
+                ..LineStyle::default()
+            },
+            LineStyle {
+                cap: locus_stroke::Cap::Butt,
+                dash: Some(dash()),
+                ..LineStyle::default()
+            },
+            LineStyle {
+                align: locus_stroke::Align::Inside,
+                ..LineStyle::default()
+            },
+            LineStyle {
+                profile: Some(locus_stroke::ProfilePreset::Bulge.profile(0)),
+                ..LineStyle::default()
+            },
+        ] {
+            let mut ed = Editor::new(Document::new());
+            let ids = triangle(&mut ed, &styled(line.clone()));
+            let a = artwork(ed.document(), &ids, ArtDir::Right, false, true).unwrap();
+            assert!(filled(&a) > 0 && filled(&a) == a.shapes.len(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_double_line_keeps_both_strokes() {
+        let mut ed = Editor::new(Document::new());
+        let line = LineStyle {
+            extra: vec![locus_stroke::StrokeLayer {
+                // Right of travel: outside this anticlockwise triangle.
+                offset: -1.0,
+                width: 0.2,
+                colour: Some([0, 0, 255]),
+                ..locus_stroke::StrokeLayer::default()
+            }],
+            ..LineStyle::default()
+        };
+        let ids = triangle(&mut ed, &styled(line));
+        let a = artwork(ed.document(), &ids, ArtDir::Right, false, true).unwrap();
+        assert!(a.shapes.iter().any(|s| s.colour == Some([0, 0, 255])));
+        assert!(a.shapes.iter().any(|s| s.width == Some(0.4)));
+        // The outer line makes the artwork taller than the triangle.
+        let plain = artwork(ed.document(), &ids, ArtDir::Right, false, false).unwrap();
+        assert!(
+            a.length > plain.length + 0.5,
+            "{} vs {}",
+            a.length,
+            plain.length
+        );
+    }
+
+    #[test]
+    fn only_a_styled_selection_offers_keep() {
+        let mut ed = Editor::new(Document::new());
+        let plain = triangle(&mut ed, &Style::default());
+        assert!(!has_line_style(ed.document(), &plain));
+        let line = LineStyle {
+            dash: Some(dash()),
+            ..LineStyle::default()
+        };
+        let dashed = triangle(&mut ed, &styled(line));
+        assert!(has_line_style(ed.document(), &dashed));
+    }
+
+    #[test]
+    fn too_many_kept_dashes_say_what_to_do() {
+        // A long line of short dashes is more than an artwork holds.
+        let mut ed = Editor::new(Document::new());
+        let (a, b) = (pt(&mut ed, 0.0, 0.0), pt(&mut ed, 400.0, 0.0));
+        let line = LineStyle {
+            dash: Some(locus_stroke::Dash::new(&[0.05, 0.05], 0.0, Default::default()).unwrap()),
+            ..LineStyle::default()
+        };
+        let l = add(&mut ed, Geom::Line { start: a, end: b }, &styled(line));
+        let e = artwork(ed.document(), &[l], ArtDir::Right, false, true).unwrap_err();
+        assert!(e.to_string().contains("untick Keep line style"), "{e}");
+        assert!(artwork(ed.document(), &[l], ArtDir::Right, false, false).is_ok());
     }
 }
