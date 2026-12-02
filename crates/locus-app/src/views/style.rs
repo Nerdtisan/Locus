@@ -381,6 +381,7 @@ impl AppState {
         // Where a hatch would be drawn, layer by layer (#572).
         use crate::views::gradient_ui::{HatchFix, HatchUse};
         let mut hatched: Vec<HatchUse> = Vec::new();
+        let made = self.selected_hatch(ui.ctx());
         for (k, f) in keys.iter().zip(&shown) {
             let g = f.as_ref().and_then(|f| f.gradient.as_deref()).filter(|g| {
                 matches!(
@@ -395,27 +396,46 @@ impl AppState {
             let (Some(g), Some((id, l))) = (g, layer) else {
                 continue;
             };
-            match hatched
-                .iter_mut()
-                .find(|h| h.layer == id && h.always == g.hatch_always)
-            {
-                Some(h) => h.regions += 1,
+            let dense = made.iter().find(|h| h.key == *k).and_then(|h| h.too_dense);
+            match hatched.iter_mut().find(|h| {
+                h.layer == id
+                    && h.always == g.hatch_always
+                    && h.too_dense.is_some() == dense.is_some()
+            }) {
+                Some(h) => {
+                    h.regions += 1;
+                    // The spacing that fits them all.
+                    if let (Some(a), Some(b)) = (&mut h.too_dense, dense)
+                        && b.fits > a.fits
+                    {
+                        *a = b;
+                    }
+                }
                 None => hatched.push(HatchUse {
                     layer: id,
                     name: l.name.clone(),
                     op: l.operation,
                     always: g.hatch_always,
                     regions: 1,
+                    too_dense: dense,
                 }),
             }
         }
         let profile = crate::views::machine_profile::current(doc, settings);
         let fix = crate::views::gradient_ui::hatch_notes(ui, &hatched, profile.as_ref());
-        if fix == Some(HatchFix::Always) {
-            let always = crate::views::gradient_ui::GradientPatch::always_lines();
+        let patch = match fix {
+            Some(HatchFix::Always) => {
+                Some(crate::views::gradient_ui::GradientPatch::always_lines())
+            }
+            Some(HatchFix::DarkSpacing(mm)) => {
+                Some(crate::views::gradient_ui::GradientPatch::dark_spacing(mm))
+            }
+            _ => None,
+        };
+        if let Some(p) = patch {
             match &mut edit.gradient {
-                Some(e) => e.merge(always),
-                none => *none = Some(always),
+                Some(e) => e.merge(p),
+                none => *none = Some(p),
             }
         }
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);

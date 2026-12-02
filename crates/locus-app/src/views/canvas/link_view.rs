@@ -239,7 +239,9 @@ fn stripes(a: &Area) -> Vec<(Vec2, Vec2)> {
     let Some(frame) = Frame::fit(&[b.min, b.max], 0.0, false) else {
         return Vec::new();
     };
+    // About 14 lines across: never near the limit, so none is no lines.
     locus_export::gradient_hatch::hatch(a.clone(), &g, &frame, 1.0)
+        .unwrap_or_default()
         .iter()
         .map(|p| (p.start(), p.end()))
         .collect()

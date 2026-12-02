@@ -61,6 +61,9 @@ pub(crate) struct GradientPatch {
     machine: Option<GradientMachine>,
     /// Write the hatch as lines in every format (#599).
     always: Option<bool>,
+    /// A hatch's dark spacing, mm, keeping each region's other settings
+    /// (#620); the light spacing grows to it if smaller.
+    dark_spacing: Option<f64>,
     /// Makes every region without a gradient one, filled first if it isn't,
     /// with this on machines (#599); the others keep their own.
     pub(crate) make: Option<GradientMachine>,
@@ -88,6 +91,14 @@ impl GradientPatch {
     pub(crate) fn always_lines() -> Self {
         Self {
             always: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// A hatch's dark spacing that fits the limit (#620).
+    pub(crate) fn dark_spacing(mm: f64) -> Self {
+        Self {
+            dark_spacing: Some(mm),
             ..Self::default()
         }
     }
@@ -145,6 +156,18 @@ impl GradientPatch {
         if let Some(a) = self.always {
             out.hatch_always = a;
         }
+        if let (
+            Some(v),
+            GradientMachine::Hatch {
+                min_spacing,
+                max_spacing,
+                ..
+            },
+        ) = (self.dark_spacing, &mut out.machine)
+        {
+            *min_spacing = v;
+            *max_spacing = max_spacing.max(v);
+        }
         if self.reverse {
             for s in &mut out.stops {
                 s.pos = 1.0 - s.pos;
@@ -168,6 +191,7 @@ impl GradientPatch {
         self.angle = e.angle.or(self.angle);
         self.ratio = e.ratio.or(self.ratio);
         self.machine = e.machine.or(self.machine);
+        self.dark_spacing = e.dark_spacing.or(self.dark_spacing);
         if e.stops.is_some() {
             // The stops shown already had the reversal.
             self.stops = e.stops;
@@ -937,6 +961,8 @@ pub(crate) struct HatchUse {
     /// Lines: Always.
     pub always: bool,
     pub regions: usize,
+    /// Too dense to make (#620), with the largest spacing that fits.
+    pub too_dense: Option<locus_export::gradient_hatch::TooDense>,
 }
 
 /// What a hatch note's button asks for.
@@ -945,6 +971,8 @@ pub(crate) enum HatchFix {
     Operation(LayerId, OperationKind),
     /// Lines: Always, on the selected regions.
     Always,
+    /// Dark spacing, mm, on the selected regions (#620).
+    DarkSpacing(f64),
 }
 
 /// Where one layer's hatch is drawn with the profile in use (#572), and the
@@ -970,6 +998,16 @@ pub(crate) fn hatch_note(
     }
     if !hatch_written(&u.op, u.always, profile) {
         return (hatch_kept(layer, profile), Vec::new());
+    }
+    // Never "drawn as lines" when there are none (#620).
+    if let Some(e) = u.too_dense {
+        return (
+            format!(
+                "{layer}: too dense to hatch ({} lines), so no lines are drawn or written. A Dark spacing of {:.2} mm fits.",
+                e.lines, e.fits
+            ),
+            Vec::new(),
+        );
     }
     let why = match (kind, profile) {
         (OperationKind::Engrave, _) => "an Engrave layer: drawn as lines.".to_owned(),
@@ -999,11 +1037,25 @@ pub(crate) fn hatch_notes(
             let s = if u.regions == 1 { "" } else { "s" };
             text = format!("{} region{s}. {text}", u.regions);
         }
+        let warn = ui.visuals().warn_fg_color;
+        if let (Some(e), true) = (u.too_dense, hatch_written(&u.op, u.always, profile)) {
+            wrapped(ui, egui::RichText::new(text).color(warn));
+            fitted(ui, |ui| {
+                let set = format!("Set Dark spacing to {:.2} mm", e.fits);
+                if ui
+                    .small_button(set)
+                    .on_hover_text("On the selected regions; their other hatch settings stay")
+                    .clicked()
+                {
+                    out = Some(HatchFix::DarkSpacing(e.fits));
+                }
+            });
+            continue;
+        }
         if hatch_written(&u.op, u.always, profile) {
             wrapped(ui, egui::RichText::new(text).weak());
             continue;
         }
-        let warn = ui.visuals().warn_fg_color;
         wrapped(ui, egui::RichText::new(text).color(warn));
         fitted(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1373,6 +1425,7 @@ mod tests {
             op,
             always,
             regions: 1,
+            too_dense: None,
         };
         let (text, to) = hatch_note(&u("Layer 1", cut, false), None);
         assert_eq!(text, "Layer 1 is a Cut layer, so this hatch is ignored.");
@@ -1506,6 +1559,7 @@ mod tests {
                     op: OperationKind::Draw.default_operation(),
                     always: false,
                     regions: 1,
+                    too_dense: None,
                 };
                 let svg = locus_export::profile::find("generic-svg", &[]).unwrap();
                 let out = ctx.run_ui(input, |ui| {
@@ -1528,6 +1582,53 @@ mod tests {
                 "Make them gradients",
                 "stays a gradient",
                 "Always",
+            ] {
+                let (_, right) = texts.iter().find(|(t, _)| t.contains(what)).unwrap();
+                assert!(*right <= width, "{what} ends at {right} in {width}");
+            }
+        }
+        // #620: too dense says so, never "drawn as lines", with a button
+        // that fits, in a narrow pane too.
+        for width in [320.0, 150.0] {
+            let ctx = egui::Context::default();
+            let dense = HatchUse {
+                layer: locus_doc::Document::default_layer(),
+                name: "Layer 1".to_owned(),
+                op: OperationKind::Draw.default_operation(),
+                always: true,
+                regions: 1,
+                too_dense: Some(locus_export::gradient_hatch::TooDense {
+                    lines: 848_528,
+                    fits: 0.35,
+                }),
+            };
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    hatch_notes(ui, std::slice::from_ref(&dense), None);
+                });
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos.x + t.galley.size().x))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            assert!(texts.iter().all(|(t, _)| !t.contains("drawn as lines")));
+            for what in [
+                "too dense to hatch (848528 lines)",
+                "Set Dark spacing to 0.35 mm",
             ] {
                 let (_, right) = texts.iter().find(|(t, _)| t.contains(what)).unwrap();
                 assert!(*right <= width, "{what} ends at {right} in {width}");

@@ -67,7 +67,12 @@ pub fn expand_gradient(
     match what {
         ExpandGradient::Bands(n) => bands(doc, r, fill, g, &frame, layer, n),
         ExpandGradient::Hatch => {
-            let lines = hatch(area_of(r), g, &frame, fill.opacity);
+            let lines = hatch(area_of(r), g, &frame, fill.opacity).map_err(|e| {
+                format!(
+                    "This gradient is too dense to hatch ({} lines): set Dark spacing to {:.2} mm or more",
+                    e.lines, e.fits
+                )
+            })?;
             if lines.is_empty() {
                 return Err("This gradient has no hatch: choose Hatch under On machines".to_owned());
             }

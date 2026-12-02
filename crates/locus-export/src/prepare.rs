@@ -70,6 +70,16 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
     }
     // Validate before ordering: the order stage only permutes and re-starts paths.
     let mut report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
+    // Never silent (#620): a gradient too dense to hatch says so.
+    for (layer, entities, e) in &model.too_dense {
+        report.issues.push(Issue {
+            severity: Severity::Warning,
+            kind: IssueKind::GradientHatch,
+            layer: *layer,
+            entities: entities.clone(),
+            message: format!("gradient hatch left out: {e}"),
+        });
+    }
     // A pen plotter draws wide strokes as outline and hatch (#578). After
     // the checks, which are about the drawing's own paths.
     if let Some(pen) = profile.and_then(MachineProfile::plot_pen) {
