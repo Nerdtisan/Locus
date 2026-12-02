@@ -176,7 +176,47 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
             }
         }
     }
+    grid_rows(&mut out);
     out
+}
+
+/// Rows for a gradient's hatch lines (#620), so the preview thins them like
+/// an engrave fill: closer than a few points they merged into a solid band
+/// of the operation's colour that hid the gradient. The lines sit on a grid
+/// of the hatch's closest spacing, read here from the lines themselves: the
+/// smallest gap between parallel ones.
+fn grid_rows(paths: &mut [MachinePath]) {
+    let lines = |p: &MachinePath| p.hatch && p.row.is_none() && p.points.len() == 2;
+    // Parallel lines, by direction to a tenth of a degree.
+    let mut sets: std::collections::BTreeMap<i64, Vec<(usize, f64)>> = Default::default();
+    for (i, p) in paths.iter().enumerate().filter(|(_, p)| lines(p)) {
+        let (a, b) = (p.points[0], p.points[1]);
+        let Some(d) = (b - a).normalized(0.0) else {
+            continue;
+        };
+        let deg = d.y.atan2(d.x).to_degrees().rem_euclid(180.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let key = (deg * 10.0).round() as i64 % 1800;
+        let n = Vec2::from_angle(deg.to_radians()).perp();
+        sets.entry(key).or_default().push((i, a.dot(n)));
+    }
+    for set in sets.values() {
+        let mut at: Vec<f64> = set.iter().map(|(_, d)| *d).collect();
+        at.sort_by(f64::total_cmp);
+        let gap = at
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|g| *g > EXPORT_TOL)
+            .fold(f64::INFINITY, f64::min);
+        if !gap.is_finite() {
+            continue;
+        }
+        for (i, d) in set {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let row = (d / gap).round().abs() as u64;
+            paths[*i].row = Some((row, gap));
+        }
+    }
 }
 
 /// What the preview draws: the exported model, without hidden layers (#503).
@@ -1318,6 +1358,24 @@ mod tests {
         })
         .unwrap();
         ed.into_document()
+    }
+
+    /// #620: a gradient's hatch lines are thinned like an engrave fill when
+    /// they're closer than a few points; drawn all, they merged into a solid
+    /// band of the operation's colour that hid the gradient.
+    #[test]
+    fn dense_gradient_hatch_thins_out() {
+        let mut p = locus_export::profile::find("lightburn", &[]).unwrap();
+        p.format = "dxf".to_owned();
+        let model = preview_model(&hatched(Operation::Draw), Some(&p));
+        let ps: Vec<_> = paths(&model).into_iter().filter(|p| p.hatch).collect();
+        assert!(ps.len() > 20, "{}", ps.len());
+        let gap = ps[0].row.map(|(_, g)| g).unwrap();
+        assert!((gap - 0.5).abs() < 1e-6, "the closest spacing, {gap}");
+        let shown = |pt_per_mm: f64| ps.iter().filter(|p| p.shown_at(pt_per_mm)).count();
+        // 0.5 mm is 20 points: every line; 1 point: about one in four.
+        assert_eq!(shown(40.0), ps.len());
+        assert!(shown(2.0) * 3 < ps.len(), "{} of {}", shown(2.0), ps.len());
     }
 
     /// #572: the preview draws what the profile's format writes: hatch with
