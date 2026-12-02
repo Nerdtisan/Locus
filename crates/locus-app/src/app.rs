@@ -641,14 +641,6 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     ui.close();
                 }
             });
-            ui.separator();
-            if ui
-                .add(egui::Button::new("Preferences…").shortcut_text("Ctrl+,"))
-                .clicked()
-            {
-                self.preferences.open();
-                ui.close();
-            }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();

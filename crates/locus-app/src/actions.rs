@@ -1293,6 +1293,9 @@ pub const EDIT_MENU: &[Item] = &[
     A("edit.deselect"),
     Sep,
     A("modify.construction"),
+    // Last, after a separator, as Windows and Linux apps place it (#640).
+    Sep,
+    A("util.preferences"),
 ];
 
 /// The View menu's action part; panes, theme and units follow it.
@@ -1887,6 +1890,20 @@ mod tests {
         }
         // S is tool search (#299), Select is Esc.
         assert_eq!(bound("select.select"), None);
+    }
+
+    #[test]
+    fn preferences_is_last_in_the_edit_menu() {
+        // #640: Edit > Preferences… after a separator, keeping Ctrl+,.
+        assert!(matches!(
+            EDIT_MENU,
+            [.., Item::Separator, Item::Action("util.preferences")]
+        ));
+        let r = Registry::default();
+        assert!(matches!(
+            r.get("util.preferences"),
+            Some(a) if matches!(a.op, Op::Shell(Shell::Preferences)) && a.keys == [cmd(Key::Comma)]
+        ));
     }
 
     #[test]
