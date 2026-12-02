@@ -302,13 +302,19 @@ impl AppState {
         let doc = self.doc.sketcher.document();
         // The layer See the result shows (#597), else the active one.
         let active = self.seen_result().unwrap_or(self.doc.active_layer);
+        // A boolean's result over its replaced sources (#602), except while
+        // picking sources for a boolean.
+        let picking = self.selection.regions.combine.is_some();
+        let replaced = &self.doc.scene.replaced.regions;
         self.regions()
             .iter()
             .filter(|r| r.contains(w))
             .min_by(|a, b| {
+                let under = |r: &Region| !picking && replaced.contains(&r.key);
                 let off = |r: &Region| locus_doc::regions::layer_of(doc, r) != Some(active);
-                off(a)
-                    .cmp(&off(b))
+                under(a)
+                    .cmp(&under(b))
+                    .then(off(a).cmp(&off(b)))
                     .then(a.area().abs().total_cmp(&b.area().abs()))
             })
             .map(|r| r.key.clone())
@@ -498,10 +504,24 @@ impl AppState {
         self.selection.regions.combine = None;
     }
 
-    pub(crate) fn apply_boolean(&mut self, editing: Option<BooleanId>, boolean: Boolean) {
+    pub(crate) fn apply_boolean(&mut self, editing: Option<BooleanId>, mut boolean: Boolean) {
         let cmd = match editing {
             Some(id) => Command::EditBoolean { id, boolean },
-            None => Command::AddBoolean { boolean },
+            None => {
+                // A new boolean's result is a shape (#602), in its first
+                // target's style and fill, one undo step.
+                let id = BooleanId::new(self.doc.sketcher.document().next_id());
+                let (result, fill) = self.result_setup(id, &boolean);
+                boolean.result = Some(result);
+                let add = Command::AddBoolean { boolean };
+                match fill {
+                    Some(fill) => Command::Compound {
+                        label: format!("Add {}", op_name(add_op(&add)).to_lowercase()),
+                        commands: vec![add, fill],
+                    },
+                    None => add,
+                }
+            }
         };
         match self.doc.sketcher.apply(&cmd) {
             Ok(applied) => {
@@ -512,6 +532,92 @@ impl AppState {
             }
             Err(e) => self.doc.notice = Some(e.to_string()),
         }
+    }
+
+    /// The result a boolean `id` starts with (#602): its first target's
+    /// curve style, and the command giving its result regions the first
+    /// target's fill, if it has one.
+    pub(crate) fn result_setup(
+        &self,
+        id: BooleanId,
+        b: &Boolean,
+    ) -> (locus_doc::boolean::BooleanResult, Option<Command>) {
+        let doc = self.doc.sketcher.document();
+        let first = b.targets.first();
+        let style = first
+            .and_then(|k| self.region(k))
+            .and_then(|r| r.outer.edges.first())
+            .and_then(|e| doc.entity(EntityId::new(e.source)))
+            .map(|e| locus_doc::style::Style {
+                fill: locus_doc::style::Fill::None,
+                ..e.style.clone()
+            })
+            .or_else(|| {
+                // A result of another boolean: its style.
+                first
+                    .and_then(|k| locus_doc::boolean::result_of(doc, k))
+                    .and_then(|s| doc.boolean(s)?.result.as_ref())
+                    .map(|r| r.style.clone())
+            })
+            .unwrap_or_default();
+        let fill = first.and_then(|k| self.resolved_fill(k)).and_then(|fill| {
+            let area = b
+                .evaluate(self.regions(), self.doc.sketcher.cut_out())
+                .ok()?;
+            let regions: Vec<RegionKey> = locus_doc::boolean::result_regions(id, &area)
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            (!regions.is_empty()).then_some(Command::SetRegionFill {
+                regions,
+                fill: Some(fill),
+            })
+        });
+        (
+            locus_doc::boolean::BooleanResult {
+                style,
+                keep_sources: false,
+            },
+            fill,
+        )
+    }
+
+    /// Make an older boolean's result a shape (#602), one undo step.
+    pub(crate) fn make_shape(&mut self, id: BooleanId) {
+        let Some(b) = self.doc.sketcher.document().boolean(id).cloned() else {
+            return;
+        };
+        let (result, fill) = self.result_setup(id, &b);
+        let mut commands = vec![Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        }];
+        commands.extend(fill);
+        let cmd = Command::Compound {
+            label: "Make the result a shape".to_owned(),
+            commands,
+        };
+        self.apply_reporting(&cmd);
+        self.rebuild();
+    }
+
+    /// Keep sources on or off for boolean `id` (#602).
+    pub(crate) fn keep_sources(&mut self, id: BooleanId, keep: bool) {
+        let Some(mut result) = self
+            .doc
+            .sketcher
+            .document()
+            .boolean(id)
+            .and_then(|b| b.result.clone())
+        else {
+            return;
+        };
+        result.keep_sources = keep;
+        self.apply_reporting(&Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        });
+        self.rebuild();
     }
 
     /// Is this region's own fill on the canvas?
@@ -697,6 +803,10 @@ impl AppState {
             let knocked = self.doc.sketcher.knocked_out();
             for i in filled {
                 let r = &self.regions()[i];
+                // A boolean's sources aren't painted (#602): its result is.
+                if self.doc.scene.replaced.regions.contains(&r.key) {
+                    continue;
+                }
                 if !hidden.is_empty()
                     && locus_doc::regions::layer_of(doc, r).is_some_and(|l| hidden.contains(&l))
                 {
@@ -737,9 +847,19 @@ impl AppState {
                 );
             }
         }
+        let doc = self.doc.sketcher.document();
         for (id, res) in self.doc.sketcher.boolean_results() {
+            let shape = doc.boolean(*id).is_some_and(|b| b.result.is_some());
             if let Ok(area) = res {
                 let focused = self.selection.regions.focus == Some(*id);
+                // A result that is a shape (#602) is drawn as one; it is
+                // outlined only while its row is picked.
+                if shape {
+                    if focused {
+                        outline(painter, view, rect, &area.loops, Stroke::new(3.0, t.result));
+                    }
+                    continue;
+                }
                 fill(
                     painter,
                     view,
@@ -852,7 +972,9 @@ impl AppState {
         }
         ui.separator();
         ui.strong("Booleans");
-        let rows: Vec<(BooleanId, String, Option<String>, bool)> = self
+        // Each row: its result, and Keep sources, when it is a shape (#602).
+        type Row = (BooleanId, String, Option<String>, bool, Option<bool>);
+        let rows: Vec<Row> = self
             .doc
             .sketcher
             .document()
@@ -876,7 +998,8 @@ impl AppState {
                     }
                     _ => (None, false),
                 };
-                (*id, label, err, swap)
+                let shape = b.result.as_ref().map(|r| r.keep_sources);
+                (*id, label, err, swap, shape)
             })
             .collect();
         if rows.is_empty() {
@@ -884,7 +1007,9 @@ impl AppState {
         }
         let mut want: Option<(BooleanId, bool)> = None;
         let mut swapped = None;
-        for (id, label, err, swap) in rows {
+        let mut made = None;
+        let mut keep = None;
+        for (id, label, err, swap, shape) in rows {
             ui.horizontal(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
                 if ui.selectable_label(focused, label).clicked() {
@@ -897,7 +1022,38 @@ impl AppState {
                     want = Some((id, true));
                 }
             });
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                match shape {
+                    None => {
+                        if ui
+                            .small_button("Make it a shape")
+                            .on_hover_text(
+                                "Fill and export the result in place of its sources. \
+                                 Made before this, it is only shown, and its sources export as they are.",
+                            )
+                            .clicked()
+                        {
+                            made = Some(id);
+                        }
+                    }
+                    Some(kept) => {
+                        let mut k = kept;
+                        if crate::theme::checkbox(ui, &mut k, "Keep sources")
+                            .on_hover_text("Fill and export the sources too, not only the result")
+                            .changed()
+                        {
+                            keep = Some((id, k));
+                        }
+                    }
+                }
+            });
             if let Some(e) = err {
+                let e = if shape.is_some() {
+                    format!("{e}: its sources are shown and exported as they are")
+                } else {
+                    e
+                };
                 ui.colored_label(ui.visuals().error_fg_color, format!("  ⚠ {e}"));
                 if swap
                     && ui
@@ -911,6 +1067,12 @@ impl AppState {
         }
         if let Some(id) = swapped {
             self.swap_boolean(id);
+        }
+        if let Some(id) = made {
+            self.make_shape(id);
+        }
+        if let Some((id, k)) = keep {
+            self.keep_sources(id, k);
         }
         match want {
             Some((id, true)) => {
@@ -941,6 +1103,13 @@ impl AppState {
             "{} region(s) · area {area:.3} mm²",
             self.selection.regions.selected.len()
         ))
+    }
+}
+
+fn add_op(c: &Command) -> BoolOp {
+    match c {
+        Command::AddBoolean { boolean } => boolean.op,
+        _ => BoolOp::Union,
     }
 }
 
@@ -1492,5 +1661,105 @@ mod tests {
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
+    }
+
+    /// #602: two overlapping filled rectangles; a Subtract made in the app
+    /// is a shape, filled like its first target, in one undo step. The
+    /// sources aren't painted or stroked, the result is; Keep sources and
+    /// "Make it a shape" each take one step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_new_boolean_is_a_shape_that_replaces_its_sources() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_doc::region_fill::RegionFill;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for (a, b) in [((0.0, 0.0), (40.0, 30.0)), ((20.0, 10.0), (60.0, 50.0))] {
+            for p in [a, b] {
+                let p = Vec2::new(p.0, p.1);
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+        }
+        c.set_tool(Tool::Select);
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let all: Vec<RegionKey> = c.regions().iter().map(|r| r.key.clone()).collect();
+        assert_eq!(all.len(), 3);
+        let red = Color32::from_rgb(200, 0, 0);
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: all.clone(),
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+        // Keep the lower-left rectangle, cut the upper-right one away.
+        c.selection
+            .regions
+            .click(Some(&at(&c, 5.0, 5.0)), Mods::default());
+        c.selection.regions.click(
+            Some(&at(&c, 30.0, 20.0)),
+            Mods {
+                add: true,
+                toggle: false,
+            },
+        );
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(at(&c, 30.0, 20.0)));
+        c.combine_click(Some(at(&c, 50.0, 40.0)));
+        c.finish_combine();
+        let (id, b) = c
+            .document()
+            .booleans()
+            .iter()
+            .next()
+            .map(|(i, b)| (*i, b.clone()))
+            .unwrap();
+        let res = b.result.clone().unwrap();
+        assert!(!res.keep_sources);
+        // Its result is a region, filled like the first target.
+        let key = RegionKey {
+            bounds: vec![id.get()],
+            index: 0,
+        };
+        assert_eq!(c.resolved_fill(&key), Some(RegionFill::colour([200, 0, 0])));
+        assert_eq!(c.region_at(Vec2::new(5.0, 5.0)), Some(key.clone()));
+        // Every curve bounds only sources, so none is stroked; the result is.
+        assert_eq!(c.doc.scene.replaced.curves.len(), 8);
+        assert_eq!(c.doc.scene.results.len(), 1);
+        let mut mesh = crate::views::canvas::strokes::StrokeMesh::default();
+        mesh.refresh(c.doc.scene_stamp, c.document(), &c.doc.scene);
+        let strokes: Vec<_> = mesh.parts(false, 10.0).collect();
+        assert!(!strokes.is_empty(), "the result is stroked");
+        // Painted: the result blue, no source red left.
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(RegionFill::colour([0, 0, 200])),
+        });
+        c.rebuild();
+        c.view.display.fills = true;
+        c.view.camera.center = Vec2::new(10.0, 10.0);
+        let (colours, _) = painted(&c, false);
+        assert!(colours.iter().any(|k| k.b() > 150 && k.r() < 50));
+        assert!(!colours.contains(&red), "a source is still painted");
+        c.undo();
+        // One undo step made it.
+        assert_eq!(c.undo().as_deref(), Some("Add subtract"));
+        assert!(c.document().booleans().is_empty());
+        assert!(c.document().region_fill(&key).is_none());
+        c.redo();
+        c.rebuild();
+        // Keep sources: they are painted again.
+        c.keep_sources(id, true);
+        assert!(c.doc.scene.replaced.is_empty());
+        let (colours, _) = painted(&c, false);
+        assert!(colours.contains(&red));
+        // An older boolean (no result) is only shown until made a shape.
+        c.apply_reporting(&Command::SetBooleanResult { id, result: None });
+        c.rebuild();
+        assert!(c.doc.scene.results.is_empty() && c.doc.scene.replaced.is_empty());
+        c.make_shape(id);
+        assert!(c.document().boolean(id).unwrap().result.is_some());
+        assert_eq!(c.undo_label(), Some("Make the result a shape"));
+        assert_eq!(c.doc.scene.results.len(), 1);
     }
 }
