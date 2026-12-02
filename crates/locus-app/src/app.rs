@@ -1630,6 +1630,7 @@ mod clicks {
             max_spacing: 2.0,
             angle: 45.0,
         };
+        g.hatch_always = true;
         let hatched = RegionFill {
             gradient: Some(Box::new(g.clone())),
             ..RegionFill::colour([200, 0, 0])
@@ -1672,6 +1673,7 @@ mod clicks {
                 .as_deref()
                 .unwrap_or_else(|| panic!("no gradient: {b:?}"));
             assert_eq!(bg.machine, g.machine, "with the same hatch");
+            assert!(bg.hatch_always, "and its Lines setting");
             assert_eq!(bg.stops[0].colour, [0, 0, 200], "from its own colour");
         }
     }

@@ -65,8 +65,9 @@ pub(crate) struct GradientPatch {
     /// (#620); the light spacing grows to it if smaller.
     dark_spacing: Option<f64>,
     /// Makes every region without a gradient one, filled first if it isn't,
-    /// with this on machines (#599); the others keep their own.
-    pub(crate) make: Option<GradientMachine>,
+    /// with this on machines and its Lines setting (#599, #620); the
+    /// others keep their own.
+    pub(crate) make: Option<(GradientMachine, bool)>,
     /// Makes a solid region a (linear) gradient: a preset was picked.
     start: bool,
 }
@@ -150,10 +151,11 @@ impl GradientPatch {
         if let Some(s) = &self.stops {
             out.stops.clone_from(s);
         }
-        if let Some(m) = self.machine.or(self.make.filter(|_| g.is_none())) {
+        let made = self.make.filter(|_| g.is_none());
+        if let Some(m) = self.machine.or(made.map(|(m, _)| m)) {
             out.machine = m;
         }
-        if let Some(a) = self.always {
+        if let Some(a) = self.always.or(made.map(|(_, a)| a)) {
             out.hatch_always = a;
         }
         if let (
@@ -348,7 +350,9 @@ fn skipped_row(ui: &mut Ui, total: usize, gs: &[&Gradient], out: &mut GradientPa
         .on_hover_text("From its own colour to white, with the hatch of the others")
         .clicked()
     {
-        out.make = Some(hatched.map_or(GradientMachine::None, |g| g.machine));
+        out.make = Some(hatched.map_or((GradientMachine::None, false), |g| {
+            (g.machine, g.hatch_always)
+        }));
     }
 }
 
@@ -1636,12 +1640,17 @@ mod tests {
                 assert!(*right <= width, "{what} ends at {right} in {width}");
             }
         }
+        // With the hatch's Lines setting too, or its canvas label says it
+        // isn't drawn while the other's is (#620).
         let make = GradientPatch {
-            make: Some(HATCH),
+            make: Some((HATCH, true)),
             ..GradientPatch::default()
         };
         let made = make.apply(None, [0, 0, 200]).unwrap();
-        assert_eq!((made.machine, made.stops[0].colour), (HATCH, [0, 0, 200]));
+        assert_eq!(
+            (made.machine, made.hatch_always, made.stops[0].colour),
+            (HATCH, true, [0, 0, 200])
+        );
         let kept = make.apply(Some(&red()), [0; 3]).unwrap();
         assert_eq!(kept, red(), "a gradient is left as it is");
     }
