@@ -292,8 +292,10 @@ pub(crate) fn fields(
         .filter_map(|f| f.gradient.as_deref())
         .collect();
     if let Some(g) = gs.first() {
-        gradient_rows(ui, &gs, g, &mut out);
+        // First, where it shows without scrolling (#620: at the owner's
+        // screen size it sat below the Inspector's edge).
         skipped_row(ui, shown.len(), &gs, &mut out);
+        gradient_rows(ui, &gs, g, &mut out);
     }
     // What this frame shows for the first one tells a real edit from none.
     let before = first.gradient.as_deref();

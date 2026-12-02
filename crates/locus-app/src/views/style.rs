@@ -381,7 +381,7 @@ impl AppState {
         // Where a hatch would be drawn, layer by layer (#572).
         use crate::views::gradient_ui::{HatchFix, HatchUse};
         let mut hatched: Vec<HatchUse> = Vec::new();
-        let made = self.selected_hatch(ui.ctx());
+        let made = self.shown_hatch(ui.ctx());
         for (k, f) in keys.iter().zip(&shown) {
             let g = f.as_ref().and_then(|f| f.gradient.as_deref()).filter(|g| {
                 matches!(

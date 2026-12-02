@@ -1465,3 +1465,214 @@ mod main_window {
         }
     }
 }
+
+/// The whole app, headless, clicked like a user (#621): each Inspector
+/// control a test note names answers a real click.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used)]
+mod clicks {
+    use super::App;
+    use crate::settings::Units;
+    use crate::tool::ToolEvent;
+    use crate::tools::{Pick, Tool};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+    use locus_geom::Vec2;
+
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        frame: eframe::Frame,
+        clock: f64,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            // Records each widget's kind and label, to find it by them.
+            ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+            Self {
+                app,
+                ctx,
+                frame: eframe::Frame::_new_kittest(),
+                clock: 0.0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.clock += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
+                time: Some(self.clock),
+                events,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            let _ = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+        }
+
+        /// A press and a release at `p`, a frame apart, then a few frames.
+        fn click(&mut self, p: Pos2) {
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(p)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            for _ in 0..3 {
+                self.frame(vec![Event::PointerMoved(p + vec2(40.0, 40.0))]);
+            }
+        }
+
+        /// Interactive widgets whose label is `label`, by kind.
+        fn find(&self, kind: egui::WidgetType, label: &str) -> Vec<Rect> {
+            self.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter(|w| {
+                        v.prev_pass.widgets.info(w.id).is_some_and(|i| {
+                            i.typ == kind && i.label.as_deref().unwrap_or("") == label
+                        })
+                    })
+                    .map(|w| w.interact_rect)
+                    .collect()
+            })
+        }
+
+        /// Every interactive widget under `p`.
+        fn under(&self, p: Pos2) -> Vec<String> {
+            self.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(l, w)| w.iter().map(move |w| (l, w)))
+                    .filter(|(_, w)| w.interact_rect.contains(p) && w.sense != egui::Sense::hover())
+                    .map(|(l, w)| {
+                        let info = v.prev_pass.widgets.info(w.id);
+                        format!(
+                            "{:?} {:?} {:?} {:?}",
+                            l.order, w.sense, w.interact_rect, info
+                        )
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    /// The 599 note's first step: a rectangle's region, selected, then Fill.
+    #[test]
+    fn ticking_fill_fills_the_region() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let key = rig.app.state.regions()[0].key.clone();
+        rig.app.state.selection.regions.selected.insert(key.clone());
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let boxes = rig.find(egui::WidgetType::Checkbox, "");
+        assert!(!boxes.is_empty(), "no unlabelled checkbox");
+        let at = boxes[0].center();
+        println!("Fill box at {at:?}; under it: {:#?}", rig.under(at));
+        rig.click(at);
+        assert!(
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .region_fill(&key)
+                .is_some(),
+            "not filled; under the box: {:#?}",
+            rig.under(at)
+        );
+    }
+
+    /// The 599 note's step 5 (#620): a hatched gradient and a solid
+    /// region, selected together, say one is skipped; "Make it a gradient"
+    /// hatches both, and each keeps its own colour.
+    #[test]
+    fn make_it_a_gradient_hatches_the_solid_one() {
+        use locus_doc::gradient::{Gradient, GradientMachine};
+        use locus_doc::region_fill::RegionFill;
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (60.0, 40.0), (100.0, 0.0), (160.0, 40.0)] {
+            let p = Vec2::new(p.0, p.1);
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let keys: Vec<_> = rig
+            .app
+            .state
+            .regions()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        let mut g = Gradient::linear_from([200, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.3,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        let hatched = RegionFill {
+            gradient: Some(Box::new(g.clone())),
+            ..RegionFill::colour([200, 0, 0])
+        };
+        // Either order: the selection is sorted, not in click order.
+        for (first, second) in [(0, 1), (1, 0)] {
+            let state = &mut rig.app.state;
+            state.apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![keys[first].clone()],
+                fill: Some(hatched.clone()),
+            });
+            state.apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![keys[second].clone()],
+                fill: Some(RegionFill::colour([0, 0, 200])),
+            });
+            state.selection.regions.selected = keys.iter().cloned().collect();
+            for _ in 0..4 {
+                rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+            }
+            let said = rig.find(
+                egui::WidgetType::Label,
+                "Hatch needs a gradient: 1 of 2 regions skipped.",
+            );
+            assert_eq!(said.len(), 1, "the note");
+            let make = rig.find(egui::WidgetType::Button, "Make it a gradient");
+            assert_eq!(make.len(), 1, "the button");
+            // On screen at the owner's size (1456 x 819 points).
+            assert!(
+                make[0].is_positive() && make[0].max.y < 800.0,
+                "{:?}",
+                make[0]
+            );
+            rig.click(make[0].center());
+            let doc = rig.app.state.doc.sketcher.document();
+            let a = doc.region_fill(&keys[first]).unwrap();
+            let b = doc.region_fill(&keys[second]).unwrap();
+            assert_eq!(a, &hatched, "the first keeps its own");
+            let bg = b
+                .gradient
+                .as_deref()
+                .unwrap_or_else(|| panic!("no gradient: {b:?}"));
+            assert_eq!(bg.machine, g.machine, "with the same hatch");
+            assert_eq!(bg.stops[0].colour, [0, 0, 200], "from its own colour");
+        }
+    }
+}
