@@ -162,6 +162,18 @@ pub fn infer(
         pick.guide = Some((from, pos));
         return pick;
     }
+    // Curve snap beats grid snap, as point snap does (#646, #647): zoomed in,
+    // a cursor just outside the snap radius can be rounded onto a curve. It
+    // would look joined without being joined, so put it on the curve.
+    if opts.geometry
+        && curve_snap
+        && gridded != cursor
+        && let Some((curve, pos)) = nearest_curve(items, gridded, opts.tol)
+    {
+        pick.pos = pos;
+        pick.on_curve = Some(curve);
+        return pick;
+    }
     if tool == Tool::Line
         && let Some(a) = anchor
     {
@@ -515,6 +527,31 @@ mod tests {
         assert_eq!((p.on_curve, p.pos), (None, v(7.0, 0.4)));
         let p = infer(&items, off, Tool::Select, None, true, v(19.8, 0.3));
         assert_eq!(p.point, Some(EntityId::new(2)));
+    }
+
+    /// #647: a cursor outside the snap radius that the grid rounds onto a
+    /// curve lands on that curve (and joins it), not merely next to it.
+    #[test]
+    fn grid_rounding_onto_a_curve_snaps_to_it() {
+        let opts = Options {
+            tol: 0.01,
+            grid: Some(0.1),
+            ..ON
+        };
+        let items = [line_item(4, v(0.0, 0.5), v(10.0, 0.5))];
+        let p = infer(&items, opts, Tool::Select, None, true, v(3.03, 0.52));
+        assert_eq!(p.on_curve, Some(EntityId::new(4)));
+        assert!(p.pos.distance(v(3.0, 0.5)) < 1e-9, "{:?}", p.pos);
+        // Rounded onto an empty grid spot: free, as before.
+        let p = infer(&items, opts, Tool::Select, None, true, v(3.03, 0.57));
+        assert_eq!(p.on_curve, None);
+        // Snap to curves off: the grid alone.
+        let off = Options {
+            curves: false,
+            ..opts
+        };
+        let p = infer(&items, off, Tool::Select, None, true, v(3.03, 0.52));
+        assert_eq!(p.on_curve, None);
     }
 
     fn line_item(id: u64, a: Vec2, b: Vec2) -> Item {
