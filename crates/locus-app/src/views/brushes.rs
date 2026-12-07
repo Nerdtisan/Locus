@@ -647,16 +647,17 @@ impl BrushesView {
         ui.horizontal(|ui| {
             for t in [Type::Art, Type::Scatter, Type::Pattern] {
                 let id = egui::Id::new(("locus.brush.type", t.name()));
+                let size = egui::vec2(w - 8.0, 36.0);
+                let shown = art.as_ref().map(|art| Brush {
+                    name: String::new(),
+                    uid: 0,
+                    kind: t.kind(art.clone()),
+                });
                 let r = brush_ui::card(ui, id, d.of == t, |ui| {
                     ui.set_width(w - 4.0);
                     ui.vertical(|ui| {
-                        if let Some(art) = &art {
-                            let shown = Brush {
-                                name: String::new(),
-                                uid: 0,
-                                kind: t.kind(art.clone()),
-                            };
-                            brush_ui::picture(ui, &shown, egui::vec2(w - 8.0, 36.0));
+                        if let Some(shown) = &shown {
+                            brush_ui::picture(ui, shown, size);
                         }
                         let name = RichText::new(t.name()).strong();
                         ui.add(egui::Label::new(name).selectable(false));
@@ -664,7 +665,14 @@ impl BrushesView {
                         ui.add(egui::Label::new(tip).wrap().selectable(false));
                     });
                 });
-                if r.on_hover_text(t.tip()).clicked() {
+                // Larger on hover (#655).
+                let r = r.on_hover_ui(|ui| {
+                    ui.label(t.tip());
+                    if let Some(shown) = &shown {
+                        brush_ui::enlarged(ui, shown, size);
+                    }
+                });
+                if r.clicked() {
                     of = Some(t);
                 }
             }
@@ -729,17 +737,27 @@ impl BrushesView {
     /// (#616); was it clicked?
     fn row(&self, ui: &mut Ui, pick: Pick, b: &Brush, tag: &str) -> bool {
         let on = self.picked == Some(pick);
-        brush_ui::card(ui, row_id(pick), on, |ui| {
+        let size = egui::vec2(64.0, 34.0);
+        let r = brush_ui::card(ui, row_id(pick), on, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                brush_ui::picture(ui, b, egui::vec2(64.0, 34.0));
+                brush_ui::picture(ui, b, size);
                 // Not selectable text: a click anywhere is the row's.
                 ui.add(egui::Label::new(&b.name).selectable(false));
                 ui.add(egui::Label::new(RichText::new(tag).weak()).selectable(false));
             });
-        })
-        .on_hover_text("Click to draw the selection with it")
-        .clicked()
+        });
+        // Resting on the row, or reaching it with Tab, shows the picture
+        // larger (#655).
+        let tip = |ui: &mut Ui| {
+            ui.label("Click to draw the selection with it");
+            brush_ui::enlarged(ui, b, size);
+        };
+        if r.has_focus() {
+            r.show_tooltip_ui(tip);
+            return r.clicked();
+        }
+        r.on_hover_ui(tip).clicked()
     }
 
     /// The picked brush: its fields and what can be done with it.
@@ -1199,6 +1217,30 @@ mod tests {
             self.ctx.read_response(id).unwrap().rect
         }
 
+        /// The widest brush picture drawn this frame, in points: a picture
+        /// is the one kind of mesh the pane draws (#655).
+        fn widest_picture(&mut self, app: &mut AppState, events: Vec<egui::Event>) -> f32 {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 2400.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let (v, settings) = (&mut self.v, &mut self.settings);
+            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds().width()),
+                    _ => None,
+                })
+                .fold(0.0, f32::max)
+        }
+
         /// The centre of the widget labelled `label`, as a screen reader
         /// finds it; `None` when it isn't shown.
         fn labelled(&mut self, app: &mut AppState, label: &str) -> Option<egui::Pos2> {
@@ -1274,6 +1316,36 @@ mod tests {
         p.frame(&mut app, vec![enter(true)]);
         p.frame(&mut app, vec![enter(false)]);
         assert_eq!(p.v.picked, Some(Pick::Lib(marker.uid)), "Enter");
+    }
+
+    /// #655: resting on a row shows its picture larger, and so does
+    /// focusing the row with the keyboard.
+    #[test]
+    fn a_brush_picture_shows_larger_on_hover_and_focus() {
+        let (mut app, _) = app_with_line();
+        let mut p = Pane::new();
+        p.frame(&mut app, vec![]);
+        let row = p.rect(row_id(Pick::Lib(starter("Rope").uid)));
+        assert!(p.widest_picture(&mut app, vec![]) <= 64.0, "rows only");
+        let at = egui::pos2(row.left() + 20.0, row.center().y);
+        // Moved there once, then resting past the tooltip delay.
+        p.frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..8 {
+            p.frame(&mut app, vec![]);
+        }
+        let big = p.widest_picture(&mut app, vec![]);
+        assert!(big > 64.0 * 2.0, "hover: {big}");
+        // The keyboard: the pointer gone, a focused row shows the same.
+        p.frame(&mut app, vec![egui::Event::PointerGone]);
+        for _ in 0..8 {
+            p.frame(&mut app, vec![]);
+        }
+        assert!(p.widest_picture(&mut app, vec![]) <= 64.0, "closed");
+        let id = row_id(Pick::Lib(starter("Frame").uid));
+        p.ctx.memory_mut(|m| m.request_focus(id));
+        p.frame(&mut app, vec![]);
+        let big = p.widest_picture(&mut app, vec![]);
+        assert!(big > 64.0 * 2.0, "focus: {big}");
     }
 
     /// #616 item 1: clicking a bundled brush whose document copy was edited

@@ -134,7 +134,8 @@ pub struct ResultStroke {
     pub tag: EntityId,
     pub layer: locus_doc::LayerId,
     pub style: locus_doc::style::Style,
-    pub loops: Vec<locus_region::Loop>,
+    /// Its outline as export writes it (#602).
+    pub paths: Vec<locus_export::pipeline::ExportPath>,
 }
 
 /// The symbol a constraint shows on the canvas (#329): the CONSTRAIN
@@ -510,11 +511,15 @@ impl Scene {
             {
                 self.bounds = Some(self.bounds.map_or(b, |x| x.union(b)));
             }
+            let paths = loops
+                .iter()
+                .flat_map(|l| locus_export::pipeline::result_paths(doc, &self.replaced, id, l))
+                .collect();
             self.results.push(ResultStroke {
                 tag: EntityId::new(id.get()),
                 layer,
                 style: doc.resolved(res.style.clone()),
-                loops,
+                paths,
             });
         }
     }

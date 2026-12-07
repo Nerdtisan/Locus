@@ -243,3 +243,126 @@ fn a_failed_result_drops_nothing() {
     let m = prepare(ed.document(), false).model;
     assert_eq!(entities(&m), vec![circles[0]]);
 }
+
+/// A source curve that also bounds a region outside the boolean is drawn
+/// whole (owner, 2026-12-02); the result's outline then leaves that curve's
+/// edges out, so a plotter doesn't trace them twice (owner's B2 step 8:
+/// the "t" hole of a plate minus a letter of a text was plotted twice).
+#[test]
+fn a_kept_curve_is_not_plotted_twice() {
+    // A 10 x 10 square split at x = 5, a hole of radius 1 in its left half.
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let mut pts = Vec::new();
+    for (x, y) in [
+        (0.0, 0.0),
+        (5.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (5.0, 10.0),
+        (0.0, 10.0),
+    ] {
+        pts.push(add(Geom::Point {
+            pos: Vec2::new(x, y),
+        }));
+    }
+    let mut line = |a: usize, b: usize| {
+        add(Geom::Line {
+            start: pts[a],
+            end: pts[b],
+        })
+    };
+    let left = [line(0, 1), line(4, 5), line(5, 0)];
+    let split = line(1, 4);
+    for (a, b) in [(1, 2), (2, 3), (3, 4)] {
+        line(a, b);
+    }
+    let center = add(Geom::Point {
+        pos: Vec2::new(2.5, 5.0),
+    });
+    let hole = add(Geom::Circle {
+        center,
+        radius: 1.0,
+    });
+    let regions = locus_doc::regions::regions(ed.document());
+    let at = |x: f64, y: f64| {
+        regions
+            .iter()
+            .find(|r| r.contains(Vec2::new(x, y)))
+            .unwrap()
+            .key
+            .clone()
+    };
+    // The left half minus its hole: the split line still bounds the
+    // right half, which isn't a source, so it is drawn whole.
+    let id = ed
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Subtract,
+                targets: vec![at(1.0, 1.0), at(2.5, 5.0)],
+                tools: vec![at(2.5, 5.0)],
+                result: Some(BooleanResult {
+                    style: Default::default(),
+                    keep_sources: false,
+                }),
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    let tag = EntityId::new(id.get());
+    let result = |ed: &Editor| -> Vec<locus_export::pipeline::ExportPath> {
+        let m = prepare(ed.document(), false).model;
+        let all: Vec<_> = m.layers.iter().flat_map(|l| &l.paths).collect();
+        // The split line is drawn once, on its own.
+        assert_eq!(
+            all.iter().filter(|p| p.entities().contains(&split)).count(),
+            1
+        );
+        all.into_iter()
+            .filter(|p| p.entities().contains(&tag))
+            .cloned()
+            .collect()
+    };
+    let paths = result(&ed);
+    let m = prepare(ed.document(), false).model;
+    for e in left.iter().chain([&hole]) {
+        assert!(!entities(&m).contains(e), "{e:?}");
+    }
+    // The hole, closed; the left half's other three sides, open; nothing
+    // along the split line.
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let closed: Vec<_> = paths.iter().filter(|p| p.closed).collect();
+    assert_eq!(closed.len(), 1);
+    assert!(matches!(closed[0].segs[0].shape, Shape::Circle(_)));
+    let open = paths.iter().find(|p| !p.closed).unwrap();
+    assert_eq!(open.segs.len(), 3);
+    assert!(open.segs.iter().all(|s| match s.shape {
+        Shape::Line(l) => (l.a.x - 5.0).abs() > 1e-9 || (l.b.x - 5.0).abs() > 1e-9,
+        _ => false,
+    }));
+    // Joined end to end.
+    for w in open.segs.windows(2) {
+        assert!(w[0].end().distance(w[1].start()) < 1e-9, "{:?}", open.segs);
+    }
+    // With Keep sources both are drawn, on purpose: the whole loop.
+    let mut b = ed.document().booleans()[&id].clone();
+    b.result.as_mut().unwrap().keep_sources = true;
+    ed.apply(&Command::SetBooleanResult {
+        id,
+        result: b.result,
+    })
+    .unwrap();
+    let paths = result(&ed);
+    assert_eq!(paths.len(), 2);
+    assert!(paths.iter().all(|p| p.closed));
+    assert!(paths.iter().any(|p| p.segs.len() == 4));
+}

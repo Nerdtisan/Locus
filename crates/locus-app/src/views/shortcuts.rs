@@ -40,6 +40,7 @@ const FIXED: &[(&str, &str)] = &[
         "Alt + drag a joint",
         "Detach that end from the other curves",
     ),
+    ("Alt (hold) while dragging", "No snapping or joining"),
     ("Space + drag", "Pan"),
     ("Middle-drag", "Pan"),
     ("Wheel", "Zoom about the cursor"),
