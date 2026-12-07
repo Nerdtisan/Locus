@@ -438,3 +438,181 @@ fn a_results_style_is_checked() {
     };
     assert!(s.apply(&set).is_err());
 }
+
+// --- #645: sources follow edits that change their curves -------------------
+
+/// A 40 × 20 plate split by an upright line at x = 10. Returns the line's
+/// top point.
+fn split_plate(s: &mut Sketcher) -> EntityId {
+    let p = [
+        pt(s, 0.0, 0.0),
+        pt(s, 40.0, 0.0),
+        pt(s, 40.0, 20.0),
+        pt(s, 0.0, 20.0),
+    ];
+    for i in 0..4 {
+        add(
+            s,
+            Geom::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            },
+        );
+    }
+    let (a, b) = (pt(s, 10.0, 0.0), pt(s, 10.0, 20.0));
+    add(s, Geom::Line { start: a, end: b });
+    b
+}
+
+/// The union of both halves of the plate, and the one of the right half.
+fn two_unions(s: &mut Sketcher) -> [locus_doc::BooleanId; 2] {
+    let both = keys_at(s, &[(5.0, 10.0), (30.0, 10.0)]);
+    let right = keys_at(s, &[(30.0, 10.0)]);
+    [both, right].map(|targets| {
+        s.apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Union,
+                targets,
+                tools: vec![],
+                result: None,
+            },
+        })
+        .unwrap()
+        .booleans[0]
+    })
+}
+
+fn area_of(s: &Sketcher, id: locus_doc::BooleanId) -> f64 {
+    match &s.boolean_results()[&id] {
+        Ok(a) => a.area(),
+        Err(e) => panic!("boolean {id:?}: {e}"),
+    }
+}
+
+fn reloaded(s: &Sketcher) -> Sketcher {
+    let text = locus_doc::file::save(s.document()).unwrap();
+    Sketcher::new(locus_doc::file::load(&text).unwrap())
+}
+
+#[test]
+fn a_source_split_by_a_new_line_moves_to_its_pieces() {
+    let mut s = Sketcher::new(Document::new());
+    split_plate(&mut s);
+    let [both, right] = two_unions(&mut s);
+    let was = s.document().boolean(right).unwrap().clone();
+    // A second upright line splits the right half: its key stops matching.
+    let (a, b) = (pt(&mut s, 25.0, 0.0), pt(&mut s, 25.0, 20.0));
+    add(&mut s, Geom::Line { start: a, end: b });
+    assert_eq!(s.document().boolean(right).unwrap().targets.len(), 2);
+    assert!((area_of(&s, both) - 800.0).abs() < 1e-9);
+    assert!((area_of(&s, right) - 600.0).abs() < 1e-9);
+    // Still there after a save and reload.
+    let back = reloaded(&s);
+    assert!((area_of(&back, both) - 800.0).abs() < 1e-9);
+    assert!((area_of(&back, right) - 600.0).abs() < 1e-9);
+    // Undo takes the line and the move back together.
+    s.undo().unwrap();
+    assert_eq!(s.document().boolean(right), Some(&was));
+    assert!((area_of(&s, right) - 600.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_drag_that_splits_a_source_keeps_it() {
+    let mut s = Sketcher::new(Document::new());
+    split_plate(&mut s);
+    let [both, right] = two_unions(&mut s);
+    // A line below the plate, then its end dragged up through the right
+    // half (as a Bézier handle crossed another curve in #645).
+    let (a, b) = (pt(&mut s, 25.0, -5.0), pt(&mut s, 50.0, -5.0));
+    add(&mut s, Geom::Line { start: a, end: b });
+    s.begin_drag(b).unwrap();
+    s.drag_to(Vec2::new(25.0, 25.0)).unwrap();
+    s.end_drag().unwrap();
+    assert_eq!(s.document().boolean(right).unwrap().targets.len(), 2);
+    assert!((area_of(&s, both) - 800.0).abs() < 1e-9);
+    assert!((area_of(&s, right) - 600.0).abs() < 1e-9);
+    let back = reloaded(&s);
+    assert!((area_of(&back, both) - 800.0).abs() < 1e-9);
+    assert!((area_of(&back, right) - 600.0).abs() < 1e-9);
+    // One undo step: the drag and the moved sources.
+    s.undo().unwrap();
+    assert_eq!(s.document().boolean(right).unwrap().targets.len(), 1);
+    assert!((area_of(&s, right) - 600.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_source_merged_into_a_bigger_face_still_warns() {
+    let mut s = Sketcher::new(Document::new());
+    let top = split_plate(&mut s);
+    let [both, right] = two_unions(&mut s);
+    // Drag the dividing line's top end out below the plate: the halves are
+    // one face now. Three quarters of it was the right half, so that source
+    // follows it; the left half is no face of its own any more, so the
+    // union of both halves says so rather than quietly becoming the plate.
+    s.begin_drag(top).unwrap();
+    s.drag_to(Vec2::new(10.0, -10.0)).unwrap();
+    s.end_drag().unwrap();
+    assert!((area_of(&s, right) - 800.0).abs() < 1e-9);
+    assert!(matches!(
+        &s.boolean_results()[&both],
+        Err(BooleanError::MissingRegions(m)) if m.len() == 1
+    ));
+}
+
+#[test]
+fn a_file_with_a_lost_source_finds_it_again_on_load() {
+    // What an older build saved (#645): the right half's key from before a
+    // second line split it.
+    let mut s = Sketcher::new(Document::new());
+    split_plate(&mut s);
+    let right = keys_at(&s, &[(30.0, 10.0)]);
+    let (a, b) = (pt(&mut s, 25.0, 0.0), pt(&mut s, 25.0, 20.0));
+    add(&mut s, Geom::Line { start: a, end: b });
+    let id = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Union,
+                targets: right,
+                tools: vec![],
+                result: None,
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    assert!(s.boolean_results()[&id].is_err());
+    let back = reloaded(&s);
+    assert!((area_of(&back, id) - 600.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_source_that_is_really_gone_still_warns_after_a_reload() {
+    let mut s = Sketcher::new(Document::new());
+    let (circle, centre) = plate_and_circle(&mut s);
+    let tools = keys_at(&s, &[(38.0, 18.0), (42.0, 22.0)]);
+    let targets = keys_at(&s, &[(10.0, 10.0)]);
+    let id = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Subtract,
+                targets,
+                tools,
+                result: None,
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    s.apply(&Command::ModifyEntity {
+        id: centre,
+        geom: Geom::Point {
+            pos: Vec2::new(100.0, 100.0),
+        },
+    })
+    .unwrap();
+    let _ = circle;
+    let back = reloaded(&s);
+    assert!(matches!(
+        &back.boolean_results()[&id],
+        Err(BooleanError::MissingRegions(m)) if !m.is_empty()
+    ));
+    assert!(back.document().boolean(id).is_some());
+}

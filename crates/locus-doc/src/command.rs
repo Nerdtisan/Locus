@@ -2788,6 +2788,23 @@ impl Editor {
         Ok(())
     }
 
+    /// Put `moves` (booleans whose sources an edit lost, with them found
+    /// again; [`crate::boolean::carry`]) into the last undo step, so undo
+    /// takes them back with the edit (#645).
+    pub(crate) fn carry_into_last(&mut self, moves: Vec<(BooleanId, Boolean)>) {
+        let Some(t) = self.undo.last_mut() else {
+            return;
+        };
+        for (id, after) in moves {
+            let p = Patch::Boolean {
+                id,
+                before: self.doc.booleans.get(&id).cloned(),
+                after: Some(after),
+            };
+            record(&mut self.doc, &mut t.patches, p);
+        }
+    }
+
     /// Regenerate non-solved recipes (offsets) and add the changes to the
     /// last undo step, e.g. the one a drag just recorded (#164).
     pub(crate) fn regenerate_into_last(&mut self) -> Result<(), DocError> {
