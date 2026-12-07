@@ -308,9 +308,9 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
     // Booleans' results (#602), each one object in its own style.
     for r in &scene.results {
         let chains = r
-            .loops
+            .paths
             .iter()
-            .filter_map(locus_export::pipeline::loop_chain)
+            .map(locus_export::pipeline::path_chain)
             .collect();
         let of = Of::new(r.style.width, line_of(r.layer, &r.style), chains);
         out.push((r.tag, r.layer, r.style.clone(), of));
