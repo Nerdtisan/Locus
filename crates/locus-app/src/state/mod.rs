@@ -967,6 +967,9 @@ impl AppState {
             &self.selection.handles,
             self.view.display.construction,
         );
+        self.doc
+            .scene
+            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
         let scene = &self.doc.scene;
         self.selection
             .items

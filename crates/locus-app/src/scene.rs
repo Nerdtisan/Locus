@@ -120,6 +120,21 @@ pub struct Scene {
     pub items: Vec<Item>,
     pub annots: Vec<Annot>,
     pub bounds: Option<Aabb>,
+    /// Curves a boolean's result replaces (#602): drawn dimmed and dashed,
+    /// with no stroke. Set by `AppState::rebuild` from the sketch's regions.
+    pub replaced: locus_doc::boolean::Replaced,
+    /// Booleans' results (#602), stroked in their own style.
+    pub results: Vec<ResultStroke>,
+}
+
+/// A boolean's result as the stroke preview draws it (#602): its loops on
+/// its layer, in its outline style. `tag` is the boolean's ID.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultStroke {
+    pub tag: EntityId,
+    pub layer: locus_doc::LayerId,
+    pub style: locus_doc::style::Style,
+    pub loops: Vec<locus_region::Loop>,
 }
 
 /// The symbol a constraint shows on the canvas (#329): the CONSTRAIN
@@ -464,6 +479,43 @@ impl Scene {
             items,
             annots,
             bounds,
+            replaced: locus_doc::boolean::Replaced::default(),
+            results: Vec::new(),
+        }
+    }
+
+    /// Marks what booleans' results replace and adds the results' strokes
+    /// (#602), from the sketch's `regions`.
+    pub fn add_results(&mut self, doc: &Document, regions: &[locus_region::Region]) {
+        if !doc.booleans().values().any(|b| b.result.is_some()) {
+            return;
+        }
+        self.replaced = locus_doc::boolean::replaced(doc, regions);
+        for r in regions {
+            let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
+                continue;
+            };
+            let (Some(res), Some(layer)) = (
+                doc.boolean(id).and_then(|b| b.result.as_ref()),
+                locus_doc::regions::layer_of(doc, r),
+            ) else {
+                continue;
+            };
+            let loops: Vec<locus_region::Loop> =
+                std::iter::once(&r.outer).chain(&r.holes).cloned().collect();
+            if let Some(b) = loops
+                .iter()
+                .filter_map(locus_region::Loop::bbox)
+                .reduce(Aabb::union)
+            {
+                self.bounds = Some(self.bounds.map_or(b, |x| x.union(b)));
+            }
+            self.results.push(ResultStroke {
+                tag: EntityId::new(id.get()),
+                layer,
+                style: doc.resolved(res.style.clone()),
+                loops,
+            });
         }
     }
 }

@@ -382,6 +382,7 @@ impl AppState {
         };
         let (selection, hovered) = (&self.selection.items, self.selection.hover);
         let highlight = &self.selection.highlight;
+        let replaced = &self.doc.scene.replaced;
         let (flag_constraints, flag_entities) = self.flagged();
         self.draw_regions(&painter, rect, dark);
         self.draw_bed(&painter, rect, dark, settings);
@@ -399,6 +400,8 @@ impl AppState {
                 && matches!(item.shape, crate::scene::Shape::Point(_))
             {
                 Emphasis::Hidden
+            } else if replaced.curves.contains(&item.id) {
+                Emphasis::Replaced
             } else {
                 Emphasis::None
             }

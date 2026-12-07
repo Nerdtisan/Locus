@@ -364,6 +364,159 @@ pub fn replaced(doc: &Document, regions: &[Region]) -> Replaced {
     out
 }
 
+/// Booleans whose sources an edit lost (#645), each with its sources moved
+/// to where they are now. A source is keyed by the curves that bound it, so
+/// an edit that moves a curve (a drag, a Bézier handle) or adds one across
+/// it can split the face or change the curves bounding it, and the key
+/// stops matching. Like fills (#515), each such source moves to the regions
+/// now in its place: every region on its layer more than half of which lies
+/// in the face as it was. A region that is mostly elsewhere (the bigger
+/// half's face after the line between two halves goes, a shape moved away)
+/// is not the source, so a source with nothing in its place stays, and so
+/// does its warning.
+///
+/// `now` are the document's regions; `was` gives a lost source's faces as
+/// they were and their layer, or `None` when that isn't known.
+pub(crate) fn carry(
+    doc: &Document,
+    now: &[Region],
+    was: impl Fn(&RegionKey) -> Option<(Vec<Region>, Option<crate::LayerId>)>,
+) -> Vec<(BooleanId, Boolean)> {
+    let lost: BTreeSet<&RegionKey> = doc
+        .booleans
+        .values()
+        .flat_map(|b| b.targets.iter().chain(&b.tools))
+        .filter(|k| result_of(doc, k).is_none())
+        .filter(|k| now.binary_search_by(|r| r.key.cmp(k)).is_err())
+        .collect();
+    if lost.is_empty() {
+        return Vec::new();
+    }
+    // Regions a source can move to: ordinary faces, not results (a source
+    // inside its own result would make a cycle) nor letters (#538).
+    let open: Vec<(&Region, Option<crate::LayerId>)> = now
+        .iter()
+        .filter(|r| result_of(doc, &r.key).is_none() && !crate::text_regions::is_text(doc, r))
+        .map(|r| (r, crate::regions::layer_of(doc, r)))
+        .collect();
+    let mut moved: BTreeMap<&RegionKey, Vec<RegionKey>> = BTreeMap::new();
+    for k in lost {
+        let Some((old, layer)) = was(k) else {
+            continue;
+        };
+        let old_area = Area {
+            loops: old.iter().flat_map(|r| r.to_area().loops).collect(),
+        };
+        let Some(old_box) = old_area
+            .loops
+            .iter()
+            .filter_map(Loop::bbox)
+            .reduce(locus_geom::Aabb::union)
+        else {
+            continue;
+        };
+        let near = |b: locus_geom::Aabb| {
+            b.min.x <= old_box.max.x
+                && old_box.min.x <= b.max.x
+                && b.min.y <= old_box.max.y
+                && old_box.min.y <= b.max.y
+        };
+        let to: Vec<RegionKey> = open
+            .iter()
+            .filter(|(r, l)| {
+                *l == layer && r.outer.bbox().is_some_and(near) && {
+                    let size = r.area().abs();
+                    let inside = boolean(&r.to_area(), &old_area, BoolOp::Intersect).area();
+                    inside > 0.5 * size
+                }
+            })
+            .map(|(r, _)| r.key.clone())
+            .collect();
+        if !to.is_empty() {
+            moved.insert(k, to);
+        }
+    }
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    let remap = |keys: &[RegionKey]| -> Vec<RegionKey> {
+        let mut out: Vec<RegionKey> = Vec::new();
+        for k in keys {
+            for n in moved.get(k).map_or_else(|| vec![k.clone()], Clone::clone) {
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    };
+    doc.booleans
+        .iter()
+        .filter_map(|(id, b)| {
+            let targets = remap(&b.targets);
+            let tools = remap(&b.tools);
+            (targets != b.targets || tools != b.tools).then(|| {
+                (
+                    *id,
+                    Boolean {
+                        targets,
+                        tools,
+                        ..b.clone()
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// Lost sources found again in a file (#645): an older build saved them
+/// after an edit changed their curves. Without the document as it was, a
+/// source's face is rebuilt from its own curves on the current geometry,
+/// which finds one that its own curves now cross; a source whose curves no
+/// longer close anything stays lost.
+pub(crate) fn repair_sources(doc: &mut Document) {
+    if doc.booleans.is_empty() {
+        return;
+    }
+    let now = crate::regions::regions(doc);
+    let moves = carry(doc, &now, |k| own_faces(doc, k));
+    for (id, b) in moves {
+        doc.booleans.insert(id, b);
+    }
+}
+
+/// The faces the curves of `key` close on their own, on the current
+/// geometry, and their layer: what a source looked like before other curves
+/// of its own crossed it. `None` when one of its curves is gone or bounds
+/// none of those faces, or it is a piece of a cut layer (#459), whose face
+/// depends on the other layer.
+fn own_faces(doc: &Document, key: &RegionKey) -> Option<(Vec<Region>, Option<crate::LayerId>)> {
+    if crate::layer_links::tagged_layer(doc, key).is_some()
+        || !key
+            .bounds
+            .iter()
+            .all(|b| doc.entity(EntityId::new(*b)).is_some())
+    {
+        return None;
+    }
+    let curves: Vec<locus_region::Curve> = crate::regions::region_curves(doc)
+        .into_iter()
+        .filter(|c| key.bounds.contains(&c.key))
+        .collect();
+    let faces = locus_region::detect(&curves);
+    // The source used every one of its curves: faces that leave some out
+    // (a circle that moved away closes one on its own) aren't it.
+    let used: BTreeSet<u64> = faces
+        .iter()
+        .flat_map(|f| f.key.bounds.iter().copied())
+        .collect();
+    if !key.bounds.iter().all(|b| used.contains(b)) {
+        return None;
+    }
+    let layer = crate::regions::layer_of(doc, faces.first()?);
+    Some((faces, layer))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
