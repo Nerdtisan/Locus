@@ -1236,6 +1236,111 @@ impl AppState {
             }
         }
     }
+
+    /// Alt held as a drag starts on a joint (#646): give the grabbed curve
+    /// its own end point there, so the drag takes that end away and leaves
+    /// the other curves on the joint. A tangency held at the joint goes too
+    /// (it needs the shared point). One undo step, "Detach end"; the drag
+    /// that follows is its own. Returns the new point, or `None` when the end
+    /// nearest `at` isn't shared (an ordinary drag then).
+    pub(crate) fn detach_end(&mut self, grabbed: EntityId, at: Vec2) -> Option<EntityId> {
+        let doc = self.doc.sketcher.document();
+        let ends = |g: &Geom| match *g {
+            Geom::Line { start, end } | Geom::Arc { start, end, .. } => Some((start, end)),
+            Geom::Bezier { start, end, .. } => Some((start, end)),
+            _ => None,
+        };
+        let users = |p: EntityId| -> Vec<EntityId> {
+            doc.entities()
+                .iter()
+                .filter(|(_, e)| ends(&e.geom).is_some_and(|(a, b)| a == p || b == p))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let (curve, joint) = match &doc.entity(grabbed)?.geom {
+            // On a joint, the curve nearest the press is the one that leaves.
+            Geom::Point { .. } => {
+                let curve = self
+                    .doc
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|i| i.ends.is_some_and(|(a, b)| a == grabbed || b == grabbed))
+                    .min_by(|a, b| {
+                        crate::hit::distance(&a.shape, at)
+                            .total_cmp(&crate::hit::distance(&b.shape, at))
+                    })?
+                    .id;
+                (curve, grabbed)
+            }
+            g => {
+                let (a, b) = ends(g)?;
+                let d = |p| doc.point_pos(p).map_or(f64::MAX, |q: Vec2| q.distance(at));
+                (grabbed, if d(a) <= d(b) { a } else { b })
+            }
+        };
+        let others: Vec<EntityId> = users(joint).into_iter().filter(|u| *u != curve).collect();
+        if others.is_empty() {
+            return None;
+        }
+        let point = doc.entity(joint)?;
+        let new = EntityId::new(doc.next_id());
+        let swap = |p: EntityId| if p == joint { new } else { p };
+        let geom = match doc.entity(curve)?.geom {
+            Geom::Line { start, end } => Geom::Line {
+                start: swap(start),
+                end: swap(end),
+            },
+            Geom::Arc { center, start, end } => Geom::Arc {
+                center,
+                start: swap(start),
+                end: swap(end),
+            },
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            } => Geom::Bezier {
+                start: swap(start),
+                start_ctrl,
+                end_ctrl,
+                end: swap(end),
+            },
+            _ => return None,
+        };
+        let mut commands = vec![
+            Command::AddEntity {
+                layer: point.layer,
+                construction: point.construction,
+                geom: point.geom.clone(),
+                style: point.style.clone(),
+            },
+            Command::ModifyEntity { id: curve, geom },
+        ];
+        commands.extend(
+            doc.constraints()
+                .iter()
+                .filter(|(_, c)| match c {
+                    locus_doc::Constraint::Tangent { a, b } => {
+                        (*a == curve && others.contains(b)) || (*b == curve && others.contains(a))
+                    }
+                    _ => false,
+                })
+                .map(|(id, _)| Command::RemoveConstraint { id: *id }),
+        );
+        let cmd = Command::Compound {
+            label: "Detach end".to_owned(),
+            commands,
+        };
+        match self.apply(&cmd) {
+            Ok(()) => Some(new),
+            Err(e) => {
+                self.doc.notice = Some(e.to_string());
+                None
+            }
+        }
+    }
 }
 
 /// The number shown in the dimension editor: mm or inches, degrees for angles.
@@ -2490,5 +2595,71 @@ mod tests {
         assert!(c.selection.items.len() > 1);
         c.clear_selection();
         assert_eq!(c.doc.sketcher.document(), &before);
+    }
+
+    /// #646: Alt-dragging a joint detaches the grabbed curve's end; a plain
+    /// drag keeps every curve on it. One undo step brings the joint back.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn alt_drag_on_a_joint_detaches_the_nearest_curve() {
+        use crate::tools::Pick;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::Bezier);
+        // Two pen curves meeting at (20, 0), the second pulled smooth so a
+        // tangency holds the joint.
+        c.tool_event(ToolEvent::Click(Pick::free(Vec2::ZERO)), None, Units::Mm);
+        c.tool_event(
+            ToolEvent::Drag {
+                from: Pick::free(Vec2::new(20.0, 0.0)),
+                to: Vec2::new(25.0, 3.0),
+            },
+            None,
+            Units::Mm,
+        );
+        c.tool_event(
+            ToolEvent::Click(Pick::free(Vec2::new(40.0, 10.0))),
+            None,
+            Units::Mm,
+        );
+        c.set_tool(Tool::Select);
+        let beziers = |c: &AppState| -> Vec<(EntityId, EntityId, EntityId)> {
+            c.document()
+                .entities()
+                .iter()
+                .filter_map(|(id, e)| match e.geom {
+                    Geom::Bezier { start, end, .. } => Some((id, start, end)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let curves = beziers(&c);
+        assert_eq!(curves.len(), 2);
+        let joint = curves[0].2;
+        assert_eq!(curves[1].1, joint);
+        assert_eq!(c.document().constraints().len(), 1, "the smooth joint");
+        let before = c.document().clone();
+        // An end that isn't shared: no detach.
+        assert_eq!(c.detach_end(curves[0].0, Vec2::new(1.0, 0.0)), None);
+        // Grabbed on the joint, nearer the second curve: it leaves.
+        let new = c.detach_end(joint, Vec2::new(22.0, 1.0)).unwrap();
+        let after = beziers(&c);
+        assert_eq!((after[0].2, after[1].1), (joint, new));
+        assert_eq!(c.document().point_pos(new), c.document().point_pos(joint));
+        assert!(c.document().constraints().is_empty(), "tangency dropped");
+        assert_eq!(c.undo_label(), Some("Detach end"));
+        // Dragging the new end leaves the first curve where it was.
+        assert!(c.begin_drag(new, Vec2::new(20.0, 0.0)));
+        c.doc.sketcher.drag_to(Vec2::new(20.0, 8.0)).unwrap();
+        c.doc.sketcher.end_drag().unwrap();
+        c.rebuild();
+        let p = |id| c.document().point_pos(id).unwrap();
+        assert!(p(joint).distance(Vec2::new(20.0, 0.0)) < 1e-6);
+        assert!(p(new).distance(Vec2::new(20.0, 8.0)) < 1e-6);
+        c.undo();
+        c.undo();
+        // Ids are never reused, so only next_id stays moved on.
+        assert_eq!(c.document().entities(), before.entities());
+        assert_eq!(c.document().constraints(), before.constraints());
     }
 }

@@ -36,6 +36,10 @@ const FIXED: &[(&str, &str)] = &[
     ("Enter", "Commit"),
     ("Tab", "Next typed field"),
     ("Alt (hold)", "Suppress auto-constraints"),
+    (
+        "Alt + drag a joint",
+        "Detach that end from the other curves",
+    ),
     ("Space + drag", "Pan"),
     ("Middle-drag", "Pan"),
     ("Wheel", "Zoom about the cursor"),

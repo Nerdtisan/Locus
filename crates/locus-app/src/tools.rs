@@ -108,7 +108,9 @@ impl Tool {
     /// What the next click does, for the status line.
     pub fn prompt(self, clicks: usize) -> &'static str {
         match (self, clicks) {
-            (Tool::Select, _) => "Click to select, drag for a box",
+            (Tool::Select, _) => {
+                "Click to select, drag to move or for a box (Alt-drag a joint detaches that end)"
+            }
             (Tool::Point, _) => "Click to place a point",
             (Tool::Line, 0) => "Line: click the start point",
             (Tool::Line, _) => "Line: click the next point (Enter finishes, Esc cancels)",
