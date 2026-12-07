@@ -238,6 +238,11 @@ impl AppState {
         } else {
             HIT_TOL_PT
         };
+        // Never tighter than the snap ring itself (#662).
+        self.view.close_pt = settings
+            .drawing
+            .close_distance_pt()
+            .map(|pt| pt.max(self.view.tol_pt));
         if let Some(due) = self.view.touches.long_press_due(now) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(due + 0.01));
@@ -677,6 +682,17 @@ impl AppState {
                 .then(|| grid::minor_step(self.view.camera.pt_per_mm).0),
         };
         let snap = self.tools.host.tool().snap();
+        // Close the shape near its start, when the user turned that on
+        // (#662): it wins over every other snap, the grid included.
+        if let (Some(pt), Some(first)) = (self.view.close_pt, snap.close)
+            && let Some(pos) = self.doc.scene.items.iter().find_map(|i| match i.shape {
+                crate::scene::Shape::Point(p) if i.id == first => Some(p),
+                _ => None,
+            })
+            && world.distance(pos) <= pt / self.view.camera.pt_per_mm
+        {
+            return Pick::at_point(pos, first);
+        }
         let anchor = snap.anchor.map(|(pos, point)| infer::Anchor { pos, point });
         infer::infer(
             &self.doc.scene.items,
@@ -1510,5 +1526,102 @@ mod snap_tests {
             "the last curve ends on the start point: {curves:?}"
         );
         assert!(!c.is_drawing(), "closing ends the chain");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod close_tests {
+    use super::*;
+    use locus_doc::{EntityId, Geom};
+
+    /// A pen square at 10 pt/mm, drawn up to its fourth corner, with grid
+    /// snap on and the close distance `close_pt` (None: the option off).
+    fn square(close_pt: Option<f64>) -> AppState {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.display.snap_grid = true;
+        c.view.display.snap_geometry = true;
+        c.view.camera.pt_per_mm = 10.0;
+        c.view.close_pt = close_pt;
+        c.set_tool(Tool::Bezier);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)] {
+            let pick = c.designate(Vec2::new(x, y), true);
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        c
+    }
+
+    fn first_point(c: &AppState) -> EntityId {
+        c.doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Bezier { start, .. } => Some(start),
+                _ => None,
+            })
+            .min()
+            .unwrap()
+    }
+
+    fn points(c: &AppState) -> usize {
+        c.doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Point { .. }))
+            .count()
+    }
+
+    /// #662: with "Close shapes near the start" on, a click 10 pt from the
+    /// first point (outside the 6 pt snap ring) closes the shape on it.
+    #[test]
+    fn a_click_near_the_start_closes_the_shape_when_turned_on() {
+        let near = Vec2::new(0.7, 0.7); // 9.9 pt from the start
+        let mut c = square(Some(12.0));
+        let first = first_point(&c);
+        let before = points(&c);
+        let pick = c.designate(near, true);
+        assert_eq!(pick.point, Some(first), "the close marker shows");
+        c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        assert!(!c.is_drawing(), "closing ends the chain");
+        // The closing curve's two handles, and no new end point.
+        assert_eq!(points(&c), before + 2, "no extra end point");
+        // Outside the distance: not the start.
+        let mut c = square(Some(12.0));
+        assert_ne!(c.designate(Vec2::new(1.5, 0.0), true).point, Some(first));
+        // Off: the same click makes a new point and the pen goes on.
+        let mut off = square(None);
+        let pick = off.designate(near, true);
+        assert_ne!(pick.point, Some(first_point(&off)));
+        off.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        assert!(off.is_drawing());
+        // Just after the first click there is nothing to close yet.
+        c.set_tool(Tool::Select);
+        c.set_tool(Tool::Bezier);
+        let pick = c.designate(Vec2::new(50.0, 50.0), true);
+        c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        assert_eq!(c.tools.host.tool().snap().close, None);
+    }
+
+    /// #662: the Line tool's chains close the same way.
+    #[test]
+    fn a_line_chain_closes_near_its_start() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.camera.pt_per_mm = 10.0;
+        c.view.close_pt = Some(12.0);
+        c.set_tool(Tool::Line);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0)] {
+            let pick = c.designate(Vec2::new(x, y), true);
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        let pick = c.designate(Vec2::new(0.8, 0.5), true);
+        assert!(pick.point.is_some());
+        c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        assert!(!c.is_drawing(), "closed: the chain ends");
     }
 }

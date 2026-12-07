@@ -196,6 +196,8 @@ Distance (point–point, point–line, line–line parallel), horizontal distanc
 ### 6.1 Sketch tools (v1)
 Line / polyline, rectangle (2-point, centre, 3-point rotated), circle (centre, 2-point, 3-point), arc (3-point, centre, tangent), polygon (inscribed/circumscribed, n sides), slot, Bézier pen tool, point.
 
+**Closing near the start (M6, #662):** a line or pen chain closes when a click lands on its first point. With **Preferences ▸ Drawing ▸ Close shapes near the start** on (off by default; an app setting, not stored in the document), a click within the **Close distance** (screen points, 6–40, default 12, never less than the snap radius) closes it on that point, even where the grid or a curve is nearer, and the point's snap marker shows first.
+
 ### 6.2 Modify tools (v1)
 Trim, extend, break/split, fillet (adds tangent arc + constraints), chamfer, offset (live/constrained offset entity), mirror (adds symmetric constraints), linear pattern, circular pattern, move/rotate/scale (respecting constraints), toggle construction.
 

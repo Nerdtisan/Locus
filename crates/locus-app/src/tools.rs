@@ -531,6 +531,16 @@ impl Draft {
         }
     }
 
+    /// The first point of the line or pen chain being drawn, which a click
+    /// on it closes, once the chain has moved on from it (#662).
+    pub fn close_target(&self) -> Option<EntityId> {
+        if !matches!(self.tool, Tool::Line | Tool::Bezier) {
+            return None;
+        }
+        let first = self.chain_first?;
+        (self.nodes.first()?.id() != Some(first)).then_some(first)
+    }
+
     /// May the next point snap onto a curve (becoming point-on-curve)?
     pub fn curve_snap(&self) -> bool {
         match self.tool {
