@@ -28,7 +28,7 @@ use std::path::PathBuf;
 pub enum Insert {
     Svg,
     Dxf,
-    /// A PNG or JPEG to trace over (#390).
+    /// An image to trace over (#390): PNG or JPEG, or BMP, TIFF, WebP or GIF as PNG (#630).
     Image,
     Any,
 }
@@ -39,8 +39,8 @@ impl Insert {
         match self {
             Insert::Svg => "SVG",
             Insert::Dxf => "DXF",
-            Insert::Image => "PNG or JPEG",
-            Insert::Any => "SVG, DXF, PNG or JPEG",
+            Insert::Image => "PNG, JPEG, BMP, TIFF, WebP or GIF",
+            Insert::Any => "SVG, DXF or an image",
         }
     }
 
@@ -49,8 +49,13 @@ impl Insert {
         match self {
             Insert::Svg => &["svg"],
             Insert::Dxf => &["dxf"],
-            Insert::Image => &["png", "jpg", "jpeg"],
-            Insert::Any => &["svg", "dxf", "png", "jpg", "jpeg"],
+            // BMP, TIFF, WebP and GIF are converted to PNG (#630).
+            Insert::Image => &[
+                "png", "jpg", "jpeg", "bmp", "dib", "tif", "tiff", "webp", "gif",
+            ],
+            Insert::Any => &[
+                "svg", "dxf", "png", "jpg", "jpeg", "bmp", "dib", "tif", "tiff", "webp", "gif",
+            ],
         }
     }
 
@@ -60,8 +65,8 @@ impl Insert {
         match self {
             Insert::Svg => ".svg",
             Insert::Dxf => ".dxf",
-            Insert::Image => ".png,.jpg,.jpeg",
-            Insert::Any => ".svg,.dxf,.png,.jpg,.jpeg",
+            Insert::Image => ".png,.jpg,.jpeg,.bmp,.dib,.tif,.tiff,.webp,.gif",
+            Insert::Any => ".svg,.dxf,.png,.jpg,.jpeg,.bmp,.dib,.tif,.tiff,.webp,.gif",
         }
     }
 }
@@ -128,6 +133,9 @@ pub struct FileIo {
     notice: Option<String>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
+    /// Said with the next reference import's result: an animated GIF or
+    /// WebP keeps only its first frame (#630).
+    import_note: Option<String>,
     /// A large image waiting for "Import downsampled" (#533).
     large_image: Option<LargeImage>,
     pending: Option<Action>,
@@ -167,6 +175,7 @@ impl FileIo {
             error: None,
             notice: None,
             reference_notice: None,
+            import_note: None,
             large_image: None,
             pending: None,
             export: None,
@@ -384,7 +393,7 @@ impl FileIo {
         if ui
             .button("Import reference…")
             .on_hover_text(
-                "Add an SVG or DXF as locked reference geometry to trace, snap and constrain to, or a PNG or JPEG image to trace over. It is never exported.",
+                "Add an SVG or DXF as locked reference geometry to trace, snap and constrain to, or an image (PNG, JPEG, BMP, TIFF, WebP or GIF) to trace over. It is never exported.",
             )
             .clicked()
         {
@@ -617,6 +626,26 @@ impl FileIo {
     /// Import `bytes`, or ask first when the document would keep a smaller
     /// copy of an image (#533).
     fn take_reference(&mut self, canvas: &mut AppState, name: String, bytes: Vec<u8>) {
+        // BMP, TIFF, WebP and GIF become PNG first (#630), so a large one
+        // is offered the smaller copy too.
+        let bytes = match locus_import::raster::convert(&bytes) {
+            Ok(Some(c)) if c.first_frame_only => {
+                // Converted here, so the importer can't tell: say it with
+                // the import's result.
+                self.import_note = Some(format!(
+                    "The {} is animated: only its first frame is imported.",
+                    c.from
+                ));
+                c.png
+            }
+            Ok(Some(c)) => c.png,
+            Ok(None) => bytes,
+            Err(e) => {
+                self.import_note = None;
+                self.error = Some(format!("Could not import the image: {e}."));
+                return;
+            }
+        };
         match locus_import::raster::plan(&bytes) {
             Ok(plan) if plan.downsampled.is_some() => {
                 self.large_image = Some(LargeImage { name, bytes, plan });
@@ -667,7 +696,7 @@ impl FileIo {
                     } else {
                         "Imported as a locked reference layer. It is never exported; snap and constrain to it."
                     });
-                    for w in warnings {
+                    for w in warnings.into_iter().chain(self.import_note.take()) {
                         msg.push('\n');
                         msg.push_str(&w);
                     }
