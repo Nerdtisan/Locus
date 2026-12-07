@@ -89,7 +89,7 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
                 && !gone.contains(&e.source)
                 && doc.entity(source).is_some_and(|x| !x.construction);
             if !stays {
-                edges.push(e.clone());
+                edges.push(*e);
                 continue;
             }
             // Letters never split other shapes, so a kept letter can't

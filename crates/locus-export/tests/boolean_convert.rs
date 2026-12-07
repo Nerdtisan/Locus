@@ -77,7 +77,7 @@ fn subtract(
 }
 
 /// What the export draws and fills, without entity IDs: each path's
-/// closure, length and box, and each fill's colour and area.
+/// closure, length and box, and per fill colour the length of its outline.
 fn picture(doc: &Document) -> (Vec<String>, Vec<String>) {
     let m = prepare(doc, false).model;
     let mut paths: Vec<String> = m
@@ -94,20 +94,21 @@ fn picture(doc: &Document) -> (Vec<String>, Vec<String>) {
         })
         .collect();
     paths.sort();
-    let mut fills: Vec<String> = m
-        .fills
+    // Per colour: the same area may be one fill or a fill and an island.
+    let mut by_colour: std::collections::BTreeMap<[u8; 3], f64> = Default::default();
+    for f in &m.fills {
+        let len: f64 = f
+            .paths
+            .iter()
+            .flat_map(|p| &p.segs)
+            .map(|s| s.shape.length())
+            .sum();
+        *by_colour.entry(f.colour).or_default() += len;
+    }
+    let fills = by_colour
         .iter()
-        .map(|f| {
-            let len: f64 = f
-                .paths
-                .iter()
-                .flat_map(|p| &p.segs)
-                .map(|s| s.shape.length())
-                .sum();
-            format!("{:?} {len:.4}", f.colour)
-        })
+        .map(|(c, len)| format!("{c:?} {len:.4}"))
         .collect();
-    fills.sort();
     (paths, fills)
 }
 
@@ -177,7 +178,7 @@ fn a_curve_that_outlines_something_else_stays_once() {
             },
         ));
     }
-    let mut line = |ed: &mut Editor, a: usize, b: usize| {
+    let line = |ed: &mut Editor, a: usize, b: usize| {
         add(
             ed,
             Geom::Line {
@@ -220,7 +221,7 @@ fn a_curve_that_outlines_something_else_stays_once() {
     // The fill is on the new left half, in the same place.
     let k = key_at(&ed, 1.0, 1.0);
     assert_eq!(
-        ed.document().region_fill(&k).map(|f| f.fill.clone()),
+        ed.document().region_fill(&k).map(|f| f.fill),
         Some(RegionFill::colour([0, 0, 200]).fill)
     );
 }
@@ -329,6 +330,18 @@ fn a_kept_letter_is_refused_unless_the_text_cuts_out() {
             dir,
             text: Box::new(text),
         },
+    })
+    .unwrap();
+    // Every piece of the result blue: with Cut out, the letters' counters
+    // are pieces of their own.
+    let pieces: Vec<RegionKey> = locus_doc::regions::regions(ed.document())
+        .into_iter()
+        .filter(|r| r.key.bounds == [id.get()])
+        .map(|r| r.key)
+        .collect();
+    ed.apply(&Command::SetRegionFill {
+        regions: pieces,
+        fill: Some(RegionFill::colour([0, 0, 200])),
     })
     .unwrap();
     let before = picture(ed.document());
