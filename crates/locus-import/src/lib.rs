@@ -96,8 +96,12 @@ pub enum ImportError {
     BadDxf,
     #[error("binary DXF files are not supported; save as ASCII DXF")]
     BinaryDxf,
-    #[error("only SVG, ASCII DXF, PNG and JPEG files can be imported")]
+    #[error("only SVG, ASCII DXF, PNG, JPEG, BMP, TIFF, WebP and GIF files can be imported")]
     UnknownFormat,
+    /// A kind of BMP, TIFF, WebP or GIF the decoder doesn't read (#630),
+    /// e.g. a CMYK TIFF.
+    #[error("this {0} can't be read (an unsupported kind of {0}): save it as PNG first")]
+    UnsupportedImage(&'static str),
     #[error("the image is damaged and can't be read")]
     BadImage,
     /// Its size, and that the size is the problem (#533).
@@ -180,10 +184,22 @@ pub fn reference_command_at(
     bytes: &[u8],
     centre: locus_geom::Vec2,
 ) -> Result<(locus_doc::command::Command, Vec<String>), ImportError> {
+    // BMP, TIFF, WebP and GIF become PNG first (#630), so the document,
+    // export, tracing and calibration only ever see PNG and JPEG.
+    let converted = raster::convert(bytes)?;
+    let bytes = converted.as_ref().map_or(bytes, |c| c.png.as_slice());
     if locus_doc::image::ImageFormat::sniff(bytes).is_some() {
         let image = raster::reference_image(bytes, centre)?;
         let mut warnings =
             vec!["The image is placed at 96 dpi: use Calibrate to set its real scale.".to_owned()];
+        if let Some(c) = &converted
+            && c.first_frame_only
+        {
+            warnings.push(format!(
+                "The {} is animated: only its first frame is imported.",
+                c.from
+            ));
+        }
         let (w, h) = (image.width_px, image.height_px);
         if let Ok(plan) = raster::plan(bytes)
             && plan.downsampled.is_some()

@@ -14,7 +14,8 @@ workspace = true
 [dependencies]
 locus-geom.workspace = true
 locus-doc.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# BMP, TIFF, WebP and GIF are converted to PNG on import (#630).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
 # The version `image` uses, for reading a large PNG row by row (#533).
 png = "0.18"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
