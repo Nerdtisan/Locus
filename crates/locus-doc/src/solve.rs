@@ -422,6 +422,24 @@ impl Sketcher {
         Ok(())
     }
 
+    /// Finish the drag and apply `join` (the constraints that hold the
+    /// dragged point where it was let go, #647), together as **one** undo
+    /// step labelled as the drag. If `join` is refused, the drag stays
+    /// recorded on its own and the error is returned.
+    ///
+    /// # Errors
+    /// As [`Self::end_drag`], or whatever validation rejected `join`.
+    pub fn end_drag_and_apply(&mut self, join: &Command) -> Result<(), DocError> {
+        let before = self.editor.undo_depth();
+        self.end_drag()?;
+        let dragged = self.editor.undo_depth() > before;
+        self.apply(join)?;
+        if dragged {
+            self.editor.merge_last_two();
+        }
+        Ok(())
+    }
+
     /// Abandon the drag (Esc): the geometry goes back to the start, exactly.
     pub fn cancel_drag(&mut self) {
         if let Some(drag) = self.drag.take() {

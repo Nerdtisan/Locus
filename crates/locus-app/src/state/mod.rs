@@ -1229,6 +1229,13 @@ impl AppState {
         };
         match self.doc.sketcher.begin_drag_with(point, &followers) {
             Ok(()) => {
+                // Text (dragged with followers) moves freely; a point snaps
+                // and joins like a drawing tool's click (#647).
+                self.tools.drag_snap = followers.is_empty().then(|| tools::DragSnap {
+                    point,
+                    skip: self.drag_skip(point),
+                    pick: None,
+                });
                 self.tools.dragging = true;
                 self.doc.notice = None;
                 true
@@ -1343,6 +1350,94 @@ impl AppState {
                 None
             }
         }
+    }
+
+    /// What a drag of `point` may not snap onto (#647): the point, the
+    /// points held coincident with it, every entity built on those points
+    /// (with that entity's own points), and whatever a constraint ties to
+    /// them. All of it moves with the drag, so snapping onto it would join
+    /// the point to itself or collapse its own curve.
+    fn drag_skip(&self, point: EntityId) -> BTreeSet<EntityId> {
+        let doc = self.doc.sketcher.document();
+        let mut group = BTreeSet::from([point]);
+        for c in doc.constraints().values() {
+            if let locus_doc::Constraint::Coincident { a, b } = c {
+                if *a == point {
+                    group.insert(*b);
+                } else if *b == point {
+                    group.insert(*a);
+                }
+            }
+        }
+        let mut skip = group.clone();
+        for (id, e) in doc.entities().iter() {
+            let refs = e.geom.point_refs();
+            if refs.iter().any(|r| group.contains(r)) {
+                skip.insert(id);
+                skip.extend(refs);
+            }
+        }
+        for c in doc.constraints().values() {
+            let refs = c.references();
+            if refs.iter().any(|r| group.contains(r)) {
+                skip.extend(refs);
+            }
+        }
+        skip
+    }
+
+    /// Where a point drag goes for the pointer at `world` (#647): snapped as
+    /// a drawing tool's click is (points, then curves, then the grid, by the
+    /// View snap options), or `world` itself when `snap` is off (Alt held)
+    /// or nothing is being snapped. Remembers the snap for release.
+    pub(crate) fn drag_snap(&mut self, world: Vec2, snap: bool) -> Vec2 {
+        let opts = self.snap_options(true);
+        let Some(ds) = self.tools.drag_snap.as_mut() else {
+            return world;
+        };
+        if !snap {
+            ds.pick = None;
+            return world;
+        }
+        let items: Vec<crate::scene::Item> = self
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| !ds.skip.contains(&i.id))
+            .cloned()
+            .collect();
+        let pick = crate::infer::infer(&items, opts, Tool::Select, None, true, world);
+        ds.pick = Some(pick);
+        pick.pos
+    }
+
+    /// Release a drag (#647): with `join`, the dragged point is held on
+    /// what it snapped to (coincident, on a curve, a midpoint), in the same
+    /// undo step as the drag. Without a snap target it ends as before.
+    ///
+    /// # Errors
+    /// Ending the drag failed, or the join was refused (the drag is kept).
+    pub(crate) fn finish_drag(&mut self, join: bool) -> Result<(), DocError> {
+        let snap = self.tools.drag_snap.take();
+        let joins = snap
+            .filter(|_| join)
+            .and_then(|s| s.pick.map(|p| p.joins(s.point)))
+            .unwrap_or_default();
+        let result = if joins.is_empty() {
+            self.doc.sketcher.end_drag()
+        } else {
+            let cmd = Command::Compound {
+                label: "Join".to_owned(),
+                commands: joins
+                    .into_iter()
+                    .map(|constraint| Command::AddConstraint { constraint })
+                    .collect(),
+            };
+            self.doc.sketcher.end_drag_and_apply(&cmd)
+        };
+        self.rebuild();
+        result
     }
 }
 
@@ -2664,5 +2759,112 @@ mod tests {
         // Ids are never reused, so only next_id stays moved on.
         assert_eq!(c.document().entities(), before.entities());
         assert_eq!(c.document().constraints(), before.constraints());
+    }
+
+    /// Builds a line through the command API (#647 tests).
+    #[allow(clippy::unwrap_used)]
+    fn test_line(c: &mut AppState, a: Vec2, b: Vec2) -> (EntityId, EntityId, EntityId) {
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, geom| {
+            c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            });
+            c.document()
+                .entities()
+                .iter()
+                .map(|(i, _)| i)
+                .last()
+                .unwrap()
+        };
+        let p = add(c, Geom::Point { pos: a });
+        let q = add(c, Geom::Point { pos: b });
+        (add(c, Geom::Line { start: p, end: q }), p, q)
+    }
+
+    /// One drag of `point` from `from` to `to`, as the canvas does it
+    /// (#647): snapped each frame, joined on release.
+    #[allow(clippy::unwrap_used)]
+    fn snapped_drag(c: &mut AppState, point: EntityId, from: Vec2, to: Vec2) {
+        assert!(c.begin_drag(point, from));
+        for i in 1..=4 {
+            let w = from + (to - from) * (f64::from(i) / 4.0);
+            let at = c.drag_snap(w, true);
+            c.doc.sketcher.drag_to(at).unwrap();
+            c.rebuild();
+        }
+        c.finish_drag(true).unwrap();
+    }
+
+    /// #647: an end point dragged onto a line snaps onto it and, on release,
+    /// stays on it (point-on-curve) in the same undo step as the drag, so it
+    /// follows the line when the line moves.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn dragged_end_snaps_onto_a_line_and_stays_on_it() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let (l1, p1, q1) = test_line(&mut c, Vec2::ZERO, Vec2::new(40.0, 0.0));
+        let (_, p2, _) = test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 30.0));
+        let steps = c.doc.sketcher.editor().history().steps.len();
+        snapped_drag(&mut c, p2, Vec2::new(10.0, 10.0), Vec2::new(15.0, 0.3));
+        let pos = |c: &AppState, id| c.document().point_pos(id).unwrap();
+        assert!(
+            pos(&c, p2).distance(Vec2::new(15.0, 0.0)) < 1e-6,
+            "{:?}",
+            pos(&c, p2)
+        );
+        let on = locus_doc::Constraint::PointOnCurve {
+            point: p2,
+            curve: l1,
+        };
+        assert!(c.document().constraints().iter().any(|(_, k)| *k == on));
+        assert_eq!(
+            c.doc.sketcher.editor().history().steps.len(),
+            steps + 1,
+            "one undo step"
+        );
+        // The line moves: the joined end goes with it.
+        snapped_drag(&mut c, q1, Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0));
+        // (The solver may move the line's other end a little too.)
+        let (a, b, p) = (pos(&c, p1), pos(&c, q1), pos(&c, p2));
+        let cross = (b - a).x * (p - a).y - (b - a).y * (p - a).x;
+        assert!(cross.abs() / b.length() < 1e-6, "on the moved line: {p:?}");
+        // One undo puts the end back where it was, unjoined.
+        c.undo();
+        c.undo();
+        assert!(pos(&c, p2).distance(Vec2::new(10.0, 10.0)) < 1e-6);
+        assert!(c.document().constraints().is_empty());
+    }
+
+    /// #647: with Snap to curves off the end lands where it was let go,
+    /// unjoined; onto a point it joins with a coincident.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn dragged_end_joins_points_and_obeys_snap_to_curves() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        c.view.display.snap_curves = false;
+        let (_, _, q1) = test_line(&mut c, Vec2::ZERO, Vec2::new(40.0, 0.0));
+        let (_, p2, _) = test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 30.0));
+        let pos = |c: &AppState, id| c.document().point_pos(id).unwrap();
+        snapped_drag(&mut c, p2, Vec2::new(10.0, 10.0), Vec2::new(15.0, 0.3));
+        assert!(pos(&c, p2).distance(Vec2::new(15.0, 0.3)) < 1e-6);
+        assert!(c.document().constraints().is_empty(), "no join");
+        // Points still snap: onto the first line's end.
+        snapped_drag(&mut c, p2, Vec2::new(15.0, 0.3), Vec2::new(39.8, 0.2));
+        assert!(pos(&c, p2).distance(Vec2::new(40.0, 0.0)) < 1e-6);
+        let joined = locus_doc::Constraint::Coincident { a: p2, b: q1 };
+        let swapped = locus_doc::Constraint::Coincident { a: q1, b: p2 };
+        assert!(
+            c.document()
+                .constraints()
+                .iter()
+                .any(|(_, k)| *k == joined || *k == swapped)
+        );
     }
 }

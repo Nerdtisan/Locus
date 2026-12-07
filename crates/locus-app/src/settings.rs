@@ -256,6 +256,10 @@ pub struct Display {
     pub snap_grid: bool,
     /// Picks snap onto points and curves.
     pub snap_geometry: bool,
+    /// With `snap_geometry`: picks and drags also snap onto lines and curves
+    /// (on the curve, its midpoint, an intersection, its extension). Off,
+    /// only points snap (#647).
+    pub snap_curves: bool,
     pub rulers: bool,
     pub construction: bool,
     pub dimensions: bool,
@@ -274,6 +278,7 @@ impl Default for Display {
             grid: true,
             snap_grid: true,
             snap_geometry: true,
+            snap_curves: true,
             rulers: false,
             construction: true,
             dimensions: true,
