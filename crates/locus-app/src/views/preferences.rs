@@ -83,6 +83,8 @@ fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
         .on_hover_text("Coincident, horizontal, vertical and so on, as you draw");
         crate::theme::checkbox(ui, &mut settings.display.snap_grid, "Snap to grid");
         crate::theme::checkbox(ui, &mut settings.display.snap_geometry, "Snap to geometry");
+        crate::theme::checkbox(ui, &mut settings.display.snap_curves, "Snap to curves")
+            .on_hover_text("With Snap to geometry: lines and curves snap too, not only points");
     });
     section(ui, "Geometry", |ui| {
         row(ui, "Expand tolerance", |ui| {

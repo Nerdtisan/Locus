@@ -2766,6 +2766,25 @@ impl Editor {
         Ok(())
     }
 
+    /// How many steps can be undone.
+    pub(crate) fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Fold the newest undo step into the one before it, keeping that one's
+    /// label: e.g. the join a drag ends in becomes part of the drag (#647).
+    /// Does nothing with fewer than two steps.
+    pub(crate) fn merge_last_two(&mut self) {
+        if self.undo.len() < 2 {
+            return;
+        }
+        if let Some(t) = self.undo.pop()
+            && let Some(prev) = self.undo.last_mut()
+        {
+            prev.patches.extend(t.patches);
+        }
+    }
+
     /// Run the second solve phase and add its changes to the last undo step
     /// (the one a drag just recorded; ADR 0015).
     pub(crate) fn late_into_last(

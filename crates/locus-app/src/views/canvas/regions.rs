@@ -110,6 +110,16 @@ fn empty_reason(op: BoolOp) -> &'static str {
     }
 }
 
+/// What to click next while setting a boolean up (#602).
+fn pick_prompt(op: BoolOp, picked: usize) -> &'static str {
+    match (op, picked) {
+        (BoolOp::Subtract, 0) => "Click what to cut away.",
+        (BoolOp::Intersect, 0) => "Click the shapes to keep only what is inside them.",
+        (BoolOp::Union, 0) => "Click shapes to add.",
+        _ => "Click another to add it, or a picked one to drop it.",
+    }
+}
+
 fn is_empty(area: &Area) -> bool {
     area.loops.is_empty()
 }
@@ -163,9 +173,73 @@ fn fill_with(
     varies: bool,
 ) {
     const PIECE_PT: f32 = 3.0;
-    // Rows are found in world space (f64) against the exact line and arc
-    // edges, so the fill stays exact at any zoom without flattening (#333,
-    // #338); only the clipped spans are narrowed to screen points.
+    let mut mesh = Mesh::default();
+    spans(view, rect, loops, &mut |l, r, y| {
+        if !varies {
+            mesh.add_colored_rect(
+                Rect::from_min_max(Pos2::new(l, y - 0.5), Pos2::new(r, y + 0.5)),
+                colour_at(Vec2::ZERO),
+            );
+            return;
+        }
+        let mut a = l;
+        while a < r {
+            let b = (a + PIECE_PT).min(r);
+            let mid = view.to_world(Pos2::new((a + b) / 2.0, y), rect);
+            mesh.add_colored_rect(
+                Rect::from_min_max(Pos2::new(a, y - 0.5), Pos2::new(b, y + 0.5)),
+                colour_at(mid),
+            );
+            a = b;
+        }
+    });
+    painter.add(mesh);
+}
+
+/// Diagonal stripes over `loops` (#602): a band of `colour` edged in
+/// white, so a boolean's sides read over any fill, light or dark, and by
+/// their direction (`slope` +1 or -1) as well as their colour.
+fn stripes(
+    painter: &Painter,
+    view: &View,
+    rect: Rect,
+    loops: &[Loop],
+    colour: Color32,
+    slope: f32,
+) {
+    const PERIOD: f32 = 10.0;
+    const BAND: f32 = 3.0;
+    const EDGE: f32 = 1.5;
+    let white = Color32::from_rgba_unmultiplied(255, 255, 255, 190);
+    let mut mesh = Mesh::default();
+    spans(view, rect, loops, &mut |l, r, y| {
+        let shift = slope * y;
+        let mut x0 = ((l + shift) / PERIOD).floor() * PERIOD - shift - PERIOD;
+        while x0 < r {
+            for (a, b, c) in [
+                (x0, x0 + BAND, colour),
+                (x0 + BAND, x0 + BAND + EDGE, white),
+            ] {
+                let (a, b) = (a.max(l), b.min(r));
+                if b > a {
+                    mesh.add_colored_rect(
+                        Rect::from_min_max(Pos2::new(a, y - 0.5), Pos2::new(b, y + 0.5)),
+                        c,
+                    );
+                }
+            }
+            x0 += PERIOD;
+        }
+    });
+    painter.add(mesh);
+}
+
+/// Each screen row's inside spans of `loops` (non-zero rule), as
+/// `(left, right, y)` in screen points, clipped to `rect`. Rows are found
+/// in world space (f64) against the exact line and arc edges, so fills stay
+/// exact at any zoom without flattening (#333, #338); only the clipped
+/// spans are narrowed to screen points.
+fn spans(view: &View, rect: Rect, loops: &[Loop], out: &mut dyn FnMut(f32, f32, f32)) {
     let Some(bb) = loops
         .iter()
         .filter_map(Loop::bbox)
@@ -180,7 +254,6 @@ fn fill_with(
     }
     let cx = f64::from(rect.center().x);
     let to_x = |wx: f64| (cx + (wx - view.center.x) * view.pt_per_mm) as f32;
-    let mut mesh = Mesh::default();
     let mut xs: Vec<(f64, i32)> = Vec::new();
     let mut y = top.floor() + 0.5;
     while y < bottom {
@@ -201,28 +274,13 @@ fn fill_with(
             if w == 0 {
                 let l = to_x(start).max(rect.left());
                 let r = to_x(x).min(rect.right());
-                if r > l && !varies {
-                    mesh.add_colored_rect(
-                        Rect::from_min_max(Pos2::new(l, y - 0.5), Pos2::new(r, y + 0.5)),
-                        colour_at(Vec2::ZERO),
-                    );
-                } else if r > l {
-                    let mut a = l;
-                    while a < r {
-                        let b = (a + PIECE_PT).min(r);
-                        let mid = view.to_world(Pos2::new((a + b) / 2.0, y), rect);
-                        mesh.add_colored_rect(
-                            Rect::from_min_max(Pos2::new(a, y - 0.5), Pos2::new(b, y + 0.5)),
-                            colour_at(mid),
-                        );
-                        a = b;
-                    }
+                if r > l {
+                    out(l, r, y);
                 }
             }
         }
         y += 1.0;
     }
-    painter.add(mesh);
 }
 
 /// Where `seg` crosses the horizontal line at world `y`: x and the
@@ -436,10 +494,21 @@ impl AppState {
     /// Re-open a recipe in combine mode (Enter applies the edit).
     pub(crate) fn edit_recipe(&mut self, id: BooleanId) {
         if let Some(b) = self.doc.sketcher.document().boolean(id) {
+            // Sources that no longer exist can't be clicked away (#645):
+            // they are dropped, to be picked again.
+            let live = |k: &&RegionKey| self.region(k).is_some();
+            let targets: Vec<RegionKey> = b.targets.iter().filter(live).cloned().collect();
+            let tools: BTreeSet<RegionKey> = b.tools.iter().filter(live).cloned().collect();
+            let gone = b.targets.len() + b.tools.len() - targets.len() - tools.len();
+            self.doc.notice = (gone > 0).then(|| {
+                format!(
+                    "{gone} source region(s) no longer exist: click the pieces to pick them again"
+                )
+            });
             self.selection.regions.combine = Some(Combine {
                 op: b.op,
-                targets: b.targets.clone(),
-                tools: b.tools.iter().cloned().collect(),
+                targets,
+                tools,
                 editing: Some(id),
             });
         }
@@ -486,13 +555,36 @@ impl AppState {
         }
     }
 
+    /// Why the boolean being set up can't be applied yet (#602), if so:
+    /// nothing picked, a missing source, or nothing left.
+    pub(crate) fn combine_blocker(&self) -> Option<String> {
+        let (_, b) = self.combine_recipe()?;
+        if b.targets.is_empty() {
+            let (keep, _) = sides(b.op);
+            return Some(format!(
+                "{keep}: nothing is picked. Cancel and select regions first."
+            ));
+        }
+        if b.op != BoolOp::Union && b.tools.is_empty() {
+            return Some(format!(
+                "{} first.",
+                pick_prompt(b.op, 0).trim_end_matches('.')
+            ));
+        }
+        if let Err(e) = b.validate() {
+            return Some(e.to_string());
+        }
+        match b.evaluate(self.regions(), self.doc.sketcher.cut_out()) {
+            Err(e) => Some(e.to_string()),
+            Ok(a) if is_empty(&a) => Some(empty_reason(b.op).to_owned()),
+            Ok(_) => None,
+        }
+    }
+
     pub(crate) fn finish_combine(&mut self) {
         if let Some((editing, b)) = self.combine_recipe() {
-            if b.validate().is_err() {
-                self.doc.notice = Some(format!(
-                    "{}: click the regions to take away or keep",
-                    op_name(b.op)
-                ));
+            if let Some(why) = self.combine_blocker() {
+                self.doc.notice = Some(why);
                 return;
             }
             self.selection.regions.combine = None;
@@ -875,11 +967,23 @@ impl AppState {
             }
         }
         if let Some(c) = &self.selection.regions.combine {
-            for k in &c.targets {
-                shade(k, with_alpha(t.target, 70));
-            }
-            for k in &c.tools {
-                shade(k, with_alpha(t.tool, 70));
+            // Outlined and striped over any fill (#602): blue one way, red
+            // the other.
+            let targets = c.targets.iter().map(|k| (k, t.target, 1.0));
+            let tools = c.tools.iter().map(|k| (k, t.tool, -1.0));
+            for (k, colour, slope) in targets.chain(tools) {
+                if let Some(r) = self.region(k) {
+                    let loops = region_loops(r);
+                    stripes(painter, view, rect, &loops, colour, slope);
+                    outline(
+                        painter,
+                        view,
+                        rect,
+                        &loops,
+                        Stroke::new(5.0, Color32::WHITE),
+                    );
+                    outline(painter, view, rect, &loops, Stroke::new(2.5, colour));
+                }
             }
             if let Some((_, b)) = self.combine_recipe()
                 && b.validate().is_ok()
@@ -927,15 +1031,15 @@ impl AppState {
             ui.strong(format!("{verb} {}", op_name(op)));
             let (keep, cut) = sides(op);
             ui.label(format!("{keep} (blue): {}", c.targets.len()));
-            ui.label(format!(
-                "{cut} (red): {picked}. Click regions to pick them."
-            ));
-            let area = self.combine_recipe().and_then(|(_, b)| {
-                b.validate().ok()?;
-                b.evaluate(self.regions(), self.doc.sketcher.cut_out()).ok()
-            });
-            if area.as_ref().is_some_and(is_empty) {
-                ui.colored_label(ui.visuals().warn_fg_color, empty_reason(op));
+            ui.label(format!("{cut} (red): {picked}"));
+            ui.strong(pick_prompt(op, picked));
+            let blocker = self.combine_blocker();
+            // Before the first pick the prompt says it all.
+            if let Some(why) = blocker
+                .as_ref()
+                .filter(|_| picked > 0 || op == BoolOp::Union)
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
             }
             if op == BoolOp::Subtract
                 && ui
@@ -946,7 +1050,10 @@ impl AppState {
                 self.swap_combine();
             }
             ui.horizontal(|ui| {
-                if ui.button("Apply  ⏎").clicked() {
+                let apply = ui.add_enabled(blocker.is_none(), egui::Button::new("Apply  ⏎"));
+                if let Some(why) = &blocker {
+                    apply.on_disabled_hover_text(why);
+                } else if apply.clicked() {
                     self.finish_combine();
                 }
                 if ui.button("Cancel  Esc").clicked() {
@@ -1664,6 +1771,104 @@ mod tests {
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
+    }
+
+    /// #602 set-up flow: the panel says what to click, Apply waits with the
+    /// reason until the boolean is valid, both sides are striped and
+    /// outlined over a dark fill, and editing a boolean whose source is
+    /// gone drops it, to be picked again.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn setting_up_says_what_to_click_and_waits_to_apply() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 40.0), (10.0, 10.0), (20.0, 20.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let ring = c.region_at(Vec2::new(2.0, 2.0)).unwrap();
+        let inner = c.region_at(Vec2::new(15.0, 15.0)).unwrap();
+        // The ring black, as the owner's plate.
+        c.doc
+            .sketcher
+            .apply(&Command::SetRegionFill {
+                regions: vec![ring.clone()],
+                fill: Some(locus_doc::region_fill::RegionFill::colour([0, 0, 0])),
+            })
+            .unwrap();
+        c.rebuild();
+        let says = |c: &mut AppState| {
+            let ctx = egui::Context::default();
+            let mut texts = String::new();
+            for _ in 0..2 {
+                let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+            }
+            texts
+        };
+        c.selection.regions.selected.insert(ring.clone());
+        c.start_combine(BoolOp::Subtract);
+        assert!(says(&mut c).contains("Click what to cut away."));
+        assert_eq!(
+            c.combine_blocker().as_deref(),
+            Some("Click what to cut away first.")
+        );
+        // Enter waits too, and says why.
+        c.finish_combine();
+        assert!(c.selection.regions.combine.is_some());
+        assert_eq!(
+            c.doc.notice.as_deref(),
+            Some("Click what to cut away first.")
+        );
+        c.combine_click(Some(inner.clone()));
+        assert!(says(&mut c).contains("Click another to add it"));
+        assert_eq!(c.combine_blocker(), None);
+        // Both sides read over the black fill: blue and red bands edged in
+        // white, and outlines.
+        let t = Tints::new(false);
+        c.view.display.fills = true;
+        c.view.camera.center = Vec2::new(20.0, 20.0);
+        let (colours, _) = painted(&c, false);
+        let white = Color32::from_rgba_unmultiplied(255, 255, 255, 190);
+        for want in [t.target, t.tool, white] {
+            assert!(colours.contains(&want), "{want:?}");
+        }
+        // Picking what is kept as well leaves nothing: Apply waits.
+        c.combine_click(Some(ring.clone()));
+        assert_eq!(
+            c.combine_blocker().as_deref(),
+            Some(empty_reason(BoolOp::Subtract))
+        );
+        c.combine_click(Some(ring.clone()));
+        c.finish_combine();
+        assert!(c.selection.regions.combine.is_none());
+        let id = *c.document().booleans().keys().next().unwrap();
+        // A source that is gone (#645) is dropped when editing.
+        let mut b = c.document().boolean(id).unwrap().clone();
+        b.tools.push(k(999));
+        c.doc
+            .sketcher
+            .apply(&Command::EditBoolean { id, boolean: b })
+            .unwrap();
+        c.rebuild();
+        c.edit_recipe(id);
+        let combine = c.selection.regions.combine.as_ref().unwrap();
+        assert_eq!(combine.tools.iter().collect::<Vec<_>>(), vec![&inner]);
+        assert!(c.doc.notice.as_ref().unwrap().contains("no longer exist"));
+        assert_eq!(c.combine_blocker(), None);
     }
 
     /// #602: two overlapping filled rectangles; a Subtract made in the app

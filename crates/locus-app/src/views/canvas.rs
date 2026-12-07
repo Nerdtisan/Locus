@@ -662,20 +662,27 @@ impl AppState {
         self.selection.hover = None;
     }
 
-    /// What the cursor designates for the active tool: snapped onto a point,
-    /// or with inferred constraints (#68, #69). Holding Alt suppresses
-    /// inference for the moment, like the global toggle.
-    pub(crate) fn designate(&self, world: Vec2, auto: bool) -> Pick {
+    /// The View snap options at the current zoom (#647: shared by the
+    /// drawing tools and point drags).
+    pub(crate) fn snap_options(&self, auto: bool) -> infer::Options {
         let d = self.view.display;
-        let opts = infer::Options {
+        infer::Options {
             enabled: auto,
             tol: self.view.tol_pt / self.view.camera.pt_per_mm,
             geometry: d.snap_geometry,
+            curves: d.snap_curves,
             // The minor grid step the user sees (status bar "Grid …").
             grid: d
                 .snap_grid
                 .then(|| grid::minor_step(self.view.camera.pt_per_mm).0),
-        };
+        }
+    }
+
+    /// What the cursor designates for the active tool: snapped onto a point,
+    /// or with inferred constraints (#68, #69). Holding Alt suppresses
+    /// inference for the moment, like the global toggle.
+    pub(crate) fn designate(&self, world: Vec2, auto: bool) -> Pick {
+        let opts = self.snap_options(auto);
         let snap = self.tools.host.tool().snap();
         let anchor = snap.anchor.map(|(pos, point)| infer::Anchor { pos, point });
         infer::infer(
@@ -915,16 +922,8 @@ impl AppState {
         }
     }
 
-    pub(crate) fn draw_tool_overlay(&self, frame: &Frame<'_>, painter: &egui::Painter) {
-        if self.tool() == Tool::Select {
-            return;
-        }
-        let Some(pick) = self.tools.cursor else {
-            return;
-        };
-        let tool = self.tools.host.tool();
-        let pen = self.tools.pen.map(|(anchor, now)| (anchor.pos, now));
-        frame.draw_preview(&tool.preview(pick.pos, pen));
+    /// The snap square, inference guide and constraint badge for `pick`.
+    fn draw_snap_marks(frame: &Frame<'_>, painter: &egui::Painter, pick: Pick) {
         if pick.point.is_some() || pick.origin {
             frame.draw_snap(pick.pos);
         }
@@ -950,6 +949,25 @@ impl AppState {
         if let Some(b) = badge {
             frame.draw_hint(pick.pos, b);
         }
+    }
+
+    pub(crate) fn draw_tool_overlay(&self, frame: &Frame<'_>, painter: &egui::Painter) {
+        if self.tool() == Tool::Select {
+            // A point drag shows its snap as the drawing tools do (#647).
+            if self.tools.dragging
+                && let Some(pick) = self.tools.drag_snap.as_ref().and_then(|d| d.pick)
+            {
+                Self::draw_snap_marks(frame, painter, pick);
+            }
+            return;
+        }
+        let Some(pick) = self.tools.cursor else {
+            return;
+        };
+        let tool = self.tools.host.tool();
+        let pen = self.tools.pen.map(|(anchor, now)| (anchor.pos, now));
+        frame.draw_preview(&tool.preview(pick.pos, pen));
+        Self::draw_snap_marks(frame, painter, pick);
         // Two fields while sizing (#334): "Width 40.00 · [Height 25▏]",
         // the active one bracketed, locked values marked with "=".
         let fields = tool.fields(pick.pos).map(|f| {
@@ -1023,7 +1041,9 @@ impl AppState {
         if resp.dragged_by(PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let to = self.view.camera.to_world(p, rect);
+            // Alt held: no snapping for now, so no join on release (#647).
+            let snap = !ui.input(|i| i.modifiers.alt);
+            let to = self.drag_snap(self.view.camera.to_world(p, rect), snap);
             match self.doc.sketcher.drag_to(to) {
                 Ok(f) if f.converged => {
                     // Keep the selection: rebuild() prunes it by id, and a
@@ -1042,10 +1062,10 @@ impl AppState {
         }
         if resp.drag_stopped_by(PointerButton::Primary) || !resp.dragged() {
             self.tools.dragging = false;
-            if let Err(e) = self.doc.sketcher.end_drag() {
+            let join = !ui.input(|i| i.modifiers.alt);
+            if let Err(e) = self.finish_drag(join) {
                 self.doc.notice = Some(e.to_string());
             }
-            self.rebuild();
         }
     }
 
@@ -1131,8 +1151,11 @@ impl AppState {
             }
         }
         let boxing = self.view.rubber.is_some();
+        // While picking a boolean's regions only regions are hovered, as
+        // only they are picked (#602).
+        let picking = self.selection.regions.combine.is_some();
         self.selection.hover = match resp.hover_pos() {
-            Some(p) if !boxing => pick_at(self, p),
+            Some(p) if !boxing && !picking => pick_at(self, p),
             _ => None,
         };
         // Inside a region but off its curves: shade the region (#122).
@@ -1190,10 +1213,10 @@ impl AppState {
             let region = self.region_at(self.view.camera.to_world(p, rect));
             let plain = !(mods.add || mods.toggle);
             if self.selection.regions.combine.is_some() {
-                // Picking tool regions for a boolean (#124).
-                if hit.is_none() {
-                    self.combine_click(region);
-                }
+                // Picking tool regions for a boolean (#124): the region
+                // under the pointer, even on a curve. A click inside a thin
+                // letter is within a curve's reach (#602: "Cut away 0").
+                self.combine_click(region);
             } else if let Some(layer) = (hit.is_none() && region.is_none() && plain)
                 .then(|| self.reference_image_at(self.view.camera.to_world(p, rect)))
                 .flatten()

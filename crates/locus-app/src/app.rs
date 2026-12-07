@@ -767,9 +767,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 let d = self.settings.display;
                 status_tick(ui, d.snap_grid || d.snap_geometry);
                 ui.label("Snap").on_hover_text(format!(
-                    "Snap to grid {} · snap to geometry {}",
+                    "Snap to grid {} · snap to geometry {} · snap to curves {}",
                     onoff(d.snap_grid),
-                    onoff(d.snap_geometry)
+                    onoff(d.snap_geometry),
+                    onoff(d.snap_curves)
                 ));
                 let cursor = match self.status.cursor {
                     Some(p) => {
@@ -1754,5 +1755,116 @@ mod clicks {
             assert!(bg.hatch_always, "and its Lines setting");
             assert_eq!(bg.stops[0].colour, [0, 0, 200], "from its own colour");
         }
+    }
+
+    /// #602 set-up flow, the owner's "Cut away 0" (538 boolean2): a
+    /// Subtract from a rectangle, then a click on a letter of text over it.
+    /// A click near a letter's outline hit the text, and a click on a curve
+    /// picked nothing while picking, so the letter never joined.
+    #[test]
+    fn a_click_on_a_letter_picks_it_to_cut_away() {
+        use locus_doc::{Command, Document, Geom, TextData};
+        use locus_text::{Align, BundledFont, BundledProvider, FontRef};
+        let mut rig = Rig::new();
+        rig.app.state.load(Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(160.0, 60.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let add = |rig: &mut Rig, geom| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .apply(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let anchor = add(
+            &mut rig,
+            Geom::Point {
+                pos: Vec2::new(10.0, 15.0),
+            },
+        );
+        let dir = add(
+            &mut rig,
+            Geom::Point {
+                pos: Vec2::new(20.0, 15.0),
+            },
+        );
+        let mut text = TextData::new(
+            "test text",
+            FontRef::bundled(BundledFont::Figtree),
+            30.0,
+            Align::Left,
+            1.0,
+            &BundledProvider,
+        )
+        .unwrap();
+        // Create regions on, as in the owner's file (#538).
+        text.create_regions = true;
+        let tid = add(
+            &mut rig,
+            Geom::Text {
+                anchor,
+                dir,
+                text: Box::new(text),
+            },
+        );
+        rig.app.state.rebuild();
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let plate = rig.app.state.region_at(Vec2::new(2.0, 2.0)).unwrap();
+        let letter = rig
+            .app
+            .state
+            .regions()
+            .iter()
+            .find(|r| r.key.bounds == [tid.get()])
+            .unwrap()
+            .clone();
+        rig.app.state.selection.regions.selected.insert(plate);
+        rig.app.state.start_combine(locus_region::BoolOp::Subtract);
+        // Just inside the letter, a hair from its outline: where a click on
+        // a thin stem lands at an ordinary zoom.
+        let pts = letter.outer.flatten(0.01);
+        let (a, b) = (pts[0], pts[1]);
+        let mid = (a + b) * 0.5;
+        let n = Vec2::new(a.y - b.y, b.x - a.x) * (0.05 / (b - a).length());
+        let w = [mid + n, mid - n]
+            .into_iter()
+            .find(|w| letter.contains(*w))
+            .unwrap();
+        let view = &rig.app.state.view;
+        let p = view.camera.to_screen(w, view.rect);
+        rig.click(p);
+        let picked = |rig: &Rig| {
+            rig.app
+                .state
+                .selection
+                .regions
+                .combine
+                .as_ref()
+                .unwrap()
+                .tools
+                .clone()
+        };
+        assert_eq!(
+            picked(&rig).into_iter().collect::<Vec<_>>(),
+            vec![letter.key.clone()],
+            "Cut away 0"
+        );
+        // A second click drops it again.
+        rig.click(p);
+        assert!(picked(&rig).is_empty());
     }
 }
