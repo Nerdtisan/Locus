@@ -27,6 +27,10 @@ pub struct Options {
     /// Snap onto points and curves (Grid and snaps ▾ Snap to geometry,
     /// M5 design §2.4). Off, the cursor never lands on existing geometry.
     pub geometry: bool,
+    /// With `geometry`: snap onto lines and curves too (on the curve, a
+    /// midpoint, an intersection, an extension; View ▸ Snap to curves,
+    /// #647). Off, only points and the origin snap.
+    pub curves: bool,
     /// Snap free picks to this grid step in mm (Snap to grid). Geometry
     /// wins where both apply, as in Fusion.
     pub grid: Option<f64>,
@@ -61,6 +65,7 @@ pub fn infer(
     curve_snap: bool,
     cursor: Vec2,
 ) -> Pick {
+    let curve_snap = curve_snap && opts.curves;
     if opts.geometry
         && let Some((id, pos)) = crate::hit::pick_point(items, cursor, opts.tol)
     {
@@ -444,6 +449,7 @@ mod tests {
         enabled: true,
         tol: 1.0,
         geometry: true,
+        curves: true,
         grid: None,
     };
 
@@ -490,6 +496,25 @@ mod tests {
         };
         let p = infer(&items, off, Tool::Bezier, None, true, v(1.03, 0.52));
         assert_eq!(p.point, None);
+    }
+
+    /// #647: Snap to curves off leaves points snapping but not lines.
+    #[test]
+    fn snap_to_curves_off_keeps_point_snaps_only() {
+        let items = [
+            item(1, Shape::Line(Line::new(v(0.0, 0.0), v(20.0, 0.0)))),
+            item(2, Shape::Point(v(20.0, 0.0))),
+        ];
+        let on = infer(&items, ON, Tool::Select, None, true, v(7.0, 0.4));
+        assert_eq!(on.on_curve, Some(EntityId::new(1)));
+        let off = Options {
+            curves: false,
+            ..ON
+        };
+        let p = infer(&items, off, Tool::Select, None, true, v(7.0, 0.4));
+        assert_eq!((p.on_curve, p.pos), (None, v(7.0, 0.4)));
+        let p = infer(&items, off, Tool::Select, None, true, v(19.8, 0.3));
+        assert_eq!(p.point, Some(EntityId::new(2)));
     }
 
     fn line_item(id: u64, a: Vec2, b: Vec2) -> Item {
