@@ -75,6 +75,23 @@ pub fn infer(
         return Pick::at_origin();
     }
     let gridded = on_grid(cursor, opts.grid);
+    // Point snap beats grid snap (#646): zoomed in, half a grid step is wider
+    // than the snap radius, so a click just outside a point's radius can be
+    // rounded onto (or next to) it. Reuse the point rather than placing a
+    // second one there, which would leave the two unjoined.
+    if opts.geometry
+        && gridded != cursor
+        && let Some((id, pos)) = crate::hit::pick_point(items, gridded, opts.tol)
+    {
+        let mut pick = Pick::at_point(pos, id);
+        if tool == Tool::ArcTangent {
+            pick.host = host(items, id);
+        }
+        return pick;
+    }
+    if opts.geometry && gridded != cursor && gridded.length() <= opts.tol {
+        return Pick::at_origin();
+    }
     let mut pick = Pick::free(gridded);
     if !opts.enabled {
         return pick;
@@ -447,6 +464,32 @@ mod tests {
             ..ON
         };
         assert!(!infer(&[], off, Tool::Line, None, true, v(0.2, 0.2)).origin);
+    }
+
+    /// #646: a click outside the snap radius that the grid rounds onto a
+    /// point (or the origin) designates that point, not a new one there.
+    #[test]
+    fn grid_rounding_onto_a_point_reuses_it() {
+        let opts = Options {
+            tol: 0.01,
+            grid: Some(0.1),
+            ..ON
+        };
+        let items = [item(9, Shape::Point(v(1.0, 0.5)))];
+        let p = infer(&items, opts, Tool::Bezier, None, true, v(1.03, 0.52));
+        assert_eq!(p.point, Some(EntityId::new(9)));
+        let p = infer(&[], opts, Tool::Bezier, None, true, v(0.03, -0.02));
+        assert!(p.origin);
+        // Rounded onto an empty grid spot: a free point, as before.
+        let p = infer(&items, opts, Tool::Bezier, None, true, v(1.33, 0.52));
+        assert_eq!((p.point, p.origin), (None, false));
+        // Snap to geometry off: the grid alone.
+        let off = Options {
+            geometry: false,
+            ..opts
+        };
+        let p = infer(&items, off, Tool::Bezier, None, true, v(1.03, 0.52));
+        assert_eq!(p.point, None);
     }
 
     fn line_item(id: u64, a: Vec2, b: Vec2) -> Item {

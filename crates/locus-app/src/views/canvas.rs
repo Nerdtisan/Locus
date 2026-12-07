@@ -1116,7 +1116,15 @@ impl AppState {
                     }
                     return;
                 }
-                Some((o, id)) if self.begin_drag(id, self.view.camera.to_world(o, rect)) => {
+                Some((o, id))
+                    if {
+                        let w = self.view.camera.to_world(o, rect);
+                        // Alt on a joint takes this curve's end away (#646).
+                        let detach = ui.input(|i| i.modifiers.alt) && !mods.add && !mods.toggle;
+                        let grab = detach.then(|| self.detach_end(id, w)).flatten();
+                        self.begin_drag(grab.unwrap_or(id), w)
+                    } =>
+                {
                     self.selection.items.set_all([id]);
                 }
                 _ => self.view.rubber = resp.interact_pointer_pos(),
@@ -1447,5 +1455,60 @@ mod typing_tests {
         let f = tool.fields(Vec2::new(10.0, 0.0)).unwrap();
         assert!(!f[0].locked, "the radius was not set");
         assert!(f[0].active, "back on the radius after the count");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod snap_tests {
+    use super::*;
+    use locus_doc::{EntityId, Geom};
+
+    /// The Bézier curves of the document, as (start, end) point ids.
+    fn ends(c: &AppState) -> Vec<(EntityId, EntityId)> {
+        c.doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Bezier { start, end, .. } => Some((start, end)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Regression (#646): zoomed in far, the point-snap radius (a few screen
+    /// points) is smaller than half a grid step. A closing click just
+    /// outside it missed the start point, and the grid rounded it onto the
+    /// start's exact spot: a second point there, so the corner came apart
+    /// when dragged. Through the real pick path, with grid snap on, the
+    /// closing click must reuse the start point.
+    #[test]
+    fn pen_closing_click_reuses_the_start_point_when_zoomed_in() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.display.snap_grid = true;
+        c.view.display.snap_geometry = true;
+        c.view.camera.pt_per_mm = 700.0;
+        let tol = c.view.tol_pt / c.view.camera.pt_per_mm;
+        let step = grid::minor_step(c.view.camera.pt_per_mm).0;
+        let miss = tol * 1.5;
+        assert!(miss < step * 0.45, "tol {tol} step {step}: zoom in further");
+        c.set_tool(Tool::Bezier);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)] {
+            let pick = c.designate(Vec2::new(x * step, y * step), false);
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        let close = c.designate(Vec2::new(miss, 0.0), false);
+        c.tool_event(ToolEvent::Click(close), None, Units::Mm);
+        let curves = ends(&c);
+        assert_eq!(curves.len(), 4, "{curves:?}");
+        let first = curves.iter().map(|e| e.0).min().unwrap();
+        assert!(
+            curves.iter().any(|e| e.1 == first),
+            "the last curve ends on the start point: {curves:?}"
+        );
+        assert!(!c.is_drawing(), "closing ends the chain");
     }
 }
