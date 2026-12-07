@@ -1536,6 +1536,21 @@ mod clicks {
             })
         }
 
+        /// Interactive widgets of any kind whose label starts with `label`.
+        fn find_like(&self, label: &str) -> Vec<(String, Rect)> {
+            self.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter_map(|w| {
+                        let l = v.prev_pass.widgets.info(w.id)?.label.clone()?;
+                        l.starts_with(label).then_some((l, w.interact_rect))
+                    })
+                    .collect()
+            })
+        }
+
         /// Every interactive widget under `p`.
         fn under(&self, p: Pos2) -> Vec<String> {
             self.ctx.viewport(|v| {
@@ -1554,6 +1569,77 @@ mod clicks {
                     .collect()
             })
         }
+    }
+
+    /// #602 in the whole app: a boolean from an older file shows "Make it a
+    /// shape"; clicking it makes the result a shape, and the "Keep sources"
+    /// tick box then turns Keep sources on.
+    #[test]
+    fn make_it_a_shape_and_keep_sources_click() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let p = Vec2::new(p.0, p.1);
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let keys: Vec<_> = rig
+            .app
+            .state
+            .regions()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::AddBoolean {
+                boolean: locus_doc::Boolean {
+                    op: locus_region::BoolOp::Union,
+                    targets: keys,
+                    tools: Vec::new(),
+                    result: None,
+                },
+            });
+        rig.app.state.rebuild();
+        let id = *rig.app.state.document().booleans().keys().next().unwrap();
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        // Open the browser's Regions section (closed at first), as the
+        // owner would.
+        let section = rig.find_like("Regions");
+        assert!(!section.is_empty(), "no Regions section");
+        // Its arrow, left of the title, opens it.
+        let r = section[0].1;
+        rig.click(pos2(r.min.x - 10.0, r.center().y));
+        // The browser is short at this size: scroll it down to the rows,
+        // as the owner would.
+        for _ in 0..3 {
+            rig.frame(vec![
+                Event::PointerMoved(r.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..3 {
+            rig.frame(vec![Event::PointerMoved(r.center())]);
+        }
+        let make = rig.find(egui::WidgetType::Button, "Make it a shape");
+        assert!(make.len() == 1 && make[0].height() > 0.0, "{make:?}");
+        rig.click(make[0].center());
+        let result = |rig: &Rig| rig.app.state.document().boolean(id).unwrap().result.clone();
+        assert!(result(&rig).is_some_and(|r| !r.keep_sources));
+        let keep = rig.find(egui::WidgetType::Checkbox, "Keep sources");
+        assert_eq!(keep.len(), 1, "no Keep sources tick box");
+        rig.click(keep[0].center());
+        assert!(result(&rig).is_some_and(|r| r.keep_sources));
     }
 
     /// The 599 note's first step: a rectangle's region, selected, then Fill.

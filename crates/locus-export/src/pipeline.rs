@@ -1391,6 +1391,13 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
     }
 }
 
+/// A region loop as a closed stroke chain: how the canvas strokes a
+/// boolean's result (#602) exactly as export writes it.
+#[must_use]
+pub fn loop_chain(l: &locus_region::Loop) -> Option<locus_stroke::Chain> {
+    loop_path(l).map(|p| path_chain(&p))
+}
+
 /// A region loop as a closed export path (#451). Region arcs carry a signed
 /// sweep; a clockwise one is the counter-clockwise arc travelled backwards.
 fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {

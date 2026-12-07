@@ -251,7 +251,11 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
     let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
     let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     for item in &scene.items {
-        if item.construction || doc.stroke_width(item.id) <= 0.0 {
+        // A boolean's replaced sources (#602) aren't stroked.
+        if item.construction
+            || scene.replaced.curves.contains(&item.id)
+            || doc.stroke_width(item.id) <= 0.0
+        {
             continue;
         }
         let s = segs(&item.shape);
@@ -300,6 +304,16 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
             chains(items),
         );
         out.push((id, e.layer, style, of));
+    }
+    // Booleans' results (#602), each one object in its own style.
+    for r in &scene.results {
+        let chains = r
+            .loops
+            .iter()
+            .filter_map(locus_export::pipeline::loop_chain)
+            .collect();
+        let of = Of::new(r.style.width, line_of(r.layer, &r.style), chains);
+        out.push((r.tag, r.layer, r.style.clone(), of));
     }
     out
 }
