@@ -837,7 +837,10 @@ impl AppState {
         // Display ▾ Profiles (design §2.4, #328): every closed profile shaded
         // faintly, as Fusion shades sketch profiles.
         if self.view.display.profiles {
-            for r in self.regions() {
+            // Not a boolean's sources (#602): a hole cut in its result
+            // would still look shaded.
+            let replaced = &self.doc.scene.replaced.regions;
+            for r in self.regions().iter().filter(|r| !replaced.contains(&r.key)) {
                 fill(
                     painter,
                     view,
@@ -1741,6 +1744,13 @@ mod tests {
         let (colours, _) = painted(&c, false);
         assert!(colours.iter().any(|k| k.b() > 150 && k.r() < 50));
         assert!(!colours.contains(&red), "a source is still painted");
+        // Display ▸ Profiles shades the result only, not the sources under
+        // it (a cut-out hole stays clear).
+        c.view.display.profiles = true;
+        let (shaded, _) = painted(&c, false);
+        let result = colours.iter().filter(|k| k.b() > 150 && k.r() < 50).count();
+        assert_eq!(shaded.len() - colours.len(), result);
+        c.view.display.profiles = false;
         c.undo();
         // One undo step made it.
         assert_eq!(c.undo().as_deref(), Some("Add subtract"));
