@@ -2546,6 +2546,9 @@ fn into_document(
     for key in crate::region_fill::orphans(&doc) {
         doc.region_fills.remove(&key);
     }
+    // Older builds lost boolean sources when an edit moved their curves
+    // (#645); find them again where their own curves still close a face.
+    crate::boolean::repair_sources(&mut doc);
     validate(&doc)?;
     Ok(doc)
 }

@@ -203,7 +203,7 @@ impl Sketcher {
                 Err(_) => Ok(None),
             }
         })?;
-        self.refresh();
+        self.refresh_carrying();
         Ok(out)
     }
 
@@ -418,7 +418,7 @@ impl Sketcher {
         self.editor.regenerate_into_last()?;
         let solver = &mut self.solver;
         self.editor.late_into_last(|doc| solve_late(solver, doc))?;
-        self.refresh();
+        self.refresh_carrying();
         Ok(())
     }
 
@@ -573,6 +573,27 @@ impl Sketcher {
                 constraints: existing(&set),
                 entities: entities(&set),
             }),
+        }
+    }
+
+    /// [`Self::refresh`] after an edit, then find boolean sources the edit
+    /// lost (#645): the regions before it are the ones this held, so a
+    /// source that was a region then and isn't now moves to the regions in
+    /// its place, in the edit's undo step.
+    fn refresh_carrying(&mut self) {
+        let before = std::mem::take(&mut self.regions);
+        self.refresh();
+        let doc = self.editor.document();
+        if doc.booleans().is_empty() {
+            return;
+        }
+        let moves = crate::boolean::carry(doc, &self.regions, |k| {
+            let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
+            Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
+        });
+        if !moves.is_empty() {
+            self.editor.carry_into_last(moves);
+            self.refresh();
         }
     }
 
