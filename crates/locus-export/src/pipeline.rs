@@ -965,7 +965,14 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
     let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
     if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {
-        add_results(doc, rs, &mut layers, &mut text_paths, &mut results);
+        add_results(
+            doc,
+            rs,
+            &replaced,
+            &mut layers,
+            &mut text_paths,
+            &mut results,
+        );
     }
     for (eid, e) in doc.entities().iter() {
         if e.construction || replaced.curves.contains(&eid) {
@@ -1047,6 +1054,7 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
 fn add_results(
     doc: &Document,
     regions: &[locus_region::Region],
+    replaced: &locus_doc::boolean::Replaced,
     layers: &mut [(ExportLayer, Vec<PathSeg>)],
     out: &mut Vec<(LayerId, ExportPath)>,
     results: &mut BTreeMap<EntityId, Vec<EntityId>>,
@@ -1075,7 +1083,7 @@ fn add_results(
         let sources = results.entry(tag).or_default();
         for lp in std::iter::once(&r.outer).chain(&r.holes) {
             sources.extend(lp.edges.iter().map(|e| EntityId::new(e.source)));
-            if let Some(mut p) = loop_path(lp) {
+            for mut p in result_paths(doc, replaced, id, lp) {
                 for s in &mut p.segs {
                     s.entity = tag;
                 }
@@ -1391,11 +1399,52 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
     }
 }
 
-/// A region loop as a closed stroke chain: how the canvas strokes a
-/// boolean's result (#602) exactly as export writes it.
+/// A loop of boolean `id`'s result (#602) as export writes it, and the
+/// canvas strokes it. A source curve that also bounds a region outside the
+/// boolean is drawn whole (owner, 2026-12-02), so the result leaves that
+/// curve's edges out and a plotter doesn't trace them twice; the rest are
+/// open runs. With Keep sources both are drawn on purpose, and a loop with
+/// no such edge stays one closed path. Segments keep their edge sources.
 #[must_use]
-pub fn loop_chain(l: &locus_region::Loop) -> Option<locus_stroke::Chain> {
-    loop_path(l).map(|p| path_chain(&p))
+pub fn result_paths(
+    doc: &Document,
+    replaced: &locus_doc::boolean::Replaced,
+    id: locus_doc::BooleanId,
+    l: &locus_region::Loop,
+) -> Vec<ExportPath> {
+    let Some(whole) = loop_path(l) else {
+        return Vec::new();
+    };
+    let keep = doc
+        .boolean(id)
+        .and_then(|b| b.result.as_ref())
+        .is_some_and(|r| r.keep_sources);
+    let drawn = |s: &PathSeg| {
+        !keep
+            && !replaced.curves.contains(&s.entity)
+            && doc.entity(s.entity).is_some_and(|e| !e.construction)
+    };
+    let Some(first) = whole.segs.iter().position(drawn) else {
+        return vec![whole];
+    };
+    // Walk once round from just after a drawn edge, so no run wraps past
+    // the loop's end; the walk ends on that edge, which closes the last run.
+    let n = whole.segs.len();
+    let mut out = Vec::new();
+    let mut run = Vec::new();
+    for i in 1..=n {
+        let s = whole.segs[(first + i) % n];
+        if !drawn(&s) {
+            run.push(s);
+        } else if !run.is_empty() {
+            out.push(ExportPath {
+                segs: std::mem::take(&mut run),
+                closed: false,
+                paint: Default::default(),
+            });
+        }
+    }
+    out
 }
 
 /// A region loop as a closed export path (#451). Region arcs carry a signed

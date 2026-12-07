@@ -767,9 +767,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 let d = self.settings.display;
                 status_tick(ui, d.snap_grid || d.snap_geometry);
                 ui.label("Snap").on_hover_text(format!(
-                    "Snap to grid {} · snap to geometry {}",
+                    "Snap to grid {} · snap to geometry {} · snap to curves {}",
                     onoff(d.snap_grid),
-                    onoff(d.snap_geometry)
+                    onoff(d.snap_geometry),
+                    onoff(d.snap_curves)
                 ));
                 let cursor = match self.status.cursor {
                     Some(p) => {
