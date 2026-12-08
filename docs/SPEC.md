@@ -207,6 +207,8 @@ Text on a path (M5, #392, owner's flow): the Text on path tool binds an **existi
 
 Auto-constraint inference while drawing (horizontal/vertical/coincident/tangent snap hints), toggleable — mirrors Fusion behaviour.
 
+Dragging a point or a curve's end snaps as a drawing click does (#647): onto points, then lines and curves, then the grid, with the same markers. Releasing on a snap joins the point in the same undo step as the drag: coincident with a point, on a curve, or at a line's midpoint. View has three snap options: Snap to grid, Snap to geometry (points), and Snap to curves (lines and curves, with geometry on). Holding Alt during a drag turns snapping and joining off for it.
+
 ### 6.2.1 Mirror & pattern (detail)
 
 All are **associative**: stored as a recipe (source entity IDs + parameters), regenerated on solve, so editing the source updates every copy. Each has an **Explode** command to convert copies into ordinary independent geometry.

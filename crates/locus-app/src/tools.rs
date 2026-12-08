@@ -237,6 +237,27 @@ impl Pick {
         }
     }
 
+    /// The constraints that hold an existing `point` on what this pick
+    /// snapped to, as [`Node`] gives a new point (#647): coincident with a
+    /// point, on a curve (or two), a line's midpoint, fixed on the origin.
+    pub fn joins(&self, point: EntityId) -> Vec<Constraint> {
+        match (self.point, self.on_curve) {
+            (Some(q), _) if q == point => Vec::new(),
+            (Some(q), _) => vec![Constraint::Coincident { a: point, b: q }],
+            (None, _) if self.origin => vec![Constraint::Fix { point }],
+            (None, _) if self.midpoint_of.is_some() => self
+                .midpoint_of
+                .map(|line| Constraint::Midpoint { point, line })
+                .into_iter()
+                .collect(),
+            (None, Some(curve)) => std::iter::once(curve)
+                .chain(self.on_curve2)
+                .map(|curve| Constraint::PointOnCurve { point, curve })
+                .collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
     /// The sketch origin (#335): the new point is fixed there.
     pub fn at_origin() -> Self {
         Self {

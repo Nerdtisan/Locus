@@ -112,6 +112,7 @@ pub enum DisplayFlag {
     Grid,
     SnapGrid,
     SnapGeometry,
+    SnapCurves,
     Rulers,
     Construction,
     Dimensions,
@@ -131,6 +132,7 @@ impl DisplayFlag {
             DisplayFlag::Grid => &mut d.grid,
             DisplayFlag::SnapGrid => &mut d.snap_grid,
             DisplayFlag::SnapGeometry => &mut d.snap_geometry,
+            DisplayFlag::SnapCurves => &mut d.snap_curves,
             DisplayFlag::Rulers => &mut d.rulers,
             DisplayFlag::Construction => &mut d.construction,
             DisplayFlag::Dimensions => &mut d.dimensions,
@@ -1011,6 +1013,12 @@ pub static BUILTIN: &[Action] = &[
         &["snap", "points"],
         DisplayFlag::SnapGeometry,
     ),
+    display(
+        "view.snap_curves",
+        "Snap to curves",
+        &["snap", "lines", "curves", "on line"],
+        DisplayFlag::SnapCurves,
+    ),
     display("view.rulers", "Rulers", &["ruler"], DisplayFlag::Rulers),
     display(
         "view.construction",
@@ -1308,6 +1316,7 @@ pub const VIEW_MENU: &[Item] = &[
     A("view.grid"),
     A("view.snap_grid"),
     A("view.snap_geometry"),
+    A("view.snap_curves"),
     A("view.rulers"),
     Sep,
     A("view.machine_preview"),
@@ -1325,6 +1334,7 @@ pub const GRID_MENU: &[Item] = &[
     A("view.grid"),
     A("view.snap_grid"),
     A("view.snap_geometry"),
+    A("view.snap_curves"),
     A("view.rulers"),
 ];
 

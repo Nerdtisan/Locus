@@ -83,12 +83,15 @@ fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
         .on_hover_text("Coincident, horizontal, vertical and so on, as you draw");
         crate::theme::checkbox(ui, &mut settings.display.snap_grid, "Snap to grid");
         crate::theme::checkbox(ui, &mut settings.display.snap_geometry, "Snap to geometry");
+        crate::theme::checkbox(ui, &mut settings.display.snap_curves, "Snap to curves")
+            .on_hover_text("With Snap to geometry: lines and curves snap too, not only points");
         // #662: off by default, so nothing changes unless the user asks.
         let d = &mut settings.drawing;
         crate::theme::checkbox(ui, &mut d.close_near_start, "Close shapes near the start")
-            .on_hover_text(
-                "With the Line or Bézier Pen, a click this close to the first point                  closes the shape on it, even where the grid or a curve is nearer",
-            );
+            .on_hover_text(concat!(
+                "With the Line or Bézier Pen, a click this close to the first point closes ",
+                "the shape on it, even where the grid or a curve is nearer",
+            ));
         ui.add_enabled_ui(d.close_near_start, |ui| {
             row(ui, "Close distance", |ui| {
                 ui.add(
