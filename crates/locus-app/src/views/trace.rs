@@ -662,6 +662,7 @@ mod tests {
                 rotation: 0.0,
                 mm_per_px_y: None,
             },
+            svg: None,
         };
         let gs = groups(&img, &traced, Kind::Colours, Output::NewLayer);
         assert_eq!(gs.len(), 2);

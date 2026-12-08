@@ -483,6 +483,7 @@ pub fn reference_image(bytes: &[u8], centre: Vec2) -> Result<RefImage, ImportErr
             rotation: 0.0,
             mm_per_px_y,
         },
+        svg: None,
     };
     image
         .validate()

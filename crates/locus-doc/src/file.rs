@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 44;
+pub const CURRENT_VERSION: u32 = 45;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2298,7 +2298,10 @@ impl From<FileV43> for FileV44 {
     }
 }
 
-/// The newest on-disk shape. When adding v45, point this at `FileV45`.
+/// The newest on-disk shape. v45 (#682) adds only `RefImage.svg`, which
+/// v44's shape already reads (omitted when unset), so v44 and v45 files both
+/// parse as it; the version stops an older build from dropping a picture's
+/// SVG without a word. When adding v46, point this at `FileV46`.
 type Latest = FileV44;
 
 fn pretty() -> PrettyConfig {
@@ -2382,11 +2385,27 @@ pub fn save(doc: &Document) -> Result<String, FileError> {
 /// # Errors
 /// A [`FileError`] for malformed, too-new, or internally inconsistent files.
 pub fn load(text: &str) -> Result<Document, FileError> {
+    load_with(text, &|_| true).map(|(doc, _)| doc)
+}
+
+/// [`load`], keeping a picture's SVG (#682) only where `keep_svg` passes it
+/// and it is within [`crate::image::MAX_SVG_BYTES`]: the others keep their
+/// picture at normal quality and the file still opens. Also returns how many
+/// lost their SVG, to tell the user.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_with(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+) -> Result<(Document, usize), FileError> {
     if text.len() > MAX_FILE_BYTES {
         return Err(FileError::TooLarge(text.len()));
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
-    let latest: Latest = if header.format_version == CURRENT_VERSION {
+    let mut latest: Latest = if header.format_version == CURRENT_VERSION
+        || header.format_version == 44
+    {
         parse::<FileV44>(text)?
     } else if header.format_version == 43 {
         FileV44::from(parse::<FileV43>(text)?)
@@ -2582,6 +2601,17 @@ pub fn load(text: &str) -> Result<Document, FileError> {
             },
         )))
     };
+    let mut dropped = 0;
+    for img in latest.images.values_mut() {
+        if img
+            .svg
+            .as_deref()
+            .is_some_and(|t| t.len() > crate::image::MAX_SVG_BYTES || !keep_svg(t))
+        {
+            img.svg = None;
+            dropped += 1;
+        }
+    }
     // Before v19 fills were on objects: move them onto their regions (#451).
     // Before v21 region keys were built across layers: move them (#457).
     into_document(
@@ -2589,6 +2619,7 @@ pub fn load(text: &str) -> Result<Document, FileError> {
         header.format_version < 19,
         (19..21).contains(&header.format_version),
     )
+    .map(|doc| (doc, dropped))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, FileError> {
@@ -4847,25 +4878,106 @@ mod tests {
     }
 
     #[test]
-    fn v44_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v44_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v44/plate.locus"
+        ))
+        .unwrap();
+        assert!(text.contains("format_version: 44"));
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v44());
+        // A picture from before v45 keeps no SVG (#682).
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("svg:"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    /// The SVG a v45 sample picture keeps (#682).
+    const PICTURE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4mm\" height=\"2mm\">
+  <rect width=\"2\" height=\"2\" fill=\"#f00\"/>
+</svg>
+";
+
+    pub(crate) fn sample_v45() -> Document {
+        // `sample_v44()` with an SVG picture that keeps its SVG (#682).
+        let mut ed = Editor::new(sample_v44());
+        let layer = LayerId::new(ed.document().next_id());
+        let image = crate::image::RefImage {
+            svg: Some(std::sync::Arc::from(PICTURE_SVG)),
+            ..crate::image::tiny_png()
+        };
+        ed.apply(&Command::Compound {
+            label: "Insert image".to_owned(),
+            commands: vec![
+                Command::AddLayer {
+                    name: "badge.svg".to_owned(),
+                    colour: crate::reference::REFERENCE_COLOUR,
+                    operation: crate::operation::Operation::Reference,
+                },
+                Command::AddImage {
+                    layer,
+                    image: Box::new(image),
+                },
+            ],
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v45_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v45/plate.locus"
         );
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v44()).unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v45()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 44"));
-        assert!(text.contains("jitter: List(") && text.contains("max_colours: 16"));
+        assert!(text.contains("format_version: 45"));
+        // One readable copy of the SVG, not base64 (#682).
+        assert_eq!(text.matches("<svg").count(), 1, "{text}");
         let doc = load(&text).unwrap();
-        assert_eq!(doc, sample_v44());
+        assert_eq!(doc, sample_v45());
         assert_eq!(
-            save(&sample_v44()).unwrap(),
+            save(&sample_v45()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );
+    }
+
+    /// A picture's SVG that fails the checks, or is past the cap, is dropped
+    /// on opening; the file still opens and the picture keeps its normal
+    /// quality (#682). The count is there to tell the user.
+    #[test]
+    fn a_bad_picture_svg_is_dropped_not_refused() {
+        let text = save(&sample_v45()).unwrap();
+        let (doc, dropped) = load_with(&text, &|_| true).unwrap();
+        assert_eq!((doc, dropped), (sample_v45(), 0));
+        let (doc, dropped) = load_with(&text, &|_| false).unwrap();
+        assert_eq!(dropped, 1);
+        assert!(doc.images.values().all(|i| i.svg.is_none()));
+        assert_eq!(doc.images.len(), sample_v45().images.len(), "pictures kept");
+        let huge = "x".repeat(crate::image::MAX_SVG_BYTES + 1);
+        let big = text.replacen("</svg>", &format!("<!--{huge}--></svg>"), 1);
+        let (doc, dropped) = load_with(&big, &|_| true).unwrap();
+        assert_eq!(dropped, 1);
+        assert!(doc.images.values().all(|i| i.svg.is_none()));
+    }
+
+    /// The command API keeps the cap too.
+    #[test]
+    fn a_picture_svg_past_the_cap_is_refused_by_commands() {
+        let image = crate::image::RefImage {
+            svg: Some(std::sync::Arc::from(
+                "x".repeat(crate::image::MAX_SVG_BYTES + 1).as_str(),
+            )),
+            ..crate::image::tiny_png()
+        };
+        assert!(image.validate().is_err());
     }
 
     /// A hostile brush (#622): jitter out of range loads, but the brush is
