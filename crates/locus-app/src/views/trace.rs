@@ -224,8 +224,7 @@ impl AppState {
                 self.tools.trace.cancel();
             }
             None => {
-                self.doc.notice =
-                    Some("Insert a PNG or JPEG reference first, then trace it".to_owned());
+                self.doc.notice = Some("Insert an image reference first, then trace it".to_owned());
             }
         }
     }

@@ -80,6 +80,8 @@ pub struct ToolState {
     pub(crate) path_text: PathTextDraft,
     /// Bound text being slid along its path by a drag (#392).
     pub(crate) slide: Option<Slide>,
+    /// What a point drag snaps to (#647), while one runs.
+    pub(crate) drag_snap: Option<DragSnap>,
     /// The selection being dragged as a whole (#591).
     pub(crate) group: Option<crate::views::canvas::GroupDrag>,
     /// A selected region's gradient handle being dragged (#436).
@@ -139,6 +141,7 @@ impl Default for ToolState {
             trace: Default::default(),
             path_text: PathTextDraft::default(),
             slide: None,
+            drag_snap: None,
             group: None,
             gradient_drag: None,
             width: WidthDraft::default(),
@@ -159,4 +162,17 @@ impl Default for ToolState {
             last_action: None,
         }
     }
+}
+
+/// A point drag's snapping (#647).
+#[derive(Clone, Debug)]
+pub(crate) struct DragSnap {
+    /// The point being dragged.
+    pub(crate) point: EntityId,
+    /// What it may not snap onto: itself, the points held on it, and the
+    /// curves (with their points) that move with it, so it never snaps onto
+    /// its own line or collapses it.
+    pub(crate) skip: std::collections::BTreeSet<EntityId>,
+    /// What it snapped to this frame: joined on release.
+    pub(crate) pick: Option<crate::tools::Pick>,
 }

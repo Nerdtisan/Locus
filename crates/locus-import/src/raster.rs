@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! PNG and JPEG reference images (#390).
+//! PNG and JPEG reference images (#390), and BMP, TIFF, WebP and GIF
+//! converted to PNG on import (#630).
 //!
 //! The file is decoded once here to prove it is whole and to learn its
 //! size, with the decoder's own limits set, so a hostile header can't ask
@@ -134,6 +135,132 @@ const fn codec(format: ImageFormat) -> image::ImageFormat {
     match format {
         ImageFormat::Png => image::ImageFormat::Png,
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+    }
+}
+
+/// A BMP, TIFF, WebP or GIF converted to PNG (#630).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Converted {
+    /// The image as a PNG, losslessly.
+    pub png: Vec<u8>,
+    /// What it was, for messages: "BMP", "TIFF", "WebP" or "GIF".
+    pub from: &'static str,
+    /// An animated GIF or WebP: only its first frame was kept.
+    pub first_frame_only: bool,
+}
+
+/// The formats converted to PNG on import (#630), by signature.
+fn convertible(bytes: &[u8]) -> Option<(image::ImageFormat, &'static str)> {
+    let riff_webp = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    if bytes.starts_with(b"BM") {
+        Some((image::ImageFormat::Bmp, "BMP"))
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        Some((image::ImageFormat::Tiff, "TIFF"))
+    } else if riff_webp {
+        Some((image::ImageFormat::WebP, "WebP"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some((image::ImageFormat::Gif, "GIF"))
+    } else {
+        None
+    }
+}
+
+/// `bytes` as a PNG when it is a BMP, TIFF, WebP or GIF (#630); `None` for
+/// anything else (PNG and JPEG are kept as they are). Converting is
+/// lossless, so the document, export, tracing and calibration need no
+/// change. The header is read first and the size checked against the
+/// import limits before any pixels are allocated, and the decoder runs with
+/// an allocation limit: a hostile header can't ask for gigabytes, and a
+/// malformed file is an error, never a panic. An animated GIF or WebP
+/// keeps its first frame.
+///
+/// # Errors
+/// [`ImportError::ImageFileTooLarge`] or [`ImportError::ImageTooBig`] past
+/// the import limits, [`ImportError::BadImage`] for a damaged file and
+/// [`ImportError::UnsupportedImage`] for a kind the decoder doesn't read.
+pub fn convert(bytes: &[u8]) -> Result<Option<Converted>, ImportError> {
+    let Some((format, from)) = convertible(bytes) else {
+        return Ok(None);
+    };
+    if bytes.len() > MAX_IMPORT_IMAGE_BYTES {
+        return Err(ImportError::ImageFileTooLarge);
+    }
+    let (w, h) = image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|e| unreadable(&e, from))?;
+    let px = u64::from(w) * u64::from(h);
+    // Decoded whole, as the JPEG path is: half the pixels on a 32-bit
+    // address space (the web build).
+    let limit = if cfg!(target_pointer_width = "32") {
+        MAX_IMPORT_PIXELS / 2
+    } else {
+        MAX_IMPORT_PIXELS
+    };
+    if w == 0 || h == 0 {
+        return Err(ImportError::BadImage);
+    }
+    if w > MAX_IMPORT_SIDE || h > MAX_IMPORT_SIDE || px > limit {
+        return Err(ImportError::ImageTooBig {
+            width: w,
+            height: h,
+            megapixels: limit / 1_000_000,
+        });
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    // The RGBA image, a second copy while converting, and the decoder's own.
+    limits.max_alloc = Some(px * 4 * 3 + 16 * 1024 * 1024);
+    let first_frame_only = match format {
+        image::ImageFormat::Gif => animated_gif(bytes, &limits),
+        image::ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            .is_ok_and(|d| d.has_animation()),
+        _ => false,
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| unreadable(&e, from))?;
+    // 16-bit and float images keep their depth as 16-bit PNG; everything
+    // else is 8-bit RGBA (palettes and alpha included).
+    let img = match img {
+        image::DynamicImage::ImageLuma16(_)
+        | image::DynamicImage::ImageLumaA16(_)
+        | image::DynamicImage::ImageRgb16(_)
+        | image::DynamicImage::ImageRgba16(_)
+        | image::DynamicImage::ImageRgb32F(_)
+        | image::DynamicImage::ImageRgba32F(_) => {
+            image::DynamicImage::ImageRgba16(img.into_rgba16())
+        }
+        other => image::DynamicImage::ImageRgba8(other.into_rgba8()),
+    };
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+        .map_err(|_| ImportError::BadImage)?;
+    Ok(Some(Converted {
+        png,
+        from,
+        first_frame_only,
+    }))
+}
+
+/// Whether a GIF has a second frame, read within `limits`.
+fn animated_gif(bytes: &[u8], limits: &image::Limits) -> bool {
+    use image::{AnimationDecoder, ImageDecoder};
+    let Ok(mut d) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else {
+        return false;
+    };
+    if d.set_limits(limits.clone()).is_err() {
+        return false;
+    }
+    d.into_frames().take(2).filter(Result::is_ok).count() > 1
+}
+
+/// The error for a decoder's refusal: a kind it doesn't read, or damage.
+fn unreadable(e: &image::ImageError, from: &'static str) -> ImportError {
+    match e {
+        image::ImageError::Unsupported(_) => ImportError::UnsupportedImage(from),
+        image::ImageError::Limits(_) => ImportError::ImageFileTooLarge,
+        _ => ImportError::BadImage,
     }
 }
 
@@ -374,6 +501,211 @@ mod tests {
         let mut out = Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    /// A small picture with every pixel different, alpha included.
+    fn picture(alpha: bool) -> image::RgbaImage {
+        image::RgbaImage::from_fn(7, 5, |x, y| {
+            let a = if alpha { 255 - (x * 30) as u8 } else { 255 };
+            image::Rgba([(x * 36) as u8, (y * 50) as u8, ((x + y) * 20) as u8, a])
+        })
+    }
+
+    /// `img` written by `image`'s own encoder for `format`.
+    fn encoded(img: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        img.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    /// The pixels of a converted file, through the PNG it became.
+    fn converted_pixels(bytes: &[u8]) -> (Converted, image::RgbaImage) {
+        let c = convert(bytes).unwrap().unwrap();
+        assert!(ImageFormat::sniff(&c.png) == Some(ImageFormat::Png));
+        let back = image::load_from_memory_with_format(&c.png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        (c, back)
+    }
+
+    /// #630: BMP, TIFF, WebP and GIF become a PNG with the same pixels;
+    /// PNG and JPEG are left alone.
+    #[test]
+    fn other_formats_become_the_same_picture_as_png() {
+        let rgb = image::DynamicImage::ImageRgba8(picture(false)).to_rgb8();
+        let rgba = picture(true);
+        let cases: Vec<(&str, image::DynamicImage, image::ImageFormat)> = vec![
+            ("BMP 24", rgb.clone().into(), image::ImageFormat::Bmp),
+            ("BMP 32", rgba.clone().into(), image::ImageFormat::Bmp),
+            ("TIFF", rgba.clone().into(), image::ImageFormat::Tiff),
+            (
+                "TIFF 16",
+                image::DynamicImage::ImageRgba8(rgba.clone())
+                    .to_rgba16()
+                    .into(),
+                image::ImageFormat::Tiff,
+            ),
+            ("WebP", rgba.clone().into(), image::ImageFormat::WebP),
+            ("GIF", rgb.clone().into(), image::ImageFormat::Gif),
+        ];
+        for (what, img, format) in cases {
+            let (c, back) = converted_pixels(&encoded(&img, format));
+            assert!(!c.first_frame_only, "{what}");
+            let want = img.to_rgba8();
+            if format == image::ImageFormat::Gif {
+                // A GIF has a 256-colour palette: within a step of it.
+                for (a, b) in back.pixels().zip(want.pixels()) {
+                    for k in 0..4 {
+                        assert!(a[k].abs_diff(b[k]) <= 8, "{what}: {a:?} {b:?}");
+                    }
+                }
+            } else {
+                assert_eq!(back, want, "{what}");
+            }
+            // And it imports like any PNG.
+            assert!(reference_image(&c.png, Vec2::ZERO).is_ok(), "{what}");
+        }
+        assert_eq!(convert(&png(4, 4)).unwrap(), None);
+        let jpeg = encoded(&rgb.into(), image::ImageFormat::Jpeg);
+        assert_eq!(convert(&jpeg).unwrap(), None);
+    }
+
+    /// A BMP written by hand: `bits` per pixel with a grey palette for 1, 4
+    /// and 8, rows bottom-up unless `top_down`. Pixel (x, y) is palette
+    /// index `(x + y) % colours`.
+    fn bmp(bits: u16, w: u32, h: u32, top_down: bool) -> Vec<u8> {
+        let colours: u32 = 1 << bits;
+        let row = ((bits as u32 * w).div_ceil(32) * 4) as usize;
+        let palette = colours as usize * 4;
+        let offset = 14 + 40 + palette;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"BM");
+        b.extend_from_slice(&((offset + row * h as usize) as u32).to_le_bytes());
+        b.extend_from_slice(&[0; 4]);
+        b.extend_from_slice(&(offset as u32).to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&(w as i32).to_le_bytes());
+        let hh = if top_down { -(h as i32) } else { h as i32 };
+        b.extend_from_slice(&hh.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&bits.to_le_bytes());
+        b.extend_from_slice(&[0; 24]);
+        for i in 0..colours {
+            let g = (i * 255 / (colours - 1)) as u8;
+            b.extend_from_slice(&[g, g, g, 0]);
+        }
+        let rows: Vec<u32> = if top_down {
+            (0..h).collect()
+        } else {
+            (0..h).rev().collect()
+        };
+        for y in rows {
+            let mut bitsrow = vec![0u8; row];
+            for x in 0..w {
+                let v = ((x + y) % colours) as u8;
+                let bit = (x * bits as u32) as usize;
+                let shift = 8 - bits as usize - bit % 8;
+                bitsrow[bit / 8] |= v << shift;
+            }
+            b.extend_from_slice(&bitsrow);
+        }
+        b
+    }
+
+    /// #630: 1-, 4- and 8-bit palette BMPs, bottom-up and top-down.
+    #[test]
+    fn palette_bmps_of_every_depth_and_row_order() {
+        for bits in [1u16, 4, 8] {
+            for top_down in [false, true] {
+                let (_, back) = converted_pixels(&bmp(bits, 9, 3, top_down));
+                let colours = 1u32 << bits;
+                for (x, y, p) in back.enumerate_pixels() {
+                    let i = (x + y) % colours;
+                    let g = (i * 255 / (colours - 1)) as u8;
+                    assert_eq!(p.0, [g, g, g, 255], "{bits} bit, top down {top_down}");
+                }
+            }
+        }
+    }
+
+    /// #630: an 8-bit RLE BMP: a run, then an absolute run of three.
+    #[test]
+    fn an_rle_bmp_is_read() {
+        let mut b = bmp(8, 5, 1, false);
+        // Compression 1 (RLE8) and the pixel data replaced.
+        b[30..34].copy_from_slice(&1u32.to_le_bytes());
+        let offset = u32::from_le_bytes(b[10..14].try_into().unwrap()) as usize;
+        b.truncate(offset);
+        b.extend_from_slice(&[2, 9, 0, 3, 1, 2, 3, 0, 0, 0, 1]);
+        let (_, back) = converted_pixels(&b);
+        let grey: Vec<u8> = back.pixels().map(|p| p[0]).collect();
+        assert_eq!(grey, vec![9, 9, 1, 2, 3]);
+    }
+
+    /// #630: an animated GIF keeps its first frame, and says so.
+    #[test]
+    fn an_animated_gif_keeps_its_first_frame() {
+        use image::codecs::gif::GifEncoder;
+        let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        let blue = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+        let mut out = Vec::new();
+        {
+            let mut e = GifEncoder::new(&mut out);
+            e.encode_frames([image::Frame::new(red.clone()), image::Frame::new(blue)])
+                .unwrap();
+        }
+        let (c, back) = converted_pixels(&out);
+        assert!(c.first_frame_only);
+        assert_eq!(back, red);
+        // Imported (the CLI's and MCP's path), it says so.
+        let doc = locus_doc::document::Document::new();
+        let (_, warnings) = crate::reference_command_at(&doc, "a.gif", &out, Vec2::ZERO).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("first frame")),
+            "{warnings:?}"
+        );
+    }
+
+    /// #630: untrusted files. A header asking for a huge image is refused
+    /// before anything is allocated; damage is an error, never a panic.
+    #[test]
+    fn huge_and_damaged_files_are_refused_cleanly() {
+        let mut huge = bmp(8, 4, 4, false);
+        huge[18..22].copy_from_slice(&30_000i32.to_le_bytes());
+        huge[22..26].copy_from_slice(&30_000i32.to_le_bytes());
+        assert!(matches!(
+            convert(&huge),
+            Err(ImportError::ImageTooBig { .. } | ImportError::BadImage)
+        ));
+        let good = bmp(8, 9, 3, false);
+        for cut in [3, 20, 60, good.len() - 5] {
+            assert!(convert(&good[..cut]).is_err(), "cut at {cut}");
+        }
+        for sig in [
+            &b"BM"[..],
+            b"II*\0",
+            b"MM\0*",
+            b"GIF89a",
+            b"RIFF\0\0\0\0WEBP",
+        ] {
+            let mut junk = sig.to_vec();
+            junk.extend(std::iter::repeat_n(0xA5, 64));
+            assert!(convert(&junk).is_err(), "{sig:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// #630: no byte string after a known signature panics.
+        #[test]
+        fn convert_never_panics(
+            sig in 0usize..4,
+            rest in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..400),
+        ) {
+            let sigs: [&[u8]; 4] = [b"BM", b"II*\0", b"GIF89a", b"RIFF\0\0\0\0WEBP"];
+            let mut bytes = sigs[sig].to_vec();
+            bytes.extend(rest);
+            let _ = convert(&bytes);
+        }
     }
 
     #[test]

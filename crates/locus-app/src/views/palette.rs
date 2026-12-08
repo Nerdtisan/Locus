@@ -22,6 +22,7 @@ const CHECKS: &[(&str, &str)] = &[
     ("view.construction", "Show construction"),
     ("view.stroke_width", "Stroke width"),
     ("view.fills", "Show fills"),
+    ("view.snap_curves", "Snap to curves"),
 ];
 
 /// The linetype switch's action: on means construction (design §6.10).
