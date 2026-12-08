@@ -160,6 +160,8 @@ pub(crate) struct SharpCache {
     ),
 }
 
+// Derivable on the web, which has no worker channel.
+#[cfg_attr(target_arch = "wasm32", allow(clippy::derivable_impls))]
 impl Default for SharpCache {
     fn default() -> Self {
         Self {
