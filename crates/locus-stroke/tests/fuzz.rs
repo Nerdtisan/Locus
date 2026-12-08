@@ -525,26 +525,77 @@ fn span(lo: f64, hi: f64) -> impl Strategy<Value = Span> {
     ]
 }
 
+/// Any colour jitter within its bounds (#622).
+fn jitter_strategy() -> impl Strategy<Value = locus_stroke::ColourJitter> {
+    use locus_stroke::{ColourJitter, JitterEach, ListColour, ListOrder};
+    prop_oneof![
+        Just(ColourJitter::Off),
+        (
+            0.0f64..=180.0,
+            0.0f64..=1.0,
+            0.0f64..=1.0,
+            any::<(bool, bool)>()
+        )
+            .prop_map(
+                |(hue, saturation, lightness, (any, one))| ColourJitter::Random {
+                    hue,
+                    saturation,
+                    lightness,
+                    any,
+                    each: if one {
+                        JitterEach::One
+                    } else {
+                        JitterEach::Shift
+                    },
+                }
+            ),
+        (
+            prop::collection::vec((any::<[u8; 3]>(), 1u32..=100), 1..=64),
+            any::<bool>()
+        )
+            .prop_map(|(colours, random)| ColourJitter::List {
+                colours: colours
+                    .into_iter()
+                    .map(|(rgb, weight)| ListColour { rgb, weight })
+                    .collect(),
+                order: if random {
+                    ListOrder::Random
+                } else {
+                    ListOrder::InOrder
+                },
+            }),
+    ]
+}
+
 fn scatter_kind() -> impl Strategy<Value = BrushKind> {
     (
-        tile_strategy(),
-        span(0.1, 2.0),
-        span(3.0, 12.0),
-        span(-5.0, 5.0),
-        span(-3.0, 3.0),
-        any::<bool>(),
+        (
+            tile_strategy(),
+            span(0.1, 2.0),
+            span(3.0, 12.0),
+            span(-5.0, 5.0),
+            span(-3.0, 3.0),
+            any::<bool>(),
+        ),
+        (any::<bool>(), jitter_strategy(), 1u32..=1024),
     )
         .prop_map(
-            |(art, size, spacing, offset, rotation, along)| BrushKind::Scatter {
-                art,
-                size,
-                spacing,
-                offset,
-                rotation,
-                along,
-                colour: ArtColour::Keep,
-                jitter: locus_stroke::ColourJitter::Off,
-                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
+            |((art, size, spacing, offset, rotation, along), (tint, jitter, max_colours))| {
+                BrushKind::Scatter {
+                    art,
+                    size,
+                    spacing,
+                    offset,
+                    rotation,
+                    along,
+                    colour: if tint {
+                        ArtColour::Tint
+                    } else {
+                        ArtColour::Keep
+                    },
+                    jitter,
+                    max_colours,
+                }
             },
         )
 }
@@ -574,6 +625,46 @@ proptest! {
         Some(_) => ProptestConfig::default(),
         None => ProptestConfig::with_cases(100),
     })]
+    /// #622: colour jitter never moves a shape, every placed shape lands in
+    /// one of the colours [`LineStyle::art_colours_along`] lists, and no
+    /// more of them than the brush's Max colours.
+    #[test]
+    fn colour_jitter_only_recolours(
+        parts in prop::collection::vec(seg_strategy(), 1..5),
+        closed in any::<bool>(),
+        style in artwork_strategy(),
+        stroke in any::<[u8; 3]>(),
+    ) {
+        let chain = build(&parts, closed);
+        let limits = Limits::default();
+        let style = style.with_stroke_colour(stroke);
+        let mut off = style.clone();
+        let max = match &mut off.brush.as_mut().unwrap().resolved {
+            Some(b) => match &mut std::sync::Arc::make_mut(b).kind {
+                BrushKind::Scatter { jitter, max_colours, .. } => {
+                    // Max colours bounds jittered colours only.
+                    let on = !jitter.is_off();
+                    *jitter = locus_stroke::ColourJitter::Off;
+                    if on { *max_colours as usize } else { usize::MAX }
+                }
+                _ => usize::MAX,
+            },
+            None => usize::MAX,
+        };
+        let with = art_parts(&chain, &style, 1e-3, &limits).unwrap().unwrap();
+        let without = art_parts(&chain, &off, 1e-3, &limits).unwrap().unwrap();
+        prop_assert_eq!(with.len(), without.len());
+        for (a, b) in with.iter().zip(&without) {
+            prop_assert_eq!(&a.area, &b.area);
+            prop_assert_eq!(&a.paths, &b.paths);
+        }
+        let listed = style.art_colours_along(std::slice::from_ref(&chain), &limits);
+        prop_assert!(listed.len() <= max, "{} > {max}", listed.len());
+        for p in &with {
+            prop_assert!(listed.contains(&p.colour), "{:?} not listed", p.colour);
+        }
+    }
+
     /// #431: artwork on any path is closed, finite, inside its bounds, and
     /// no smaller than any one of its shapes (a lost loop would be).
     #[test]

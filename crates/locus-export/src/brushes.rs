@@ -17,7 +17,7 @@ pub const MAX_BRUSH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most brushes in one file, and in a user's library (as in a document).
 pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
 /// The newest file version read.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// The file version that first had a kind of brush: what a file with it is
 /// written as, so an older build says it is too old rather than that the
@@ -26,6 +26,8 @@ fn since(kind: &BrushKind) -> u32 {
     match kind {
         BrushKind::Calligraphic { .. } | BrushKind::Art { .. } => 1,
         BrushKind::Pattern { .. } => 2,
+        // Colour jitter (#622): an older build would drop it silently.
+        BrushKind::Scatter { .. } if kind.jitter().is_some() => 4,
         BrushKind::Scatter { .. } => 3,
     }
 }
@@ -450,6 +452,32 @@ mod tests {
         assert_eq!(write(&parse(&text).unwrap()).unwrap(), text);
     }
 
+    /// #622: a brush with colour jitter is written as version 4, so an
+    /// older build says the file is too new rather than drop its jitter.
+    #[test]
+    fn colour_jitter_is_version_4() {
+        let mut b = starters()
+            .into_iter()
+            .find(|b| matches!(b.kind, BrushKind::Scatter { .. }))
+            .unwrap();
+        let BrushKind::Scatter { jitter, .. } = &mut b.kind else {
+            unreachable!()
+        };
+        *jitter = locus_stroke::ColourJitter::Random {
+            hue: 40.0,
+            saturation: 0.1,
+            lightness: 0.2,
+            any: false,
+            each: locus_stroke::JitterEach::One,
+        };
+        let text = write(std::slice::from_ref(&b)).unwrap();
+        assert!(text.contains("\"locusbrush\": 4"), "{text}");
+        assert_eq!(parse(&text).unwrap(), vec![b]);
+        let bad = text.replace("\"hue\": 40.0", "\"hue\": 400.0");
+        assert_ne!(bad, text);
+        assert_eq!(parse(&bad), Err(BrushFileError::BadBrush(1)));
+    }
+
     #[test]
     fn hostile_files_are_refused_not_panicked_on() {
         use BrushFileError as E;
@@ -466,7 +494,7 @@ mod tests {
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 3", "\"locusbrush\": 4"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 5"),
                 E::TooNew,
             ),
             (
