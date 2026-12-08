@@ -33,7 +33,7 @@ Spike `spikes/gpu-blend/` (wgpu 29.0.4 and egui 0.35, as the app). Host: Windows
 
 (Opaque on opaque; see-through layers give 0.56 for the GPU, and up to 85 for tiny-skia in the same four modes.)
 
-**The GPU is exact. tiny-skia 0.11.4 has a bug** in its four non-separable modes: `clip_color` tests the largest channel where the formula tests the smallest (`mx.cmp_ge` for `mn.cmp_ge`, `pipeline/highp.rs`), so a colour that falls below zero is cut off instead of being moved towards its luminosity. **PNG export and the Raster preview are wrong in those four modes today**; SVG and PDF, drawn by other programs, aren't. That needs its own fix whatever is decided here.
+**The GPU is exact. tiny-skia 0.11.4 has a bug** in its four non-separable modes: `clip_color` tests the largest channel where the formula tests the smallest (`mx.cmp_ge` for `mn.cmp_ge`, `pipeline/highp.rs`), so a colour that falls below zero is cut off instead of being moved towards its luminosity. **PNG export and the Raster preview are wrong in those four modes today**; SVG and PDF, drawn by other programs, aren't. That needs its own fix whatever is decided here. (Fixed by #614: those four modes are computed by Locus; tiny-skia 0.12.0 still has the bug.)
 
 ### Speed
 

@@ -328,18 +328,7 @@ fn paint(
         let mut group = Pixmap::new(pixmap.width(), pixmap.height())
             .ok_or_else(|| ExportError::Failed("Could not allocate the image.".to_owned()))?;
         draw(&mut group);
-        pixmap.draw_pixmap(
-            0,
-            0,
-            group.as_ref(),
-            &tiny_skia::PixmapPaint {
-                opacity: to32(l.opacity),
-                blend_mode: skia_mode(l.blend),
-                quality: tiny_skia::FilterQuality::Nearest,
-            },
-            Transform::identity(),
-            None,
-        );
+        composite(pixmap, &group, l.blend, l.opacity);
         Ok(())
     };
     let mut rest = &model.fills[..];
@@ -379,6 +368,115 @@ pub fn view(
     let model = &model.dashes_as_paths(true);
     paint(&mut pixmap, model, lo, hi.y, k, strokes).ok()?;
     Some(pixmap.take())
+}
+
+/// Combine a blended layer's picture `src` onto `dst` in `mode` at
+/// `opacity` (#459): the W3C compositing formulas, source-over.
+///
+/// tiny-skia (0.11.4, and still 0.12.0) gets the four non-separable modes
+/// wrong by up to 154 of 255 (#614, ADR 0021): its `clip_color` tests the
+/// largest channel where the formula tests the smallest. Those four are
+/// done here, pixel by pixel; the others are tiny-skia's.
+fn composite(dst: &mut Pixmap, src: &Pixmap, mode: locus_doc::BlendMode, opacity: f64) {
+    use locus_doc::BlendMode as M;
+    #[allow(clippy::cast_possible_truncation)]
+    let opacity = opacity.clamp(0.0, 1.0) as f32;
+    if matches!(mode, M::Hue | M::Saturation | M::Color | M::Luminosity) {
+        for (d, s) in dst
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.data().as_chunks::<4>().0)
+        {
+            if s[3] != 0 {
+                non_separable(d, s, mode, opacity);
+            }
+        }
+        return;
+    }
+    dst.draw_pixmap(
+        0,
+        0,
+        src.as_ref(),
+        &tiny_skia::PixmapPaint {
+            opacity,
+            blend_mode: skia_mode(mode),
+            quality: tiny_skia::FilterQuality::Nearest,
+        },
+        Transform::identity(),
+        None,
+    );
+}
+
+/// Lightness of a colour, as the W3C formulas weigh it.
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+/// `c` with lightness `l`, brought back into range towards its own
+/// lightness (W3C `SetLum` and `ClipColor`).
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    let c = c.map(|v| v + d);
+    let l = lum(c);
+    let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let c = if n < 0.0 {
+        c.map(|v| l + (v - l) * l / (l - n))
+    } else {
+        c
+    };
+    if x > 1.0 {
+        c.map(|v| l + (v - l) * (1.0 - l) / (x - l))
+    } else {
+        c
+    }
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// `c` with saturation `s` (W3C `SetSat`).
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    c.map(|v| if x > n { (v - n) * s / (x - n) } else { 0.0 })
+}
+
+/// Source pixel `s` over backdrop pixel `d` (both premultiplied RGBA8) in
+/// one of the four non-separable modes, the source at `opacity`.
+fn non_separable(d: &mut [u8; 4], s: &[u8; 4], mode: locus_doc::BlendMode, opacity: f32) {
+    use locus_doc::BlendMode as M;
+    let colour = |p: &[u8; 4]| {
+        let a = f32::from(p[3]);
+        if a == 0.0 {
+            [0.0; 3]
+        } else {
+            [0, 1, 2].map(|k| f32::from(p[k]) / a)
+        }
+    };
+    let (cb, cs) = (colour(d), colour(s));
+    let ab = f32::from(d[3]) / 255.0;
+    let as_ = f32::from(s[3]) / 255.0 * opacity;
+    let mixed = match mode {
+        M::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        M::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        M::Color => set_lum(cs, lum(cb)),
+        _ => set_lum(cb, lum(cs)),
+    };
+    let a = as_ + ab - as_ * ab;
+    let byte = |v: f32, most: f32| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let b = (v * 255.0).round().clamp(0.0, most) as u8;
+        b
+    };
+    let out_a = byte(a, 255.0);
+    for k in 0..3 {
+        let v = as_ * (1.0 - ab) * cs[k] + as_ * ab * mixed[k] + (1.0 - as_) * ab * cb[k];
+        // Premultiplied: no channel above the alpha.
+        d[k] = byte(v, f32::from(out_a));
+    }
+    d[3] = out_a;
 }
 
 fn skia_mode(m: locus_doc::BlendMode) -> tiny_skia::BlendMode {
@@ -499,6 +597,129 @@ mod tests {
             layers: vec![layer(OperationKind::Cut, rect(1, 0.0, 0.0, 10.0, 10.0))],
             ..Default::default()
         }
+    }
+
+    /// The W3C compositing formulas (Compositing and Blending Level 1,
+    /// §10), in f64: source `s` over backdrop `d`, both premultiplied
+    /// RGBA8, the source at `o`. Returns premultiplied RGBA in 0..=1.
+    fn reference(d: [u8; 4], s: [u8; 4], mode: locus_doc::BlendMode, o: f64) -> [f64; 4] {
+        use locus_doc::BlendMode as M;
+        let un = |p: [u8; 4], k: usize| {
+            if p[3] == 0 {
+                0.0
+            } else {
+                f64::from(p[k]) / f64::from(p[3])
+            }
+        };
+        let (ab, as_) = (f64::from(d[3]) / 255.0, f64::from(s[3]) / 255.0 * o);
+        let cb = [un(d, 0), un(d, 1), un(d, 2)];
+        let cs = [un(s, 0), un(s, 1), un(s, 2)];
+        let lum = |c: [f64; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let min = |c: [f64; 3]| c[0].min(c[1]).min(c[2]);
+        let max = |c: [f64; 3]| c[0].max(c[1]).max(c[2]);
+        let set_lum = |c: [f64; 3], l: f64| {
+            let dl = l - lum(c);
+            let mut c = c.map(|v| v + dl);
+            let (l, n, x) = (lum(c), min(c), max(c));
+            if n < 0.0 {
+                c = c.map(|v| l + (v - l) * l / (l - n));
+            }
+            if x > 1.0 {
+                c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+            }
+            c
+        };
+        let sat = |c: [f64; 3]| max(c) - min(c);
+        let set_sat = |c: [f64; 3], s: f64| {
+            let (n, x) = (min(c), max(c));
+            c.map(|v| if x > n { (v - n) * s / (x - n) } else { 0.0 })
+        };
+        let each = |f: &dyn Fn(f64, f64) -> f64| [0, 1, 2].map(|k| f(cb[k], cs[k]));
+        let mixed = match mode {
+            M::Normal => cs,
+            M::Multiply => each(&|b, s| b * s),
+            M::Screen => each(&|b, s| b + s - b * s),
+            M::Overlay => each(&|b, s| {
+                if b <= 0.5 {
+                    2.0 * b * s
+                } else {
+                    let t = 2.0 * b - 1.0;
+                    s + t - s * t
+                }
+            }),
+            M::Darken => each(&f64::min),
+            M::Lighten => each(&f64::max),
+            M::Difference => each(&|b, s| (b - s).abs()),
+            M::Exclusion => each(&|b, s| b + s - 2.0 * b * s),
+            M::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+            M::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+            M::Color => set_lum(cs, lum(cb)),
+            M::Luminosity => set_lum(cb, lum(cs)),
+        };
+        let out =
+            |k: usize| as_ * (1.0 - ab) * cs[k] + as_ * ab * mixed[k] + (1.0 - as_) * ab * cb[k];
+        [out(0), out(1), out(2), as_ + ab - as_ * ab]
+    }
+
+    /// `n` premultiplied pixels from a fixed sequence, at alpha `alpha(i)`.
+    fn pixels(seed: u32, n: u32, alpha: impl Fn(u32) -> u8) -> Pixmap {
+        let mut p = Pixmap::new(n, 1).unwrap();
+        let mut x = seed;
+        for (i, px) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = alpha(u32::try_from(i).unwrap());
+            for c in &mut px[..3] {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = (x >> 24) & 255;
+                *c = u8::try_from(v * u32::from(a) / 255).unwrap();
+            }
+            px[3] = a;
+        }
+        p
+    }
+
+    /// Every blend mode matches the W3C formulas within 1 of 255 (#614):
+    /// tiny-skia 0.11.4 (and 0.12.0) gets Hue, Saturation, Color and
+    /// Luminosity wrong by up to 154. The Raster preview draws with this
+    /// code, and the GPU prototype matched the formulas (ADR 0021), so all
+    /// three agree.
+    #[test]
+    fn every_blend_mode_matches_the_w3c_formulas() {
+        let n = 4096;
+        let cases = [
+            (pixels(1, n, |_| 255), pixels(7, n, |_| 255), 1.0),
+            (
+                pixels(3, n, |i| (i % 256) as u8),
+                pixels(11, n, |i| ((i * 7) % 256) as u8),
+                1.0,
+            ),
+            (
+                pixels(5, n, |_| 255),
+                pixels(13, n, |i| ((i * 3) % 256) as u8),
+                0.6,
+            ),
+        ];
+        let mut worst = Vec::new();
+        for mode in locus_doc::BlendMode::ALL {
+            let mut err = 0.0_f64;
+            for (d, s, o) in &cases {
+                let mut out = d.clone();
+                composite(&mut out, s, mode, *o);
+                let px = |p: &Pixmap, i: usize| -> [u8; 4] {
+                    p.data()[i * 4..i * 4 + 4].try_into().unwrap()
+                };
+                for i in 0..n as usize {
+                    let want = reference(px(d, i), px(s, i), mode, *o);
+                    let got = px(&out, i);
+                    for k in 0..4 {
+                        err = err.max((f64::from(got[k]) - want[k] * 255.0).abs());
+                    }
+                }
+            }
+            if err > 1.0 {
+                worst.push(format!("{}: {err:.1}", mode.name()));
+            }
+        }
+        assert!(worst.is_empty(), "off by more than 1 of 255: {worst:?}");
     }
 
     fn decode(bytes: &[u8]) -> Pixmap {
