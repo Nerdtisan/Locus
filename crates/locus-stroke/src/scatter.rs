@@ -86,15 +86,15 @@ pub(crate) fn places<'a>(
         let s = if lone { total * 0.5 } else { s * stretch };
         let (p, t) = rail.at(s)?;
         let turned = if *along { t.angle() } else { 0.0 };
-        Some(Place {
+        Some(Place::new(
             art,
-            lie: Lie::Rigid {
+            Lie::Rigid {
                 at: p + t.perp() * (c.offset * u.scale),
                 angle: turned + c.rotation,
                 k: u.scale * c.size,
                 flip: (u.flip_along, u.flip_across),
             },
-        })
+        ))
     };
     Ok(copies.into_iter().filter_map(place).collect())
 }
@@ -130,6 +130,8 @@ mod tests {
             rotation,
             along,
             colour: ArtColour::Keep,
+            jitter: crate::jitter::ColourJitter::Off,
+            max_colours: crate::jitter::DEFAULT_MAX_COLOURS,
         }
     }
 

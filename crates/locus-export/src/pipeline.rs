@@ -381,11 +381,15 @@ impl ExportLayer {
         )
     }
 
-    /// `path` once per colour its artwork brush paints (#431), each with the
-    /// artwork of that colour; as it is when there is only the stroke's.
+    /// `path` once per colour its artwork brush paints (#431), each copy's
+    /// own with colour jitter (#622), each with the artwork of that colour;
+    /// as it is when there is only the stroke's.
     fn art_colour_paths(&self, path: ExportPath) -> Vec<ExportPath> {
         let paint = self.paint(&path);
-        let colours = paint.line.artwork_colours();
+        // Jittered copies start from the stroke colour (#622).
+        let line = paint.line.with_stroke_colour(paint.stroke);
+        let colours =
+            line.art_colours_along(&[path_chain(&path)], &locus_stroke::Limits::default());
         if colours.iter().all(Option::is_none) {
             return vec![path];
         }
@@ -396,7 +400,7 @@ impl ExportLayer {
                     stroke: c.unwrap_or(paint.stroke),
                     line: LineStyle {
                         extra: Vec::new(),
-                        ..paint.line.artwork_only(c)
+                        ..line.artwork_only(c)
                     },
                     ..paint.clone()
                 }),

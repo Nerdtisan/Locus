@@ -3,8 +3,9 @@
 //! Brushes that draw artwork on a path (#431, ADR 0019): where each copy of
 //! the artwork goes. [`crate::art`] then bends and paints them.
 
-use crate::art::{ArtPart, Artwork, Lie, Place, Rail};
+use crate::art::{ArtPart, Artwork, Lie, Paint, Place, Rail};
 use crate::brush::{ArtColour, ArtFit, Brush, BrushKind, BrushUse};
+use crate::jitter::ColourJitter;
 use crate::pattern::Tiles;
 use crate::{Chain, Limits, LineStyle, StrokeError};
 
@@ -39,9 +40,9 @@ fn places<'a>(
                 // One scale for all of it: nothing to protect.
                 ArtFit::Proportional => (u.scale * total / art.length, 0.0, 0.0),
             };
-            vec![Place {
+            vec![Place::new(
                 art,
-                lie: Lie::Along {
+                Lie::Along {
                     s0: 0.0,
                     s1: total,
                     k,
@@ -50,7 +51,7 @@ fn places<'a>(
                     flip,
                     miter: (0.0, 0.0),
                 },
-            }]
+            )]
         }
     })
 }
@@ -83,6 +84,59 @@ impl LineStyle {
         }
     }
 
+    /// The colours its artwork paints along `chains`, in the order first
+    /// met; `None` is the stroke's own colour. As [`Self::artwork_colours`]
+    /// unless the brush jitters colour, whose colours depend on the path,
+    /// the seed and the stroke colour ([`Self::with_stroke_colour`], #622).
+    /// Empty when it draws none.
+    #[must_use]
+    pub fn art_colours_along(&self, chains: &[Chain], limits: &Limits) -> Vec<Option<[u8; 3]>> {
+        let Some((_, b)) = self.artwork() else {
+            return Vec::new();
+        };
+        if b.kind.jitter().is_none() {
+            return b.kind.colours();
+        }
+        let mut all = self.clone();
+        if let Some(u) = &mut all.brush {
+            u.only = None;
+        }
+        let mut out = Vec::new();
+        for c in chains {
+            // A path that can't be placed paints nothing.
+            let _ = with(c, &all, limits, |_, places| {
+                for p in places {
+                    for (i, shape) in p.art.shapes.iter().enumerate() {
+                        let colour = p.paint.colour(i, shape);
+                        if !out.contains(&colour) {
+                            out.push(colour);
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        out
+    }
+
+    /// Does its brush paint each copy in a colour of its own (#622)?
+    #[must_use]
+    pub fn jitters_colour(&self) -> bool {
+        self.artwork()
+            .is_some_and(|(_, b)| b.kind.jitter().is_some())
+    }
+
+    /// This style with the object's stroke colour, which stroke-coloured
+    /// artwork jitters from (#622).
+    #[must_use]
+    pub fn with_stroke_colour(&self, rgb: [u8; 3]) -> Self {
+        let mut s = self.clone();
+        if let Some(u) = &mut s.brush {
+            u.stroke = Some(rgb);
+        }
+        s
+    }
+
     /// This style painting only the artwork of one colour. The copies are
     /// still placed from the whole brush; the other colours' shapes are
     /// left out after placing (#622), so colours that depend on the copy
@@ -108,30 +162,32 @@ pub(crate) fn with<R>(
     let (u, b) = style.artwork()?;
     let turned = Tiles::of(&b.kind, u).and_then(|t| t.start_chain(chain));
     let rail = Rail::new(turned.as_ref().unwrap_or(chain));
-    Some(places(&rail, u, b, limits).and_then(|p| match u.only {
-        // A tint paints every shape in the stroke's colour: nothing to split.
-        Some(c) if !b.kind.tinted() => {
-            // Each artwork the copies use, with only that colour's shapes;
-            // every copy stays where the whole brush put it.
-            let mut kept: Vec<(&Artwork, Artwork)> = Vec::new();
-            for q in &p {
-                if !kept.iter().any(|(a, _)| std::ptr::eq(*a, q.art)) {
-                    kept.push((q.art, q.art.only(c)));
-                }
-            }
-            let p: Vec<Place<'_>> = p
-                .iter()
-                .map(|q| Place {
-                    art: kept
-                        .iter()
-                        .find(|(a, _)| std::ptr::eq(*a, q.art))
-                        .map_or(q.art, |(_, o)| o),
-                    lie: q.lie,
-                })
-                .collect();
-            f(&rail, &p)
-        }
-        _ => f(&rail, &p),
+    Some(places(&rail, u, b, limits).and_then(|p| {
+        let painted = b.kind.jitter().map(|(j, max)| {
+            crate::jitter::colours(
+                j,
+                max,
+                u.seed,
+                b.kind.tinted(),
+                u.stroke.unwrap_or_default(),
+                &p,
+            )
+        });
+        // Every copy stays where the whole brush put it; colours and the
+        // `only` filter apply to its shapes as they are mapped (#622).
+        let p: Vec<Place<'_>> = p
+            .iter()
+            .enumerate()
+            .map(|(i, q)| Place {
+                paint: Paint {
+                    tint: b.kind.tinted(),
+                    colours: painted.as_ref().and_then(|c| c.get(i)).map(Vec::as_slice),
+                    only: u.only,
+                },
+                ..*q
+            })
+            .collect();
+        f(&rail, &p)
     }))
 }
 
@@ -159,6 +215,19 @@ impl BrushKind {
             Self::Art { colour, .. }
             | Self::Pattern { colour, .. }
             | Self::Scatter { colour, .. } => *colour == ArtColour::Tint,
+        }
+    }
+
+    /// Its colour jitter and Max colours, when it has jitter on (#622).
+    #[must_use]
+    pub fn jitter(&self) -> Option<(&ColourJitter, u32)> {
+        match self {
+            Self::Scatter {
+                jitter,
+                max_colours,
+                ..
+            } if !jitter.is_off() => Some((jitter, *max_colours)),
+            _ => None,
         }
     }
 

@@ -351,6 +351,40 @@ pub(crate) enum Lie {
 pub(crate) struct Place<'a> {
     pub art: &'a Artwork,
     pub lie: Lie,
+    /// How its shapes are coloured (#622).
+    pub paint: Paint<'a>,
+}
+
+impl<'a> Place<'a> {
+    pub fn new(art: &'a Artwork, lie: Lie) -> Self {
+        Self {
+            art,
+            lie,
+            paint: Paint::default(),
+        }
+    }
+}
+
+/// How a placed copy's shapes are coloured, and which are painted (#622).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Paint<'a> {
+    /// Every shape in the stroke's colour, `None`.
+    pub tint: bool,
+    /// The copy's own colour for each shape, by index (colour jitter).
+    pub colours: Option<&'a [[u8; 3]]>,
+    /// Paint only the shapes of this colour.
+    pub only: Option<Option<[u8; 3]>>,
+}
+
+impl Paint<'_> {
+    /// The colour shape `i` of `shape` is painted in.
+    pub(crate) fn colour(&self, i: usize, shape: &ArtShape) -> Option<[u8; 3]> {
+        match self.colours {
+            Some(c) => c.get(i).copied(),
+            None if self.tint => None,
+            None => shape.colour,
+        }
+    }
 }
 
 /// One shape of a placed artwork.
@@ -460,7 +494,11 @@ impl<'l> Pen<'l> {
         // A flip turns a loop's direction: walk it the other way.
         let back = flip.0 != flip.1;
         let mut out = Vec::new();
-        for shape in &place.art.shapes {
+        for (i, shape) in place.art.shapes.iter().enumerate() {
+            let colour = place.paint.colour(i, shape);
+            if place.paint.only.is_some_and(|o| o != colour) {
+                continue;
+            }
             let filled = shape.width.is_none();
             let mut loops = Vec::new();
             for l in &shape.loops {
@@ -484,7 +522,7 @@ impl<'l> Pen<'l> {
                 loops,
                 closed: filled || shape.closed,
                 width: shape.width.map(|w| w * k),
-                colour: shape.colour,
+                colour,
             });
         }
         Ok(out)
@@ -941,20 +979,19 @@ pub(crate) fn mesh(
 }
 
 /// As [`mesh`], placing and mapping once, each shape's triangles added to
-/// the group of its colour in `groups` (#622); a colour not listed, or every
-/// shape when `tinted`, goes to the group of `None`, the stroke's colour.
+/// the group of its colour in `groups` (#622); a colour not listed goes to
+/// the group of `None`, the stroke's colour.
 pub(crate) fn mesh_grouped(
     rail: &Rail<'_>,
     places: &[Place<'_>],
     tol: f64,
     limits: &Limits,
-    tinted: bool,
     groups: &mut [crate::ColourMesh],
 ) -> Result<(), StrokeError> {
     let mut pen = Pen::new(tol, limits);
     for p in places {
         for m in pen.map(rail, p)? {
-            let colour = if tinted { None } else { m.colour };
+            let colour = m.colour;
             let at = |want: Option<[u8; 3]>| groups.iter().position(|(c, _)| *c == want);
             let Some(i) = at(colour).or_else(|| at(None)) else {
                 continue;

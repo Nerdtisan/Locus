@@ -185,6 +185,8 @@ fn a_scatter_repeats_its_artwork_in_every_format() {
                 rotation: Span::fixed(0.0),
                 along: true,
                 colour: ArtColour::Keep,
+                jitter: locus_stroke::ColourJitter::Off,
+                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
             },
             ..brush()
         },
@@ -253,4 +255,64 @@ fn expand_gives_each_colour_its_own_curves() {
         ed.undo().unwrap();
         assert!(ed.document().entity(id).is_some(), "one step");
     }
+}
+
+/// #622: a scatter brush taking its colours from a list paints each copy
+/// in its colour in the visual formats and in Expand.
+#[test]
+fn jittered_copies_keep_their_colours() {
+    let (mut ed, id) = doc(Operation::Draw);
+    let brush_id = *ed.document().brushes().keys().next().unwrap();
+    let BrushKind::Art { art, .. } = brush().kind else {
+        unreachable!()
+    };
+    let colour = |rgb| locus_stroke::ListColour { rgb, weight: 1 };
+    ed.apply(&Command::EditBrush {
+        id: brush_id,
+        brush: Brush {
+            kind: BrushKind::Scatter {
+                art,
+                size: Span::fixed(0.5),
+                spacing: Span::fixed(10.0),
+                offset: Span::fixed(0.0),
+                rotation: Span::fixed(0.0),
+                along: true,
+                colour: ArtColour::Keep,
+                jitter: locus_stroke::ColourJitter::List {
+                    colours: vec![colour([0, 170, 0]), colour([0, 0, 170])],
+                    order: locus_stroke::ListOrder::InOrder,
+                },
+                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
+            },
+            ..brush()
+        },
+    })
+    .unwrap();
+    let m = model(&ed, None);
+    let svg = String::from_utf8(to_svg_model(&m)).unwrap();
+    // Four copies, each in one list colour, its red box included: one
+    // path per colour, holding two copies' box and line (four loops).
+    assert!(!svg.contains("#ff0000"), "{svg}");
+    for fill in ["fill=\"#00aa00\"", "fill=\"#0000aa\""] {
+        let path = svg.lines().find(|l| l.contains(fill)).unwrap();
+        assert_eq!(svg.matches(fill).count(), 1, "{svg}");
+        assert_eq!(path.matches(" Z").count(), 4, "{path}");
+    }
+    assert!(!to_dxf_model(&m).is_empty() && !to_pdf_model(&m).is_empty());
+    ed.apply(&Command::ExpandStyle {
+        entities: vec![id],
+        tol: 0.01,
+        mode: ExpandMode::Outline,
+    })
+    .unwrap();
+    let d = ed.document();
+    let count = |rgb| {
+        d.entities()
+            .iter()
+            .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+            .filter(|(_, e)| e.style.stroke == locus_doc::Stroke::Colour(rgb))
+            .count()
+    };
+    assert!(count([0, 170, 0]) > 0 && count([0, 0, 170]) > 0);
+    assert_eq!(count([255, 0, 0]), 0);
 }
