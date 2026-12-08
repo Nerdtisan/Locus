@@ -86,6 +86,11 @@ pub struct App {
     /// Tool search, S (#324, design §6.1).
     search: ToolSearch,
     settings: Settings,
+    /// The user library's file (#571): read at start and on focus, written
+    /// when the library changes.
+    library: crate::library_store::LibraryState,
+    /// The window had focus last frame (re-read the library on regaining it).
+    focused: bool,
     /// The one mutable state (design §7.3).
     state: AppState,
     /// The panes' transient widget state (design §7.3).
@@ -114,7 +119,16 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
-        let settings = Settings::load(cc.storage);
+        let mut settings = Settings::load(cc.storage);
+        // Gradient presets and brushes live in the library file (#571); the
+        // first start moves them there, keeping the settings as they were.
+        let library = crate::library_store::LibraryState::start(
+            crate::library_store::platform_store(),
+            &mut settings,
+            cc.storage
+                .and_then(|s| s.get_string(crate::settings::SETTINGS_KEY))
+                .as_deref(),
+        );
         cc.egui_ctx.set_theme(settings.theme.preference());
         let layout = cc.storage.map_or_else(
             || layout::load(None, None, None, None),
@@ -153,6 +167,8 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             maximized: false,
             settings,
+            library,
+            focused: true,
             state: {
                 let mut c = AppState::untitled();
                 c.install_fonts(&cc.egui_ctx);
@@ -170,6 +186,7 @@ impl App {
         };
         #[cfg(not(target_arch = "wasm32"))]
         app.plugins.attach(&mut app.state, &mut app.files);
+        app.state.doc.notice = app.library.take_notice();
         app
     }
 
@@ -985,6 +1002,12 @@ impl eframe::App for App {
                 self.status.frame_ms * 0.9 + ms * 0.1
             };
         }
+        // Another Locus may have changed the library meanwhile (#571).
+        let focused = ui.ctx().input(|i| i.focused);
+        if focused && !self.focused {
+            self.library.refresh(&mut self.settings);
+        }
+        self.focused = focused;
         self.registry.sync_plugins(self.plugins.plugin_actions());
         self.shortcuts(ui.ctx());
         self.files
@@ -1049,6 +1072,10 @@ impl eframe::App for App {
         crate::views::marking_menu::show(&ctx, &self.registry, &mut cx);
         self.search
             .show(&ctx, &self.registry, &mut cx, &self.toolbar);
+        self.library.save(&mut self.settings);
+        if let Some(n) = self.library.take_notice() {
+            self.state.doc.notice = Some(n);
+        }
         // A pane or the marking menu asked the shell for something after
         // it drained the requests: act on it next frame, not next input.
         if !self.state.view.shell.is_empty() {

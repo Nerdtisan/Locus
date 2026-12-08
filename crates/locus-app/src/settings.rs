@@ -76,8 +76,9 @@ pub struct Settings {
     /// rather than resetting every setting.
     #[serde(deserialize_with = "lenient_profiles")]
     pub profiles: Vec<locus_export::MachineProfile>,
-    /// The user's brush library (#435); bundled starters are compiled in.
-    /// Read leniently, as the profiles are.
+    /// The user's brush library (#435) as it was when it moved to the
+    /// library file (#571): frozen there, for an older Locus. Until the
+    /// move has worked it is still the home. Read leniently.
     #[serde(deserialize_with = "lenient_brushes")]
     pub brushes: Vec<locus_doc::Brush>,
     /// Grid, snaps and display toggles (M5 design §2.4): per user, shared
@@ -88,8 +89,8 @@ pub struct Settings {
     /// `EXPORT_TOL`.
     #[serde(default = "default_expand_tol")]
     pub expand_tol: f64,
-    /// The user's gradient presets (#436), until the user library (#435)
-    /// exists. Read leniently, like the profiles.
+    /// The user's gradient presets (#436), frozen at the move to the
+    /// library file like `brushes`. Read leniently, like the profiles.
     #[serde(default, deserialize_with = "lenient_presets")]
     pub gradient_presets: Vec<GradientPreset>,
     /// How layer blending is drawn on the canvas (#565). A value this
@@ -98,6 +99,13 @@ pub struct Settings {
     pub blend_renderer: BlendRenderer,
     /// Drawing preferences (Preferences ▸ Drawing, #662).
     pub drawing: Drawing,
+    /// The kinds already moved to the library file on this computer
+    /// (#571, ADR 0020 §6).
+    pub library_moved: Vec<String>,
+    /// The user library in use (#571): gradient presets and brushes. Kept
+    /// in its own file by `library_store`, never in the settings.
+    #[serde(skip)]
+    pub library: locus_export::library::Library,
 }
 
 /// Drawing preferences (Preferences ▸ Drawing, #662).
@@ -234,8 +242,9 @@ fn lenient_presets<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Settings {
-    /// Keep `gradient` as preset `name`, over one of that name. `false` for
-    /// a name that can't be used, or when there are too many.
+    /// Keep `gradient` as preset `name` in the library, over one of that
+    /// name. `false` for a name that can't be used, or when there are too
+    /// many.
     pub fn keep_gradient(
         &mut self,
         name: &str,
@@ -250,38 +259,66 @@ impl Settings {
         if !p.valid() {
             return false;
         }
-        if let Some(q) = self.gradient_presets.iter_mut().find(|q| q.name == p.name) {
-            *q = p;
+        let list = &mut self.library.gradients;
+        if let Some(q) = list.iter_mut().find(|q| q.name == p.name) {
+            q.gradient = p.gradient;
+            q.with_type = p.with_type;
             return true;
         }
-        if self.gradient_presets.len() >= MAX_GRADIENT_PRESETS {
+        if list.len() >= MAX_GRADIENT_PRESETS {
             return false;
         }
-        self.gradient_presets.push(p);
+        let uid = gradient_uid(&p, list);
+        list.push(locus_export::library::LibGradient {
+            uid,
+            name: p.name,
+            with_type: p.with_type,
+            gradient: p.gradient,
+        });
         true
     }
 
     /// Rename preset `i`; `false` for a name that can't be used or is taken.
     pub fn rename_gradient(&mut self, i: usize, name: &str) -> bool {
         let name = name.trim();
-        let taken = self
-            .gradient_presets
+        let list = &mut self.library.gradients;
+        let taken = list
             .iter()
             .enumerate()
             .any(|(k, p)| k != i && p.name == name);
-        let Some(p) = self.gradient_presets.get_mut(i).filter(|_| !taken) else {
+        let Some(p) = list.get_mut(i).filter(|_| !taken) else {
             return false;
         };
-        let renamed = GradientPreset {
+        let ok = GradientPreset {
             name: name.to_owned(),
-            ..p.clone()
-        };
-        let ok = renamed.valid();
+            gradient: p.gradient.clone(),
+            with_type: p.with_type,
+        }
+        .valid();
         if ok {
-            *p = renamed;
+            name.clone_into(&mut p.name);
         }
         ok
     }
+}
+
+/// A uid for a gradient preset joining `taken`: from its content, so the
+/// same preset made on two computers is one item when their libraries
+/// merge (#571), and different ones don't collide as `max + 1` would.
+#[must_use]
+pub fn gradient_uid(p: &GradientPreset, taken: &[locus_export::library::LibGradient]) -> u64 {
+    // FNV-1a: stable across builds and platforms, unlike `DefaultHasher`.
+    let text = serde_json::to_string(p).unwrap_or_default();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    // Below u64::MAX / 2, as brush uids are, and never 0.
+    let mut uid = 1 + h % (u64::MAX / 2 - 1);
+    while taken.iter().any(|g| g.uid == uid) {
+        uid = uid % (u64::MAX / 2 - 1) + 1;
+    }
+    uid
 }
 
 fn default_expand_tol() -> f64 {
@@ -345,6 +382,8 @@ impl Default for Settings {
             gradient_presets: Vec::new(),
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
+            library_moved: Vec::new(),
+            library: locus_export::library::Library::default(),
         }
     }
 }
@@ -466,8 +505,24 @@ mod tests {
                 close_near_start: true,
                 close_pt: 20.0,
             },
+            library_moved: vec!["gradients".into()],
+            library: locus_export::library::Library::default(),
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
+    }
+
+    /// #571: the library lives in its own file, never in the settings.
+    #[test]
+    fn the_library_is_not_stored_with_the_settings() {
+        let mut s = Settings::default();
+        assert!(s.keep_gradient(
+            "Kept apart",
+            &locus_doc::gradient::Gradient::linear_from([1, 2, 3]),
+            false
+        ));
+        let json = s.to_json().unwrap_or_default();
+        assert!(!json.contains("Kept apart"), "{json}");
+        assert!(Settings::from_json(&json).library.gradients.is_empty());
     }
 
     /// #662: off by default and in older settings; a hand-edited distance
@@ -562,7 +617,7 @@ mod tests {
         assert_eq!(Units::Mm.format_len(1.5), "1.500 mm");
     }
 
-    /// #436: presets are stored by name, over an old one of that name, and a
+    /// #436: presets are kept by name, over an old one of that name, and a
     /// bad stored one is dropped on its own.
     #[test]
     fn gradient_presets_are_kept_and_read_leniently() {
@@ -572,9 +627,15 @@ mod tests {
         let mut other = g.clone();
         other.rotate_with_shape = false;
         assert!(s.keep_gradient("Mine", &other, false));
-        assert_eq!(s.gradient_presets.len(), 1);
-        assert_eq!(s.gradient_presets[0].gradient, other);
+        assert_eq!(s.library.gradients.len(), 1);
+        assert_eq!(s.library.gradients[0].gradient, other);
         assert!(!s.keep_gradient("", &g, false) && !s.keep_gradient(&"x".repeat(99), &g, true));
+        // The settings' own (frozen, #571) list is still read leniently.
+        s.gradient_presets = vec![GradientPreset {
+            name: "Mine".into(),
+            gradient: g,
+            with_type: false,
+        }];
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         let back: Option<Settings> = serde_json::from_value(v.clone()).ok();
         assert_eq!(back.map(|b| b.gradient_presets), Some(s.gradient_presets));

@@ -555,7 +555,7 @@ impl FileIo {
     fn take_brushes(&mut self, text: &str, canvas: &mut AppState, settings: &mut Settings) {
         match locus_export::brushes::parse(text) {
             Ok(b) => {
-                let n = locus_export::brushes::add_to_library(&mut settings.brushes, &b);
+                let n = locus_export::brushes::add_to_library(&mut settings.library.brushes, &b);
                 canvas.doc.notice = Some(match n {
                     0 => "Those brushes are already in the library, or it is full".to_owned(),
                     1 => "Added 1 brush to the library".to_owned(),
@@ -1674,7 +1674,7 @@ fn write_document(path: &Path, doc: &Document) -> Result<(), String> {
 /// Temp file in the same directory, flushed, then renamed over the target, so
 /// a failure at any point leaves the existing file untouched (SPEC §10).
 #[cfg(not(target_arch = "wasm32"))]
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let io = |e: std::io::Error| format!("Could not write the file ({}).", e.kind());
     let name = path.file_name().ok_or("Invalid file name.")?;
