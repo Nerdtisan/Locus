@@ -1,6 +1,6 @@
-# ADR-0021: GPU layer blending: a wgpu paint callback beside the Raster preview (proposed)
+# ADR-0021: GPU layer blending: a wgpu paint callback beside the Raster preview (in progress)
 
-- **Status:** Proposed. No feature is built until the owner has seen this.
+- **Status:** In progress. The owner chose option B on 2026-12-02 (#565): GPU blending as an option in Preferences, Raster the default. Accepted once the measurements below are recorded (PR 3).
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §3` (frame budget, targets), `§6.3` (layer blending); ADR 0001 (egui painter, wgpu callback as escape hatch), ADR 0019 decision 6
 - **Issue:** Nerdtisan/Locus#565 (blending #459)
@@ -79,6 +79,12 @@ Without an error scope, wgpu's default is to panic, so every resource has to be 
 - Everything is made inside error scopes. The first error, or three frames over 33 ms in a row, drops to Raster for the session and says so once. Nothing in the document depends on it.
 - Colours: a test compares the shader's formulas (a CPU copy, checked against the reference above) with the PNG writer's, within 1 of 255, in all 12 modes. It can only pass once the tiny-skia bug is worked around.
 - Machine output and export stay as they are.
+
+## Progress (#565)
+
+1. **The scene** (`locus-export::gpu_scene`, no GPU types, wasm32-clean): built from the same `ExportModel` as the PNG writer, grouped as it groups. Fills are even-odd stencil fans, strokes non-zero fans of their outlines, gradients evaluated per pixel with a 256-texel colour ramp. Tested: the stencil covers exactly what the PNG writer fills (a ring, a bow tie, a square with a hole); gradients match the document's within 1 of 255; the combine formula matches the PNG writer's within 1 of 255 in all 12 modes. A stroke thinner than a pixel is not widened to one as the PNG writer does; the renderer gets each stroke's width for that.
+2. The wgpu callback, error scopes and the fallback to Raster: to do.
+3. Switched on in Preferences, with the measurements: GPU against Raster pixel by pixel, frame times while zooming, integrated graphics if the test machine has them enabled. **macOS and Linux: not yet measured.**
 
 ## Questions for the owner
 

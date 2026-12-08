@@ -377,7 +377,7 @@ pub fn view(
 /// wrong by up to 154 of 255 (#614, ADR 0021): its `clip_color` tests the
 /// largest channel where the formula tests the smallest. Those four are
 /// done here, pixel by pixel; the others are tiny-skia's.
-fn composite(dst: &mut Pixmap, src: &Pixmap, mode: locus_doc::BlendMode, opacity: f64) {
+pub(crate) fn composite(dst: &mut Pixmap, src: &Pixmap, mode: locus_doc::BlendMode, opacity: f64) {
     use locus_doc::BlendMode as M;
     #[allow(clippy::cast_possible_truncation)]
     let opacity = opacity.clamp(0.0, 1.0) as f32;
