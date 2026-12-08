@@ -129,6 +129,12 @@ impl AppState {
             .collect();
         let all: Vec<LayerId> = doc.images().keys().copied().collect();
         self.view.images.retain(|l| all.contains(l));
+        self.view.sharp.retain(|l, svg| {
+            doc.image(*l)
+                .and_then(|i| i.svg.as_ref())
+                .is_some_and(|s| std::sync::Arc::ptr_eq(s, svg))
+        });
+        let ppp = ctx.pixels_per_point();
         let cam = self.view.camera;
         let (c0, c1) = (
             cam.to_world(rect.left_bottom(), rect),
@@ -144,6 +150,12 @@ impl AppState {
                 continue;
             };
             let screen = Rect::from_two_pos(cam.to_screen(a, rect), cam.to_screen(b, rect));
+            let alpha = (img.placement.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let px = (screen.width() * ppp, screen.height() * ppp);
+            if let Some((tex, uv)) = self.view.sharp.texture(ctx, layer, &img, uv, px) {
+                painter.image(tex, screen, uv, Color32::from_white_alpha(alpha));
+                continue;
+            }
             match self.view.images.texture(ctx, layer, &img.data) {
                 Some(tex) => {
                     let alpha = (img.placement.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;

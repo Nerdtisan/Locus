@@ -329,6 +329,23 @@ mod tests {
         reference_image(svg.as_bytes(), Vec2::ZERO)
     }
 
+    /// #682: the picture keeps its SVG to re-draw it sharp, and one past the
+    /// cap keeps its PNG only, saying so.
+    #[test]
+    fn the_svg_is_kept_within_the_cap() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4mm" height="2mm"><rect width="2" height="2"/></svg>"##;
+        let (img, warnings) = import(svg).unwrap();
+        assert_eq!(img.svg.as_deref(), Some(svg));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(sharp_source(svg).is_ok());
+        let pad = " ".repeat(MAX_SVG_BYTES);
+        let big = svg.replace("<rect", &format!("{pad}<rect"));
+        let (img, warnings) = import(&big).unwrap();
+        assert!(img.svg.is_none());
+        assert_eq!(warnings, vec![NOT_SHARP.to_owned()]);
+        assert!(matches!(sharp_source(&big), Err(ImportError::TooLarge)));
+    }
+
     /// The pixel at `(x, y)` of the picture, RGBA.
     fn pixel(img: &RefImage, x: u32, y: u32) -> [u8; 4] {
         let d = crate::raster::decode(&img.data).unwrap();
@@ -476,6 +493,35 @@ mod tests {
         #[test]
         fn never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)) {
             let _ = reference_image(&bytes, Vec2::ZERO);
+        }
+    }
+
+    /// Re-draw timings for the PR (#682): run with
+    /// `cargo test --release -p locus-import -- --ignored redraw_timings --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn redraw_timings() {
+        // A busy picture: 400 overlapping shapes with a gradient.
+        let mut svg = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><defs><linearGradient id="g"><stop offset="0" stop-color="#f70"/><stop offset="1" stop-color="#70f"/></linearGradient></defs>"##,
+        );
+        for i in 0..400 {
+            let (x, y) = (f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0);
+            svg.push_str(&format!(
+                r##"<circle cx="{x}" cy="{y}" r="7" fill="url(#g)" stroke="#222" stroke-width="0.4"/><path d="M{x} {y} l9 3 l-4 6 z" fill="#0a6"/>"##
+            ));
+        }
+        svg.push_str("</svg>");
+        let tree = sharp_source(&svg).unwrap();
+        for mp in [1.0f64, 2.0, 3.0, 4.0, 8.0, 16.0] {
+            let side = (mp * 1e6).sqrt() as u32;
+            let t = std::time::Instant::now();
+            let runs = 5;
+            for _ in 0..runs {
+                assert!(draw_part(&tree, [0.25, 0.25, 0.75, 0.75], side, side).is_some());
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+            println!("{mp} MP ({side}x{side}): {ms:.1} ms");
         }
     }
 }
