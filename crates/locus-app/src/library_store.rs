@@ -767,6 +767,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The whole round on disk: move, edit, save, backup, start again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_real_folder_moves_saves_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("locus-lib-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = || Some(Box::new(FileStore { dir: dir.clone() }) as Box<dyn Store>);
+        let mut s = old_settings();
+        let mut st = LibraryState::start(store(), &mut s, None);
+        let home = st.home;
+        assert_eq!(home, Home::Live, "{:?}", st.take_notice());
+        assert!(s.keep_gradient("Added", &Gradient::linear_from([9, 9, 9]), false));
+        st.save(&mut s);
+        assert!(st.take_notice().is_none());
+        assert!(dir.join("library.backup-1.locuslib").exists());
+        let mut again = s.clone();
+        let _ = LibraryState::start(store(), &mut again, None);
+        assert!(again.library.gradients.iter().any(|g| g.name == "Added"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gradient_uids_are_stable_and_distinct() {
         let a = crate::settings::gradient_uid(&preset("A"), &[]);
