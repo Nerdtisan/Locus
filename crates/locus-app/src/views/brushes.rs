@@ -216,7 +216,13 @@ const HEAVY_LINES: f64 = 0.1;
 fn heavy_note(width: f64, across: f64) -> Option<String> {
     (width >= across * HEAVY_LINES).then(|| {
         format!(
-            "The lines are {width:.2} mm wide on artwork {across:.2} mm across, so they              look heavy in the brush. Draw the artwork larger, make its lines thinner,              or tick Ignore line widths."
+            concat!(
+                "The lines are {width:.2} mm wide on artwork {across:.2} mm across, ",
+                "so they look heavy in the brush. Draw the artwork larger, ",
+                "make its lines thinner, or tick Ignore line widths."
+            ),
+            width = width,
+            across = across,
         )
     })
 }
@@ -1594,7 +1600,7 @@ mod tests {
         // The line runs 9 mm across and 4 mm up.
         let note = heavy_note(2.0, 9.0).unwrap();
         assert!(
-            note.contains("2.00 mm") && note.contains("9.00 mm"),
+            note.contains("2.00 mm") && note.contains("9.00 mm") && !note.contains("  "),
             "{note}"
         );
         assert!(p.shows(&mut app, &note), "the note shows");
