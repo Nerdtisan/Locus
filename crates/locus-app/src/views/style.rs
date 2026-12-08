@@ -206,6 +206,8 @@ fn on_machine_layer(doc: &Document, ids: &[EntityId]) -> bool {
 }
 
 pub(crate) const PENDING: &str = "locus.style.pending";
+/// A held edit of boolean results' outline style (#602).
+const RESULT_PENDING: &str = "locus.result_style.pending";
 
 impl AppState {
     /// The Style section: the selection's style, or the current style.
@@ -380,6 +382,81 @@ impl AppState {
                 },
             });
         }
+    }
+
+    /// The Outline section (#602): the outline style of the boolean
+    /// results among the selected regions, with the same fields as an
+    /// object's style, held until settled like them, then one undo step.
+    pub(crate) fn result_style_ui(&mut self, ui: &mut Ui) {
+        let doc = self.doc.sketcher.document();
+        let mut ids: Vec<locus_doc::BooleanId> = self
+            .selection
+            .regions
+            .selected
+            .iter()
+            .filter_map(|k| locus_doc::boolean::result_of(doc, k))
+            .collect();
+        ids.dedup();
+        let styles: Vec<Style> = ids
+            .iter()
+            .filter_map(|id| doc.boolean(*id)?.result.as_ref().map(|r| r.style.clone()))
+            .collect();
+        if styles.is_empty() {
+            return;
+        }
+        let layer_colour = self
+            .selection
+            .regions
+            .selected
+            .iter()
+            .find_map(|k| self.region(k))
+            .and_then(|r| locus_doc::regions::layer_of(doc, r))
+            .and_then(|l| doc.layer(l))
+            .map_or([0, 0, 0], |l| l.colour);
+        ui.separator();
+        crate::views::properties::section(ui, "Outline", |_| {});
+        let key = egui::Id::new(RESULT_PENDING);
+        let mut pending: StylePatch = ui
+            .data(|d| d.get_temp::<(Vec<locus_doc::BooleanId>, StylePatch)>(key))
+            .filter(|(sel, _)| *sel == ids)
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        let edit = fields(ui, Shared::of(&styles).with(&pending), layer_colour);
+        merge(&mut pending, &edit);
+        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        if !pending.is_empty() && settled {
+            ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
+            self.apply_result_style(&ids, pending);
+        } else if pending.is_empty() {
+            ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
+        } else {
+            ui.data_mut(|d| d.insert_temp(key, (ids, pending)));
+        }
+    }
+
+    /// Patch the outline style of booleans `ids`' results (#602), one
+    /// `SetBooleanResult` each, as one undo step.
+    pub(crate) fn apply_result_style(&mut self, ids: &[locus_doc::BooleanId], patch: StylePatch) {
+        let doc = self.doc.sketcher.document();
+        let commands: Vec<Command> = ids
+            .iter()
+            .filter_map(|id| {
+                let mut result = doc.boolean(*id)?.result.clone()?;
+                result.style = result.style.patched(&patch);
+                Some(Command::SetBooleanResult {
+                    id: *id,
+                    result: Some(result),
+                })
+            })
+            .collect();
+        if commands.is_empty() {
+            return;
+        }
+        self.apply_reporting(&Command::Compound {
+            label: "Outline style".to_owned(),
+            commands,
+        });
+        self.rebuild();
     }
 
     /// Expand the gradients of `regions` to geometry (#436), as one undo
@@ -1977,5 +2054,78 @@ mod tests {
         let _ = frame(&mut c, vec![btn(true)]);
         let _ = frame(&mut c, vec![btn(false)]);
         assert_eq!(cap_of(&c, sides[2]), Cap::Round);
+    }
+
+    /// #602: a boolean's result has its own outline style, edited in the
+    /// Inspector's Outline section when its region is selected; an edit is
+    /// one undo step, and the canvas strokes the result with it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_result_outline_style_is_edited_in_the_inspector() {
+        use crate::settings::{Settings, Units};
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_region::BoolOp;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(30.0, 20.0)).unwrap();
+        c.selection.regions.selected.insert(a.clone());
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let width = |c: &AppState| {
+            c.document()
+                .boolean(id)
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .style
+                .width
+        };
+        let result = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        assert_eq!(result.bounds, [id.get()]);
+        // The Inspector shows an Outline section for it, and not for a
+        // plain region.
+        let shows = |c: &mut AppState| {
+            let ctx = egui::Context::default();
+            let mut settings = Settings::default();
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                c.properties_ui(ui, &mut settings);
+            });
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "OUTLINE"))
+        };
+        c.selection.regions.selected.clear();
+        c.selection.regions.selected.insert(result.clone());
+        assert!(shows(&mut c));
+        c.selection.regions.selected.clear();
+        c.selection
+            .regions
+            .selected
+            .insert(c.region_at(Vec2::new(50.0, 40.0)).unwrap());
+        assert!(!shows(&mut c));
+        // An edit: one step, on the result only.
+        let before = width(&c);
+        c.apply_result_style(
+            &[id],
+            StylePatch {
+                width: Some(1.5),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(width(&c), 1.5);
+        assert_eq!(c.doc.scene.results[0].style.width, 1.5);
+        c.undo();
+        assert_eq!(width(&c), before);
     }
 }

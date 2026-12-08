@@ -141,9 +141,11 @@ impl AppState {
                 ui.separator();
                 self.style_ui(ui);
             } else {
-                // Regions alone (#370): their fill.
+                // Regions alone (#370): their fill, and a boolean result's
+                // outline (#602).
                 ui.separator();
                 self.region_style_ui(ui, settings);
+                self.result_style_ui(ui);
             }
             self.tools.text_edit = None;
             return;

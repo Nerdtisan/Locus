@@ -1167,8 +1167,11 @@ impl AppState {
             }
         }
         let boxing = self.view.rubber.is_some();
+        // While picking a boolean's regions only regions are hovered, as
+        // only they are picked (#602).
+        let picking = self.selection.regions.combine.is_some();
         self.selection.hover = match resp.hover_pos() {
-            Some(p) if !boxing => pick_at(self, p),
+            Some(p) if !boxing && !picking => pick_at(self, p),
             _ => None,
         };
         // Inside a region but off its curves: shade the region (#122).
@@ -1226,10 +1229,10 @@ impl AppState {
             let region = self.region_at(self.view.camera.to_world(p, rect));
             let plain = !(mods.add || mods.toggle);
             if self.selection.regions.combine.is_some() {
-                // Picking tool regions for a boolean (#124).
-                if hit.is_none() {
-                    self.combine_click(region);
-                }
+                // Picking tool regions for a boolean (#124): the region
+                // under the pointer, even on a curve. A click inside a thin
+                // letter is within a curve's reach (#602: "Cut away 0").
+                self.combine_click(region);
             } else if let Some(layer) = (hit.is_none() && region.is_none() && plain)
                 .then(|| self.reference_image_at(self.view.camera.to_world(p, rect)))
                 .flatten()

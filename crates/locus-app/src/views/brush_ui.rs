@@ -568,7 +568,33 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
         preview(ui, angle, roundness);
         return;
     }
-    drawn(ui, brush, size, || sample(brush)).on_hover_text("How it looks along a curve");
+    // Larger on hover (#655): the card holding the picture shows
+    // [`enlarged`] in its own tooltip, since egui shows one tooltip at a
+    // time and the card's opens first.
+    drawn(ui, brush, size, || sample(brush));
+}
+
+/// How much larger the hover preview is than the picture it enlarges (#655).
+pub(crate) const ENLARGE: f32 = 4.0;
+
+/// `brush` along the same curve as its picture, [`ENLARGE`] times `size`,
+/// for a tooltip (#655). Meshed once per brush like the picture, so
+/// resting on a picture stays cheap; an edited brush is meshed again.
+pub(crate) fn enlarged(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
+    if let BrushKind::Calligraphic {
+        angle, roundness, ..
+    } = brush.kind
+    {
+        preview(ui, angle, roundness);
+        return;
+    }
+    let caption = if brush.name.is_empty() {
+        "How it looks along a curve".to_owned()
+    } else {
+        format!("{} along a curve", brush.name)
+    };
+    ui.label(caption);
+    drawn(ui, brush, size * ENLARGE, || sample(brush));
 }
 
 /// Triangles in a box `size` large, made once for a brush.
