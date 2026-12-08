@@ -1671,6 +1671,37 @@ mod clicks {
         assert!(result(&rig).is_some_and(|r| r.keep_sources));
     }
 
+    /// #678: with nothing selected the Inspector shows the style drawing
+    /// uses: an undone New brush reads "None", not "Missing brush", and
+    /// showing it doesn't lose the brush, so Redo brings it back.
+    #[test]
+    fn the_inspector_shows_the_drawing_style() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app
+            .state
+            .brush_ask(&[], crate::views::brush_ui::Ask::New);
+        rig.app.state.undo();
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        // Every combo box's shown text; the Inspector's brush row is one.
+        let combos: Vec<String> = rig.ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, w)| w.iter())
+                .filter_map(|w| v.prev_pass.widgets.info(w.id))
+                .filter(|i| i.typ == egui::WidgetType::ComboBox)
+                .filter_map(|i| i.current_text_value.clone())
+                .collect()
+        });
+        assert!(combos.iter().all(|t| t != "Missing brush"), "{combos:?}");
+        assert!(combos.iter().any(|t| t == "None"), "{combos:?}");
+        rig.app.state.redo();
+        assert!(rig.app.state.drawing_style().line.brush.is_some());
+    }
+
     /// The A5 note (#622): with a brushed line selected and the Brushes
     /// pane open, the Inspector's brush rows still answer a scroll and a
     /// click (Size: Random).

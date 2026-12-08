@@ -1290,6 +1290,25 @@ mod tests {
         assert_eq!(app.drawing_style().line.brush, None);
     }
 
+    /// #678: a document brush in the drawing style never carries over to
+    /// another document, even one with an unrelated brush at the same id.
+    #[test]
+    fn opening_a_document_clears_the_drawing_brush() {
+        let mut other = AppState::default();
+        other.brush_ask(&[], Ask::New);
+        let theirs = other.document().clone();
+        let mut app = AppState::default();
+        app.brush_ask(&[], Ask::New);
+        let id = *app.document().brushes().keys().next().unwrap();
+        assert!(theirs.brush(id).is_some(), "the same id in both documents");
+        assert!(app.drawing_style().line.brush.is_some());
+        app.load(theirs);
+        assert_eq!(app.doc.current_style.line.brush, None);
+        assert_eq!(app.drawing_style().line.brush, None);
+        app.load(Document::new());
+        assert_eq!(app.drawing_style().line.brush, None);
+    }
+
     /// Editing the nib is one undo step for every object.
     #[test]
     fn edits_go_through_one_command() {
