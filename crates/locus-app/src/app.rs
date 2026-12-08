@@ -763,7 +763,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(dir) = crate::data_dir::chosen() {
                     ui.label("Custom data folder").on_hover_text(format!(
-                        "Settings and library are kept in {}",
+                        "Settings, fonts and plugins are kept in {}",
                         dir.display()
                     ));
                 }

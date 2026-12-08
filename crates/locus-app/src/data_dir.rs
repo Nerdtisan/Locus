@@ -54,10 +54,17 @@ pub fn requested(
 /// A message for the user when it can't be created or written.
 pub fn prepare(dir: &Path) -> Result<PathBuf, String> {
     let why = |what: &str, e: &std::io::Error| {
+        // Rust's own wording ("entity already exists") means little here.
+        let cause = match e.kind() {
+            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory => {
+                "a file is in the way".to_owned()
+            }
+            std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+            k => k.to_string(),
+        };
         format!(
-            "Locus can't use the data folder {} ({what}: {}).",
-            dir.display(),
-            e.kind()
+            "Locus can't use the data folder {} ({what}: {cause}).",
+            dir.display()
         )
     };
     let dir = std::path::absolute(dir).map_err(|e| why("not a usable path", &e))?;
@@ -154,6 +161,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let err = prepare(&file.join("sub")).unwrap_err();
         assert!(err.starts_with("Locus can't use the data folder"), "{err}");
+        assert!(err.contains("a file is in the way"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
