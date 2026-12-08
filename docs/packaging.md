@@ -116,3 +116,13 @@ access**. Open/Save dialogs go through the file chooser portal, so Locus only se
 (`locus-cli` is available as `flatpak run --command=locus-cli io.github.nerdtisan.Locus`.)
 
 CI installs the bundle, runs the CLI and starts the GUI headless under Xvfb.
+
+## Data folder (#667)
+
+By default the desktop app keeps its settings, window layout, recent files, fonts and plugins in
+the OS's data folder (`%APPDATA%\locus\data` on Windows). To keep them somewhere else, such as a
+test run that must not touch your own settings, start Locus with `--data-dir <folder>` or set
+`LOCUS_DATA_DIR`. The option wins over the variable. The folder is made if it is missing. If it
+can't be created or written to, Locus says why and doesn't start; it never falls back to the usual
+folder. While a different folder is in use, the status bar says **Custom data folder** (hover for
+the path). The web build is unchanged.

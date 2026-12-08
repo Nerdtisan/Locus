@@ -7,6 +7,8 @@ mod actions;
 mod app;
 mod chain;
 mod constrain;
+#[cfg(not(target_arch = "wasm32"))]
+mod data_dir;
 mod demo;
 mod dialog;
 mod file_io;
@@ -43,12 +45,29 @@ mod web_plugins;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    // #667: a data folder of the user's choosing, or none and the OS's.
+    let asked = data_dir::requested(std::env::args(), std::env::var_os(data_dir::ENV))
+        .and_then(|d| d.map(|d| data_dir::prepare(&d)).transpose());
+    match asked {
+        Ok(Some(dir)) => data_dir::choose(dir),
+        Ok(None) => {}
+        Err(why) => {
+            // Never fall back to the real folder: say why and stop.
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Locus")
+                .set_description(why)
+                .show();
+            std::process::exit(2);
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_title("Locus"),
         // #617: see `render::MSAA_SAMPLES`.
         multisampling: render::MSAA_SAMPLES,
+        persistence_path: data_dir::settings_file(),
         ..Default::default()
     };
     eframe::run_native(
