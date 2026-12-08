@@ -13,7 +13,7 @@ use crate::actions::Shell;
 use crate::settings::Settings;
 use crate::state::AppState;
 use egui::{RichText, ScrollArea, TextEdit, Ui};
-use locus_doc::brush_art::{ArtDir, artwork, has_line_style};
+use locus_doc::brush_art::{ArtDir, artwork_with, has_line_style, line_weight};
 use locus_doc::{
     ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit, Span,
 };
@@ -134,6 +134,8 @@ struct Reading {
     fill_closed: bool,
     /// Dashes, extra strokes, caps and the like are kept as shapes (#618).
     keep_style: bool,
+    /// Every line thin whatever its width (Ignore line widths, #665).
+    thin_lines: bool,
 }
 
 impl Default for Reading {
@@ -142,6 +144,7 @@ impl Default for Reading {
             dir: ArtDir::Right,
             fill_closed: false,
             keep_style: true,
+            thin_lines: false,
         }
     }
 }
@@ -197,7 +200,31 @@ fn reading(ui: &mut Ui, r: &mut Reading, styled: bool) -> bool {
             ))
             .changed();
     }
+    changed |= crate::theme::checkbox(ui, &mut r.thin_lines, "Ignore line widths")
+        .on_hover_text("Every line becomes a thin outline, whatever its width")
+        .changed();
     changed
+}
+
+/// Lines at least this share of the artwork's size wide look heavy in a
+/// brush (#665).
+const HEAVY_LINES: f64 = 0.1;
+
+/// What to say when lines `width` mm wide are heavy for artwork `across`
+/// mm (#665): the canvas shows lines thin unless Stroke width is on, so a
+/// small drawing's brush can surprise.
+fn heavy_note(width: f64, across: f64) -> Option<String> {
+    (width >= across * HEAVY_LINES).then(|| {
+        format!(
+            concat!(
+                "The lines are {width:.2} mm wide on artwork {across:.2} mm across, ",
+                "so they look heavy in the brush. Draw the artwork larger, ",
+                "make its lines thinner, or tick Ignore line widths."
+            ),
+            width = width,
+            across = across,
+        )
+    })
 }
 
 /// New from selection (#431): what is asked before the brush is made.
@@ -228,7 +255,15 @@ impl Draft {
     fn rebuild(&mut self, app: &AppState) {
         let doc = app.document();
         let r = self.read;
-        self.brush = match artwork(doc, &self.ids, r.dir, r.fill_closed, r.keep_style) {
+        let art = artwork_with(
+            doc,
+            &self.ids,
+            r.dir,
+            r.fill_closed,
+            r.keep_style,
+            r.thin_lines,
+        );
+        self.brush = match art {
             Err(e) => Err(e.to_string()),
             Ok(art) => Ok(match self.brush.as_ref().ok().cloned() {
                 Some(mut b) => {
@@ -418,7 +453,15 @@ fn tile(app: &AppState, r: Reading) -> Result<Artwork, String> {
     if ids.is_empty() {
         return Err("Select the shapes for the tile first".to_owned());
     }
-    artwork(app.document(), &ids, r.dir, r.fill_closed, r.keep_style).map_err(|e| e.to_string())
+    artwork_with(
+        app.document(),
+        &ids,
+        r.dir,
+        r.fill_closed,
+        r.keep_style,
+        r.thin_lines,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// A copy's name: "Nib 1 copy".
@@ -695,6 +738,12 @@ impl BrushesView {
             }
             Ok(b) => {
                 brush_ui::samples(ui, b, ui.available_width().clamp(120.0, 320.0));
+                let heavy = line_weight(app.document(), &d.ids)
+                    .filter(|_| !read.thin_lines)
+                    .and_then(|(width, across)| heavy_note(width, across));
+                if let Some(note) = heavy {
+                    ui.add(egui::Label::new(note).wrap());
+                }
                 ui.horizontal(|ui| {
                     ui.weak("Name");
                     ui.add(
@@ -1250,6 +1299,25 @@ mod tests {
                 .collect()
         }
 
+        /// Is `text` drawn this frame, as one piece of text?
+        fn shows(&mut self, app: &mut AppState, text: &str) -> bool {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 2400.0),
+                )),
+                time: Some(self.time),
+                ..egui::RawInput::default()
+            };
+            let (v, settings) = (&mut self.v, &mut self.settings);
+            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            out.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Text(t) => t.galley.text() == text,
+                _ => false,
+            })
+        }
+
         /// The centre of the widget labelled `label`, as a screen reader
         /// finds it; `None` when it isn't shown.
         fn labelled(&mut self, app: &mut AppState, label: &str) -> Option<egui::Pos2> {
@@ -1512,5 +1580,41 @@ mod tests {
         p.click(&mut app, at);
         assert!(!p.v.draft.as_ref().unwrap().read.keep_style);
         assert_eq!(shapes(&p), 1, "the plain line");
+    }
+
+    /// #665: lines wide for the artwork get a note with the sizes and the
+    /// advice; Ignore line widths draws them thin and the note goes.
+    #[test]
+    fn wide_lines_get_a_note_and_can_be_drawn_thin() {
+        let (mut app, l) = app_with_line();
+        app.apply(&Command::SetStyle {
+            entities: vec![l],
+            patch: locus_doc::StylePatch {
+                width: Some(2.0),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let mut p = Pane::new();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        // The line runs 9 mm across and 4 mm up.
+        let note = heavy_note(2.0, 9.0).unwrap();
+        assert!(
+            note.contains("2.00 mm") && note.contains("9.00 mm") && !note.contains("  "),
+            "{note}"
+        );
+        assert!(p.shows(&mut app, &note), "the note shows");
+        let width = |p: &Pane| match &p.v.draft.as_ref().unwrap().brush.as_ref().unwrap().kind {
+            BrushKind::Art { art, .. } => art.shapes[0].width,
+            _ => None,
+        };
+        assert_eq!(width(&p), Some(2.0));
+        let at = p.labelled(&mut app, "Ignore line widths").unwrap();
+        p.click(&mut app, at);
+        assert!(p.v.draft.as_ref().unwrap().read.thin_lines);
+        assert_eq!(width(&p), Some(9.0 * locus_doc::brush_art::THIN_LINE));
+        assert!(!p.shows(&mut app, &note), "no note when thin");
+        // Thin for the artwork: no note.
+        assert!(heavy_note(0.4, 60.0).is_none());
     }
 }

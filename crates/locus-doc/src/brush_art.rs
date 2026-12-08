@@ -214,6 +214,33 @@ fn out_seg(p: &OutPiece) -> ArtSeg {
     }
 }
 
+/// How thick Ignore line widths draws every line, as a fraction of the
+/// artwork's size (#665): a thin outline at any size.
+pub const THIN_LINE: f64 = 0.02;
+
+/// The widest line among the selection's strokes and how far their paths
+/// reach (the longer side of their box), in mm; `None` when nothing picked
+/// is stroked. Lines wide for the artwork make a heavy brush (#665).
+#[must_use]
+pub fn line_weight(doc: &Document, ids: &[EntityId]) -> Option<(f64, f64)> {
+    let picked: BTreeSet<EntityId> = ids.iter().copied().collect();
+    let mut widest: Option<f64> = None;
+    let mut reach: Option<Aabb> = None;
+    for s in doc.strokes() {
+        for (run, _) in s.runs(&|id| picked.contains(&id)) {
+            for (id, back) in run {
+                let Some(seg) = piece(doc, id, back) else {
+                    continue;
+                };
+                let b = bbox(&seg);
+                reach = Some(reach.map_or(b, |r| r.union(b)));
+                widest = Some(widest.map_or(s.style.width, |w| w.max(s.style.width)));
+            }
+        }
+    }
+    Some((widest?, reach.map(|b| b.width().max(b.height()))?))
+}
+
 /// The artwork of `ids`: their region fills, then their strokes, each with
 /// its width and colour (a stroke coloured by its layer takes the brushed
 /// object's colour). `fill_closed` also fills closed strokes that have no
@@ -231,6 +258,29 @@ pub fn artwork(
     fill_closed: bool,
     keep_style: bool,
 ) -> Result<Artwork, DocError> {
+    artwork_with(doc, ids, dir, fill_closed, keep_style, false)
+}
+
+/// [`artwork`], and with `thin_lines` (Ignore line widths, #665) every line
+/// drawn [`THIN_LINE`] of the artwork's size wide whatever its own width,
+/// dashes and the like kept. The thin width is stored in the artwork, so the
+/// brush needs no setting of its own.
+///
+/// # Errors
+/// As [`artwork`].
+pub fn artwork_with(
+    doc: &Document,
+    ids: &[EntityId],
+    dir: ArtDir,
+    fill_closed: bool,
+    keep_style: bool,
+    thin_lines: bool,
+) -> Result<Artwork, DocError> {
+    let thin = if thin_lines {
+        line_weight(doc, ids).map(|(_, across)| across * THIN_LINE)
+    } else {
+        None
+    };
     let picked: BTreeSet<EntityId> = ids.iter().copied().collect();
     let mut shapes: Vec<ArtShape> = Vec::new();
     // Regions whose whole outline is picked bring their fill.
@@ -284,7 +334,12 @@ pub fn artwork(
                     colour,
                 });
             }
-            if keep_style && s.style.width > 0.0 && styled(&s.style.line) {
+            // A line of no width stays unpainted, thin or not.
+            let width = match thin {
+                Some(t) if s.style.width > 0.0 => t,
+                _ => s.style.width,
+            };
+            if keep_style && width > 0.0 && styled(&s.style.line) {
                 // Béziers as biarcs within the Expand tolerance, as Expand.
                 let plain: Vec<Seg> = run
                     .iter()
@@ -292,21 +347,14 @@ pub fn artwork(
                         crate::offset::pieces_within(doc, *id, *back, DEFAULT_EXPAND_TOL * 0.5)
                     })
                     .collect();
-                baked(
-                    &plain,
-                    closed,
-                    s.style.width,
-                    &s.style.line,
-                    colour,
-                    &mut shapes,
-                )?;
+                baked(&plain, closed, width, &s.style.line, colour, &mut shapes)?;
                 kept = true;
                 continue;
             }
             shapes.push(ArtShape {
                 loops: vec![segs],
                 closed,
-                width: (s.style.width > 0.0).then_some(s.style.width),
+                width: (width > 0.0).then_some(width),
                 colour,
             });
         }
@@ -568,5 +616,48 @@ mod tests {
         let e = artwork(ed.document(), &[l], ArtDir::Right, false, true).unwrap_err();
         assert!(e.to_string().contains("untick Keep line style"), "{e}");
         assert!(artwork(ed.document(), &[l], ArtDir::Right, false, false).is_ok());
+    }
+
+    /// #665: a 0.4 mm line on artwork 6 mm across is reported as such, and
+    /// Ignore line widths draws every line at a thin fraction of the
+    /// artwork's size, dashes kept, the stored artwork carrying it.
+    #[test]
+    fn ignoring_line_widths_draws_thin_lines() {
+        let mut ed = Editor::new(Document::new());
+        let dashed = Style {
+            width: 0.4,
+            line: LineStyle {
+                dash: Some(locus_stroke::Dash::new(&[1.0, 0.5], 0.0, Default::default()).unwrap()),
+                ..LineStyle::default()
+            },
+            ..Style::default()
+        };
+        let ids = triangle(&mut ed, &dashed);
+        let (width, across) = line_weight(ed.document(), &ids).unwrap();
+        assert!((width - 0.4).abs() < 1e-12 && (across - 6.0).abs() < 1e-12);
+        let thin = artwork_with(ed.document(), &ids, ArtDir::Right, false, true, true).unwrap();
+        let widths: Vec<_> = thin.shapes.iter().map(|s| s.width).collect();
+        assert!(widths.len() > 3, "dashes kept: {}", widths.len());
+        assert!(
+            widths.iter().all(|w| *w == Some(6.0 * THIN_LINE)),
+            "{widths:?}"
+        );
+        // Off: as before.
+        let kept = artwork_with(ed.document(), &ids, ArtDir::Right, false, true, false).unwrap();
+        assert_eq!(
+            kept,
+            artwork(ed.document(), &ids, ArtDir::Right, false, true).unwrap()
+        );
+        assert!(kept.shapes.iter().all(|s| s.width == Some(0.4)));
+        // Plain strokes too.
+        let plain = artwork_with(ed.document(), &ids, ArtDir::Right, false, false, true).unwrap();
+        assert!(
+            plain
+                .shapes
+                .iter()
+                .all(|s| s.width == Some(6.0 * THIN_LINE))
+        );
+        // Nothing stroked: nothing to weigh.
+        assert_eq!(line_weight(ed.document(), &[]), None);
     }
 }
