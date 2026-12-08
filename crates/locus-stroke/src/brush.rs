@@ -227,30 +227,6 @@ impl BrushKind {
                 .all(|s| s.is_fixed()),
         }
     }
-
-    pub(crate) fn artworks_mut(&mut self) -> Vec<&mut Artwork> {
-        match self {
-            Self::Calligraphic { .. } => Vec::new(),
-            Self::Art { art, .. } | Self::Scatter { art, .. } => vec![art],
-            Self::Pattern {
-                side,
-                outer,
-                inner,
-                start,
-                end,
-                ..
-            } => [
-                Some(side),
-                outer.as_mut(),
-                inner.as_mut(),
-                start.as_mut(),
-                end.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        }
-    }
 }
 
 fn is_fixed(v: &Variation) -> bool {
@@ -381,6 +357,12 @@ pub struct BrushUse {
     /// saved and ignored by `==`.
     #[serde(skip)]
     pub resolved: Option<Arc<Brush>>,
+    /// Paint only the placed shapes of this colour (`None` inside: the
+    /// stroke's own), for a consumer that writes each colour apart (#622).
+    /// The copies are placed from the whole brush first, so every colour
+    /// lands where it would with the others. Never saved.
+    #[serde(skip)]
+    pub only: Option<Option<[u8; 3]>>,
 }
 
 fn one() -> f64 {
@@ -399,6 +381,7 @@ impl PartialEq for BrushUse {
             && self.flip_along == o.flip_along
             && self.flip_across == o.flip_across
             && self.seed == o.seed
+            && self.only == o.only
     }
 }
 
@@ -412,6 +395,7 @@ impl BrushUse {
             flip_across: false,
             seed: 0,
             resolved: None,
+            only: None,
         }
     }
 

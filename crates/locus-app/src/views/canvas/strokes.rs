@@ -12,7 +12,7 @@ use locus_doc::Stroke as StrokeColour;
 use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
-use locus_stroke::{Chain, Limits, chains, mesh_all};
+use locus_stroke::{Chain, Limits, chains};
 use std::collections::{BTreeMap, HashMap};
 
 /// World tolerance of the canvas mesh, mm: under half a pixel up to
@@ -318,25 +318,13 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
     out
 }
 
-/// One object's triangles.
+/// One object's triangles, by colour: an artwork brush's copies are
+/// placed once and split by colour after (#622).
 fn triangles(of: &Of) -> Tris {
-    let styles: Vec<_> = if of.line.draws_artwork() {
-        let colours = of.line.artwork_colours().into_iter();
-        colours.map(|c| (c, of.line.artwork_only(c))).collect()
-    } else {
-        vec![(None, of.line.clone())]
-    };
-    let limits = Limits::default();
-    let mut out = Vec::new();
-    for (c, line) in styles {
-        let mut tris = Vec::new();
-        // A stroke over the bounds is left out of the preview; export
-        // reports it (§6.2.1).
-        if mesh_all(&of.chains, of.width, &line, TOL, &limits, &mut tris).is_ok() {
-            out.push((c, tris));
-        }
-    }
-    out
+    // A stroke over the bounds is left out of the preview; export reports
+    // it (§6.2.1).
+    locus_stroke::mesh_by_colour(&of.chains, of.width, &of.line, TOL, &Limits::default())
+        .unwrap_or_default()
 }
 
 /// The paths the selection's extra strokes follow (#429): each extra
