@@ -613,6 +613,14 @@ impl Sketcher {
             self.editor.carry_into_last(moves);
             self.refresh();
         }
+        // With the sources found, the results' pieces are final: their
+        // fills follow them (#602).
+        let fills =
+            crate::region_fill::carry_results(self.editor.document(), &before, &self.regions);
+        if !fills.is_empty() {
+            self.editor.fills_into_last(fills);
+            self.refresh();
+        }
     }
 
     fn refresh(&mut self) {

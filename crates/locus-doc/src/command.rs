@@ -2824,6 +2824,29 @@ impl Editor {
         }
     }
 
+    /// Set `fills` (region keys and their new fills, `None` to clear) in the
+    /// last undo step, so undo takes them back with the edit that moved
+    /// them (#602, [`crate::region_fill::carry_results`]).
+    pub(crate) fn fills_into_last(
+        &mut self,
+        fills: Vec<(
+            locus_region::RegionKey,
+            Option<crate::region_fill::RegionFill>,
+        )>,
+    ) {
+        let Some(t) = self.undo.last_mut() else {
+            return;
+        };
+        for (key, after) in fills {
+            let p = Patch::RegionFill {
+                before: self.doc.region_fills.get(&key).cloned(),
+                key,
+                after,
+            };
+            record(&mut self.doc, &mut t.patches, p);
+        }
+    }
+
     /// Regenerate non-solved recipes (offsets) and add the changes to the
     /// last undo step, e.g. the one a drag just recorded (#164).
     pub(crate) fn regenerate_into_last(&mut self) -> Result<(), DocError> {
