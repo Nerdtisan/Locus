@@ -7,7 +7,6 @@ use crate::art::{ArtPart, Artwork, Lie, Place, Rail};
 use crate::brush::{ArtColour, ArtFit, Brush, BrushKind, BrushUse};
 use crate::pattern::Tiles;
 use crate::{Chain, Limits, LineStyle, StrokeError};
-use std::sync::Arc;
 
 /// The copies `brush` draws along `rail`, in paint order.
 fn places<'a>(
@@ -84,17 +83,15 @@ impl LineStyle {
         }
     }
 
-    /// This style with only the artwork of one colour.
+    /// This style painting only the artwork of one colour. The copies are
+    /// still placed from the whole brush; the other colours' shapes are
+    /// left out after placing (#622), so colours that depend on the copy
+    /// split the same way.
     #[must_use]
     pub fn artwork_only(&self, colour: Option<[u8; 3]>) -> Self {
         let mut s = self.clone();
-        if let Some(u) = &mut s.brush
-            && let Some(b) = &u.resolved
-        {
-            u.resolved = Some(Arc::new(Brush {
-                kind: b.kind.only(colour),
-                ..Brush::clone(b)
-            }));
+        if let Some(u) = &mut s.brush {
+            u.only = Some(colour);
         }
         s
     }
@@ -111,7 +108,31 @@ pub(crate) fn with<R>(
     let (u, b) = style.artwork()?;
     let turned = Tiles::of(&b.kind, u).and_then(|t| t.start_chain(chain));
     let rail = Rail::new(turned.as_ref().unwrap_or(chain));
-    Some(places(&rail, u, b, limits).and_then(|p| f(&rail, &p)))
+    Some(places(&rail, u, b, limits).and_then(|p| match u.only {
+        // A tint paints every shape in the stroke's colour: nothing to split.
+        Some(c) if !b.kind.tinted() => {
+            // Each artwork the copies use, with only that colour's shapes;
+            // every copy stays where the whole brush put it.
+            let mut kept: Vec<(&Artwork, Artwork)> = Vec::new();
+            for q in &p {
+                if !kept.iter().any(|(a, _)| std::ptr::eq(*a, q.art)) {
+                    kept.push((q.art, q.art.only(c)));
+                }
+            }
+            let p: Vec<Place<'_>> = p
+                .iter()
+                .map(|q| Place {
+                    art: kept
+                        .iter()
+                        .find(|(a, _)| std::ptr::eq(*a, q.art))
+                        .map_or(q.art, |(_, o)| o),
+                    lie: q.lie,
+                })
+                .collect();
+            f(&rail, &p)
+        }
+        _ => f(&rail, &p),
+    }))
 }
 
 /// The artwork `style` draws along `chain`, shape by shape in paint order,
@@ -132,7 +153,7 @@ pub fn art_parts(
 }
 
 impl BrushKind {
-    fn tinted(&self) -> bool {
+    pub(crate) fn tinted(&self) -> bool {
         match self {
             Self::Calligraphic { .. } => true,
             Self::Art { colour, .. }
@@ -154,16 +175,5 @@ impl BrushKind {
             }
         }
         out
-    }
-
-    fn only(&self, colour: Option<[u8; 3]>) -> Self {
-        let mut k = self.clone();
-        if self.tinted() {
-            return k;
-        }
-        for art in k.artworks_mut() {
-            *art = art.only(colour);
-        }
-        k
     }
 }

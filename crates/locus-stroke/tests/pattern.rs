@@ -120,3 +120,64 @@ fn many_tiles_time() {
         }
     }
 }
+
+/// #622: the canvas places the copies once and splits them by colour after;
+/// each colour's triangles are the ones a pass of that colour alone draws,
+/// in the brush's colour order.
+#[test]
+fn one_pass_by_colour_matches_a_pass_per_colour() {
+    let l = Limits::default();
+    let s = style(Some(block(2.0, 1.0, [0, 0, 200])), 1.0);
+    let chains = [square(20.0)];
+    let split = locus_stroke::mesh_by_colour(&chains, 1.0, &s, 0.005, &l).unwrap();
+    let colours: Vec<_> = split.iter().map(|(c, _)| *c).collect();
+    assert_eq!(colours, s.artwork_colours());
+    for (c, tris) in &split {
+        let mut one = Vec::new();
+        locus_stroke::mesh_all(&chains, 1.0, &s.artwork_only(*c), 0.005, &l, &mut one).unwrap();
+        assert!(!tris.is_empty());
+        assert_eq!(*tris, one, "{c:?}");
+    }
+    // No artwork: the stroke itself, in its own colour.
+    let plain =
+        locus_stroke::mesh_by_colour(&chains, 1.0, &LineStyle::default(), 0.005, &l).unwrap();
+    assert_eq!(plain.len(), 1);
+    assert!(plain[0].0.is_none() && !plain[0].1.is_empty());
+}
+
+/// #622: one colour of a two-colour tile, placed from the whole brush and
+/// split after, draws exactly as the old split did, which placed a brush
+/// holding only that colour; mitred corners included.
+#[test]
+fn a_colour_split_after_placing_draws_as_before() {
+    let l = Limits::default();
+    let mut side = block(2.0, 2.0, [200, 0, 0]);
+    side.shapes.extend(block(2.0, 0.5, [0, 0, 200]).shapes);
+    let kind = |side: Artwork| {
+        let mut u = BrushUse::new(1);
+        u.resolved = Some(std::sync::Arc::new(Brush {
+            name: String::new(),
+            uid: 0,
+            kind: BrushKind::Pattern {
+                side,
+                inner: None,
+                outer: None,
+                start: None,
+                end: None,
+                fit: PatternFit::Stretch,
+                spacing: 0.0,
+                colour: ArtColour::Keep,
+            },
+        }));
+        LineStyle {
+            brush: Some(u),
+            ..LineStyle::default()
+        }
+    };
+    let whole = kind(side.clone());
+    let blue = Some([0, 0, 200]);
+    let now = expand(&square(20.0), 1.0, &whole.artwork_only(blue), &l).unwrap();
+    let alone = expand(&square(20.0), 1.0, &kind(side.only(blue)), &l).unwrap();
+    assert!(now.area() > 1.0);
+    assert_eq!(format!("{now:?}"), format!("{alone:?}"));
+}

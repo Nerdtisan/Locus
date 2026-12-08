@@ -933,35 +933,79 @@ pub(crate) fn mesh(
     let mut pen = Pen::new(tol, limits);
     for p in places {
         for m in pen.map(rail, p)? {
-            if let Some(w) = m.width {
-                for c in chains_of(&m) {
-                    crate::raw_mesh(&c, w, &crate::LineStyle::default(), tol, limits, out)?;
-                }
-            } else {
-                let polys: Vec<Vec<Vec2>> = m
-                    .loops
-                    .iter()
-                    .map(|l| {
-                        let mut pts = Vec::new();
-                        for e in l {
-                            let f = |t: f64| e.seg.at(t);
-                            let mut ts = Vec::new();
-                            pts.push(e.seg.start());
-                            flatten(&f, 0.0, 1.0, tol, &mut ts);
-                            pts.extend(ts.iter().map(|t| f(*t)));
-                        }
-                        pts
-                    })
-                    .collect();
-                crate::fill::triangles(&polys, out);
-            }
-            if out.len() - start > limits.triangles {
-                return Err(StrokeError::Limit {
-                    what: "canvas triangles",
-                    count: out.len() - start,
-                });
-            }
+            mesh_shape(&m, tol, limits, out)?;
+            budget(out.len() - start, limits)?;
         }
+    }
+    Ok(())
+}
+
+/// As [`mesh`], placing and mapping once, each shape's triangles added to
+/// the group of its colour in `groups` (#622); a colour not listed, or every
+/// shape when `tinted`, goes to the group of `None`, the stroke's colour.
+pub(crate) fn mesh_grouped(
+    rail: &Rail<'_>,
+    places: &[Place<'_>],
+    tol: f64,
+    limits: &Limits,
+    tinted: bool,
+    groups: &mut [crate::ColourMesh],
+) -> Result<(), StrokeError> {
+    let mut pen = Pen::new(tol, limits);
+    for p in places {
+        for m in pen.map(rail, p)? {
+            let colour = if tinted { None } else { m.colour };
+            let at = |want: Option<[u8; 3]>| groups.iter().position(|(c, _)| *c == want);
+            let Some(i) = at(colour).or_else(|| at(None)) else {
+                continue;
+            };
+            let out = &mut groups[i].1;
+            mesh_shape(&m, tol, limits, out)?;
+            budget(out.len(), limits)?;
+        }
+    }
+    Ok(())
+}
+
+/// No more than the canvas holds.
+fn budget(n: usize, limits: &Limits) -> Result<(), StrokeError> {
+    if n > limits.triangles {
+        return Err(StrokeError::Limit {
+            what: "canvas triangles",
+            count: n,
+        });
+    }
+    Ok(())
+}
+
+/// One mapped shape's triangles.
+fn mesh_shape(
+    m: &Mapped,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) -> Result<(), StrokeError> {
+    if let Some(w) = m.width {
+        for c in chains_of(m) {
+            crate::raw_mesh(&c, w, &crate::LineStyle::default(), tol, limits, out)?;
+        }
+    } else {
+        let polys: Vec<Vec<Vec2>> = m
+            .loops
+            .iter()
+            .map(|l| {
+                let mut pts = Vec::new();
+                for e in l {
+                    let f = |t: f64| e.seg.at(t);
+                    let mut ts = Vec::new();
+                    pts.push(e.seg.start());
+                    flatten(&f, 0.0, 1.0, tol, &mut ts);
+                    pts.extend(ts.iter().map(|t| f(*t)));
+                }
+                pts
+            })
+            .collect();
+        crate::fill::triangles(&polys, out);
     }
     Ok(())
 }

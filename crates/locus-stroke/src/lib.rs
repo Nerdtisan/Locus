@@ -615,6 +615,61 @@ pub fn mesh_all(
     Ok(())
 }
 
+/// Canvas triangles of one colour; `None` is the stroke's own (#622).
+pub type ColourMesh = (Option<[u8; 3]>, Vec<[Vec2; 3]>);
+
+/// [`mesh_all`] split by the colour each part paints, in
+/// [`LineStyle::artwork_colours`] order, `None` being the stroke's own
+/// (#622). An artwork brush's copies are placed and mapped once, then each
+/// shape goes to its colour; any other style is one part of `None`.
+///
+/// # Errors
+/// As [`mesh`]; nothing is kept for any colour.
+pub fn mesh_by_colour(
+    chains: &[Chain],
+    width: f64,
+    style: &LineStyle,
+    tol: f64,
+    limits: &Limits,
+) -> Result<Vec<ColourMesh>, StrokeError> {
+    let colours = style.artwork_colours();
+    // Extra strokes are drawn per colour as before: each is a stroke of
+    // its own with the artwork on the object's.
+    if colours.is_empty() || !style.extra.is_empty() {
+        let mut out = Vec::new();
+        for c in if colours.is_empty() {
+            vec![None]
+        } else {
+            colours
+        } {
+            let line = if style.draws_artwork() {
+                style.artwork_only(c)
+            } else {
+                style.clone()
+            };
+            let mut tris = Vec::new();
+            mesh_all(chains, width, &line, tol, limits, &mut tris)?;
+            out.push((c, tris));
+        }
+        return Ok(out);
+    }
+    let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
+    let tinted = style.artwork().is_some_and(|(_, b)| b.kind.tinted());
+    let mut groups: Vec<ColourMesh> = colours.into_iter().map(|c| (c, Vec::new())).collect();
+    for c in chains {
+        check(c, width, style, limits)?;
+        if let Some(r) = brushed::with(c, style, limits, |rail, p| {
+            art::mesh_grouped(rail, p, tol, limits, tinted, &mut groups)
+        }) {
+            r?;
+        }
+    }
+    for (_, tris) in &mut groups {
+        fill::once(tris, 0);
+    }
+    Ok(groups)
+}
+
 /// [`mesh`] before the sweep: overlapping parts are covered more than once,
 /// for callers that merge the triangles themselves.
 ///
