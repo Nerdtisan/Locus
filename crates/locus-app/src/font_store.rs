@@ -53,7 +53,7 @@ mod desktop {
 
     /// The app's font folder.
     pub fn dir() -> Option<PathBuf> {
-        eframe::storage_dir("locus").map(|d| d.join("fonts"))
+        crate::data_dir::dir().map(|d| d.join("fonts"))
     }
 
     fn is_font(p: &Path) -> bool {
