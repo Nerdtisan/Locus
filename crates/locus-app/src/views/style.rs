@@ -231,12 +231,15 @@ impl AppState {
             self.tools.eyedropper = !picking;
         }
         if nothing {
-            let mut s = self.doc.current_style.clone();
-            let shared = Shared::of(std::slice::from_ref(&s));
+            // Shown as drawing uses it, without a brush the document no
+            // longer has (#678). Written back only on an edit, so an undone
+            // New brush comes back with Redo.
+            let shown = self.drawing_style();
+            let shared = Shared::of(std::slice::from_ref(&shown));
             let ask = super::brush_ui::row(ui, doc, &shared);
             let patch = fields(ui, shared, [0, 0, 0]);
-            s = s.patched(&patch);
-            if s.validate().is_ok() {
+            let s = shown.clone().patched(&patch);
+            if s != shown && s.validate().is_ok() {
                 self.doc.current_style = s;
             }
             if let Some(ask) = ask {
