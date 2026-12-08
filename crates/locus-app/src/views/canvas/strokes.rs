@@ -143,8 +143,17 @@ impl StrokeMesh {
             .collect();
         let mut objects = objects(doc, scene);
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
-        for (id, layer, style, of) in objects {
+        for (id, layer, style, mut of) in objects {
             let Some(l) = doc.layer(layer) else { continue };
+            let colour = match style.stroke {
+                StrokeColour::ByLayer => l.colour,
+                StrokeColour::Colour(c) => c,
+            };
+            // Jittered copies start from the stroke colour (#622), so a new
+            // colour draws them anew.
+            if of.line.jitters_colour() {
+                of.line = of.line.with_stroke_colour(colour);
+            }
             let tris = match was.remove(&id) {
                 Some(d) if d.of == of => d.tris,
                 _ => triangles(&of),
@@ -152,10 +161,7 @@ impl StrokeMesh {
             let drawn = Drawn {
                 of,
                 tris,
-                colour: match style.stroke {
-                    StrokeColour::ByLayer => l.colour,
-                    StrokeColour::Colour(c) => c,
-                },
+                colour,
                 opacity: style.opacity,
                 ink: matches!(l.operation, Operation::Draw),
                 centre: None,

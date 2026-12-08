@@ -196,9 +196,9 @@ impl<'a> Tiles<'a> {
     }
 
     fn along(&self, art: &'a Artwork, s0: f64, s1: f64, miter: (f64, f64)) -> Place<'a> {
-        Place {
+        Place::new(
             art,
-            lie: Lie::Along {
+            Lie::Along {
                 s0,
                 s1,
                 k: self.k,
@@ -207,22 +207,22 @@ impl<'a> Tiles<'a> {
                 flip: self.flip,
                 miter,
             },
-        }
+        )
     }
 
     fn at_corner(&self, art: &'a Artwork, a: &Seg, b: &Seg) -> Place<'a> {
         let t = turn(a, b);
         // A path that turns straight back has no bisector to lie along.
         let half = if t.abs() >= PI - 1e-9 { 0.0 } else { t * 0.5 };
-        Place {
+        Place::new(
             art,
-            lie: Lie::Rigid {
+            Lie::Rigid {
                 at: b.start(),
                 angle: a.tangent(1.0).angle() + half,
                 k: self.k,
                 flip: self.flip,
             },
-        }
+        )
     }
 
     /// Side tiles from `from` to `to`.
