@@ -410,7 +410,7 @@ fn tile_picture(ui: &mut Ui, salt: &str, art: &Artwork) {
             b: locus_geom::Vec2::new(art.length, 0.0),
         };
         let make = || meshed(&b, vec![path], art.length);
-        drawn(ui, &b, vec2(48.0, 26.0), make)
+        drawn(ui, &b, vec2(48.0, 26.0), Sense::hover(), make)
             .on_hover_text("The tile; the path runs left to right");
     });
 }
@@ -552,11 +552,48 @@ pub(crate) fn samples(ui: &mut Ui, brush: &Brush, width: f32) {
         return;
     }
     let size = vec2(((width - 8.0) * 0.5).max(40.0), 70.0);
+    // Larger on hover or Tab focus (#665, as #655): each picture is a
+    // focus stop of its own and shows itself [`ENLARGE`] times larger.
+    let focus = Sense::focusable_noninteractive();
     ui.horizontal(|ui| {
-        drawn(ui, brush, size, || sample(brush)).on_hover_text("How it looks along a curve");
-        drawn(ui, brush, size, || straight(brush))
-            .on_hover_text("How it looks along a straight line");
+        let curve = drawn(ui, brush, size, focus, || sample(brush));
+        larger_on_hover(&curve, |ui| {
+            larger(ui, brush, size, "How it looks along a curve", || {
+                sample(brush)
+            });
+        });
+        let line = drawn(ui, brush, size, focus, || straight(brush));
+        larger_on_hover(&line, |ui| {
+            larger(
+                ui,
+                brush,
+                size,
+                "How it looks along a straight line",
+                || straight(brush),
+            );
+        });
     });
+}
+
+/// `tip` while `r` is hovered or has keyboard focus (#655).
+fn larger_on_hover(r: &egui::Response, tip: impl FnOnce(&mut Ui)) {
+    if r.has_focus() {
+        r.show_tooltip_ui(tip);
+    } else {
+        r.clone().on_hover_ui(tip);
+    }
+}
+
+/// `caption` over the picture `make` gives, [`ENLARGE`] times `size`.
+fn larger(
+    ui: &mut Ui,
+    brush: &Brush,
+    size: egui::Vec2,
+    caption: &str,
+    make: impl FnOnce() -> Vec<[locus_geom::Vec2; 3]>,
+) {
+    ui.label(caption);
+    drawn(ui, brush, size * ENLARGE, Sense::hover(), make);
 }
 
 /// A brush's picture along an S-curve, or a nib's shape, `size` large.
@@ -571,7 +608,7 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     // Larger on hover (#655): the card holding the picture shows
     // [`enlarged`] in its own tooltip, since egui shows one tooltip at a
     // time and the card's opens first.
-    drawn(ui, brush, size, || sample(brush));
+    drawn(ui, brush, size, Sense::hover(), || sample(brush));
 }
 
 /// How much larger the hover preview is than the picture it enlarges (#655).
@@ -593,18 +630,18 @@ pub(crate) fn enlarged(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     } else {
         format!("{} along a curve", brush.name)
     };
-    ui.label(caption);
-    drawn(ui, brush, size * ENLARGE, || sample(brush));
+    larger(ui, brush, size, &caption, || sample(brush));
 }
 
-/// Triangles in a box `size` large, made once for a brush.
+/// Triangles in a box `size` large, made once for a brush, sensing `sense`.
 fn drawn(
     ui: &mut Ui,
     brush: &Brush,
     size: egui::Vec2,
+    sense: Sense,
     make: impl FnOnce() -> Vec<[locus_geom::Vec2; 3]>,
 ) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(size, sense);
     let p = ui.painter_at(r);
     p.rect_filled(r, 3.0, ui.visuals().extreme_bg_color);
     // Meshed once and kept until the brush changes.
@@ -1036,5 +1073,117 @@ mod tests {
             }
         }
         assert!(before > 0, "the cause: centre sampling loses lines");
+    }
+
+    /// #665 (owner, build A3): a five-line star drawn 0.4 mm wide in a long
+    /// dash, made into an art brush with Keep line style. The picture must
+    /// show a thin, hollow star, not a solid blob: little of the box inked.
+    /// #665: a new brush's previews keep its lines' widths to scale. A
+    /// star 60 mm across drawn with 0.4 mm dashed lines pictures as a thin
+    /// outline; the same lines on a star 0.6 mm across fill it, as the
+    /// brush would draw it (the owner's "blob": the canvas showed the lines
+    /// thin only because Stroke width was off).
+    #[test]
+    fn a_new_brush_preview_keeps_line_widths_to_scale() {
+        for (across, keep, most, least) in [
+            (60.0, false, 0.05, 0.0),
+            (60.0, true, 0.05, 0.0),
+            (0.6, true, 1.0, 0.2),
+        ] {
+            let brush = dashed_star_brush(across, keep);
+            for (what, tris) in [("curve", sample(&brush)), ("straight", straight(&brush))] {
+                let inked = inked(&tris);
+                assert!(
+                    (least..most).contains(&inked),
+                    "{across} mm, keep {keep}, {what}: {:.0} % inked",
+                    inked * 100.0
+                );
+            }
+        }
+    }
+
+    /// How much of a 150 × 70 point preview `tris` ink.
+    fn inked(tris: &[[locus_geom::Vec2; 3]]) -> f32 {
+        use crate::render::coverage::{pattern, raster};
+        let (w, h) = (150, 70);
+        #[allow(clippy::cast_precision_loss)]
+        let r = egui::Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+        let px = raster(&fitted(tris, r), w, h, pattern(4));
+        #[allow(clippy::cast_precision_loss)]
+        let n = (w * h) as f32;
+        px.iter().sum::<f32>() / n
+    }
+
+    /// An Art brush made from a five-pointed star `across` mm, drawn as
+    /// five 0.4 mm lines dashed 8/3 mm, as New from selection makes it.
+    fn dashed_star_brush(across: f64, keep_style: bool) -> Brush {
+        use locus_doc::{Command, Document, Editor, Geom, Style};
+        use locus_geom::Vec2;
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let dash = locus_stroke::Dash::new(&[8.0, 3.0], 0.0, Default::default()).unwrap();
+        let style = Style {
+            width: 0.4,
+            line: locus_doc::LineStyle {
+                dash: Some(dash),
+                ..locus_doc::LineStyle::default()
+            },
+            ..Style::default()
+        };
+        let mut add = |geom, style: Style| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let pts: Vec<_> = (0..5)
+            .map(|i| {
+                let a = core::f64::consts::FRAC_PI_2 + f64::from(i) * core::f64::consts::TAU / 5.0;
+                add(
+                    Geom::Point {
+                        pos: Vec2::new(a.cos(), a.sin()) * (across * 0.5),
+                    },
+                    Style::default(),
+                )
+            })
+            .collect();
+        // Each point joined to the next but one.
+        let mut ids: Vec<_> = (0..5)
+            .map(|i| {
+                add(
+                    Geom::Line {
+                        start: pts[i],
+                        end: pts[(i + 2) % 5],
+                    },
+                    style.clone(),
+                )
+            })
+            .collect();
+        // A box selection holds the points too.
+        ids.extend(&pts);
+        let doc = ed.into_document();
+        let art = locus_doc::brush_art::artwork(
+            &doc,
+            &ids,
+            locus_doc::brush_art::ArtDir::Right,
+            false,
+            keep_style,
+        )
+        .unwrap();
+        Brush {
+            name: String::new(),
+            uid: 0,
+            kind: BrushKind::Art {
+                art,
+                fit: locus_stroke::ArtFit::Stretch,
+                start_len: 0.0,
+                end_len: 0.0,
+                colour: locus_stroke::ArtColour::Keep,
+            },
+        }
     }
 }

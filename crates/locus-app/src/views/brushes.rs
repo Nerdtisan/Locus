@@ -191,9 +191,10 @@ fn reading(ui: &mut Ui, r: &mut Reading, styled: bool) -> bool {
         .changed();
     if styled {
         changed |= crate::theme::checkbox(ui, &mut r.keep_style, "Keep line style")
-            .on_hover_text(
-                "Dashes, extra strokes, caps, joins and width profiles stay as drawn.                  Off: each line is a plain stroke at its width",
-            )
+            .on_hover_text(concat!(
+                "Dashes, extra strokes, caps, joins and width profiles stay as drawn. ",
+                "Off: each line is a plain stroke at its width"
+            ))
             .changed();
     }
     changed
@@ -1220,6 +1221,14 @@ mod tests {
         /// The widest brush picture drawn this frame, in points: a picture
         /// is the one kind of mesh the pane draws (#655).
         fn widest_picture(&mut self, app: &mut AppState, events: Vec<egui::Event>) -> f32 {
+            self.pictures(app, events)
+                .iter()
+                .map(egui::Rect::width)
+                .fold(0.0, f32::max)
+        }
+
+        /// Where each brush picture drawn this frame lies.
+        fn pictures(&mut self, app: &mut AppState, events: Vec<egui::Event>) -> Vec<egui::Rect> {
             self.time += 0.1;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1235,10 +1244,10 @@ mod tests {
             out.shapes
                 .iter()
                 .filter_map(|c| match &c.shape {
-                    egui::Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds().width()),
+                    egui::Shape::Mesh(m) if !m.vertices.is_empty() => Some(m.calc_bounds()),
                     _ => None,
                 })
-                .fold(0.0, f32::max)
+                .collect()
         }
 
         /// The centre of the widget labelled `label`, as a screen reader
@@ -1346,6 +1355,30 @@ mod tests {
         p.frame(&mut app, vec![]);
         let big = p.widest_picture(&mut app, vec![]);
         assert!(big > 64.0 * 2.0, "focus: {big}");
+    }
+
+    /// #665: the New from selection previews show larger on hover too, as
+    /// the brush rows do (#655).
+    #[test]
+    fn a_new_brush_preview_shows_larger_on_hover() {
+        let (mut app, l) = app_with_line();
+        let mut p = Pane::new();
+        p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        p.frame(&mut app, vec![]);
+        let shown = p.pictures(&mut app, vec![]);
+        let small = shown.iter().map(egui::Rect::width).fold(0.0, f32::max);
+        // The lowest picture is the preview along a straight line.
+        let line = shown
+            .iter()
+            .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+            .unwrap()
+            .center();
+        p.frame(&mut app, vec![egui::Event::PointerMoved(line)]);
+        for _ in 0..8 {
+            p.frame(&mut app, vec![]);
+        }
+        let big = p.widest_picture(&mut app, vec![]);
+        assert!(big > small * 2.0, "hover: {big} against {small}");
     }
 
     /// #616 item 1: clicking a bundled brush whose document copy was edited
