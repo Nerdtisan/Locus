@@ -1,6 +1,6 @@
-# ADR-0020: Portable user library: one `.locuslib` file (proposed)
+# ADR-0020: Portable user library: one `.locuslib` file
 
-- **Status:** Proposed. Nothing is built until the owner has answered the questions at the end.
+- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); step 1 is built.
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §10` (files, atomic saves), `§7` (machine profiles), `§11`, `§16.4` (MCP secrets); ADR 0019 decision 1 (brush library)
 - **Issue:** Nerdtisan/Locus#571; related #435, #436, #561, #565, #286, #598
@@ -34,7 +34,7 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 - **JSON**, as `.locusbrush` and the settings. Unknown kinds can be kept as they are.
 - **Zip** of JSON files. Only worth it with binary content (fonts, images). None is planned.
 
-## Decision (proposed)
+## Decision
 
 **Option B, in JSON.**
 
@@ -117,7 +117,9 @@ Each is its own PR.
 
 None needed for the choice: no performance question is open. At 256 brushes of 2 000 pieces (the limits) a library is tens of MB; step 1 records read and write times at the limits, and the 32 MB cap is revisited if they need it.
 
-## Questions for the owner
+Step 1 (`library_at_the_limits`, release build, the dev container on the host above): 256 gradients, 256 copies of the largest bundled brush and 64 machine profiles make a 1.2 MB file, written in 15 ms and read in 4 ms. Brushes drawn by users can be far larger; the 32 MB cap stays, and a file over it is refused with the reason.
+
+## Questions for the owner (answered 2026-12-02: all as proposed)
 
 1. **Folder:** default to Locus's data folder (proposed: always local, never half-synced), or to `Documents\Locus`, where it is easier to find but OneDrive may sync it without being asked?
 2. **Both computers changed the same item:** keep both (proposed), or ask?
