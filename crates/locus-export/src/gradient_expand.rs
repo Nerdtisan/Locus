@@ -305,7 +305,14 @@ fn entities(
             line: LineStyle::default(),
             ..e.style.clone()
         });
-    let mut next = doc.next_id();
+    Ok(curves(layer, edges, &style, doc.next_id()))
+}
+
+/// Commands that add `edges` as plain curves on `layer` in `style`, the
+/// first with ID `next`, sharing points where they meet. Arcs run
+/// counter-clockwise (SPEC §4); a full turn is a circle.
+pub(crate) fn curves(layer: LayerId, edges: &[Edge], style: &Style, next: u64) -> Vec<Command> {
+    let mut next = next;
     let mut commands = Vec::new();
     let mut points: std::collections::HashMap<(i64, i64), EntityId> =
         std::collections::HashMap::new();
@@ -355,5 +362,5 @@ fn entities(
         };
         add(&mut commands, geom, style.clone());
     }
-    Ok(commands)
+    commands
 }

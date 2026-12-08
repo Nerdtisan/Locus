@@ -96,6 +96,48 @@ pub struct Settings {
     /// version doesn't know is the default.
     #[serde(default, deserialize_with = "lenient_renderer")]
     pub blend_renderer: BlendRenderer,
+    /// Drawing preferences (Preferences ▸ Drawing, #662).
+    pub drawing: Drawing,
+}
+
+/// Drawing preferences (Preferences ▸ Drawing, #662).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Drawing {
+    /// A click near a chain's first point closes the shape on it, even
+    /// where another snap (the grid, a curve) is nearer.
+    pub close_near_start: bool,
+    /// How near, in screen points.
+    pub close_pt: f32,
+}
+
+impl Drawing {
+    /// The close distance's range and default, in screen points (#662).
+    pub const CLOSE_PT: std::ops::RangeInclusive<f32> = 6.0..=40.0;
+    pub const DEFAULT_CLOSE_PT: f32 = 12.0;
+
+    /// The close distance in screen points when the option is on. A
+    /// hand-edited value out of range is brought back into it.
+    #[must_use]
+    pub fn close_distance_pt(self) -> Option<f64> {
+        let pt = if self.close_pt.is_finite() {
+            self.close_pt
+                .clamp(*Self::CLOSE_PT.start(), *Self::CLOSE_PT.end())
+        } else {
+            Self::DEFAULT_CLOSE_PT
+        };
+        self.close_near_start.then_some(f64::from(pt))
+    }
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        // Off: nothing changes for existing users (#662).
+        Self {
+            close_near_start: false,
+            close_pt: Self::DEFAULT_CLOSE_PT,
+        }
+    }
 }
 
 /// How blend modes and layer opacity are drawn on the canvas (#565).
@@ -302,6 +344,7 @@ impl Default for Settings {
             expand_tol: default_expand_tol(),
             gradient_presets: Vec::new(),
             blend_renderer: BlendRenderer::default(),
+            drawing: Drawing::default(),
         }
     }
 }
@@ -419,8 +462,30 @@ mod tests {
             expand_tol: Default::default(),
             gradient_presets: Vec::new(),
             blend_renderer: BlendRenderer::default(),
+            drawing: Drawing {
+                close_near_start: true,
+                close_pt: 20.0,
+            },
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
+    }
+
+    /// #662: off by default and in older settings; a hand-edited distance
+    /// is brought back into range.
+    #[test]
+    fn close_near_start_is_off_by_default_and_bounded() {
+        assert_eq!(Settings::default().drawing.close_distance_pt(), None);
+        assert_eq!(
+            Settings::from_json(r#"{"units":"Inch"}"#).drawing,
+            Drawing::default()
+        );
+        for (pt, want) in [(2.0, 6.0), (100.0, 40.0), (f32::NAN, 12.0), (15.0, 15.0)] {
+            let d = Drawing {
+                close_near_start: true,
+                close_pt: pt,
+            };
+            assert_eq!(d.close_distance_pt(), Some(want), "{pt}");
+        }
     }
 
     /// A bad stored brush is dropped on its own (#435): the rest of the

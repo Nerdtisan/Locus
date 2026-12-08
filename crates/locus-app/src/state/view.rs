@@ -23,6 +23,9 @@ pub struct ViewState {
     pub(crate) drawn: usize,
     /// Pick radius in points for this frame: coarse only for finger input.
     pub(crate) tol_pt: f64,
+    /// Close a chain on its first point within this many screen points,
+    /// when the user turned that on (Preferences ▸ Drawing, #662).
+    pub(crate) close_pt: Option<f64>,
     /// The canvas rectangle and whether the pointer was over it, last frame.
     pub(crate) rect: egui::Rect,
     pub(crate) pointer_over: bool,
@@ -104,6 +107,7 @@ impl Default for ViewState {
             fit_size: egui::Vec2::ZERO,
             drawn: 0,
             tol_pt: super::HIT_TOL_PT,
+            close_pt: None,
             rect: egui::Rect::NOTHING,
             pointer_over: false,
             machine_on: false,

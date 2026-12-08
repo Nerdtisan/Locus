@@ -85,6 +85,25 @@ fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
         crate::theme::checkbox(ui, &mut settings.display.snap_geometry, "Snap to geometry");
         crate::theme::checkbox(ui, &mut settings.display.snap_curves, "Snap to curves")
             .on_hover_text("With Snap to geometry: lines and curves snap too, not only points");
+        // #662: off by default, so nothing changes unless the user asks.
+        let d = &mut settings.drawing;
+        crate::theme::checkbox(ui, &mut d.close_near_start, "Close shapes near the start")
+            .on_hover_text(concat!(
+                "With the Line or Bézier Pen, a click this close to the first point closes ",
+                "the shape on it, even where the grid or a curve is nearer",
+            ));
+        ui.add_enabled_ui(d.close_near_start, |ui| {
+            row(ui, "Close distance", |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut d.close_pt)
+                        .range(crate::settings::Drawing::CLOSE_PT)
+                        .speed(0.5)
+                        .max_decimals(0)
+                        .suffix(" pt"),
+                )
+                .on_hover_text("How near the first point a click must be, on screen");
+            });
+        });
     });
     section(ui, "Geometry", |ui| {
         row(ui, "Expand tolerance", |ui| {

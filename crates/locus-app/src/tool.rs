@@ -129,6 +129,9 @@ pub struct Snap {
     pub anchor: Option<(Vec2, Option<EntityId>)>,
     /// Snap onto curves, not only points.
     pub curve: bool,
+    /// The point a click would close the chain on: its first point, once
+    /// the chain has moved on from it (#662).
+    pub close: Option<EntityId>,
 }
 
 pub trait Tool {
@@ -174,6 +177,7 @@ pub trait Tool {
             kind: DrawKind::Select,
             anchor: None,
             curve: false,
+            close: None,
         }
     }
     /// Forget a half-made step (undo, a load, a failed command).
@@ -348,6 +352,7 @@ impl Tool for DrawTool {
             kind: self.draft.tool(),
             anchor: self.draft.line_anchor(),
             curve: self.draft.curve_snap(),
+            close: self.draft.close_target(),
         }
     }
 
