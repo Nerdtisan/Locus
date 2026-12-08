@@ -11,8 +11,10 @@ use locus_doc::{
     PatternFit, Span, StylePatch, Variation,
 };
 use locus_stroke::{
-    MAX_BRUSH_SCALE, MAX_NIB_SIZE, MAX_PATTERN_SPACING, MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE,
-    MIN_BRUSH_SCALE, MIN_NIB_SIZE, MIN_SCATTER_SIZE, MIN_SCATTER_SPACING,
+    ColourJitter, JitterEach, ListColour, ListOrder, MAX_BRUSH_SCALE, MAX_COLOURS_LIMIT,
+    MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT, MAX_NIB_SIZE, MAX_PATTERN_SPACING,
+    MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE, MIN_SCATTER_SIZE,
+    MIN_SCATTER_SPACING,
 };
 
 /// What the Brush row asks for.
@@ -200,6 +202,8 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
         rotation,
         along,
         colour,
+        jitter,
+        max_colours,
     } = &mut kind
     else {
         return None;
@@ -234,6 +238,7 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
             ui.weak("Colours");
             changed |= colour_row(ui, colour);
             ui.end_row();
+            changed |= jitter_rows(ui, jitter, max_colours);
             ui.weak("Artwork");
             ui.horizontal(|ui| {
                 tile_picture(ui, "scatter-art", art);
@@ -248,6 +253,225 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
         kind,
         ..brush.clone()
     })
+}
+
+/// A scatter brush's colour jitter (#622): Off, Random or From a list,
+/// their settings, and Max colours while it is on. Was anything changed?
+fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Off,
+        Random,
+        List,
+    }
+    let mut changed = false;
+    let was = match jitter {
+        ColourJitter::Off => Mode::Off,
+        ColourJitter::Random { .. } => Mode::Random,
+        ColourJitter::List { .. } => Mode::List,
+    };
+    let mut mode = was;
+    ui.weak("Colour jitter");
+    choice(
+        ui,
+        &mut mode,
+        &[
+            (Mode::Off, "Off", "Every copy in the colours above"),
+            (
+                Mode::Random,
+                "Random",
+                "Each copy's colours changed at random within the ranges below",
+            ),
+            (
+                Mode::List,
+                "From a list",
+                "Each copy painted in one colour from a list",
+            ),
+        ],
+    );
+    ui.end_row();
+    if mode != was {
+        *jitter = match mode {
+            Mode::Off => ColourJitter::Off,
+            Mode::Random => ColourJitter::Random {
+                hue: 30.0,
+                saturation: 0.0,
+                lightness: 0.0,
+                any: false,
+                each: JitterEach::Shift,
+            },
+            Mode::List => ColourJitter::List {
+                colours: vec![
+                    ListColour {
+                        rgb: [220, 60, 60],
+                        weight: 1,
+                    },
+                    ListColour {
+                        rgb: [60, 120, 220],
+                        weight: 1,
+                    },
+                ],
+                order: ListOrder::InOrder,
+            },
+        };
+        changed = true;
+    }
+    match jitter {
+        ColourJitter::Off => return changed,
+        ColourJitter::Random {
+            hue,
+            saturation,
+            lightness,
+            any,
+            each,
+        } => {
+            ui.weak("Hue ±");
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!*any, |ui| {
+                    let tip = "How far each copy's hue may turn either way";
+                    changed |= typed(ui, "jitter-hue", hue, 0.5, 0.0..=MAX_JITTER_HUE, "°", tip);
+                });
+                changed |= crate::theme::checkbox(ui, any, "Any colour")
+                    .on_hover_text("Any hue at all, whatever Hue ± says")
+                    .changed();
+            });
+            ui.end_row();
+            for (label, salt, v, tip) in [
+                (
+                    "Saturation ±",
+                    "jitter-saturation",
+                    saturation,
+                    "How much more or less vivid each copy may be",
+                ),
+                (
+                    "Lightness ±",
+                    "jitter-lightness",
+                    lightness,
+                    "How much lighter or darker each copy may be",
+                ),
+            ] {
+                ui.weak(label);
+                let mut pc = *v * 100.0;
+                if typed(ui, salt, &mut pc, 0.3, 0.0..=100.0, " %", tip) {
+                    *v = pc / 100.0;
+                    changed = true;
+                }
+                ui.end_row();
+            }
+            ui.weak("Several colours");
+            changed |= choice(
+                ui,
+                each,
+                &[
+                    (
+                        JitterEach::Shift,
+                        "Shift together",
+                        "Artwork of several colours keeps them apart: all change by the same amount",
+                    ),
+                    (
+                        JitterEach::One,
+                        "One colour per copy",
+                        "Each copy is painted in one colour: its first shape's, changed",
+                    ),
+                ],
+            );
+            ui.end_row();
+        }
+        ColourJitter::List { colours, order } => {
+            ui.weak("Colours");
+            ui.vertical(|ui| {
+                let mut remove = None;
+                let many = colours.len() > 1;
+                for (i, c) in colours.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        changed |= crate::theme::swatch(ui, &mut c.rgb)
+                            .on_hover_text("This colour")
+                            .changed();
+                        ui.add_enabled_ui(*order == ListOrder::Random, |ui| {
+                            let mut w = f64::from(c.weight);
+                            let tip = "How often, against the others: 2 is twice as often as 1";
+                            let max = f64::from(MAX_LIST_WEIGHT);
+                            if typed(
+                                ui,
+                                &format!("jitter-weight-{i}"),
+                                &mut w,
+                                0.1,
+                                1.0..=max,
+                                "",
+                                tip,
+                            ) {
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                {
+                                    c.weight = w.round().clamp(1.0, max) as u32;
+                                }
+                                changed = true;
+                            }
+                        });
+                        if many
+                            && ui
+                                .small_button("Remove")
+                                .on_hover_text("Take this colour off the list")
+                                .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    colours.remove(i);
+                    changed = true;
+                }
+                if colours.len() < MAX_LIST_COLOURS
+                    && ui
+                        .small_button("Add colour")
+                        .on_hover_text("Add a colour to the list")
+                        .clicked()
+                {
+                    let last = colours.last().map_or([128; 3], |c| c.rgb);
+                    colours.push(ListColour {
+                        rgb: last,
+                        weight: 1,
+                    });
+                    changed = true;
+                }
+            });
+            ui.end_row();
+            ui.weak("Order");
+            changed |= choice(
+                ui,
+                order,
+                &[
+                    (
+                        ListOrder::InOrder,
+                        "In order",
+                        "The colours one after another, round again at the end",
+                    ),
+                    (
+                        ListOrder::Random,
+                        "Random",
+                        "The colours at random, as often as their weights say",
+                    ),
+                ],
+            );
+            ui.end_row();
+        }
+    }
+    ui.weak("Max colours");
+    ui.vertical(|ui| {
+        let mut m = f64::from(*max_colours);
+        let tip = "The most different colours on one path; past it, a copy takes the nearest colour already used";
+        let hi = f64::from(MAX_COLOURS_LIMIT);
+        if typed(ui, "jitter-max", &mut m, 0.5, 1.0..=hi, "", tip) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                *max_colours = m.round().clamp(1.0, hi) as u32;
+            }
+            changed = true;
+        }
+        ui.weak("Higher values may slow drawing and make exports larger.");
+    });
+    ui.end_row();
+    changed
 }
 
 /// **Set from selection**: was the artwork set?
@@ -409,7 +633,7 @@ fn tile_picture(ui: &mut Ui, salt: &str, art: &Artwork) {
             a: locus_geom::Vec2::ZERO,
             b: locus_geom::Vec2::new(art.length, 0.0),
         };
-        let make = || meshed(&b, vec![path], art.length);
+        let make = || meshed(&b, vec![path], art.length, [0; 3]);
         drawn(ui, &b, vec2(48.0, 26.0), Sense::hover(), make)
             .on_hover_text("The tile; the path runs left to right");
     });
@@ -555,21 +779,22 @@ pub(crate) fn samples(ui: &mut Ui, brush: &Brush, width: f32) {
     // Larger on hover or Tab focus (#665, as #655): each picture is a
     // focus stop of its own and shows itself [`ENLARGE`] times larger.
     let focus = Sense::focusable_noninteractive();
+    let base = picture_base(ui);
     ui.horizontal(|ui| {
-        let curve = drawn(ui, brush, size, focus, || sample(brush));
+        let curve = drawn(ui, brush, size, focus, || sample_parts(brush, base));
         larger_on_hover(&curve, |ui| {
             larger(ui, brush, size, "How it looks along a curve", || {
-                sample(brush)
+                sample_parts(brush, base)
             });
         });
-        let line = drawn(ui, brush, size, focus, || straight(brush));
+        let line = drawn(ui, brush, size, focus, || straight_parts(brush, base));
         larger_on_hover(&line, |ui| {
             larger(
                 ui,
                 brush,
                 size,
                 "How it looks along a straight line",
-                || straight(brush),
+                || straight_parts(brush, base),
             );
         });
     });
@@ -590,7 +815,7 @@ fn larger(
     brush: &Brush,
     size: egui::Vec2,
     caption: &str,
-    make: impl FnOnce() -> Vec<[locus_geom::Vec2; 3]>,
+    make: impl FnOnce() -> Vec<ColourMesh>,
 ) {
     ui.label(caption);
     drawn(ui, brush, size * ENLARGE, Sense::hover(), make);
@@ -608,7 +833,18 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     // Larger on hover (#655): the card holding the picture shows
     // [`enlarged`] in its own tooltip, since egui shows one tooltip at a
     // time and the card's opens first.
-    drawn(ui, brush, size, Sense::hover(), || sample(brush));
+    let base = picture_base(ui);
+    drawn(ui, brush, size, Sense::hover(), || {
+        sample_parts(brush, base)
+    });
+}
+
+/// The colour a picture's stroke-coloured artwork jitters from (#622): the
+/// theme's selection colour, which has a hue to move, where the text
+/// colour has none.
+fn picture_base(ui: &Ui) -> [u8; 3] {
+    let c = ui.visuals().selection.bg_fill;
+    [c.r(), c.g(), c.b()]
 }
 
 /// How much larger the hover preview is than the picture it enlarges (#655).
@@ -630,40 +866,63 @@ pub(crate) fn enlarged(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
     } else {
         format!("{} along a curve", brush.name)
     };
-    larger(ui, brush, size, &caption, || sample(brush));
+    let base = picture_base(ui);
+    larger(ui, brush, size, &caption, || sample_parts(brush, base));
 }
 
 /// Triangles in a box `size` large, made once for a brush, sensing `sense`.
+/// They are drawn in the text colour, or in their own colours when the
+/// brush jitters colour (#622).
 fn drawn(
     ui: &mut Ui,
     brush: &Brush,
     size: egui::Vec2,
     sense: Sense,
-    make: impl FnOnce() -> Vec<[locus_geom::Vec2; 3]>,
+    make: impl FnOnce() -> Vec<ColourMesh>,
 ) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(size, sense);
     let p = ui.painter_at(r);
     p.rect_filled(r, 3.0, ui.visuals().extreme_bg_color);
     // Meshed once and kept until the brush changes.
-    type Kept = std::sync::Arc<(Brush, Vec<[locus_geom::Vec2; 3]>)>;
+    type Kept = std::sync::Arc<(Brush, Vec<ColourMesh>)>;
     let key = resp.id.with("brush-picture");
     let kept = ui
         .data(|d| d.get_temp::<Kept>(key))
         .filter(|k| k.0 == *brush)
         .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), make())));
     ui.data_mut(|d| d.insert_temp(key, kept.clone()));
+    let text = ui.visuals().strong_text_color();
+    let coloured = brush.kind.jitter().is_some();
+    let all: Vec<[locus_geom::Vec2; 3]> =
+        kept.1.iter().flat_map(|(_, t)| t.iter().copied()).collect();
+    let colours = kept.1.iter().flat_map(|(c, t)| {
+        let c = match c {
+            Some([r, g, b]) if coloured => egui::Color32::from_rgb(*r, *g, *b),
+            _ => text,
+        };
+        std::iter::repeat_n(c, t.len())
+    });
     let mut mesh = egui::Mesh::default();
-    for t in fitted(&kept.1, r) {
+    for (t, c) in fitted(&all, r).into_iter().zip(colours) {
         let Ok(i) = u32::try_from(mesh.vertices.len()) else {
             break;
         };
         for q in t {
-            mesh.colored_vertex(q, ui.visuals().strong_text_color());
+            mesh.colored_vertex(q, c);
         }
         mesh.add_triangle(i, i + 1, i + 2);
     }
     p.add(mesh);
     resp
+}
+
+/// Canvas triangles of one colour; `None` is the stroke's.
+type ColourMesh = locus_stroke::ColourMesh;
+
+/// All of `parts`' triangles.
+#[cfg(test)]
+fn flat(parts: Vec<ColourMesh>) -> Vec<[locus_geom::Vec2; 3]> {
+    parts.into_iter().flat_map(|(_, t)| t).collect()
 }
 
 /// Triangles in mm, scaled and centred into `r` with a 4 pt margin, y up.
@@ -703,15 +962,27 @@ fn sample_len(brush: &Brush) -> f64 {
 }
 
 /// The brush along a straight line.
+#[cfg(test)]
 pub(crate) fn straight(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
+    flat(straight_parts(brush, [0; 3]))
+}
+
+/// [`straight`] by colour, stroke-coloured artwork jittering from `base`.
+fn straight_parts(brush: &Brush, base: [u8; 3]) -> Vec<ColourMesh> {
     let len = sample_len(brush);
     let a = locus_geom::Vec2::ZERO;
     let b = locus_geom::Vec2::new(len, 0.0);
-    meshed(brush, vec![locus_region::Seg::Line { a, b }], len)
+    meshed(brush, vec![locus_region::Seg::Line { a, b }], len, base)
 }
 
 /// The brush along an S-curve about as long as suits its artwork.
+#[cfg(test)]
 fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
+    flat(sample_parts(brush, [0; 3]))
+}
+
+/// [`sample`] by colour, stroke-coloured artwork jittering from `base`.
+fn sample_parts(brush: &Brush, base: [u8; 3]) -> Vec<ColourMesh> {
     use locus_geom::Vec2;
     let len = sample_len(brush);
     if let BrushKind::Pattern { outer, inner, .. } = &brush.kind
@@ -724,7 +995,7 @@ fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
             .windows(2)
             .map(|w| locus_region::Seg::Line { a: w[0], b: w[1] })
             .collect();
-        return meshed(brush, segs, len);
+        return meshed(brush, segs, len, base);
     }
     // Two arcs of 100°, one each way.
     let sweep = 100f64.to_radians();
@@ -743,11 +1014,12 @@ fn sample(brush: &Brush) -> Vec<[locus_geom::Vec2; 3]> {
         start: (-out).angle(),
         sweep,
     };
-    meshed(brush, vec![first, second], len)
+    meshed(brush, vec![first, second], len, base)
 }
 
-/// The brush along `segs`, for a picture that shows about `len` mm.
-fn meshed(brush: &Brush, segs: Vec<locus_region::Seg>, len: f64) -> Vec<[locus_geom::Vec2; 3]> {
+/// The brush along `segs` by colour, for a picture that shows about `len`
+/// mm; stroke-coloured artwork jitters from `base` (#622).
+fn meshed(brush: &Brush, segs: Vec<locus_region::Seg>, len: f64, base: [u8; 3]) -> Vec<ColourMesh> {
     let chain = locus_stroke::Chain {
         segs,
         closed: false,
@@ -757,16 +1029,13 @@ fn meshed(brush: &Brush, segs: Vec<locus_region::Seg>, len: f64) -> Vec<[locus_g
     let style = locus_doc::LineStyle {
         brush: Some(u),
         ..locus_doc::LineStyle::default()
-    };
-    let mut tris = Vec::new();
+    }
+    .with_stroke_colour(base);
     let limits = locus_stroke::Limits {
         triangles: 40_000,
         ..locus_stroke::Limits::default()
     };
-    if locus_stroke::mesh(&chain, 1.0, &style, len / 400.0, &limits, &mut tris).is_err() {
-        tris.clear();
-    }
-    tris
+    locus_stroke::mesh_by_colour(&[chain], 1.0, &style, len / 400.0, &limits).unwrap_or_default()
 }
 
 /// The fields of a calligraphic brush.

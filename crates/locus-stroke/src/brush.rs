@@ -14,6 +14,7 @@
 
 use crate::StrokeError;
 use crate::art::{Artwork, MAX_ART_SIZE};
+use crate::jitter::{ColourJitter, DEFAULT_MAX_COLOURS};
 use crate::profile::SplitMix64;
 use locus_geom::Vec2;
 use serde::{Deserialize, Serialize};
@@ -143,7 +144,25 @@ pub enum BrushKind {
         along: bool,
         #[serde(default)]
         colour: ArtColour,
+        /// Each copy's colour (#622, format v44).
+        #[serde(default, skip_serializing_if = "ColourJitter::is_off")]
+        jitter: ColourJitter,
+        /// Most distinct colours jitter paints on one path (#622).
+        #[serde(
+            default = "default_max_colours",
+            skip_serializing_if = "is_default_max"
+        )]
+        max_colours: u32,
     },
+}
+
+fn default_max_colours() -> u32 {
+    DEFAULT_MAX_COLOURS
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_max(v: &u32) -> bool {
+    *v == DEFAULT_MAX_COLOURS
 }
 
 /// A scatter brush's number: fixed when its ends are equal, else drawn for
@@ -221,10 +240,14 @@ impl BrushKind {
                 spacing,
                 offset,
                 rotation,
+                jitter,
                 ..
-            } => ![size, spacing, offset, rotation]
-                .iter()
-                .all(|s| s.is_fixed()),
+            } => {
+                !jitter.is_off()
+                    || ![size, spacing, offset, rotation]
+                        .iter()
+                        .all(|s| s.is_fixed())
+            }
         }
     }
 }
@@ -301,8 +324,12 @@ impl Brush {
                 spacing,
                 offset,
                 rotation,
+                jitter,
+                max_colours,
                 ..
             } => {
+                jitter.validate()?;
+                crate::jitter::validate_max(*max_colours)?;
                 let o = MAX_SCATTER_OFFSET;
                 let turn = 4.0 * core::f64::consts::PI;
                 for (what, v, lo, hi) in [
@@ -363,6 +390,10 @@ pub struct BrushUse {
     /// lands where it would with the others. Never saved.
     #[serde(skip)]
     pub only: Option<Option<[u8; 3]>>,
+    /// The object's stroke colour, filled in by the consumer: what
+    /// stroke-coloured artwork jitters from (#622). Never saved.
+    #[serde(skip)]
+    pub stroke: Option<[u8; 3]>,
 }
 
 fn one() -> f64 {
@@ -382,6 +413,7 @@ impl PartialEq for BrushUse {
             && self.flip_across == o.flip_across
             && self.seed == o.seed
             && self.only == o.only
+            && self.stroke == o.stroke
     }
 }
 
@@ -396,6 +428,7 @@ impl BrushUse {
             seed: 0,
             resolved: None,
             only: None,
+            stroke: None,
         }
     }
 
