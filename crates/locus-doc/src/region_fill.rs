@@ -192,6 +192,73 @@ pub(crate) fn carry(
     out
 }
 
+/// Fills of boolean results whose pieces an edit changed (#602). A result's
+/// pieces are keyed `[boolean id]` and numbered by position
+/// ([`crate::boolean::result_regions`]), so when an edit adds or removes a
+/// piece (a text turned to Cut out leaves the counter inside an "e" as a
+/// piece of its own) the numbers shift and the stored fills land on the
+/// wrong pieces. Each piece now takes the fill of the piece it lies in
+/// before the edit, or failing that the nearest one; pieces that were
+/// filled and no longer are lose it. Only results whose piece count
+/// changed are looked at: a same-count edit keeps the numbering.
+///
+/// `before` and `now` are the document's regions before and after the
+/// edit. Returns each key whose stored fill must change, with its new fill.
+pub(crate) fn carry_results(
+    doc: &Document,
+    before: &[locus_region::Region],
+    now: &[locus_region::Region],
+) -> Vec<(RegionKey, Option<RegionFill>)> {
+    use locus_region::Region;
+    let mut out = Vec::new();
+    for (id, b) in doc.booleans() {
+        if b.result.is_none() {
+            continue;
+        }
+        let of = |rs: &'_ [Region]| -> Vec<Region> {
+            rs.iter()
+                .filter(|r| r.key.bounds == [id.get()])
+                .cloned()
+                .collect()
+        };
+        let (was, is) = (of(before), of(now));
+        if was.is_empty()
+            || was.len() == is.len()
+            || !was.iter().any(|r| doc.region_fills.contains_key(&r.key))
+        {
+            continue;
+        }
+        let centre = |r: &Region| {
+            r.outer
+                .bbox()
+                .map(|b| (b.min + b.max) * 0.5)
+                .unwrap_or_default()
+        };
+        let mut want: std::collections::BTreeMap<RegionKey, Option<RegionFill>> =
+            was.iter().map(|r| (r.key.clone(), None)).collect();
+        for r in &is {
+            let inside = interior_point(r).and_then(|p| {
+                was.iter()
+                    .filter(|w| w.contains(p))
+                    .min_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))
+            });
+            let home = inside.or_else(|| {
+                let c = centre(r);
+                was.iter()
+                    .min_by(|a, b| c.distance(centre(a)).total_cmp(&c.distance(centre(b))))
+            });
+            let fill = home.and_then(|w| doc.region_fills.get(&w.key).cloned());
+            want.insert(r.key.clone(), fill);
+        }
+        for (k, f) in want {
+            if doc.region_fills.get(&k) != f.as_ref() {
+                out.push((k, f));
+            }
+        }
+    }
+    out
+}
+
 /// A filled region that an edit split: its shape now, its layer, its fill
 /// and its area.
 type Split = (

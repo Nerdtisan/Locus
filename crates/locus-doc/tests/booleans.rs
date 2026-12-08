@@ -616,3 +616,106 @@ fn a_source_that_is_really_gone_still_warns_after_a_reload() {
     ));
     assert!(back.document().boolean(id).is_some());
 }
+
+// --- #602: a result's fills follow its pieces --------------------------------
+
+/// A 160 × 60 plate less the "t" of a text "test" over it, with the result
+/// on and filled blue. Turning on the text's Cut out (#564) cuts every
+/// letter from the plate, so the result gains pieces (the counter inside
+/// the "e") that sort before the plate: its fill must stay on the plate,
+/// and the new pieces, which were part of the plate, take it too.
+#[test]
+fn a_results_fill_stays_on_its_pieces_when_they_change() {
+    use locus_doc::region_fill::RegionFill;
+    use locus_text::{Align, BundledFont, BundledProvider, FontRef};
+    let mut s = Sketcher::new(Document::new());
+    let p = [
+        pt(&mut s, 0.0, 0.0),
+        pt(&mut s, 160.0, 0.0),
+        pt(&mut s, 160.0, 60.0),
+        pt(&mut s, 0.0, 60.0),
+    ];
+    for i in 0..4 {
+        add(
+            &mut s,
+            Geom::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            },
+        );
+    }
+    let (anchor, dir) = (pt(&mut s, 10.0, 15.0), pt(&mut s, 20.0, 15.0));
+    let mut text = locus_doc::TextData::new(
+        "test",
+        FontRef::bundled(BundledFont::Figtree),
+        30.0,
+        Align::Left,
+        1.0,
+        &BundledProvider,
+    )
+    .unwrap();
+    text.create_regions = true;
+    let tid = add(
+        &mut s,
+        Geom::Text {
+            anchor,
+            dir,
+            text: Box::new(text.clone()),
+        },
+    );
+    let plate = keys_at(&s, &[(150.0, 50.0)]);
+    let letter: Vec<RegionKey> = s
+        .regions()
+        .iter()
+        .filter(|r| r.key.bounds == [tid.get()])
+        .min_by(|a, b| {
+            let x = |r: &locus_region::Region| r.outer.bbox().unwrap().min.x;
+            x(a).total_cmp(&x(b))
+        })
+        .map(|r| r.key.clone())
+        .into_iter()
+        .collect();
+    let id = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Subtract,
+                targets: plate,
+                tools: letter,
+                result: on(false),
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    let blue = RegionFill::colour([0, 0, 200]);
+    s.apply(&Command::SetRegionFill {
+        regions: result_keys(&s, id),
+        fill: Some(blue.clone()),
+    })
+    .unwrap();
+    assert_eq!(result_keys(&s, id).len(), 1);
+    let fills_before = s.document().region_fills().clone();
+    text.cut_out = true;
+    s.apply(&Command::ModifyEntity {
+        id: tid,
+        geom: Geom::Text {
+            anchor,
+            dir,
+            text: Box::new(text),
+        },
+    })
+    .unwrap();
+    let pieces: Vec<usize> = s
+        .regions()
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.key.bounds == [id.get()])
+        .map(|(i, _)| i)
+        .collect();
+    assert!(pieces.len() > 1, "Cut out splits the result");
+    for i in pieces {
+        assert_eq!(s.region_fills()[i], Some(blue.clone()), "piece {i}");
+    }
+    // One undo step takes the text and the fills back together.
+    s.undo().unwrap();
+    assert_eq!(s.document().region_fills(), &fills_before);
+}
