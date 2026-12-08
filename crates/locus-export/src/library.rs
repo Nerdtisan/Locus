@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The portable user library (#571, ADR 0020): one `.locuslib` file with
+//! everything the user makes outside a document — gradient presets,
+//! brushes, machine profiles and toolbar pins — so it can be backed up,
+//! moved to another computer or shared.
+//!
+//! ```json
+//! { "locuslib": 1, "kinds": { "brushes": [ … ], "gradients": [ … ], … } }
+//! ```
+//!
+//! Every kind is a list of items, each with a key that survives a rename
+//! (a brush's or gradient's `uid`, a machine profile's `id`, a toolbar
+//! group's name). A new kind is a new list, not a new version: a kind this
+//! build doesn't know is kept exactly as it was, so an older Locus sharing
+//! the file never loses a newer one's work. `locuslib` goes up only when an
+//! existing list changes meaning; a newer file is refused with the reason.
+//!
+//! The library type holds only these kinds, so nothing else in the app's
+//! settings (the MCP token, plugin grants, recent files, window layout) can
+//! end up in a file (ADR 0020 §2).
+//!
+//! A file is untrusted input: its size is checked before parsing and its
+//! counts before use, and every item is checked on its own. A bad item is
+//! skipped and counted; it never fails the rest. Nothing panics, and
+//! nothing from a file is logged. No I/O here: the app reads and writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use locus_doc::gradient::Gradient;
+use locus_stroke::Brush;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::profile::MachineProfile;
+
+/// The newest file version read and the one written.
+pub const LIBRARY_VERSION: u32 = 1;
+/// Largest library file read.
+pub const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
+/// Most gradient presets.
+pub const MAX_GRADIENTS: usize = 256;
+/// Most machine profiles.
+pub const MAX_MACHINES: usize = 64;
+/// Most toolbar groups, pins in one, and characters in a pin's id.
+pub const MAX_TOOLBAR_GROUPS: usize = 64;
+pub const MAX_PINS: usize = 64;
+pub const MAX_PIN_ID: usize = 128;
+/// Longest name of a gradient preset or toolbar group, in characters.
+pub const MAX_NAME: usize = 80;
+/// What a kept-both item of this computer's is called after (§5).
+pub const THIS_COMPUTER: &str = " (this computer)";
+
+/// A saved gradient (#436, #580).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibGradient {
+    pub uid: u64,
+    pub name: String,
+    /// Picking it sets the gradient's type too, not only its colours.
+    #[serde(default)]
+    pub with_type: bool,
+    pub gradient: Gradient,
+}
+
+/// One ribbon group's pinned actions (#299), in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolbarGroup {
+    pub group: String,
+    pub pins: Vec<String>,
+}
+
+/// Everything in a library. Kinds this build doesn't know are kept in
+/// `other`, as they were read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Library {
+    pub gradients: Vec<LibGradient>,
+    pub brushes: Vec<Brush>,
+    pub machines: Vec<MachineProfile>,
+    pub toolbar: Vec<ToolbarGroup>,
+    pub other: BTreeMap<String, Value>,
+}
+
+/// Why a library file was refused as a whole. Never names the file or
+/// anything in it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LibraryError {
+    #[error("the library file is too large")]
+    TooLarge,
+    #[error("this is not a Locus library file")]
+    NotALibrary,
+    #[error("the library file was made by a newer version of Locus")]
+    TooNew,
+}
+
+/// What was left out of a file that was read: per kind, how many items
+/// weren't valid, repeated another's key or were past the limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Skipped(pub BTreeMap<&'static str, usize>);
+
+impl Skipped {
+    /// Nothing was left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// One sentence per kind: "2 brushes were not valid and were left out."
+    #[must_use]
+    pub fn sentences(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(kind, n)| {
+                let (one, many) = noun(kind);
+                if *n == 1 {
+                    format!("1 {one} was not valid and was left out.")
+                } else {
+                    format!("{n} {many} were not valid and were left out.")
+                }
+            })
+            .collect()
+    }
+}
+
+fn noun(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        Kind::GRADIENTS => ("gradient", "gradients"),
+        Kind::BRUSHES => ("brush", "brushes"),
+        Kind::MACHINES => ("machine profile", "machine profiles"),
+        _ => ("toolbar group", "toolbar groups"),
+    }
+}
+
+/// The kinds' names in the file.
+struct Kind;
+impl Kind {
+    const GRADIENTS: &'static str = "gradients";
+    const BRUSHES: &'static str = "brushes";
+    const MACHINES: &'static str = "machines";
+    const TOOLBAR: &'static str = "toolbar";
+}
+
+/// A name a person typed: not blank, bounded, no control characters.
+fn good_name(name: &str, most: usize) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= most && !name.chars().any(char::is_control)
+}
+
+/// `name` with [`THIS_COMPUTER`] after it, shortened to stay within `most`.
+fn this_computer(name: &str, most: usize) -> String {
+    let room = most.saturating_sub(THIS_COMPUTER.chars().count());
+    let base: String = name.chars().take(room).collect();
+    format!("{}{THIS_COMPUTER}", base.trim_end())
+}
+
+/// One kind of library item.
+trait Item: Clone + PartialEq + Serialize + DeserializeOwned {
+    const KIND: &'static str;
+    const MAX: usize;
+    /// What identifies it across renames and computers.
+    fn key(&self) -> String;
+    /// Is it valid (it came from an untrusted file)?
+    fn check(&self) -> bool;
+    /// A copy kept beside another's change to the same item (§5), with a
+    /// key none of `taken` has; `None` when the kind keeps one only (a
+    /// toolbar group: this computer's wins).
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self>;
+}
+
+/// The smallest `u64` key above every number in `taken` and `floor`.
+fn next_uid(taken: &BTreeSet<String>, floor: u64) -> u64 {
+    taken
+        .iter()
+        .filter_map(|k| k.parse::<u64>().ok())
+        .filter(|u| *u < u64::MAX / 2)
+        .max()
+        .map_or(floor, |m| m.saturating_add(1).max(floor))
+}
+
+impl Item for LibGradient {
+    const KIND: &'static str = Kind::GRADIENTS;
+    const MAX: usize = MAX_GRADIENTS;
+    fn key(&self) -> String {
+        self.uid.to_string()
+    }
+    fn check(&self) -> bool {
+        self.uid != 0 && good_name(&self.name, MAX_NAME) && self.gradient.validate().is_ok()
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        Some(Self {
+            uid: next_uid(taken, 1),
+            name: this_computer(&self.name, MAX_NAME),
+            ..self.clone()
+        })
+    }
+}
+
+/// Bundled brushes' uids are below this (`brushes::starters`).
+const FIRST_USER_BRUSH: u64 = 1000;
+
+impl Item for Brush {
+    const KIND: &'static str = Kind::BRUSHES;
+    const MAX: usize = crate::brushes::MAX_LIBRARY_BRUSHES;
+    fn key(&self) -> String {
+        self.uid.to_string()
+    }
+    fn check(&self) -> bool {
+        self.uid >= FIRST_USER_BRUSH
+            && good_name(&self.name, locus_stroke::MAX_BRUSH_NAME)
+            && self.validate().is_ok()
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        Some(Self {
+            uid: next_uid(taken, FIRST_USER_BRUSH),
+            name: this_computer(&self.name, locus_stroke::MAX_BRUSH_NAME),
+            ..self.clone()
+        })
+    }
+}
+
+impl Item for MachineProfile {
+    const KIND: &'static str = Kind::MACHINES;
+    const MAX: usize = MAX_MACHINES;
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+    fn check(&self) -> bool {
+        self.validate().is_ok()
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        // Another id: documents on the other computer keep pointing at
+        // theirs. The slug stays within the id rules.
+        let room = locus_doc::document::MAX_PROFILE_ID - "-here-99999".len();
+        let base: String = self.id.chars().take(room).collect();
+        let id = (1..100_000)
+            .map(|n| {
+                if n == 1 {
+                    format!("{base}-here")
+                } else {
+                    format!("{base}-here-{n}")
+                }
+            })
+            .find(|id| !taken.contains(id))?;
+        Some(Self {
+            id,
+            name: this_computer(&self.name, crate::profile::MAX_NAME_CHARS),
+            ..self.clone()
+        })
+    }
+}
+
+impl Item for ToolbarGroup {
+    const KIND: &'static str = Kind::TOOLBAR;
+    const MAX: usize = MAX_TOOLBAR_GROUPS;
+    fn key(&self) -> String {
+        self.group.clone()
+    }
+    fn check(&self) -> bool {
+        let id = |s: &str| {
+            !s.is_empty() && s.len() <= MAX_PIN_ID && s.bytes().all(|b| b.is_ascii_graphic())
+        };
+        id(&self.group)
+            && self.pins.len() <= MAX_PINS
+            && self.pins.iter().all(|p| id(p))
+            && self.pins.iter().collect::<BTreeSet<_>>().len() == self.pins.len()
+    }
+    fn kept_both(&self, _: &BTreeSet<String>) -> Option<Self> {
+        None
+    }
+}
+
+/// The items of one kind that are valid, in order: the first of a key wins
+/// and at most `T::MAX` are kept. The rest are counted in `skipped`.
+fn read_kind<T: Item>(value: Option<Value>, skipped: &mut Skipped) -> Vec<T> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let Value::Array(raw) = value else {
+        // Not a list at all: one bad entry.
+        *skipped.0.entry(T::KIND).or_default() += 1;
+        return Vec::new();
+    };
+    let mut out: Vec<T> = Vec::new();
+    let mut keys = BTreeSet::new();
+    let mut bad = 0;
+    for v in raw {
+        match serde_json::from_value::<T>(v) {
+            Ok(item) if out.len() < T::MAX && item.check() && keys.insert(item.key()) => {
+                out.push(item);
+            }
+            _ => bad += 1,
+        }
+    }
+    if bad > 0 {
+        *skipped.0.entry(T::KIND).or_default() += bad;
+    }
+    out
+}
+
+/// The version alone, so a newer file is told apart from a broken one.
+#[derive(Deserialize)]
+struct Header {
+    locuslib: u32,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    #[serde(default)]
+    kinds: serde_json::Map<String, Value>,
+}
+
+/// Reads a library file: the library, and what was left out of it.
+///
+/// # Errors
+/// [`LibraryError`] when the file as a whole is too large, isn't a library
+/// or is newer than this build. Bad items are skipped, not errors.
+pub fn parse(text: &str) -> Result<(Library, Skipped), LibraryError> {
+    if text.len() > MAX_LIBRARY_BYTES {
+        return Err(LibraryError::TooLarge);
+    }
+    let h: Header = serde_json::from_str(text).map_err(|_| LibraryError::NotALibrary)?;
+    match h.locuslib {
+        0 => return Err(LibraryError::NotALibrary),
+        v if v > LIBRARY_VERSION => return Err(LibraryError::TooNew),
+        _ => {}
+    }
+    let mut kinds = serde_json::from_str::<Body>(text)
+        .map_err(|_| LibraryError::NotALibrary)?
+        .kinds;
+    let mut skipped = Skipped::default();
+    let lib = Library {
+        gradients: read_kind(kinds.remove(Kind::GRADIENTS), &mut skipped),
+        brushes: read_kind(kinds.remove(Kind::BRUSHES), &mut skipped),
+        machines: read_kind(kinds.remove(Kind::MACHINES), &mut skipped),
+        toolbar: read_kind(kinds.remove(Kind::TOOLBAR), &mut skipped),
+        other: kinds.into_iter().collect(),
+    };
+    Ok((lib, skipped))
+}
+
+/// Writes a library file. Stable (SPEC §10): the same library gives the
+/// same bytes. Empty kinds are left out, so a one-kind export is the same
+/// format with one list.
+#[must_use]
+pub fn write(lib: &Library) -> String {
+    let mut kinds: BTreeMap<String, Value> = lib.other.clone();
+    let mut put = |kind: &str, v: Result<Value, serde_json::Error>, empty: bool| {
+        if let (false, Ok(v)) = (empty, v) {
+            kinds.insert(kind.to_owned(), v);
+        }
+    };
+    put(
+        Kind::GRADIENTS,
+        serde_json::to_value(&lib.gradients),
+        lib.gradients.is_empty(),
+    );
+    put(
+        Kind::BRUSHES,
+        serde_json::to_value(&lib.brushes),
+        lib.brushes.is_empty(),
+    );
+    put(
+        Kind::MACHINES,
+        serde_json::to_value(&lib.machines),
+        lib.machines.is_empty(),
+    );
+    put(
+        Kind::TOOLBAR,
+        serde_json::to_value(&lib.toolbar),
+        lib.toolbar.is_empty(),
+    );
+    let file = serde_json::json!({ "locuslib": LIBRARY_VERSION, "kinds": kinds });
+    // A `Value` of plain data always serialises.
+    serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// Merges two computers' changes to a shared library (ADR 0020 §5): `base`
+/// is what this computer last read, `ours` what it has now and `theirs`
+/// what the file holds now. Item by item, by key:
+///
+/// | ours | theirs | result |
+/// |---|---|---|
+/// | unchanged | changed, added or deleted | theirs |
+/// | changed, added or deleted | unchanged | ours |
+/// | changed | changed (differently) | both, ours renamed "… (this computer)" |
+/// | deleted | changed | theirs |
+/// | changed | deleted | ours |
+///
+/// A toolbar group changed on both keeps this computer's. A kind this
+/// build doesn't know is merged as a whole the same way. The order is
+/// theirs, then what only ours has, in ours' order. No clock is compared.
+#[must_use]
+pub fn merge(base: &Library, ours: &Library, theirs: &Library) -> Library {
+    Library {
+        gradients: merge_kind(&base.gradients, &ours.gradients, &theirs.gradients),
+        brushes: merge_kind(&base.brushes, &ours.brushes, &theirs.brushes),
+        machines: merge_kind(&base.machines, &ours.machines, &theirs.machines),
+        toolbar: merge_kind(&base.toolbar, &ours.toolbar, &theirs.toolbar),
+        other: merge_other(&base.other, &ours.other, &theirs.other),
+    }
+}
+
+fn merge_kind<T: Item>(base: &[T], ours: &[T], theirs: &[T]) -> Vec<T> {
+    // One side didn't touch the kind: the other's, as it is, in its order.
+    if ours == base {
+        return theirs.to_vec();
+    }
+    if theirs == base || theirs == ours {
+        return ours.to_vec();
+    }
+    let find = |list: &[T], k: &str| list.iter().find(|x| x.key() == k).cloned();
+    let mut out: Vec<T> = Vec::new();
+    let mut late: Vec<T> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let order = theirs.iter().chain(ours).chain(base);
+    for k in order.map(Item::key) {
+        if !seen.insert(k.clone()) {
+            continue;
+        }
+        let (b, o, t) = (find(base, &k), find(ours, &k), find(theirs, &k));
+        let pick = if o == b {
+            t
+        } else if t == b || t == o {
+            o
+        } else {
+            match (o, t) {
+                (None, t) => t,
+                (o, None) => o,
+                (Some(o), Some(t)) => {
+                    // Both changed it: theirs keeps the key, ours is kept
+                    // beside it, unless the kind keeps one only.
+                    let mut taken: BTreeSet<String> = base
+                        .iter()
+                        .chain(ours)
+                        .chain(theirs)
+                        .chain(&late)
+                        .map(Item::key)
+                        .collect();
+                    match o.kept_both(&taken) {
+                        Some(mine) => {
+                            taken.insert(mine.key());
+                            late.push(mine);
+                            Some(t)
+                        }
+                        None => Some(o),
+                    }
+                }
+            }
+        };
+        out.extend(pick);
+    }
+    out.extend(late);
+    out.truncate(T::MAX);
+    out
+}
+
+fn merge_other(
+    base: &BTreeMap<String, Value>,
+    ours: &BTreeMap<String, Value>,
+    theirs: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let keys: BTreeSet<&String> = base
+        .keys()
+        .chain(ours.keys())
+        .chain(theirs.keys())
+        .collect();
+    keys.into_iter()
+        .filter_map(|k| {
+            let (b, o, t) = (base.get(k), ours.get(k), theirs.get(k));
+            let pick = if o == b { t } else { o };
+            pick.map(|v| (k.clone(), v.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn gradient(uid: u64, name: &str, blue: u8) -> LibGradient {
+        LibGradient {
+            uid,
+            name: name.to_owned(),
+            with_type: false,
+            gradient: Gradient::linear_from([0, 0, blue]),
+        }
+    }
+
+    fn brush(uid: u64, name: &str) -> Brush {
+        Brush {
+            uid,
+            name: name.to_owned(),
+            ..crate::brushes::starters()[0].clone()
+        }
+    }
+
+    fn machine(id: &str, name: &str) -> MachineProfile {
+        MachineProfile {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            ..crate::profile::presets()[0].clone()
+        }
+    }
+
+    fn sample() -> Library {
+        Library {
+            gradients: vec![gradient(1, "Sunset", 0), gradient(2, "Sea", 200)],
+            brushes: vec![brush(1000, "Mine")],
+            machines: vec![machine("my-laser", "My laser")],
+            toolbar: vec![ToolbarGroup {
+                group: "create".into(),
+                pins: vec!["sketch.line".into(), "sketch.circle".into()],
+            }],
+            other: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_library_round_trips_and_writes_the_same_bytes() {
+        let lib = sample();
+        let text = write(&lib);
+        assert!(text.contains("\"locuslib\": 1"));
+        let (back, skipped) = parse(&text).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(back, lib);
+        assert_eq!(write(&back), text);
+    }
+
+    #[test]
+    fn one_kind_exports_as_a_library_with_one_list() {
+        let lib = Library {
+            brushes: sample().brushes,
+            ..Library::default()
+        };
+        let text = write(&lib);
+        assert!(!text.contains("gradients") && !text.contains("machines"));
+        assert_eq!(parse(&text).unwrap().0, lib);
+    }
+
+    #[test]
+    fn a_kind_this_build_doesnt_know_is_kept_as_it_was() {
+        let mut v: Value = serde_json::from_str(&write(&sample())).unwrap();
+        v["kinds"]["swatches"] = serde_json::json!([{ "uid": 7, "rgb": [1, 2, 3] }]);
+        let (lib, skipped) = parse(&v.to_string()).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(
+            lib.other["swatches"],
+            serde_json::json!([{ "uid": 7, "rgb": [1, 2, 3] }])
+        );
+        // Written again, it is still there.
+        assert!(write(&lib).contains("swatches"));
+    }
+
+    #[test]
+    fn a_whole_file_is_refused_only_when_it_isnt_a_library_or_is_newer() {
+        use LibraryError as E;
+        let cases: Vec<(String, E)> = vec![
+            (String::new(), E::NotALibrary),
+            ("null".into(), E::NotALibrary),
+            ("{}".into(), E::NotALibrary),
+            ("[".repeat(100_000), E::NotALibrary),
+            ("{\"locuslib\": 0}".into(), E::NotALibrary),
+            ("{\"locuslib\": -1}".into(), E::NotALibrary),
+            ("{\"locuslib\": 2, \"kinds\": {}}".into(), E::TooNew),
+            ("{\"locuslib\": 1, \"kinds\": 5}".into(), E::NotALibrary),
+            (" ".repeat(MAX_LIBRARY_BYTES + 1), E::TooLarge),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse(&text).unwrap_err(), want);
+        }
+        // An empty library is a library.
+        assert_eq!(parse("{\"locuslib\": 1}").unwrap().0, Library::default());
+    }
+
+    #[test]
+    fn bad_items_are_skipped_and_counted_never_failing_the_rest() {
+        let mut v: Value = serde_json::from_str(&write(&sample())).unwrap();
+        let k = &mut v["kinds"];
+        // Two bad gradients: a blank name, too few stops.
+        let mut blank = serde_json::to_value(gradient(3, "x", 0)).unwrap();
+        blank["name"] = "  ".into();
+        let mut stops = serde_json::to_value(gradient(4, "y", 0)).unwrap();
+        stops["gradient"]["stops"] = serde_json::json!([]);
+        k["gradients"]
+            .as_array_mut()
+            .unwrap()
+            .extend([blank, stops]);
+        // A bundled brush's uid, a repeated one, and something else.
+        k["brushes"].as_array_mut().unwrap().extend([
+            serde_json::to_value(brush(5, "Bundled")).unwrap(),
+            serde_json::to_value(brush(1000, "Again")).unwrap(),
+            serde_json::json!("not a brush"),
+        ]);
+        // A machine with a bad id; a toolbar kind that isn't a list.
+        k["machines"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(machine("Bad Id", "x")).unwrap());
+        k["toolbar"] = serde_json::json!({ "create": [] });
+        let (lib, skipped) = parse(&v.to_string()).unwrap();
+        assert_eq!(lib.gradients, sample().gradients);
+        assert_eq!(lib.brushes, sample().brushes);
+        assert_eq!(lib.machines, sample().machines);
+        assert!(lib.toolbar.is_empty());
+        assert_eq!(
+            skipped.0,
+            BTreeMap::from([
+                ("brushes", 3),
+                ("gradients", 2),
+                ("machines", 1),
+                ("toolbar", 1),
+            ])
+        );
+        assert_eq!(
+            skipped.sentences()[0],
+            "3 brushes were not valid and were left out."
+        );
+    }
+
+    #[test]
+    fn counts_past_the_limit_are_left_out() {
+        let lib = Library {
+            gradients: (1..=MAX_GRADIENTS as u64 + 3)
+                .map(|u| gradient(u, "g", 0))
+                .collect(),
+            ..Library::default()
+        };
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert_eq!(back.gradients.len(), MAX_GRADIENTS);
+        assert_eq!(skipped.0["gradients"], 3);
+    }
+
+    #[test]
+    fn names_with_control_characters_are_not_valid() {
+        assert!(!gradient(1, "a\u{7}b", 0).check());
+        assert!(!gradient(1, &"n".repeat(MAX_NAME + 1), 0).check());
+        assert!(gradient(1, &"n".repeat(MAX_NAME), 0).check());
+    }
+
+    // --- Merging (§5) --------------------------------------------------------
+
+    #[test]
+    fn a_change_on_one_side_wins_over_no_change() {
+        let base = sample();
+        let mut ours = base.clone();
+        ours.gradients[0].name = "Dusk".into();
+        let mut theirs = base.clone();
+        theirs.brushes.push(brush(1001, "Theirs"));
+        theirs.machines.clear();
+        let m = merge(&base, &ours, &theirs);
+        assert_eq!(m.gradients[0].name, "Dusk");
+        assert_eq!(m.brushes.len(), 2);
+        assert!(m.machines.is_empty(), "deleted there, unchanged here");
+    }
+
+    #[test]
+    fn both_changing_one_item_keeps_both() {
+        let base = sample();
+        let mut ours = base.clone();
+        ours.gradients[0] = gradient(1, "Sunset", 50);
+        ours.machines[0].name = "Laser here".into();
+        let mut theirs = base.clone();
+        theirs.gradients[0] = gradient(1, "Sunset", 99);
+        theirs.machines[0].name = "Laser there".into();
+        let m = merge(&base, &ours, &theirs);
+        assert_eq!(m.gradients.len(), 3);
+        assert_eq!(m.gradients[0], theirs.gradients[0]);
+        let mine = m.gradients.last().unwrap();
+        assert_eq!(mine.name, "Sunset (this computer)");
+        assert_eq!(mine.gradient, ours.gradients[0].gradient);
+        assert_eq!(mine.uid, 3);
+        // A machine keeps theirs' id; ours gets another.
+        assert_eq!(m.machines[0].id, "my-laser");
+        assert_eq!(m.machines[1].id, "my-laser-here");
+        assert_eq!(m.machines[1].name, "Laser here (this computer)");
+        assert!(m.machines[1].validate().is_ok());
+    }
+
+    #[test]
+    fn deleted_here_but_changed_there_is_kept() {
+        let base = sample();
+        let mut ours = base.clone();
+        ours.brushes.clear();
+        let mut theirs = base.clone();
+        theirs.brushes[0].name = "Renamed".into();
+        assert_eq!(merge(&base, &ours, &theirs).brushes, theirs.brushes);
+        // And the other way round.
+        assert_eq!(merge(&base, &theirs, &ours).brushes, theirs.brushes);
+    }
+
+    #[test]
+    fn a_toolbar_group_changed_on_both_keeps_this_computers() {
+        let base = sample();
+        let mut ours = base.clone();
+        ours.toolbar[0].pins.pop();
+        let mut theirs = base.clone();
+        theirs.toolbar[0].pins.push("sketch.arc".into());
+        assert_eq!(merge(&base, &ours, &theirs).toolbar, ours.toolbar);
+    }
+
+    #[test]
+    fn unknown_kinds_merge_as_a_whole() {
+        let base = sample();
+        let mut theirs = base.clone();
+        theirs
+            .other
+            .insert("swatches".into(), serde_json::json!([1]));
+        assert_eq!(
+            merge(&base, &base, &theirs).other["swatches"],
+            serde_json::json!([1])
+        );
+    }
+
+    /// Read and write times at the limits (ADR 0020 "Measurements"): run
+    /// with `cargo test --release -p locus-export library_at_the_limits --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn library_at_the_limits() {
+        let big = crate::brushes::starters()
+            .into_iter()
+            .max_by_key(|b| serde_json::to_string(b).unwrap().len())
+            .unwrap();
+        let lib = Library {
+            gradients: (1..=MAX_GRADIENTS as u64)
+                .map(|u| gradient(u, "g", 0))
+                .collect(),
+            brushes: (0..crate::brushes::MAX_LIBRARY_BRUSHES as u64)
+                .map(|u| Brush {
+                    uid: 1000 + u,
+                    ..big.clone()
+                })
+                .collect(),
+            machines: (0..MAX_MACHINES)
+                .map(|i| machine(&format!("m{i}"), "m"))
+                .collect(),
+            toolbar: Vec::new(),
+            other: BTreeMap::new(),
+        };
+        let t = std::time::Instant::now();
+        let text = write(&lib);
+        let w = t.elapsed();
+        let t = std::time::Instant::now();
+        let (back, _) = parse(&text).unwrap();
+        let r = t.elapsed();
+        assert_eq!(back, lib);
+        println!(
+            "library at the limits: {} bytes, write {w:?}, read {r:?}",
+            text.len()
+        );
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A library of up to 6 gradients drawn from 8 uids and 3 colours.
+        fn lib() -> impl Strategy<Value = Library> {
+            proptest::collection::btree_map(1u64..9, 0u8..3, 0..6).prop_map(|m| Library {
+                gradients: m
+                    .into_iter()
+                    .map(|(u, c)| gradient(u, "g", c * 100))
+                    .collect(),
+                ..Library::default()
+            })
+        }
+
+        proptest! {
+            /// No change on one side gives the other; the same change on
+            /// both gives that change.
+            #[test]
+            fn merging_with_no_change_takes_the_other(b in lib(), x in lib()) {
+                prop_assert_eq!(merge(&b, &b, &x), x.clone());
+                prop_assert_eq!(merge(&b, &x, &b), x.clone());
+                prop_assert_eq!(merge(&b, &x, &x), x);
+            }
+
+            /// No change is lost: every gradient either side changed or added
+            /// is in the result (under its own uid or kept beside). One a side
+            /// left as it was may give way to the other side's change.
+            #[test]
+            fn nothing_changed_is_lost(b in lib(), o in lib(), t in lib()) {
+                let m = merge(&b, &o, &t);
+                let has = |g: &LibGradient| m.gradients.iter().any(|x| x.gradient == g.gradient);
+                for side in [&o, &t] {
+                    for g in &side.gradients {
+                        let was = b.gradients.iter().find(|x| x.uid == g.uid);
+                        if was == Some(g) {
+                            continue;
+                        }
+                        prop_assert!(has(g), "lost {:?}", g);
+                    }
+                }
+                // Keys stay unique.
+                let uids: BTreeSet<u64> = m.gradients.iter().map(|g| g.uid).collect();
+                prop_assert_eq!(uids.len(), m.gradients.len());
+            }
+
+            /// Any text is read or refused, never panicked on.
+            #[test]
+            fn any_text_is_read_or_refused(s in ".{0,200}") {
+                let _ = parse(&s);
+                let _ = parse(&format!("{{\"locuslib\":1,\"kinds\":{{\"brushes\":[{s}]}}}}"));
+            }
+        }
+    }
+}

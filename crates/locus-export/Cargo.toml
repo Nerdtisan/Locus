@@ -23,3 +23,6 @@ thiserror.workspace = true
 # PNG export (#332): pure-Rust rasteriser and encoder, BSD-3-Clause / MIT.
 # No `simd`, so the crate still builds for wasm32 (SPEC §3).
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
+
+[dev-dependencies]
+proptest = "1"
