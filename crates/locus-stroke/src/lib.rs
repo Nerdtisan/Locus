@@ -29,6 +29,7 @@ mod brushed;
 mod chain;
 mod dash;
 mod fill;
+mod jitter;
 mod measure;
 mod multi;
 mod nib;
@@ -47,6 +48,10 @@ pub use brush::{
 pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
 pub use dash::{CORNER_TURN, Dash, DashAlign, MAX_DASH_LEN, MAX_DASH_PAIRS, dashes, sub_chain};
+pub use jitter::{
+    ColourJitter, DEFAULT_MAX_COLOURS, JitterEach, ListColour, ListOrder, MAX_COLOURS_LIMIT,
+    MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT,
+};
 pub use measure::PathMap;
 pub use multi::{LayerStroke, MAX_STROKE_LAYERS, StrokeLayer, layer_strokes, offset_chain};
 pub use profile::{
@@ -619,7 +624,7 @@ pub fn mesh_all(
 pub type ColourMesh = (Option<[u8; 3]>, Vec<[Vec2; 3]>);
 
 /// [`mesh_all`] split by the colour each part paints, in
-/// [`LineStyle::artwork_colours`] order, `None` being the stroke's own
+/// [`LineStyle::art_colours_along`] order, `None` being the stroke's own
 /// (#622). An artwork brush's copies are placed and mapped once, then each
 /// shape goes to its colour; any other style is one part of `None`.
 ///
@@ -632,7 +637,7 @@ pub fn mesh_by_colour(
     tol: f64,
     limits: &Limits,
 ) -> Result<Vec<ColourMesh>, StrokeError> {
-    let colours = style.artwork_colours();
+    let colours = style.art_colours_along(chains, limits);
     // Extra strokes are drawn per colour as before: each is a stroke of
     // its own with the artwork on the object's.
     if colours.is_empty() || !style.extra.is_empty() {
@@ -654,12 +659,11 @@ pub fn mesh_by_colour(
         return Ok(out);
     }
     let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
-    let tinted = style.artwork().is_some_and(|(_, b)| b.kind.tinted());
     let mut groups: Vec<ColourMesh> = colours.into_iter().map(|c| (c, Vec::new())).collect();
     for c in chains {
         check(c, width, style, limits)?;
         if let Some(r) = brushed::with(c, style, limits, |rail, p| {
-            art::mesh_grouped(rail, p, tol, limits, tinted, &mut groups)
+            art::mesh_grouped(rail, p, tol, limits, &mut groups)
         }) {
             r?;
         }

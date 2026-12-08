@@ -4637,6 +4637,8 @@ mod tests {
                     rotation: span(-0.5, 0.5),
                     along: true,
                     colour: locus_stroke::ArtColour::Keep,
+                    jitter: locus_stroke::ColourJitter::Off,
+                    max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
                 },
             },
             apply: Vec::new(),

@@ -162,6 +162,8 @@ pub fn starters() -> Vec<Brush> {
                 rotation: span(rotation.min.to_radians(), rotation.max.to_radians()),
                 along,
                 colour: ArtColour::Keep,
+                jitter: locus_stroke::ColourJitter::Off,
+                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
             },
         }
     };

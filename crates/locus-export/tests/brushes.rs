@@ -185,6 +185,8 @@ fn a_scatter_repeats_its_artwork_in_every_format() {
                 rotation: Span::fixed(0.0),
                 along: true,
                 colour: ArtColour::Keep,
+                jitter: locus_stroke::ColourJitter::Off,
+                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
             },
             ..brush()
         },

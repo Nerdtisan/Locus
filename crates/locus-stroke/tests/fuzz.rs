@@ -543,6 +543,8 @@ fn scatter_kind() -> impl Strategy<Value = BrushKind> {
                 rotation,
                 along,
                 colour: ArtColour::Keep,
+                jitter: locus_stroke::ColourJitter::Off,
+                max_colours: locus_stroke::DEFAULT_MAX_COLOURS,
             },
         )
 }

@@ -121,9 +121,14 @@ pub(crate) fn plan(
         // One output group per stroke (#429): the object's own, then each
         // extra stroke in its own colour and pen.
         let mut per_stroke: Vec<StrokeOut> = Vec::new();
+        // Jittered copies start from the stroke colour (#622).
+        let rgb = match style.stroke {
+            crate::style::Stroke::Colour(c) => c,
+            crate::style::Stroke::ByLayer => doc.layer(layer).map_or([0; 3], |l| l.colour),
+        };
+        let line = style.line.with_stroke_colour(rgb);
         for chain in paths {
-            let strokes =
-                coloured_strokes(&chain, style.width, &style.line, &limits).map_err(err)?;
+            let strokes = coloured_strokes(&chain, style.width, &line, &limits).map_err(err)?;
             for ls in strokes {
                 let mut out = Vec::new();
                 for c in &ls.chains {
@@ -201,7 +206,8 @@ pub(crate) fn plan(
 }
 
 /// `chain`'s strokes as [`layer_strokes`] gives them, an artwork brush
-/// (#431) split into one stroke per colour it paints.
+/// (#431) split into one stroke per colour it paints, each copy's own with
+/// colour jitter (#622).
 pub(crate) fn coloured_strokes(
     chain: &Chain,
     width: f64,
@@ -209,7 +215,7 @@ pub(crate) fn coloured_strokes(
     limits: &Limits,
 ) -> Result<Vec<locus_stroke::LayerStroke>, locus_stroke::StrokeError> {
     let mut strokes = layer_strokes(chain, width, line, limits)?;
-    let colours = line.artwork_colours();
+    let colours = line.art_colours_along(std::slice::from_ref(chain), limits);
     if colours.iter().any(Option::is_some) && !strokes.is_empty() {
         let n = colours.len();
         let own = strokes.remove(0);
