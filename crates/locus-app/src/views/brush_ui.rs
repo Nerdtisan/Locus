@@ -76,6 +76,27 @@ fn typed(
     }
 }
 
+/// A whole number from `1` to `max`, shown without decimals, committed as
+/// [`typed`] commits.
+fn typed_count(ui: &mut Ui, salt: &str, v: &mut u32, max: u32, tip: &str) -> bool {
+    let (r, edit) = crate::theme::number(ui, salt, f64::from(*v), true, |f| {
+        f.speed(0.1)
+            .range(1.0..=f64::from(max))
+            .fixed_decimals(0)
+    });
+    r.on_hover_text(tip);
+    match edit {
+        Some(crate::theme::Edit::Done(x)) => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = x.round().clamp(1.0, f64::from(max)) as u32;
+            let changed = n != *v;
+            *v = n;
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// The nib, drawn at its angle in a small box.
 pub(crate) fn preview(ui: &mut Ui, angle: f64, roundness: f64) {
     let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
@@ -257,6 +278,18 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
 
 /// A scatter brush's colour jitter (#622): Off, Random or From a list,
 /// their settings, and Max colours while it is on. Was anything changed?
+/// Random colour jitter as first picked (#622). Some lightness too: black
+/// or grey strokes have no hue to turn, and Random should show at once.
+fn random_jitter() -> ColourJitter {
+    ColourJitter::Random {
+        hue: 30.0,
+        saturation: 0.2,
+        lightness: 0.2,
+        any: false,
+        each: JitterEach::Shift,
+    }
+}
+
 fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Mode {
@@ -293,13 +326,7 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
     if mode != was {
         *jitter = match mode {
             Mode::Off => ColourJitter::Off,
-            Mode::Random => ColourJitter::Random {
-                hue: 30.0,
-                saturation: 0.0,
-                lightness: 0.0,
-                any: false,
-                each: JitterEach::Shift,
-            },
+            Mode::Random => random_jitter(),
             Mode::List => ColourJitter::List {
                 colours: vec![
                     ListColour {
@@ -388,24 +415,13 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                             .on_hover_text("This colour")
                             .changed();
                         ui.add_enabled_ui(*order == ListOrder::Random, |ui| {
-                            let mut w = f64::from(c.weight);
-                            let tip = "How often, against the others: 2 is twice as often as 1";
-                            let max = f64::from(MAX_LIST_WEIGHT);
-                            if typed(
+                            changed |= typed_count(
                                 ui,
                                 &format!("jitter-weight-{i}"),
-                                &mut w,
-                                0.1,
-                                1.0..=max,
-                                "",
-                                tip,
-                            ) {
-                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                                {
-                                    c.weight = w.round().clamp(1.0, max) as u32;
-                                }
-                                changed = true;
-                            }
+                                &mut c.weight,
+                                MAX_LIST_WEIGHT,
+                                "How often, against the others: 2 is twice as often as 1",
+                            );
                         });
                         if many
                             && ui
@@ -458,16 +474,8 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
     }
     ui.weak("Max colours");
     ui.vertical(|ui| {
-        let mut m = f64::from(*max_colours);
         let tip = "The most different colours on one path; past it, a copy takes the nearest colour already used";
-        let hi = f64::from(MAX_COLOURS_LIMIT);
-        if typed(ui, "jitter-max", &mut m, 0.5, 1.0..=hi, "", tip) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                *max_colours = m.round().clamp(1.0, hi) as u32;
-            }
-            changed = true;
-        }
+        changed |= typed_count(ui, "jitter-max", max_colours, MAX_COLOURS_LIMIT, tip);
         ui.weak("Higher values may slow drawing and make exports larger.");
     });
     ui.end_row();
@@ -840,10 +848,11 @@ pub(crate) fn picture(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
 }
 
 /// The colour a picture's stroke-coloured artwork jitters from (#622): the
-/// theme's selection colour, which has a hue to move, where the text
-/// colour has none.
+/// theme's accent, which has a hue to move where the text colour has none.
+/// The full accent, not the soft selection fill, so the copies read
+/// clearly on the picture's background.
 fn picture_base(ui: &Ui) -> [u8; 3] {
-    let c = ui.visuals().selection.bg_fill;
+    let c = ui.visuals().hyperlink_color;
     [c.r(), c.g(), c.b()]
 }
 
@@ -1454,5 +1463,54 @@ mod tests {
                 colour: locus_stroke::ArtColour::Keep,
             },
         }
+    }
+
+    /// #622 A5: Random, as first picked, changes black copies at once (the
+    /// owner's strokes are often black, which has no hue to turn).
+    #[test]
+    fn random_as_picked_shows_on_black() {
+        let mut dots = locus_export::brushes::starters()
+            .into_iter()
+            .find(|b| b.name == "Dots")
+            .unwrap();
+        let BrushKind::Scatter { jitter, .. } = &mut dots.kind else {
+            panic!("Dots is a scatter brush");
+        };
+        *jitter = random_jitter();
+        let mut u = BrushUse::new(1);
+        u.resolved = Some(std::sync::Arc::new(dots));
+        let line = locus_stroke::LineStyle {
+            brush: Some(u),
+            ..locus_stroke::LineStyle::default()
+        }
+        .with_stroke_colour([0, 0, 0]);
+        let path = locus_stroke::Chain {
+            segs: vec![locus_region::Seg::Line {
+                a: locus_geom::Vec2::ZERO,
+                b: locus_geom::Vec2::new(100.0, 0.0),
+            }],
+            closed: false,
+        };
+        let used = line.art_colours_along(&[path], &locus_stroke::Limits::default());
+        assert!(used.len() > 3, "{used:?}");
+    }
+
+    /// #622 A5: counts read as whole numbers ("64", not "64.0").
+    #[test]
+    fn counts_show_no_decimals() {
+        let ctx = egui::Context::default();
+        let mut n = 64;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            typed_count(ui, "n", &mut n, 1024, "");
+        });
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "64"), "{texts:?}");
     }
 }

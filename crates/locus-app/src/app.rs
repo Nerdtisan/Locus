@@ -1643,6 +1643,57 @@ mod clicks {
         assert!(result(&rig).is_some_and(|r| r.keep_sources));
     }
 
+    /// The A5 note (#622): with a brushed line selected and the Brushes
+    /// pane open, the Inspector's brush rows still answer a scroll and a
+    /// click (Size: Random).
+    #[test]
+    fn the_brush_rows_answer_with_brushes_open() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Line);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        let dots = locus_export::brushes::starters()
+            .into_iter()
+            .find(|b| b.name == "Dots")
+            .unwrap();
+        rig.app.state.apply_library_brush(&dots);
+        rig.app.toggle_tab(crate::layout::Tab::Brushes);
+        for _ in 0..6 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        for _ in 0..3 {
+            rig.frame(vec![
+                Event::PointerMoved(pos2(1300.0, 400.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -150.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..3 {
+            rig.frame(vec![Event::PointerMoved(pos2(1300.0, 400.0))]);
+        }
+        let before = format!("{:?}", rig.app.state.document());
+        let random = rig.find(egui::WidgetType::Button, "Random");
+        let at = random
+            .iter()
+            .filter(|r| r.is_positive())
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+            .unwrap()
+            .center();
+        rig.click(at);
+        assert_ne!(before, format!("{:?}", rig.app.state.document()), "Size Random");
+    }
+
     /// The 599 note's first step: a rectangle's region, selected, then Fill.
     #[test]
     fn ticking_fill_fills_the_region() {
