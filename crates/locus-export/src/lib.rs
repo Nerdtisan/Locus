@@ -10,6 +10,7 @@
 // Tests may unwrap; library code may not (CLAUDE.md, Code Style).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod boolean_convert;
 pub mod brushes;
 pub mod dxf;
 pub mod exporter;

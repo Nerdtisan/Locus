@@ -693,6 +693,21 @@ impl AppState {
         self.rebuild();
     }
 
+    /// Convert boolean `id`'s result to shapes (#602, owner 2026-12-08):
+    /// one undo step, or the reason it can't be.
+    pub(crate) fn convert_to_shapes(&mut self, id: BooleanId) {
+        match locus_export::boolean_convert::convert_to_shapes(self.doc.sketcher.document(), id) {
+            Ok(cmd) => {
+                if self.apply_reporting(&cmd) {
+                    self.selection.regions.focus = None;
+                    self.selection.regions.selected.clear();
+                }
+                self.rebuild();
+            }
+            Err(why) => self.doc.notice = Some(why),
+        }
+    }
+
     /// Keep sources on or off for boolean `id` (#602).
     pub(crate) fn keep_sources(&mut self, id: BooleanId, keep: bool) {
         let Some(mut result) = self
@@ -1119,6 +1134,7 @@ impl AppState {
         let mut swapped = None;
         let mut made = None;
         let mut keep = None;
+        let mut convert = None;
         for (id, label, err, swap, shape) in rows {
             ui.horizontal(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
@@ -1155,6 +1171,15 @@ impl AppState {
                         {
                             keep = Some((id, k));
                         }
+                        if ui
+                            .small_button("Convert to shapes")
+                            .on_hover_text(
+                                "Make the result plain curves with its fill, in place of the boolean and its sources",
+                            )
+                            .clicked()
+                        {
+                            convert = Some(id);
+                        }
                     }
                 }
             });
@@ -1183,6 +1208,9 @@ impl AppState {
         }
         if let Some((id, k)) = keep {
             self.keep_sources(id, k);
+        }
+        if let Some(id) = convert {
+            self.convert_to_shapes(id);
         }
         match want {
             Some((id, true)) => {
@@ -1771,6 +1799,57 @@ mod tests {
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
+    }
+
+    /// #602 Convert to shapes from the app: the boolean goes, its result is
+    /// plain curves in its place, one undo step; a refusal is a notice.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn convert_to_shapes_from_the_browser() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(30.0, 20.0)).unwrap();
+        c.selection.regions.selected.insert(a);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        // The first rectangle's left and bottom lines only outlined the
+        // sources, so they go; its top and right also outline the second
+        // rectangle's own part, so they stay, as the second does.
+        let first: Vec<_> = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, locus_doc::Geom::Line { .. }))
+            .map(|(id, _)| id)
+            .take(4)
+            .collect();
+        c.convert_to_shapes(id);
+        assert!(c.document().booleans().is_empty(), "{:?}", c.doc.notice);
+        assert_eq!(c.undo_label(), Some("Convert to shapes"));
+        let gone = first
+            .iter()
+            .filter(|e| c.document().entity(**e).is_none())
+            .count();
+        assert_eq!(gone, 2);
+        assert!(c.region_at(Vec2::new(5.0, 5.0)).is_some());
+        c.undo();
+        assert_eq!(c.document().booleans().len(), 1);
+        // A boolean without a result says why.
+        c.apply_reporting(&Command::SetBooleanResult { id, result: None });
+        c.convert_to_shapes(id);
+        assert_eq!(c.doc.notice.as_deref(), Some("Make it a shape first"));
     }
 
     /// #602 set-up flow: the panel says what to click, Apply waits with the
