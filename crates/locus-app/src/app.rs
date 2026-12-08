@@ -1691,7 +1691,11 @@ mod clicks {
             .unwrap()
             .center();
         rig.click(at);
-        assert_ne!(before, format!("{:?}", rig.app.state.document()), "Size Random");
+        assert_ne!(
+            before,
+            format!("{:?}", rig.app.state.document()),
+            "Size Random"
+        );
     }
 
     /// The 599 note's first step: a rectangle's region, selected, then Fill.

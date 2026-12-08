@@ -80,9 +80,7 @@ fn typed(
 /// [`typed`] commits.
 fn typed_count(ui: &mut Ui, salt: &str, v: &mut u32, max: u32, tip: &str) -> bool {
     let (r, edit) = crate::theme::number(ui, salt, f64::from(*v), true, |f| {
-        f.speed(0.1)
-            .range(1.0..=f64::from(max))
-            .fixed_decimals(0)
+        f.speed(0.1).range(1.0..=f64::from(max)).fixed_decimals(0)
     });
     r.on_hover_text(tip);
     match edit {
