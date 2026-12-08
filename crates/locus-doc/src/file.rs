@@ -4895,7 +4895,8 @@ mod tests {
     }
 
     /// The SVG a v45 sample picture keeps (#682).
-    const PICTURE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4mm\" height=\"2mm\">
+    const PICTURE_SVG: &str =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4mm\" height=\"2mm\">
   <rect width=\"2\" height=\"2\" fill=\"#f00\"/>
 </svg>
 ";

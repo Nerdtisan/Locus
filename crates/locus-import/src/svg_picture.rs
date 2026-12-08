@@ -100,8 +100,7 @@ pub fn reference_image(bytes: &[u8], centre: Vec2) -> Result<(RefImage, Vec<Stri
 }
 
 /// The note for a picture that shows at normal quality only (#682).
-pub const NOT_SHARP: &str =
-    "This picture couldn't be kept sharp and will show at normal quality.";
+pub const NOT_SHARP: &str = "This picture couldn't be kept sharp and will show at normal quality.";
 
 /// `text` checked and parsed, with what it leaves out (see [`notes`]).
 fn parse(text: &str) -> Result<(usvg::Tree, Vec<String>), ImportError> {

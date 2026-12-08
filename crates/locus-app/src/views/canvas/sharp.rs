@@ -253,17 +253,13 @@ impl SharpCache {
                     if !have && now - since >= IDLE_SECONDS {
                         self.start(ctx, layer, p);
                     } else if !have {
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                            IDLE_SECONDS,
-                        ));
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE_SECONDS));
                     }
                 }
                 _ => {
                     s.wanted = Some((p, now));
                     if !have {
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                            IDLE_SECONDS,
-                        ));
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE_SECONDS));
                     }
                 }
             }
@@ -345,7 +341,11 @@ impl SharpCache {
     ) {
         self.clock += 1;
         let clock = self.clock;
-        let Some(s) = self.per.get_mut(&layer).filter(|s| Arc::ptr_eq(&s.svg, svg)) else {
+        let Some(s) = self
+            .per
+            .get_mut(&layer)
+            .filter(|s| Arc::ptr_eq(&s.svg, svg))
+        else {
             return;
         };
         s.tree = Some(tree);
@@ -394,7 +394,12 @@ impl SharpCache {
             let Some((layer, i)) = self
                 .per
                 .iter()
-                .flat_map(|(l, s)| s.textures.iter().enumerate().map(move |(i, t)| (*l, i, t.used)))
+                .flat_map(|(l, s)| {
+                    s.textures
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, t)| (*l, i, t.used))
+                })
                 .min_by_key(|(_, _, used)| *used)
                 .map(|(l, i, _)| (l, i))
             else {
@@ -478,7 +483,10 @@ mod tests {
                     continue;
                 };
                 assert!(p.w <= cap.side && p.h <= cap.side, "{zoom}");
-                assert!(u64::from(p.w) * u64::from(p.h) <= cap.pixels + 2 * u64::from(cap.side), "{zoom}");
+                assert!(
+                    u64::from(p.w) * u64::from(p.h) <= cap.pixels + 2 * u64::from(cap.side),
+                    "{zoom}"
+                );
                 assert!(sub_uv(&p.key, part).is_some(), "it covers the view");
             }
             let huge = (1.0e9, 1.0e9);
