@@ -779,12 +779,14 @@ impl AppState {
                 return;
             }
             let ink = Color32::from_gray(25);
-            let galley = painter.layout(
-                what,
-                egui::FontId::proportional(12.0),
-                ink,
-                (seen.width() - 12.0).max(80.0),
-            );
+            // A note stays on one line: wrapped to fit a small region it
+            // would cover it (#697). The warning wraps, to stay on screen.
+            let wrap = if note {
+                f32::INFINITY
+            } else {
+                (seen.width() - 12.0).max(80.0)
+            };
+            let galley = painter.layout(what, egui::FontId::proportional(12.0), ink, wrap);
             if note && !note_fits(Rect::from_two_pos(a, b), galley.size()) {
                 return;
             }
@@ -1792,9 +1794,35 @@ mod tests {
         c.view.display.hatch_notes = false;
         assert_eq!(notes(&c), 0, "View ▸ Hatch notes off");
         c.view.display.hatch_notes = true;
-        // Zoomed out, the region is smaller on screen than the note.
-        c.view.camera.pt_per_mm = 0.5;
-        assert_eq!(notes(&c), 0, "no room");
+        // Zoomed out, the region is smaller on screen than the note: at
+        // 1.2 pt/mm it is 120 pt wide, room for a wrapped note but not for
+        // the note on one line.
+        for pt_per_mm in [1.2, 0.5] {
+            c.view.camera.pt_per_mm = pt_per_mm;
+            assert_eq!(notes(&c), 0, "no room at {pt_per_mm}");
+        }
+        // At any zoom, a note that shows is on one line: never wrapped to
+        // squeeze into a small region and cover it.
+        let mut shown = 0;
+        for step in 10..=40 {
+            c.view.camera.pt_per_mm = f64::from(step) / 10.0;
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..egui::RawInput::default()
+            };
+            for s in ctx
+                .run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .shapes
+            {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text().contains("only in DXF and HPGL")
+                {
+                    shown += 1;
+                    assert_eq!(t.galley.rows.len(), 1, "wrapped at {step}");
+                }
+            }
+        }
+        assert!(shown > 0, "it shows once there is room");
         // The dimmed hatch itself still shows.
         assert!(
             !c.hatch_lines(std::slice::from_ref(&key))[0]
