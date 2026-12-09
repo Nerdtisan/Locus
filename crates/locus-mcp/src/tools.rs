@@ -648,6 +648,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::OutsideBed => "outside_bed",
         K::PlotFill => "plot_fill",
         K::GradientHatch => "gradient_hatch",
+        K::HiddenStroke => "hidden_stroke",
     }
 }
 
@@ -662,6 +663,7 @@ fn report_json(p: &locus_export::Prepared) -> Value {
                 "severity": match i.severity {
                     locus_export::Severity::Error => "error",
                     locus_export::Severity::Warning => "warning",
+                    locus_export::Severity::Info => "info",
                 },
                 "kind": issue_kind(i.kind),
                 "layer": i.layer,

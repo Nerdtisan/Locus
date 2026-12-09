@@ -84,6 +84,18 @@ pub struct Style {
     /// that never styled a line are unchanged.
     #[serde(default, skip_serializing_if = "LineStyle::is_default")]
     pub line: LineStyle,
+    /// The outline is hidden (#698, format v46): the curves still bound
+    /// their regions, so the fill shows and exports, and they still take
+    /// constraints and snap, but no stroke is drawn, written or sent to the
+    /// machine. The colour, width and line style are kept for when it is
+    /// shown again. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stroke_off: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// How a machine layer (Cut, Score, Engrave, Drag knife) treats its
@@ -138,6 +150,7 @@ impl Default for Style {
             fill: Fill::None,
             opacity: 1.0,
             line: LineStyle::default(),
+            stroke_off: false,
         }
     }
 }
@@ -225,6 +238,9 @@ impl Style {
         if let Some(b) = &patch.brush {
             self.line.brush.clone_from(b);
         }
+        if let Some(on) = patch.stroke_on {
+            self.stroke_off = !on;
+        }
         self
     }
 }
@@ -257,6 +273,8 @@ pub struct StylePatch {
     pub profile: Option<Option<locus_stroke::WidthProfile>>,
     /// Brush (#430): `Some(None)` goes back to the plain stroke.
     pub brush: Option<Option<locus_stroke::BrushUse>>,
+    /// Show or hide the outline (#698), keeping everything else.
+    pub stroke_on: Option<bool>,
 }
 
 impl StylePatch {
@@ -277,6 +295,7 @@ impl StylePatch {
             extra: Some(style.line.extra.clone()),
             profile: Some(style.line.profile.clone()),
             brush: Some(style.line.brush.clone()),
+            stroke_on: Some(!style.stroke_off),
         }
     }
 
@@ -392,5 +411,27 @@ mod tests {
             red.patched(&StylePatch::all(Style::default())),
             Style::default()
         );
+    }
+
+    /// #698: hiding the outline keeps its colour, width and line style, so
+    /// showing it again brings it back as it was.
+    #[test]
+    fn hiding_the_outline_keeps_its_style() {
+        let red = Style {
+            stroke: Stroke::Colour([200, 0, 0]),
+            width: 1.5,
+            ..Style::default()
+        };
+        let hide = |on| StylePatch {
+            stroke_on: Some(on),
+            ..StylePatch::default()
+        };
+        let off = red.clone().patched(&hide(false));
+        assert!(off.stroke_off);
+        assert_eq!((off.stroke, off.width), (red.stroke, red.width));
+        off.validate().unwrap();
+        assert_eq!(off.clone().patched(&hide(true)), red);
+        // The eyedropper copies it too.
+        assert_eq!(Style::default().patched(&StylePatch::all(off.clone())), off);
     }
 }

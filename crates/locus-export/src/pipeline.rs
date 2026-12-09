@@ -273,6 +273,10 @@ pub struct ExportLayer {
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
     pub opacity: f64,
+    /// Objects whose outline is hidden (#698): left out of `paths`, so no
+    /// writer draws them and no machine cuts them; their regions' fills
+    /// still go out. Kept for the validator's note.
+    pub unstroked: Vec<EntityId>,
 }
 
 impl ExportLayer {
@@ -295,6 +299,7 @@ impl ExportLayer {
             knockouts: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
+            unstroked: Vec::new(),
         }
     }
 
@@ -626,8 +631,15 @@ impl ExportModel {
         self.layers
             .iter()
             .flat_map(|l| &l.paths)
+            .chain(self.fill_paths())
             .filter_map(ExportPath::bbox)
             .reduce(Aabb::union)
+    }
+
+    /// The fills' outlines: what bounds a fill whose outline is hidden
+    /// (#698), which no layer path covers.
+    fn fill_paths(&self) -> impl Iterator<Item = &ExportPath> {
+        self.fills.iter().flat_map(|f| &f.paths)
     }
 
     /// What is drawn, ignoring the frame: each path's bounds grown by its
@@ -648,6 +660,7 @@ impl ExportModel {
                 let r = Vec2::new(1.0, 1.0) * (w / 2.0);
                 Some(Aabb::from_points(b.min - r, b.max + r))
             })
+            .chain(self.fill_paths().filter_map(ExportPath::bbox))
             .reduce(Aabb::union)
     }
 
@@ -694,6 +707,7 @@ impl ExportModel {
                 let mut out = l.clone();
                 out.paths = l.chain(segs);
                 out.degenerate.retain(|e| keep.contains(e));
+                out.unstroked.retain(|e| keep.contains(e));
                 out
             })
             .collect();
@@ -722,9 +736,11 @@ impl ExportModel {
         }
     }
 
+    /// Nothing to write: no paths, and no fills (a fill whose outline is
+    /// hidden, #698, still is something).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.layers.iter().all(|l| l.paths.is_empty())
+        self.layers.iter().all(|l| l.paths.is_empty()) && self.fills.is_empty()
     }
 
     /// This model with dashed Draw-layer paths split into one path per dash
@@ -988,6 +1004,13 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         {
             layer.styles.insert(eid, doc.drawn_style(e));
         }
+        if e.style.stroke_off && !matches!(e.geom, Geom::Point { .. }) {
+            // Its outline isn't written (#698); it still bounds its fill.
+            if let Some((layer, _)) = layers.iter_mut().find(|(l, _)| l.id == e.layer) {
+                layer.unstroked.push(eid);
+            }
+            continue;
+        }
         if matches!(e.geom, Geom::Text { .. }) {
             // Text exports as the geometry cached in the document (SPEC §9,
             // §10), so it needs no font. Each contour is already an ordered
@@ -1037,7 +1060,9 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
                     .filter(|(layer, _)| *layer == id)
                     .map(|(_, p)| p.clone()),
             );
-            (!l.paths.is_empty() || !l.degenerate.is_empty()).then_some(l)
+            // A layer of hidden outlines stays for their fills (#698).
+            (!l.paths.is_empty() || !l.degenerate.is_empty() || !l.unstroked.is_empty())
+                .then_some(l)
         })
         .collect();
     let mut too_dense = Vec::new();
