@@ -251,7 +251,7 @@ fn caps_of(device: &wgpu::Device) -> Caps {
     let limits = device.limits();
     Caps {
         max_side: limits.max_texture_dimension_2d,
-        align: u64::from(limits.min_uniform_buffer_offset_alignment).max(SHAPE_SIZE),
+        align: stride(limits.min_uniform_buffer_offset_alignment),
         max_buffer: limits.max_buffer_size,
     }
 }
@@ -531,6 +531,10 @@ struct Gpu {
     /// The picture to show this frame.
     shown: Option<usize>,
     fault: Arc<Mutex<Option<String>>>,
+    /// The driver's own words for the first error, for the check's report
+    /// (the app logs them instead).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    detail: Mutex<Option<String>>,
 }
 
 fn uniform_entry(binding: u32, dynamic: Option<u64>) -> wgpu::BindGroupLayoutEntry {
@@ -812,6 +816,7 @@ impl Gpu {
             target: None,
             shown: None,
             fault,
+            detail: Mutex::new(None),
         }
     }
 
@@ -821,6 +826,11 @@ impl Gpu {
 
     fn stop(&self, e: &wgpu::Error) {
         tracing::warn!("GPU blending stopped: {e}");
+        if let Ok(mut d) = self.detail.lock()
+            && d.is_none()
+        {
+            *d = Some(e.to_string());
+        }
         if let Ok(mut f) = self.fault.lock()
             && f.is_none()
         {
@@ -1190,6 +1200,13 @@ fn dynamic(b: &wgpu::Buffer, size: u64) -> wgpu::BindingResource<'_> {
     })
 }
 
+/// The step between records in a uniform buffer bound at a dynamic offset:
+/// a record's size rounded up to a multiple of the device's alignment, as
+/// every offset must be one (64 on NVIDIA's Vulkan driver, where 96 failed).
+fn stride(min_alignment: u32) -> u64 {
+    SHAPE_SIZE.next_multiple_of(u64::from(min_alignment.max(1)))
+}
+
 fn pad_to(record: &mut Vec<u8>, align: u64) {
     let n = usize::try_from(align).unwrap_or(256);
     let size = record.len().div_ceil(n) * n;
@@ -1204,6 +1221,17 @@ mod tests {
 
     /// Every shader parses and validates (no GPU needed): naga is what
     /// wgpu compiles them with.
+    /// #565: every dynamic offset is a multiple of the device's alignment
+    /// and holds a whole record.
+    #[test]
+    fn the_record_stride_respects_the_alignment() {
+        for (min, want) in [(256, 256), (64, 128), (32, 96), (16, 96), (1, 96), (0, 96)] {
+            let s = stride(min);
+            assert_eq!(s, want, "alignment {min}");
+            assert!(s >= SHAPE_SIZE && s.is_multiple_of(u64::from(min.max(1))));
+        }
+    }
+
     #[test]
     fn the_shaders_are_valid_wgsl() {
         use wgpu::naga;

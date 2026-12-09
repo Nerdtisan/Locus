@@ -194,6 +194,11 @@ fn adapter_report(
                 let _ = writeln!(report, "Raster couldn't draw this size");
             }
         }
+        if k == 1 {
+            far_out(
+                report, out, n, &mut gpu, device, queue, model, &frame, camera, rect, size,
+            );
+        }
         // Zooming in and out about the middle, one frame at a time, each
         // waited for: what a frame costs the GPU.
         let mut times = Vec::with_capacity(ZOOM_FRAMES);
@@ -239,7 +244,79 @@ fn adapter_report(
     if let Ok(f) = fault.lock()
         && let Some(f) = f.as_ref()
     {
-        let _ = writeln!(report, "stopped: {f}");
+        let detail = gpu.detail.lock().ok().and_then(|d| d.clone());
+        let _ = writeln!(report, "stopped: {f}: {}", detail.unwrap_or_default());
+    }
+}
+
+/// The same comparison zoomed out ten times, where strokes are thinner than
+/// a pixel: the GPU's 4× multisampling can drop them where the Raster
+/// preview keeps a faint line (ADR 0021, the sub-pixel stroke note).
+#[allow(clippy::too_many_arguments)]
+fn far_out(
+    report: &mut String,
+    out: &Path,
+    n: usize,
+    gpu: &mut Gpu,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    model: &ExportModel,
+    frame: &dyn Fn(&crate::view::View) -> Frame,
+    camera: crate::view::View,
+    rect: egui::Rect,
+    size: (u32, u32),
+) {
+    let cam = crate::view::View {
+        pt_per_mm: camera.pt_per_mm / 10.0,
+        ..camera
+    };
+    if !draw(gpu, device, queue, &frame(&cam)) {
+        return;
+    }
+    let Some(gpu_px) = gpu.read_back(device, queue) else {
+        return;
+    };
+    let (lo, hi) = (
+        cam.to_world(rect.left_bottom(), rect),
+        cam.to_world(rect.right_top(), rect),
+    );
+    let Some(raster) = locus_export::png::view(model, lo, hi, size, true) else {
+        return;
+    };
+    let d = Diff::of(&gpu_px, &raster);
+    let ink = |px: &[u8]| {
+        px.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[3]))
+            .sum::<u64>()
+    };
+    let _ = writeln!(
+        report,
+        "zoomed out 10x: max {} of 255, mean {:.3}; pixels off by more than 16: {:.3}%; coverage GPU {} vs Raster {}",
+        d.max,
+        d.mean,
+        d.over(16),
+        ink(&gpu_px),
+        ink(&raster)
+    );
+    // The middle tenth, where the drawing is.
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    let (cw, ch) = (w / 8, h / 8);
+    let crop = |px: &[u8]| {
+        let mut c = Vec::with_capacity(cw * ch * 4);
+        for y in (h - ch) / 2..(h + ch) / 2 {
+            let x0 = (w - cw) / 2;
+            c.extend_from_slice(&px[(y * w + x0) * 4..(y * w + x0 + cw) * 4]);
+        }
+        c
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let small = (cw as u32, ch as u32);
+    for (what, px) in [("gpu", &gpu_px), ("raster", &raster)] {
+        if let Some(png) = locus_export::png::encode_premultiplied(&crop(px), small) {
+            let _ = std::fs::write(out.join(format!("adapter{n}-far-{what}.png")), png);
+        }
     }
 }
 
