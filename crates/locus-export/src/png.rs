@@ -773,6 +773,55 @@ mod tests {
         assert_eq!(img.pixel(60, 60).unwrap().red(), 255);
     }
 
+    /// #692: a circle's outside stroke exports as a ring; it used to be a
+    /// filled disc.
+    #[test]
+    fn a_circles_outside_stroke_is_a_ring() {
+        use crate::pipeline::{ExportLayer, ExportPath, PathSeg};
+        use locus_doc::style::Style;
+        use locus_geom::Circle;
+        let id = EntityId::new(1);
+        let mut l = ExportLayer::new(
+            locus_doc::LayerId::new(1),
+            "Draw".into(),
+            [0, 0, 0],
+            locus_doc::Operation::Draw,
+        );
+        l.paths.push(ExportPath {
+            segs: vec![PathSeg {
+                entity: id,
+                shape: Shape::Circle(Circle {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: 10.0,
+                }),
+                reversed: false,
+            }],
+            closed: true,
+            paint: None,
+        });
+        let mut style = Style {
+            width: 4.0,
+            ..Style::default()
+        };
+        style.line.align = locus_stroke::Align::Outside;
+        l.styles.insert(id, style);
+        let model = ExportModel {
+            layers: vec![l],
+            ..Default::default()
+        };
+        // 10 px a mm: the ring spans 10 to 14 mm from the centre.
+        let o = opts(Resolution::Dpi(254.0), Background::Transparent);
+        let img = decode(&to_png_model(&model, &o).unwrap());
+        let (cx, cy) = (img.width() / 2, img.height() / 2);
+        assert_eq!(img.pixel(cx, cy).unwrap().alpha(), 0, "the middle is empty");
+        assert_eq!(
+            img.pixel(cx + 50, cy).unwrap().alpha(),
+            0,
+            "inside the circle"
+        );
+        assert_eq!(img.pixel(cx + 120, cy).unwrap().alpha(), 255, "on the ring");
+    }
+
     #[test]
     fn oversized_or_invalid_resolutions_are_refused_not_allocated() {
         let huge = opts(Resolution::Dpi(1.0e6), Background::White);
