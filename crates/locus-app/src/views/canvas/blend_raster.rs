@@ -23,9 +23,9 @@ const SETTLE: f64 = 0.12;
 
 /// What the picture was made of.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Of {
+pub(super) struct Of {
     stamp: u64,
-    strokes: bool,
+    pub(super) strokes: bool,
 }
 
 /// The picture on screen, and what it needs to be made again.
@@ -42,6 +42,8 @@ pub(crate) struct BlendRaster {
     model: Option<(u64, ExportModel)>,
     /// How many pictures were made (for tests).
     made: u64,
+    /// GPU blending (#565), when it is chosen and can draw this canvas.
+    pub(crate) gpu: super::blend_gpu::GpuBlend,
 }
 
 impl std::fmt::Debug for BlendRaster {
@@ -81,8 +83,7 @@ impl AppState {
     /// Bring the picture up to date for this frame, or drop it when there is
     /// nothing to blend.
     pub(crate) fn refresh_blend(&mut self, ctx: &egui::Context, rect: Rect, settings: &Settings) {
-        let wanted = settings.blending() == BlendRenderer::Raster
-            && settings.display.fills
+        let wanted = settings.display.fills
             && !self.tools.dragging
             // The picture doesn't have a handle's live gradient.
             && self.tools.gradient_drag.is_none()
@@ -90,6 +91,7 @@ impl AppState {
         if !wanted {
             self.view.blend.shown = None;
             self.view.blend.model = None;
+            self.view.blend.gpu.idle();
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -99,6 +101,13 @@ impl AppState {
             stamp: self.doc.scene_stamp,
             strokes: self.view.stroke_on,
         };
+        if settings.blending() == BlendRenderer::Gpu && self.gpu_frame(ctx, rect, ppp, of, now) {
+            self.view.blend.shown = None;
+            return;
+        }
+        if let Some(n) = self.view.blend.gpu.take_notice() {
+            self.doc.notice = Some(n);
+        }
         let moved = match self.view.blend.last {
             Some((v, at)) if v == cam => at,
             _ => now,
@@ -123,19 +132,14 @@ impl AppState {
         self.view.blend.view = Some(here);
     }
 
-    fn picture(
-        &mut self,
-        ctx: &egui::Context,
-        rect: Rect,
-        ppp: f32,
-        of: Of,
-    ) -> Option<(TextureHandle, Of, Vec2, Vec2)> {
+    /// The drawing to blend, for this state of the document.
+    fn blend_model(&mut self, stamp: u64) {
         if self
             .view
             .blend
             .model
             .as_ref()
-            .is_none_or(|(s, _)| *s != of.stamp)
+            .is_none_or(|(s, _)| *s != stamp)
         {
             let sk = &self.doc.sketcher;
             let m = locus_export::pipeline::collect_visible(
@@ -144,8 +148,37 @@ impl AppState {
                 sk.region_fills(),
                 sk.knocked_out(),
             );
-            self.view.blend.model = Some((of.stamp, m));
+            self.view.blend.model = Some((stamp, m));
         }
+    }
+
+    /// Readies the GPU's drawing for this frame; `false` if it can't draw
+    /// it and the Raster preview should.
+    fn gpu_frame(&mut self, ctx: &egui::Context, rect: Rect, ppp: f32, of: Of, now: f64) -> bool {
+        self.blend_model(of.stamp);
+        let Some((_, model)) = self.view.blend.model.as_ref() else {
+            return false;
+        };
+        let cam = self.view.camera;
+        let gpu = &mut self.view.blend.gpu;
+        if !gpu.ready(model, of, &cam, rect, ppp, now) {
+            return false;
+        }
+        if gpu.moving() {
+            // Time the next frame back to back (the slow-frame watch).
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    fn picture(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        ppp: f32,
+        of: Of,
+    ) -> Option<(TextureHandle, Of, Vec2, Vec2)> {
+        self.blend_model(of.stamp);
         let (_, model) = self.view.blend.model.as_ref()?;
         let cam = self.view.camera;
         let (lo, hi) = (
@@ -169,12 +202,16 @@ impl AppState {
 
     /// Does the picture stand in for the plain fills and strokes?
     pub(crate) fn blend_shown(&self) -> bool {
-        self.view.blend.shown.is_some()
+        self.view.blend.shown.is_some() || self.view.blend.gpu.frame.is_some()
     }
 
     /// Show the picture, if there is one: `true` when it stands in for the
     /// plain fills.
     pub(crate) fn draw_blend(&self, painter: &Painter, rect: Rect) -> bool {
+        if let Some(frame) = &self.view.blend.gpu.frame {
+            painter.add(frame.callback(rect));
+            return true;
+        }
         let Some((tex, _, lo, hi)) = &self.view.blend.shown else {
             return false;
         };
