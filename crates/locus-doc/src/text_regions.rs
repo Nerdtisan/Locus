@@ -211,23 +211,8 @@ pub(crate) fn of(doc: &Document, id: EntityId) -> Vec<Region> {
     if !t.create_regions || problem(t).is_some() {
         return Vec::new();
     }
-    // The contours of each group as placed; `None` for a glyph its path has
-    // no room for.
-    let placed: Vec<Option<Vec<Contour>>> = match &t.path {
-        Some(p) => match crate::path_text::path(doc, &p.curves, p.flip) {
-            Ok((pts, closed)) => {
-                crate::path_text::bend_glyphs(p, t.align, t.tracking, &pts, closed)
-            }
-            // A broken path leaves the text straight (#392); its letters
-            // aren't the path's glyphs then, so there are no regions.
-            Err(_) => return Vec::new(),
-        },
-        None => {
-            let (Some(a), Some(d)) = (doc.point_pos(anchor), doc.point_pos(dir)) else {
-                return Vec::new();
-            };
-            vec![Some(t.layout.transformed(&frame(a, d)).contours)]
-        }
+    let Some(placed) = placed(doc, t, anchor, dir) else {
+        return Vec::new();
     };
     let source = id.get();
     let mut out = Vec::new();
@@ -266,6 +251,70 @@ pub(crate) fn of(doc: &Document, id: EntityId) -> Vec<Region> {
         }
     }
     out
+}
+
+/// The contours of each of `t`'s groups as placed on the page; `None` in
+/// the list for a glyph its path has no room for, `None` altogether when
+/// the text can't be placed.
+fn placed(
+    doc: &Document,
+    t: &TextData,
+    anchor: EntityId,
+    dir: EntityId,
+) -> Option<Vec<Option<Vec<Contour>>>> {
+    Some(match &t.path {
+        Some(p) => match crate::path_text::path(doc, &p.curves, p.flip) {
+            Ok((pts, closed)) => {
+                crate::path_text::bend_glyphs(p, t.align, t.tracking, &pts, closed)
+            }
+            // A broken path leaves the text straight (#392); its letters
+            // aren't the path's glyphs then, so there are no regions.
+            Err(_) => return None,
+        },
+        None => {
+            let (Some(a), Some(d)) = (doc.point_pos(anchor), doc.point_pos(dir)) else {
+                return None;
+            };
+            vec![Some(t.layout.transformed(&frame(a, d)).contours)]
+        }
+    })
+}
+
+/// A text's outlines as placed (#613, New from selection): each filled
+/// outline with its holes, outer first, and the open contours of a
+/// single-line font. Curves stay curves.
+pub(crate) fn placed_shapes(doc: &Document, id: EntityId) -> (Vec<Vec<Contour>>, Vec<Contour>) {
+    let mut filled = Vec::new();
+    let mut open = Vec::new();
+    let Some((t, anchor, dir)) = doc.text(id) else {
+        return (filled, open);
+    };
+    let Some(placed) = placed(doc, t, anchor, dir) else {
+        return (filled, open);
+    };
+    for (local, placed) in groups(t).into_iter().zip(placed) {
+        let Some(placed) = placed else { continue };
+        if local.len() > MAX_TEXT_REGIONS * 8 {
+            continue;
+        }
+        let nested: Vec<Option<Loop>> = local.iter().map(|c| to_loop(c, 0)).collect();
+        for o in outlines(&nested) {
+            let Some(outer) = placed.get(o.outer) else {
+                continue;
+            };
+            filled.push(
+                std::iter::once(outer.clone())
+                    .chain(o.holes.iter().filter_map(|h| placed.get(*h).cloned()))
+                    .collect(),
+            );
+        }
+        open.extend(
+            placed
+                .into_iter()
+                .filter(|c| !c.closed && !c.segs.is_empty()),
+        );
+    }
+    (filled, open)
 }
 
 /// Every text's regions, reusing `cache` for texts that haven't changed.

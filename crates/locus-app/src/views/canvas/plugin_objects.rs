@@ -72,12 +72,20 @@ impl AppState {
             .collect()
     }
 
-    /// The selected lines, arcs, circles and Béziers that aren't
-    /// construction: what a brush can be made from (#431).
+    /// The selected lines, arcs, circles, Béziers and texts that aren't
+    /// construction: what a brush can be made from (#431, text #613).
     pub(crate) fn brush_sources(&self) -> Vec<EntityId> {
         let doc = self.doc.sketcher.document();
-        self.selected_stroked_curves()
-            .into_iter()
+        self.selection
+            .items
+            .iter()
+            .filter(|id| {
+                doc.line(*id).is_some()
+                    || doc.arc(*id).is_some()
+                    || doc.circle(*id).is_some()
+                    || doc.cubic(*id).is_some()
+                    || doc.text(*id).is_some()
+            })
             .filter(|id| doc.entity(*id).is_some_and(|e| !e.construction))
             .collect()
     }
