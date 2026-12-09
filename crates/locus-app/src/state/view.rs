@@ -81,6 +81,8 @@ pub struct ViewState {
     pub browser_layer: Option<locus_doc::LayerId>,
     /// Reference images decoded for drawing, by layer (#390).
     pub(crate) images: crate::views::canvas::images::ImageCache,
+    /// SVG pictures re-drawn sharp at the zoom on screen (#682).
+    pub(crate) sharp: crate::views::canvas::sharp::SharpCache,
     /// The Inspector's **This curve**: a cap, join, alignment or dash edit
     /// stays on the selected curves instead of their whole path (#619).
     pub(crate) path_alone: bool,
@@ -134,6 +136,7 @@ impl Default for ViewState {
             links: Default::default(),
             browser_layer: None,
             images: Default::default(),
+            sharp: Default::default(),
             path_alone: false,
         }
     }

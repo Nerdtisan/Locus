@@ -1356,6 +1356,7 @@ mod tests {
                 rotation: 0.0,
                 mm_per_px_y: None,
             },
+            svg: None,
         };
         let c = img.centre();
         assert_eq!(

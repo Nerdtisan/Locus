@@ -35,6 +35,9 @@ pub const MAX_MM_PER_PX: f64 = 1.0e3;
 pub const MAX_ORIGIN_MM: f64 = 1.0e6;
 /// The pixel size of an image that does not say: 96 dpi, as browsers use.
 pub const DEFAULT_MM_PER_PX: f64 = 25.4 / 96.0;
+/// Largest SVG kept with a picture to re-draw it sharp (#682). A larger one
+/// is kept as its picture only.
+pub const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 
 /// The image file's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +152,11 @@ pub struct RefImage {
     #[serde(with = "base64_bytes")]
     pub data: Arc<[u8]>,
     pub placement: ImagePlacement,
+    /// The SVG the picture was drawn from (#682, format v45), at most
+    /// [`MAX_SVG_BYTES`], so the canvas can re-draw it sharp at any zoom.
+    /// `data` stays its picture at normal quality. Never exported.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "svg_text")]
+    pub svg: Option<Arc<str>>,
 }
 
 impl RefImage {
@@ -288,6 +296,11 @@ impl RefImage {
                 "an image must be 1 to {MAX_IMAGE_SIDE} pixels a side and at most {MAX_IMAGE_PIXELS} pixels"
             )));
         }
+        if self.svg.as_ref().is_some_and(|t| t.len() > MAX_SVG_BYTES) {
+            return Err(DocError::Invalid(
+                "the picture's SVG is too large to keep".to_owned(),
+            ));
+        }
         self.placement.validate()?;
         // The far corner too, so the image stays in the finite world.
         let (_, top) = self.rect();
@@ -326,6 +339,25 @@ mod base64_bytes {
     }
 }
 
+/// An optional picture source as plain text: no base64, so a save holds one
+/// readable copy of the SVG (#682).
+mod svg_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    #[allow(clippy::ref_option)] // serde's `with` passes `&Option<T>`
+    pub fn serialize<S: Serializer>(text: &Option<Arc<str>>, s: S) -> Result<S::Ok, S::Error> {
+        match text {
+            Some(t) => s.serialize_some(&**t),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.map(Arc::from))
+    }
+}
+
 /// A small valid-looking PNG reference, for tests.
 #[cfg(test)]
 pub(crate) fn tiny_png() -> RefImage {
@@ -341,6 +373,7 @@ pub(crate) fn tiny_png() -> RefImage {
             rotation: 0.0,
             mm_per_px_y: None,
         },
+        svg: None,
     }
 }
 

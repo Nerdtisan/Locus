@@ -40,6 +40,7 @@ mod pattern_tool;
 pub mod plugin_objects;
 mod polygon_dialog;
 mod regions;
+pub(crate) mod sharp;
 mod strokes;
 mod text_dialog;
 mod width_panel;
