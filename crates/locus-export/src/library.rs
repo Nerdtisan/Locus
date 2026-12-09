@@ -1077,8 +1077,10 @@ mod tests {
     #[test]
     fn keep_both_is_the_default_and_never_replaces() {
         let ours = sample();
-        let mut theirs = Library::default();
-        theirs.gradients = vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)];
+        let theirs = Library {
+            gradients: vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)],
+            ..Library::default()
+        };
         let (_, done) = import(&ours, &theirs, &[]);
         let g = &done.library.gradients;
         assert_eq!(done.added, 2);
@@ -1097,12 +1099,11 @@ mod tests {
     #[test]
     fn replace_keeps_the_librarys_key_so_documents_follow() {
         let ours = sample();
-        let mut theirs = Library::default();
-        theirs.machines = vec![MachineProfile {
-            name: "My laser".into(),
-            ..machine("their-laser", "My laser")
-        }];
-        theirs.gradients = vec![gradient(2, "Sea", 90)];
+        let theirs = Library {
+            machines: vec![machine("their-laser", "My laser")],
+            gradients: vec![gradient(2, "Sea", 90)],
+            ..Library::default()
+        };
         let (plan, done) = import(&ours, &theirs, &[Choice::Replace, Choice::Replace]);
         assert_eq!(plan.items.len(), 2);
         assert_eq!(done.replaced, 2);
@@ -1114,8 +1115,10 @@ mod tests {
     #[test]
     fn skip_leaves_the_library_as_it_was() {
         let ours = sample();
-        let mut theirs = Library::default();
-        theirs.gradients = vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)];
+        let theirs = Library {
+            gradients: vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)],
+            ..Library::default()
+        };
         let (_, done) = import(&ours, &theirs, &[Choice::Skip, Choice::Skip]);
         assert_eq!(done.library, ours);
         assert_eq!(done.added + done.replaced, 0);
@@ -1124,11 +1127,13 @@ mod tests {
     #[test]
     fn a_toolbar_group_cant_be_kept_twice() {
         let ours = sample();
-        let mut theirs = Library::default();
-        theirs.toolbar = vec![ToolbarGroup {
-            group: "create".into(),
-            pins: vec!["sketch.arc".into()],
-        }];
+        let theirs = Library {
+            toolbar: vec![ToolbarGroup {
+                group: "create".into(),
+                pins: vec!["sketch.arc".into()],
+            }],
+            ..Library::default()
+        };
         let (plan, done) = import(&ours, &theirs, &[Choice::KeepBoth]);
         assert!(!plan.items[0].can_keep_both);
         assert_eq!(done.library, ours, "keep both can't apply: nothing added");
