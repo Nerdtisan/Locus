@@ -29,7 +29,9 @@ pub fn safe_stem(name: &str) -> String {
 }
 
 /// The extension a font file is stored under: what it is, not what it was
-/// called (an SVG font is text; anything else is an OpenType binary).
+/// called (an SVG font is text; anything else is an OpenType binary). The
+/// desktop's: the web keeps fonts by name alone.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn extension(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"ttcf") {
@@ -131,7 +133,7 @@ pub use desktop::{dir, load_all, remove, save};
 pub mod web {
     //! OPFS storage (see `views/text_web.js`). Reads arrive asynchronously.
 
-    use super::safe_stem;
+    use super::{MAX_FONT_BYTES, safe_stem};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use wasm_bindgen::prelude::*;
 
@@ -162,7 +164,12 @@ pub mod web {
                     && let Some(n) = n.as_f64()
                 {
                     for i in 0..(n as u32).min(super::MAX_FONTS as u32) {
-                        let _ = tx.send((font_store_name(i), font_store_take(i)));
+                        let bytes = font_store_take(i);
+                        // The browser's store is untrusted too: a font over
+                        // the limit is left out, as on the desktop.
+                        if bytes.len() <= MAX_FONT_BYTES {
+                            let _ = tx.send((font_store_name(i), bytes));
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -174,7 +181,12 @@ pub mod web {
             self.rx.try_recv().ok()
         }
 
+        /// Keeps a font; one over [`MAX_FONT_BYTES`] isn't kept, as on the
+        /// desktop.
         pub fn save(name: &str, bytes: Vec<u8>) {
+            if bytes.len() > MAX_FONT_BYTES {
+                return;
+            }
             let stem = safe_stem(name);
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = font_store_save(&stem, &bytes).await;
