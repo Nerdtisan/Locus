@@ -18,7 +18,8 @@
 //! row while the view moves, stops it for the session; the canvas then
 //! draws with the Raster preview, and the status bar says so once. It is
 //! used only when the device isn't a software renderer, the canvas fits the
-//! card's largest texture and its pictures stay under [`MAX_TARGET_BYTES`].
+//! card's largest texture and its pictures stay under the cap for its kind
+//! of card ([`MAX_TARGET_BYTES`]).
 //! Nothing in the document or the exports depends on it.
 
 use egui::Rect;
@@ -28,14 +29,22 @@ use wgpu::util::DeviceExt as _;
 
 use eframe::egui_wgpu::{self, wgpu};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod check;
+
 /// The off-screen pictures' format: sRGB-encoded bytes, as the PNG writer's.
 const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Stencil (with a depth aspect nothing uses): available everywhere.
 const STENCIL: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// Samples per pixel of a group's picture.
 const SAMPLES: u32 = 4;
-/// Most bytes the off-screen pictures may take (ADR 0021).
-pub(crate) const MAX_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Most bytes the off-screen pictures may take (ADR 0021): on a card with
+/// memory of its own, then on one that shares the system's (an integrated
+/// GPU, too slow at those sizes anyway). wgpu doesn't report a card's memory,
+/// so its kind stands in. Measured on #565: a 4K canvas holds 384 MB and
+/// draws in 3.5 ms on a discrete card; an out-of-memory error stops GPU
+/// blending for the session and Raster takes over.
+pub(crate) const MAX_TARGET_BYTES: (u64, u64) = (512 * 1024 * 1024, 256 * 1024 * 1024);
 /// Most bytes of per-shape paint data in one scene.
 const MAX_SHAPE_BYTES: u64 = 64 * 1024 * 1024;
 /// A frame slower than this, seconds, counts as slow (ADR 0021).
@@ -56,6 +65,8 @@ pub(crate) struct Caps {
     align: u64,
     /// Largest buffer.
     max_buffer: u64,
+    /// Most bytes the pictures may take on this card.
+    max_target: u64,
 }
 
 /// The GPU side of the canvas's blending, kept with the Raster preview.
@@ -74,6 +85,10 @@ pub(crate) struct GpuBlend {
     slow: SlowWatch,
     /// This frame's drawing, if the canvas is drawn by the GPU.
     pub(super) frame: Option<Frame>,
+    /// eframe's device and the sample count of egui's own pass, until the
+    /// first frame GPU blending draws readies its pipelines: so a start
+    /// that never uses it compiles nothing.
+    device: Option<(egui_wgpu::RenderState, u32)>,
 }
 
 impl Default for GpuBlend {
@@ -86,6 +101,7 @@ impl Default for GpuBlend {
             generation: 0,
             slow: SlowWatch::default(),
             frame: None,
+            device: None,
         }
     }
 }
@@ -100,32 +116,40 @@ impl std::fmt::Debug for GpuBlend {
 }
 
 impl GpuBlend {
-    /// Readies GPU blending on eframe's device: its pipelines go into the
-    /// renderer's callback resources. `msaa` is the sample count of egui's
-    /// own pass.
-    pub(crate) fn install(rs: &egui_wgpu::RenderState, msaa: u32) -> Self {
+    /// Looks at eframe's device: can GPU blending use it? `msaa` is the
+    /// sample count of egui's own pass. Nothing is made on the device yet.
+    pub(crate) fn probe(rs: &egui_wgpu::RenderState, msaa: u32) -> Self {
         let mut me = Self::default();
-        let info = rs.adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        if rs.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
             me.caps = Err("Not available: this computer draws with a software renderer.");
             return me;
         }
-        let limits = rs.device.limits();
-        let caps = Caps {
-            max_side: limits.max_texture_dimension_2d,
-            align: u64::from(limits.min_uniform_buffer_offset_alignment).max(SHAPE_SIZE),
-            max_buffer: limits.max_buffer_size,
+        me.caps = Ok(caps_of(&rs.device, rs.adapter.get_info().device_type));
+        me.device = Some((rs.clone(), msaa));
+        me
+    }
+
+    /// Why GPU blending can't be used on this computer at all, if it can't.
+    pub(crate) fn unavailable(&self) -> Option<&'static str> {
+        self.caps.err()
+    }
+
+    /// Readies the pipelines on the first frame GPU blending draws; `false`
+    /// if the device refused them, which stops it for the session.
+    fn start(&mut self) -> bool {
+        let Some((rs, msaa)) = self.device.take() else {
+            return self.caps.is_ok();
         };
+        let Ok(caps) = self.caps else { return false };
         let scope = Scopes::push(&rs.device);
-        let gpu = Gpu::new(&rs.device, rs.target_format, msaa, caps, me.fault.clone());
-        if let Err(e) = scope.pop(&me.fault) {
+        let gpu = Gpu::new(&rs.device, rs.target_format, msaa, caps, self.fault.clone());
+        if let Err(e) = scope.pop(&self.fault) {
             tracing::warn!("GPU blending couldn't start: {e}");
-            me.caps = Err("Not available: the graphics device refused GPU blending.");
-            return me;
+            self.stop("the graphics device refused its pipelines");
+            return false;
         }
         rs.renderer.write().callback_resources.insert(gpu);
-        me.caps = Ok(caps);
-        me
+        true
     }
 
     /// Why GPU blending can't draw a canvas of `size` pixels now, if it
@@ -141,8 +165,10 @@ impl GpuBlend {
         if size.0 > caps.max_side || size.1 > caps.max_side {
             return Some("The canvas is larger than the graphics card's largest picture.");
         }
-        if target_bytes(size) > MAX_TARGET_BYTES {
-            return Some("The canvas needs more graphics memory than GPU blending may use.");
+        if target_bytes(size) > caps.max_target {
+            return Some(
+                "The canvas needs more graphics memory than GPU blending may use (512 MB, or                  256 MB on built-in graphics), so the Raster preview draws it.",
+            );
         }
         None
     }
@@ -189,6 +215,9 @@ impl GpuBlend {
             return false;
         }
         let Ok(caps) = self.caps else { return false };
+        if !self.start() {
+            return false;
+        }
         if self.scene.as_ref().is_none_or(|(o, ..)| *o != of) {
             self.generation += 1;
             let scene = Scene::build(model, of.strokes);
@@ -225,6 +254,25 @@ impl GpuBlend {
         self.scene = None;
         self.frame = None;
         self.slow = SlowWatch::default();
+    }
+}
+
+fn caps_of(device: &wgpu::Device, kind: wgpu::DeviceType) -> Caps {
+    let limits = device.limits();
+    Caps {
+        max_side: limits.max_texture_dimension_2d,
+        align: stride(limits.min_uniform_buffer_offset_alignment),
+        max_buffer: limits.max_buffer_size,
+        max_target: max_target(kind),
+    }
+}
+
+/// The picture cap for a kind of card: only a discrete one has memory of
+/// its own to spare.
+fn max_target(kind: wgpu::DeviceType) -> u64 {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => MAX_TARGET_BYTES.0,
+        _ => MAX_TARGET_BYTES.1,
     }
 }
 
@@ -350,6 +398,17 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// A frame left over from earlier, for tests.
+    #[cfg(test)]
+    pub(super) fn stale() -> Self {
+        Self {
+            scene: Arc::default(),
+            generation: 1,
+            size: (8, 8),
+            view: [0.0; 8],
+        }
+    }
+
     pub(super) fn callback(&self, rect: Rect) -> egui::PaintCallback {
         egui_wgpu::Callback::new_paint_callback(rect, self.clone())
     }
@@ -475,6 +534,9 @@ struct Target {
     msaa: wgpu::TextureView,
     stencil: wgpu::TextureView,
     picture: [wgpu::TextureView; 2],
+    /// The pictures themselves, for reading one back (the check).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    textures: [wgpu::Texture; 2],
     /// Combines into picture `1 - i` from picture `i` and the group's.
     combine: [wgpu::BindGroup; 2],
     show: [wgpu::BindGroup; 2],
@@ -500,6 +562,10 @@ struct Gpu {
     /// The picture to show this frame.
     shown: Option<usize>,
     fault: Arc<Mutex<Option<String>>>,
+    /// The driver's own words for the first error, for the check's report
+    /// (the app logs them instead).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    detail: Mutex<Option<String>>,
 }
 
 fn uniform_entry(binding: u32, dynamic: Option<u64>) -> wgpu::BindGroupLayoutEntry {
@@ -781,6 +847,7 @@ impl Gpu {
             target: None,
             shown: None,
             fault,
+            detail: Mutex::new(None),
         }
     }
 
@@ -790,6 +857,11 @@ impl Gpu {
 
     fn stop(&self, e: &wgpu::Error) {
         tracing::warn!("GPU blending stopped: {e}");
+        if let Ok(mut d) = self.detail.lock()
+            && d.is_none()
+        {
+            *d = Some(e.to_string());
+        }
         if let Ok(mut f) = self.fault.lock()
             && f.is_none()
         {
@@ -1030,10 +1102,11 @@ impl Gpu {
         let stencil = texture(device, size, STENCIL, SAMPLES, U::RENDER_ATTACHMENT);
         let used = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
         let group = view_of(&texture(device, size, PICTURE, 1, used));
-        let picture = [
-            view_of(&texture(device, size, PICTURE, 1, used)),
-            view_of(&texture(device, size, PICTURE, 1, used)),
+        let textures = [
+            texture(device, size, PICTURE, 1, used | U::COPY_SRC),
+            texture(device, size, PICTURE, 1, used | U::COPY_SRC),
         ];
+        let picture = [view_of(&textures[0]), view_of(&textures[1])];
         let pictures = |dst: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("locus-blend"),
@@ -1067,8 +1140,49 @@ impl Gpu {
             combine: [pictures(&picture[0]), pictures(&picture[1])],
             show: [show(&picture[0]), show(&picture[1])],
             picture,
+            textures,
             group,
         }
+    }
+
+    /// The picture last recorded, read back as premultiplied RGBA8 (the
+    /// check compares it with the Raster preview's).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_back(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u8>> {
+        let (at, target) = (self.shown?, self.target.as_ref()?);
+        let texture = &target.textures[at];
+        let (w, h) = target.size;
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("locus-blend"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        queue.submit([enc.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = buffer.slice(..).get_mapped_range();
+        let (row, line) = (row as usize, w as usize * 4);
+        let mut out = Vec::with_capacity(line * h as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(data.get(y * row..y * row + line)?);
+        }
+        Some(out)
     }
 
     /// Draws the combined picture into egui's pass, the viewport being the
@@ -1117,6 +1231,13 @@ fn dynamic(b: &wgpu::Buffer, size: u64) -> wgpu::BindingResource<'_> {
     })
 }
 
+/// The step between records in a uniform buffer bound at a dynamic offset:
+/// a record's size rounded up to a multiple of the device's alignment, as
+/// every offset must be one (64 on NVIDIA's Vulkan driver, where 96 failed).
+fn stride(min_alignment: u32) -> u64 {
+    SHAPE_SIZE.next_multiple_of(u64::from(min_alignment.max(1)))
+}
+
 fn pad_to(record: &mut Vec<u8>, align: u64) {
     let n = usize::try_from(align).unwrap_or(256);
     let size = record.len().div_ceil(n) * n;
@@ -1131,6 +1252,17 @@ mod tests {
 
     /// Every shader parses and validates (no GPU needed): naga is what
     /// wgpu compiles them with.
+    /// #565: every dynamic offset is a multiple of the device's alignment
+    /// and holds a whole record.
+    #[test]
+    fn the_record_stride_respects_the_alignment() {
+        for (min, want) in [(256, 256), (64, 128), (32, 96), (16, 96), (1, 96), (0, 96)] {
+            let s = stride(min);
+            assert_eq!(s, want, "alignment {min}");
+            assert!(s >= SHAPE_SIZE && s.is_multiple_of(u64::from(min.max(1))));
+        }
+    }
+
     #[test]
     fn the_shaders_are_valid_wgsl() {
         use wgpu::naga;
@@ -1280,16 +1412,43 @@ mod tests {
         assert_eq!(all.len(), 12);
     }
 
+    /// The caps the user is told about are the ones applied (ADR 0021).
+    #[test]
+    fn the_help_text_names_the_caps() {
+        let caps = [MAX_TARGET_BYTES.0 >> 20, MAX_TARGET_BYTES.1 >> 20];
+        let over = GpuBlend {
+            caps: Ok(Caps {
+                max_side: 1 << 15,
+                align: 256,
+                max_buffer: 1 << 28,
+                max_target: MAX_TARGET_BYTES.0,
+            }),
+            ..GpuBlend::default()
+        }
+        .why_not((1 << 14, 1 << 14))
+        .unwrap_or_default();
+        for text in [crate::settings::BlendRenderer::Gpu.hint(), over] {
+            for mb in caps {
+                assert!(text.contains(&format!("{mb} MB")), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn the_pictures_are_bounded() {
-        // A 4K canvas would need more than the cap; a typical one fits.
-        assert!(target_bytes((3840, 2160)) > MAX_TARGET_BYTES);
-        assert!(target_bytes((2560, 1440)) <= MAX_TARGET_BYTES);
+        // A 4K canvas fits a discrete card's cap, not an integrated one's;
+        // a 2560x1440 one fits both.
+        use wgpu::DeviceType as D;
+        assert!(target_bytes((3840, 2160)) <= max_target(D::DiscreteGpu));
+        assert!(target_bytes((3840, 2160)) > max_target(D::IntegratedGpu));
+        assert!(target_bytes((2560, 1440)) <= max_target(D::IntegratedGpu));
+        assert_eq!(max_target(D::Other), MAX_TARGET_BYTES.1);
         let gpu = GpuBlend {
             caps: Ok(Caps {
                 max_side: 8192,
                 align: 256,
                 max_buffer: 1 << 28,
+                max_target: max_target(D::IntegratedGpu),
             }),
             ..GpuBlend::default()
         };
