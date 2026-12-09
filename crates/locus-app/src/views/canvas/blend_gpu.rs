@@ -396,6 +396,17 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    /// A frame left over from earlier, for tests.
+    #[cfg(test)]
+    pub(super) fn stale() -> Self {
+        Self {
+            scene: Arc::default(),
+            generation: 1,
+            size: (8, 8),
+            view: [0.0; 8],
+        }
+    }
+
     pub(super) fn callback(&self, rect: Rect) -> egui::PaintCallback {
         egui_wgpu::Callback::new_paint_callback(rect, self.clone())
     }
