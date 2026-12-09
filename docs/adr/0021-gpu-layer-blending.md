@@ -83,7 +83,15 @@ Without an error scope, wgpu's default is to panic, so every resource has to be 
 ## Progress (#565)
 
 1. **The scene** (`locus-export::gpu_scene`, no GPU types, wasm32-clean): built from the same `ExportModel` as the PNG writer, grouped as it groups. Fills are even-odd stencil fans, strokes non-zero fans of their outlines, gradients evaluated per pixel with a 256-texel colour ramp. Tested: the stencil covers exactly what the PNG writer fills (a ring, a bow tie, a square with a hole); gradients match the document's within 1 of 255; the combine formula matches the PNG writer's within 1 of 255 in all 12 modes. A stroke thinner than a pixel is not widened to one as the PNG writer does; the renderer gets each stroke's width for that.
-2. The wgpu callback, error scopes and the fallback to Raster: to do.
+2. **The wgpu callback** (`locus-app`, `views/canvas/blend_gpu.rs`, through eframe's own `egui_wgpu` and `wgpu`, so no new dependency).
+   - Each group is drawn into a 4× multisampled picture by stencil then cover, then combined with what is under it in one full-screen pass, ping-ponging between two pictures. The last picture is drawn into the canvas rectangle.
+   - The scene is uploaded once per document state, and each frame only the view changes.
+   - Our own work runs inside validation and out-of-memory error scopes, and is recorded into a command buffer of its own, which is dropped on an error. The first error stops GPU blending for the session, and the status bar says so once. On the web, the answer comes later, so GPU blending stops from the next frame; a browser reports such an error to the console rather than closing the page.
+   - Three slow frames (over 33 ms) in a row also stop it. Only frames drawn back to back while the view moves count, so pauses in the user's input don't. On a 30 Hz display every frame is 33.3 ms, so GPU blending would stop there.
+   - It is used only when the adapter isn't `Cpu`, the canvas fits the largest texture, and the pictures stay under 256 MB. Otherwise, the Raster preview draws.
+   - **Memory, measured against the estimate above:** the stencil adds 16 bytes a pixel, so 44 bytes in all: 89 MB at 1080p, and 365 MB for a canvas the size of a 4K screen. A canvas that large is over the 256 MB cap, so it draws with Raster. Whether to raise the cap is a decision for step 3.
+   - Tested without a GPU: the shaders parse and validate with naga, the uniform layouts match the shaders, the combine shader's formulas are `gpu_scene::blend`'s, and the view transform and the slow-frame rule are checked.
+   - Not readied at start until step 3 offers it.
 3. Switched on in Preferences, with the measurements: GPU against Raster pixel by pixel, frame times while zooming, integrated graphics if the test machine has them enabled. **macOS and Linux: not yet measured.**
 
 ## Questions for the owner
@@ -94,7 +102,7 @@ Without an error scope, wgpu's default is to panic, so every resource has to be 
 
 ## Consequences
 
-- No new dependency: `wgpu` and `egui-wgpu` come with eframe (`egui-wgpu` becomes a direct one, MIT/Apache-2.0).
+- No new dependency: `wgpu` and `egui-wgpu` come with eframe, and are used through its re-exports (`eframe::egui_wgpu`, `eframe::wgpu`).
 - The egui upgrade (#397) touches the callback trait: a small, known place.
 - Two renderers have to agree for good; the test above is what keeps them so.
 - Revisit if the fill tessellator turns out slower than 16 ms for a 500-region edit, or if integrated graphics miss the budget at 1080p.

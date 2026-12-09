@@ -19,6 +19,7 @@ use locus_geom::{Aabb, Vec2};
 mod ai;
 mod band;
 mod bed;
+mod blend_gpu;
 mod blend_raster;
 pub(crate) mod calibrate_tool;
 mod corner_dialog;
@@ -48,6 +49,7 @@ mod width_panel;
 mod width_tool;
 
 pub(crate) use band::{draw as draw_band, thin};
+pub(crate) use blend_gpu::GpuBlend;
 pub(crate) use blend_raster::BlendRaster;
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
