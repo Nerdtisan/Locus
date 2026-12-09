@@ -164,6 +164,14 @@ trait Item: Clone + PartialEq + Serialize + DeserializeOwned {
     /// key none of `taken` has; `None` when the kind keeps one only (a
     /// toolbar group: this computer's wins).
     fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self>;
+    /// What a person calls it.
+    fn name(&self) -> &str;
+    /// Most characters in its name.
+    const MAX_NAME: usize;
+    fn set_name(&mut self, name: String);
+    /// It, under `other`'s key: replacing an item keeps what refers to it
+    /// (a machine profile's `id`, which documents name) pointing at it.
+    fn with_key_of(&self, other: &Self) -> Self;
 }
 
 /// The smallest `u64` key above every number in `taken` and `floor`.
@@ -192,6 +200,19 @@ impl Item for LibGradient {
             ..self.clone()
         })
     }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = MAX_NAME;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            uid: other.uid,
+            ..self.clone()
+        }
+    }
 }
 
 /// Bundled brushes' uids are below this (`brushes::starters`).
@@ -214,6 +235,19 @@ impl Item for Brush {
             name: this_computer(&self.name, locus_stroke::MAX_BRUSH_NAME),
             ..self.clone()
         })
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = locus_stroke::MAX_BRUSH_NAME;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            uid: other.uid,
+            ..self.clone()
+        }
     }
 }
 
@@ -246,6 +280,19 @@ impl Item for MachineProfile {
             ..self.clone()
         })
     }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = crate::profile::MAX_NAME_CHARS;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            id: other.id.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 impl Item for ToolbarGroup {
@@ -265,6 +312,18 @@ impl Item for ToolbarGroup {
     }
     fn kept_both(&self, _: &BTreeSet<String>) -> Option<Self> {
         None
+    }
+    fn name(&self) -> &str {
+        &self.group
+    }
+    const MAX_NAME: usize = MAX_PIN_ID;
+    // A group's name is its key: it is never renamed.
+    fn set_name(&mut self, _: String) {}
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            group: other.group.clone(),
+            ..self.clone()
+        }
     }
 }
 
@@ -371,6 +430,339 @@ pub fn write(lib: &Library) -> String {
     let file = serde_json::json!({ "locuslib": LIBRARY_VERSION, "kinds": kinds });
     // A `Value` of plain data always serialises.
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// A kind of library item, as the user picks it in Export and Import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LibKind {
+    Gradients,
+    Brushes,
+    Machines,
+    Toolbar,
+}
+
+impl LibKind {
+    pub const ALL: [Self; 4] = [
+        Self::Gradients,
+        Self::Brushes,
+        Self::Machines,
+        Self::Toolbar,
+    ];
+
+    /// Its heading: "Gradients".
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gradients => "Gradients",
+            Self::Brushes => "Brushes",
+            Self::Machines => "Machine profiles",
+            Self::Toolbar => "Toolbar pins",
+        }
+    }
+
+    /// "1 gradient", "3 brushes".
+    #[must_use]
+    pub fn count(self, n: usize) -> String {
+        let (one, many) = noun(self.key());
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    }
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Gradients => Kind::GRADIENTS,
+            Self::Brushes => Kind::BRUSHES,
+            Self::Machines => Kind::MACHINES,
+            Self::Toolbar => Kind::TOOLBAR,
+        }
+    }
+
+    /// How many of this kind `lib` holds.
+    #[must_use]
+    pub fn len(self, lib: &Library) -> usize {
+        match self {
+            Self::Gradients => lib.gradients.len(),
+            Self::Brushes => lib.brushes.len(),
+            Self::Machines => lib.machines.len(),
+            Self::Toolbar => lib.toolbar.len(),
+        }
+    }
+}
+
+impl Skipped {
+    /// How many items were left out in all.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.0.values().sum()
+    }
+}
+
+/// Only the `kinds` of `lib`, for an export of some of it. Kinds this build
+/// doesn't know are never exported: they aren't the user's choice.
+#[must_use]
+pub fn subset(lib: &Library, kinds: &[LibKind]) -> Library {
+    let has = |k| kinds.contains(&k);
+    Library {
+        gradients: if has(LibKind::Gradients) {
+            lib.gradients.clone()
+        } else {
+            Vec::new()
+        },
+        brushes: if has(LibKind::Brushes) {
+            lib.brushes.clone()
+        } else {
+            Vec::new()
+        },
+        machines: if has(LibKind::Machines) {
+            lib.machines.clone()
+        } else {
+            Vec::new()
+        },
+        toolbar: if has(LibKind::Toolbar) {
+            lib.toolbar.clone()
+        } else {
+            Vec::new()
+        },
+        other: BTreeMap::new(),
+    }
+}
+
+/// A `.locusbrush` file (#435) read as a library of its brushes, checked as
+/// a library's are.
+///
+/// # Errors
+/// The brush file's own error, in words, when it isn't one.
+pub fn from_brush_file(text: &str) -> Result<(Library, Skipped), String> {
+    let brushes = crate::brushes::parse(text).map_err(|e| e.to_string())?;
+    let mut skipped = Skipped::default();
+    let value = serde_json::to_value(&brushes).ok();
+    let brushes = read_kind(value, &mut skipped);
+    Ok((
+        Library {
+            brushes,
+            ..Library::default()
+        },
+        skipped,
+    ))
+}
+
+/// What becomes of one item of an imported file (ADR 0020 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Not in the library: added if ticked.
+    New,
+    /// The library has an item with its key (and other content), or with
+    /// its name: `ours` is that item's place in its kind's list.
+    Clash { ours: usize, by_name: bool },
+}
+
+/// One item of an imported file that isn't in the library already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub kind: LibKind,
+    /// Its place in the file's list of its kind.
+    pub index: usize,
+    pub name: String,
+    pub fate: Fate,
+    /// The kind can keep two (a toolbar group can't: one per group).
+    pub can_keep_both: bool,
+}
+
+/// What an import would do, before the user chooses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportPlan {
+    /// In the file's order, kind by kind.
+    pub items: Vec<Incoming>,
+    /// Items the library has already, exactly: not listed.
+    pub already: usize,
+}
+
+/// The user's answer for one [`Incoming`] item. For a new item, anything
+/// but `Skip` adds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Choice {
+    /// Add it beside the library's own, under a new key and, if the name is
+    /// taken, a new name. The default: nothing is replaced unasked.
+    #[default]
+    KeepBoth,
+    /// Put it in place of the library's item, keeping that item's key.
+    Replace,
+    Skip,
+}
+
+/// The library after an import, and what happened.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Imported {
+    pub library: Library,
+    pub added: usize,
+    pub replaced: usize,
+    /// Left out because the kind was full.
+    pub full: usize,
+}
+
+/// What importing `theirs` into `ours` would do, for `kinds` only. Nothing
+/// changes until [`apply_import`].
+#[must_use]
+pub fn plan_import(ours: &Library, theirs: &Library, kinds: &[LibKind]) -> ImportPlan {
+    let mut plan = ImportPlan::default();
+    for kind in kinds {
+        match kind {
+            LibKind::Gradients => plan_kind(*kind, &ours.gradients, &theirs.gradients, &mut plan),
+            LibKind::Brushes => plan_kind(*kind, &ours.brushes, &theirs.brushes, &mut plan),
+            LibKind::Machines => plan_kind(*kind, &ours.machines, &theirs.machines, &mut plan),
+            LibKind::Toolbar => plan_kind(*kind, &ours.toolbar, &theirs.toolbar, &mut plan),
+        }
+    }
+    plan
+}
+
+/// Names compared as a person would: case and outer spaces don't count.
+fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+fn plan_kind<T: Item>(kind: LibKind, ours: &[T], theirs: &[T], plan: &mut ImportPlan) {
+    let can_keep_both = !matches!(kind, LibKind::Toolbar);
+    for (index, t) in theirs.iter().enumerate() {
+        let fate = if let Some(j) = ours.iter().position(|o| o.key() == t.key()) {
+            if ours[j] == *t {
+                plan.already += 1;
+                continue;
+            }
+            Fate::Clash {
+                ours: j,
+                by_name: false,
+            }
+        } else if let Some(j) = ours.iter().position(|o| same_name(o.name(), t.name())) {
+            Fate::Clash {
+                ours: j,
+                by_name: true,
+            }
+        } else {
+            Fate::New
+        };
+        plan.items.push(Incoming {
+            kind,
+            index,
+            name: t.name().to_owned(),
+            fate,
+            can_keep_both,
+        });
+    }
+}
+
+/// Imports `theirs` into `ours` as `plan` says, with `choices[i]` for
+/// `plan.items[i]` (a missing choice is the default, Keep both). Nothing
+/// is replaced unless its choice is `Replace`.
+#[must_use]
+pub fn apply_import(
+    ours: &Library,
+    theirs: &Library,
+    plan: &ImportPlan,
+    choices: &[Choice],
+) -> Imported {
+    let mut out = Imported::default();
+    let picks = |kind: LibKind| {
+        plan.items
+            .iter()
+            .enumerate()
+            .filter(move |(_, inc)| inc.kind == kind)
+            .map(|(i, inc)| (inc, choices.get(i).copied().unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    out.library = Library {
+        gradients: apply_kind(
+            &ours.gradients,
+            &theirs.gradients,
+            &picks(LibKind::Gradients),
+            &mut out,
+        ),
+        brushes: apply_kind(
+            &ours.brushes,
+            &theirs.brushes,
+            &picks(LibKind::Brushes),
+            &mut out,
+        ),
+        machines: apply_kind(
+            &ours.machines,
+            &theirs.machines,
+            &picks(LibKind::Machines),
+            &mut out,
+        ),
+        toolbar: apply_kind(
+            &ours.toolbar,
+            &theirs.toolbar,
+            &picks(LibKind::Toolbar),
+            &mut out,
+        ),
+        other: ours.other.clone(),
+    };
+    out
+}
+
+/// `name`, or "name (2)", "name (3)"… the first that none of `taken` is,
+/// within `most` characters.
+fn free_name(name: &str, taken: &[String], most: usize) -> String {
+    let free = |n: &str| !taken.iter().any(|t| same_name(t, n));
+    if free(name) {
+        return name.to_owned();
+    }
+    (2..10_000)
+        .map(|n| {
+            let tail = format!(" ({n})");
+            let room = most.saturating_sub(tail.chars().count());
+            let base: String = name.chars().take(room).collect();
+            format!("{}{tail}", base.trim_end())
+        })
+        .find(|n| free(n))
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn apply_kind<T: Item>(
+    ours: &[T],
+    theirs: &[T],
+    picks: &[(&Incoming, Choice)],
+    out: &mut Imported,
+) -> Vec<T> {
+    let mut list = ours.to_vec();
+    let mut keys: BTreeSet<String> = ours.iter().chain(theirs).map(Item::key).collect();
+    let mut names: Vec<String> = ours.iter().map(|o| o.name().to_owned()).collect();
+    for (inc, choice) in picks {
+        let Some(item) = theirs.get(inc.index) else {
+            continue;
+        };
+        let add = match (inc.fate, choice) {
+            (_, Choice::Skip) => None,
+            (Fate::Clash { ours: j, .. }, Choice::Replace) => {
+                // Replacing only ever touches the library's own items, in
+                // place: indexes into `ours` stay right.
+                if let (Some(slot), Some(o)) = (list.get_mut(j), ours.get(j)) {
+                    *slot = item.with_key_of(o);
+                    out.replaced += 1;
+                }
+                None
+            }
+            (Fate::New, _) => Some(item.clone()),
+            (Fate::Clash { .. }, Choice::KeepBoth) => item.kept_both(&keys).map(|mut copy| {
+                copy.set_name(free_name(item.name(), &names, T::MAX_NAME));
+                copy
+            }),
+        };
+        if let Some(new) = add {
+            if list.len() >= T::MAX {
+                out.full += 1;
+                continue;
+            }
+            keys.insert(new.key());
+            names.push(new.name().to_owned());
+            list.push(new);
+            out.added += 1;
+        }
+    }
+    list
 }
 
 /// Merges two computers' changes to a shared library (ADR 0020 §5): `base`
@@ -639,6 +1031,154 @@ mod tests {
 
     // --- Merging (§5) --------------------------------------------------------
 
+    fn import(ours: &Library, theirs: &Library, choices: &[Choice]) -> (ImportPlan, Imported) {
+        let plan = plan_import(ours, theirs, &LibKind::ALL);
+        let done = apply_import(ours, theirs, &plan, choices);
+        (plan, done)
+    }
+
+    #[test]
+    fn an_import_lists_new_and_clashing_items_and_hides_ones_already_there() {
+        let ours = sample();
+        let mut theirs = sample();
+        theirs.gradients[1] = gradient(2, "Sea", 90); // same uid, other colours
+        theirs.gradients.push(gradient(9, "sunset ", 5)); // same name, other uid
+        theirs.gradients.push(gradient(10, "Dawn", 7)); // new
+        let plan = plan_import(&ours, &theirs, &LibKind::ALL);
+        // Sunset, the brush, the machine and the toolbar group are the same.
+        assert_eq!(plan.already, 4);
+        let fates: Vec<_> = plan
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.fate))
+            .collect();
+        assert_eq!(
+            fates,
+            [
+                (
+                    "Sea",
+                    Fate::Clash {
+                        ours: 1,
+                        by_name: false
+                    }
+                ),
+                (
+                    "sunset ",
+                    Fate::Clash {
+                        ours: 0,
+                        by_name: true
+                    }
+                ),
+                ("Dawn", Fate::New),
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_both_is_the_default_and_never_replaces() {
+        let ours = sample();
+        let mut theirs = Library::default();
+        theirs.gradients = vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)];
+        let (_, done) = import(&ours, &theirs, &[]);
+        let g = &done.library.gradients;
+        assert_eq!(done.added, 2);
+        assert_eq!(done.replaced, 0);
+        // The library's own are untouched, in place.
+        assert_eq!(g[..2], ours.gradients[..]);
+        // The clash came in beside it, under a new uid and name.
+        assert_eq!(g[2].name, "Sea (2)");
+        assert!(g[2].uid != 2 && g[2].uid != 10);
+        assert_eq!(g[2].gradient, theirs.gradients[0].gradient);
+        assert_eq!(g[3], theirs.gradients[1]);
+        // Written and read, it is a valid library.
+        assert_eq!(parse(&write(&done.library)).unwrap().0, done.library);
+    }
+
+    #[test]
+    fn replace_keeps_the_librarys_key_so_documents_follow() {
+        let ours = sample();
+        let mut theirs = Library::default();
+        theirs.machines = vec![MachineProfile {
+            name: "My laser".into(),
+            ..machine("their-laser", "My laser")
+        }];
+        theirs.gradients = vec![gradient(2, "Sea", 90)];
+        let (plan, done) = import(&ours, &theirs, &[Choice::Replace, Choice::Replace]);
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(done.replaced, 2);
+        assert_eq!(done.library.machines.len(), 1);
+        assert_eq!(done.library.machines[0].id, "my-laser");
+        assert_eq!(done.library.gradients[1], gradient(2, "Sea", 90));
+    }
+
+    #[test]
+    fn skip_leaves_the_library_as_it_was() {
+        let ours = sample();
+        let mut theirs = Library::default();
+        theirs.gradients = vec![gradient(2, "Sea", 90), gradient(10, "Dawn", 7)];
+        let (_, done) = import(&ours, &theirs, &[Choice::Skip, Choice::Skip]);
+        assert_eq!(done.library, ours);
+        assert_eq!(done.added + done.replaced, 0);
+    }
+
+    #[test]
+    fn a_toolbar_group_cant_be_kept_twice() {
+        let ours = sample();
+        let mut theirs = Library::default();
+        theirs.toolbar = vec![ToolbarGroup {
+            group: "create".into(),
+            pins: vec!["sketch.arc".into()],
+        }];
+        let (plan, done) = import(&ours, &theirs, &[Choice::KeepBoth]);
+        assert!(!plan.items[0].can_keep_both);
+        assert_eq!(done.library, ours, "keep both can't apply: nothing added");
+    }
+
+    #[test]
+    fn a_full_kind_takes_no_more_and_says_how_many() {
+        let ours = Library {
+            gradients: (1..=MAX_GRADIENTS as u64)
+                .map(|u| gradient(u, &format!("G{u}"), 0))
+                .collect(),
+            ..Library::default()
+        };
+        let theirs = Library {
+            gradients: vec![gradient(9000, "New", 1), gradient(9001, "Newer", 2)],
+            ..Library::default()
+        };
+        let (_, done) = import(&ours, &theirs, &[]);
+        assert_eq!(done.full, 2);
+        assert_eq!(done.library.gradients.len(), MAX_GRADIENTS);
+    }
+
+    #[test]
+    fn a_subset_holds_only_the_chosen_kinds() {
+        let mut lib = sample();
+        lib.other.insert("swatches".into(), serde_json::json!([]));
+        let sub = subset(&lib, &[LibKind::Gradients]);
+        assert_eq!(sub.gradients, lib.gradients);
+        assert!(sub.brushes.is_empty() && sub.machines.is_empty() && sub.toolbar.is_empty());
+        assert!(sub.other.is_empty());
+    }
+
+    #[test]
+    fn a_brush_file_reads_as_a_library_of_its_brushes() {
+        let b = vec![brush(1000, "Mine"), brush(1001, "Yours")];
+        let text = crate::brushes::write(&b).unwrap();
+        let (lib, skipped) = from_brush_file(&text).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(lib.brushes, b);
+        assert!(from_brush_file("{}").is_err());
+    }
+
+    #[test]
+    fn free_names_stay_within_the_limit() {
+        let long = "x".repeat(MAX_NAME);
+        let n = free_name(&long, std::slice::from_ref(&long), MAX_NAME);
+        assert_eq!(n.chars().count(), MAX_NAME);
+        assert!(n.ends_with(" (2)"));
+    }
+
     #[test]
     fn a_change_on_one_side_wins_over_no_change() {
         let base = sample();
@@ -797,6 +1337,22 @@ mod tests {
             }
 
             /// Any text is read or refused, never panicked on.
+            #[test]
+            fn an_import_never_loses_or_replaces_unasked(o in lib(), t in lib()) {
+                let plan = plan_import(&o, &t, &LibKind::ALL);
+                let skip = vec![Choice::Skip; plan.items.len()];
+                prop_assert_eq!(&apply_import(&o, &t, &plan, &skip).library, &o);
+                let done = apply_import(&o, &t, &plan, &[]);
+                // Every item of the library is still there, unchanged.
+                prop_assert_eq!(&done.library.gradients[..o.gradients.len()], &o.gradients[..]);
+                prop_assert_eq!(&done.library.brushes[..o.brushes.len()], &o.brushes[..]);
+                prop_assert_eq!(done.replaced, 0);
+                // And the result is a valid library with unique keys.
+                let (back, skipped) = parse(&write(&done.library)).unwrap();
+                prop_assert!(skipped.is_empty());
+                prop_assert_eq!(back, done.library);
+            }
+
             #[test]
             fn any_text_is_read_or_refused(s in ".{0,200}") {
                 let _ = parse(&s);
