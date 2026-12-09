@@ -396,41 +396,48 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
 }
 
 fn item_row(ui: &mut Ui, item: &Incoming, theirs: &Library, ours: &Library, choice: &mut Choice) {
-    ui.horizontal(|ui| match item.fate {
+    match item.fate {
         Fate::New => {
-            let mut on = *choice != Choice::Skip;
-            picture(ui, theirs, item.kind, item.index);
-            if crate::theme::checkbox(ui, &mut on, &item.name).changed() {
-                *choice = if on { Choice::KeepBoth } else { Choice::Skip };
-            }
-            ui.weak("new");
+            ui.horizontal(|ui| {
+                let mut on = *choice != Choice::Skip;
+                picture(ui, theirs, item.kind, item.index);
+                if crate::theme::checkbox(ui, &mut on, &item.name).changed() {
+                    *choice = if on { Choice::KeepBoth } else { Choice::Skip };
+                }
+                ui.weak("new");
+            });
         }
         Fate::Clash { ours: j, by_name } => {
-            picture(ui, theirs, item.kind, item.index);
-            ui.label(&item.name);
-            let why = if by_name {
-                "has the name of one of yours"
-            } else {
-                "is a changed copy of one of yours"
-            };
-            ui.weak(why).on_hover_ui(|ui| {
-                ui.label("Yours:");
-                ui.horizontal(|ui| {
-                    picture(ui, ours, item.kind, j);
-                    ui.label(name_of(ours, item.kind, j));
+            ui.horizontal_wrapped(|ui| {
+                picture(ui, theirs, item.kind, item.index);
+                ui.label(&item.name);
+                let why = if by_name {
+                    "has the name of one of yours"
+                } else {
+                    "is a changed copy of one of yours"
+                };
+                ui.weak(why).on_hover_ui(|ui| {
+                    ui.label("Yours:");
+                    ui.horizontal(|ui| {
+                        picture(ui, ours, item.kind, j);
+                        ui.label(name_of(ours, item.kind, j));
+                    });
                 });
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.radio_value(choice, Choice::Skip, "Skip");
-                ui.radio_value(choice, Choice::Replace, "Replace")
-                    .on_hover_text("Put it in place of yours");
+            // The choices on a line of their own, so they never cover the
+            // text in a narrow window.
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
                 if item.can_keep_both {
                     ui.radio_value(choice, Choice::KeepBoth, "Keep both")
                         .on_hover_text("Add it beside yours, renamed if the name is taken");
                 }
+                ui.radio_value(choice, Choice::Replace, "Replace")
+                    .on_hover_text("Put it in place of yours");
+                ui.radio_value(choice, Choice::Skip, "Skip");
             });
         }
-    });
+    }
 }
 
 fn name_of(lib: &Library, kind: LibKind, i: usize) -> String {
@@ -563,5 +570,81 @@ mod tests {
             });
         }
         assert!(io.export.is_some() && io.import.is_some(), "still open");
+    }
+
+    /// B8 hands-on: in a narrow window the choices sat over the clash's
+    /// text. They have a line of their own now.
+    #[test]
+    fn a_clash_row_never_covers_its_text() {
+        let lib = |blue| Library {
+            gradients: vec![g(1, "Sea", blue)],
+            ..Library::default()
+        };
+        let (ours, theirs) = (lib(0), lib(90));
+        let item = Incoming {
+            kind: LibKind::Gradients,
+            index: 0,
+            name: "Sea".to_owned(),
+            fate: Fate::Clash {
+                ours: 0,
+                by_name: false,
+            },
+            can_keep_both: true,
+        };
+        for width in [220.0, 300.0, 600.0] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut choice = Choice::KeepBoth;
+            let out = ctx.run_ui(input, |ui| item_row(ui, &item, &theirs, &ours, &mut choice));
+            let texts: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let why = texts
+                .iter()
+                .filter(|(t, _)| t.contains("changed copy") || t == "Sea")
+                .map(|(_, r)| *r)
+                .collect::<Vec<_>>();
+            let picks = texts
+                .iter()
+                .filter(|(t, _)| ["Keep both", "Replace", "Skip"].contains(&t.as_str()))
+                .map(|(_, r)| *r)
+                .collect::<Vec<_>>();
+            assert_eq!((why.len(), picks.len()), (2, 3), "{texts:?}");
+            for w in &why {
+                for p in &picks {
+                    assert!(!w.intersects(*p), "{w:?} under {p:?} at {width}");
+                }
+            }
+        }
+    }
+
+    /// B8 hands-on: a run of spaces had crept into a sentence.
+    #[test]
+    fn library_texts_have_no_runs_of_spaces() {
+        for src in [
+            include_str!("library_io.rs"),
+            include_str!("preferences.rs"),
+        ] {
+            for line in src.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for (n, quoted) in line.split('"').enumerate() {
+                    let words = quoted.trim();
+                    assert!(n % 2 == 0 || !words.contains("  "), "{line}");
+                }
+            }
+        }
     }
 }

@@ -147,7 +147,7 @@ fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask>
     });
     section(ui, "Library", |ui| {
         ui.label(
-            "Your gradients and brushes, in one file you can back up, share or take to              another computer.",
+            "Your gradients and brushes, in one file you can back up, share or take to another computer.",
         );
         ui.horizontal(|ui| {
             if ui.button("Export library…").clicked() {
@@ -170,7 +170,7 @@ fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask>
                 ask = Some(Ask::UndoImport);
             }
             ui.weak(
-                "Puts the whole library back as it was just before the import: every                  gradient and brush, not only the imported ones.",
+                "Puts the whole library back as it was just before the import: every gradient and brush, not only the imported ones.",
             );
         }
     });
