@@ -77,7 +77,8 @@ pub(crate) fn plan(
             e.geom,
             Geom::Line { .. } | Geom::Arc { .. } | Geom::Circle { .. } | Geom::Bezier { .. }
         );
-        if !curve || e.construction {
+        // A hidden outline (#698) has no stroke to expand.
+        if !curve || e.construction || e.style.stroke_off {
             continue;
         }
         doc.check_unlocked(e.layer)?;
@@ -543,5 +544,28 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// #698: a hidden outline has no stroke to expand; the document is left
+    /// as it was.
+    #[test]
+    fn a_hidden_outline_is_not_expanded() {
+        let (mut ed, ids) = l_doc(2.0);
+        ed.apply(&Command::SetStyle {
+            entities: ids.clone(),
+            patch: StylePatch {
+                stroke_on: Some(false),
+                ..StylePatch::default()
+            },
+        })
+        .unwrap();
+        let before = ed.document().clone();
+        let r = ed.apply(&Command::ExpandStyle {
+            entities: ids,
+            tol: super::DEFAULT_EXPAND_TOL,
+            mode: super::ExpandMode::Outline,
+        });
+        assert!(matches!(r, Err(crate::DocError::NothingToDo(_))), "{r:?}");
+        assert_eq!(*ed.document(), before);
     }
 }

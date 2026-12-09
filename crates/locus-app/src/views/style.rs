@@ -40,6 +40,8 @@ pub(crate) struct Shared {
     pub profile: Option<Option<WidthProfile>>,
     /// Brush (#430); `None` when the objects differ, `Some(None)` plain.
     pub brush: Option<Option<locus_doc::BrushUse>>,
+    /// Outline hidden (#698); `None` when the objects differ.
+    pub stroke_off: Option<bool>,
 }
 
 impl Shared {
@@ -73,6 +75,7 @@ impl Shared {
                 let first = it.next();
                 first.filter(|f| it.all(|x| x == *f)).cloned()
             },
+            stroke_off: same(styles.iter().map(|s| s.stroke_off)),
         }
     }
 
@@ -90,6 +93,9 @@ impl Shared {
         }
         if let Some(x) = &p.profile {
             self.profile = Some(x.clone());
+        }
+        if let Some(on) = p.stroke_on {
+            self.stroke_off = Some(!on);
         }
         self
     }
@@ -166,7 +172,12 @@ fn profile_targets(
 
 /// Does `patch` set a style that belongs to a whole path (#619)?
 fn path_wide(patch: &StylePatch) -> bool {
-    patch.cap.is_some() || patch.join.is_some() || patch.align.is_some() || patch.dash.is_some()
+    patch.cap.is_some()
+        || patch.join.is_some()
+        || patch.align.is_some()
+        || patch.dash.is_some()
+        // A shape's outline is hidden whole (#698).
+        || patch.stroke_on.is_some()
 }
 
 /// Do the paths of `ids` mix caps, joins, alignment or dashes (#619)?
@@ -303,7 +314,7 @@ impl AppState {
         if reaches {
             let alone = &mut self.view.path_alone;
             ui.horizontal(|ui| {
-                ui.label("Cap, join, align and dashes apply to:");
+                ui.label("Cap, join, align, dashes and Show outline apply to:");
                 for (v, label, hint) in [
                     (
                         false,
@@ -865,6 +876,7 @@ fn merge(into: &mut StylePatch, edit: &StylePatch) {
         extra: edit.extra.clone().or_else(|| into.extra.clone()),
         profile: edit.profile.clone().or_else(|| into.profile.clone()),
         brush: edit.brush.clone().or_else(|| into.brush.clone()),
+        stroke_on: edit.stroke_on.or(into.stroke_on),
     };
 }
 
@@ -1491,6 +1503,25 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
         .num_columns(2)
         .show(ui, |ui| {
             {
+                // #698: hides the line only; the fill it bounds stays.
+                ui.label("Outline");
+                ui.horizontal(|ui| {
+                    let mut shown = s.stroke_off != Some(true);
+                    if crate::theme::checkbox(ui, &mut shown, "Show outline")
+                        .on_hover_text(
+                            "Off hides the outline only: the fill inside still shows and                              exports, and the curves still take constraints and snap.                              A hidden outline isn't drawn, cut or plotted.",
+                        )
+                        .changed()
+                    {
+                        out.stroke_on = Some(shown);
+                    }
+                    if s.stroke_off == Some(true) {
+                        ui.weak("Hidden: only the fill shows");
+                    }
+                    mixed(ui, s.stroke_off.is_none());
+                });
+                ui.end_row();
+
                 ui.label("Stroke");
                 ui.horizontal(|ui| {
                     let mut by_layer = s.stroke == Some(Stroke::ByLayer);
@@ -1974,6 +2005,48 @@ mod tests {
         for id in sides {
             assert_eq!(cap_of(&c, id), Cap::Round, "one undo step");
         }
+    }
+
+    /// #698: Show outline off on one side hides the whole shape's outline
+    /// in one undo step, so its fill shows alone; the canvas paints no stroke
+    /// for it and draws its sketch lines as a guide.
+    #[test]
+    fn hiding_one_side_hides_the_whole_outline() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        let hidden = |c: &AppState, id: EntityId| {
+            c.document().entity(id).is_some_and(|e| e.style.stroke_off)
+        };
+        let stroked = |c: &AppState| {
+            let mut mesh = crate::views::canvas::StrokeMesh::default();
+            mesh.refresh(1, c.document(), &c.doc.scene);
+            mesh.parts(false, f64::INFINITY)
+                .map(|(t, _)| t.len())
+                .sum::<usize>()
+        };
+        let before = stroked(&c);
+        c.apply_style_patch(
+            &[sides[0]],
+            StylePatch {
+                stroke_on: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        for id in sides {
+            assert!(hidden(&c, id));
+            assert!(c.doc.scene.unstroked.contains(&id));
+        }
+        let after = stroked(&c);
+        assert!(
+            after < before,
+            "the rectangle's stroke is gone: {after} of {before}"
+        );
+        c.undo();
+        for id in sides {
+            assert!(!hidden(&c, id), "one undo step");
+        }
+        assert!(c.doc.scene.unstroked.is_empty());
+        assert_eq!(stroked(&c), before);
     }
 
     /// #619: This curve keeps the edit on the selected side.

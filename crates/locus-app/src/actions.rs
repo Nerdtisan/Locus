@@ -120,6 +120,7 @@ pub enum DisplayFlag {
     Points,
     Profiles,
     Fills,
+    HiddenOutlines,
 }
 
 impl DisplayFlag {
@@ -140,6 +141,7 @@ impl DisplayFlag {
             DisplayFlag::Points => &mut d.points,
             DisplayFlag::Profiles => &mut d.profiles,
             DisplayFlag::Fills => &mut d.fills,
+            DisplayFlag::HiddenOutlines => &mut d.hidden_outlines,
         }
     }
 }
@@ -1066,6 +1068,12 @@ pub static BUILTIN: &[Action] = &[
         DisplayFlag::Fills,
     ),
     display(
+        "view.hidden_outlines",
+        "Hidden outlines",
+        &["show hidden outlines", "no stroke", "fill only"],
+        DisplayFlag::HiddenOutlines,
+    ),
+    display(
         "view.profiles",
         "Profiles",
         &["show profiles", "regions"],
@@ -1342,6 +1350,7 @@ pub const VIEW_MENU: &[Item] = &[
     A("view.points"),
     A("view.profiles"),
     A("view.fills"),
+    A("view.hidden_outlines"),
 ];
 
 /// The navigation bar's Grid and snaps ▾ (design §2.4).
@@ -1361,6 +1370,7 @@ pub const DISPLAY_MENU: &[Item] = &[
     A("view.points"),
     A("view.profiles"),
     A("view.fills"),
+    A("view.hidden_outlines"),
     Sep,
     A("view.stroke_width"),
     A("view.machine_preview"),

@@ -186,6 +186,7 @@ fn trimmed_pieces_keep_their_style() {
         fill: Fill::None,
         opacity: 0.5,
         line: Default::default(),
+        stroke_off: false,
     };
     let a = line(&mut s, (0.0, 0.0), (10.0, 0.0), st.clone());
     line(&mut s, (5.0, -5.0), (5.0, 5.0), Style::default());

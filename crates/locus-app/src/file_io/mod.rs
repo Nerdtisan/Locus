@@ -1065,6 +1065,7 @@ impl FileIo {
                             let colour = match issue.severity {
                                 Severity::Error => ui.visuals().error_fg_color,
                                 Severity::Warning => ui.visuals().warn_fg_color,
+                                Severity::Info => ui.visuals().weak_text_color(),
                             };
                             let text = egui::RichText::new(&issue.message).color(colour);
                             if ui

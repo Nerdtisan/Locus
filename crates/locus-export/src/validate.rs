@@ -17,7 +17,13 @@ pub enum Severity {
     /// Blocks export until fixed or overridden.
     Error,
     Warning,
+    /// Worth knowing, nothing wrong: shown, never counted as a problem.
+    Info,
 }
+
+/// How the note on hidden outlines (#698) is raised. The owner may want a
+/// warning instead, for a Cut layer that cuts nothing: switch it here.
+pub const HIDDEN_STROKE: Severity = Severity::Info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueKind {
@@ -36,6 +42,9 @@ pub enum IssueKind {
     /// A gradient asks for hatch but is too dense to make (#620): written
     /// without its lines.
     GradientHatch,
+    /// Objects whose outline is hidden (#698): their fill goes out, their
+    /// outline isn't drawn, cut or scored.
+    HiddenStroke,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +61,8 @@ pub struct Issue {
 pub struct Counts {
     pub errors: usize,
     pub warnings: usize,
+    /// [`Severity::Info`] notes.
+    pub notes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -67,14 +78,11 @@ impl Report {
 
     #[must_use]
     pub fn counts(&self) -> Counts {
-        let errors = self
-            .issues
-            .iter()
-            .filter(|i| i.severity == Severity::Error)
-            .count();
+        let count = |s: Severity| self.issues.iter().filter(|i| i.severity == s).count();
         Counts {
-            errors,
-            warnings: self.issues.len() - errors,
+            errors: count(Severity::Error),
+            warnings: count(Severity::Warning),
+            notes: count(Severity::Info),
         }
     }
 
@@ -88,6 +96,7 @@ impl fmt::Display for Issue {
         let sev = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            Severity::Info => "note",
         };
         write!(f, "{sev}: {}", self.message)?;
         if !self.entities.is_empty() {
@@ -111,6 +120,7 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
     let mut issues = Vec::new();
     for layer in &model.layers {
         degenerate(layer, &mut issues);
+        hidden_strokes(layer, &mut issues);
         open_paths(layer, &mut issues);
         duplicates(layer, &mut issues);
         self_intersections(layer, &mut issues);
@@ -198,6 +208,31 @@ fn outside_bed(layer: &ExportLayer, bed: &Bed, out: &mut Vec<Issue>) {
             entities: strokes,
         });
     }
+}
+
+/// One note per layer naming every object whose outline is hidden (#698).
+fn hidden_strokes(layer: &ExportLayer, out: &mut Vec<Issue>) {
+    let n = layer.unstroked.len();
+    if n == 0 {
+        return;
+    }
+    let what = if layer.uses_object_style() {
+        "drawn"
+    } else {
+        "cut or marked"
+    };
+    out.push(Issue {
+        severity: HIDDEN_STROKE,
+        kind: IssueKind::HiddenStroke,
+        layer: layer.id,
+        entities: layer.unstroked.clone(),
+        message: format!(
+            "layer \"{}\": {n} object{} with the outline hidden: {} fill goes out, the outline isn't {what}",
+            layer.name,
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "its" } else { "their" },
+        ),
+    });
 }
 
 fn degenerate(layer: &ExportLayer, out: &mut Vec<Issue>) {
