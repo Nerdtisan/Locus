@@ -375,6 +375,7 @@ impl AppState {
             self.tool_input(ui, &resp, rect, settings);
         }
 
+        self.brush_drop_input(ui, rect);
         self.refresh_offset_edit();
         self.sync_machine_profile(settings);
         let painter = painter.with_clip_rect(rect);
@@ -393,6 +394,7 @@ impl AppState {
         };
         let (selection, hovered) = (&self.selection.items, self.selection.hover);
         let highlight = &self.selection.highlight;
+        let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
         let (flag_constraints, flag_entities) = self.flagged();
         self.draw_regions(&painter, rect, dark);
@@ -404,7 +406,10 @@ impl AppState {
                 Emphasis::Conflict
             } else if selection.contains(item.id) {
                 Emphasis::Selected
-            } else if hovered == Some(item.id) || highlight.contains(&item.id) {
+            } else if hovered == Some(item.id)
+                || highlight.contains(&item.id)
+                || drop_path.contains(&item.id)
+            {
                 Emphasis::Hover
             } else if (!display.points || item.derived_point)
                 && item.handle.is_none()
@@ -744,6 +749,44 @@ impl AppState {
         {
             self.tool_event(ToolEvent::Click(pick), None, settings.units);
             self.tools.typed.clear();
+        }
+    }
+
+    /// A brush dragged from the Brushes pane (#613, design §5): the path
+    /// under the pointer is drawn as hovered, and letting go over it selects
+    /// that path for the pane to draw with the brush, as a click on the
+    /// brush draws the selection: one undo step. Esc drops the brush.
+    fn brush_drop_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        self.selection.drop_path.clear();
+        let ctx = ui.ctx();
+        let Some(drag) = egui::DragAndDrop::payload::<crate::views::brushes::BrushDrag>(ctx) else {
+            return;
+        };
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            egui::DragAndDrop::clear_payload(ctx);
+            return;
+        }
+        // Over the canvas itself, not a window above it.
+        let Some(p) = ctx
+            .pointer_latest_pos()
+            .filter(|p| rect.contains(*p) && ctx.layer_id_at(*p) == Some(ui.layer_id()))
+        else {
+            return;
+        };
+        let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
+        let w = self.view.camera.to_world(p, rect);
+        let Some(id) = hit::pick_curve(&self.doc.scene.items, w, tol) else {
+            return;
+        };
+        let chain = crate::chain::chain(self.doc.sketcher.document(), id);
+        let path = if chain.is_empty() { vec![id] } else { chain };
+        ctx.set_cursor_icon(egui::CursorIcon::Copy);
+        if ui.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            self.selection.items.set_all(path);
+            self.view.dropped_brush = Some(drag.0);
+        } else {
+            self.selection.drop_path = path.into_iter().collect();
         }
     }
 
