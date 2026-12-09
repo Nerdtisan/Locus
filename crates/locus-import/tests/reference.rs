@@ -176,3 +176,41 @@ fn a_png_imports_as_a_locked_reference_image() {
         ImportError::BadImage
     );
 }
+
+/// #673: Insert image… draws an SVG as a locked reference picture at its
+/// real size, in one undo step; it is never exported and survives save and
+/// load. Import reference… still makes the same file geometry.
+#[test]
+fn an_svg_picture_is_a_locked_reference_image_never_exported() {
+    use locus_import::{picture_command_at, reference_command_at};
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="10mm" viewBox="0 0 30 10"><circle cx="5" cy="5" r="4" fill="#0a0"/></svg>"##;
+    let mut s = Sketcher::new(Document::new());
+    let plain = locus_export::svg::to_svg(s.document());
+    let centre = Vec2::new(5.0, 5.0);
+    let (cmd, warnings) = picture_command_at(s.document(), "C:/art/logo.svg", svg, centre).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    s.apply(&cmd).unwrap();
+    let doc = s.document();
+    assert!(doc.entities().is_empty(), "a picture, not geometry");
+    let (layer, img) = doc.images().iter().next().unwrap();
+    let l = doc.layer(*layer).unwrap();
+    assert_eq!(l.name, "logo.svg");
+    assert!(l.locked && !l.operation.is_exportable());
+    let (lo, hi) = img.rect();
+    let size = hi - lo;
+    assert!(
+        (size.x - 30.0).abs() < 1e-3 && (size.y - 10.0).abs() < 1e-3,
+        "{size:?}"
+    );
+    assert!(((lo + hi) * 0.5 - centre).length() < 1e-3);
+    assert_eq!(locus_export::svg::to_svg(doc), plain, "never exported");
+    let text = locus_doc::file::save(doc).unwrap();
+    let back = locus_doc::file::load(&text).unwrap();
+    assert_eq!(back.images(), doc.images(), "saved and loaded");
+    s.undo().unwrap();
+    assert!(s.document().images().is_empty(), "one undo step");
+    // The geometry import is unchanged.
+    let (cmd, _) = reference_command_at(s.document(), "logo.svg", svg, centre).unwrap();
+    s.apply(&cmd).unwrap();
+    assert!(s.document().images().is_empty() && !s.document().entities().is_empty());
+}

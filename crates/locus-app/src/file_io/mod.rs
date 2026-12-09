@@ -28,7 +28,8 @@ use std::path::PathBuf;
 pub enum Insert {
     Svg,
     Dxf,
-    /// An image to trace over (#390): PNG or JPEG, or BMP, TIFF, WebP or GIF as PNG (#630).
+    /// An image to trace over (#390): PNG or JPEG, or BMP, TIFF, WebP or GIF as PNG (#630),
+    /// or an SVG drawn as a picture (#673).
     Image,
     Any,
 }
@@ -39,7 +40,7 @@ impl Insert {
         match self {
             Insert::Svg => "SVG",
             Insert::Dxf => "DXF",
-            Insert::Image => "PNG, JPEG, BMP, TIFF, WebP or GIF",
+            Insert::Image => "PNG, JPEG, BMP, TIFF, WebP, GIF or SVG",
             Insert::Any => "SVG, DXF or an image",
         }
     }
@@ -49,9 +50,10 @@ impl Insert {
         match self {
             Insert::Svg => &["svg"],
             Insert::Dxf => &["dxf"],
-            // BMP, TIFF, WebP and GIF are converted to PNG (#630).
+            // BMP, TIFF, WebP and GIF are converted to PNG (#630); an SVG
+            // is drawn as one (#673).
             Insert::Image => &[
-                "png", "jpg", "jpeg", "bmp", "dib", "tif", "tiff", "webp", "gif",
+                "png", "jpg", "jpeg", "bmp", "dib", "tif", "tiff", "webp", "gif", "svg",
             ],
             Insert::Any => &[
                 "svg", "dxf", "png", "jpg", "jpeg", "bmp", "dib", "tif", "tiff", "webp", "gif",
@@ -65,7 +67,7 @@ impl Insert {
         match self {
             Insert::Svg => ".svg",
             Insert::Dxf => ".dxf",
-            Insert::Image => ".png,.jpg,.jpeg,.bmp,.dib,.tif,.tiff,.webp,.gif",
+            Insert::Image => ".png,.jpg,.jpeg,.bmp,.dib,.tif,.tiff,.webp,.gif,.svg",
             Insert::Any => ".svg,.dxf,.png,.jpg,.jpeg,.bmp,.dib,.tif,.tiff,.webp,.gif",
         }
     }
@@ -136,6 +138,9 @@ pub struct FileIo {
     /// Said with the next reference import's result: an animated GIF or
     /// WebP keeps only its first frame (#630).
     import_note: Option<String>,
+    /// The picker the reference import came from: Insert image… makes an
+    /// SVG a picture, the others make it geometry (#673).
+    reference_kind: Insert,
     /// A large image waiting for "Import downsampled" (#533).
     large_image: Option<LargeImage>,
     pending: Option<Action>,
@@ -176,6 +181,7 @@ impl FileIo {
             notice: None,
             reference_notice: None,
             import_note: None,
+            reference_kind: Insert::Any,
             large_image: None,
             pending: None,
             export: None,
@@ -393,7 +399,7 @@ impl FileIo {
         if ui
             .button("Import reference…")
             .on_hover_text(
-                "Add an SVG or DXF as locked reference geometry to trace, snap and constrain to, or an image (PNG, JPEG, BMP, TIFF, WebP or GIF) to trace over. It is never exported.",
+                "Add an SVG or DXF as locked reference geometry to trace, snap and constrain to, or an image (PNG, JPEG, BMP, TIFF, WebP or GIF) to trace over. It is never exported. For an SVG as a picture, use Insert image….",
             )
             .clicked()
         {
@@ -555,7 +561,7 @@ impl FileIo {
     fn take_brushes(&mut self, text: &str, canvas: &mut AppState, settings: &mut Settings) {
         match locus_export::brushes::parse(text) {
             Ok(b) => {
-                let n = locus_export::brushes::add_to_library(&mut settings.brushes, &b);
+                let n = locus_export::brushes::add_to_library(&mut settings.library.brushes, &b);
                 canvas.doc.notice = Some(match n {
                     0 => "Those brushes are already in the library, or it is full".to_owned(),
                     1 => "Added 1 brush to the library".to_owned(),
@@ -592,6 +598,7 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_import_reference(&mut self, canvas: &mut AppState, kind: Insert) {
         use std::io::Read;
+        self.reference_kind = kind;
         let Some(path) = rfd::FileDialog::new()
             .add_filter(kind.label(), kind.extensions())
             .pick_file()
@@ -620,6 +627,7 @@ impl FileIo {
 
     #[cfg(target_arch = "wasm32")]
     pub fn begin_import_reference(&mut self, _canvas: &mut AppState, kind: Insert) {
+        self.reference_kind = kind;
         self.web.pick_reference(kind.accept());
     }
 
@@ -686,7 +694,12 @@ impl FileIo {
     fn add_reference(&mut self, canvas: &mut AppState, name: &str, bytes: &[u8]) {
         // An image lands in the middle of the view (#390).
         let centre = canvas.view.camera.center;
-        match locus_import::reference_command_at(canvas.document(), name, bytes, centre) {
+        let import = if self.reference_kind == Insert::Image {
+            locus_import::picture_command_at
+        } else {
+            locus_import::reference_command_at
+        };
+        match import(canvas.document(), name, bytes, centre) {
             Ok((cmd, warnings)) => match canvas.apply(&cmd) {
                 Ok(()) => {
                     let image = matches!(&cmd, locus_doc::Command::Compound { commands, .. }
@@ -1674,7 +1687,7 @@ fn write_document(path: &Path, doc: &Document) -> Result<(), String> {
 /// Temp file in the same directory, flushed, then renamed over the target, so
 /// a failure at any point leaves the existing file untouched (SPEC §10).
 #[cfg(not(target_arch = "wasm32"))]
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write as _;
     let io = |e: std::io::Error| format!("Could not write the file ({}).", e.kind());
     let name = path.file_name().ok_or("Invalid file name.")?;
