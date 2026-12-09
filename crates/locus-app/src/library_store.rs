@@ -203,11 +203,18 @@ impl LibraryState {
                 self.home = Home::Live;
             }
             Ok(None) => {
-                // The file has gone (deleted, or a sync not yet down): start
-                // empty and write what is added.
-                settings.library = Library::default();
-                self.base = Library::default();
-                self.home = Home::Live;
+                // No file although the settings say it moved: deleted, or the
+                // settings were copied to another computer without it. The
+                // settings still hold what moved (frozen at the move), so move
+                // it again rather than start empty.
+                self.migrate(settings, None);
+                if self.home == Home::Live {
+                    self.say(
+                        "The library file was missing, so gradients and brushes \
+                         were moved to it again from the settings."
+                            .to_owned(),
+                    );
+                }
             }
             Err(why) => {
                 // Use the settings as they were at the move, read only.
@@ -573,6 +580,53 @@ mod tests {
         let st = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
         assert_eq!(st.home, Home::Live);
         assert_eq!(names(&file(&m)), ["Sea", "Mine"]);
+    }
+
+    /// B6 regression: settings that say "moved" but no library file (deleted,
+    /// or app settings copied to another folder or computer without it) must
+    /// not start empty: the frozen settings are moved again, said once.
+    #[test]
+    fn a_missing_library_is_moved_again_from_the_settings() {
+        let (m, store) = mem();
+        let mut s = old_settings();
+        let _ = LibraryState::start(store, &mut s, None);
+        assert_eq!(s.library_moved, ["gradients", "brushes"]);
+        // The settings travel without the library.
+        let (fresh, store) = mem();
+        let mut copied = s.clone();
+        copied.library = Library::default();
+        let mut st = LibraryState::start(store, &mut copied, None);
+        assert_eq!(st.home, Home::Live);
+        assert_eq!(names(&copied.library), ["Sunset", "Sea", "Mine"]);
+        assert_eq!(file(&fresh), copied.library);
+        assert_eq!(file(&fresh), file(&m));
+        assert!(
+            st.take_notice()
+                .is_some_and(|n| n.contains("library file was missing"))
+        );
+        assert_eq!(st.take_notice(), None, "said once");
+        // A later start finds the file and says nothing.
+        let mut st = LibraryState::start(Some(Box::new(fresh.clone())), &mut copied, None);
+        assert_eq!(st.take_notice(), None);
+        assert_eq!(names(&copied.library), ["Sunset", "Sea", "Mine"]);
+    }
+
+    /// Moved settings, no library file and a refusing disk: the frozen
+    /// settings are used, kept home, and the move is tried again.
+    #[test]
+    fn a_missing_library_that_cannot_be_written_keeps_the_settings() {
+        let (_, store) = mem();
+        let mut s = old_settings();
+        let _ = LibraryState::start(store, &mut s, None);
+        let (m, store) = mem();
+        *m.refuse.borrow_mut() = Some("the disk is full".into());
+        let mut st = LibraryState::start(store, &mut s, None);
+        assert_eq!(st.home, Home::Settings);
+        assert_eq!(names(&s.library), ["Sunset", "Sea", "Mine"]);
+        assert!(
+            st.take_notice()
+                .is_some_and(|n| n.contains("stay in the settings"))
+        );
     }
 
     #[test]
