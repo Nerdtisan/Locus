@@ -623,17 +623,7 @@ const TILE_ERROR: &str = "brush-tile-error";
 
 /// A tile on its own, on a straight path.
 fn tile_picture(ui: &mut Ui, salt: &str, art: &Artwork) {
-    let b = Brush {
-        name: String::new(),
-        uid: 0,
-        kind: BrushKind::Art {
-            art: art.clone(),
-            fit: ArtFit::Stretch,
-            start_len: 0.0,
-            end_len: 0.0,
-            colour: ArtColour::Keep,
-        },
-    };
+    let b = as_drawn(art);
     ui.push_id(salt, |ui| {
         let path = locus_region::Seg::Line {
             a: locus_geom::Vec2::ZERO,
@@ -643,6 +633,131 @@ fn tile_picture(ui: &mut Ui, salt: &str, art: &Artwork) {
         drawn(ui, &b, vec2(48.0, 26.0), Sense::hover(), make)
             .on_hover_text("The tile; the path runs left to right");
     });
+}
+
+/// `art` as a brush that draws it as it is along a straight path.
+fn as_drawn(art: &Artwork) -> Brush {
+    Brush {
+        name: String::new(),
+        uid: 0,
+        kind: BrushKind::Art {
+            art: art.clone(),
+            fit: ArtFit::Stretch,
+            start_len: 0.0,
+            end_len: 0.0,
+            colour: ArtColour::Keep,
+        },
+    }
+}
+
+/// A kept end of an art brush: its start or its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kept {
+    Start,
+    End,
+}
+
+impl Kept {
+    /// Where on the artwork its handle is, mm from the artwork's start.
+    fn at(self, len: f64, start: f64, end: f64) -> f64 {
+        match self {
+            Self::Start => start,
+            Self::End => len - end,
+        }
+    }
+
+    /// The kept lengths with this handle moved to `x`, mm along the
+    /// artwork; the two handles never cross.
+    fn moved(self, x: f64, len: f64, start: f64, end: f64) -> (f64, f64) {
+        match self {
+            Self::Start => (x.clamp(0.0, (len - end).max(0.0)), end),
+            Self::End => (start, (len - x).clamp(0.0, (len - start).max(0.0))),
+        }
+    }
+}
+
+/// The artwork with its kept start and end as two handles (#613, design
+/// §5). A handle shows where it is dragged and commits when let go, as the
+/// number fields do; the new start and end lengths then.
+fn kept_ends(ui: &mut Ui, art: &Artwork, start: f64, end: f64) -> Option<(f64, f64)> {
+    let b = as_drawn(art);
+    let len = art.length;
+    let path = locus_region::Seg::Line {
+        a: locus_geom::Vec2::ZERO,
+        b: locus_geom::Vec2::new(len, 0.0),
+    };
+    let resp = ui
+        .push_id("art-kept-ends", |ui| {
+            let make = || meshed(&b, vec![path], len, [0; 3]);
+            drawn(ui, &b, vec2(220.0, 48.0), Sense::hover(), make)
+        })
+        .inner;
+    let r = resp.rect;
+    // Where `drawn` put the artwork, from the triangles it keeps.
+    type Meshed = std::sync::Arc<(Brush, Vec<ColourMesh>)>;
+    let tris: Vec<[locus_geom::Vec2; 3]> = ui
+        .data(|d| d.get_temp::<Meshed>(resp.id.with("brush-picture")))
+        .map(|k| k.1.iter().flat_map(|(_, t)| t.iter().copied()).collect())
+        .unwrap_or_default();
+    let (mid, k) = frame(&tris, r)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let to_screen = |x: f64| r.center().x + ((x - mid.x) * k) as f32;
+    let to_art = |sx: f32| mid.x + f64::from(sx - r.center().x) / k;
+    let accent = ui.visuals().hyperlink_color;
+    let shade = accent.gamma_multiply(0.18);
+    let p = ui.painter_at(r);
+    let mut out = None;
+    for which in [Kept::Start, Kept::End] {
+        let id = resp.id.with(which);
+        let live: Option<f64> = ui.data(|d| d.get_temp(id));
+        let x = live.unwrap_or_else(|| which.at(len, start, end));
+        let sx = to_screen(x);
+        let hit = egui::Rect::from_center_size(Pos2::new(sx, r.center().y), vec2(12.0, r.height()));
+        let h = ui.interact(hit, id, Sense::drag());
+        if h.hovered() || h.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if h.dragged()
+            && let Some(q) = h.interact_pointer_pos()
+        {
+            let (s, e) = which.moved(to_art(q.x), len, start, end);
+            ui.data_mut(|d| d.insert_temp(id, which.at(len, s, e)));
+        }
+        if h.drag_stopped() {
+            ui.data_mut(|d| d.remove::<f64>(id));
+            if let Some(x) = live {
+                let moved = which.moved(x, len, start, end);
+                if moved != (start, end) {
+                    out = Some(moved);
+                }
+            }
+        }
+        let kept = match which {
+            Kept::Start => egui::Rect::from_x_y_ranges(r.left()..=sx, r.y_range()),
+            Kept::End => egui::Rect::from_x_y_ranges(sx..=r.right(), r.y_range()),
+        };
+        p.rect_filled(kept, 0.0, shade);
+        let width = if h.hovered() || h.dragged() { 3.0 } else { 2.0 };
+        p.line_segment(
+            [Pos2::new(sx, r.top()), Pos2::new(sx, r.bottom())],
+            Stroke::new(width, accent),
+        );
+        // A tab at the top to grab.
+        p.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(sx - 5.0, r.top()),
+                Pos2::new(sx + 5.0, r.top()),
+                Pos2::new(sx, r.top() + 7.0),
+            ],
+            accent,
+            Stroke::NONE,
+        ));
+        h.on_hover_text(match which {
+            Kept::Start => "Drag: how much of the artwork's start isn't stretched",
+            Kept::End => "Drag: how much of the artwork's end isn't stretched",
+        });
+    }
+    out
 }
 
 /// The fields of an art brush (#431).
@@ -687,6 +802,12 @@ fn art_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
         });
         ui.end_row();
         if *fit == ArtFit::Stretch {
+            ui.weak("Kept ends");
+            if let Some((s, e)) = kept_ends(ui, art, *start_len, *end_len) {
+                (*start_len, *end_len) = (s, e);
+                changed = true;
+            }
+            ui.end_row();
             ui.weak("Keep start");
             let most = 0.0..=art.length;
             let tip = "This much of the artwork's start isn't stretched (an arrow's tail)";
@@ -749,7 +870,18 @@ pub(crate) fn card(
     on: bool,
     add: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    ui.scope_builder(egui::UiBuilder::new().id(id).sense(Sense::click()), |ui| {
+    card_sensing(ui, id, on, Sense::click(), add)
+}
+
+/// [`card`] sensing `sense` as well, e.g. a drag.
+pub(crate) fn card_sensing(
+    ui: &mut Ui,
+    id: egui::Id,
+    on: bool,
+    sense: Sense,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().id(id).sense(sense), |ui| {
         // Last frame's interaction: the background goes under the content.
         let r = ui.response();
         let v = ui.style().interact_selectable(&r, on);
@@ -932,20 +1064,25 @@ fn flat(parts: Vec<ColourMesh>) -> Vec<[locus_geom::Vec2; 3]> {
     parts.into_iter().flat_map(|(_, t)| t).collect()
 }
 
-/// Triangles in mm, scaled and centred into `r` with a 4 pt margin, y up.
-fn fitted(tris: &[[locus_geom::Vec2; 3]], r: egui::Rect) -> Vec<[Pos2; 3]> {
-    let Some(b) = tris
+/// Where [`fitted`] puts `tris` in `r`: their middle in mm and the scale,
+/// points per mm.
+fn frame(tris: &[[locus_geom::Vec2; 3]], r: egui::Rect) -> Option<(locus_geom::Vec2, f64)> {
+    let b = tris
         .iter()
         .flatten()
         .map(|p| locus_geom::Aabb::from_points(*p, *p))
-        .reduce(locus_geom::Aabb::union)
-    else {
-        return Vec::new();
-    };
+        .reduce(locus_geom::Aabb::union)?;
     let room = r.shrink(4.0);
     let k = (f64::from(room.width()) / b.width().max(1e-9))
         .min(f64::from(room.height()) / b.height().max(1e-9));
-    let mid = b.min.lerp(b.max, 0.5);
+    Some((b.min.lerp(b.max, 0.5), k))
+}
+
+/// Triangles in mm, scaled and centred into `r` with a 4 pt margin, y up.
+fn fitted(tris: &[[locus_geom::Vec2; 3]], r: egui::Rect) -> Vec<[Pos2; 3]> {
+    let Some((mid, k)) = frame(tris, r) else {
+        return Vec::new();
+    };
     #[allow(clippy::cast_possible_truncation)]
     let at = |q: &locus_geom::Vec2| {
         r.center() + vec2(((q.x - mid.x) * k) as f32, -((q.y - mid.y) * k) as f32)
@@ -1273,6 +1410,20 @@ impl AppState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// #613: the kept-end handles stay on the artwork and never cross.
+    #[test]
+    fn kept_end_handles_stay_apart() {
+        let (len, start, end) = (10.0, 2.0, 3.0);
+        assert_eq!(Kept::Start.at(len, start, end), 2.0);
+        assert_eq!(Kept::End.at(len, start, end), 7.0);
+        assert_eq!(Kept::Start.moved(4.0, len, start, end), (4.0, 3.0));
+        assert_eq!(Kept::Start.moved(9.0, len, start, end), (7.0, 3.0));
+        assert_eq!(Kept::Start.moved(-1.0, len, start, end), (0.0, 3.0));
+        assert_eq!(Kept::End.moved(6.0, len, start, end), (2.0, 4.0));
+        assert_eq!(Kept::End.moved(1.0, len, start, end), (2.0, 8.0));
+        assert_eq!(Kept::End.moved(12.0, len, start, end), (2.0, 0.0));
+    }
 
     /// #430: a nib is made and applied in one step; the current style never
     /// names a brush that is gone.

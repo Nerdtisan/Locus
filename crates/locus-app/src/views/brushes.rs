@@ -12,7 +12,7 @@ use super::brush_ui::{self, Ask};
 use crate::actions::Shell;
 use crate::settings::Settings;
 use crate::state::AppState;
-use egui::{RichText, ScrollArea, TextEdit, Ui};
+use egui::{RichText, ScrollArea, Sense, TextEdit, Ui};
 use locus_doc::brush_art::{ArtDir, artwork_with, has_line_style, line_weight};
 use locus_doc::{
     ArtColour, ArtFit, Artwork, Brush, BrushId, BrushKind, BrushUse, Command, PatternFit, Span,
@@ -27,9 +27,13 @@ enum Show {
     Library,
 }
 
+/// A brush dragged from the pane onto a path on the canvas (#613).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrushDrag(pub(crate) Pick);
+
 /// A brush in the pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Pick {
+pub(crate) enum Pick {
     Doc(BrushId),
     /// By uid: bundled or the user's.
     Lib(u64),
@@ -547,6 +551,10 @@ impl BrushesView {
                     }
                 }
             });
+        // Dropped on a path: the canvas selected it; draw it as a click does.
+        if let Some(p) = app.view.dropped_brush.take() {
+            clicked = Some(p);
+        }
         if let Some(p) = clicked {
             self.picked = Some(p);
             self.confirm = None;
@@ -790,7 +798,7 @@ impl BrushesView {
     fn row(&self, ui: &mut Ui, pick: Pick, b: &Brush, tag: &str) -> bool {
         let on = self.picked == Some(pick);
         let size = egui::vec2(64.0, 34.0);
-        let r = brush_ui::card(ui, row_id(pick), on, |ui| {
+        let r = brush_ui::card_sensing(ui, row_id(pick), on, Sense::click_and_drag(), |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 brush_ui::picture(ui, b, size);
@@ -801,8 +809,10 @@ impl BrushesView {
         });
         // Resting on the row, or reaching it with Tab, shows the picture
         // larger (#655).
+        // Dragged onto a path, it draws that path (#613, design §5).
+        r.dnd_set_drag_payload(BrushDrag(pick));
         let tip = |ui: &mut Ui| {
-            ui.label("Click to draw the selection with it");
+            ui.label("Click to draw the selection with it, or drag it onto a path");
             brush_ui::enlarged(ui, b, size);
         };
         if r.has_focus() {
@@ -1434,6 +1444,12 @@ mod tests {
         let (mut app, l) = app_with_line();
         let mut p = Pane::new();
         p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
+        // Proportional: no kept-ends picture (#613) among the previews.
+        if let Some(Ok(b)) = p.v.draft.as_mut().map(|d| &mut d.brush)
+            && let BrushKind::Art { fit, .. } = &mut b.kind
+        {
+            *fit = locus_doc::ArtFit::Proportional;
+        }
         p.frame(&mut app, vec![]);
         let shown = p.pictures(&mut app, vec![]);
         let small = shown.iter().map(egui::Rect::width).fold(0.0, f32::max);
@@ -1618,6 +1634,91 @@ mod tests {
         assert!(!p.shows(&mut app, &note), "no note when thin");
         // Thin for the artwork: no note.
         assert!(heavy_note(0.4, 60.0).is_none());
+    }
+
+    /// #613 (design §5): a brush dragged from the pane onto a path draws
+    /// that path's whole chain, in one undo step, whatever was selected; the
+    /// path is drawn as hovered on the way.
+    #[test]
+    fn a_brush_dropped_on_a_path_draws_that_path() {
+        let (mut app, l) = app_with_line();
+        app.select_entities(&[]);
+        let mut v = BrushesView::default();
+        let mut settings = Settings::default();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut AppState, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                let at = |x0: f32, x1: f32| {
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_x_y_ranges(x0..=x1, 0.0..=700.0))
+                };
+                ui.scope_builder(at(0.0, 320.0), |ui| {
+                    ui.set_clip_rect(ui.max_rect());
+                    v.ui(ui, app, &mut settings);
+                });
+                ui.scope_builder(at(340.0, 900.0), |ui| {
+                    let mut status = crate::app::Status::default();
+                    app.canvas_ui(ui, &Settings::default(), &mut status);
+                });
+            });
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let starter = library::starters()[0].clone();
+        let row = ctx
+            .read_response(row_id(Pick::Lib(starter.uid)))
+            .unwrap()
+            .rect
+            .left_center()
+            + egui::vec2(20.0, 0.0);
+        let mid = app
+            .view
+            .camera
+            .to_screen(Vec2::new(4.5, 2.0), app.view.rect);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(row), button(row, true)],
+        );
+        for k in 1..=8 {
+            let t = k as f32 / 8.0;
+            frame(&mut app, vec![egui::Event::PointerMoved(row.lerp(mid, t))]);
+        }
+        assert!(
+            app.selection.drop_path.contains(&l),
+            "the path shows hovered"
+        );
+        frame(&mut app, vec![button(mid, false)]);
+        frame(&mut app, vec![]);
+        assert!(app.selection.drop_path.is_empty());
+        let e = app.document().entity(l).unwrap();
+        let used = e.style.line.brush.as_ref().map(|u| u.brush);
+        let copy = app.document().brushes().keys().next().map(|id| id.get());
+        assert!(
+            used.is_some() && used == copy,
+            "the line is drawn with the brush"
+        );
+        // One undo step takes it all back.
+        app.undo();
+        let e = app.document().entity(l).unwrap();
+        assert!(e.style.line.brush.is_none());
+        assert!(app.document().brushes().is_empty());
     }
 
     /// #613: selected text is something to make a brush from, and New from
