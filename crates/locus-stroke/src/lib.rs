@@ -33,6 +33,7 @@ mod jitter;
 mod measure;
 mod multi;
 mod nib;
+mod occlude;
 mod pattern;
 mod profile;
 mod scatter;
@@ -54,6 +55,7 @@ pub use jitter::{
 };
 pub use measure::PathMap;
 pub use multi::{LayerStroke, MAX_STROKE_LAYERS, StrokeLayer, layer_strokes, offset_chain};
+pub use occlude::occluded;
 pub use profile::{
     MAX_SIDE_FACTOR, MAX_WIDTH_POINTS, MIN_WIDTH_POINTS, ProfilePreset, WidthPoint, WidthProfile,
 };
