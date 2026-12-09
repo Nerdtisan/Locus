@@ -1719,6 +1719,7 @@ mod tests {
         let e = app.document().entity(l).unwrap();
         assert!(e.style.line.brush.is_none());
         assert!(app.document().brushes().is_empty());
+    }
 
     /// #613: selected text is something to make a brush from, and New from
     /// selection makes one of its letters.
