@@ -2018,6 +2018,10 @@ mod tests {
     /// Runs one frame of the registry's key dispatch with `key` pressed and
     /// the pointer over the canvas.
     fn press(c: &mut AppState, key: egui::Key) {
+        press_with(c, key, egui::Modifiers::NONE);
+    }
+
+    fn press_with(c: &mut AppState, key: egui::Key, modifiers: egui::Modifiers) {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             events: vec![egui::Event::Key {
@@ -2025,8 +2029,9 @@ mod tests {
                 physical_key: Some(key),
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::NONE,
+                modifiers,
             }],
+            modifiers,
             ..Default::default()
         };
         let reg = crate::actions::Registry::default();
@@ -2314,6 +2319,17 @@ mod tests {
         c.selection.items.set_all([p[0]]);
         c.select_chains();
         assert_eq!(c.selection.items.len(), 1);
+    }
+
+    /// Shift+B picks the Paint brush (#434); B alone stays the Brushes
+    /// pane's key and never picks it.
+    #[test]
+    fn shift_b_picks_the_paint_brush() {
+        let mut c = AppState::default();
+        press(&mut c, egui::Key::B);
+        assert_eq!(c.tool(), Tool::Select);
+        press_with(&mut c, egui::Key::B, egui::Modifiers::SHIFT);
+        assert_eq!(c.tool(), Tool::Paint);
     }
 
     /// The design's shortcut map (§5): tool letters pick tools; constraints

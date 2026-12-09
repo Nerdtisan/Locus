@@ -117,6 +117,9 @@ pub struct ToolState {
     pub(crate) eyedropper: bool,
     /// The last tool or command run from the registry, for Repeat (design §4).
     pub(crate) last_action: Option<String>,
+    /// The Paint brush's palette and the stroke being painted (#434).
+    pub(crate) paint: crate::views::canvas::paint::PaintSettings,
+    pub(crate) paint_stroke: Option<crate::views::canvas::paint::PaintStroke>,
 }
 
 impl Default for ToolState {
@@ -160,6 +163,8 @@ impl Default for ToolState {
             text_focus: false,
             eyedropper: false,
             last_action: None,
+            paint: Default::default(),
+            paint_stroke: None,
         }
     }
 }

@@ -566,6 +566,16 @@ pub static BUILTIN: &[Action] = &[
         &[key(Key::N)],
         Tool::Bezier,
     ),
+    // Shift+B: B alone is the Brushes pane; chords are matched first.
+    draw(
+        "sketch.paint",
+        Group::Create,
+        &[
+            "brush", "freehand", "paint", "draw", "pressure", "contour", "pencil",
+        ],
+        &[shift(Key::B)],
+        Tool::Paint,
+    ),
     draw(
         "sketch.point",
         Group::Create,

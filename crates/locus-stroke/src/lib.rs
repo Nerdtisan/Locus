@@ -29,6 +29,7 @@ mod brushed;
 mod chain;
 mod dash;
 mod fill;
+mod freehand;
 mod jitter;
 mod measure;
 mod multi;
@@ -48,6 +49,10 @@ pub use brush::{
 pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};
 pub use dash::{CORNER_TURN, Dash, DashAlign, MAX_DASH_LEN, MAX_DASH_PAIRS, dashes, sub_chain};
+pub use freehand::{
+    Freehand, MAX_CUBICS, MAX_SAMPLES, MAX_SPEED_FACTOR, MIN_SPEED_FACTOR,
+    Options as FreehandOptions, Sample, freehand,
+};
 pub use jitter::{
     ColourJitter, DEFAULT_MAX_COLOURS, JitterEach, ListColour, ListOrder, MAX_COLOURS_LIMIT,
     MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT,
