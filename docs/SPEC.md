@@ -199,6 +199,8 @@ Distance (point–point, point–line, line–line parallel), horizontal distanc
 ### 6.1 Sketch tools (v1)
 Line / polyline, rectangle (2-point, centre, 3-point rotated), circle (centre, 2-point, 3-point), arc (3-point, centre, tangent), polygon (inscribed/circumscribed, n sides), slot, Bézier pen tool, point.
 
+**Paint brush (M6, #434, Shift+B; m6-design §5):** a freehand drag with the mouse, pen or touch becomes one chain of joined Bézier curves (fitted within a tolerance that grows with **Smoothing**, 0–100, default 50) with a width profile (§4): from a pen's pressure, or with a mouse from its speed, subtly (0.6–1.2 × the width; **Speed affects width**, on by default, turns it off). With **Contour** on, the stroke's closed outline is added instead (as **Expand to geometry**). One undo step; no format change. The palette's settings belong to the tool, not the document. Bounded: at most 20 000 samples a stroke (more are thinned evenly, never refused) and 2 000 curves (the tolerance widens until it fits). Pressure for a calligraphic nib's Pressure variation is not stored yet.
+
 **Closing near the start (M6, #662):** a line or pen chain closes when a click lands on its first point. With **Preferences ▸ Drawing ▸ Close shapes near the start** on (off by default; an app setting, not stored in the document), a click within the **Close distance** (screen points, 6–40, default 12, never less than the snap radius) closes it on that point, even where the grid or a curve is nearer, and the point's snap marker shows first.
 
 ### 6.2 Modify tools (v1)

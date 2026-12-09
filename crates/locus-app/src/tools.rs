@@ -59,6 +59,9 @@ pub enum Tool {
     /// Inspect ▸ Measure (#386, design §2): two snapped clicks; the distance,
     /// Δx, Δy and angle go to the status bar. Never changes the document.
     Measure,
+    /// Paint brush (#434, m6-design §5): a freehand drag becomes a path with
+    /// a width profile (`views/canvas/paint.rs`); clicks do nothing.
+    Paint,
 }
 
 impl Tool {
@@ -100,6 +103,7 @@ impl Tool {
             Tool::Bezier => "Bézier Pen",
             Tool::Text => "Text",
             Tool::Measure => "Measure",
+            Tool::Paint => "Paint brush",
             Tool::ArcThreePoint => "3-Point Arc",
             Tool::ArcCentre => "Center Point Arc",
         }
@@ -155,6 +159,7 @@ impl Tool {
             (Tool::Text, _) => "Text: set the text in the dialog, then click to place it",
             (Tool::Measure, 0) => "Measure: click the first point (snaps to points and curves)",
             (Tool::Measure, _) => "Measure: click the second point (Esc cancels)",
+            (Tool::Paint, _) => "Paint brush: drag to paint a stroke (Esc leaves the tool)",
             (Tool::Bezier, 0) => "Bézier: click the start (drag for a smooth point)",
             (Tool::Bezier, _) => {
                 "Bézier: click a corner, drag for a smooth point, click the start to close (Enter finishes)"
@@ -573,7 +578,7 @@ impl Draft {
                 self.nodes.len() < 2
             }
             Tool::Circle2 | Tool::Circle3 | Tool::Bezier | Tool::Text | Tool::Measure => true,
-            Tool::ArcTangent => false,
+            Tool::ArcTangent | Tool::Paint => false,
             // The "through" click is only a guide.
             Tool::ArcThreePoint => self.nodes.len() < 2,
         }
@@ -613,7 +618,7 @@ impl Draft {
             self.construction,
         );
         match self.tool {
-            Tool::Select => Outcome::Pending,
+            Tool::Select | Tool::Paint => Outcome::Pending,
             Tool::Point => {
                 // A point already there needs no second one.
                 if here.id().is_some() {

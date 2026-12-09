@@ -34,6 +34,7 @@ mod mirror_tool;
 mod offset_handle;
 mod offset_tool;
 mod offsets;
+pub(crate) mod paint;
 mod path_text_tool;
 mod pattern_labels;
 mod pattern_tool;
@@ -366,6 +367,8 @@ impl AppState {
                 self.offset_note_click(&resp, rect);
                 self.pick_and_select(ui, &resp, rect, settings.units, true);
             }
+        } else if self.tool() == Tool::Paint {
+            self.paint_input(ui, &resp, rect, settings.expand_tol);
         } else {
             self.tool_input(ui, &resp, rect, settings);
         }
@@ -976,6 +979,10 @@ impl AppState {
             {
                 Self::draw_snap_marks(frame, painter, pick);
             }
+            return;
+        }
+        if self.tool() == Tool::Paint {
+            self.draw_paint_preview(frame);
             return;
         }
         let Some(pick) = self.tools.cursor else {
