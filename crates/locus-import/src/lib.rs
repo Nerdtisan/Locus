@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Parsers for reference geometry: SVG (#241) and DXF (#242), and PNG /
-//! JPEG reference images (#390, [`raster`]).
+//! JPEG reference images (#390, [`raster`]), and SVG drawn as a reference
+//! picture (#673, [`svg_picture`]).
 //!
 //! Imports are **never** editable native documents (SPEC §1 non-goals): the
 //! parsers turn a file into [`ImportShape`]s in millimetres, and
@@ -19,6 +20,7 @@ mod downsample;
 mod dxf;
 pub mod raster;
 mod svg;
+pub mod svg_picture;
 
 use locus_doc::reference::ImportShape;
 
@@ -224,6 +226,23 @@ pub fn reference_command_at(
     let cmd = locus_doc::reference::import_shapes_command(doc, &name, &imported.shapes)
         .map_err(|e| ImportError::Document(e.to_string()))?;
     Ok((cmd, imported.warnings))
+}
+
+/// As [`reference_command_at`], for a picture to trace over (INSERT ▸
+/// Insert image…, #673): an SVG is drawn as a reference **image** at its
+/// own real size, centred on `centre`, instead of becoming geometry. Any
+/// other file is imported as [`reference_command_at`] does.
+pub fn picture_command_at(
+    doc: &locus_doc::document::Document,
+    file_name: &str,
+    bytes: &[u8],
+    centre: locus_geom::Vec2,
+) -> Result<(locus_doc::command::Command, Vec<String>), ImportError> {
+    if detect(file_name, bytes) != Some(Format::Svg) {
+        return reference_command_at(doc, file_name, bytes, centre);
+    }
+    let (image, warnings) = svg_picture::reference_image(bytes, centre)?;
+    Ok((image_command(doc, &layer_name(file_name), image), warnings))
 }
 
 /// The layer is named after the file, without any directory.
