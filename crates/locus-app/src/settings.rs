@@ -106,6 +106,18 @@ pub struct Settings {
     /// in its own file by `library_store`, never in the settings.
     #[serde(skip)]
     pub library: locus_export::library::Library,
+    /// Why GPU blending can't be used on this computer, if it can't (#565):
+    /// found at start from the graphics device, never stored.
+    #[serde(skip, default = "no_gpu")]
+    pub gpu_unavailable: Option<&'static str>,
+}
+
+/// Until the app has looked at the graphics device.
+pub const NO_GPU: &str = "Not available: Locus isn't drawing with a graphics device.";
+
+#[allow(clippy::unnecessary_wraps)]
+fn no_gpu() -> Option<&'static str> {
+    Some(NO_GPU)
 }
 
 /// Drawing preferences (Preferences ▸ Drawing, #662).
@@ -154,7 +166,7 @@ pub enum BlendRenderer {
     /// In software, by the code that writes a PNG.
     #[default]
     Raster,
-    /// By the graphics card. Not built yet.
+    /// By the graphics card, where it can.
     Gpu,
 }
 
@@ -178,15 +190,6 @@ impl BlendRenderer {
             BlendRenderer::Gpu => "Drawn by the graphics card, smooth while zooming",
         }
     }
-
-    /// Why it can't be used here, if it can't.
-    #[must_use]
-    pub const fn unavailable(self) -> Option<&'static str> {
-        match self {
-            BlendRenderer::Raster => None,
-            BlendRenderer::Gpu => Some("Not available yet: it needs a GPU trial first."),
-        }
-    }
 }
 
 fn lenient_renderer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BlendRenderer, D::Error> {
@@ -199,9 +202,18 @@ impl Settings {
     /// used.
     #[must_use]
     pub fn blending(&self) -> BlendRenderer {
-        match self.blend_renderer.unavailable() {
+        match self.unavailable(self.blend_renderer) {
             None => self.blend_renderer,
             Some(_) => BlendRenderer::Raster,
+        }
+    }
+
+    /// Why `r` can't be used here, if it can't.
+    #[must_use]
+    pub fn unavailable(&self, r: BlendRenderer) -> Option<&'static str> {
+        match r {
+            BlendRenderer::Raster => None,
+            BlendRenderer::Gpu => self.gpu_unavailable,
         }
     }
 }
@@ -384,6 +396,7 @@ impl Default for Settings {
             drawing: Drawing::default(),
             library_moved: Vec::new(),
             library: locus_export::library::Library::default(),
+            gpu_unavailable: no_gpu(),
         }
     }
 }
@@ -507,6 +520,7 @@ mod tests {
             },
             library_moved: vec!["gradients".into()],
             library: locus_export::library::Library::default(),
+            gpu_unavailable: no_gpu(),
         };
         assert_eq!(Settings::from_json(&s.to_json().unwrap_or_default()), s);
     }
@@ -655,7 +669,12 @@ mod tests {
             auto_constrain: false,
             ..Settings::default()
         };
-        assert_eq!(s.blending(), BlendRenderer::Raster);
+        assert_eq!(s.blending(), BlendRenderer::Raster, "no graphics device");
+        let here = Settings {
+            gpu_unavailable: None,
+            ..s.clone()
+        };
+        assert_eq!(here.blending(), BlendRenderer::Gpu);
         let mut v = serde_json::to_value(&s).unwrap_or_default();
         let back: Option<Settings> = serde_json::from_value(v.clone()).ok();
         assert_eq!(back.map(|b| b.blend_renderer), Some(BlendRenderer::Gpu));

@@ -370,6 +370,14 @@ pub fn view(
     Some(pixmap.take())
 }
 
+/// `data`, premultiplied RGBA8 of `size` pixels, as a PNG file: for
+/// pictures made elsewhere (the GPU blending check, #565).
+#[must_use]
+pub fn encode_premultiplied(data: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
+    let size = tiny_skia::IntSize::from_wh(size.0, size.1)?;
+    Pixmap::from_vec(data.to_vec(), size)?.encode_png().ok()
+}
+
 /// Combine a blended layer's picture `src` onto `dst` in `mode` at
 /// `opacity` (#459): the W3C compositing formulas, source-over.
 ///

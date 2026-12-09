@@ -187,19 +187,16 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         app.plugins.attach(&mut app.state, &mut app.files);
         app.state.doc.notice = app.library.take_notice();
-        // GPU blending (#565) on eframe's own device: egui's pass is
-        // multisampled on the desktop only (#617). Readied only once it can
-        // be chosen (ADR 0021's last step turns it on), so until then no
-        // start compiles its shaders.
-        if crate::settings::BlendRenderer::Gpu.unavailable().is_none()
-            && let Some(rs) = cc.wgpu_render_state.as_ref()
-        {
+        // GPU blending (#565) on eframe's own device, where it can be used:
+        // egui's pass is multisampled on the desktop only (#617).
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
             #[cfg(not(target_arch = "wasm32"))]
             let msaa = u32::from(crate::render::MSAA_SAMPLES);
             #[cfg(target_arch = "wasm32")]
             let msaa = 1;
-            app.state.view.blend.gpu = crate::views::canvas::GpuBlend::install(rs, msaa);
+            app.state.view.blend.gpu = crate::views::canvas::GpuBlend::probe(rs, msaa);
         }
+        app.settings.gpu_unavailable = app.state.view.blend.gpu.unavailable();
         app
     }
 
