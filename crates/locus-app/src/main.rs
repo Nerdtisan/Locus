@@ -18,6 +18,7 @@ mod grid;
 mod hit;
 mod infer;
 mod layout;
+mod library_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp;
 mod modify_tool;
