@@ -15,6 +15,7 @@ pub mod brushes;
 pub mod dxf;
 pub mod exporter;
 pub mod fix;
+pub mod gpu_scene;
 pub mod gradient;
 pub mod gradient_expand;
 pub mod gradient_hatch;
