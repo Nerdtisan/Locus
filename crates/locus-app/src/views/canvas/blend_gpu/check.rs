@@ -77,7 +77,18 @@ pub(crate) fn run(out: &Path, file: Option<&Path>) -> Result<String, String> {
             let _ = writeln!(report, "no device");
             continue;
         };
-        adapter_report(&mut report, out, n, &device, &queue, &model, &scene, lo, hi);
+        adapter_report(
+            &mut report,
+            out,
+            n,
+            info.device_type,
+            &device,
+            &queue,
+            &model,
+            &scene,
+            lo,
+            hi,
+        );
     }
     std::fs::write(out.join("report.txt"), &report).map_err(|e| format!("the report: {e}"))?;
     Ok(report)
@@ -88,6 +99,7 @@ fn adapter_report(
     report: &mut String,
     out: &Path,
     n: usize,
+    kind: wgpu::DeviceType,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     model: &ExportModel,
@@ -102,7 +114,7 @@ fn adapter_report(
             v.push(e.to_string());
         }
     }));
-    let caps = caps_of(device);
+    let caps = caps_of(device, kind);
     let fault = Arc::new(Mutex::new(None));
     let mut gpu = Gpu::new(device, PICTURE, 1, caps, fault.clone());
     let allocated = |device: &wgpu::Device| {
@@ -118,7 +130,7 @@ fn adapter_report(
             size.0,
             size.1,
             mb(target_bytes(size)),
-            mb(super::MAX_TARGET_BYTES)
+            mb(caps.max_target)
         );
         if size.0 > caps.max_side || size.1 > caps.max_side {
             let _ = writeln!(

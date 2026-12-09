@@ -18,7 +18,8 @@
 //! row while the view moves, stops it for the session; the canvas then
 //! draws with the Raster preview, and the status bar says so once. It is
 //! used only when the device isn't a software renderer, the canvas fits the
-//! card's largest texture and its pictures stay under [`MAX_TARGET_BYTES`].
+//! card's largest texture and its pictures stay under the cap for its kind
+//! of card ([`MAX_TARGET_BYTES`]).
 //! Nothing in the document or the exports depends on it.
 
 use egui::Rect;
@@ -37,8 +38,13 @@ const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const STENCIL: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// Samples per pixel of a group's picture.
 const SAMPLES: u32 = 4;
-/// Most bytes the off-screen pictures may take (ADR 0021).
-pub(crate) const MAX_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Most bytes the off-screen pictures may take (ADR 0021): on a card with
+/// memory of its own, then on one that shares the system's (an integrated
+/// GPU, too slow at those sizes anyway). wgpu doesn't report a card's memory,
+/// so its kind stands in. Measured on #565: a 4K canvas holds 384 MB and
+/// draws in 3.5 ms on a discrete card; an out-of-memory error stops GPU
+/// blending for the session and Raster takes over.
+pub(crate) const MAX_TARGET_BYTES: (u64, u64) = (512 * 1024 * 1024, 256 * 1024 * 1024);
 /// Most bytes of per-shape paint data in one scene.
 const MAX_SHAPE_BYTES: u64 = 64 * 1024 * 1024;
 /// A frame slower than this, seconds, counts as slow (ADR 0021).
@@ -59,6 +65,8 @@ pub(crate) struct Caps {
     align: u64,
     /// Largest buffer.
     max_buffer: u64,
+    /// Most bytes the pictures may take on this card.
+    max_target: u64,
 }
 
 /// The GPU side of the canvas's blending, kept with the Raster preview.
@@ -116,7 +124,7 @@ impl GpuBlend {
             me.caps = Err("Not available: this computer draws with a software renderer.");
             return me;
         }
-        me.caps = Ok(caps_of(&rs.device));
+        me.caps = Ok(caps_of(&rs.device, rs.adapter.get_info().device_type));
         me.device = Some((rs.clone(), msaa));
         me
     }
@@ -157,7 +165,7 @@ impl GpuBlend {
         if size.0 > caps.max_side || size.1 > caps.max_side {
             return Some("The canvas is larger than the graphics card's largest picture.");
         }
-        if target_bytes(size) > MAX_TARGET_BYTES {
+        if target_bytes(size) > caps.max_target {
             return Some("The canvas needs more graphics memory than GPU blending may use.");
         }
         None
@@ -247,12 +255,22 @@ impl GpuBlend {
     }
 }
 
-fn caps_of(device: &wgpu::Device) -> Caps {
+fn caps_of(device: &wgpu::Device, kind: wgpu::DeviceType) -> Caps {
     let limits = device.limits();
     Caps {
         max_side: limits.max_texture_dimension_2d,
         align: stride(limits.min_uniform_buffer_offset_alignment),
         max_buffer: limits.max_buffer_size,
+        max_target: max_target(kind),
+    }
+}
+
+/// The picture cap for a kind of card: only a discrete one has memory of
+/// its own to spare.
+fn max_target(kind: wgpu::DeviceType) -> u64 {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => MAX_TARGET_BYTES.0,
+        _ => MAX_TARGET_BYTES.1,
     }
 }
 
@@ -1383,14 +1401,19 @@ mod tests {
 
     #[test]
     fn the_pictures_are_bounded() {
-        // A 4K canvas would need more than the cap; a typical one fits.
-        assert!(target_bytes((3840, 2160)) > MAX_TARGET_BYTES);
-        assert!(target_bytes((2560, 1440)) <= MAX_TARGET_BYTES);
+        // A 4K canvas fits a discrete card's cap, not an integrated one's;
+        // a 2560x1440 one fits both.
+        use wgpu::DeviceType as D;
+        assert!(target_bytes((3840, 2160)) <= max_target(D::DiscreteGpu));
+        assert!(target_bytes((3840, 2160)) > max_target(D::IntegratedGpu));
+        assert!(target_bytes((2560, 1440)) <= max_target(D::IntegratedGpu));
+        assert_eq!(max_target(D::Other), MAX_TARGET_BYTES.1);
         let gpu = GpuBlend {
             caps: Ok(Caps {
                 max_side: 8192,
                 align: 256,
                 max_buffer: 1 << 28,
+                max_target: max_target(D::IntegratedGpu),
             }),
             ..GpuBlend::default()
         };
