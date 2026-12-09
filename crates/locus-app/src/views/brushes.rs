@@ -1619,4 +1619,52 @@ mod tests {
         // Thin for the artwork: no note.
         assert!(heavy_note(0.4, 60.0).is_none());
     }
+
+    /// #613: selected text is something to make a brush from, and New from
+    /// selection makes one of its letters.
+    #[test]
+    fn a_brush_can_be_made_from_text() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style: Style::default(),
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let anchor = add(Geom::Point { pos: Vec2::ZERO });
+        let dir = add(Geom::Point {
+            pos: Vec2::new(10.0, 0.0),
+        });
+        let text = locus_doc::TextData::new(
+            "Lo",
+            locus_text::FontRef::bundled(locus_text::BundledFont::Figtree),
+            10.0,
+            locus_text::Align::Left,
+            1.0,
+            &locus_text::BundledProvider,
+        )
+        .unwrap();
+        let t = add(Geom::Text {
+            anchor,
+            dir,
+            text: Box::new(text),
+        });
+        let mut app = AppState::default();
+        app.load(ed.into_document());
+        app.select_entities(&[t]);
+        assert_eq!(app.brush_sources(), vec![t]);
+        let d = Draft::new(&app, app.brush_sources(), Type::Art);
+        let b = d.brush.as_ref().unwrap();
+        let BrushKind::Art { art, .. } = &b.kind else {
+            panic!("an art brush");
+        };
+        // L, and O with its counter.
+        assert_eq!(art.shapes.len(), 2);
+        assert!(art.shapes.iter().any(|s| s.loops.len() == 2));
+    }
 }
