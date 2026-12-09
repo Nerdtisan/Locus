@@ -1375,7 +1375,7 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
             let at = |t: f64| center + Vec2::from_angle(t) * radius;
             if sweep.abs() >= core::f64::consts::TAU - 1e-9 {
                 // A whole circle keeps its direction: an outline's hole
-                // runs the other way, and is filled non-zero (#565).
+                // runs the other way, and is filled non-zero (#692).
                 (Shape::Circle(Circle { center, radius }), sweep < 0.0)
             } else if sweep >= 0.0 {
                 (
@@ -1794,7 +1794,7 @@ mod tests {
     use super::testutil::*;
     use super::*;
 
-    /// #565: a closed circle's stroke outline is a ring, its hole running
+    /// #692: a closed circle's stroke outline is a ring, its hole running
     /// the other way, so filling it non-zero (the PNG writer's inside and
     /// outside strokes, the GPU scene's every stroke) leaves the middle
     /// empty. A whole-circle piece used to lose its direction.
