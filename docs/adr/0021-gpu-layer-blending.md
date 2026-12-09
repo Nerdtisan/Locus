@@ -1,6 +1,6 @@
 # ADR-0021: GPU layer blending: a wgpu paint callback beside the Raster preview
 
-- **Status:** Accepted 2026-12-09, with the step 3 measurements below. The owner chose option B on 2026-12-02 (#565): GPU blending as an option in Preferences, Raster the default. The size of the picture cap waits on the owner (see step 3); **macOS and Linux: not yet measured.**
+- **Status:** Accepted 2026-12-09, with the step 3 measurements below. The owner chose option B on 2026-12-02 (#565): GPU blending as an option in Preferences, Raster the default; and on 2026-12-09 the memory cap: 512 MB on a discrete GPU, 256 MB on an integrated one. **macOS and Linux: not yet measured.**
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §3` (frame budget, targets), `§6.3` (layer blending); ADR 0001 (egui painter, wgpu callback as escape hatch), ADR 0019 decision 6
 - **Issue:** Nerdtisan/Locus#565 (blending #459)
@@ -105,7 +105,13 @@ Without an error scope, wgpu's default is to panic, so every resource has to be 
 
    - **Memory**, by the driver allocator's own report: 99, 176 and 384 MB allocated at those three sizes (reserved in 256 MB blocks: 256, 512, 768 MB). The estimate the cap is checked against is within 15 % of that.
    - **Against Raster, pixel by pixel:** mean difference 0.10–0.17 of 255 on every adapter, 0.4 % of pixels off by more than 16, all at shape edges (antialiasing) or 1-level banding in gradients. Zoomed out 10×, the mean is 0.014. Strokes thinner than a pixel stay unbroken but are fainter than Raster's, which widens them to a pixel; on screen the canvas's own outlines are drawn over both, and no line vanished.
-   - **Cap by kind of card** (`MAX_TARGET_BYTES`, one pair of constants): 512 MB on a discrete card, so a 4K canvas draws on the GPU (3.5 ms against 830 ms); 256 MB on an integrated one, which shares the system's memory and is too slow at those sizes anyway. wgpu reports no memory size, so the device type stands in. The owner is still choosing between this, 256 MB everywhere and 512 MB everywhere.
+   - **The memory cap, decided by the owner on 2026-12-09:** the off-screen pictures may take at most **512 MB on a discrete GPU and 256 MB on an integrated one** (`MAX_TARGET_BYTES` in `blend_gpu.rs`, one pair of constants; the device type picks one). Over the cap, the canvas draws with the Raster preview at today's speed, and Preferences says why. The other options were 256 MB everywhere (a 4K canvas would draw with Raster, about 830 ms a view) and 512 MB everywhere.
+     **Why there is a cap at all:**
+     - GPU blending shares egui's own device. An out-of-memory error inside our error scopes is caught, but if the device itself is lost, the whole window goes with it, not only the blending.
+     - An integrated GPU has no memory of its own: its pictures come out of the system's RAM, beside the document and every other program.
+     - On Windows, WDDM pages graphics memory to system memory silently when a card is over-committed: no error comes back, frames just get slow, for every program using the card.
+     - wgpu doesn't report how much memory an adapter has (`AdapterInfo` has no size), so the cap can't scale with the card; the device type is the nearest thing it does report.
+     With 512 MB, a 4K canvas (384 MB measured) draws on a discrete card in 3.5 ms. An integrated card is limited to about 2560 × 1600, and is too slow at that size anyway (60 ms a frame here).
    - The integrated card is over 33 ms a frame at 2560 × 1440, so there the slow-frame rule hands back to Raster after three moving frames, as intended.
    - **Fixed on the way:** uniform records now step by the device's offset alignment (NVIDIA on Vulkan needs 64; they were 96 bytes apart, and every frame was refused). A stroked whole circle drew as a disc, on the GPU and in PNG export: #692, fixed in `locus-export`. Choosing Raster again left the GPU's last frame drawn over it, frozen at its old view; now it is dropped.
    - **macOS, Linux and the web: not yet measured** on real hardware with this build.

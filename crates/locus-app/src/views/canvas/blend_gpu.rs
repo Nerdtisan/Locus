@@ -166,7 +166,9 @@ impl GpuBlend {
             return Some("The canvas is larger than the graphics card's largest picture.");
         }
         if target_bytes(size) > caps.max_target {
-            return Some("The canvas needs more graphics memory than GPU blending may use.");
+            return Some(
+                "The canvas needs more graphics memory than GPU blending may use (512 MB, or                  256 MB on built-in graphics), so the Raster preview draws it.",
+            );
         }
         None
     }
@@ -1408,6 +1410,28 @@ mod tests {
         let all: std::collections::BTreeSet<u32> =
             BlendMode::ALL.iter().map(|m| mode_index(*m)).collect();
         assert_eq!(all.len(), 12);
+    }
+
+    /// The caps the user is told about are the ones applied (ADR 0021).
+    #[test]
+    fn the_help_text_names_the_caps() {
+        let caps = [MAX_TARGET_BYTES.0 >> 20, MAX_TARGET_BYTES.1 >> 20];
+        let over = GpuBlend {
+            caps: Ok(Caps {
+                max_side: 1 << 15,
+                align: 256,
+                max_buffer: 1 << 28,
+                max_target: MAX_TARGET_BYTES.0,
+            }),
+            ..GpuBlend::default()
+        }
+        .why_not((1 << 14, 1 << 14))
+        .unwrap_or_default();
+        for text in [crate::settings::BlendRenderer::Gpu.hint(), over] {
+            for mb in caps {
+                assert!(text.contains(&format!("{mb} MB")), "{text}");
+            }
+        }
     }
 
     #[test]
