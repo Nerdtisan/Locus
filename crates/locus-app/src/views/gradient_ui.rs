@@ -646,10 +646,10 @@ pub(crate) fn presets_row(
                 }
             });
         }
-        if !settings.gradient_presets.is_empty() {
+        if !settings.library.gradients.is_empty() {
             ui.separator();
         }
-        for (i, p) in settings.gradient_presets.iter().enumerate() {
+        for (i, p) in settings.library.gradients.iter().enumerate() {
             ui.horizontal(|ui| {
                 if let Some((_, name)) = state.rename.as_mut().filter(|(k, _)| *k == i) {
                     strip(ui, &p.gradient);
@@ -716,7 +716,8 @@ pub(crate) fn presets_row(
             });
         }
         let exists = settings
-            .gradient_presets
+            .library
+            .gradients
             .iter()
             .any(|p| p.name == state.name.trim());
         ui.horizontal(|ui| {
@@ -752,7 +753,7 @@ pub(crate) fn presets_row(
         }
     });
     if let (Some(i), Some(g)) = (update, &current) {
-        settings.gradient_presets[i].gradient = g.clone();
+        settings.library.gradients[i].gradient = g.clone();
     }
     if let Some((i, name)) = renamed
         && settings.rename_gradient(i, &name)
@@ -760,7 +761,7 @@ pub(crate) fn presets_row(
         state.rename = None;
     }
     if let Some(i) = delete {
-        settings.gradient_presets.remove(i);
+        settings.library.gradients.remove(i);
         state.rename = None;
     }
     ui.data_mut(|d| d.insert_temp(id, state));
@@ -1245,16 +1246,16 @@ mod tests {
         };
         frame(&mut settings, vec![enter(true)]);
         frame(&mut settings, vec![enter(false)]);
-        let saved = &settings.gradient_presets;
+        let saved = &settings.library.gradients;
         assert_eq!(saved.len(), 1);
         assert_eq!(
             (saved[0].name.as_str(), saved[0].with_type),
             ("Mine", false)
         );
-        // A restart reads it back.
-        let json = serde_json::to_string(&settings).unwrap();
-        let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.gradient_presets, settings.gradient_presets);
+        // A restart reads it back, from the library file (#571).
+        let text = locus_export::library::write(&settings.library);
+        let (back, _) = locus_export::library::parse(&text).unwrap();
+        assert_eq!(back.gradients, settings.library.gradients);
         // Outside closes it.
         for e in click(egui::pos2(580.0, 580.0)) {
             frame(&mut settings, e);
@@ -1349,20 +1350,20 @@ mod tests {
         press("Conic", &mut settings, &mut frame);
         type_name(&mut settings, &mut frame);
         press("Save", &mut settings, &mut frame);
-        let p = settings.gradient_presets[0].clone();
+        let p = settings.library.gradients[0].clone();
         assert_eq!((p.gradient.kind, p.with_type), (GradientKind::Conic, true));
         // Over it, from the other one.
         press("Linear", &mut settings, &mut frame);
         type_name(&mut settings, &mut frame);
         press("Replace", &mut settings, &mut frame);
-        assert_eq!(settings.gradient_presets.len(), 1);
-        let p = settings.gradient_presets[0].clone();
+        assert_eq!(settings.library.gradients.len(), 1);
+        let p = settings.library.gradients[0].clone();
         assert_eq!((p.gradient.kind, p.with_type), (GradientKind::Linear, true));
         // Update from the Conic one again.
         press("Conic", &mut settings, &mut frame);
         press("Update", &mut settings, &mut frame);
         assert_eq!(
-            settings.gradient_presets[0].gradient.kind,
+            settings.library.gradients[0].gradient.kind,
             GradientKind::Conic
         );
     }
@@ -1375,8 +1376,8 @@ mod tests {
         assert!(!s.rename_gradient(0, "B") && !s.rename_gradient(0, "  "));
         assert!(!s.rename_gradient(9, "C"));
         assert!(s.rename_gradient(0, " C ") && s.rename_gradient(0, "C"));
-        assert_eq!(s.gradient_presets[0].name, "C");
-        assert!(s.gradient_presets[0].with_type);
+        assert_eq!(s.library.gradients[0].name, "C");
+        assert!(s.library.gradients[0].with_type);
     }
 
     /// Held edits build up; Reverse twice is nothing; solid drops the rest.

@@ -311,7 +311,7 @@ impl Draft {
 /// The library as shown: the bundled starters, then the user's own.
 fn all_library(settings: &Settings) -> Vec<Brush> {
     let mut v = library::starters();
-    v.extend(settings.brushes.iter().cloned());
+    v.extend(settings.library.brushes.iter().cloned());
     v
 }
 
@@ -432,19 +432,19 @@ impl AppState {
         let Some(b) = self.document().brush(id).cloned() else {
             return;
         };
-        if let Some(twin) = settings.brushes.iter_mut().find(|x| x.uid == b.uid) {
+        if let Some(twin) = settings.library.brushes.iter_mut().find(|x| x.uid == b.uid) {
             *twin = b;
             return;
         }
-        if settings.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
+        if settings.library.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
             self.doc.notice = Some("The brush library is full".to_owned());
             return;
         }
         let b = Brush {
-            uid: library::next_uid(&settings.brushes),
+            uid: library::next_uid(&settings.library.brushes),
             ..b
         };
-        settings.brushes.push(b.clone());
+        settings.library.brushes.push(b.clone());
         self.apply_reporting(&Command::EditBrush { id, brush: b });
     }
 }
@@ -871,7 +871,7 @@ impl BrushesView {
                     app.apply_reporting(&Command::EditBrush { id, brush: b });
                 }
                 Pick::Lib(uid) => {
-                    if let Some(x) = settings.brushes.iter_mut().find(|x| x.uid == uid) {
+                    if let Some(x) = settings.library.brushes.iter_mut().find(|x| x.uid == uid) {
                         *x = b;
                     }
                 }
@@ -975,16 +975,16 @@ impl BrushesView {
                 app.doc.current_style.line.brush = current;
             }
             Pick::Lib(_) => {
-                if settings.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
+                if settings.library.brushes.len() >= library::MAX_LIBRARY_BRUSHES {
                     app.doc.notice = Some("The brush library is full".to_owned());
                     return;
                 }
                 let copy = Brush {
-                    uid: library::next_uid(&settings.brushes),
+                    uid: library::next_uid(&settings.library.brushes),
                     ..copy_of(b)
                 };
                 self.picked = Some(Pick::Lib(copy.uid));
-                settings.brushes.push(copy);
+                settings.library.brushes.push(copy);
             }
         }
     }
@@ -1003,7 +1003,7 @@ impl BrushesView {
             }
             Pick::Lib(uid) => {
                 self.picked = None;
-                settings.brushes.retain(|b| b.uid != uid);
+                settings.library.brushes.retain(|b| b.uid != uid);
             }
         }
     }
@@ -1080,16 +1080,16 @@ mod tests {
         app.apply_library_brush(&library::starters()[0]);
         let id = *app.document().brushes().keys().next().unwrap();
         app.save_brush_to_library(id, &mut settings);
-        assert_eq!(settings.brushes.len(), 1);
-        let uid = settings.brushes[0].uid;
+        assert_eq!(settings.library.brushes.len(), 1);
+        let uid = settings.library.brushes[0].uid;
         assert!(!library::is_starter(uid));
         assert_eq!(app.document().brush(id).unwrap().uid, uid);
         let mut b = app.document().brush(id).unwrap().clone();
         b.name = "Mine".to_owned();
         app.brush_ask(&[], Ask::Edit(id, b));
         app.save_brush_to_library(id, &mut settings);
-        assert_eq!(settings.brushes.len(), 1);
-        assert_eq!(settings.brushes[0].name, "Mine");
+        assert_eq!(settings.library.brushes.len(), 1);
+        assert_eq!(settings.library.brushes[0].name, "Mine");
         assert_eq!(library::starters()[0].name, "Broad nib 45°");
     }
 
@@ -1116,10 +1116,10 @@ mod tests {
             Pick::Lib(1),
             &library::starters()[0],
         );
-        assert_eq!(settings.brushes.len(), 1);
-        let uid = settings.brushes[0].uid;
+        assert_eq!(settings.library.brushes.len(), 1);
+        let uid = settings.library.brushes[0].uid;
         v.delete(&mut app, &mut settings, Pick::Lib(uid));
-        assert!(settings.brushes.is_empty());
+        assert!(settings.library.brushes.is_empty());
     }
 
     /// #433: New from selection makes either type of the same artwork, under
