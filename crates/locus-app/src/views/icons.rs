@@ -276,6 +276,22 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.dashed((2.0, 13.0), (2.0, 4.0));
             d.dot((2.0, 4.0));
         }
+        // Paint brush (#434): a wavy stroke that swells and tapers.
+        "sketch.paint" => {
+            let side = |s: f32| -> Vec<(f32, f32)> {
+                (0..=16)
+                    .map(|i| {
+                        let t = i as f32 / 16.0;
+                        let x = 2.0 + 12.0 * t;
+                        let y = 8.0 + 3.5 * (t * std::f32::consts::TAU).sin();
+                        // Widest in the middle, a point at each end.
+                        (x, y + s * 2.2 * (t * std::f32::consts::PI).sin())
+                    })
+                    .collect()
+            };
+            d.poly(&side(1.0), false);
+            d.poly(&side(-1.0), false);
+        }
         // Text on a path (#392): a letter A riding an arc.
         "sketch.text_path" => {
             d.arc((8.0, 18.0), 12.0, -2.4, -0.74);

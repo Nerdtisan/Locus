@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Paint brush tool (#434, m6-design §5, Shift+B): a freehand drag
+//! becomes one chain of Bézier curves with a width profile (SPEC §7), or
+//! with **Contour** on, the stroke's closed outline. One undo step (§11).
+//!
+//! The drag is sampled once a frame (position, time and a pen's force);
+//! [`locus_stroke::freehand`] does the smoothing, fitting and widths. The
+//! palette's settings are the tool's, kept for the session and never
+//! stored in the document.
+
+use crate::state::AppState;
+use crate::touch::Contact;
+use egui::PointerButton;
+use locus_doc::{Command, EntityId, Geom, LayerId, Style};
+use locus_stroke::{Freehand, FreehandOptions, Sample};
+
+/// The palette (m6-design §5): kept between uses, never in the document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintSettings {
+    /// 0 (follow the hand) to 100 (smoothest).
+    pub smoothing: f64,
+    /// Commit the stroke's outline as a closed shape instead of a path.
+    pub contour: bool,
+    /// Without a pen, a fast stroke comes out a little thinner.
+    pub speed_width: bool,
+}
+
+impl Default for PaintSettings {
+    fn default() -> Self {
+        Self {
+            smoothing: 50.0,
+            contour: false,
+            speed_width: true,
+        }
+    }
+}
+
+/// A stroke being painted: its samples and the zoom it was drawn at.
+#[derive(Clone, Debug, Default)]
+pub struct PaintStroke {
+    pub samples: Vec<Sample>,
+    pub mm_per_px: f64,
+}
+
+/// The command that adds `f` to `layer` with `style` (the profile set,
+/// when it has one), and with `contour` (the Expand tolerance) expands it
+/// to its outline in the same step. Ids are predicted from `next`, as the
+/// drawing tools do.
+pub(crate) fn stroke_command(
+    next: u64,
+    layer: LayerId,
+    style: &Style,
+    construction: bool,
+    f: &Freehand,
+    contour: Option<f64>,
+) -> Command {
+    let mut style = style.clone();
+    if style.line.brush.is_none() {
+        style.line.profile.clone_from(&f.profile);
+    }
+    let mut id = next;
+    let mut commands = Vec::with_capacity(f.cubics.len() * 4 + 2);
+    let mut add = |commands: &mut Vec<Command>, geom: Geom| {
+        commands.push(Command::AddEntity {
+            layer,
+            construction,
+            geom,
+            style: style.clone(),
+        });
+        let e = EntityId::new(id);
+        id += 1;
+        e
+    };
+    let mut curves = Vec::with_capacity(f.cubics.len());
+    let mut prev: Option<EntityId> = None;
+    for c in &f.cubics {
+        let start = match prev {
+            Some(p) => p,
+            None => add(&mut commands, Geom::Point { pos: c.p0 }),
+        };
+        let start_ctrl = add(&mut commands, Geom::Point { pos: c.c0 });
+        let end_ctrl = add(&mut commands, Geom::Point { pos: c.c1 });
+        let end = add(&mut commands, Geom::Point { pos: c.p1 });
+        curves.push(add(
+            &mut commands,
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            },
+        ));
+        prev = Some(end);
+    }
+    if let Some(tol) = contour {
+        commands.push(Command::ExpandStyle {
+            entities: curves,
+            tol,
+            mode: locus_doc::expand::ExpandMode::default(),
+        });
+    }
+    Command::Compound {
+        label: if contour.is_some() {
+            "Paint contour".to_owned()
+        } else {
+            "Paint stroke".to_owned()
+        },
+        commands,
+    }
+}
+
+impl AppState {
+    /// Drags with the Paint brush: press starts a stroke, each frame adds
+    /// a sample, release commits it.
+    pub(crate) fn paint_input(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        rect: egui::Rect,
+        expand_tol: f64,
+    ) {
+        let (time, force) = ui.input(|i| {
+            let force = i.events.iter().rev().find_map(|e| match e {
+                egui::Event::Touch { force, .. } if Contact::from_force(*force) == Contact::Pen => {
+                    force.map(f64::from)
+                }
+                _ => None,
+            });
+            (i.time, force)
+        });
+        let world = |p: egui::Pos2| self.view.camera.to_world(p, rect);
+        if resp.drag_started_by(PointerButton::Primary)
+            && let Some(o) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.tools.paint_stroke = Some(PaintStroke {
+                samples: vec![Sample {
+                    pos: world(o),
+                    time,
+                    pressure: force,
+                }],
+                mm_per_px: 1.0 / self.view.camera.pt_per_mm,
+            });
+        }
+        if resp.dragged_by(PointerButton::Primary)
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let pos = world(p);
+            if let Some(s) = self.tools.paint_stroke.as_mut()
+                && s.samples.len() < locus_stroke::MAX_SAMPLES * 4
+            {
+                s.samples.push(Sample {
+                    pos,
+                    time,
+                    pressure: force,
+                });
+            }
+        }
+        if resp.drag_stopped_by(PointerButton::Primary)
+            && let Some(s) = self.tools.paint_stroke.take()
+        {
+            self.paint_commit(&s, expand_tol);
+        }
+        // Esc drops a stroke in progress, else leaves the tool.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && self.tools.paint_stroke.take().is_none()
+        {
+            self.set_tool(crate::tools::Tool::Select);
+        }
+    }
+
+    /// Fit `s` and add it as one undo step; a failure goes to the status bar.
+    pub(crate) fn paint_commit(&mut self, s: &PaintStroke, expand_tol: f64) {
+        let p = self.tools.paint;
+        let o = FreehandOptions {
+            smoothing: p.smoothing,
+            mm_per_px: s.mm_per_px,
+            speed_width: p.speed_width,
+        };
+        let f = match locus_stroke::freehand(&s.samples, o) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                self.doc.notice = Some(e.to_string());
+                return;
+            }
+        };
+        let cmd = stroke_command(
+            self.document().next_id(),
+            self.active_layer(),
+            &self.drawing_style(),
+            self.doc.construction_linetype,
+            &f,
+            p.contour.then_some(expand_tol),
+        );
+        match self.apply(&cmd) {
+            Ok(()) => self.doc.notice = None,
+            Err(e) => self.doc.notice = Some(e.to_string()),
+        }
+    }
+
+    /// The stroke being painted, drawn as the hand goes.
+    pub(crate) fn draw_paint_preview(&self, frame: &crate::render::Frame<'_>) {
+        let Some(s) = &self.tools.paint_stroke else {
+            return;
+        };
+        let pts: Vec<egui::Pos2> = s
+            .samples
+            .iter()
+            .map(|p| frame.view.to_screen(p.pos, frame.rect))
+            .collect();
+        let w = (self.drawing_style().width * frame.view.pt_per_mm).clamp(1.5, 200.0) as f32;
+        frame.painter.add(egui::Shape::line(
+            pts,
+            egui::Stroke::new(w, frame.pal.hover),
+        ));
+    }
+
+    /// The palette in the tool strip (m6-design §5).
+    pub(crate) fn paint_options_ui(&mut self, ui: &mut egui::Ui) {
+        let p = &mut self.tools.paint;
+        ui.label("Smoothing");
+        ui.add(egui::Slider::new(&mut p.smoothing, 0.0..=100.0).integer())
+            .on_hover_text("How much the stroke evens out your hand: 0 follows it exactly");
+        crate::theme::checkbox(ui, &mut p.contour, "Contour").on_hover_text(
+            "Add the stroke's outline as a closed shape instead of a path with a width",
+        );
+        crate::theme::checkbox(ui, &mut p.speed_width, "Speed affects width")
+            .on_hover_text("With a mouse, a fast stroke comes out a little thinner");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // fixtures built in the test
+mod tests {
+    use super::*;
+    use crate::tools::Tool;
+    use locus_geom::Vec2;
+
+    fn wave() -> Vec<Sample> {
+        (0..120)
+            .map(|i| {
+                let x = i as f64 * 0.5;
+                Sample {
+                    pos: Vec2::new(x, 5.0 * (x / 8.0).sin()),
+                    time: if i < 60 {
+                        i as f64 * 0.05
+                    } else {
+                        3.0 + (i - 60) as f64 * 0.002
+                    },
+                    pressure: None,
+                }
+            })
+            .collect()
+    }
+
+    fn stroke() -> PaintStroke {
+        PaintStroke {
+            samples: wave(),
+            mm_per_px: 0.1,
+        }
+    }
+
+    /// One stroke is one undo step: a chain of joined Béziers, all with
+    /// the drawing style's width and the stroke's profile.
+    #[test]
+    fn a_stroke_is_one_step_of_joined_curves_with_a_profile() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        c.paint_commit(&stroke(), 0.01);
+        let doc = c.document();
+        let curves: Vec<_> = doc
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+            .collect();
+        assert!(!curves.is_empty());
+        for (_, e) in &curves {
+            let p = e.style.line.profile.as_ref().unwrap();
+            assert!(p.validate().is_ok());
+        }
+        // Joined end to end: each curve starts where the last one ended.
+        let ends: Vec<(EntityId, EntityId)> = curves
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Bezier { start, end, .. } => Some((start, end)),
+                _ => None,
+            })
+            .collect();
+        for w in ends.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        assert_eq!(c.undo_label(), Some("Paint stroke"));
+        c.undo();
+        assert_eq!(c.document().entities().len(), before);
+    }
+
+    /// Contour: the outline, closed, in the same single step; no Béziers
+    /// with a profile are left.
+    #[test]
+    fn contour_commits_the_closed_outline_in_one_step() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        c.tools.paint.contour = true;
+        let before = c.document().entities().len();
+        c.paint_commit(&stroke(), 0.01);
+        assert_eq!(c.undo_label(), Some("Paint contour"));
+        let doc = c.document();
+        assert!(doc.entities().len() > before + 4);
+        assert!(
+            doc.entities()
+                .iter()
+                .all(|(_, e)| e.style.line.profile.is_none())
+        );
+        c.undo();
+        assert_eq!(c.document().entities().len(), before);
+    }
+
+    /// A click (no movement) adds nothing and no undo step.
+    #[test]
+    fn a_click_adds_nothing() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        let dot = PaintStroke {
+            samples: vec![
+                Sample {
+                    pos: Vec2::new(1.0, 1.0),
+                    time: 0.0,
+                    pressure: None,
+                };
+                3
+            ],
+            mm_per_px: 0.1,
+        };
+        c.paint_commit(&dot, 0.01);
+        assert_eq!(c.document().entities().len(), before);
+        assert_eq!(c.undo_label(), None);
+    }
+
+    /// Real canvas frames: a mouse drag with the Paint brush (Shift+B
+    /// picks it, B alone still toggles the Brushes pane) gives one stroke
+    /// of joined curves with a width profile, as one undo step.
+    #[test]
+    fn a_mouse_drag_paints_one_stroke() {
+        use egui::{Event, Pos2, Rect};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::new(0.0, 0.0);
+        c.view.camera.pt_per_mm = 5.0;
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<Event>, dt: f64| {
+            t += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                events,
+                ..egui::RawInput::default()
+            };
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+        };
+        frame(&mut c, vec![], 0.02);
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        let s = |c: &AppState, w| c.view.camera.to_screen(w, c.view.rect);
+        let at = |k: usize| {
+            let x = -40.0 + k as f64;
+            Vec2::new(x, 10.0 * (x / 12.0).sin())
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = s(&c, at(0));
+        frame(&mut c, vec![Event::PointerMoved(p0)], 0.02);
+        frame(&mut c, vec![button(p0, true)], 0.02);
+        for k in 1..=80 {
+            let p = s(&c, at(k));
+            // The second half three times faster.
+            frame(
+                &mut c,
+                vec![Event::PointerMoved(p)],
+                if k < 40 { 0.03 } else { 0.01 },
+            );
+            if k == 1 {
+                assert!(c.tools.paint_stroke.is_some(), "the drag started a stroke");
+            }
+        }
+        let p1 = s(&c, at(80));
+        frame(&mut c, vec![button(p1, false)], 0.02);
+        frame(&mut c, vec![], 0.02);
+        assert!(c.tools.paint_stroke.is_none());
+        assert_eq!(c.undo_label(), Some("Paint stroke"));
+        let doc = c.document();
+        let curves: Vec<_> = doc
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+            .collect();
+        assert!(!curves.is_empty() && doc.entities().len() > before);
+        assert!(curves.iter().all(|(_, e)| {
+            e.style
+                .line
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.validate().is_ok())
+        }));
+        assert_eq!(
+            c.tool(),
+            Tool::Paint,
+            "the tool stays on for the next stroke"
+        );
+    }
+}

@@ -15,12 +15,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use locus_doc::image::{DEFAULT_MM_PER_PX, ImageFormat, ImagePlacement, MAX_IMAGE_BYTES, RefImage};
+use locus_doc::image::{
+    DEFAULT_MM_PER_PX, ImageFormat, ImagePlacement, MAX_IMAGE_BYTES, MAX_SVG_BYTES, RefImage,
+};
 use locus_geom::Vec2;
 use resvg::{tiny_skia, usvg};
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::{ImportError, MAX_DEPTH, MAX_INPUT_BYTES};
+
+/// A parsed, checked SVG ([`sharp_source`]), ready to re-draw.
+pub use resvg::usvg::Tree as SvgTree;
 
 /// How sharp the picture is: pixels per millimetre of its real size. 20
 /// (about 500 dpi) keeps thin lines crisp at the zooms tracing uses.
@@ -50,23 +55,7 @@ pub fn reference_image(bytes: &[u8], centre: Vec2) -> Result<(RefImage, Vec<Stri
         return Err(ImportError::TooLarge);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| ImportError::BadSvg)?;
-    let doc = Document::parse_with_options(
-        text,
-        ParsingOptions {
-            // Affinity and others write a DOCTYPE; roxmltree never loads
-            // an external subset, only internal entities, with a limit.
-            allow_dtd: true,
-            nodes_limit: MAX_NODES,
-            ..ParsingOptions::default()
-        },
-    )
-    .map_err(|_| ImportError::BadSvg)?;
-    if doc.root_element().tag_name().name() != "svg" {
-        return Err(ImportError::BadSvg);
-    }
-    check_bounds(&doc)?;
-    let warnings = notes(&doc);
-    let tree = usvg::Tree::from_xmltree(&doc, &options()).map_err(|_| ImportError::BadSvg)?;
+    let (tree, mut warnings) = parse(text)?;
     let size = tree.size();
     // usvg measures in CSS pixels, 96 to the inch.
     let mm = Vec2::new(f64::from(size.width()), f64::from(size.height())) * DEFAULT_MM_PER_PX;
@@ -98,11 +87,95 @@ pub fn reference_image(bytes: &[u8], centre: Vec2) -> Result<(RefImage, Vec<Stri
             opacity: 0.5,
             rotation: 0.0,
         },
+        // Kept to re-draw it sharp when zoomed in (#682), within the cap.
+        svg: (text.len() <= MAX_SVG_BYTES).then(|| Arc::from(text)),
     };
+    if image.svg.is_none() {
+        warnings.push(NOT_SHARP.to_owned());
+    }
     image
         .validate()
         .map_err(|e| ImportError::Document(e.to_string()))?;
     Ok((image, warnings))
+}
+
+/// The note for a picture that shows at normal quality only (#682).
+pub const NOT_SHARP: &str = "This picture couldn't be kept sharp and will show at normal quality.";
+
+/// `text` checked and parsed, with what it leaves out (see [`notes`]).
+fn parse(text: &str) -> Result<(usvg::Tree, Vec<String>), ImportError> {
+    let doc = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            // Affinity and others write a DOCTYPE; roxmltree never loads
+            // an external subset, only internal entities, with a limit.
+            allow_dtd: true,
+            nodes_limit: MAX_NODES,
+            ..ParsingOptions::default()
+        },
+    )
+    .map_err(|_| ImportError::BadSvg)?;
+    if doc.root_element().tag_name().name() != "svg" {
+        return Err(ImportError::BadSvg);
+    }
+    check_bounds(&doc)?;
+    let warnings = notes(&doc);
+    let tree = usvg::Tree::from_xmltree(&doc, &options()).map_err(|_| ImportError::BadSvg)?;
+    Ok((tree, warnings))
+}
+
+/// A picture's kept SVG (#682), parsed under every #673 check to re-draw
+/// it: a `.locus` file is untrusted, so its SVG is checked again on open.
+///
+/// # Errors
+/// [`ImportError::TooLarge`] past [`MAX_SVG_BYTES`], [`ImportError::BadSvg`]
+/// as [`reference_image`] refuses it.
+pub fn sharp_source(svg: &str) -> Result<usvg::Tree, ImportError> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err(ImportError::TooLarge);
+    }
+    Ok(parse(svg)?.0)
+}
+
+/// The part of `tree` from `(u0, v0)` to `(u1, v1)` (fractions of its
+/// width and height, v down) drawn into `w`×`h` pixels, straight-alpha
+/// RGBA, for a sharp re-draw at the zoom on screen (#682). `None` past
+/// [`MAX_PIXELS`] or for an empty part.
+#[must_use]
+pub fn draw_part(tree: &usvg::Tree, uv: [f32; 4], w: u32, h: u32) -> Option<Vec<u8>> {
+    let [u0, v0, u1, v1] = uv;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS || !(u1 > u0 && v1 > v0) {
+        return None;
+    }
+    let size = tree.size();
+    let (sw, sh) = ((u1 - u0) * size.width(), (v1 - v0) * size.height());
+    let (kx, ky) = (w as f32 / sw, h as f32 / sh);
+    if !(kx.is_finite() && ky.is_finite()) {
+        return None;
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+    let t = tiny_skia::Transform::from_row(
+        kx,
+        0.0,
+        0.0,
+        ky,
+        -u0 * size.width() * kx,
+        -v0 * size.height() * ky,
+    );
+    resvg::render(tree, t, &mut pixmap.as_mut());
+    Some(rgba(&pixmap))
+}
+
+/// A premultiplied pixmap as straight-alpha RGBA.
+fn rgba(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
+    pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect()
 }
 
 /// Parsing options that read nothing but the file: no images it points at
@@ -233,14 +306,7 @@ fn draw(tree: &usvg::Tree, w: u32, h: u32) -> Result<Arc<[u8]>, ImportError> {
 /// A premultiplied pixmap as a straight-alpha RGBA PNG.
 fn encode(pixmap: &tiny_skia::Pixmap) -> Option<Vec<u8>> {
     use image::ImageEncoder;
-    let pixels: Vec<u8> = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
+    let pixels = rgba(pixmap);
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
         .write_image(
@@ -260,6 +326,23 @@ mod tests {
 
     fn import(svg: &str) -> Result<(RefImage, Vec<String>), ImportError> {
         reference_image(svg.as_bytes(), Vec2::ZERO)
+    }
+
+    /// #682: the picture keeps its SVG to re-draw it sharp, and one past the
+    /// cap keeps its PNG only, saying so.
+    #[test]
+    fn the_svg_is_kept_within_the_cap() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4mm" height="2mm"><rect width="2" height="2"/></svg>"##;
+        let (img, warnings) = import(svg).unwrap();
+        assert_eq!(img.svg.as_deref(), Some(svg));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(sharp_source(svg).is_ok());
+        let pad = " ".repeat(MAX_SVG_BYTES);
+        let big = svg.replace("<rect", &format!("{pad}<rect"));
+        let (img, warnings) = import(&big).unwrap();
+        assert!(img.svg.is_none());
+        assert_eq!(warnings, vec![NOT_SHARP.to_owned()]);
+        assert!(matches!(sharp_source(&big), Err(ImportError::TooLarge)));
     }
 
     /// The pixel at `(x, y)` of the picture, RGBA.
@@ -409,6 +492,35 @@ mod tests {
         #[test]
         fn never_panics(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)) {
             let _ = reference_image(&bytes, Vec2::ZERO);
+        }
+    }
+
+    /// Re-draw timings for the PR (#682): run with
+    /// `cargo test --release -p locus-import -- --ignored redraw_timings --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn redraw_timings() {
+        // A busy picture: 400 overlapping shapes with a gradient.
+        let mut svg = String::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="200mm" viewBox="0 0 200 200"><defs><linearGradient id="g"><stop offset="0" stop-color="#f70"/><stop offset="1" stop-color="#70f"/></linearGradient></defs>"##,
+        );
+        for i in 0..400 {
+            let (x, y) = (f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0);
+            svg.push_str(&format!(
+                r##"<circle cx="{x}" cy="{y}" r="7" fill="url(#g)" stroke="#222" stroke-width="0.4"/><path d="M{x} {y} l9 3 l-4 6 z" fill="#0a6"/>"##
+            ));
+        }
+        svg.push_str("</svg>");
+        let tree = sharp_source(&svg).unwrap();
+        for mp in [1.0f64, 2.0, 3.0, 4.0, 8.0, 16.0] {
+            let side = (mp * 1e6).sqrt() as u32;
+            let t = std::time::Instant::now();
+            let runs = 5;
+            for _ in 0..runs {
+                assert!(draw_part(&tree, [0.25, 0.25, 0.75, 0.75], side, side).is_some());
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+            println!("{mp} MP ({side}x{side}): {ms:.1} ms");
         }
     }
 }

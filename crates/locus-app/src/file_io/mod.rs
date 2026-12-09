@@ -724,10 +724,11 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     fn open_path(&mut self, canvas: &mut AppState, path: PathBuf) {
         match read_document(&path) {
-            Ok(doc) => {
+            Ok((doc, note)) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.replace(canvas, doc, Some(path.clone()), name);
                 self.remember(path);
+                self.notice = note;
             }
             Err(msg) => {
                 self.recent.retain(|p| p != &path);
@@ -1258,8 +1259,11 @@ impl FileIo {
         let now = ctx.input(|i| i.time);
         for msg in self.web.poll(now) {
             match msg {
-                web::Msg::Picked(Ok(Some((name, text)))) => match locus_doc::file::load(&text) {
-                    Ok(doc) => self.replace(canvas, doc, None, Some(name)),
+                web::Msg::Picked(Ok(Some((name, text)))) => match parse_document(&text) {
+                    Ok((doc, note)) => {
+                        self.replace(canvas, doc, None, Some(name));
+                        self.notice = note;
+                    }
                     Err(e) => self.error = Some(format!("Could not open the file: {e}.")),
                 },
                 web::Msg::Picked(Ok(None)) => {}
@@ -1285,8 +1289,8 @@ impl FileIo {
                 web::Msg::Restore(text) => {
                     // Only if the user has not started on something else yet.
                     let untouched = !self.dirty(canvas) && self.name.is_none();
-                    match text.map(|t| locus_doc::file::load(&t)) {
-                        Some(Ok(doc)) if untouched => {
+                    match text.map(|t| parse_document(&t)) {
+                        Some(Ok((doc, _))) if untouched => {
                             canvas.load(doc);
                             // Never downloaded: stays "unsaved" so the guard applies.
                             self.baseline = Document::new();
@@ -1666,16 +1670,37 @@ fn pick_save(name: &str, ext: &str, filter: &str) -> Option<PathBuf> {
     })
 }
 
-/// Read and parse a `.locus` file. Messages are safe to show (no paths).
+/// Parse `.locus` text to open it. A picture's SVG that fails the #673
+/// checks again (the file is untrusted) is dropped, not the file: the
+/// picture shows at normal quality, with a note saying so (#682).
+fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::file::FileError> {
+    let (doc, dropped) = locus_doc::file::load_with(text, &|svg| {
+        locus_import::svg_picture::sharp_source(svg).is_ok()
+    })?;
+    let note = match dropped {
+        0 => None,
+        1 => Some(
+            "One reference picture couldn't be kept sharp and will show at normal quality."
+                .to_owned(),
+        ),
+        n => Some(format!(
+            "{n} reference pictures couldn't be kept sharp and will show at normal quality."
+        )),
+    };
+    Ok((doc, note))
+}
+
+/// Read and parse a `.locus` file, with [`parse_document`]'s note. Messages
+/// are safe to show (no paths).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_document(path: &Path) -> Result<Document, String> {
+fn read_document(path: &Path) -> Result<(Document, Option<String>), String> {
     let io = |e: std::io::Error| format!("Could not read the file ({}).", e.kind());
     let meta = std::fs::metadata(path).map_err(io)?;
     if meta.len() > locus_doc::file::MAX_FILE_BYTES as u64 {
         return Err("The file is too large to open.".to_owned());
     }
     let text = std::fs::read_to_string(path).map_err(io)?;
-    locus_doc::file::load(&text).map_err(|e| format!("Could not open the file: {e}."))
+    parse_document(&text).map_err(|e| format!("Could not open the file: {e}."))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1746,7 +1771,7 @@ mod tests {
         let path = dir.join("a.locus");
         let doc = sample();
         write_document(&path, &doc).unwrap();
-        assert_eq!(read_document(&path).unwrap(), doc);
+        assert_eq!(read_document(&path).unwrap().0, doc);
         // No temp files left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
@@ -1758,7 +1783,7 @@ mod tests {
         write_document(&path, &Document::new()).unwrap();
         let doc = sample();
         write_document(&path, &doc).unwrap();
-        assert_eq!(read_document(&path).unwrap(), doc);
+        assert_eq!(read_document(&path).unwrap().0, doc);
     }
 
     #[test]

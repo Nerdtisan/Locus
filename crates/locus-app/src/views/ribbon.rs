@@ -717,6 +717,7 @@ mod tests {
                 "sketch.polygon_edge",
                 "sketch.slot",
                 "sketch.pen",
+                "sketch.paint",
                 "sketch.point",
                 "sketch.text",
                 "sketch.text_path",
