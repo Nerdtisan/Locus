@@ -69,7 +69,7 @@ use crate::state::AppState;
 
 /// The app's plugin folder, next to its settings.
 pub(crate) fn plugin_dir() -> Option<PathBuf> {
-    eframe::storage_dir("locus").map(|d| d.join("plugins"))
+    crate::data_dir::dir().map(|d| d.join("plugins"))
 }
 
 fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {

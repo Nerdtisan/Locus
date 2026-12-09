@@ -92,6 +92,10 @@ impl AppState {
             .sketcher
             .set_plugin_runner(self.doc.plugin_runner.clone());
         self.doc.generation += 1;
+        // Brush ids are per document (§4, §10): a brush from the last document
+        // never carries over, and never picks up an unrelated brush that has
+        // the same id in this one (#678).
+        self.doc.current_style.line.brush = None;
         self.selection.regions = crate::views::canvas::RegionUi::default();
         self.doc.active_layer = self.active_layer();
         self.tools.dragging = false;

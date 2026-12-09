@@ -758,6 +758,15 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 // Always visible while the MCP server runs (SPEC §16.4).
                 #[cfg(not(target_arch = "wasm32"))]
                 self.mcp.status(ui);
+                // #667: a data folder other than the OS's (a test run's), so it's never mistaken
+                // for the real one.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(dir) = crate::data_dir::chosen() {
+                    ui.label("Custom data folder").on_hover_text(format!(
+                        "Settings, fonts and plugins are kept in {}",
+                        dir.display()
+                    ));
+                }
                 let u = self.settings.units;
                 ui.monospace(u.label());
                 let onoff = |on: bool| if on { "on" } else { "off" };
@@ -1380,10 +1389,21 @@ mod frame_profile {
 /// The first argument (after the program name) naming a `.locus` file.
 #[cfg(not(target_arch = "wasm32"))]
 fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
-    args.skip(1).map(std::path::PathBuf::from).find(|p| {
-        p.extension()
+    let mut args = args.skip(1);
+    while let Some(a) = args.next() {
+        // The data folder's path is never the file to open (#667).
+        if a == crate::data_dir::FLAG {
+            args.next();
+            continue;
+        }
+        let p = std::path::PathBuf::from(a);
+        if p.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("locus"))
-    })
+        {
+            return Some(p);
+        }
+    }
+    None
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1404,6 +1424,14 @@ mod startup_tests {
         assert_eq!(got.unwrap().file_name().unwrap(), "Plate.LOCUS");
         assert!(startup_file(args(&["plate.locus"])).is_none()); // argv[0]
         assert!(startup_file(args(&["locus", "x.svg"])).is_none());
+    }
+
+    /// #667: `--data-dir` takes the next argument, even one named `.locus`.
+    #[test]
+    fn the_data_folder_is_not_the_file_to_open() {
+        let got = startup_file(args(&["locus", "--data-dir", "t.locus", "b.locus"]));
+        assert_eq!(got.unwrap().file_name().unwrap(), "b.locus");
+        assert!(startup_file(args(&["locus", "--data-dir", "t.locus"])).is_none());
     }
 }
 
@@ -1641,6 +1669,37 @@ mod clicks {
         assert_eq!(keep.len(), 1, "no Keep sources tick box");
         rig.click(keep[0].center());
         assert!(result(&rig).is_some_and(|r| r.keep_sources));
+    }
+
+    /// #678: with nothing selected the Inspector shows the style drawing
+    /// uses: an undone New brush reads "None", not "Missing brush", and
+    /// showing it doesn't lose the brush, so Redo brings it back.
+    #[test]
+    fn the_inspector_shows_the_drawing_style() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app
+            .state
+            .brush_ask(&[], crate::views::brush_ui::Ask::New);
+        rig.app.state.undo();
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        // Every combo box's shown text; the Inspector's brush row is one.
+        let combos: Vec<String> = rig.ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, w)| w.iter())
+                .filter_map(|w| v.prev_pass.widgets.info(w.id))
+                .filter(|i| i.typ == egui::WidgetType::ComboBox)
+                .filter_map(|i| i.current_text_value.clone())
+                .collect()
+        });
+        assert!(combos.iter().all(|t| t != "Missing brush"), "{combos:?}");
+        assert!(combos.iter().any(|t| t == "None"), "{combos:?}");
+        rig.app.state.redo();
+        assert!(rig.app.state.drawing_style().line.brush.is_some());
     }
 
     /// The A5 note (#622): with a brushed line selected and the Brushes
