@@ -548,7 +548,7 @@ fn distinct(shown: &[Option<RegionFill>]) -> Vec<Gradient> {
 }
 
 /// A gradient's colours along its length, as a small picture.
-fn strip(ui: &mut Ui, g: &Gradient) -> egui::Response {
+pub(crate) fn strip(ui: &mut Ui, g: &Gradient) -> egui::Response {
     const N: u16 = 24;
     let (r, resp) = ui.allocate_exact_size(egui::vec2(36.0, 12.0), egui::Sense::click());
     let p = ui.painter();

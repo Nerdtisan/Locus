@@ -113,6 +113,8 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     mcp: crate::mcp::Mcp,
     preferences: crate::views::preferences::Preferences,
+    /// Export library…, Import library… and Undo import (#571).
+    library_io: crate::views::library_io::LibraryIo,
 }
 
 impl App {
@@ -181,6 +183,7 @@ impl App {
             #[cfg(target_arch = "wasm32")]
             plugins: crate::web_plugins::WebPlugins::new(&cc.egui_ctx),
             preferences: Default::default(),
+            library_io: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             mcp: crate::mcp::Mcp::load(&cc.egui_ctx, cc.storage),
         };
@@ -220,6 +223,23 @@ impl App {
     /// Is `tab` showing, docked or in its own window?
     /// Machine preview is the Machine preview pane (#443): the toggle opens
     /// or closes it, and closing the pane turns the preview off.
+    /// The library's export and import windows (#571), and a file picked
+    /// for import.
+    fn library_windows(&mut self, ctx: &egui::Context) {
+        if let Some((name, text)) = self.files.take_library_file()
+            && let Some(why) = self.library_io.start_import(&name, &text, &self.settings)
+        {
+            self.state.doc.notice = Some(why);
+        }
+        let (out, notice) = self.library_io.show(ctx, &mut self.settings);
+        if let Some(crate::views::library_io::Out::Write { name, text }) = out {
+            self.files.export_library(&name, &text);
+        }
+        if let Some(n) = notice {
+            self.state.doc.notice = Some(n);
+        }
+    }
+
     fn sync_machine_pane(&mut self) {
         let shown = self.is_shown(Tab::MachinePreview);
         let on = self.state.machine_preview();
@@ -1042,11 +1062,25 @@ impl eframe::App for App {
         }
         self.shell_requests(ui.ctx());
         self.state.trace_dialog(ui.ctx());
-        match self.preferences.show(ui.ctx(), &mut self.settings) {
+        let can_undo = self.library_io.can_undo(&self.settings);
+        match self
+            .preferences
+            .show(ui.ctx(), &mut self.settings, can_undo)
+        {
             Some(crate::views::preferences::Ask::Mcp) => self.state.view.shell.push(Shell::Mcp),
             Some(crate::views::preferences::Ask::Profiles) => self.files.open_profiles(),
+            Some(crate::views::preferences::Ask::ExportLibrary) => self.library_io.open_export(),
+            Some(crate::views::preferences::Ask::ImportLibrary) => {
+                self.files.begin_import_library();
+            }
+            Some(crate::views::preferences::Ask::UndoImport) => {
+                if let Some(n) = self.library_io.undo(&mut self.settings) {
+                    self.state.doc.notice = Some(n);
+                }
+            }
             None => {}
         }
+        self.library_windows(ui.ctx());
         self.sync_machine_pane();
         egui::Panel::bottom("status")
             .frame(crate::theme::bar(ui, tk.panel_2))

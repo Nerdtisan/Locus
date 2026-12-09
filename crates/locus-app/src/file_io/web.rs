@@ -41,6 +41,8 @@ pub enum Msg {
     PickedProfile(Result<Option<(String, String)>, String>),
     /// A `.locusbrush` file's name and text (#435).
     PickedBrushes(Result<Option<(String, String)>, String>),
+    /// A `.locuslib` or `.locusbrush` file's name and text (#571).
+    PickedLibrary(Result<Option<(String, String)>, String>),
     /// The autosaved document text found at startup, if any.
     Restore(Option<String>),
     AutosaveDone(Result<(), String>),
@@ -140,6 +142,21 @@ impl Web {
                 Err(_) => Err("Could not open the file picker.".to_owned()),
             };
             Msg::PickedBrushes(res)
+        });
+    }
+
+    /// Show the file picker for Import library… (#571); its text is
+    /// untrusted and checked when it arrives.
+    pub fn pick_library(&self) {
+        self.spawn(async {
+            let res = match pick_text(".locuslib,.locusbrush").await {
+                Ok(v) => match v.as_string() {
+                    None => Ok(None),
+                    Some(json) => parse_picked(&json).map(Some),
+                },
+                Err(_) => Err("Could not open the file picker.".to_owned()),
+            };
+            Msg::PickedLibrary(res)
         });
     }
 

@@ -160,6 +160,9 @@ pub struct FileIo {
     checks: Option<ExtraChecks>,
     allow_close: bool,
     last_title: String,
+    /// A library file picked for Import library… (#571): its name and
+    /// text, untrusted, for the app to read.
+    library_file: Option<(String, String)>,
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
 }
@@ -194,6 +197,7 @@ impl FileIo {
             checks: None,
             allow_close: false,
             last_title: String::new(),
+            library_file: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::new(ctx),
         }
@@ -570,6 +574,55 @@ impl FileIo {
             }
             Err(e) => self.error = Some(format!("Could not import: {e}.")),
         }
+    }
+
+    /// Preferences ▸ Import library… (#571): picks a `.locuslib` or
+    /// `.locusbrush` file. Its text arrives in [`Self::take_library_file`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_import_library(&mut self) {
+        use std::io::Read;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Locus library", &["locuslib", "locusbrush"])
+            .pick_file()
+        else {
+            return;
+        };
+        // Never reads more than a library may hold, whatever the file says.
+        let limit = locus_export::library::MAX_LIBRARY_BYTES
+            .max(locus_export::brushes::MAX_BRUSH_FILE_BYTES);
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&path)
+            .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes));
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        match read.map(|_| String::from_utf8(bytes)) {
+            Err(_) => self.error = Some("Could not read the file.".to_owned()),
+            Ok(Err(_)) => self.error = Some("This is not a Locus library file.".to_owned()),
+            Ok(Ok(text)) => self.library_file = Some((name, text)),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin_import_library(&mut self) {
+        self.web.pick_library();
+    }
+
+    /// The library file picked for import, once.
+    pub fn take_library_file(&mut self) -> Option<(String, String)> {
+        self.library_file.take()
+    }
+
+    /// Preferences ▸ Export library… (#571): writes `text` as `name`.
+    pub fn export_library(&mut self, name: &str, text: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = pick_save(name, "locuslib", "Locus library")
+            && let Err(e) = write_atomic(&path, text.as_bytes())
+        {
+            self.error = Some(e);
+        }
+        #[cfg(target_arch = "wasm32")]
+        web::Web::download(name, text.as_bytes(), "application/json");
     }
 
     /// Brushes ▸ Export… (#435): writes a `.locusbrush` file.
@@ -1282,6 +1335,9 @@ impl FileIo {
                     self.take_brushes(&text, canvas, settings);
                 }
                 web::Msg::PickedBrushes(Ok(None)) => {}
+                web::Msg::PickedLibrary(Ok(Some(file))) => self.library_file = Some(file),
+                web::Msg::PickedLibrary(Ok(None)) => {}
+                web::Msg::PickedLibrary(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedBrushes(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedProfile(Ok(None)) => {}
                 web::Msg::PickedProfile(Err(msg)) => self.profiles.error(msg),

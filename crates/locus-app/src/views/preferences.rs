@@ -12,6 +12,10 @@ use egui::Ui;
 pub enum Ask {
     Mcp,
     Profiles,
+    /// Export library…, Import library… and Undo import (#571).
+    ExportLibrary,
+    ImportLibrary,
+    UndoImport,
 }
 
 /// The window.
@@ -25,8 +29,13 @@ impl Preferences {
         self.open = true;
     }
 
-    /// Draw it while it is open.
-    pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings) -> Option<Ask> {
+    /// Draw it while it is open. `can_undo`: an import can still be undone.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        can_undo: bool,
+    ) -> Option<Ask> {
         if !self.open {
             return None;
         }
@@ -41,7 +50,7 @@ impl Preferences {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ask = contents(ui, settings));
+                    .show(ui, |ui| ask = contents(ui, settings, can_undo));
             });
         self.open = open;
         ask
@@ -55,7 +64,7 @@ fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
-fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
+fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask> {
     use crate::views::canvas::dialog::{row, segmented};
     let mut ask = None;
     section(ui, "General", |ui| {
@@ -136,6 +145,35 @@ fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
         }
         ui.weak("Export and machine output are the same either way.");
     });
+    section(ui, "Library", |ui| {
+        ui.label(
+            "Your gradients and brushes, in one file you can back up, share or take to              another computer.",
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Export library…").clicked() {
+                ask = Some(Ask::ExportLibrary);
+            }
+            if ui
+                .button("Import library…")
+                .on_hover_text("Add from a .locuslib or .locusbrush file. Nothing is replaced unless you choose to")
+                .clicked()
+            {
+                ask = Some(Ask::ImportLibrary);
+            }
+        });
+        if can_undo {
+            if ui
+                .button("Undo import")
+                .on_hover_text("Restores the whole library to how it was just before the import")
+                .clicked()
+            {
+                ask = Some(Ask::UndoImport);
+            }
+            ui.weak(
+                "Puts the whole library back as it was just before the import: every                  gradient and brush, not only the imported ones.",
+            );
+        }
+    });
     section(ui, "Machines and automation", |ui| {
         ui.horizontal(|ui| {
             if ui.button("Machine profiles…").clicked() {
@@ -180,7 +218,7 @@ mod tests {
             };
             ctx.run_ui(input, |ui| {
                 let ctx = ui.ctx().clone();
-                p.show(&ctx, s);
+                p.show(&ctx, s, true);
             })
         };
         let _ = frame(&mut p, &mut s);

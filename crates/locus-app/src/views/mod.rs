@@ -14,6 +14,7 @@ pub(crate) mod gradient_ui;
 pub mod history;
 pub mod icons;
 pub mod layers;
+pub mod library_io;
 pub mod machine_panel;
 pub mod machine_profile;
 pub mod marking_menu;
