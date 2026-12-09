@@ -120,7 +120,7 @@ fn contents(ui: &mut Ui, settings: &mut Settings) -> Option<Ask> {
     section(ui, "Layer blending", |ui| {
         ui.label("How blend modes and layer opacity are drawn on the canvas:");
         for r in BlendRenderer::ALL {
-            let why = r.unavailable();
+            let why = settings.unavailable(r);
             let resp = ui
                 .add_enabled(
                     why.is_none(),

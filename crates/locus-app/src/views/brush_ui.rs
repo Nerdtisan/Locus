@@ -1010,8 +1010,9 @@ pub(crate) fn enlarged(ui: &mut Ui, brush: &Brush, size: egui::Vec2) {
 }
 
 /// Triangles in a box `size` large, made once for a brush, sensing `sense`.
-/// They are drawn in the text colour, or in their own colours when the
-/// brush jitters colour (#622).
+/// Shapes of their own colour are drawn in it (#613), and so are jittered
+/// copies (#622); shapes in the stroke's colour are drawn in the text
+/// colour.
 fn drawn(
     ui: &mut Ui,
     brush: &Brush,
@@ -1031,12 +1032,11 @@ fn drawn(
         .unwrap_or_else(|| std::sync::Arc::new((brush.clone(), make())));
     ui.data_mut(|d| d.insert_temp(key, kept.clone()));
     let text = ui.visuals().strong_text_color();
-    let coloured = brush.kind.jitter().is_some();
     let all: Vec<[locus_geom::Vec2; 3]> =
         kept.1.iter().flat_map(|(_, t)| t.iter().copied()).collect();
     let colours = kept.1.iter().flat_map(|(c, t)| {
         let c = match c {
-            Some([r, g, b]) if coloured => egui::Color32::from_rgb(*r, *g, *b),
+            Some([r, g, b]) => egui::Color32::from_rgb(*r, *g, *b),
             _ => text,
         };
         std::iter::repeat_n(c, t.len())
