@@ -211,6 +211,9 @@ pub struct Document {
     pub(crate) brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
     /// Every layer cuts every other layer's regions (#459).
     pub(crate) layers_interact: bool,
+    /// Strokes of one path keep the overlaps where its style changes,
+    /// instead of merging them (#619, format v47).
+    pub(crate) keep_overlaps: bool,
 }
 
 impl Default for Document {
@@ -256,6 +259,7 @@ impl Document {
             region_fills: BTreeMap::new(),
             brushes: BTreeMap::new(),
             layers_interact: false,
+            keep_overlaps: false,
             recipe_order: Vec::new(),
         }
     }

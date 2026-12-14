@@ -627,6 +627,31 @@ pub fn mesh_all(
     Ok(())
 }
 
+/// One stroke of a group: its paths, width and style.
+pub type Member<'a> = (&'a [Chain], f64, &'a LineStyle);
+
+/// [`mesh_all`] for several strokes painted as one (#619), which together
+/// cover each point once. All in the group's one colour; a stroke over
+/// `limits` is left out, as it is on its own.
+pub fn mesh_group<'a>(
+    group: impl IntoIterator<Item = Member<'a>>,
+    tol: f64,
+    limits: &Limits,
+    out: &mut Vec<[Vec2; 3]>,
+) {
+    let start = out.len();
+    for (chains, width, style) in group {
+        let own = out.len();
+        for c in chains {
+            if raw_mesh(c, width, style, tol, limits, out).is_err() {
+                out.truncate(own);
+                break;
+            }
+        }
+    }
+    fill::once(out, start);
+}
+
 /// Canvas triangles of one colour; `None` is the stroke's own (#622).
 pub type ColourMesh = (Option<[u8; 3]>, Vec<[Vec2; 3]>);
 

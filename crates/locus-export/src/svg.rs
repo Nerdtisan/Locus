@@ -23,7 +23,7 @@
 //! reads colour as the operation.
 
 use crate::order::order;
-use crate::pipeline::{ExportModel, Paint, PathSeg, Shape, collect};
+use crate::pipeline::{ExportModel, Paint, Painted, PathSeg, Shape, collect};
 use locus_doc::Document;
 use locus_doc::{Cap, Join};
 use locus_geom::Vec2;
@@ -172,50 +172,18 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
             name = escape(&layer.name),
             op = layer.operation.kind(),
         );
-        for p in &layer.paths {
-            // An inside/outside stroke is written as its filled outline
-            // (#428): SVG centres every stroke.
-            if let Some(loops) = layer.outline(p) {
-                let paint = layer.paint(p);
-                let mut d = String::new();
-                for l in &loops {
-                    write_loop(&mut d, l, &map);
+        for painted in layer.painted() {
+            match painted {
+                Painted::One(p, paint) => write_path(&mut out, layer, p, &paint, "    ", &map),
+                // Opaque strokes faded together (#619).
+                Painted::Merged { opacity, paths } => {
+                    let _ = writeln!(out, "    <g opacity=\"{}\">", num(opacity));
+                    for (p, paint) in paths {
+                        write_path(&mut out, layer, p, &paint, "      ", &map);
+                    }
+                    out.push_str("    </g>\n");
                 }
-                let [r, g, b] = paint.stroke;
-                let mut attrs = format!("fill=\"#{r:02x}{g:02x}{b:02x}\" stroke=\"none\"");
-                if paint.opacity < 1.0 {
-                    let _ = write!(attrs, " opacity=\"{}\"", num(paint.opacity));
-                }
-                if let Some(pen) = paint.pen {
-                    let _ = write!(attrs, " data-pen=\"{pen}\"");
-                }
-                let _ = writeln!(out, "    <path {attrs} d=\"{}\"/>", d.trim_start());
-                continue;
             }
-            // On every shape, not the group (see the module docs: Cricut).
-            let style = paint_attrs(&layer.paint(p));
-            if let [seg] = p.segs.as_slice()
-                && let Shape::Circle(c) = seg.shape
-            {
-                let c0 = map(c.center);
-                let _ = writeln!(
-                    out,
-                    "    <circle {style} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
-                    num(c0.x),
-                    num(c0.y),
-                    num(c.radius)
-                );
-                continue;
-            }
-            let start = map(p.start());
-            let mut d = format!("M {} {}", num(start.x), num(start.y));
-            for s in &p.segs {
-                write_seg(&mut d, s, &map);
-            }
-            if p.closed {
-                d.push_str(" Z");
-            }
-            let _ = writeln!(out, "    <path {style} d=\"{d}\"/>");
         }
         out.push_str(
             "  </g>
@@ -244,6 +212,59 @@ fn blend_attrs(l: &crate::pipeline::ExportLayer) -> String {
         );
     }
     s
+}
+
+/// One path of `layer` as an element, in `paint`, indented by `pad`.
+fn write_path(
+    out: &mut String,
+    layer: &crate::pipeline::ExportLayer,
+    p: &crate::pipeline::ExportPath,
+    paint: &Paint,
+    pad: &str,
+    map: &impl Fn(Vec2) -> Vec2,
+) {
+    // An inside/outside stroke is written as its filled outline
+    // (#428): SVG centres every stroke.
+    if let Some(loops) = layer.outline(p) {
+        let mut d = String::new();
+        for l in &loops {
+            write_loop(&mut d, l, map);
+        }
+        let [r, g, b] = paint.stroke;
+        let mut attrs = format!("fill=\"#{r:02x}{g:02x}{b:02x}\" stroke=\"none\"");
+        if paint.opacity < 1.0 {
+            let _ = write!(attrs, " opacity=\"{}\"", num(paint.opacity));
+        }
+        if let Some(pen) = paint.pen {
+            let _ = write!(attrs, " data-pen=\"{pen}\"");
+        }
+        let _ = writeln!(out, "{pad}<path {attrs} d=\"{}\"/>", d.trim_start());
+        return;
+    }
+    // On every shape, not the group (see the module docs: Cricut).
+    let style = paint_attrs(paint);
+    if let [seg] = p.segs.as_slice()
+        && let Shape::Circle(c) = seg.shape
+    {
+        let c0 = map(c.center);
+        let _ = writeln!(
+            out,
+            "{pad}<circle {style} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+            num(c0.x),
+            num(c0.y),
+            num(c.radius)
+        );
+        return;
+    }
+    let start = map(p.start());
+    let mut d = format!("M {} {}", num(start.x), num(start.y));
+    for s in &p.segs {
+        write_seg(&mut d, s, map);
+    }
+    if p.closed {
+        d.push_str(" Z");
+    }
+    let _ = writeln!(out, "{pad}<path {style} d=\"{d}\"/>");
 }
 
 /// Presentation attributes for one shape (SPEC §7, #284): a Draw layer's

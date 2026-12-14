@@ -160,6 +160,11 @@ pub enum Command {
     SetLayersInteract {
         on: bool,
     },
+    /// Whether the strokes of one path keep the darker overlaps where its
+    /// style changes, below 100 % opacity, instead of merging them (#619).
+    SetKeepOverlaps {
+        on: bool,
+    },
     /// Delete a layer together with its geometry and every constraint that
     /// touches that geometry, as one atomic step (SPEC §4 rule 4). Preview it
     /// with [`Document::layer_deletion`]. Undo restores layer, geometry and
@@ -397,6 +402,8 @@ impl Command {
             Command::SetLayerRegions { .. } => "Change layer regions".to_owned(),
             Command::SetLayersInteract { on: true } => "Layers interact".to_owned(),
             Command::SetLayersInteract { on: false } => "Layers don't interact".to_owned(),
+            Command::SetKeepOverlaps { on: true } => "Keep stroke overlaps".to_owned(),
+            Command::SetKeepOverlaps { on: false } => "Merge stroke overlaps".to_owned(),
             Command::SetLayerLocked { locked: true, .. } => "Lock layer".to_owned(),
             Command::SetLayerLocked { locked: false, .. } => "Unlock layer".to_owned(),
             Command::AddBoolean { .. } => "Add boolean".to_owned(),
@@ -519,7 +526,14 @@ pub(crate) enum Patch {
         after: Option<Parameter>,
     },
     /// The timeline's feature order (#446).
-    LayersInteract { before: bool, after: bool },
+    LayersInteract {
+        before: bool,
+        after: bool,
+    },
+    KeepOverlaps {
+        before: bool,
+        after: bool,
+    },
     RecipeOrder {
         before: Vec<RecipeId>,
         after: Vec<RecipeId>,
@@ -597,6 +611,9 @@ impl Patch {
             }
             Patch::LayersInteract { before, after } => {
                 doc.layers_interact = if forward { *after } else { *before };
+            }
+            Patch::KeepOverlaps { before, after } => {
+                doc.keep_overlaps = if forward { *after } else { *before };
             }
             Patch::RecipeOrder { before, after } => {
                 doc.recipe_order = if forward { after } else { before }.clone();
@@ -1276,6 +1293,12 @@ fn exec(
             let before = doc.layers_interact;
             if before != *on {
                 record(doc, patches, Patch::LayersInteract { before, after: *on });
+            }
+        }
+        Command::SetKeepOverlaps { on } => {
+            let before = doc.keep_overlaps;
+            if before != *on {
+                record(doc, patches, Patch::KeepOverlaps { before, after: *on });
             }
         }
         Command::DeleteLayer { id } => {

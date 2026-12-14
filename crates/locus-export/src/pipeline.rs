@@ -280,6 +280,25 @@ pub struct ExportLayer {
     /// Engrave layers: the closed outlines with a hidden part (#698). Their
     /// inside is engraved as any other's, until the operation uses them.
     pub hidden_loops: Vec<ExportPath>,
+    /// Draw layers: each curve of a group of strokes painted as one, with
+    /// the group's id (#619, [`Document::merged_strokes`]).
+    pub merged: BTreeMap<EntityId, EntityId>,
+}
+
+/// What a writer with opacity paints in one go ([`ExportLayer::painted`]).
+#[derive(Debug, Clone, PartialEq)]
+// Nearly all are `One`, so boxing it would cost more than the space it saves.
+#[allow(clippy::large_enum_variant)]
+pub enum Painted<'a> {
+    /// A path, in its paint.
+    One(&'a ExportPath, Paint),
+    /// Strokes of one path whose style changes along it (#619): drawn
+    /// opaque, as their paints say, then faded together, so their overlaps
+    /// are no darker than the rest.
+    Merged {
+        opacity: f64,
+        paths: Vec<(&'a ExportPath, Paint)>,
+    },
 }
 
 impl ExportLayer {
@@ -304,7 +323,71 @@ impl ExportLayer {
             opacity: 1.0,
             unstroked: Vec::new(),
             hidden_loops: Vec::new(),
+            merged: BTreeMap::new(),
         }
+    }
+
+    /// What `path` covers as drawn: its bounds grown by its stroke's reach.
+    #[must_use]
+    pub fn drawn_box(&self, path: &ExportPath) -> Option<Aabb> {
+        let b = path.bbox()?;
+        let paint = self.paint(path);
+        let w = paint.width.max(0.0);
+        if self.uses_object_style() && !paint.line.is_default() {
+            return locus_stroke::bounds(&path_chain(path), w, &paint.line);
+        }
+        let r = Vec2::new(1.0, 1.0) * (w / 2.0);
+        Some(Aabb::from_points(b.min - r, b.max + r))
+    }
+
+    /// The layer's paths in paint order, the strokes that merge (#619)
+    /// together where the first of them is. SVG, PDF, PNG and the canvas's
+    /// blend scene all paint this, so they can't disagree.
+    #[must_use]
+    pub fn painted(&self) -> Vec<Painted<'_>> {
+        let mut out: Vec<Painted<'_>> = Vec::with_capacity(self.paths.len());
+        let mut at: BTreeMap<EntityId, usize> = BTreeMap::new();
+        for p in &self.paths {
+            let paint = self.paint(p);
+            // A hatched gradient's lines are its fill's, not the stroke's.
+            let group = p
+                .segs
+                .first()
+                .and_then(|s| self.merged.get(&s.entity))
+                .filter(|_| !paint.hatch);
+            let Some(group) = group else {
+                out.push(Painted::One(p, paint));
+                continue;
+            };
+            let i = *at.entry(*group).or_insert_with(|| {
+                out.push(Painted::Merged {
+                    opacity: paint.opacity,
+                    paths: Vec::new(),
+                });
+                out.len() - 1
+            });
+            if let Painted::Merged { paths, .. } = &mut out[i] {
+                let opacity = 1.0;
+                paths.push((p, Paint { opacity, ..paint }));
+            }
+        }
+        // All that is left of a group here (an export of the selection) is
+        // a path like any other.
+        for p in &mut out {
+            if let Painted::Merged { opacity, paths } = p
+                && let [(path, paint)] = paths.as_slice()
+            {
+                let opacity = *opacity;
+                *p = Painted::One(
+                    path,
+                    Paint {
+                        opacity,
+                        ..paint.clone()
+                    },
+                );
+            }
+        }
+        out
     }
 
     /// Is the layer drawn as a group of its own, blended or see-through?
@@ -682,16 +765,7 @@ impl ExportModel {
         self.layers
             .iter()
             .flat_map(|l| l.paths.iter().map(move |p| (l, p)))
-            .filter_map(|(l, p)| {
-                let b = p.bbox()?;
-                let paint = l.paint(p);
-                let w = paint.width.max(0.0);
-                if l.uses_object_style() && !paint.line.is_default() {
-                    return locus_stroke::bounds(&path_chain(p), w, &paint.line);
-                }
-                let r = Vec2::new(1.0, 1.0) * (w / 2.0);
-                Some(Aabb::from_points(b.min - r, b.max + r))
-            })
+            .filter_map(|(l, p)| l.drawn_box(p))
             .chain(self.fill_paths().filter_map(ExportPath::bbox))
             .reduce(Aabb::union)
     }
@@ -998,6 +1072,17 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         let order = doc.layer(l.id).map_or(0, |d| d.export_order);
         (order, l.id.get())
     });
+    // Strokes painted as one where a path's style changes (#619).
+    let merged = doc.merged_strokes(&doc.strokes());
+    if !merged.is_empty() {
+        for (l, _) in &mut layers {
+            l.merged = merged
+                .iter()
+                .filter(|(id, _)| doc.entity(**id).is_some_and(|e| e.layer == l.id))
+                .map(|(id, g)| (*id, *g))
+                .collect();
+        }
+    }
 
     // Booleans' results (#602): their sources are left out, their loops
     // go in. Regions are only built when some boolean has a result.
