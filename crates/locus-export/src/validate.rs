@@ -8,7 +8,7 @@
 use crate::overlap::{Overlap, overlap};
 use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach};
 use crate::profile::Bed;
-use locus_doc::{EntityId, LayerId, OperationKind};
+use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
 use locus_geom::{EXPORT_TOL, Vec2};
 use std::fmt;
 
@@ -213,6 +213,7 @@ fn hidden_strokes(layer: &ExportLayer, out: &mut Vec<Issue>) {
     } else {
         "cut or marked"
     };
+    let inside = matches!(layer.operation, Operation::Engrave(p) if p.mode != EngraveMode::Line);
     for lost in [true, false] {
         let entities: Vec<EntityId> = layer
             .unstroked
@@ -242,6 +243,8 @@ fn hidden_strokes(layer: &ExportLayer, out: &mut Vec<Issue>) {
                 format!(
                     "{hidden}, and nothing of {it} is {what}: turn on Show outline to include {it}"
                 )
+            } else if inside {
+                format!("{hidden}: the inside will still be engraved, the outline isn't marked")
             } else {
                 format!("{hidden}: the rest of the shape goes out, the outline isn't {what}")
             },

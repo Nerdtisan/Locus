@@ -314,7 +314,7 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
         out.push((id, e.layer, style, of));
     }
     // Booleans' results (#602), each one object in its own style.
-    for r in &scene.results {
+    for r in scene.results.iter().filter(|r| !r.style.stroke_off) {
         let chains = r
             .paths
             .iter()

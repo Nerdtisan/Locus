@@ -2203,5 +2203,22 @@ mod tests {
         assert_eq!(c.doc.scene.results[0].style.width, 1.5);
         c.undo();
         assert_eq!(width(&c), before);
+        // Show outline off (#698): the canvas strokes it no more.
+        let stroked = |c: &AppState| {
+            let mut m = crate::views::canvas::strokes::StrokeMesh::default();
+            m.refresh(1, c.document(), &c.doc.scene);
+            m.parts(false, f64::INFINITY)
+                .map(|(t, _)| t.len())
+                .sum::<usize>()
+        };
+        let shown = stroked(&c);
+        c.apply_result_style(
+            &[id],
+            StylePatch {
+                stroke_on: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        assert!(stroked(&c) < shown);
     }
 }

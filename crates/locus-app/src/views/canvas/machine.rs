@@ -1060,10 +1060,14 @@ mod tests {
     #[test]
     fn an_engrave_fill_always_shows_where_it_is() {
         use locus_doc::{EngraveMode, EngraveParams};
-        for mode in [
-            EngraveMode::Fill,
-            EngraveMode::LineFill,
-            EngraveMode::OffsetFill,
+        // A hidden outline's inside shows the same way (#698).
+        for (mode, stroke_off) in [
+            (EngraveMode::Fill, false),
+            (EngraveMode::LineFill, false),
+            (EngraveMode::OffsetFill, false),
+            (EngraveMode::Fill, true),
+            (EngraveMode::LineFill, true),
+            (EngraveMode::OffsetFill, true),
         ] {
             let mut ed = Editor::new(Document::new());
             let l = Document::default_layer();
@@ -1094,7 +1098,10 @@ mod tests {
             ed.apply(&Command::AddEntity {
                 layer: l,
                 construction: false,
-                style: Default::default(),
+                style: locus_doc::Style {
+                    stroke_off,
+                    ..Default::default()
+                },
                 geom: Geom::Circle {
                     center: c,
                     radius: 5.0,

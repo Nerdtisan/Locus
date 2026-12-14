@@ -214,35 +214,98 @@ fn a_hatch_reaches_machines_that_take_lines() {
     assert!(!p.model.layers[0].paths.is_empty());
 }
 
+fn engrave(mode: EngraveMode) -> Operation {
+    Operation::Engrave(EngraveParams {
+        mode,
+        hatch_spacing: 0.5,
+        hatch_angle: 0.0,
+        ..EngraveParams::default()
+    })
+}
+
+/// Owner decision 2026-12-14: hiding the outline on an Engrave layer takes
+/// away the line and keeps the engraved inside, fill colour or not, in every
+/// format, and the job is the one Fill makes of a drawn outline.
 #[test]
-fn an_engrave_layer_still_engraves_the_hatch() {
+fn an_engrave_layer_engraves_inside_a_hidden_outline() {
+    for coloured in [true, false] {
+        let (mut ed, circle) = filled_circle();
+        if !coloured {
+            let regions = locus_doc::regions::regions(ed.document())
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            ed.apply(&Command::SetRegionFill {
+                regions,
+                fill: None,
+            })
+            .unwrap();
+        }
+        operation(&mut ed, engrave(EngraveMode::Fill));
+        let drawn = prepare(ed.document(), false).model.layers[0].paths.clone();
+        assert!(drawn.len() > 10);
+        hide(&mut ed, circle);
+        for mode in [EngraveMode::Fill, EngraveMode::LineFill] {
+            operation(&mut ed, engrave(mode));
+            let p = prepare(ed.document(), false);
+            assert_eq!(severities(&p), [Severity::Info]);
+            let note = p.report.of_kind(IssueKind::HiddenStroke).next().unwrap();
+            assert!(note.message.contains("inside will still be engraved"));
+            assert_eq!(p.model.layers[0].paths, drawn, "{mode:?}");
+            // The preview shows where; no writer marks it.
+            assert_eq!(p.model.layers[0].edges.len(), 1);
+            let dxf = text(to_dxf_model(&p.model));
+            assert!(dxf.contains("LINE") && !dxf.contains("CIRCLE"));
+            let svg = text(to_svg_model(&p.model));
+            assert!(!svg.contains("<circle"), "{svg}");
+        }
+        operation(&mut ed, engrave(EngraveMode::OffsetFill));
+        let p = prepare(ed.document(), false);
+        assert_eq!(severities(&p), [Severity::Info]);
+        let widest = p.model.layers[0]
+            .paths
+            .iter()
+            .filter_map(|q| q.bbox())
+            .map(|b| b.max.x)
+            .fold(0.0, f64::max);
+        assert!((widest - 4.5).abs() < 1e-6, "no ring on the outline");
+        operation(&mut ed, engrave(EngraveMode::Line));
+        let p = prepare(ed.document(), false);
+        assert_eq!(severities(&p), [Severity::Warning]);
+        assert!(p.model.layers[0].paths.is_empty());
+    }
+}
+
+/// A spacing too wide for any line to cross the shape engraves nothing.
+#[test]
+fn a_hidden_outline_no_hatch_crosses_warns() {
     let (mut ed, circle) = filled_circle();
     hide(&mut ed, circle);
-    let engrave = |mode| {
+    operation(
+        &mut ed,
         Operation::Engrave(EngraveParams {
-            mode,
+            mode: EngraveMode::OffsetFill,
+            hatch_spacing: 20.0,
             ..EngraveParams::default()
-        })
-    };
-    operation(&mut ed, engrave(EngraveMode::Fill));
-    let p = prepare(ed.document(), false);
-    assert_eq!(
-        severities(&p),
-        [Severity::Warning],
-        "a colour isn't engraved"
+        }),
     );
+    let p = prepare(ed.document(), false);
     assert!(p.model.layers[0].paths.is_empty());
+    assert_eq!(severities(&p), [Severity::Warning]);
+}
 
+/// A gradient's hatch takes the place of the layer's own (#436).
+#[test]
+fn an_engrave_layer_keeps_a_gradients_hatch() {
+    let (mut ed, circle) = filled_circle();
     hatch(&mut ed);
+    operation(&mut ed, engrave(EngraveMode::Fill));
+    let drawn = prepare(ed.document(), false).model.layers[0].paths.clone();
+    assert!(!drawn.is_empty());
+    hide(&mut ed, circle);
     let p = prepare(ed.document(), false);
     assert_eq!(severities(&p), [Severity::Info]);
-    assert!(!p.model.layers[0].paths.is_empty());
-
-    // Line mode fills nothing.
-    operation(&mut ed, engrave(EngraveMode::Line));
-    let p = prepare(ed.document(), false);
-    assert_eq!(severities(&p), [Severity::Warning]);
-    assert!(p.model.layers[0].paths.is_empty());
+    assert_eq!(p.model.layers[0].paths, drawn);
 }
 
 #[test]
@@ -322,4 +385,49 @@ fn one_file_per_layer_keeps_a_layer_of_fills() {
     let files = split_layers(&prepare(ed.document(), false).model);
     assert_eq!(files.len(), 1);
     assert!(text(to_svg_model(&files[0].model)).contains("#c80000"));
+}
+
+/// One hidden side: the shape is still engraved whole. Fill marks no side,
+/// Line + Fill the drawn ones.
+#[test]
+fn a_shape_with_a_hidden_side_is_engraved_whole() {
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let p: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]
+        .map(|(x, y)| {
+            add(Geom::Point {
+                pos: Vec2::new(x, y),
+            })
+        })
+        .into();
+    let sides: Vec<_> = (0..3)
+        .map(|i| {
+            add(Geom::Line {
+                start: p[i],
+                end: p[(i + 1) % 3],
+            })
+        })
+        .collect();
+    operation(&mut ed, engrave(EngraveMode::Fill));
+    let drawn = prepare(ed.document(), false).model.layers[0].paths.len();
+    hide(&mut ed, sides[1]);
+    let p = prepare(ed.document(), false);
+    assert_eq!(p.model.layers[0].paths.len(), drawn);
+    assert_eq!(severities(&p), [Severity::Info]);
+    operation(&mut ed, engrave(EngraveMode::LineFill));
+    let p = prepare(ed.document(), false);
+    assert_eq!(
+        p.model.layers[0].paths.len(),
+        drawn + 1,
+        "two sides, one path"
+    );
 }

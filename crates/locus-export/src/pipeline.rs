@@ -277,6 +277,9 @@ pub struct ExportLayer {
     /// writer draws them and no machine cuts them; their regions' fills
     /// still go out. Kept for the validator, with what is left of each.
     pub unstroked: Vec<Unstroked>,
+    /// Engrave layers: the closed outlines with a hidden part (#698). Their
+    /// inside is engraved as any other's, until the operation uses them.
+    pub hidden_loops: Vec<ExportPath>,
 }
 
 impl ExportLayer {
@@ -300,6 +303,7 @@ impl ExportLayer {
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
             unstroked: Vec::new(),
+            hidden_loops: Vec::new(),
         }
     }
 
@@ -736,7 +740,7 @@ impl ExportModel {
                 out.paths = l.chain(segs);
                 out.degenerate.retain(|e| keep.contains(e));
                 for u in &mut out.unstroked {
-                    u.entities.retain(|e| keep.contains(e));
+                    u.entities.retain(&kept);
                 }
                 out.unstroked.retain(|u| !u.entities.is_empty());
                 out
@@ -1040,6 +1044,10 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             if e.style.stroke_off {
                 if let Some((layer, _)) = layers.iter_mut().find(|(l, _)| l.id == e.layer) {
                     layer.unstroked.push(Unstroked::new(vec![eid]));
+                    if let Some(geom) = doc.text_geometry(eid) {
+                        let contours = geom.contours.iter().filter_map(|c| text_path(eid, c));
+                        layer.hidden_loops.extend(contours.filter(|p| p.closed));
+                    }
                 }
                 continue;
             }
@@ -1086,9 +1094,13 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         }
     }
     for (layer, segs) in &mut layers {
-        if let Some(hidden) = hidden.remove(&layer.id) {
-            layer.unstroked.extend(hidden_shapes(hidden, segs));
+        let Some(hidden) = hidden.remove(&layer.id) else {
+            continue;
+        };
+        if matches!(layer.operation, Operation::Engrave(_)) {
+            layer.hidden_loops.extend(hidden_loops(&hidden, segs));
         }
+        layer.unstroked.extend(hidden_shapes(hidden, segs));
     }
 
     let mut layers: Vec<ExportLayer> = layers
@@ -1141,6 +1153,26 @@ fn hidden_shapes(hidden: Vec<PathSeg>, drawn: &[PathSeg]) -> Vec<Unstroked> {
             }
         })
         .collect()
+}
+
+/// The closed outlines some of whose curves are `hidden` (#698): those that
+/// close by themselves, then those the `drawn` curves complete.
+fn hidden_loops(hidden: &[PathSeg], drawn: &[PathSeg]) -> Vec<ExportPath> {
+    let (mut out, open): (Vec<_>, Vec<_>) =
+        chain(hidden.to_vec()).into_iter().partition(|p| p.closed);
+    if open.is_empty() {
+        return out;
+    }
+    let parts: BTreeSet<EntityId> = open.iter().flat_map(ExportPath::entities).collect();
+    // A drawn outline that closes is a shape of its own.
+    let rest = chain(drawn.to_vec()).into_iter().filter(|p| !p.closed);
+    let segs = open.into_iter().chain(rest).flat_map(|p| p.segs).collect();
+    out.extend(
+        chain(segs)
+            .into_iter()
+            .filter(|p| p.closed && p.entities().iter().any(|e| parts.contains(e))),
+    );
+    out
 }
 
 /// What each hidden outline's fill still writes (#698).
@@ -1210,6 +1242,8 @@ fn add_results(
             continue;
         };
         let tag = EntityId::new(id.get());
+        // Its outline can be hidden like an object's (#698).
+        let off = style.stroke_off;
         if !style.is_default() {
             l.styles.insert(tag, style);
         }
@@ -1220,8 +1254,15 @@ fn add_results(
                 for s in &mut p.segs {
                     s.entity = tag;
                 }
-                out.push((layer, p));
+                if !off {
+                    out.push((layer, p));
+                } else if p.closed {
+                    l.hidden_loops.push(p);
+                }
             }
+        }
+        if off && !l.unstroked.iter().any(|u| u.entities == [tag]) {
+            l.unstroked.push(Unstroked::new(vec![tag]));
         }
         sources.sort_unstable();
         sources.dedup();

@@ -366,3 +366,39 @@ fn a_kept_curve_is_not_plotted_twice() {
     assert!(paths.iter().all(|p| p.closed));
     assert!(paths.iter().any(|p| p.segs.len() == 4));
 }
+
+/// **Show outline** off on a result (#698): its fill goes out, its outline
+/// doesn't, and an Engrave layer still engraves inside.
+#[test]
+fn a_results_outline_can_be_hidden() {
+    let (mut ed, _, id) = crescent(false);
+    let mut result = ed.document().boolean(id).unwrap().result.clone().unwrap();
+    result.style.stroke_off = true;
+    ed.apply(&Command::SetBooleanResult {
+        id,
+        result: Some(result),
+    })
+    .unwrap();
+    let m = prepare(ed.document(), false).model;
+    assert!(entities(&m).is_empty());
+    assert_eq!(m.fills.len(), 1);
+    assert_eq!(
+        m.layers[0].unstroked[0].entities,
+        vec![EntityId::new(id.get())]
+    );
+    ed.apply(&Command::SetLayerProps {
+        id: Document::default_layer(),
+        props: LayerProps {
+            operation: Some(Operation::Engrave(EngraveParams {
+                mode: EngraveMode::Fill,
+                hatch_spacing: 0.5,
+                ..EngraveParams::default()
+            })),
+            ..LayerProps::default()
+        },
+    })
+    .unwrap();
+    let m = prepare(ed.document(), false).model;
+    assert!(m.layers[0].paths.len() > 5);
+    assert!(m.layers[0].paths.iter().all(|p| !p.closed));
+}
