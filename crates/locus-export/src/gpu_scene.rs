@@ -28,7 +28,7 @@
 //! [`blend`] is the GPU's combine formula, the one the shader runs, kept here
 //! so a test can hold it to the PNG writer's.
 
-use crate::pipeline::{ExportModel, ExportPath, outline_curves, path_chain};
+use crate::pipeline::{ExportModel, ExportPath, Painted, outline_curves, path_chain};
 use locus_doc::BlendMode;
 use locus_doc::gradient::{Frame, Gradient, GradientKind};
 use locus_geom::Vec2;
@@ -147,18 +147,30 @@ impl Scene {
         }
         for layer in model.layers.iter().filter(|_| strokes) {
             let mut shapes = Vec::new();
-            for path in &layer.paths {
-                let p = layer.paint(path);
-                // Inside and outside strokes, and shaped ones, are their
-                // outline (#428); a centred one is the same outline made
-                // here, where the PNG writer strokes it.
-                let loops = layer
+            // Inside and outside strokes, and shaped ones, are their outline
+            // (#428); a centred one is the same outline made here, where the
+            // PNG writer strokes it.
+            let loops = |path: &ExportPath, p: &crate::pipeline::Paint| {
+                layer
                     .outline(path)
-                    .or_else(|| outline_curves(path, p.width, &p.line));
-                let Some(loops) = loops else { continue };
+                    .or_else(|| outline_curves(path, p.width, &p.line))
+                    .unwrap_or_default()
+            };
+            for painted in layer.painted() {
+                // Strokes that merge (#619) are one shape: outlines turn one
+                // way and holes the other, so overlaps count as inside once.
+                let (loops, stroke, opacity, width) = match &painted {
+                    Painted::One(path, p) => (loops(path, p), p.stroke, p.opacity, p.width),
+                    Painted::Merged { opacity, paths } => (
+                        paths.iter().flat_map(|(path, p)| loops(path, p)).collect(),
+                        paths.first().map_or([0; 3], |(_, p)| p.stroke),
+                        *opacity,
+                        paths.iter().map(|(_, p)| p.width).fold(f64::MAX, f64::min),
+                    ),
+                };
                 #[allow(clippy::cast_possible_truncation)]
-                let width = Some(p.width as f32);
-                let paint = Paint::Solid(solid(p.stroke, p.opacity));
+                let width = Some(width as f32);
+                let paint = Paint::Solid(solid(stroke, opacity));
                 if let Some(shape) = s.shape(&loops, Rule::NonZero, paint, width) {
                     shapes.push(shape);
                 }
@@ -847,5 +859,61 @@ mod tests {
             }
         }
         assert!(off.is_empty(), "off by more than 1 of 255: {off:?}");
+    }
+
+    /// #619: strokes that merge are one shape covering what the PNG writer
+    /// paints, the joint included; kept apart, they are two.
+    #[test]
+    fn merged_strokes_are_one_shape() {
+        use locus_doc::{Cap, Command, Document, Editor, Geom, Style};
+        let mut ed = Editor::new(Document::new());
+        let mut add = |geom, style| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let p = [(5.0, 5.0), (30.0, 5.0), (30.0, 35.0)].map(|(x, y)| {
+            let pos = Vec2::new(x, y);
+            add(Geom::Point { pos }, Style::default())
+        });
+        // Drawn towards and away from the joint, so they run both ways.
+        for (start, end, cap) in [(p[0], p[1], Cap::Round), (p[2], p[1], Cap::Square)] {
+            let mut style = Style {
+                width: 6.0,
+                opacity: 0.4,
+                ..Style::default()
+            };
+            style.line.cap = cap;
+            add(Geom::Line { start, end }, style);
+        }
+        let model = crate::pipeline::collect(ed.document());
+        let scene = Scene::build(&model, true);
+        assert_eq!(scene.groups.len(), 1);
+        let [shape] = scene.groups[0].shapes.as_slice() else {
+            panic!("{} shapes", scene.groups[0].shapes.len());
+        };
+        let (lo, hi, n) = (Vec2::ZERO, Vec2::new(45.0, 45.0), 450_u32);
+        let px = crate::png::view(&model, lo, hi, (n, n), true).unwrap();
+        let mut inside = 0;
+        for (i, p) in px.chunks(4).enumerate() {
+            if p[3] != 0 && p[3] != 102 {
+                continue;
+            }
+            let (x, y) = (i as u32 % n, i as u32 / n);
+            let at = |v: u32| (f64::from(v) + 0.5) * 0.1;
+            let w = Vec2::new(at(x), hi.y - at(y)) - scene.origin;
+            let got = covers(shape, [w.x as f32, w.y as f32]);
+            assert_eq!(got, p[3] == 102, "pixel ({x}, {y})");
+            inside += usize::from(got);
+        }
+        assert!(inside > 30_000, "{inside}");
+        ed.apply(&Command::SetKeepOverlaps { on: true }).unwrap();
+        let model = crate::pipeline::collect(ed.document());
+        assert_eq!(Scene::build(&model, true).groups[0].shapes.len(), 2);
     }
 }

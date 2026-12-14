@@ -8,7 +8,7 @@ use locus_geom::{Cubic, Piece, Vec2};
 use locus_region::Seg;
 use locus_stroke::{
     Brush, BrushKind, BrushUse, Cap, Chain, Dash, DashAlign, Join, Limits, LineStyle,
-    ProfilePreset, StrokeLayer, Variation, expand, mesh,
+    ProfilePreset, StrokeLayer, Variation, expand, mesh, mesh_group,
 };
 
 fn v(x: f64, y: f64) -> Vec2 {
@@ -331,5 +331,100 @@ fn five_hundred_strokes_in_budget() {
             mesh(c, 3.0, &style, 0.005, &Limits::default(), &mut tris).unwrap();
         }
         println!("{what}: {:?}, {} triangles", t.elapsed(), tris.len());
+    }
+}
+
+/// A connected path of `n` Béziers, 25 to a row, each a chain of its own.
+fn connected(n: usize) -> Vec<Chain> {
+    let at = |i: usize| {
+        let (row, col) = (i / 25, (i % 25) as f64 * 20.0);
+        let x = if row % 2 == 0 { col } else { 480.0 - col };
+        (x, row as f64 * 20.0 + (i % 2) as f64 * 7.0)
+    };
+    (0..n)
+        .map(|i| {
+            let (a, d) = (at(i), at(i + 1));
+            let (dx, dy) = (d.0 - a.0, d.1 - a.1);
+            let up = (-dy * 0.3, dx * 0.3);
+            let b = (a.0 + dx * 0.3 + up.0, a.1 + dy * 0.3 + up.1);
+            let c = (d.0 - dx * 0.3 + up.0, d.1 - dy * 0.3 + up.1);
+            bezier([a, b, c, d])
+        })
+        .collect()
+}
+
+/// Caps alternating round and square, so each Bézier is a stroke.
+fn mixed(i: usize) -> LineStyle {
+    LineStyle {
+        cap: [Cap::Round, Cap::Square][i % 2],
+        ..LineStyle::default()
+    }
+}
+
+/// #619: strokes meshed as a group cover each point they share once. The
+/// group's area is less than theirs apart by what they share.
+#[test]
+fn a_group_covers_shared_points_once() {
+    let area = |tris: &[[Vec2; 3]]| -> f64 {
+        let one = |[a, b, c]: &[Vec2; 3]| (*b - *a).cross(*c - *a).abs() / 2.0;
+        tris.iter().map(one).sum()
+    };
+    let paths = [line(&[(0.0, 0.0), (20.0, 0.0)], false), {
+        line(&[(20.0, 0.0), (40.0, 0.0)], false)
+    }];
+    let styles = [mixed(1), mixed(1)];
+    let mut apart = Vec::new();
+    for (c, s) in paths.iter().zip(&styles) {
+        mesh(c, 6.0, s, 0.005, &Limits::default(), &mut apart).unwrap();
+    }
+    let mut out = Vec::new();
+    let members = paths.iter().zip(&styles);
+    let members = members.map(|(c, s)| (std::slice::from_ref(c), 6.0, s));
+    mesh_group(members, 0.005, &Limits::default(), &mut out);
+    assert!((area(&apart) - 2.0 * 26.0 * 6.0).abs() < 1e-6);
+    assert!((area(&out) - 46.0 * 6.0).abs() < 1e-6, "{}", area(&out));
+}
+
+/// #619: the strokes of one path meshed together, against each alone and the
+/// same path in one style. Only the mesh: no solving or drawing. Run as
+/// above; about 17, 7 and 13 ms for 500 when it was written.
+#[test]
+#[ignore = "a timing"]
+fn merged_strokes_of_one_path() {
+    let limits = Limits::default();
+    let best = |f: &dyn Fn() -> usize| {
+        (0..7).fold(f64::MAX, |best, _| {
+            let t = std::time::Instant::now();
+            std::hint::black_box(f());
+            best.min(t.elapsed().as_secs_f64() * 1e3)
+        })
+    };
+    for n in [10, 50, 100, 500] {
+        let chains = connected(n);
+        let styles: Vec<LineStyle> = (0..n).map(mixed).collect();
+        let merged = best(&|| {
+            let mut out = Vec::new();
+            let all = chains.iter().zip(&styles);
+            let all = all.map(|(c, s)| (std::slice::from_ref(c), 3.0, s));
+            mesh_group(all, 0.005, &limits, &mut out);
+            out.len()
+        });
+        let apart = best(&|| {
+            let mut out = Vec::new();
+            for (c, s) in chains.iter().zip(&styles) {
+                mesh(c, 3.0, s, 0.005, &limits, &mut out).unwrap();
+            }
+            out.len()
+        });
+        let path = Chain {
+            segs: chains.iter().flat_map(|c| c.segs.clone()).collect(),
+            closed: false,
+        };
+        let one = best(&|| {
+            let mut out = Vec::new();
+            mesh(&path, 3.0, &styles[0], 0.005, &limits, &mut out).unwrap();
+            out.len()
+        });
+        println!("{n} Béziers: merged {merged:.2} ms, apart {apart:.2} ms, one style {one:.2} ms");
     }
 }
