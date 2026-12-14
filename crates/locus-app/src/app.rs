@@ -1850,7 +1850,7 @@ mod clicks {
             (Shell::Mcp, "MCP server"),
         ] {
             for when in ["opening", "already open"] {
-                rig.app.state.view.shell.push(shell.clone());
+                rig.app.state.view.shell.push(shell);
                 let got = run(&mut rig);
                 assert_eq!(got.len(), 1, "{title}, {when}: {got:?}");
                 assert!(got[0].starts_with(title), "{title}, {when}: {got:?}");
