@@ -1,6 +1,6 @@
 # ADR-0020: Portable user library: one `.locuslib` file
 
-- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); steps 1 to 3 are built (export and import, then the library folder).
+- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); all four steps are built (#571).
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §10` (files, atomic saves), `§7` (machine profiles), `§11`, `§16.4` (MCP secrets); ADR 0019 decision 1 (brush library)
 - **Issue:** Nerdtisan/Locus#571; related #435, #436, #561, #565, #286, #598
@@ -62,6 +62,8 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 **In:** gradient presets, brushes, machine profiles, toolbar pins. Later, with their features: dash and width presets, shortcuts, swatches (#561).
 
+**Machine profiles** hold only what a machine is (format, units, bed, colours, offsets), no port, path or token; a test lists their fields, so adding one means checking this again.
+
 **Never:** the MCP token, scopes and approvals (`locus.mcp`), plugin grants, recent files, window and dock layout, autosaves, or any document. The library type has **no field that could hold them**: it is built from the four lists above, never by copying the settings and removing things. A test fills every settings key with a marker and checks that none but the four kinds' appears in an export.
 
 **Can't be made portable, and why:** installed **plugins** (code, installed and approved per computer; a pin to one is kept and shows once it is installed), **fonts** (licences; documents keep text's geometry anyway, §9), and **window layout** (it fits one set of screens).
@@ -100,11 +102,13 @@ No clock is compared. Cloud tools' own conflict copies are separate files, and c
 3. A clash (same `uid` with other content, or same name) asks: **Keep both**, **Replace** or **Skip**, per item and for all. Keep both is the default. Nothing is replaced silently.
 4. **Undo import** stays in Preferences ▸ Library until the next change; it restores the backup. It is outside the document's undo, as the library isn't the document.
 
-Replacing a machine profile keeps its `id`, so documents that use it follow; keeping both gives the new one another `id`.
+Replacing a machine profile keeps its `id`, so documents that use it follow; keeping both gives the new one another `id`. A profile with a built-in preset's `id` is left out, as it would hide the preset. A toolbar group can't be kept twice: it asks **Replace** or **Skip**, and Skip is the default.
 
 ### 7. Moving today's settings
 
 At the first start with this version: backup of the settings value, the four kinds copied into a new library, the library **read back and compared item by item**, and only then used. The old keys stay untouched for two releases, so going back to an older Locus still finds them. Tested with real settings from every version that has had these keys.
+
+As built, in two moves (gradients and brushes first, machine profiles and toolbar pins later): each version takes only the kinds not moved yet on that computer from the settings, so something deleted from the library since the first move doesn't come back.
 
 ### 8. Order of work
 

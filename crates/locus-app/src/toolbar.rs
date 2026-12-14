@@ -3,7 +3,9 @@
 //!
 //! Each ribbon group shows an ordered list of pinned action ids; the
 //! group's ▾ menu always lists every action in the group. Pins are per
-//! user, stored in app settings as `locus.toolbar.v1`, never in documents:
+//! user, never in documents. They live in the user library (#571), one
+//! item per group the user changed ([`PinSync`]). The app settings value
+//! `locus.toolbar.v1` is where they were before, frozen at the move:
 //!
 //! `{ "version": 1, "groups": { "create": ["sketch.line", …], … } }`
 //!
@@ -16,6 +18,7 @@
 //! back); the ribbon hides a pin whose action is missing (design §7.1).
 
 use crate::actions::Group;
+use locus_export::library::ToolbarGroup;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -351,27 +354,43 @@ impl Toolbar {
     /// action id exists; unknown ones are dropped (a renamed or removed
     /// action), as are duplicates. Never panics on stored data.
     pub fn load(json: Option<&str>, known: impl Fn(&str) -> bool) -> Self {
-        let mut bar = Self::default();
+        let bar = Self::default();
         let Some(json) = json else { return bar };
         if json.len() > MAX_JSON {
             tracing::warn!("saved toolbar too large, using the default");
             return bar;
         }
-        let mut saved = match serde_json::from_str::<Saved>(json) {
-            Ok(s) if s.version == VERSION => s,
+        match serde_json::from_str::<Saved>(json) {
+            Ok(s) if s.version == VERSION => Self::from_stored(s.groups, known),
             Ok(_) => {
                 tracing::warn!("saved toolbar is from another Locus version, using the default");
-                return bar;
+                bar
             }
             Err(_) => {
                 tracing::warn!("saved toolbar unusable, using the default");
-                return bar;
+                bar
             }
-        };
+        }
+    }
+
+    /// The pins from the user library's groups.
+    pub fn from_library(groups: &[ToolbarGroup], known: impl Fn(&str) -> bool) -> Self {
+        let stored = groups
+            .iter()
+            .map(|g| (g.group.clone(), g.pins.clone()))
+            .collect();
+        Self::from_stored(stored, known)
+    }
+
+    fn from_stored(
+        mut groups: BTreeMap<String, Vec<String>>,
+        known: impl Fn(&str) -> bool,
+    ) -> Self {
+        let mut bar = Self::default();
         // A group stored as it shipped (today's defaults or an earlier
         // release's) was never customised: it takes today's defaults, so new
         // default pins reach everyone who hasn't changed that group.
-        saved.groups.retain(|key, ids| {
+        groups.retain(|key, ids| {
             RIBBON
                 .iter()
                 .find(|g| g.key() == key)
@@ -381,7 +400,7 @@ impl Toolbar {
         let mut seen: Vec<(RibbonTab, String)> = Vec::new();
         for g in RIBBON {
             let tab = RibbonTab::of(g);
-            let Some(ids) = saved.groups.get(g.key()) else {
+            let Some(ids) = groups.get(g.key()) else {
                 continue; // keep this group's defaults
             };
             let kept: Vec<String> = ids
@@ -408,9 +427,9 @@ impl Toolbar {
             let stored_in_tab = |p: &String| {
                 tab.groups()
                     .iter()
-                    .any(|o| saved.groups.get(o.key()).is_some_and(|s| s.contains(p)))
+                    .any(|o| groups.get(o.key()).is_some_and(|s| s.contains(p)))
             };
-            if !saved.groups.contains_key(g.key())
+            if !groups.contains_key(g.key())
                 && let Some(v) = bar.groups.get_mut(&g)
             {
                 v.retain(|p| !stored_in_tab(p));
@@ -419,7 +438,55 @@ impl Toolbar {
         bar
     }
 
-    /// The value to store: only the groups the user changed, so the others
+    /// The groups the user changed, as library items.
+    pub fn to_library(&self) -> Vec<ToolbarGroup> {
+        let mut groups = Vec::new();
+        self.store(&Self::default(), &mut groups, |_| true);
+        groups
+    }
+
+    /// Puts what changed since `was` into `groups`. A group that didn't
+    /// change stays exactly as stored, and pins this version doesn't know
+    /// stay in their group, so a newer Locus sharing the library keeps them.
+    fn store(&self, was: &Self, groups: &mut Vec<ToolbarGroup>, known: impl Fn(&str) -> bool) {
+        for g in RIBBON {
+            let pins = self.pinned(g);
+            if pins == was.pinned(g) {
+                continue;
+            }
+            let at = groups.iter().position(|s| s.group == g.key());
+            let unknown = at.into_iter().flat_map(|i| &groups[i].pins);
+            let unknown: Vec<String> = unknown
+                .filter(|p| !p.starts_with("plugin.") && !known(p))
+                .cloned()
+                .collect();
+            if pins == defaults(g) && unknown.is_empty() {
+                if let Some(i) = at {
+                    groups.remove(i);
+                }
+                continue;
+            }
+            let item = ToolbarGroup {
+                group: g.key().to_owned(),
+                pins: pins
+                    .iter()
+                    .chain(&unknown)
+                    // Only ids the library takes: one it refused would cost
+                    // the whole group.
+                    .filter(|p| p.len() <= MAX_ID && p.bytes().all(|b| b.is_ascii_graphic()))
+                    .take(MAX_PER_GROUP)
+                    .cloned()
+                    .collect(),
+            };
+            match at {
+                Some(i) => groups[i] = item,
+                None => groups.push(item),
+            }
+        }
+    }
+
+    /// The value older versions store, also used until the pins have moved
+    /// to the library: only the groups the user changed, so the others
     /// follow the defaults as they change between releases.
     pub fn save(&self) -> Option<String> {
         let saved = Saved {
@@ -435,11 +502,117 @@ impl Toolbar {
     }
 }
 
+/// A library group as a person would name it: "Create".
+pub fn group_name(key: &str) -> String {
+    let title = RIBBON
+        .iter()
+        .find(|g| g.key() == key)
+        .map_or(key, |g| g.title());
+    let mut c = title.chars();
+    c.next().map_or_else(String::new, |first| {
+        first
+            .to_uppercase()
+            .chain(c.flat_map(char::to_lowercase))
+            .collect()
+    })
+}
+
+/// Keeps the toolbar and the library's groups in step. The library wins when
+/// it changed (an import, its undo, another computer).
+#[derive(Default)]
+pub struct PinSync {
+    bar: Toolbar,
+    groups: Vec<ToolbarGroup>,
+}
+
+impl PinSync {
+    pub fn sync(
+        &mut self,
+        bar: &mut Toolbar,
+        groups: &mut Vec<ToolbarGroup>,
+        known: impl Fn(&str) -> bool,
+    ) {
+        if *groups != self.groups {
+            *bar = Toolbar::from_library(groups, known);
+        } else if *bar != self.bar {
+            bar.store(&self.bar, groups, known);
+        } else {
+            return;
+        }
+        self.bar.clone_from(bar);
+        self.groups.clone_from(groups);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::actions::Registry;
+
+    fn group(g: &str, pins: &[&str]) -> ToolbarGroup {
+        ToolbarGroup {
+            group: g.to_owned(),
+            pins: pins.iter().map(|p| (*p).to_owned()).collect(),
+        }
+    }
+
+    /// #571: only changed groups are library items, and reading what was
+    /// written gives the same toolbar.
+    #[test]
+    fn pins_go_to_the_library_and_come_back() {
+        let (mut sync, mut bar, mut lib) = (PinSync::default(), Toolbar::default(), Vec::new());
+        sync.sync(&mut bar, &mut lib, known);
+        assert!(lib.is_empty(), "nothing customised");
+        bar.pin("sketch.polygon", Group::Create, 0);
+        sync.sync(&mut bar, &mut lib, known);
+        assert_eq!(lib.len(), 1);
+        assert_eq!(
+            (lib[0].group.as_str(), lib[0].pins[0].as_str()),
+            ("create", "sketch.polygon")
+        );
+        assert_eq!(Toolbar::from_library(&lib, known), bar);
+        assert_eq!(bar.to_library(), lib);
+        bar.reset(Group::Create);
+        sync.sync(&mut bar, &mut lib, known);
+        assert!(lib.is_empty(), "back to the defaults");
+        // An import (or another computer) changes the toolbar.
+        lib.push(group("select", &["select.chain"]));
+        sync.sync(&mut bar, &mut lib, known);
+        assert_eq!(bar.pinned(Group::Select), ["select.chain"]);
+    }
+
+    /// Reading the library never writes to it, and a newer Locus's groups
+    /// and pins survive a change made here.
+    #[test]
+    fn what_this_version_doesnt_know_is_kept() {
+        let (mut sync, mut bar) = (PinSync::default(), Toolbar::default());
+        let mut lib = vec![
+            group("select", &["select.chain", "select.by_magic"]),
+            group("insert", &["insert.from_the_future"]),
+            group("hologram", &["hologram.spin"]),
+        ];
+        let before = lib.clone();
+        sync.sync(&mut bar, &mut lib, known);
+        sync.sync(&mut bar, &mut lib, known);
+        assert_eq!(lib, before);
+        bar.pin("select.select", Group::Select, 0);
+        sync.sync(&mut bar, &mut lib, known);
+        assert_eq!(
+            lib[0],
+            group(
+                "select",
+                &["select.select", "select.chain", "select.by_magic"]
+            )
+        );
+        assert_eq!(lib[1..], before[1..]);
+    }
+
+    #[test]
+    fn groups_are_named_for_people() {
+        assert_eq!(group_name("create"), "Create");
+        assert_eq!(group_name("hologram"), "Hologram");
+    }
 
     fn known(id: &str) -> bool {
         Registry::default().get(id).is_some()

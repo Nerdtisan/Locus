@@ -83,6 +83,8 @@ pub struct App {
     registry: Registry,
     /// The ribbon's pinned actions (#299, design §2.3).
     toolbar: Toolbar,
+    /// Keeps `toolbar` and the library in step (#571).
+    pins: toolbar::PinSync,
     /// Tool search, S (#324, design §6.1).
     search: ToolSearch,
     settings: Settings,
@@ -125,8 +127,17 @@ impl App {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
         let mut settings = Settings::load(cc.storage);
-        // Gradient presets and brushes live in the library file (#571); the
-        // first start moves them there, keeping the settings as they were.
+        let registry = Registry::default();
+        // Gradients, brushes, machine profiles and toolbar pins live in the
+        // library file (#571); the first start moves them there, keeping the
+        // settings as they were.
+        settings.stored_pins = Toolbar::load(
+            cc.storage
+                .and_then(|s| s.get_string(toolbar::TOOLBAR_KEY))
+                .as_deref(),
+            |id| registry.get(id).is_some(),
+        )
+        .to_library();
         let library = crate::library_store::LibraryState::start(
             crate::library_store::platform_store(),
             &mut settings,
@@ -152,13 +163,6 @@ impl App {
                 )
             },
         );
-        let registry = Registry::default();
-        let toolbar = Toolbar::load(
-            cc.storage
-                .and_then(|s| s.get_string(toolbar::TOOLBAR_KEY))
-                .as_deref(),
-            |id| registry.get(id).is_some(),
-        );
         #[allow(unused_mut)] // mutated only on desktop
         let mut app = Self {
             dock: layout.dock,
@@ -166,7 +170,8 @@ impl App {
             tab_drag: None,
             last_drop: None,
             registry,
-            toolbar,
+            toolbar: Toolbar::default(),
+            pins: toolbar::PinSync::default(),
             search: ToolSearch::default(),
             panes: Panes::default(),
             machine_seen: false,
@@ -200,6 +205,7 @@ impl App {
         };
         #[cfg(not(target_arch = "wasm32"))]
         app.plugins.attach(&mut app.state, &mut app.files);
+        app.sync_pins();
         app.state.doc.notice = app.library.take_notice();
         // GPU blending (#565) on eframe's own device, where it can be used:
         // egui's pass is multisampled on the desktop only (#617).
@@ -809,9 +815,18 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         });
     }
 
+    /// The toolbar's pins are part of the library (#571).
+    fn sync_pins(&mut self) {
+        let registry = &self.registry;
+        self.pins.sync(
+            &mut self.toolbar,
+            &mut self.settings.library.toolbar,
+            |id| registry.get(id).is_some(),
+        );
+    }
+
     /// The ribbon's tabs with the user's pinned tools (#299, #325, design §2.3).
     fn ribbon(&mut self, ui: &mut egui::Ui) {
-        // eframe stores the pins with the other settings (`save`).
         let mut cx = cx!(self);
         crate::views::ribbon::show(ui, &self.registry, &mut cx, &mut self.toolbar);
     }
@@ -1164,6 +1179,7 @@ impl eframe::App for App {
         crate::views::marking_menu::show(&ctx, &self.registry, &mut cx);
         self.search
             .show(&ctx, &self.registry, &mut cx, &self.toolbar);
+        self.sync_pins();
         self.library.save(&mut self.settings);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1200,7 +1216,10 @@ impl eframe::App for App {
         main_window::save(storage, self.maximized);
         self.settings.save(storage);
         self.files.save_state(storage);
-        if let Some(json) = self.toolbar.save() {
+        // Frozen once the pins are in the library, for an older Locus.
+        if self.library.in_settings()
+            && let Some(json) = self.toolbar.save()
+        {
             storage.set_string(toolbar::TOOLBAR_KEY, json);
         }
         #[cfg(not(target_arch = "wasm32"))]

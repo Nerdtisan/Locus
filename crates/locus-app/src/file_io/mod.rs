@@ -354,7 +354,7 @@ impl FileIo {
                     if let Some(panel) = &mut self.export
                         && panel.profile.as_ref().is_some_and(|p| p.id == id)
                     {
-                        let p = locus_export::profile::find(&id, &settings.profiles);
+                        let p = locus_export::profile::find(&id, &settings.library.machines);
                         panel.prepared =
                             locus_export::prepare_for(canvas.document(), panel.fixed, p.as_ref());
                         if let Some(p) = &p {
@@ -873,7 +873,7 @@ impl FileIo {
         let profile = canvas
             .document()
             .profile()
-            .and_then(|id| locus_export::profile::find(id, &settings.profiles))
+            .and_then(|id| locus_export::profile::find(id, &settings.library.machines))
             .or_else(|| locus_export::profile::find("generic-svg", &[]));
         let prepared = locus_export::prepare_for(canvas.document(), false, profile.as_ref());
         let extra = self.extra(&prepared);
@@ -1627,7 +1627,7 @@ fn profile_picker(
     });
     ui.separator();
     if let Some(id) = chosen
-        && let Some(p) = locus_export::profile::find(&id, &settings.profiles)
+        && let Some(p) = locus_export::profile::find(&id, &settings.library.machines)
     {
         // One undoable SetProfile; layers are only offered an update (#419).
         if !canvas.choose_profile(Some(id), settings) {

@@ -660,7 +660,7 @@ mod tests {
                 .borrow_mut()
                 .insert(LIBRARY.into(), library::write(&lib(items)));
             let s = Settings {
-                library_moved: vec!["gradients".into(), "brushes".into()],
+                library_moved: crate::library_store::MOVED_KINDS.map(String::from).to_vec(),
                 ..Settings::default()
             };
             Self::open(s, own)

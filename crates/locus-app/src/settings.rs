@@ -74,8 +74,14 @@ pub struct Settings {
     /// User machine profiles (SPEC §7, #236, #286); presets are compiled
     /// in. Read leniently: a bad stored profile is dropped on its own
     /// rather than resetting every setting.
+    /// The ones in use are in `library`; these are frozen at the move to it
+    /// (#571), like `brushes`.
     #[serde(deserialize_with = "lenient_profiles")]
     pub profiles: Vec<locus_export::MachineProfile>,
+    /// The toolbar pins from before the library, read from their own key at
+    /// start: what the move to the library takes them from.
+    #[serde(skip)]
+    pub stored_pins: Vec<locus_export::library::ToolbarGroup>,
     /// The user's brush library (#435) as it was when it moved to the
     /// library file (#571): frozen there, for an older Locus. Until the
     /// move has worked it is still the home. Read leniently.
@@ -397,6 +403,7 @@ impl Default for Settings {
             theme: Theme::default(),
             auto_constrain: true,
             profiles: Vec::new(),
+            stored_pins: Vec::new(),
             brushes: Vec::new(),
             display: Display::default(),
             expand_tol: default_expand_tol(),
@@ -499,6 +506,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let s = Settings {
+            stored_pins: Vec::new(),
             units: Units::Inch,
             theme: Theme::Dark,
             auto_constrain: false,
