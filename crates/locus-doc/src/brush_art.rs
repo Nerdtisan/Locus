@@ -83,6 +83,31 @@ fn piece(doc: &Document, id: EntityId, back: bool) -> Option<ArtSeg> {
     Some(if back { seg.reversed() } else { seg })
 }
 
+/// A text contour's pieces, curves kept as cubics.
+fn contour_segs(c: &locus_text::Contour) -> Vec<ArtSeg> {
+    let mut from = c.start;
+    let mut out = Vec::with_capacity(c.segs.len() + 1);
+    for s in &c.segs {
+        out.push(match *s {
+            locus_text::Seg::Line { end } => ArtSeg::Line { a: from, b: end },
+            locus_text::Seg::Cubic { c0, c1, end } => ArtSeg::Cubic {
+                p0: from,
+                c0,
+                c1,
+                p1: end,
+            },
+        });
+        from = s.end();
+    }
+    if c.closed && from.distance(c.start) > 1e-9 {
+        out.push(ArtSeg::Line {
+            a: from,
+            b: c.start,
+        });
+    }
+    out
+}
+
 /// `l` counter-clockwise (or clockwise, for a hole).
 fn wound(l: Vec<ArtSeg>, ccw: bool) -> Vec<ArtSeg> {
     const N: usize = 32;
@@ -357,6 +382,47 @@ pub fn artwork_with(
                 width: (width > 0.0).then_some(width),
                 colour,
             });
+        }
+    }
+    // Texts (#613): each outline filled in the text's stroke colour with
+    // its counters as holes; a single-line font's strokes as paths.
+    for &id in &picked {
+        let Some(e) = doc
+            .entity(id)
+            .filter(|e| matches!(e.geom, Geom::Text { .. }))
+        else {
+            continue;
+        };
+        let colour = match e.style.stroke {
+            Stroke::ByLayer => None,
+            Stroke::Colour(c) => Some(c),
+        };
+        let (filled, open) = crate::text_regions::placed_shapes(doc, id);
+        for group in filled {
+            shapes.push(ArtShape {
+                loops: group
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| wound(contour_segs(c), k == 0))
+                    .collect(),
+                closed: true,
+                width: None,
+                colour,
+            });
+        }
+        let width = match thin {
+            Some(t) if e.style.width > 0.0 => t,
+            _ => e.style.width,
+        };
+        if width > 0.0 {
+            for c in open {
+                shapes.push(ArtShape {
+                    loops: vec![contour_segs(&c)],
+                    closed: false,
+                    width: Some(width),
+                    colour,
+                });
+            }
         }
     }
     // A stroke of no width paints nothing.
@@ -659,5 +725,55 @@ mod tests {
         );
         // Nothing stroked: nothing to weigh.
         assert_eq!(line_weight(ed.document(), &[]), None);
+    }
+
+    fn text(ed: &mut Editor, content: &str, font: locus_text::BundledFont) -> EntityId {
+        let (anchor, dir) = (pt(ed, 0.0, 0.0), pt(ed, 10.0, 0.0));
+        let data = crate::text::TextData::new(
+            content,
+            locus_text::FontRef::bundled(font),
+            20.0,
+            locus_text::Align::Left,
+            1.0,
+            &locus_text::BundledProvider,
+        )
+        .unwrap();
+        let style = Style {
+            stroke: Stroke::Colour([10, 20, 30]),
+            width: 0.4,
+            ..Style::default()
+        };
+        add(
+            ed,
+            Geom::Text {
+                anchor,
+                dir,
+                text: Box::new(data),
+            },
+            &style,
+        )
+    }
+
+    /// Text becomes artwork (#613): an outline font's letters are filled in
+    /// the text's colour with counters as holes; a single-line font's
+    /// strokes are paths of the text's width.
+    #[test]
+    fn text_becomes_artwork() {
+        let mut ed = Editor::new(Document::new());
+        let id = text(&mut ed, "O", locus_text::BundledFont::Figtree);
+        let art = artwork_with(ed.document(), &[id], ArtDir::Right, true, false, false).unwrap();
+        assert_eq!(art.shapes.len(), 1);
+        let o = &art.shapes[0];
+        assert_eq!(
+            (o.width, o.colour, o.loops.len()),
+            (None, Some([10, 20, 30]), 2)
+        );
+        assert!(art.length > 5.0);
+
+        let mut ed = Editor::new(Document::new());
+        let id = text(&mut ed, "L", locus_text::BundledFont::HersheySans);
+        let art = artwork_with(ed.document(), &[id], ArtDir::Right, true, false, false).unwrap();
+        assert!(!art.shapes.is_empty());
+        assert!(art.shapes.iter().all(|s| s.width == Some(0.4) && !s.closed));
     }
 }

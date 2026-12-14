@@ -1283,10 +1283,42 @@ pub fn outline_paths(path: &ExportPath, width: f64, line: &LineStyle) -> Option<
                 for s in &mut p.segs {
                     s.entity = entity;
                 }
-                p
+                halved_circles(p)
             })
             .collect(),
     )
+}
+
+/// An outline loop that is a whole circle, as two half arcs (#692). Writers
+/// draw a lone circle one fixed way round on the page, whatever its direction
+/// and however the page is flipped (tiny-skia's `push_circle`, SVG's arc pair,
+/// PDF's quarter arcs): a ring's rim and hole could then wind alike, and its
+/// non-zero fill would be a disc. Every writer follows an arc's direction.
+fn halved_circles(mut p: ExportPath) -> ExportPath {
+    if let [seg] = p.segs.as_slice()
+        && let Shape::Circle(c) = seg.shape
+    {
+        let at = |t: f64| c.center + Vec2::from_angle(t) * c.radius;
+        let (e, w) = (at(0.0), at(core::f64::consts::PI));
+        let reversed = seg.reversed;
+        let half = |start, end| PathSeg {
+            entity: seg.entity,
+            shape: Shape::Arc(Arc {
+                center: c.center,
+                start,
+                end,
+            }),
+            reversed,
+        };
+        // From the east point: anticlockwise the upper half then the lower;
+        // backwards, the lower then the upper.
+        p.segs = if reversed {
+            vec![half(w, e), half(e, w)]
+        } else {
+            vec![half(e, w), half(w, e)]
+        };
+    }
+    p
 }
 
 /// The outline of `path` stroked at `width` with `line` for drawing (#426):
@@ -1307,20 +1339,22 @@ pub fn outline_curves(path: &ExportPath, width: f64, line: &LineStyle) -> Option
         o.loops
             .iter()
             .filter(|l| !l.is_empty())
-            .map(|l| ExportPath {
-                segs: l
-                    .iter()
-                    .map(|piece| match *piece {
-                        locus_stroke::OutPiece::Seg(seg) => seg_path(seg, entity),
-                        locus_stroke::OutPiece::Cubic(c) => PathSeg {
-                            entity,
-                            shape: Shape::Cubic(c),
-                            reversed: false,
-                        },
-                    })
-                    .collect(),
-                closed: true,
-                paint: None,
+            .map(|l| {
+                halved_circles(ExportPath {
+                    segs: l
+                        .iter()
+                        .map(|piece| match *piece {
+                            locus_stroke::OutPiece::Seg(seg) => seg_path(seg, entity),
+                            locus_stroke::OutPiece::Cubic(c) => PathSeg {
+                                entity,
+                                shape: Shape::Cubic(c),
+                                reversed: false,
+                            },
+                        })
+                        .collect(),
+                    closed: true,
+                    paint: None,
+                })
             })
             .collect(),
     )
@@ -1374,7 +1408,9 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
         } => {
             let at = |t: f64| center + Vec2::from_angle(t) * radius;
             if sweep.abs() >= core::f64::consts::TAU - 1e-9 {
-                (Shape::Circle(Circle { center, radius }), false)
+                // A whole circle keeps its direction: an outline's hole
+                // runs the other way, and is filled non-zero (#692).
+                (Shape::Circle(Circle { center, radius }), sweep < 0.0)
             } else if sweep >= 0.0 {
                 (
                     Shape::Arc(Arc {
@@ -1469,7 +1505,7 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
                 } => {
                     let at = |t: f64| center + Vec2::from_angle(t) * radius;
                     if sweep.abs() >= core::f64::consts::TAU - 1e-9 {
-                        (Shape::Circle(Circle { center, radius }), false)
+                        (Shape::Circle(Circle { center, radius }), sweep < 0.0)
                     } else if sweep >= 0.0 {
                         (
                             Shape::Arc(Arc {
@@ -1791,6 +1827,63 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    /// #692: a closed circle's stroke outline is a ring, its hole running
+    /// the other way, so filling it non-zero (the PNG writer's inside and
+    /// outside strokes, the GPU scene's every stroke) leaves the middle
+    /// empty. A whole-circle piece used to lose its direction.
+    #[test]
+    fn a_circles_stroke_outline_is_a_ring() {
+        use locus_stroke::Align;
+        let circle = ExportPath {
+            segs: vec![PathSeg {
+                entity: EntityId::new(1),
+                shape: Shape::Circle(Circle {
+                    center: Vec2::new(5.0, 5.0),
+                    radius: 10.0,
+                }),
+                reversed: false,
+            }],
+            closed: true,
+            paint: None,
+        };
+        let signed_area = |paths: &[ExportPath]| {
+            let mut area = 0.0;
+            for p in paths {
+                let mut pts = Vec::new();
+                for seg in path_chain(p).segs {
+                    seg.flatten_into(1e-4, &mut pts);
+                }
+                for w in pts.windows(2) {
+                    area += w[0].x * w[1].y - w[1].x * w[0].y;
+                }
+                if let (Some(a), Some(b)) = (pts.last(), pts.first()) {
+                    area += a.x * b.y - b.x * a.y;
+                }
+            }
+            (area / 2.0).abs()
+        };
+        let ring = |r0: f64, r1: f64| core::f64::consts::PI * (r1 * r1 - r0 * r0);
+        let centred = outline_curves(&circle, 2.0, &LineStyle::default()).unwrap_or_default();
+        let a = signed_area(&centred);
+        assert!((a - ring(9.0, 11.0)).abs() < 0.5, "centred: {a}");
+        for (align, r0, r1) in [(Align::Outside, 10.0, 12.0), (Align::Inside, 8.0, 10.0)] {
+            let line = LineStyle {
+                align,
+                ..LineStyle::default()
+            };
+            let loops = outline_paths(&circle, 2.0, &line).unwrap_or_default();
+            assert!(
+                loops
+                    .iter()
+                    .flat_map(|l| &l.segs)
+                    .all(|s| !matches!(s.shape, Shape::Circle(_))),
+                "whole circles are written as arcs, whose direction writers follow"
+            );
+            let a = signed_area(&loops);
+            assert!((a - ring(r0, r1)).abs() < 0.5, "{align:?}: {a}");
+        }
+    }
 
     #[test]
     fn out_of_order_and_reversed_segments_form_one_closed_path() {

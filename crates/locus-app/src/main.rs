@@ -46,6 +46,21 @@ mod web_plugins;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    // Dev aid (#565): `locus --gpu-check <out-dir> [file.locus]` measures
+    // GPU blending off screen and writes `report.txt`, then exits.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--gpu-check") {
+        let out = args.get(i + 1).map_or(".", String::as_str);
+        let file = args.get(i + 2).map(std::path::Path::new);
+        let code = match views::canvas::gpu_check(std::path::Path::new(out), file) {
+            Ok(_) => 0,
+            Err(why) => {
+                let _ = std::fs::write(std::path::Path::new(out).join("error.txt"), why);
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     // #667: a data folder of the user's choosing, or none and the OS's.
     let asked = data_dir::requested(std::env::args(), std::env::var_os(data_dir::ENV))
         .and_then(|d| d.map(|d| data_dir::prepare(&d)).transpose());

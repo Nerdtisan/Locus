@@ -55,7 +55,13 @@ impl Document {
         if let Some(u) = &mut style.line.brush
             && let Some(b) = self.brushes.get(&BrushId::new(u.brush))
         {
-            u.resolved = Some(Arc::new(b.clone()));
+            // Translucent, each copy of the artwork paints every point once
+            // (#613): later shapes hide earlier ones, as they do opaque.
+            u.resolved = Some(if style.opacity < 1.0 {
+                occluded(b)
+            } else {
+                Arc::new(b.clone())
+            });
             style.line.dash = None;
             style.line.profile = None;
         }
@@ -198,6 +204,30 @@ fn restyle(
         }
     }
     Ok(())
+}
+
+/// Most brushes whose cut ([`locus_stroke::Brush::occluded`]) is kept.
+const OCCLUDED_KEPT: usize = 32;
+
+/// `b` cut for drawing translucent, or `b` itself when nothing overlaps or
+/// the cut would pass the piece limit. The cut is kept for the last few
+/// brushes, since every translucent object asks for it on each redraw.
+fn occluded(b: &Brush) -> Arc<Brush> {
+    type Kept = Vec<(Brush, Arc<Brush>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    if let Ok(k) = KEPT.lock()
+        && let Some((_, c)) = k.iter().find(|(from, _)| from == b)
+    {
+        return c.clone();
+    }
+    let cut = Arc::new(b.occluded().unwrap_or_else(|| b.clone()));
+    if let Ok(mut k) = KEPT.lock() {
+        if k.len() >= OCCLUDED_KEPT {
+            k.remove(0);
+        }
+        k.push((b.clone(), cut.clone()));
+    }
+    cut
 }
 
 #[cfg(test)]
@@ -401,5 +431,60 @@ mod tests {
                 .iter()
                 .any(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
         );
+    }
+
+    /// A translucent object draws its artwork cut so each point is painted
+    /// once (#613); opaque, the brush is drawn as it is.
+    #[test]
+    fn a_translucent_object_draws_the_cut_artwork() {
+        use locus_stroke::{ArtSeg, ArtShape, Artwork};
+        let sq = |x: f64, c: [u8; 3]| ArtShape {
+            loops: vec![
+                [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+                    .iter()
+                    .zip([(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)])
+                    .map(|(a, b)| ArtSeg::Line {
+                        a: Vec2::new(a.0 + x, a.1),
+                        b: Vec2::new(b.0 + x, b.1),
+                    })
+                    .collect(),
+            ],
+            closed: false,
+            width: None,
+            colour: Some(c),
+        };
+        let brush = Brush {
+            name: "Two".to_owned(),
+            uid: 0,
+            kind: BrushKind::Art {
+                art: Artwork {
+                    length: 15.0,
+                    shapes: vec![sq(0.0, [255, 0, 0]), sq(5.0, [0, 0, 255])],
+                },
+                fit: locus_stroke::ArtFit::Stretch,
+                start_len: 0.0,
+                end_len: 0.0,
+                colour: locus_stroke::ArtColour::Keep,
+            },
+        };
+        let mut doc = Document::new();
+        doc.brushes.insert(BrushId::new(1), brush.clone());
+        let mut style = Style::default();
+        style.line.brush = Some(BrushUse::new(1));
+        let drawn = |s: &Style| {
+            doc.resolved(s.clone())
+                .line
+                .brush
+                .and_then(|u| u.resolved)
+                .map(|b| (*b).clone())
+                .unwrap()
+        };
+        assert_eq!(drawn(&style), brush);
+        style.opacity = 0.5;
+        let cut = drawn(&style);
+        assert_ne!(cut, brush);
+        assert_eq!(Some(cut.clone()), brush.occluded());
+        // Kept: asking again gives the same cut.
+        assert_eq!(drawn(&style), cut);
     }
 }

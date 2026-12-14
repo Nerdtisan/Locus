@@ -101,9 +101,15 @@ impl AppState {
             stamp: self.doc.scene_stamp,
             strokes: self.view.stroke_on,
         };
-        if settings.blending() == BlendRenderer::Gpu && self.gpu_frame(ctx, rect, ppp, of, now) {
-            self.view.blend.shown = None;
-            return;
+        if settings.blending() == BlendRenderer::Gpu {
+            if self.gpu_frame(ctx, rect, ppp, of, now) {
+                self.view.blend.shown = None;
+                return;
+            }
+        } else {
+            // Its last frame would otherwise stay drawn, frozen at the view
+            // it was made for, over the Raster picture (#565).
+            self.view.blend.gpu.idle();
         }
         if let Some(n) = self.view.blend.gpu.take_notice() {
             self.doc.notice = Some(n);
@@ -314,6 +320,43 @@ mod tests {
         blend(&mut c, BlendMode::Normal, 1.0);
         frame(&mut c, 0.02);
         assert!(c.view.blend.shown.is_none());
+    }
+
+    /// #565: after GPU blending, choosing the Raster preview drops the GPU's
+    /// last frame, which would otherwise stay drawn at its old view.
+    #[test]
+    fn the_raster_preview_takes_over_from_the_gpu() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(40.0, 20.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let key = c.regions()[0].key.clone();
+        assert!(c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        }));
+        assert!(c.apply_reporting(&Command::SetLayerBlend {
+            id: Document::default_layer(),
+            blend: BlendMode::Multiply,
+            opacity: 1.0,
+        }));
+        c.view.blend.gpu.frame = Some(crate::views::canvas::blend_gpu::Frame::stale());
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        for t in [0.02, 0.04] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut status = crate::app::Status::default();
+            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+        }
+        assert!(c.view.blend.gpu.frame.is_none(), "the GPU's frame is gone");
+        assert!(c.view.blend.shown.is_some(), "Raster draws it");
     }
 
     /// The canvas picture and the PNG export are the same pixels.
