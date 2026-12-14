@@ -48,6 +48,9 @@ pub trait Store {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileStore {
     dir: std::path::PathBuf,
+    /// Make the folder when it isn't there: Locus's own only. One the user
+    /// chose may be a drive that isn't mounted (ADR 0020 §4).
+    make: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -55,7 +58,18 @@ impl FileStore {
     /// The store in Locus's data folder (`--data-dir` or the default).
     #[must_use]
     pub fn in_data_folder() -> Option<Self> {
-        crate::data_dir::dir().map(|dir| Self { dir })
+        crate::data_dir::dir().map(|dir| Self { dir, make: true })
+    }
+
+    /// The store in a folder the user chose, never made when missing.
+    #[must_use]
+    pub fn existing(dir: std::path::PathBuf) -> Self {
+        Self { dir, make: false }
+    }
+
+    #[must_use]
+    pub fn folder_exists(&self) -> bool {
+        self.dir.is_dir()
     }
 
     #[must_use]
@@ -93,8 +107,10 @@ impl Store for FileStore {
     }
 
     fn write(&mut self, name: &str, text: &str) -> Result<(), String> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("the data folder can't be made ({})", e.kind()))?;
+        if self.make {
+            std::fs::create_dir_all(&self.dir)
+                .map_err(|e| format!("the data folder can't be made ({})", e.kind()))?;
+        }
         crate::file_io::write_atomic(&self.dir.join(Self::file_name(name)), text.as_bytes())
     }
 }
@@ -164,6 +180,8 @@ pub struct LibraryState {
     /// Said once, then taken by the app for the status bar.
     notice: Option<String>,
     said: Option<String>,
+    /// The file was gone at start, and was made again from the settings.
+    missing: bool,
 }
 
 impl LibraryState {
@@ -182,6 +200,7 @@ impl LibraryState {
             failed: None,
             notice: None,
             said: None,
+            missing: false,
         };
         let moved = MOVED_KINDS
             .iter()
@@ -207,6 +226,7 @@ impl LibraryState {
                 // settings were copied to another computer without it. The
                 // settings still hold what moved (frozen at the move), so move
                 // it again rather than start empty.
+                self.missing = true;
                 self.migrate(settings, None);
                 if self.home == Home::Live {
                     self.say(
@@ -364,7 +384,51 @@ impl LibraryState {
         self.notice.take()
     }
 
-    fn say(&mut self, text: String) {
+    /// Is the library file in use?
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn is_live(&self) -> bool {
+        self.home == Home::Live
+    }
+
+    /// Does the library file hold what is in use?
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn saved(&self, settings: &Settings) -> bool {
+        self.is_live() && self.base == settings.library
+    }
+
+    /// Was the library file gone at start?
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn was_missing(&self) -> bool {
+        self.missing
+    }
+
+    /// Keeps `lib` under `name` beside the library. Did it work?
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn keep(&mut self, name: &str, lib: &Library) -> bool {
+        self.store
+            .as_mut()
+            .is_some_and(|s| s.write(name, &library::write(lib)).is_ok())
+    }
+
+    /// What [`Self::keep`] kept, if it is there and readable.
+    #[must_use]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn kept(&self, name: &str) -> Option<Library> {
+        let text = self.store.as_ref()?.read(name).ok()??;
+        Some(library::parse(&text).ok()?.0)
+    }
+
+    /// A notice for something the user did or that changed, so it is said
+    /// each time.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn say_again(&mut self, text: String) {
+        self.notice = Some(text);
+    }
+
+    pub fn say(&mut self, text: String) {
         if self.said.as_ref() != Some(&text) {
             self.said = Some(text.clone());
             self.notice = Some(text);
@@ -387,22 +451,26 @@ impl LibraryState {
         Ok(Some(lib))
     }
 
-    /// Keeps the current file as `backup-1` (the older ones move down, to
-    /// [`BACKUPS`]), then writes `lib`.
     fn write_rotated(&mut self, lib: &Library) -> Result<(), String> {
-        let Some(store) = self.store.as_mut() else {
-            return Err("there is no data folder".to_owned());
-        };
-        if let Some(current) = store.read(LIBRARY)? {
-            for n in (1..BACKUPS).rev() {
-                if let Some(older) = store.read(&backup(n))? {
-                    store.write(&backup(n + 1), &older)?;
-                }
-            }
-            store.write(&backup(1), &current)?;
+        match self.store.as_mut() {
+            Some(store) => write_rotated(store.as_mut(), lib),
+            None => Err("there is no data folder".to_owned()),
         }
-        store.write(LIBRARY, &library::write(lib))
     }
+}
+
+/// Keeps the current file as `backup-1` (the older ones move down, to
+/// [`BACKUPS`]), then writes `lib`.
+pub fn write_rotated(store: &mut dyn Store, lib: &Library) -> Result<(), String> {
+    if let Some(current) = store.read(LIBRARY)? {
+        for n in (1..BACKUPS).rev() {
+            if let Some(older) = store.read(&backup(n))? {
+                store.write(&backup(n + 1), &older)?;
+            }
+        }
+        store.write(&backup(1), &current)?;
+    }
+    store.write(LIBRARY, &library::write(lib))
 }
 
 /// The library the settings hold: their gradient presets (each given a
@@ -433,6 +501,8 @@ pub struct MemStore {
     pub kept: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     /// Writes fail with this.
     pub refuse: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// Only writes under this name fail, not all.
+    pub refuse_only: std::rc::Rc<std::cell::RefCell<Option<String>>>,
     /// Reads of the library give this instead of what was written.
     pub garble: std::rc::Rc<std::cell::RefCell<bool>>,
 }
@@ -447,7 +517,10 @@ impl Store for MemStore {
     }
 
     fn write(&mut self, name: &str, text: &str) -> Result<(), String> {
-        if let Some(why) = self.refuse.borrow().clone() {
+        let only = self.refuse_only.borrow();
+        if let Some(why) = self.refuse.borrow().clone()
+            && only.as_ref().is_none_or(|o| o == name)
+        {
             return Err(why);
         }
         self.kept
@@ -814,6 +887,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut f = FileStore {
             dir: dir.join("made"),
+            make: true,
         };
         assert_eq!(f.read(LIBRARY), Ok(None));
         f.write(LIBRARY, "x").unwrap();
@@ -827,7 +901,12 @@ mod tests {
     fn a_real_folder_moves_saves_and_backs_up() {
         let dir = std::env::temp_dir().join(format!("locus-lib-round-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = || Some(Box::new(FileStore { dir: dir.clone() }) as Box<dyn Store>);
+        let store = || {
+            Some(Box::new(FileStore {
+                dir: dir.clone(),
+                make: true,
+            }) as Box<dyn Store>)
+        };
         let mut s = old_settings();
         let mut st = LibraryState::start(store(), &mut s, None);
         let home = st.home;
