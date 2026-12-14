@@ -72,13 +72,13 @@ Untrusted: size checked before parsing (32 MB), counts before use (256 brushes, 
 
 ### 4. Where the file is
 
-- **Desktop:** `library.locuslib` in Locus's data folder. Preferences ▸ Library shows the path, with **Show in folder** and **Change folder…** (a cloud or network folder). Changing the folder offers to move the library there, or use the one already there.
+- **Desktop:** `library.locuslib` in Locus's data folder. Preferences ▸ Library shows the path, with **Show in folder** and **Change folder…** (a cloud or network folder). Choosing an empty folder puts a copy of the library there without another question; Locus's own copy stays in its data folder, and Preferences and a message say where the library now is. If the folder already has a library, Locus asks.
 - The chosen folder is this computer's setting; it isn't in the library.
 - **Web:** in the browser's storage, with Export (download) and Import (upload). No folder.
 - Saves are atomic (temp file and rename). The last 5 versions are kept beside it as `library.backup-1.locuslib` …; a backup is made before every import and every migration.
 - A missing folder (a cloud drive that isn't mounted) **never** starts an empty library over the user's: Locus uses the last copy it read, kept in its own data folder, says so, and writes to the chosen folder when it is back.
 - As built (step 3): Locus always works from the copy in its data folder and keeps the chosen folder's file in step, on a background thread, so a drive that doesn't answer never stops it. What the two last agreed on is kept beside the copy (`library.synced-….locuslib`) as the merge base of §5, so a deletion made while the folder was away stays deleted. A folder without the file, or with one that isn't a library, is never written to until the user chooses it again.
-- Choosing a folder with no library puts yours there. With one there already, Locus asks: **Combine both**, **Use the one there** or Cancel; yours is kept first as `library.before-folder.locuslib`.
+- With a library there already, Locus asks: **Combine both**, **Use the one there** or Cancel; yours is kept first as `library.before-folder.locuslib`.
 
 ### 5. Two computers, one cloud folder
 
