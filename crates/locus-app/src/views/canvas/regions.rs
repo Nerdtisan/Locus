@@ -753,13 +753,20 @@ impl AppState {
     /// Every hatched region's gradient hatch (#572, #620), faint, selected
     /// or not, so choosing Hatch or its spacing shows at once. Each line is
     /// dark on light parts of the gradient and light on dark ones; lines
-    /// closer than about two pixels fade to an even tint. A label, kept on
-    /// screen while the region is, says when the hatch isn't drawn.
+    /// closer than about two pixels fade to an even tint. A note says when
+    /// the hatch isn't drawn, on a hovered or selected region only, while
+    /// View ▸ Hatch notes is on and the region has room for it on screen
+    /// (#697): the dimmed lines say it the rest of the time.
     fn draw_hatch(&self, painter: &Painter, rect: Rect) {
         let shown = self.shown_hatch(painter.ctx());
         let view = &self.view.camera;
         let profile = self.view.machine_profile.as_ref();
-        let label = |what: String, h: &HatchShown| {
+        // `note`: the "not drawn" note, shown only as #697 asks; the "too
+        // dense" warning always shows.
+        let label = |what: String, h: &HatchShown, note: bool| {
+            if note && !self.hatch_note_wanted(&h.key) {
+                return;
+            }
             let (a, b) = (
                 view.to_screen(h.bbox.min, rect),
                 view.to_screen(h.bbox.max, rect),
@@ -772,12 +779,17 @@ impl AppState {
                 return;
             }
             let ink = Color32::from_gray(25);
-            let galley = painter.layout(
-                what,
-                egui::FontId::proportional(12.0),
-                ink,
-                (seen.width() - 12.0).max(80.0),
-            );
+            // A note stays on one line: wrapped to fit a small region it
+            // would cover it (#697). The warning wraps, to stay on screen.
+            let wrap = if note {
+                f32::INFINITY
+            } else {
+                (seen.width() - 12.0).max(80.0)
+            };
+            let galley = painter.layout(what, egui::FontId::proportional(12.0), ink, wrap);
+            if note && !note_fits(Rect::from_two_pos(a, b), galley.size()) {
+                return;
+            }
             let at = seen.min + egui::vec2(6.0, 6.0);
             let frame = Rect::from_min_size(at, galley.size()).expand(3.0);
             painter.rect(
@@ -797,6 +809,7 @@ impl AppState {
                         e.lines, e.fits
                     ),
                     h,
+                    false,
                 );
                 continue;
             }
@@ -823,9 +836,17 @@ impl AppState {
                         |p| format!("Hatch: not drawn in {}", p.format.to_uppercase()),
                     ),
                     h,
+                    true,
                 );
             }
         }
+    }
+
+    /// Is a hatch note wanted on region `key` (#697): View ▸ Hatch notes is
+    /// on, and the region is hovered or selected.
+    pub(crate) fn hatch_note_wanted(&self, key: &RegionKey) -> bool {
+        let r = &self.selection.regions;
+        self.view.display.hatch_notes && (r.hover.as_ref() == Some(key) || r.selected.contains(key))
     }
 
     /// Where the machine would draw `keys`' hatch, for those whose gradient
@@ -1273,6 +1294,14 @@ fn draw_preview(painter: &Painter, view: &View, rect: Rect, area: &Area, colour:
     }
 }
 
+/// Does a note of `note`'s size fit inside the region's box on screen,
+/// with its margin (#697)? A region smaller than its note shows none, so
+/// zooming out never covers the drawing.
+fn note_fits(region: Rect, note: egui::Vec2) -> bool {
+    // The note sits 6 pt in, with a 3 pt frame.
+    region.width() >= note.x + 18.0 && region.height() >= note.y + 18.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,6 +1733,110 @@ mod tests {
             .collect();
         assert_eq!(said.len(), 1, "one label, unselected too");
         assert!(rect.contains_rect(said[0]), "{:?} in {rect:?}", said[0]);
+    }
+
+    /// #697: the "only in DXF and HPGL" note shows on a hovered or selected
+    /// region only, while View ▸ Hatch notes is on and the region has room
+    /// for it on screen.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_hatch_note_shows_only_when_wanted_and_room() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_doc::gradient::{Gradient, GradientMachine};
+        use locus_doc::region_fill::RegionFill;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(-50.0, -25.0), Vec2::new(50.0, 25.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.view.display.fills = true;
+        let key = c.regions()[0].key.clone();
+        let mut g = Gradient::linear_from([0, 0, 0]);
+        g.machine = GradientMachine::Hatch {
+            min_spacing: 0.5,
+            max_spacing: 2.0,
+            angle: 45.0,
+        };
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(RegionFill {
+                gradient: Some(Box::new(g)),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        });
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let notes = |c: &AppState| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .shapes
+                .iter()
+                .filter(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text().contains("only in DXF and HPGL"))
+                })
+                .count()
+        };
+        c.view.camera.center = Vec2::ZERO;
+        c.view.camera.pt_per_mm = 4.0;
+        assert_eq!(notes(&c), 0, "neither hovered nor selected");
+        c.selection.regions.hover = Some(key.clone());
+        assert_eq!(notes(&c), 1, "hovered");
+        c.selection.regions.hover = None;
+        c.selection.regions.selected.insert(key.clone());
+        assert_eq!(notes(&c), 1, "selected");
+        c.view.display.hatch_notes = false;
+        assert_eq!(notes(&c), 0, "View ▸ Hatch notes off");
+        c.view.display.hatch_notes = true;
+        // Zoomed out, the region is smaller on screen than the note: at
+        // 1.2 pt/mm it is 120 pt wide, room for a wrapped note but not for
+        // the note on one line.
+        for pt_per_mm in [1.2, 0.5] {
+            c.view.camera.pt_per_mm = pt_per_mm;
+            assert_eq!(notes(&c), 0, "no room at {pt_per_mm}");
+        }
+        // At any zoom, a note that shows is on one line: never wrapped to
+        // squeeze into a small region and cover it.
+        let mut shown = 0;
+        for step in 10..=40 {
+            c.view.camera.pt_per_mm = f64::from(step) / 10.0;
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..egui::RawInput::default()
+            };
+            for s in ctx
+                .run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .shapes
+            {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text().contains("only in DXF and HPGL")
+                {
+                    shown += 1;
+                    assert_eq!(t.galley.rows.len(), 1, "wrapped at {step}");
+                }
+            }
+        }
+        assert!(shown > 0, "it shows once there is room");
+        // The dimmed hatch itself still shows.
+        assert!(
+            !c.hatch_lines(std::slice::from_ref(&key))[0]
+                .lines
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_note_fits_only_with_its_margin() {
+        let region = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 40.0));
+        assert!(note_fits(region, egui::vec2(82.0, 22.0)));
+        assert!(!note_fits(region, egui::vec2(83.0, 10.0)));
+        assert!(!note_fits(region, egui::vec2(10.0, 23.0)));
     }
 
     /// #592: a subtract that leaves nothing says so and swaps, while it is

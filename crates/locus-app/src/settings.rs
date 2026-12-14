@@ -363,6 +363,9 @@ pub struct Display {
     pub profiles: bool,
     /// Fill regions with their objects' style fill, as exported (#338).
     pub fills: bool,
+    /// A hovered or selected hatched region says on the canvas when its
+    /// hatch isn't written (#599, #697).
+    pub hatch_notes: bool,
 }
 
 impl Default for Display {
@@ -379,6 +382,7 @@ impl Default for Display {
             points: true,
             profiles: false,
             fills: true,
+            hatch_notes: true,
         }
     }
 }
@@ -686,5 +690,21 @@ mod tests {
             back.map(|b| (b.blend_renderer, b.auto_constrain)),
             Some((BlendRenderer::Raster, false))
         );
+    }
+
+    /// #697: View ▸ Hatch notes is on by default, on for settings saved
+    /// before it existed, and kept when turned off.
+    #[test]
+    fn hatch_notes_default_on_and_persist() {
+        assert!(Display::default().hatch_notes);
+        let old: Display = serde_json::from_str(r#"{"grid":false}"#).unwrap_or_default();
+        assert!(old.hatch_notes && !old.grid);
+        let off = Display {
+            hatch_notes: false,
+            ..Display::default()
+        };
+        let back: Display = serde_json::from_str(&serde_json::to_string(&off).unwrap_or_default())
+            .unwrap_or_default();
+        assert!(!back.hatch_notes);
     }
 }
