@@ -102,6 +102,9 @@ pub struct Settings {
     /// The kinds already moved to the library file on this computer
     /// (#571, ADR 0020 §6).
     pub library_moved: Vec<String>,
+    /// The folder the user chose for the library (#571, ADR 0020 §4), on
+    /// this computer; `None` for Locus's data folder. Desktop only.
+    pub library_folder: Option<String>,
     /// The user library in use (#571): gradient presets and brushes. Kept
     /// in its own file by `library_store`, never in the settings.
     #[serde(skip)]
@@ -397,6 +400,7 @@ impl Default for Settings {
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
             library_moved: Vec::new(),
+            library_folder: None,
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         }
@@ -521,6 +525,7 @@ mod tests {
                 close_pt: 20.0,
             },
             library_moved: vec!["gradients".into()],
+            library_folder: Some("/cloud/locus".into()),
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         };

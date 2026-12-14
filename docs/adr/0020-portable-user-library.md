@@ -1,6 +1,6 @@
 # ADR-0020: Portable user library: one `.locuslib` file
 
-- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); step 1 is built.
+- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); steps 1 to 3 are built (export and import, then the library folder).
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §10` (files, atomic saves), `§7` (machine profiles), `§11`, `§16.4` (MCP secrets); ADR 0019 decision 1 (brush library)
 - **Issue:** Nerdtisan/Locus#571; related #435, #436, #561, #565, #286, #598
@@ -77,6 +77,8 @@ Untrusted: size checked before parsing (32 MB), counts before use (256 brushes, 
 - **Web:** in the browser's storage, with Export (download) and Import (upload). No folder.
 - Saves are atomic (temp file and rename). The last 5 versions are kept beside it as `library.backup-1.locuslib` …; a backup is made before every import and every migration.
 - A missing folder (a cloud drive that isn't mounted) **never** starts an empty library over the user's: Locus uses the last copy it read, kept in its own data folder, says so, and writes to the chosen folder when it is back.
+- As built (step 3): Locus always works from the copy in its data folder and keeps the chosen folder's file in step, on a background thread, so a drive that doesn't answer never stops it. What the two last agreed on is kept beside the copy (`library.synced-….locuslib`) as the merge base of §5, so a deletion made while the folder was away stays deleted. A folder without the file, or with one that isn't a library, is never written to until the user chooses it again.
+- Choosing a folder with no library puts yours there. With one there already, Locus asks: **Combine both**, **Use the one there** or Cancel; yours is kept first as `library.before-folder.locuslib`.
 
 ### 5. Two computers, one cloud folder
 

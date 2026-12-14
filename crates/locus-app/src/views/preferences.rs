@@ -16,6 +16,21 @@ pub enum Ask {
     ExportLibrary,
     ImportLibrary,
     UndoImport,
+    /// The library's folder (#571), desktop only.
+    ShowLibrary,
+    ChangeLibraryFolder,
+    OwnLibraryFolder,
+    RetryLibrary,
+}
+
+/// The library's place and state, for the Library section.
+#[derive(Debug, Default)]
+pub struct LibraryInfo {
+    /// An import can still be undone.
+    pub can_undo: bool,
+    /// Where the file is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub place: Option<crate::library_folder::Place>,
 }
 
 /// The window.
@@ -29,12 +44,12 @@ impl Preferences {
         self.open = true;
     }
 
-    /// Draw it while it is open. `can_undo`: an import can still be undone.
+    /// Draw it while it is open.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         settings: &mut Settings,
-        can_undo: bool,
+        library: &LibraryInfo,
     ) -> Option<Ask> {
         if !self.open {
             return None;
@@ -50,7 +65,7 @@ impl Preferences {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ask = contents(ui, settings, can_undo));
+                    .show(ui, |ui| ask = contents(ui, settings, library));
             });
         self.open = open;
         ask
@@ -64,7 +79,7 @@ fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
         .show(ui, add);
 }
 
-fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask> {
+fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Option<Ask> {
     use crate::views::canvas::dialog::{row, segmented};
     let mut ask = None;
     section(ui, "General", |ui| {
@@ -161,7 +176,7 @@ fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask>
                 ask = Some(Ask::ImportLibrary);
             }
         });
-        if can_undo {
+        if library.can_undo {
             if ui
                 .button("Undo import")
                 .on_hover_text("Restores the whole library to how it was just before the import")
@@ -173,6 +188,13 @@ fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask>
                 "Puts the whole library back as it was just before the import: every gradient and brush, not only the imported ones.",
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(place) = &library.place {
+            ui.add_space(4.0);
+            ask = place_ui(ui, place).or(ask);
+        }
+        #[cfg(target_arch = "wasm32")]
+        ui.weak("Kept in this browser. Export it to have a copy of your own.");
     });
     section(ui, "Machines and automation", |ui| {
         ui.horizontal(|ui| {
@@ -194,6 +216,60 @@ fn contents(ui: &mut Ui, settings: &mut Settings, can_undo: bool) -> Option<Ask>
     ask
 }
 
+/// Where the library file is, and the choice of folder (ADR 0020 §4).
+#[cfg(not(target_arch = "wasm32"))]
+fn place_ui(ui: &mut Ui, place: &crate::library_folder::Place) -> Option<Ask> {
+    use crate::library_folder::Link;
+    let mut ask = None;
+    ui.label("Kept in:");
+    ui.add(egui::Label::new(egui::RichText::new(&place.path).weak()).wrap());
+    let mut away = false;
+    match &place.chosen {
+        Some(Link::Away(why)) => {
+            away = true;
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("This folder can't be used now: {why}. Locus uses its own copy, and your changes go to the folder when it is back."),
+            );
+            if ui.button("Try again").clicked() {
+                ask = Some(Ask::RetryLibrary);
+            }
+        }
+        Some(Link::Checking) => {
+            ui.weak("Looking at the folder…");
+        }
+        Some(Link::Online) | None => {}
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(!away, egui::Button::new("Show in folder"))
+            .clicked()
+        {
+            ask = Some(Ask::ShowLibrary);
+        }
+        if ui
+            .button("Change folder…")
+            .on_hover_text(
+                "Keep the library in a cloud or network folder, to share it between your computers",
+            )
+            .clicked()
+        {
+            ask = Some(Ask::ChangeLibraryFolder);
+        }
+        if place.chosen.is_some()
+            && ui
+                .button("Use Locus's own folder")
+                .on_hover_text(
+                    "Keeps your library as it is now. The file in the other folder is left there",
+                )
+                .clicked()
+        {
+            ask = Some(Ask::OwnLibraryFolder);
+        }
+    });
+    ask
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -208,6 +284,13 @@ mod tests {
         ctx.enable_accesskit();
         let mut p = Preferences::default();
         let mut s = Settings::default();
+        let info = LibraryInfo {
+            can_undo: true,
+            place: Some(crate::library_folder::Place {
+                path: "library.locuslib".to_owned(),
+                chosen: None,
+            }),
+        };
         let frame = |p: &mut Preferences, s: &mut Settings| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -218,7 +301,7 @@ mod tests {
             };
             ctx.run_ui(input, |ui| {
                 let ctx = ui.ctx().clone();
-                p.show(&ctx, s, true);
+                p.show(&ctx, s, &info);
             })
         };
         let _ = frame(&mut p, &mut s);

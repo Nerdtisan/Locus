@@ -89,6 +89,9 @@ pub struct App {
     /// The user library's file (#571): read at start and on focus, written
     /// when the library changes.
     library: crate::library_store::LibraryState,
+    /// The folder the user chose for it, if any (#571).
+    #[cfg(not(target_arch = "wasm32"))]
+    library_folder: crate::library_folder::LibraryFolder,
     /// The window had focus last frame (re-read the library on regaining it).
     focused: bool,
     /// The one mutable state (design §7.3).
@@ -131,6 +134,12 @@ impl App {
                 .and_then(|s| s.get_string(crate::settings::SETTINGS_KEY))
                 .as_deref(),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let library_folder = crate::library_folder::LibraryFolder::start(
+            &settings,
+            &library,
+            Some(cc.egui_ctx.clone()),
+        );
         cc.egui_ctx.set_theme(settings.theme.preference());
         let layout = cc.storage.map_or_else(
             || layout::load(None, None, None, None),
@@ -170,6 +179,8 @@ impl App {
             maximized: false,
             settings,
             library,
+            #[cfg(not(target_arch = "wasm32"))]
+            library_folder,
             focused: true,
             state: {
                 let mut c = AppState::untitled();
@@ -234,6 +245,38 @@ impl App {
         }
         if let Some(n) = notice {
             self.state.doc.notice = Some(n);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_folder
+            .show(ctx, &self.settings, &mut self.library);
+    }
+
+    /// Preferences ▸ Library's folder buttons (#571).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn library_place(&mut self, ask: crate::views::preferences::Ask) {
+        use crate::views::preferences::Ask;
+        match ask {
+            Ask::ShowLibrary => {
+                if let Some(file) = self.library_folder.file()
+                    && let Err(why) = crate::library_folder::reveal(&file)
+                {
+                    self.state.doc.notice = Some(why);
+                }
+            }
+            Ask::ChangeLibraryFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("A folder for the library")
+                    .pick_folder()
+                {
+                    self.library_folder
+                        .choose(dir, &mut self.settings, &mut self.library);
+                }
+            }
+            Ask::OwnLibraryFolder => self
+                .library_folder
+                .own(&mut self.settings, &mut self.library),
+            Ask::RetryLibrary => self.library_folder.refresh(&self.settings, &self.library),
+            _ => {}
         }
     }
 
@@ -1036,6 +1079,8 @@ impl eframe::App for App {
         let focused = ui.ctx().input(|i| i.focused);
         if focused && !self.focused {
             self.library.refresh(&mut self.settings);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.library_folder.refresh(&self.settings, &self.library);
         }
         self.focused = focused;
         self.registry.sync_plugins(self.plugins.plugin_actions());
@@ -1059,11 +1104,12 @@ impl eframe::App for App {
         }
         self.shell_requests(ui.ctx());
         self.state.trace_dialog(ui.ctx());
-        let can_undo = self.library_io.can_undo(&self.settings);
-        match self
-            .preferences
-            .show(ui.ctx(), &mut self.settings, can_undo)
-        {
+        let info = crate::views::preferences::LibraryInfo {
+            can_undo: self.library_io.can_undo(&self.settings),
+            #[cfg(not(target_arch = "wasm32"))]
+            place: self.library_folder.place(),
+        };
+        match self.preferences.show(ui.ctx(), &mut self.settings, &info) {
             Some(crate::views::preferences::Ask::Mcp) => self.state.view.shell.push(Shell::Mcp),
             Some(crate::views::preferences::Ask::Profiles) => self.files.open_profiles(),
             Some(crate::views::preferences::Ask::ExportLibrary) => self.library_io.open_export(),
@@ -1075,6 +1121,10 @@ impl eframe::App for App {
                     self.state.doc.notice = Some(n);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(ask) => self.library_place(ask),
+            #[cfg(target_arch = "wasm32")]
+            Some(_) => {}
             None => {}
         }
         self.library_windows(ui.ctx());
@@ -1117,6 +1167,19 @@ impl eframe::App for App {
         self.search
             .show(&ctx, &self.registry, &mut cx, &self.toolbar);
         self.library.save(&mut self.settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.library_folder
+                .update(&mut self.settings, &mut self.library);
+            // Which folder holds the library must outlast a crash, so it
+            // doesn't wait for eframe's autosave.
+            if self.library_folder.take_store_now()
+                && let Some(storage) = frame.storage_mut()
+            {
+                self.settings.save(storage);
+                storage.flush();
+            }
+        }
         if let Some(n) = self.library.take_notice() {
             self.state.doc.notice = Some(n);
         }
@@ -1125,6 +1188,13 @@ impl eframe::App for App {
         if !self.state.view.shell.is_empty() {
             ctx.request_repaint();
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_exit(&mut self) {
+        self.library.save(&mut self.settings);
+        self.library_folder
+            .finish(&mut self.settings, &mut self.library);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
