@@ -12,9 +12,11 @@
 use crate::document::Document;
 use crate::entity::{Entity, Geom};
 use crate::ids::{EntityId, LayerId};
+use crate::operation::Operation;
 use crate::style::Style;
 use locus_geom::Vec2;
 use locus_stroke::{LineStyle, WidthProfile, walk};
+use std::collections::BTreeMap;
 
 /// One stroke: its curves in travel order, each with whether it is
 /// travelled backwards.
@@ -178,6 +180,106 @@ impl Document {
             .map(|w| w.items.iter().map(|&(i, _)| curves[i].id).collect())
             .find(|v: &Vec<EntityId>| v.contains(&id))
             .unwrap_or_default()
+    }
+
+    /// Do strokes of one path keep their overlaps where its style changes
+    /// (#619)? Normally they merge.
+    #[must_use]
+    pub fn keeps_overlaps(&self) -> bool {
+        self.keep_overlaps
+    }
+
+    /// The see-through strokes painted as one (#619): each curve of such a
+    /// group, with the group's lowest id. `strokes` is [`Document::strokes`].
+    ///
+    /// A path whose cap, join, dashes or profile changes along it is several
+    /// strokes, and below 100 % opacity their overlap would be darker than
+    /// the rest. The canvas and every writer that has opacity paint a group
+    /// opaque, then fade it once. Only Draw layers have opacity, and a
+    /// stroke that paints colours of its own is left out: which colour is on
+    /// top would change.
+    ///
+    /// Empty when the document keeps overlaps, and never holds a path of one
+    /// style or at 100 %: those are painted as they always were.
+    #[must_use]
+    pub fn merged_strokes(&self, strokes: &[DocStroke]) -> BTreeMap<EntityId, EntityId> {
+        let merges = |s: &DocStroke| {
+            s.style.opacity < 1.0
+                && !s.style.stroke_off
+                && s.style.line.extra.iter().all(|x| x.colour.is_none())
+                && !s.style.line.jitters_colour()
+                && s.style.line.artwork_colours().iter().all(Option::is_none)
+                && self
+                    .layer(s.layer)
+                    .is_some_and(|l| matches!(l.operation, Operation::Draw))
+        };
+        let mut left: Vec<usize> = (0..strokes.len())
+            .filter(|i| !self.keep_overlaps && merges(&strokes[*i]))
+            .collect();
+        let mut out = BTreeMap::new();
+        while let Some(&i) = left.first() {
+            let s = &strokes[i];
+            let same = |j: &usize| {
+                let o = &strokes[*j];
+                o.layer == s.layer
+                    && o.style.stroke == s.style.stroke
+                    && o.style.opacity == s.style.opacity
+            };
+            let (mine, rest) = left.iter().partition(|j| same(j));
+            left = rest;
+            self.group_paths(strokes, &mine, &mut out);
+        }
+        out
+    }
+
+    /// Adds the groups among `strokes[mine]`, all of one layer, colour and
+    /// opacity: the strokes each connected path runs through.
+    fn group_paths(
+        &self,
+        strokes: &[DocStroke],
+        mine: &[usize],
+        out: &mut BTreeMap<EntityId, EntityId>,
+    ) {
+        if mine.len() < 2 {
+            return;
+        }
+        let (mut of, mut e) = (Vec::new(), Vec::new());
+        for (k, i) in mine.iter().enumerate() {
+            for (id, _) in &strokes[*i].curves {
+                if let Some(ends) = self.entity(*id).and_then(|x| ends(self, *id, x)) {
+                    of.push(k);
+                    e.push(ends);
+                }
+            }
+        }
+        // A stroke may run on past a junction its path ends at, so one
+        // stroke can link two paths.
+        let mut group: Vec<usize> = (0..mine.len()).collect();
+        for w in walk(&e, |_, _| true) {
+            for pair in w.items.windows(2) {
+                let (a, b) = (group[of[pair[0].0]], group[of[pair[1].0]]);
+                if a != b {
+                    for g in &mut group {
+                        if *g == b {
+                            *g = a;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, g) in group.iter().enumerate() {
+            sets.entry(*g).or_default().push(mine[k]);
+        }
+        for set in sets.values().filter(|s| s.len() > 1) {
+            let ids = || {
+                set.iter()
+                    .flat_map(|i| strokes[*i].curves.iter().map(|(id, _)| *id))
+            };
+            if let Some(lead) = ids().min() {
+                out.extend(ids().map(|id| (id, lead)));
+            }
+        }
     }
 
     /// The connected path `id` looks part of (#619): the curves of its
@@ -367,5 +469,51 @@ mod tests {
         path.sort();
         assert_eq!(path, l[..2], "another colour is another path");
         assert!(ed.document().path_of(p[0]).is_empty(), "a point");
+    }
+
+    /// #619: two curves in different caps at 40 % are one group, by their
+    /// lowest id; one style, 100 %, or the document's setting leaves none.
+    #[test]
+    fn see_through_strokes_of_one_path_merge() {
+        let style = |cap, opacity| {
+            let mut s = Style {
+                opacity,
+                ..Style::default()
+            };
+            s.line.cap = cap;
+            s
+        };
+        use locus_stroke::Cap::{Round, Square};
+        let groups = |ed: &Editor| {
+            let doc = ed.document();
+            doc.merged_strokes(&doc.strokes())
+        };
+        let (mut ed, ids) = star(&[style(Round, 0.4), style(Square, 0.4)]);
+        let want: BTreeMap<_, _> = ids.iter().map(|id| (*id, ids[0])).collect();
+        assert_eq!(groups(&ed), want);
+        ed.apply(&Command::SetKeepOverlaps { on: true }).unwrap();
+        assert!(groups(&ed).is_empty());
+        assert!(ed.undo().is_ok());
+        assert_eq!(groups(&ed), want, "undone");
+        // A hidden outline paints nothing.
+        ed.apply(&Command::SetStyle {
+            entities: vec![ids[0]],
+            patch: crate::style::StylePatch {
+                stroke_on: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(groups(&ed).is_empty());
+        for (a, b) in [
+            (style(Round, 0.4), style(Round, 0.4)),
+            (style(Round, 1.0), style(Square, 1.0)),
+            (style(Round, 0.4), style(Square, 0.5)),
+        ] {
+            assert!(groups(&star(&[a, b]).0).is_empty());
+        }
+        // Three curves at a point: no path runs through it.
+        let (ed, _) = star(&[style(Round, 0.4), style(Square, 0.4), style(Round, 0.4)]);
+        assert!(groups(&ed).is_empty());
     }
 }

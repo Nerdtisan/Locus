@@ -17,8 +17,8 @@
 //! with a reason instead of allocating gigabytes (untrusted input).
 
 use crate::exporter::{ExportError, Exported, Exporter};
-use crate::pipeline::{ExportModel, Shape};
-use locus_geom::Vec2;
+use crate::pipeline::{ExportLayer, ExportModel, ExportPath, Painted, Shape};
+use locus_geom::{Aabb, Vec2};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
@@ -248,86 +248,135 @@ fn paint(
             None,
         );
     };
-    let draw_strokes = |pixmap: &mut Pixmap, layer: &crate::pipeline::ExportLayer| {
-        for path in &layer.paths {
-            // An inside/outside stroke is filled as its outline (#428).
-            if let Some(loops) = layer.outline(path) {
-                let p = layer.paint(path);
-                let mut pb = PathBuilder::new();
-                for l in &loops {
-                    push(&mut pb, l, &map, k, &to32);
-                }
-                if let Some(skpath) = pb.finish() {
-                    let alpha = (p.opacity.clamp(0.0, 1.0) * 255.0).round();
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let a = alpha as u8;
-                    let [r, g, b] = p.stroke;
-                    let mut paint = Paint::default();
-                    paint.set_color_rgba8(r, g, b, a);
-                    paint.anti_alias = true;
-                    pixmap.fill_path(
-                        &skpath,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
-                continue;
+    let draw_stroke = |pixmap: &mut Pixmap,
+                       layer: &ExportLayer,
+                       path: &ExportPath,
+                       p: &crate::pipeline::Paint,
+                       at: Transform| {
+        let alpha = (p.opacity.clamp(0.0, 1.0) * 255.0).round();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let a = alpha as u8;
+        let [r, g, b] = p.stroke;
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, a);
+        paint.anti_alias = true;
+        // An inside/outside stroke is filled as its outline (#428).
+        if let Some(loops) = layer.outline(path) {
+            let mut pb = PathBuilder::new();
+            for l in &loops {
+                push(&mut pb, l, &map, k, &to32);
             }
-            let Some(skpath) = build(path, &map, k, &to32) else {
-                continue;
-            };
-            let p = layer.paint(path);
-            let alpha = (p.opacity.clamp(0.0, 1.0) * 255.0).round();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let a = alpha as u8;
-            let [r, g, b] = p.stroke;
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(r, g, b, a);
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                // Thinner than a pixel would vanish: hairlines show as one pixel.
-                width: to32((p.width * k).max(1.0)),
-                line_cap: match p.line.cap {
-                    locus_doc::Cap::Butt => LineCap::Butt,
-                    locus_doc::Cap::Round => LineCap::Round,
-                    locus_doc::Cap::Square => LineCap::Square,
-                },
-                line_join: match p.line.join {
-                    locus_doc::Join::Round => LineJoin::Round,
-                    locus_doc::Join::Bevel => LineJoin::Bevel,
-                    locus_doc::Join::Miter { .. } => LineJoin::Miter,
-                },
-                miter_limit: match p.line.join {
-                    locus_doc::Join::Miter { limit } => to32(limit),
-                    _ => 4.0,
-                },
-                // Dashes (#427), in pixels.
-                dash: p.line.dash.and_then(|d| {
-                    tiny_skia::StrokeDash::new(
-                        d.pattern().iter().map(|v| to32(v * k)).collect(),
-                        to32(d.phase * k),
-                    )
-                }),
-            };
-            pixmap.stroke_path(&skpath, &paint, &stroke, Transform::identity(), None);
+            if let Some(skpath) = pb.finish() {
+                pixmap.fill_path(&skpath, &paint, FillRule::Winding, at, None);
+            }
+            return;
         }
+        let Some(skpath) = build(path, &map, k, &to32) else {
+            return;
+        };
+        let stroke = Stroke {
+            // Thinner than a pixel would vanish: hairlines show as one pixel.
+            width: to32((p.width * k).max(1.0)),
+            line_cap: match p.line.cap {
+                locus_doc::Cap::Butt => LineCap::Butt,
+                locus_doc::Cap::Round => LineCap::Round,
+                locus_doc::Cap::Square => LineCap::Square,
+            },
+            line_join: match p.line.join {
+                locus_doc::Join::Round => LineJoin::Round,
+                locus_doc::Join::Bevel => LineJoin::Bevel,
+                locus_doc::Join::Miter { .. } => LineJoin::Miter,
+            },
+            miter_limit: match p.line.join {
+                locus_doc::Join::Miter { limit } => to32(limit),
+                _ => 4.0,
+            },
+            // Dashes (#427), in pixels.
+            dash: p.line.dash.and_then(|d| {
+                tiny_skia::StrokeDash::new(
+                    d.pattern().iter().map(|v| to32(v * k)).collect(),
+                    to32(d.phase * k),
+                )
+            }),
+        };
+        pixmap.stroke_path(&skpath, &paint, &stroke, at, None);
+    };
+    // Strokes that merge (#619): drawn opaque on a picture of their own, no
+    // larger than they reach, then faded together.
+    let draw_merged = |pixmap: &mut Pixmap,
+                       layer: &ExportLayer,
+                       opacity: f64,
+                       paths: &[(&ExportPath, crate::pipeline::Paint)]|
+     -> Result<(), ExportError> {
+        let Some(reach) = paths
+            .iter()
+            .filter_map(|(p, _)| layer.drawn_box(p))
+            .reduce(Aabb::union)
+        else {
+            return Ok(());
+        };
+        // Two pixels more, for hairlines and soft edges.
+        let ((x0, y1), (x1, y0)) = (map(reach.min), map(reach.max));
+        let side = |v: f64, max: u32| v.clamp(0.0, f64::from(max));
+        let (x0, x1) = (
+            side((x0 - 2.0).floor(), pixmap.width()),
+            side((x1 + 2.0).ceil(), pixmap.width()),
+        );
+        let (y0, y1) = (
+            side((y0 - 2.0).floor(), pixmap.height()),
+            side((y1 + 2.0).ceil(), pixmap.height()),
+        );
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut group = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32)
+            .ok_or_else(|| ExportError::Failed("Could not allocate the image.".to_owned()))?;
+        let at = Transform::from_translate(to32(-x0), to32(-y0));
+        for (p, paint) in paths {
+            draw_stroke(&mut group, layer, p, paint, at);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let place = (x0 as i32, y0 as i32);
+        pixmap.draw_pixmap(
+            place.0,
+            place.1,
+            group.as_ref(),
+            &tiny_skia::PixmapPaint {
+                opacity: to32(opacity.clamp(0.0, 1.0)),
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+        Ok(())
+    };
+    let draw_strokes = |pixmap: &mut Pixmap, layer: &ExportLayer| -> Result<(), ExportError> {
+        for painted in layer.painted() {
+            match &painted {
+                Painted::One(p, paint) => {
+                    draw_stroke(pixmap, layer, p, paint, Transform::identity());
+                }
+                Painted::Merged { opacity, paths } => {
+                    draw_merged(pixmap, layer, *opacity, paths)?;
+                }
+            }
+        }
+        Ok(())
     };
     // A blended layer (#459) is drawn on its own and combined as a whole;
     // its fills and its strokes are a group each, as fills stay under every
     // stroke.
     let combine = |pixmap: &mut Pixmap,
-                   l: &crate::pipeline::ExportLayer,
-                   draw: &dyn Fn(&mut Pixmap)|
+                   l: &ExportLayer,
+                   draw: &dyn Fn(&mut Pixmap) -> Result<(), ExportError>|
      -> Result<(), ExportError> {
         if !l.blended() {
-            draw(pixmap);
-            return Ok(());
+            return draw(pixmap);
         }
         let mut group = Pixmap::new(pixmap.width(), pixmap.height())
             .ok_or_else(|| ExportError::Failed("Could not allocate the image.".to_owned()))?;
-        draw(&mut group);
+        draw(&mut group)?;
         composite(pixmap, &group, l.blend, l.opacity);
         Ok(())
     };
@@ -336,10 +385,13 @@ fn paint(
         let n = rest.iter().take_while(|f| f.layer == first.layer).count();
         let (mine, after) = rest.split_at(n);
         rest = after;
-        let draw = |p: &mut Pixmap| mine.iter().for_each(|f| draw_fill(p, f));
+        let draw = |p: &mut Pixmap| {
+            mine.iter().for_each(|f| draw_fill(p, f));
+            Ok(())
+        };
         match model.layers.iter().find(|l| l.id == first.layer) {
             Some(l) => combine(pixmap, l, &draw)?,
-            None => draw(pixmap),
+            None => draw(pixmap)?,
         }
     }
     for layer in model.layers.iter().filter(|_| strokes) {

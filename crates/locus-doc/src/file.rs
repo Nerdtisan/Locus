@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 46;
+pub const CURRENT_VERSION: u32 = 47;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2298,13 +2298,74 @@ impl From<FileV43> for FileV44 {
     }
 }
 
-/// The newest on-disk shape. v45 (#682) adds only `RefImage.svg`, which
-/// v44's shape already reads (omitted when unset), so v44 and v45 files both
-/// parse as it; the version stops an older build from dropping a picture's
-/// SVG without a word. v46 (#698) adds only `Style.stroke_off`, likewise
-/// omitted when unset, so an older build can't draw an outline the user hid.
-/// When adding v47, point this at `FileV47`.
-type Latest = FileV44;
+/// v47: strokes of one path merge where its style changes (#619), unless
+/// `keep_overlaps`. Every older file merges them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct FileV47 {
+    format_version: u32,
+    units: Unit,
+    next_id: u64,
+    parameters: BTreeMap<String, Parameter>,
+    layers: BTreeMap<LayerId, Layer>,
+    entities: BTreeMap<EntityId, Entity>,
+    constraints: BTreeMap<ConstraintId, Constraint>,
+    booleans: BTreeMap<BooleanId, Boolean>,
+    recipes: BTreeMap<RecipeId, Recipe>,
+    dim_exprs: BTreeMap<ConstraintId, String>,
+    #[serde(default)]
+    view: Option<View>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    images: BTreeMap<LayerId, crate::image::RefImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<locus_geom::Vec2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    region_fills: Vec<(locus_region::RegionKey, crate::region_fill::RegionFill)>,
+    /// The timeline's feature order (#446), omitted in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_order: Vec<RecipeId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    brushes: BTreeMap<crate::ids::BrushId, locus_stroke::Brush>,
+    /// Every layer cuts every other layer's regions (#459).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    layers_interact: bool,
+    /// Strokes of one path keep their overlaps (#619).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_overlaps: bool,
+}
+
+impl From<FileV44> for FileV47 {
+    fn from(f: FileV44) -> Self {
+        FileV47 {
+            format_version: 47,
+            units: f.units,
+            next_id: f.next_id,
+            parameters: f.parameters,
+            layers: f.layers,
+            entities: f.entities,
+            constraints: f.constraints,
+            booleans: f.booleans,
+            recipes: f.recipes,
+            dim_exprs: f.dim_exprs,
+            view: f.view,
+            profile: f.profile,
+            images: f.images,
+            placement: f.placement,
+            region_fills: f.region_fills,
+            recipe_order: f.recipe_order,
+            brushes: f.brushes,
+            layers_interact: f.layers_interact,
+            keep_overlaps: false,
+        }
+    }
+}
+
+/// The newest on-disk shape. v44's shape also reads v45 and v46 files: v45
+/// (#682) added only `RefImage.svg` and v46 (#698) only `Style.stroke_off`,
+/// both omitted when unset; their versions stop an older build from dropping
+/// either without a word. When adding v48, point this at `FileV48`.
+type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
     PrettyConfig::new()
@@ -2375,6 +2436,7 @@ pub fn save(doc: &Document) -> Result<String, FileError> {
         },
         brushes: doc.brushes.clone(),
         layers_interact: doc.layers_interact,
+        keep_overlaps: doc.keep_overlaps,
     };
     let mut text = ron::ser::to_string_pretty(&file, pretty())
         .map_err(|e| FileError::Unsaveable(e.to_string()))?;
@@ -2405,14 +2467,16 @@ pub fn load_with(
         return Err(FileError::TooLarge(text.len()));
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
-    let mut latest: Latest = if (44..=CURRENT_VERSION).contains(&header.format_version) {
-        parse::<FileV44>(text)?
+    let mut latest: Latest = if header.format_version == CURRENT_VERSION {
+        parse::<FileV47>(text)?
+    } else if (44..=46).contains(&header.format_version) {
+        FileV47::from(parse::<FileV44>(text)?)
     } else if header.format_version == 43 {
-        FileV44::from(parse::<FileV43>(text)?)
+        FileV47::from(FileV44::from(parse::<FileV43>(text)?))
     } else if header.format_version == 42 {
-        FileV44::from(FileV43::from(parse::<FileV42>(text)?))
+        FileV47::from(FileV44::from(FileV43::from(parse::<FileV42>(text)?)))
     } else {
-        FileV44::from(FileV43::from(FileV42::from(
+        FileV47::from(FileV44::from(FileV43::from(FileV42::from(
             if header.format_version == 41 {
                 parse::<FileV41>(text)?
             } else {
@@ -2599,7 +2663,7 @@ pub fn load_with(
                     })
                 })
             },
-        )))
+        ))))
     };
     let mut dropped = 0;
     for img in latest.images.values_mut() {
@@ -2658,6 +2722,7 @@ fn into_document(
         recipe_order: f.recipe_order,
         brushes: f.brushes,
         layers_interact: f.layers_interact,
+        keep_overlaps: f.keep_overlaps,
     };
     if migrate_fills {
         crate::region_fill::migrate_object_fills(&mut doc);
@@ -4971,22 +5036,48 @@ mod tests {
     }
 
     #[test]
-    fn v46_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v46_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v46/plate.locus"
-        );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v46()).unwrap()).unwrap();
-        }
-        let text = std::fs::read_to_string(path).unwrap();
+        ))
+        .unwrap();
         assert!(text.contains("format_version: 46"));
         assert!(text.contains("stroke_off: true"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v46());
+        // Strokes of one path merge in every older file (#619).
+        assert!(!doc.keeps_overlaps());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("keep_overlaps"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v47() -> Document {
+        // `sample_v46()` keeping its strokes' overlaps (#619).
+        let mut ed = Editor::new(sample_v46());
+        ed.apply(&Command::SetKeepOverlaps { on: true }).unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v47_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v47/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v47()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 47"));
+        assert!(text.contains("keep_overlaps: true"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v47());
         assert_eq!(
-            save(&sample_v46()).unwrap(),
+            save(&sample_v47()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

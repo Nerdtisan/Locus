@@ -53,6 +53,13 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
     model.hatch_fills(plotter);
+    // Nor has it opacity: its strokes stay apart, in the order that travels
+    // least (#619).
+    if plotter {
+        for l in &mut model.layers {
+            l.merged.clear();
+        }
+    }
     // Nor does a lines-only format take a plain fill: of a hidden outline
     // with nothing else, nothing goes out (#698).
     if plotter || profile.is_some_and(|p| !p.keeps_fills()) {

@@ -1895,6 +1895,80 @@ mod tests {
         assert_eq!(r.iter().filter(|p| p.as_os_str() == "f10").count(), 1);
     }
 
+    /// #698: what the Export window writes for an Engrave Fill layer with a
+    /// hidden outline: the hatch, no outline, and a note, not an error.
+    /// Through the window's own steps, with a profile and as plain SVG.
+    #[test]
+    fn the_export_window_engraves_inside_a_hidden_outline() {
+        use locus_doc::{EngraveMode, EngraveParams, LayerProps, Operation};
+        let settings = Settings::default();
+        let mut canvas = AppState::default();
+        canvas.load(Document::new());
+        let layer = Document::default_layer();
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(Operation::Engrave(EngraveParams {
+                    mode: EngraveMode::Fill,
+                    hatch_spacing: 0.5,
+                    ..EngraveParams::default()
+                })),
+                ..LayerProps::default()
+            },
+        });
+        for geom in [
+            Geom::Point {
+                pos: Vec2::new(40.0, 40.0),
+            },
+            Geom::Circle {
+                center: locus_doc::EntityId::new(2),
+                radius: 5.0,
+            },
+        ] {
+            canvas.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            });
+        }
+        let circle = canvas
+            .document()
+            .entities()
+            .iter()
+            .find(|(_, e)| matches!(e.geom, Geom::Circle { .. }))
+            .map(|(id, _)| id)
+            .unwrap();
+        let mut written = Vec::new();
+        for shown in [true, false] {
+            canvas.apply_reporting(&Command::SetStyle {
+                entities: vec![circle],
+                patch: locus_doc::style::StylePatch {
+                    stroke_on: Some(shown),
+                    ..Default::default()
+                },
+            });
+            for profile in [None, Some("lightburn")] {
+                assert!(
+                    canvas.choose_profile(profile.map(Into::into), &settings) || profile.is_none()
+                );
+                let mut files = FileIo::new(&egui::Context::default(), None);
+                files.open_export(&canvas, &settings);
+                let panel = files.export.take().expect("the Export window");
+                assert_eq!(panel.format, "svg");
+                let notes = panel.prepared.report.counts();
+                assert_eq!((notes.errors, notes.notes), (0, usize::from(!shown)));
+                let file = files.run_exporter(&panel.format, &panel.prepared).unwrap();
+                let svg = String::from_utf8(file.bytes).unwrap();
+                assert!(svg.matches("<path").count() > 10, "the hatch: {svg}");
+                assert!(!svg.contains("<circle"), "no outline: {svg}");
+                written.push(svg);
+            }
+        }
+        // The very file Fill makes of a drawn outline.
+        assert_eq!(written[..2], written[2..]);
+    }
+
     /// #559: in the export window the bed preview grows with the window,
     /// comes below the buttons, and the buttons stay in sight at the
     /// smallest size too. In real egui frames.

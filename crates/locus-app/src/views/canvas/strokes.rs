@@ -4,11 +4,13 @@
 //! end as export joins them. Built in world millimetres once per scene and
 //! kept until the object changes, so panning and zooming only map points.
 //! Each object shows in its own colour at its own opacity, every point of it
-//! covered once (#600).
+//! covered once (#600); so do the strokes of one path whose style changes
+//! along it, together (#619).
 
 use crate::scene::{Scene, Shape};
 use egui::Color32;
 use locus_doc::Stroke as StrokeColour;
+use locus_doc::strokes::DocStroke;
 use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
@@ -51,34 +53,64 @@ impl Of {
     }
 }
 
-/// One object's stroke.
-#[derive(Debug, Clone)]
-struct Drawn {
-    of: Of,
-    tris: Tris,
-    colour: [u8; 3],
-    opacity: f64,
-    /// On a Draw layer: not a kerf.
-    ink: bool,
-    /// Its centrelines (dashes apart) in world mm, made the first time it
-    /// shows as a hairline.
-    centre: Option<Vec<Vec<Vec2>>>,
-}
-
-impl Drawn {
+impl Of {
     /// Shown as a hairline at `px_per_mm` physical pixels a millimetre?
     /// Only strokes whose look is their centreline: no brush, extra
     /// strokes or width profile.
     fn hairline(&self, px_per_mm: f64) -> bool {
-        let l = &self.of.line;
-        self.of.width * px_per_mm < HAIRLINE_PX
+        let l = &self.line;
+        self.width * px_per_mm < HAIRLINE_PX
             && l.brush.is_none()
             && l.extra.is_empty()
             && l.varying().is_none()
     }
+}
 
+/// One object's stroke, or the strokes of one path painted as one (#619).
+#[derive(Debug, Clone)]
+struct Drawn {
+    of: Vec<Of>,
+    /// The triangles of those `meshed`, every point covered once.
+    tris: Tris,
+    /// Which of `of` the triangles are of: hairlines are drawn as lines.
+    meshed: Vec<bool>,
+    colour: [u8; 3],
+    opacity: f64,
+    /// On a Draw layer: not a kerf.
+    ink: bool,
+    /// Each one's centrelines (dashes apart) in world mm, made the first
+    /// time it shows as a hairline.
+    centre: Vec<Option<Vec<Vec<Vec2>>>>,
+}
+
+impl Drawn {
     fn alpha(&self) -> f64 {
         self.opacity.clamp(0.0, 1.0)
+    }
+
+    /// Brings the triangles up to date with what shows as a hairline at
+    /// `px_per_mm`. A lone object's are made whole and kept through every
+    /// zoom, as none of them show while it is a hairline.
+    fn mesh(&mut self, px_per_mm: f64) {
+        let thick: Vec<bool> = self.of.iter().map(|o| !o.hairline(px_per_mm)).collect();
+        if !thick.contains(&true) || thick == self.meshed {
+            return;
+        }
+        self.tris = match self.of.as_slice() {
+            [one] => triangles(one),
+            many => {
+                let mut tris = Vec::new();
+                let shown = many.iter().zip(&thick).filter(|(_, t)| **t);
+                locus_stroke::mesh_group(
+                    shown.map(|(o, _)| (o.chains.as_slice(), o.width, &o.line)),
+                    TOL,
+                    &Limits::default(),
+                    &mut tris,
+                );
+                vec![(None, tris)]
+            }
+        };
+        self.meshed = thick;
     }
 }
 
@@ -141,7 +173,12 @@ impl StrokeMesh {
             .enumerate()
             .map(|(i, l)| (l, i))
             .collect();
-        let mut objects = objects(doc, scene);
+        let strokes = doc.strokes();
+        // Strokes of one path that merge (#619) are drawn where the first
+        // of them is, as export paints them.
+        let merged = doc.merged_strokes(&strokes);
+        let mut groups: HashMap<EntityId, usize> = HashMap::new();
+        let mut objects = objects(doc, scene, strokes);
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
         for (id, layer, style, mut of) in objects {
             let Some(l) = doc.layer(layer) else { continue };
@@ -154,19 +191,31 @@ impl StrokeMesh {
             if of.line.jitters_colour() {
                 of.line = of.line.with_stroke_colour(colour);
             }
-            let tris = match was.remove(&id) {
-                Some(d) if d.of == of => d.tris,
-                _ => triangles(&of),
-            };
+            if let Some(g) = merged.get(&id) {
+                if let Some((_, d)) = groups.get(g).and_then(|i| self.drawn.get_mut(*i)) {
+                    d.of.push(of);
+                    continue;
+                }
+                groups.insert(*g, self.drawn.len());
+            }
             let drawn = Drawn {
-                of,
-                tris,
+                of: vec![of],
+                tris: Vec::new(),
+                meshed: Vec::new(),
                 colour,
                 opacity: style.opacity,
                 ink: matches!(l.operation, Operation::Draw),
-                centre: None,
+                centre: Vec::new(),
             };
             self.drawn.push((id, drawn));
+        }
+        for (id, d) in &mut self.drawn {
+            match was.remove(id) {
+                Some(old) if old.of == d.of => {
+                    (d.tris, d.meshed, d.centre) = (old.tris, old.meshed, old.centre);
+                }
+                _ => d.centre.resize(d.of.len(), None),
+            }
         }
     }
 
@@ -174,14 +223,19 @@ impl StrokeMesh {
     /// Strokes thinner than a pixel at `px_per_mm` are left to
     /// [`StrokeMesh::hairlines`].
     pub(crate) fn parts(
-        &self,
+        &mut self,
         kerfs: bool,
         px_per_mm: f64,
     ) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
+        for (_, d) in &mut self.drawn {
+            if !(kerfs && d.ink) {
+                d.mesh(px_per_mm);
+            }
+        }
         self.drawn
             .iter()
             .map(|(_, d)| d)
-            .filter(move |d| !(kerfs && d.ink) && !d.hairline(px_per_mm))
+            .filter(move |d| !(kerfs && d.ink) && !d.of.iter().all(|o| o.hairline(px_per_mm)))
             .flat_map(|d| {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let a = (d.alpha() * 255.0).round() as u8;
@@ -204,19 +258,23 @@ impl StrokeMesh {
     ) -> Vec<(&[Vec<Vec2>], Color32)> {
         let mut out = Vec::new();
         for (_, d) in &mut self.drawn {
-            if (kerfs && d.ink) || !d.hairline(px_per_mm) {
+            if kerfs && d.ink {
                 continue;
             }
-            let of = &d.of;
-            let centre = d.centre.get_or_insert_with(|| centrelines(of));
-            let a = (d.of.width * px_per_mm / HAIRLINE_PX).clamp(0.0, 1.0);
-            let [r, g, b] = d.colour;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let a = (a * d.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-            out.push((
-                centre.as_slice(),
-                Color32::from_rgba_unmultiplied(r, g, b, a),
-            ));
+            let ([r, g, b], opacity) = (d.colour, d.alpha());
+            for (of, centre) in d.of.iter().zip(&mut d.centre) {
+                if !of.hairline(px_per_mm) {
+                    continue;
+                }
+                let centre = centre.get_or_insert_with(|| centrelines(of));
+                let a = (of.width * px_per_mm / HAIRLINE_PX).clamp(0.0, 1.0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let a = (a * opacity * 255.0).round() as u8;
+                out.push((
+                    centre.as_slice(),
+                    Color32::from_rgba_unmultiplied(r, g, b, a),
+                ));
+            }
         }
         out
     }
@@ -251,7 +309,11 @@ fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
 
 /// Every object with a stroke to show: its first curve, layer, style and
 /// what its triangles are made of.
-fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)> {
+fn objects(
+    doc: &Document,
+    scene: &Scene,
+    strokes: Vec<DocStroke>,
+) -> Vec<(EntityId, LayerId, Style, Of)> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
     let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
@@ -281,7 +343,7 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
         _ => LineStyle::default(),
     };
     let mut out = Vec::new();
-    for s in doc.strokes() {
+    for s in strokes {
         let mut chain = Chain {
             segs: Vec::new(),
             closed: s.closed,
@@ -1168,5 +1230,156 @@ mod tests {
                 canvas.len()
             );
         }
+    }
+
+    fn scene_of(doc: &Document) -> Scene {
+        Scene::build(doc, &BTreeSet::new(), &BTreeSet::new())
+    }
+
+    /// A corner of two lines 6 mm wide in `styles`' caps and joins at 40 %.
+    fn corner(styles: [(Cap, locus_doc::Join); 2], opacity: f64) -> Editor {
+        let mut ed = Editor::new(Document::new());
+        let mut add = |geom, style| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let p = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0)].map(|(x, y)| {
+            let pos = Vec2::new(x, y);
+            add(Geom::Point { pos }, Style::default())
+        });
+        for (i, (cap, join)) in styles.into_iter().enumerate() {
+            let mut style = Style {
+                width: 6.0,
+                opacity,
+                stroke: StrokeColour::Colour([200, 0, 0]),
+                ..Style::default()
+            };
+            (style.line.cap, style.line.join) = (cap, join);
+            let (start, end) = (p[i], p[i + 1]);
+            add(Geom::Line { start, end }, style);
+        }
+        ed
+    }
+
+    /// What the canvas paints at each pixel centre of the `n`-pixel-wide
+    /// square from `lo` to `hi`: how many triangles cover it.
+    fn layers_at(doc: &Document, lo: Vec2, hi: Vec2, n: u32) -> Vec<usize> {
+        let tris = triangles(doc, &scene_of(doc));
+        let k = (hi.x - lo.x) / f64::from(n);
+        let inside = |[a, b, c]: &[Vec2; 3], p: Vec2| {
+            let s = [(a, b), (b, c), (c, a)].map(|(u, v)| (*v - *u).cross(p - *u));
+            s.iter().all(|s| *s > 0.0) || s.iter().all(|s| *s < 0.0)
+        };
+        (0..n * n)
+            .map(|i| {
+                let (x, y) = (f64::from(i % n) + 0.5, f64::from(i / n) + 0.5);
+                let p = Vec2::new(lo.x + x * k, hi.y - y * k);
+                tris.iter().filter(|t| inside(t, p)).count()
+            })
+            .collect()
+    }
+
+    /// #619: the canvas, the PNG and the SVG paint a path whose caps change
+    /// the same, with its overlap merged or kept, for every cap and join.
+    #[test]
+    fn canvas_png_and_svg_agree_on_overlaps() {
+        use locus_doc::Join;
+        // Off the pixel grid, so no centre is on an edge.
+        let (lo, hi, n) = (Vec2::new(-7.03, -7.03), Vec2::new(28.07, 28.07), 117_u32);
+        let joins = [Join::Round, Join::Bevel, Join::Miter { limit: 4.0 }];
+        for cap in [Cap::Butt, Cap::Round, Cap::Square] {
+            for join in joins {
+                let other = [Cap::Round, Cap::Square][usize::from(cap == Cap::Round)];
+                let mut ed = corner([(cap, join), (other, join)], 0.4);
+                for keep in [false, true] {
+                    ed.apply(&Command::SetKeepOverlaps { on: keep }).unwrap();
+                    let doc = ed.document();
+                    let canvas = layers_at(doc, lo, hi, n);
+                    let model = locus_export::prepare(doc, false).model;
+                    let png = locus_export::png::view(&model, lo, hi, (n, n), true).unwrap();
+                    let (_, page) = model.page().unwrap();
+                    let svg = String::from_utf8(locus_export::to_svg_model(&model)).unwrap();
+                    let tree = locus_import::svg_picture::sharp_source(&svg).unwrap();
+                    let u = |x: f64| ((x - page.min.x) / page.width()) as f32;
+                    let v = |y: f64| ((page.max.y - y) / page.height()) as f32;
+                    let uv = [u(lo.x), v(hi.y), u(hi.x), v(lo.y)];
+                    let svg = locus_import::svg_picture::draw_part(&tree, uv, n, n).unwrap();
+                    let mut seen = [0; 3];
+                    for (i, count) in canvas.iter().enumerate() {
+                        let (a, b) = (png[i * 4 + 3], svg[i * 4 + 3]);
+                        // Edges blend; inside, one or two coats of 40 %.
+                        let want = match a {
+                            0 => 0,
+                            102 => 1,
+                            163 => 2,
+                            _ => continue,
+                        };
+                        let what = format!("{cap:?} {join:?} keep {keep} pixel {i}");
+                        assert_eq!(*count, want, "canvas, {what}");
+                        assert!(a.abs_diff(b) <= 1, "svg {b}, png {a}, {what}");
+                        seen[want] += 1;
+                    }
+                    assert!(seen[0] > 1000 && seen[1] > 1000, "{seen:?}");
+                    assert_eq!(seen[2] > 50, keep, "{cap:?} {join:?} {seen:?}");
+                }
+            }
+        }
+    }
+
+    /// #619: one style, and any path at 100 %, keep today's triangles, one
+    /// drawing an object, whatever the setting.
+    #[test]
+    fn one_style_and_full_opacity_keep_their_mesh() {
+        use locus_doc::Join::Round;
+        for (second, opacity, strokes) in [(Cap::Round, 0.4, 1), (Cap::Square, 1.0, 2)] {
+            let mut ed = corner([(Cap::Round, Round), (second, Round)], opacity);
+            let mut each = Vec::new();
+            for keep in [false, true] {
+                ed.apply(&Command::SetKeepOverlaps { on: keep }).unwrap();
+                let doc = ed.document();
+                let mut m = StrokeMesh::default();
+                m.refresh(1, doc, &scene_of(doc));
+                assert_eq!(m.drawn.len(), strokes);
+                assert!(m.drawn.iter().all(|(_, d)| d.of.len() == 1));
+                each.push(triangles(doc, &scene_of(doc)));
+            }
+            assert!(!each[0].is_empty() && each[0] == each[1]);
+        }
+    }
+
+    /// A merged path with a stroke thinner than a pixel: that one is a
+    /// hairline, the other triangles, and zooming in brings both back.
+    #[test]
+    fn a_thin_stroke_of_a_merged_path_is_a_hairline() {
+        let mut ed = corner([(Cap::Round, locus_doc::Join::Round); 2], 0.4);
+        let thin = ed.document().strokes()[0].curves[0].0;
+        ed.apply(&Command::SetStyle {
+            entities: vec![thin],
+            patch: locus_doc::style::StylePatch {
+                width: Some(0.1),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let doc = ed.document();
+        let mut m = StrokeMesh::default();
+        m.refresh(1, doc, &scene_of(doc));
+        assert_eq!(m.drawn.len(), 1, "one group");
+        let count = |m: &mut StrokeMesh, k| m.parts(false, k).map(|(t, _)| t.len()).sum::<usize>();
+        let far = count(&mut m, 2.0);
+        assert_eq!(m.hairlines(false, 2.0).len(), 1);
+        let near = count(&mut m, 100.0);
+        assert!(m.hairlines(false, 100.0).is_empty());
+        assert!(far > 0 && near > far, "{far} then {near}");
+        assert_eq!(count(&mut m, 2.0), far);
+        // Both too thin: lines only.
+        assert_eq!(count(&mut m, 0.01), 0);
+        assert_eq!(m.hairlines(false, 0.01).len(), 2);
     }
 }

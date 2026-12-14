@@ -13,7 +13,9 @@
 //! origin at the bounds' lower-left; PDF is Y-up like the document.
 
 use crate::order::order;
-use crate::pipeline::{DEFAULT_HAIRLINE_MM, ExportModel, PathSeg, Shape, collect};
+use crate::pipeline::{
+    DEFAULT_HAIRLINE_MM, ExportLayer, ExportModel, Painted, PathSeg, Shape, collect,
+};
 use crate::svg::num;
 use locus_doc::Document;
 use locus_doc::{Cap, Join};
@@ -64,10 +66,13 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     // Opacities other than 1 need a graphics state each (and 1 to go back).
     let mut alphas: Vec<f64> = Vec::new();
     for l in &layers {
-        for p in &l.paths {
-            let a = l.paint(p).opacity;
-            if a < 1.0 && !alphas.contains(&a) {
-                alphas.push(a);
+        for p in l.painted() {
+            // A merged group (#619) has a state of its own.
+            if let Painted::One(_, paint) = &p
+                && paint.opacity < 1.0
+                && !alphas.contains(&paint.opacity)
+            {
+                alphas.push(paint.opacity);
             }
         }
     }
@@ -90,9 +95,14 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     let mut extra: Vec<String> = Vec::new();
     let mut shading_refs = String::new();
     let mut mask_refs = String::new();
-    // Blended layers (#459) are drawn as transparency groups, which need
-    // the page's resources: an object of their own, filled in at the end.
-    let blended = layers.iter().any(|l| l.blended());
+    // Blended layers (#459) and merged strokes (#619) are drawn as
+    // transparency groups, which need the page's resources: an object of
+    // their own, filled in at the end.
+    let merges = |l: &ExportLayer| {
+        let all = l.painted();
+        all.iter().any(|p| matches!(p, Painted::Merged { .. }))
+    };
+    let blended = layers.iter().any(|l| l.blended() || merges(l));
     if blended {
         extra.push(String::new());
     }
@@ -205,7 +215,7 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
             alpha = outside;
             let body = content.split_off(start);
             content.push_str(&transparency_group(
-                l,
+                (l.blend, l.opacity),
                 &body,
                 &page_box,
                 extra_base,
@@ -228,99 +238,131 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
         }
         let _ = writeln!(content, "{} RG", rgb(l.colour));
         let mut stroke = l.colour;
-        for p in &l.paths {
-            // Only what changes is written (SPEC §8: per-object style, #284).
-            let paint = l.paint(p);
-            // An inside/outside stroke is filled as its outline (#428).
-            if let Some(loops) = l.outline(p) {
+        for painted in l.painted() {
+            let (group, paths) = match painted {
+                Painted::One(p, paint) => (None, vec![(p, paint)]),
+                Painted::Merged { opacity, paths } => (Some(opacity), paths),
+            };
+            // Merged strokes (#619): opaque in a group, from a state it
+            // writes out itself, faded together.
+            let from = content.len();
+            let before = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke);
+            if group.is_some() {
+                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
+                    (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
+                let _ = writeln!(
+                    content,
+                    "{} w 1 J 1 j [] 0 d\n{} RG",
+                    num(width * PT_PER_MM),
+                    rgb(stroke)
+                );
+            }
+            for (p, paint) in paths {
+                // Only what changes is written (SPEC §8: per-object style, #284).
+                // An inside/outside stroke is filled as its outline (#428).
+                if let Some(loops) = l.outline(p) {
+                    if paint.opacity != alpha
+                        && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
+                    {
+                        alpha = paint.opacity;
+                        let _ = writeln!(content, "/GS{k} gs");
+                    }
+                    let _ = writeln!(content, "{} rg", rgb(paint.stroke));
+                    for lp in &loops {
+                        let s = map(lp.start());
+                        let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
+                        for seg in &lp.segs {
+                            write_seg(&mut content, seg, &map);
+                        }
+                        content.push_str("h\n");
+                    }
+                    content.push_str("f\n");
+                    continue;
+                }
+                // Caps and joins (#428): PDF codes 0/1/2 match butt/round/square
+                // and miter/round/bevel. The page starts round (`1 J 1 j`).
+                let cap = match paint.line.cap {
+                    Cap::Butt => 0,
+                    Cap::Round => 1,
+                    Cap::Square => 2,
+                };
+                let (join, limit) = match paint.line.join {
+                    Join::Miter { limit } => (0, Some(limit)),
+                    Join::Round => (1, None),
+                    Join::Bevel => (2, None),
+                };
+                if cap != cur_cap {
+                    cur_cap = cap;
+                    let _ = writeln!(content, "{cap} J");
+                }
+                if join != cur_join {
+                    cur_join = join;
+                    let _ = writeln!(content, "{join} j");
+                }
+                if let Some(m) = limit
+                    && Some(m) != cur_limit
+                {
+                    cur_limit = Some(m);
+                    let _ = writeln!(content, "{} M", num(m));
+                }
+                // Dashes (#427): `[on off …] phase d`, in points.
+                let dash = paint.line.dash;
+                if dash != cur_dash {
+                    cur_dash = dash;
+                    match dash {
+                        Some(d) => {
+                            let arr: Vec<String> =
+                                d.pattern().iter().map(|v| num(v * PT_PER_MM)).collect();
+                            let _ = writeln!(
+                                content,
+                                "[{}] {} d",
+                                arr.join(" "),
+                                num(d.phase * PT_PER_MM)
+                            );
+                        }
+                        None => content.push_str("[] 0 d\n"),
+                    }
+                }
+                if paint.width != width {
+                    width = paint.width;
+                    let _ = writeln!(content, "{} w", num(width * PT_PER_MM));
+                }
+                if paint.stroke != stroke {
+                    stroke = paint.stroke;
+                    let _ = writeln!(content, "{} RG", rgb(stroke));
+                }
                 if paint.opacity != alpha
                     && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
                 {
                     alpha = paint.opacity;
                     let _ = writeln!(content, "/GS{k} gs");
                 }
-                let _ = writeln!(content, "{} rg", rgb(paint.stroke));
-                for lp in &loops {
-                    let s = map(lp.start());
-                    let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
-                    for seg in &lp.segs {
-                        write_seg(&mut content, seg, &map);
-                    }
-                    content.push_str("h\n");
+                let s = map(p.start());
+                let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
+                for seg in &p.segs {
+                    write_seg(&mut content, seg, &map);
                 }
-                content.push_str("f\n");
-                continue;
+                content.push_str(if p.closed { "h S\n" } else { "S\n" });
             }
-            // Caps and joins (#428): PDF codes 0/1/2 match butt/round/square
-            // and miter/round/bevel. The page starts round (`1 J 1 j`).
-            let cap = match paint.line.cap {
-                Cap::Butt => 0,
-                Cap::Round => 1,
-                Cap::Square => 2,
-            };
-            let (join, limit) = match paint.line.join {
-                Join::Miter { limit } => (0, Some(limit)),
-                Join::Round => (1, None),
-                Join::Bevel => (2, None),
-            };
-            if cap != cur_cap {
-                cur_cap = cap;
-                let _ = writeln!(content, "{cap} J");
+            if let Some(opacity) = group {
+                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke) = before;
+                let body = content.split_off(from);
+                content.push_str(&transparency_group(
+                    (locus_doc::BlendMode::Normal, opacity),
+                    &body,
+                    &page_box,
+                    extra_base,
+                    &mut extra,
+                    &mut groups,
+                    &mut mask_refs,
+                ));
             }
-            if join != cur_join {
-                cur_join = join;
-                let _ = writeln!(content, "{join} j");
-            }
-            if let Some(m) = limit
-                && Some(m) != cur_limit
-            {
-                cur_limit = Some(m);
-                let _ = writeln!(content, "{} M", num(m));
-            }
-            // Dashes (#427): `[on off …] phase d`, in points.
-            let dash = paint.line.dash;
-            if dash != cur_dash {
-                cur_dash = dash;
-                match dash {
-                    Some(d) => {
-                        let arr: Vec<String> =
-                            d.pattern().iter().map(|v| num(v * PT_PER_MM)).collect();
-                        let _ = writeln!(
-                            content,
-                            "[{}] {} d",
-                            arr.join(" "),
-                            num(d.phase * PT_PER_MM)
-                        );
-                    }
-                    None => content.push_str("[] 0 d\n"),
-                }
-            }
-            if paint.width != width {
-                width = paint.width;
-                let _ = writeln!(content, "{} w", num(width * PT_PER_MM));
-            }
-            if paint.stroke != stroke {
-                stroke = paint.stroke;
-                let _ = writeln!(content, "{} RG", rgb(stroke));
-            }
-            if paint.opacity != alpha
-                && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
-            {
-                alpha = paint.opacity;
-                let _ = writeln!(content, "/GS{k} gs");
-            }
-            let s = map(p.start());
-            let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
-            for seg in &p.segs {
-                write_seg(&mut content, seg, &map);
-            }
-            content.push_str(if p.closed { "h S\n" } else { "S\n" });
         }
         if l.blended() {
             (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) = outside;
             let body = content.split_off(start);
             content.push_str(&transparency_group(
-                l,
+                (l.blend, l.opacity),
                 &body,
                 &page_box,
                 extra_base,
@@ -352,7 +394,13 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
         format!("/XObject << {groups}>> ")
     };
     if blended {
-        extra[0] = format!("<< {ext_g_state}{shadings}>>");
+        // Merged strokes in a blended layer are a group in a group.
+        let nested = if layers.iter().any(|l| l.blended() && merges(l)) {
+            groups.as_str()
+        } else {
+            ""
+        };
+        extra[0] = format!("<< {ext_g_state}{shadings}{nested}>>");
     }
     let ids: Vec<String> = (0..layers.len())
         .map(|i| format!("{} 0 R", ocg(i)))
@@ -677,11 +725,12 @@ fn pdf_string(s: &str) -> String {
     }
 }
 
-/// `body` (a blended layer's fills or strokes, #459) as a transparency
-/// group in the layer's blend mode and opacity: the content that draws it.
+/// `body` (a blended layer's fills or strokes, #459, or merged strokes,
+/// #619) as a transparency group in a blend mode and opacity: the content
+/// that draws it.
 #[allow(clippy::too_many_arguments)]
 fn transparency_group(
-    l: &crate::pipeline::ExportLayer,
+    (blend, opacity): (locus_doc::BlendMode, f64),
     body: &str,
     page_box: &str,
     extra_base: usize,
@@ -698,8 +747,8 @@ fn transparency_group(
     let state = extra_base + extra.len();
     extra.push(format!(
         "<< /Type /ExtGState /BM /{} /CA {a} /ca {a} >>",
-        l.blend.name(),
-        a = num(l.opacity)
+        blend.name(),
+        a = num(opacity)
     ));
     let _ = write!(groups, "/Fm{n} {form} 0 R ");
     let _ = write!(states, "/BM{n} {state} 0 R ");
