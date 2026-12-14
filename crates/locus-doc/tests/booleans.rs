@@ -719,3 +719,65 @@ fn a_results_fill_stays_on_its_pieces_when_they_change() {
     s.undo().unwrap();
     assert_eq!(s.document().region_fills(), &fills_before);
 }
+
+/// #706: a subtract says when it takes nothing away: the sides are apart, or
+/// only touch. Regions of two layers may overlap without sharing a key.
+#[test]
+fn a_subtract_that_cuts_nothing_says_so() {
+    let mut s = Sketcher::new(Document::new());
+    plate_and_circle(&mut s);
+    let keys = keys_at(&s, &[(1.0, 1.0), (39.0, 19.0), (42.0, 22.0)]);
+    let layer = s
+        .apply(&Command::AddLayer {
+            name: "Other".to_owned(),
+            colour: [0, 0, 0],
+            operation: locus_doc::Operation::Draw,
+        })
+        .unwrap()
+        .layers[0];
+    let center = pt(&mut s, 5.0, 10.0);
+    s.apply(&Command::AddEntity {
+        layer,
+        construction: false,
+        style: Default::default(),
+        geom: Geom::Circle {
+            center,
+            radius: 2.0,
+        },
+    })
+    .unwrap();
+    let hole = s
+        .regions()
+        .iter()
+        .find(|r| (r.area() - 4.0 * PI).abs() < 1e-6)
+        .unwrap()
+        .key
+        .clone();
+    let nothing = |op, targets: &[&RegionKey], tools: &[&RegionKey]| {
+        Boolean {
+            op,
+            targets: targets.iter().map(|k| (*k).clone()).collect(),
+            tools: tools.iter().map(|k| (*k).clone()).collect(),
+            result: None,
+        }
+        .cuts_nothing(s.regions(), s.cut_out())
+    };
+    let [plate, corner, outside] = [&keys[0], &keys[1], &keys[2]];
+    assert!(nothing(BoolOp::Subtract, &[plate], &[corner]));
+    assert!(nothing(BoolOp::Subtract, &[plate], &[outside]));
+    assert!(!nothing(
+        BoolOp::Subtract,
+        &[plate, corner],
+        &[corner, outside]
+    ));
+    assert!(
+        !nothing(BoolOp::Subtract, &[plate], &[&hole]),
+        "another layer's"
+    );
+    assert!(nothing(BoolOp::Subtract, &[outside], &[&hole]));
+    assert!(
+        !nothing(BoolOp::Subtract, &[&hole], &[plate]),
+        "nothing left"
+    );
+    assert!(!nothing(BoolOp::Union, &[plate], &[corner]));
+}

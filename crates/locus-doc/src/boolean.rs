@@ -106,6 +106,31 @@ impl Boolean {
         })
     }
 
+    /// Whether this is a subtract that takes nothing away (#706): something
+    /// is left, as big as what it keeps.
+    #[must_use]
+    pub fn cuts_nothing(&self, regions: &[Region], cut: &[Option<Area>]) -> bool {
+        let tools: BTreeSet<&RegionKey> = self.tools.iter().collect();
+        // A region on both sides is cut away: no need to work it out.
+        if self.op != BoolOp::Subtract || self.targets.iter().any(|k| tools.contains(k)) {
+            return false;
+        }
+        let Ok(result) = self.evaluate(regions, cut) else {
+            return false;
+        };
+        let kept = Self {
+            op: BoolOp::Union,
+            targets: self.targets.clone(),
+            tools: Vec::new(),
+            result: None,
+        };
+        kept.evaluate(regions, cut).is_ok_and(|kept| {
+            // Thinner than points can be told apart, all the way round.
+            let round: f64 = kept.edges().map(|e| e.seg.length()).sum();
+            !result.is_empty() && kept.area() - result.area() <= locus_region::SNAP * round
+        })
+    }
+
     /// [`Self::evaluate`], finding each source's loops with `find`.
     fn evaluate_by(
         &self,

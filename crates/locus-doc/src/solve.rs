@@ -653,6 +653,12 @@ impl Sketcher {
         &self.regions
     }
 
+    /// The whole shapes the regions are parts of (#706), worked out now.
+    #[must_use]
+    pub fn shapes(&self) -> crate::shapes::Shapes {
+        crate::shapes::Shapes::find(self.document(), &self.regions, self.pieces.curves())
+    }
+
     /// What cut-out letters leave of each region's area (#564), by region;
     /// `None` where they take nothing.
     #[must_use]
@@ -1232,6 +1238,15 @@ mod profile_505 {
         let t = Instant::now();
         let rs = crate::regions::regions(&doc);
         println!("regions: {:.1} ms, {} regions", ms(t), rs.len());
+        let t = Instant::now();
+        let shapes = crate::shapes::Shapes::find(&doc, &rs, curves);
+        println!("whole shapes (#706): {:.1} ms", ms(t));
+        let t = Instant::now();
+        for r in &rs {
+            std::hint::black_box(shapes.pick(&r.key, &std::collections::BTreeSet::new()));
+        }
+        let each = ms(t) / rs.len().max(1) as f64;
+        println!("picking one: {each:.5} ms");
         let mut ed = crate::Editor::new(doc.clone());
         let t = Instant::now();
         let sol = solve(&mut s, &doc).unwrap();
