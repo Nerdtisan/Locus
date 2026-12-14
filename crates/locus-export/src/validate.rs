@@ -6,7 +6,7 @@
 //! Each issue carries the entity IDs a UI should highlight.
 
 use crate::overlap::{Overlap, overlap};
-use crate::pipeline::{ExportLayer, ExportModel, PathSeg};
+use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach};
 use crate::profile::Bed;
 use locus_doc::{EntityId, LayerId, OperationKind};
 use locus_geom::{EXPORT_TOL, Vec2};
@@ -20,10 +20,6 @@ pub enum Severity {
     /// Worth knowing, nothing wrong: shown, never counted as a problem.
     Info,
 }
-
-/// How the note on hidden outlines (#698) is raised. The owner may want a
-/// warning instead, for a Cut layer that cuts nothing: switch it here.
-pub const HIDDEN_STROKE: Severity = Severity::Info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueKind {
@@ -212,27 +208,45 @@ fn outside_bed(layer: &ExportLayer, bed: &Bed, out: &mut Vec<Issue>) {
 
 /// One note per layer naming every object whose outline is hidden (#698).
 fn hidden_strokes(layer: &ExportLayer, out: &mut Vec<Issue>) {
-    let n = layer.unstroked.len();
-    if n == 0 {
-        return;
-    }
     let what = if layer.uses_object_style() {
         "drawn"
     } else {
         "cut or marked"
     };
-    out.push(Issue {
-        severity: HIDDEN_STROKE,
-        kind: IssueKind::HiddenStroke,
-        layer: layer.id,
-        entities: layer.unstroked.clone(),
-        message: format!(
-            "layer \"{}\": {n} object{} with the outline hidden: {} fill goes out, the outline isn't {what}",
-            layer.name,
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "its" } else { "their" },
-        ),
-    });
+    for lost in [true, false] {
+        let entities: Vec<EntityId> = layer
+            .unstroked
+            .iter()
+            .filter(|u| (u.reach == Reach::Nothing) == lost)
+            .flat_map(|u| u.entities.iter().copied())
+            .collect();
+        let n = entities.len();
+        if n == 0 {
+            continue;
+        }
+        let (s, it) = if n == 1 { ("", "it") } else { ("s", "them") };
+        let hidden = format!(
+            "layer \"{}\": {n} object{s} with the outline hidden",
+            layer.name
+        );
+        out.push(Issue {
+            severity: if lost {
+                Severity::Warning
+            } else {
+                Severity::Info
+            },
+            kind: IssueKind::HiddenStroke,
+            layer: layer.id,
+            entities,
+            message: if lost {
+                format!(
+                    "{hidden}, and nothing of {it} is {what}: turn on Show outline to include {it}"
+                )
+            } else {
+                format!("{hidden}: the rest of the shape goes out, the outline isn't {what}")
+            },
+        });
+    }
 }
 
 fn degenerate(layer: &ExportLayer, out: &mut Vec<Issue>) {

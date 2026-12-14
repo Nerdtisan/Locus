@@ -32,7 +32,11 @@ pub fn split_layers(model: &ExportModel) -> Vec<LayerFile> {
     model
         .layers
         .iter()
-        .filter(|l| l.paths.iter().any(|p| !p.segs.is_empty()))
+        // Fills alone are something to write (#698).
+        .filter(|l| {
+            l.paths.iter().any(|p| !p.segs.is_empty())
+                || model.fills.iter().any(|f| f.layer == l.id)
+        })
         .map(|l| LayerFile {
             layer: l.id,
             layer_name: l.name.clone(),

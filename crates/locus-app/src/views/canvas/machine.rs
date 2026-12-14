@@ -326,6 +326,8 @@ pub(crate) fn empty_layer_notes(doc: &Document, model: &ExportModel) -> Vec<Stri
                 .layers
                 .iter()
                 .any(|m| m.id == **id && (!m.paths.is_empty() || !m.edges.is_empty()))
+                // A hidden outline's fill still shows (#698).
+                && !model.fills.iter().any(|f| f.layer == **id)
         })
         .map(|(_, l)| format!("{}: nothing to show: it has no curves to export.", l.name))
         .collect()
@@ -363,7 +365,7 @@ pub(crate) fn notes(profile: Option<&MachineProfile>, model: &ExportModel) -> Ve
                 .to_owned(),
         );
     }
-    if model.layers.iter().all(|l| l.paths.is_empty()) {
+    if model.is_empty() {
         out.push("Nothing to show: no exported layer has geometry.".to_owned());
         return out;
     }

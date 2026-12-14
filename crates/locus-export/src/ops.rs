@@ -340,15 +340,16 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
             hatch: Vec::new(),
         })
         .collect();
-    if loops.is_empty() {
-        return;
-    }
     // A region with a gradient hatch takes it instead of the layer's own
-    // fill (#436). Line mode fills nothing.
+    // fill (#436), also when its outline is hidden (#698) and leaves no loop
+    // here. Line mode fills nothing.
     if p.mode != EngraveMode::Line {
         layer
             .paths
             .extend(areas.iter().flat_map(|a| a.hatch.iter().cloned()));
+    }
+    if loops.is_empty() {
+        return;
     }
     let shape = Fillable {
         area: Area { loops },
