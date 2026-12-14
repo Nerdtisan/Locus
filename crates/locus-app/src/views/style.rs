@@ -2205,7 +2205,7 @@ mod tests {
         assert_eq!(width(&c), before);
         // Show outline off (#698): the canvas strokes it no more.
         let stroked = |c: &AppState| {
-            let mut m = crate::views::canvas::strokes::StrokeMesh::default();
+            let mut m = crate::views::canvas::StrokeMesh::default();
             m.refresh(1, c.document(), &c.doc.scene);
             m.parts(false, f64::INFINITY)
                 .map(|(t, _)| t.len())
