@@ -14,7 +14,7 @@
 //!
 //! Nothing here logs a path or anything from the file.
 
-use locus_export::library::{self, Library, LibraryError};
+use locus_export::library::{self, Library};
 
 use crate::settings::{GradientPreset, Settings};
 
@@ -85,11 +85,11 @@ impl Store for FileStore {
             .read_to_end(&mut bytes)
             .map_err(|e| format!("the library file can't be read ({})", e.kind()))?;
         if bytes.len() > library::MAX_LIBRARY_BYTES {
-            return Err(LibraryError::TooLarge.to_string());
+            return Err(library::LibraryError::TooLarge.to_string());
         }
         String::from_utf8(bytes)
             .map(Some)
-            .map_err(|_| LibraryError::NotALibrary.to_string())
+            .map_err(|_| library::LibraryError::NotALibrary.to_string())
     }
 
     fn write(&mut self, name: &str, text: &str) -> Result<(), String> {
