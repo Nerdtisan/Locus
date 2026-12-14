@@ -121,6 +121,7 @@ pub enum DisplayFlag {
     Profiles,
     Fills,
     HiddenOutlines,
+    HatchNotes,
 }
 
 impl DisplayFlag {
@@ -142,6 +143,7 @@ impl DisplayFlag {
             DisplayFlag::Profiles => &mut d.profiles,
             DisplayFlag::Fills => &mut d.fills,
             DisplayFlag::HiddenOutlines => &mut d.hidden_outlines,
+            DisplayFlag::HatchNotes => &mut d.hatch_notes,
         }
     }
 }
@@ -1079,6 +1081,12 @@ pub static BUILTIN: &[Action] = &[
         &["show profiles", "regions"],
         DisplayFlag::Profiles,
     ),
+    display(
+        "view.hatch_notes",
+        "Hatch notes",
+        &["hatch note", "only in dxf", "not drawn"],
+        DisplayFlag::HatchNotes,
+    ),
     a(
         "view.machine_preview",
         "Machine preview",
@@ -1351,6 +1359,7 @@ pub const VIEW_MENU: &[Item] = &[
     A("view.profiles"),
     A("view.fills"),
     A("view.hidden_outlines"),
+    A("view.hatch_notes"),
 ];
 
 /// The navigation bar's Grid and snaps ▾ (design §2.4).
@@ -1371,6 +1380,7 @@ pub const DISPLAY_MENU: &[Item] = &[
     A("view.profiles"),
     A("view.fills"),
     A("view.hidden_outlines"),
+    A("view.hatch_notes"),
     Sep,
     A("view.stroke_width"),
     A("view.machine_preview"),
