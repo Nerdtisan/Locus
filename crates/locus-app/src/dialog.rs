@@ -191,6 +191,7 @@ impl<'open> Dialog<'open> {
         let remember = self.resizable;
         let mut add = Some(add);
         let (out, closed) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
+            note_focus(ui.ctx());
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 let r = add.take().map(|f| f(ui));
                 (r, ui.min_rect())
@@ -222,6 +223,24 @@ impl<'open> Dialog<'open> {
         }
         out
     }
+}
+
+const FOCUS: &str = "locus-window-focused";
+
+/// Call inside each OS window that isn't the main one: notes that it has the
+/// focus, for [`app_focused`]. Its own input says so on the frame the focus
+/// arrives; what the main window knows of it is a frame behind.
+pub(crate) fn note_focus(ctx: &Context) {
+    if ctx.input(|i| i.focused) {
+        ctx.data_mut(|d| d.insert_temp(Id::new(FOCUS), true));
+    }
+}
+
+/// Does any of Locus's windows have the focus? Call once a frame, from the
+/// main window, after every window was shown.
+pub(crate) fn app_focused(ctx: &Context) -> bool {
+    let other = ctx.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS)));
+    other.unwrap_or(false) || ctx.input(|i| i.focused)
 }
 
 /// True on the frame an OS-window viewport opens (it wasn't shown on the

@@ -225,7 +225,7 @@ impl LibraryFolder {
         s
     }
 
-    /// Looks at the folder again: at start, when the window gets focus back,
+    /// Looks at the folder again: at start, when Locus gets focus back,
     /// and on Try again.
     pub fn refresh(&mut self, settings: &Settings, state: &LibraryState) {
         if self.job.is_some() {
