@@ -108,6 +108,8 @@ pub struct Mcp {
     saved: Saved,
     live: Option<Live>,
     window: bool,
+    /// The user just asked for it: bring it to the front (#712).
+    front: bool,
     confirm_enable: bool,
     show_token: bool,
     error: Option<String>,
@@ -358,6 +360,7 @@ impl Mcp {
     /// UTILITIES ▸ MCP server… (#325).
     pub fn open(&mut self) {
         self.window = true;
+        self.front = true;
     }
 
     /// The always-visible indicator while the server runs (§16.4).
@@ -396,7 +399,7 @@ impl Mcp {
                 )
             });
         if r.clicked() {
-            self.window = true;
+            self.open();
         }
     }
 
@@ -523,6 +526,7 @@ impl Mcp {
         let mut keep = self.saved.keep_token;
         let mut regen = false;
         crate::dialog::Dialog::new("MCP server")
+            .front(std::mem::take(&mut self.front))
             .open(&mut open)
             .resizable(true)
             .default_size([480.0, 520.0])

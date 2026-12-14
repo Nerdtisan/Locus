@@ -167,6 +167,8 @@ pub(super) enum Request {
 #[derive(Debug, Default)]
 pub(super) struct Manager {
     open: bool,
+    /// The user just asked for it: bring it to the front (#712).
+    front: bool,
     selected: Option<String>,
     /// The edits to the selected user profile, not yet saved.
     draft: Option<MachineProfile>,
@@ -178,6 +180,7 @@ pub(super) struct Manager {
 impl Manager {
     pub(super) fn open(&mut self, select: Option<&str>) {
         self.open = true;
+        self.front = true;
         if let Some(id) = select {
             self.select(id.to_owned());
         }
@@ -212,6 +215,7 @@ impl Manager {
         }
         let mut open = true;
         crate::dialog::Dialog::new("Machine profiles")
+            .front(std::mem::take(&mut self.front))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

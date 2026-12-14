@@ -144,8 +144,12 @@ pub struct FileIo {
     /// A large image waiting for "Import downsampled" (#533).
     large_image: Option<LargeImage>,
     pending: Option<Action>,
+    /// The user just asked again: bring the question to the front (#712).
+    pending_front: bool,
     /// The open pre-export panel (SPEC §8 Validation, #128).
     export: Option<ExportPanel>,
+    /// The user just asked for the panel: bring it to the front (#712).
+    export_front: bool,
     /// File ▸ Export ▸ "Each layer as a separate file" (#291).
     export_each_layer: bool,
     /// PNG settings (#332), kept for the session.
@@ -187,7 +191,9 @@ impl FileIo {
             reference_kind: Insert::Any,
             large_image: None,
             pending: None,
+            pending_front: false,
             export: None,
+            export_front: false,
             export_each_layer: false,
             png: locus_export::PngOptions::default(),
             png_selection: false,
@@ -278,6 +284,7 @@ impl FileIo {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Action::Quit);
+            self.pending_front = true;
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -484,6 +491,7 @@ impl FileIo {
     fn request(&mut self, ctx: &egui::Context, canvas: &mut AppState, action: Action) {
         if self.dirty(canvas) {
             self.pending = Some(action);
+            self.pending_front = true;
         } else {
             self.perform(ctx, canvas, action);
         }
@@ -854,6 +862,7 @@ impl FileIo {
                 self.write_export(format, &prepared);
             }
         } else {
+            self.export_front = true;
             self.export = Some(ExportPanel {
                 format: format.to_owned(),
                 fixed: false,
@@ -877,6 +886,7 @@ impl FileIo {
             .or_else(|| locus_export::profile::find("generic-svg", &[]));
         let prepared = locus_export::prepare_for(canvas.document(), false, profile.as_ref());
         let extra = self.extra(&prepared);
+        self.export_front = true;
         self.export = Some(ExportPanel {
             format: profile
                 .as_ref()
@@ -1076,6 +1086,7 @@ impl FileIo {
             .get(&panel.format)
             .map_or_else(|| "Export".to_owned(), |e| e.name().to_owned());
         crate::dialog::Dialog::new(format!("Export {title}"))
+            .front(std::mem::take(&mut self.export_front))
             .default_size(size)
             .min_size(EXPORT_MIN_SIZE)
             .collapsible(false)
@@ -1373,6 +1384,7 @@ impl FileIo {
         if self.pending.is_some() {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
+                .front(std::mem::take(&mut self.pending_front))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
