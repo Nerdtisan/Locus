@@ -569,7 +569,9 @@ impl OnDesktop {
 pub(crate) fn far_brush(ctx: &egui::Context, main: OnDesktop) -> Option<FarBrush> {
     let drag = egui::DragAndDrop::payload::<BrushDrag>(ctx)?;
     let here = OnDesktop::of(ctx)?;
-    let p = ctx.pointer_latest_pos()?;
+    // Not the latest position: let go outside the window, Windows says in the
+    // same frame that the pointer left, which clears that one.
+    let p = ctx.input(|i| i.pointer.interact_pos())?;
     if egui::Rect::from_min_size(egui::Pos2::ZERO, here.inside.size()).contains(p) {
         return None;
     }

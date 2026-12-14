@@ -1956,6 +1956,15 @@ mod clicks {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
+            // Let go outside the window, Windows says at once that the
+            // pointer left it too.
+            let let_go = || {
+                let mut e = vec![button(to, false)];
+                if own_window {
+                    e.push(Event::PointerGone);
+                }
+                e
+            };
             let drag = |rig: &mut Rig, send: &mut dyn FnMut(&mut Rig, Vec<Event>)| {
                 send(rig, vec![Event::PointerMoved(from)]);
                 send(rig, vec![button(from, true)]);
@@ -1983,13 +1992,13 @@ mod clicks {
                 modifiers: Modifiers::NONE,
             };
             send(&mut rig, vec![esc]);
-            send(&mut rig, vec![button(to, false)]);
+            send(&mut rig, let_go());
             send(&mut rig, Vec::new());
             assert!(!lit(&rig) && !brushed(&rig), "Esc");
             let steps = rig.app.state.undo_label().map(str::to_owned);
             drag(&mut rig, &mut send);
             assert!(lit(&rig));
-            send(&mut rig, vec![button(to, false)]);
+            send(&mut rig, let_go());
             send(&mut rig, Vec::new());
             send(&mut rig, Vec::new());
             assert!(brushed(&rig), "drawn, own window {own_window}");
