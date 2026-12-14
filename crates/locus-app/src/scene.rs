@@ -125,6 +125,9 @@ pub struct Scene {
     pub replaced: locus_doc::boolean::Replaced,
     /// Booleans' results (#602), stroked in their own style.
     pub results: Vec<ResultStroke>,
+    /// Objects whose outline is hidden (#698): no stroke, and their sketch
+    /// line is a faint guide.
+    pub unstroked: HashSet<EntityId>,
 }
 
 /// A boolean's result as the stroke preview draws it (#602): its loops on
@@ -482,6 +485,12 @@ impl Scene {
             bounds,
             replaced: locus_doc::boolean::Replaced::default(),
             results: Vec::new(),
+            unstroked: doc
+                .entities()
+                .iter()
+                .filter(|(_, e)| e.style.stroke_off && !e.construction)
+                .map(|(id, _)| id)
+                .collect(),
         }
     }
 

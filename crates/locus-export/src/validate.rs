@@ -6,9 +6,9 @@
 //! Each issue carries the entity IDs a UI should highlight.
 
 use crate::overlap::{Overlap, overlap};
-use crate::pipeline::{ExportLayer, ExportModel, PathSeg};
+use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach};
 use crate::profile::Bed;
-use locus_doc::{EntityId, LayerId, OperationKind};
+use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
 use locus_geom::{EXPORT_TOL, Vec2};
 use std::fmt;
 
@@ -17,6 +17,8 @@ pub enum Severity {
     /// Blocks export until fixed or overridden.
     Error,
     Warning,
+    /// Worth knowing, nothing wrong: shown, never counted as a problem.
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,9 @@ pub enum IssueKind {
     /// A gradient asks for hatch but is too dense to make (#620): written
     /// without its lines.
     GradientHatch,
+    /// Objects whose outline is hidden (#698): their fill goes out, their
+    /// outline isn't drawn, cut or scored.
+    HiddenStroke,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +57,8 @@ pub struct Issue {
 pub struct Counts {
     pub errors: usize,
     pub warnings: usize,
+    /// [`Severity::Info`] notes.
+    pub notes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -67,14 +74,11 @@ impl Report {
 
     #[must_use]
     pub fn counts(&self) -> Counts {
-        let errors = self
-            .issues
-            .iter()
-            .filter(|i| i.severity == Severity::Error)
-            .count();
+        let count = |s: Severity| self.issues.iter().filter(|i| i.severity == s).count();
         Counts {
-            errors,
-            warnings: self.issues.len() - errors,
+            errors: count(Severity::Error),
+            warnings: count(Severity::Warning),
+            notes: count(Severity::Info),
         }
     }
 
@@ -88,6 +92,7 @@ impl fmt::Display for Issue {
         let sev = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            Severity::Info => "note",
         };
         write!(f, "{sev}: {}", self.message)?;
         if !self.entities.is_empty() {
@@ -111,6 +116,7 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
     let mut issues = Vec::new();
     for layer in &model.layers {
         degenerate(layer, &mut issues);
+        hidden_strokes(layer, &mut issues);
         open_paths(layer, &mut issues);
         duplicates(layer, &mut issues);
         self_intersections(layer, &mut issues);
@@ -196,6 +202,52 @@ fn outside_bed(layer: &ExportLayer, bed: &Bed, out: &mut Vec<Issue>) {
                 crate::svg::num(bed.height_mm)
             ),
             entities: strokes,
+        });
+    }
+}
+
+/// One note per layer naming every object whose outline is hidden (#698).
+fn hidden_strokes(layer: &ExportLayer, out: &mut Vec<Issue>) {
+    let what = if layer.uses_object_style() {
+        "drawn"
+    } else {
+        "cut or marked"
+    };
+    let inside = matches!(layer.operation, Operation::Engrave(p) if p.mode != EngraveMode::Line);
+    for lost in [true, false] {
+        let entities: Vec<EntityId> = layer
+            .unstroked
+            .iter()
+            .filter(|u| (u.reach == Reach::Nothing) == lost)
+            .flat_map(|u| u.entities.iter().copied())
+            .collect();
+        let n = entities.len();
+        if n == 0 {
+            continue;
+        }
+        let (s, it) = if n == 1 { ("", "it") } else { ("s", "them") };
+        let hidden = format!(
+            "layer \"{}\": {n} object{s} with the outline hidden",
+            layer.name
+        );
+        out.push(Issue {
+            severity: if lost {
+                Severity::Warning
+            } else {
+                Severity::Info
+            },
+            kind: IssueKind::HiddenStroke,
+            layer: layer.id,
+            entities,
+            message: if lost {
+                format!(
+                    "{hidden}, and nothing of {it} is {what}: turn on Show outline to include {it}"
+                )
+            } else if inside {
+                format!("{hidden}: the inside will still be engraved, the outline isn't marked")
+            } else {
+                format!("{hidden}: the rest of the shape goes out, the outline isn't {what}")
+            },
         });
     }
 }

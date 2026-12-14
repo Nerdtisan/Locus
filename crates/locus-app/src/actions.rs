@@ -120,6 +120,7 @@ pub enum DisplayFlag {
     Points,
     Profiles,
     Fills,
+    HiddenOutlines,
     HatchNotes,
 }
 
@@ -141,6 +142,7 @@ impl DisplayFlag {
             DisplayFlag::Points => &mut d.points,
             DisplayFlag::Profiles => &mut d.profiles,
             DisplayFlag::Fills => &mut d.fills,
+            DisplayFlag::HiddenOutlines => &mut d.hidden_outlines,
             DisplayFlag::HatchNotes => &mut d.hatch_notes,
         }
     }
@@ -1068,6 +1070,12 @@ pub static BUILTIN: &[Action] = &[
         DisplayFlag::Fills,
     ),
     display(
+        "view.hidden_outlines",
+        "Hidden outlines",
+        &["show hidden outlines", "no stroke", "fill only"],
+        DisplayFlag::HiddenOutlines,
+    ),
+    display(
         "view.profiles",
         "Profiles",
         &["show profiles", "regions"],
@@ -1350,6 +1358,7 @@ pub const VIEW_MENU: &[Item] = &[
     A("view.points"),
     A("view.profiles"),
     A("view.fills"),
+    A("view.hidden_outlines"),
     A("view.hatch_notes"),
 ];
 
@@ -1370,6 +1379,7 @@ pub const DISPLAY_MENU: &[Item] = &[
     A("view.points"),
     A("view.profiles"),
     A("view.fills"),
+    A("view.hidden_outlines"),
     A("view.hatch_notes"),
     Sep,
     A("view.stroke_width"),

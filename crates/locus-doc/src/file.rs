@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 45;
+pub const CURRENT_VERSION: u32 = 46;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2301,7 +2301,9 @@ impl From<FileV43> for FileV44 {
 /// The newest on-disk shape. v45 (#682) adds only `RefImage.svg`, which
 /// v44's shape already reads (omitted when unset), so v44 and v45 files both
 /// parse as it; the version stops an older build from dropping a picture's
-/// SVG without a word. When adding v46, point this at `FileV46`.
+/// SVG without a word. v46 (#698) adds only `Style.stroke_off`, likewise
+/// omitted when unset, so an older build can't draw an outline the user hid.
+/// When adding v47, point this at `FileV47`.
 type Latest = FileV44;
 
 fn pretty() -> PrettyConfig {
@@ -2403,9 +2405,7 @@ pub fn load_with(
         return Err(FileError::TooLarge(text.len()));
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
-    let mut latest: Latest = if header.format_version == CURRENT_VERSION
-        || header.format_version == 44
-    {
+    let mut latest: Latest = if (44..=CURRENT_VERSION).contains(&header.format_version) {
         parse::<FileV44>(text)?
     } else if header.format_version == 43 {
         FileV44::from(parse::<FileV43>(text)?)
@@ -3415,6 +3415,7 @@ mod tests {
                 extra: Default::default(),
                 profile: Default::default(),
                 brush: Default::default(),
+                stroke_on: None,
             },
         })
         .unwrap();
@@ -4928,23 +4929,64 @@ mod tests {
     }
 
     #[test]
-    fn v45_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v45_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v45/plate.locus"
-        );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v45()).unwrap()).unwrap();
-        }
-        let text = std::fs::read_to_string(path).unwrap();
+        ))
+        .unwrap();
         assert!(text.contains("format_version: 45"));
         // One readable copy of the SVG, not base64 (#682).
         assert_eq!(text.matches("<svg").count(), 1, "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v45());
+        // Every outline before v46 shows (#698).
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("stroke_off"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v46() -> Document {
+        // `sample_v45()` with the plate's outline hidden (#698): its fill
+        // still shows.
+        let mut ed = Editor::new(sample_v45());
+        let lines: Vec<EntityId> = ed
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Line { .. }) && !e.construction)
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!lines.is_empty());
+        ed.apply(&Command::SetStyle {
+            entities: lines,
+            patch: crate::style::StylePatch {
+                stroke_on: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        ed.into_document()
+    }
+
+    #[test]
+    fn v46_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v46/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v46()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 46"));
+        assert!(text.contains("stroke_off: true"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v46());
         assert_eq!(
-            save(&sample_v45()).unwrap(),
+            save(&sample_v46()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

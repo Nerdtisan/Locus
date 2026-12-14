@@ -258,8 +258,10 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
     let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     for item in &scene.items {
         // A boolean's replaced sources (#602) aren't stroked.
+        // Nor is an outline the user hid (#698).
         if item.construction
             || scene.replaced.curves.contains(&item.id)
+            || scene.unstroked.contains(&item.id)
             || doc.stroke_width(item.id) <= 0.0
         {
             continue;
@@ -312,7 +314,7 @@ fn objects(doc: &Document, scene: &Scene) -> Vec<(EntityId, LayerId, Style, Of)>
         out.push((id, e.layer, style, of));
     }
     // Booleans' results (#602), each one object in its own style.
-    for r in &scene.results {
+    for r in scene.results.iter().filter(|r| !r.style.stroke_off) {
         let chains = r
             .paths
             .iter()

@@ -12,7 +12,7 @@ use locus_doc::{
     Style,
 };
 use locus_geom::{Aabb, Arc, Circle, Cubic, EXPORT_TOL, Line, Piece, Vec2};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The stroke width machine layers export with when the profile sets none,
 /// mm: the hairline LightBurn and the vinyl-cutter apps read as a cut line
@@ -273,6 +273,13 @@ pub struct ExportLayer {
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
     pub opacity: f64,
+    /// Objects whose outline is hidden (#698): left out of `paths`, so no
+    /// writer draws them and no machine cuts them; their regions' fills
+    /// still go out. Kept for the validator, with what is left of each.
+    pub unstroked: Vec<Unstroked>,
+    /// Engrave layers: the closed outlines with a hidden part (#698). Their
+    /// inside is engraved as any other's, until the operation uses them.
+    pub hidden_loops: Vec<ExportPath>,
 }
 
 impl ExportLayer {
@@ -295,6 +302,8 @@ impl ExportLayer {
             knockouts: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
+            unstroked: Vec::new(),
+            hidden_loops: Vec::new(),
         }
     }
 
@@ -578,6 +587,34 @@ impl ExportLayer {
     }
 }
 
+/// What still goes out of a shape whose outline is hidden (#698).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Nothing: no machine or file sees the shape.
+    Nothing,
+    /// A fill only: formats and machines that take lines alone leave it out.
+    Fill,
+    /// Lines: its fill's hatch, or the drawn rest of its path.
+    Lines,
+}
+
+/// One shape's hidden outlines (#698).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unstroked {
+    /// The hidden curves (the drawn ones of the same shape aren't listed).
+    pub entities: Vec<EntityId>,
+    pub reach: Reach,
+}
+
+impl Unstroked {
+    fn new(entities: Vec<EntityId>) -> Self {
+        Self {
+            entities,
+            reach: Reach::Nothing,
+        }
+    }
+}
+
 /// One filled region (SPEC §6.3, #451): its outer loop and holes as closed
 /// paths, filled even-odd so the holes stay open, written under every stroke.
 #[derive(Debug, Clone, PartialEq)]
@@ -626,8 +663,15 @@ impl ExportModel {
         self.layers
             .iter()
             .flat_map(|l| &l.paths)
+            .chain(self.fill_paths())
             .filter_map(ExportPath::bbox)
             .reduce(Aabb::union)
+    }
+
+    /// The fills' outlines: what bounds a fill whose outline is hidden
+    /// (#698), which no layer path covers.
+    fn fill_paths(&self) -> impl Iterator<Item = &ExportPath> {
+        self.fills.iter().flat_map(|f| &f.paths)
     }
 
     /// What is drawn, ignoring the frame: each path's bounds grown by its
@@ -648,6 +692,7 @@ impl ExportModel {
                 let r = Vec2::new(1.0, 1.0) * (w / 2.0);
                 Some(Aabb::from_points(b.min - r, b.max + r))
             })
+            .chain(self.fill_paths().filter_map(ExportPath::bbox))
             .reduce(Aabb::union)
     }
 
@@ -694,6 +739,10 @@ impl ExportModel {
                 let mut out = l.clone();
                 out.paths = l.chain(segs);
                 out.degenerate.retain(|e| keep.contains(e));
+                for u in &mut out.unstroked {
+                    u.entities.retain(&kept);
+                }
+                out.unstroked.retain(|u| !u.entities.is_empty());
                 out
             })
             .collect();
@@ -722,9 +771,11 @@ impl ExportModel {
         }
     }
 
+    /// Nothing to write: no paths, and no fills (a fill whose outline is
+    /// hidden, #698, still is something).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.layers.iter().all(|l| l.paths.is_empty())
+        self.layers.iter().all(|l| l.paths.is_empty()) && self.fills.is_empty()
     }
 
     /// This model with dashed Draw-layer paths split into one path per dash
@@ -978,6 +1029,7 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             &mut results,
         );
     }
+    let mut hidden: BTreeMap<LayerId, Vec<PathSeg>> = BTreeMap::new();
     for (eid, e) in doc.entities().iter() {
         if e.construction || replaced.curves.contains(&eid) {
             continue;
@@ -989,6 +1041,16 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             layer.styles.insert(eid, doc.drawn_style(e));
         }
         if matches!(e.geom, Geom::Text { .. }) {
+            if e.style.stroke_off {
+                if let Some((layer, _)) = layers.iter_mut().find(|(l, _)| l.id == e.layer) {
+                    layer.unstroked.push(Unstroked::new(vec![eid]));
+                    if let Some(geom) = doc.text_geometry(eid) {
+                        let contours = geom.contours.iter().filter_map(|c| text_path(eid, c));
+                        layer.hidden_loops.extend(contours.filter(|p| p.closed));
+                    }
+                }
+                continue;
+            }
             // Text exports as the geometry cached in the document (SPEC §9,
             // §10), so it needs no font. Each contour is already an ordered
             // path, so it bypasses `chain`, which could fuse touching glyphs.
@@ -1018,12 +1080,27 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         if shape.is_degenerate() || !shape.bbox().min.is_finite() || !shape.bbox().max.is_finite() {
             layer.degenerate.push(eid);
         } else {
-            segs.push(PathSeg {
+            let seg = PathSeg {
                 entity: eid,
                 shape,
                 reversed: false,
-            });
+            };
+            // A hidden outline isn't written (#698); it still bounds its fill.
+            if e.style.stroke_off {
+                hidden.entry(e.layer).or_default().push(seg);
+            } else {
+                segs.push(seg);
+            }
         }
+    }
+    for (layer, segs) in &mut layers {
+        let Some(hidden) = hidden.remove(&layer.id) else {
+            continue;
+        };
+        if matches!(layer.operation, Operation::Engrave(_)) {
+            layer.hidden_loops.extend(hidden_loops(&hidden, segs));
+        }
+        layer.unstroked.extend(hidden_shapes(hidden, segs));
     }
 
     let mut layers: Vec<ExportLayer> = layers
@@ -1037,17 +1114,101 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
                     .filter(|(layer, _)| *layer == id)
                     .map(|(_, p)| p.clone()),
             );
-            (!l.paths.is_empty() || !l.degenerate.is_empty()).then_some(l)
+            // A layer of hidden outlines stays for their fills (#698).
+            (!l.paths.is_empty() || !l.degenerate.is_empty() || !l.unstroked.is_empty())
+                .then_some(l)
         })
         .collect();
     let mut too_dense = Vec::new();
     let fills = collect_fills(doc, &mut layers, drawn, regions, &replaced, &mut too_dense);
+    for l in &mut layers {
+        fill_reach(l, &fills);
+    }
     ExportModel {
         layers,
         fills,
         too_dense,
         results,
         ..Default::default()
+    }
+}
+
+/// Hidden outlines (#698) by shape: each connected run of `hidden`. A run that
+/// doesn't close and meets a drawn curve is part of that curve's shape.
+fn hidden_shapes(hidden: Vec<PathSeg>, drawn: &[PathSeg]) -> Vec<Unstroked> {
+    chain(hidden)
+        .into_iter()
+        .map(|p| {
+            let ends = match (p.closed, p.segs.first(), p.segs.last()) {
+                (false, Some(a), Some(b)) => vec![a.start(), b.end()],
+                _ => Vec::new(),
+            };
+            let meets = drawn
+                .iter()
+                .filter_map(|s| s.shape.ends())
+                .any(|(a, b)| ends.iter().any(|&e| near(a, e) || near(b, e)));
+            Unstroked {
+                reach: if meets { Reach::Lines } else { Reach::Nothing },
+                ..Unstroked::new(p.entities())
+            }
+        })
+        .collect()
+}
+
+/// The closed outlines some of whose curves are `hidden` (#698): those that
+/// close by themselves, then those the `drawn` curves complete.
+fn hidden_loops(hidden: &[PathSeg], drawn: &[PathSeg]) -> Vec<ExportPath> {
+    let (mut out, open): (Vec<_>, Vec<_>) =
+        chain(hidden.to_vec()).into_iter().partition(|p| p.closed);
+    if open.is_empty() {
+        return out;
+    }
+    let parts: BTreeSet<EntityId> = open.iter().flat_map(ExportPath::entities).collect();
+    // A drawn outline that closes is a shape of its own.
+    let rest = chain(drawn.to_vec()).into_iter().filter(|p| !p.closed);
+    let segs = open.into_iter().chain(rest).flat_map(|p| p.segs).collect();
+    out.extend(
+        chain(segs)
+            .into_iter()
+            .filter(|p| p.closed && p.entities().iter().any(|e| parts.contains(e))),
+    );
+    out
+}
+
+/// What each hidden outline's fill still writes (#698).
+fn fill_reach(layer: &mut ExportLayer, fills: &[ExportFill]) {
+    if layer.unstroked.is_empty() {
+        return;
+    }
+    let (mut lines, mut filled) = (BTreeSet::new(), BTreeSet::new());
+    for f in fills.iter().filter(|f| f.layer == layer.id) {
+        let to = if f.hatch.is_empty() {
+            &mut filled
+        } else {
+            &mut lines
+        };
+        to.extend(f.paths.iter().flat_map(|p| &p.segs).map(|s| s.entity));
+    }
+    // An Engrave layer engraves a gradient's hatch, unless it keeps to lines.
+    if matches!(layer.operation, Operation::Engrave(p) if p.mode != locus_doc::EngraveMode::Line && p.hatch_spacing > 0.0)
+    {
+        lines.extend(
+            layer
+                .gradient_areas
+                .iter()
+                .filter(|a| !a.hatch.is_empty())
+                .flat_map(|a| &a.loops)
+                .flat_map(|l| &l.edges)
+                .map(|e| EntityId::new(e.source)),
+        );
+    }
+    for u in &mut layer.unstroked {
+        let any = |of: &BTreeSet<EntityId>| u.entities.iter().any(|e| of.contains(e));
+        if any(&lines) {
+            u.reach = Reach::Lines;
+        } else if u.reach == Reach::Nothing && any(&filled) {
+            u.reach = Reach::Fill;
+        }
     }
 }
 
@@ -1081,6 +1242,8 @@ fn add_results(
             continue;
         };
         let tag = EntityId::new(id.get());
+        // Its outline can be hidden like an object's (#698).
+        let off = style.stroke_off;
         if !style.is_default() {
             l.styles.insert(tag, style);
         }
@@ -1091,8 +1254,15 @@ fn add_results(
                 for s in &mut p.segs {
                     s.entity = tag;
                 }
-                out.push((layer, p));
+                if !off {
+                    out.push((layer, p));
+                } else if p.closed {
+                    l.hidden_loops.push(p);
+                }
             }
+        }
+        if off && !l.unstroked.iter().any(|u| u.entities == [tag]) {
+            l.unstroked.push(Unstroked::new(vec![tag]));
         }
         sources.sort_unstable();
         sources.dedup();

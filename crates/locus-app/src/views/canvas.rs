@@ -398,6 +398,7 @@ impl AppState {
         let highlight = &self.selection.highlight;
         let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
+        let unstroked = &self.doc.scene.unstroked;
         let (flag_constraints, flag_entities) = self.flagged();
         self.draw_regions(&painter, rect, dark);
         self.draw_bed(&painter, rect, dark, settings);
@@ -420,6 +421,13 @@ impl AppState {
                 Emphasis::Hidden
             } else if replaced.curves.contains(&item.id) {
                 Emphasis::Replaced
+            } else if unstroked.contains(&item.id) {
+                // Hover and selection show it whatever the toggle (#698).
+                if display.hidden_outlines {
+                    Emphasis::Unstroked
+                } else {
+                    Emphasis::Hidden
+                }
             } else {
                 Emphasis::None
             }

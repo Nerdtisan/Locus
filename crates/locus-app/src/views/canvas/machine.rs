@@ -326,6 +326,8 @@ pub(crate) fn empty_layer_notes(doc: &Document, model: &ExportModel) -> Vec<Stri
                 .layers
                 .iter()
                 .any(|m| m.id == **id && (!m.paths.is_empty() || !m.edges.is_empty()))
+                // A hidden outline's fill still shows (#698).
+                && !model.fills.iter().any(|f| f.layer == **id)
         })
         .map(|(_, l)| format!("{}: nothing to show: it has no curves to export.", l.name))
         .collect()
@@ -363,7 +365,7 @@ pub(crate) fn notes(profile: Option<&MachineProfile>, model: &ExportModel) -> Ve
                 .to_owned(),
         );
     }
-    if model.layers.iter().all(|l| l.paths.is_empty()) {
+    if model.is_empty() {
         out.push("Nothing to show: no exported layer has geometry.".to_owned());
         return out;
     }
@@ -1058,10 +1060,14 @@ mod tests {
     #[test]
     fn an_engrave_fill_always_shows_where_it_is() {
         use locus_doc::{EngraveMode, EngraveParams};
-        for mode in [
-            EngraveMode::Fill,
-            EngraveMode::LineFill,
-            EngraveMode::OffsetFill,
+        // A hidden outline's inside shows the same way (#698).
+        for (mode, stroke_off) in [
+            (EngraveMode::Fill, false),
+            (EngraveMode::LineFill, false),
+            (EngraveMode::OffsetFill, false),
+            (EngraveMode::Fill, true),
+            (EngraveMode::LineFill, true),
+            (EngraveMode::OffsetFill, true),
         ] {
             let mut ed = Editor::new(Document::new());
             let l = Document::default_layer();
@@ -1092,7 +1098,10 @@ mod tests {
             ed.apply(&Command::AddEntity {
                 layer: l,
                 construction: false,
-                style: Default::default(),
+                style: locus_doc::Style {
+                    stroke_off,
+                    ..Default::default()
+                },
                 geom: Geom::Circle {
                     center: c,
                     radius: 5.0,
