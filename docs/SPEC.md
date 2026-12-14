@@ -306,7 +306,7 @@ Each is tinted in its operation's editor colour, and a legend lists every layer'
 - its 10 mm grid;
 - the origin corner;
 - the machine paths, as above;
-- the job's bounding box, red when it leaves the bed.
+- the job's bounding box, dashed just outside it and labelled **Overall size** (#707), red when it leaves the bed.
 
 The legend and the "why" notes sit below the bed. The canvas keeps the tinted paths but no longer has the legend box.
 

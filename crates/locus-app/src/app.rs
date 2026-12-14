@@ -1801,7 +1801,9 @@ mod clicks {
             .into_iter()
             .find(|b| b.name == "Dots")
             .unwrap();
-        rig.app.state.apply_library_brush(&dots);
+        rig.app
+            .state
+            .apply_library_brush(&dots, &rig.app.state.brush_targets());
         rig.app.toggle_tab(crate::layout::Tab::Brushes);
         for _ in 0..6 {
             rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
