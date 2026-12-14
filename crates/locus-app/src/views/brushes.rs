@@ -485,8 +485,59 @@ fn copy_of(b: &Brush) -> Brush {
     }
 }
 
+/// A brush being dragged from the pane while that is in a window of its own
+/// (#613). The system gives the whole drag's pointer to that window, so the
+/// main one never sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FarBrush {
+    pub(crate) pick: Pick,
+    /// The pointer in the main window's points.
+    pub(crate) at: egui::Pos2,
+    pub(crate) released: bool,
+}
+
+/// Where a window's inside is on the desktop, and its scale: each screen may
+/// have its own, so windows only share pixels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnDesktop {
+    inside: egui::Rect,
+    scale: f32,
+}
+
+impl OnDesktop {
+    /// The window drawn now; `None` where the system doesn't say (Wayland).
+    pub(crate) fn of(ctx: &egui::Context) -> Option<Self> {
+        Some(Self {
+            inside: ctx.input(|i| i.viewport().inner_rect)?,
+            scale: ctx.pixels_per_point(),
+        })
+    }
+
+    /// `p`, in this window's points, in `other`'s.
+    fn point_in(self, p: egui::Pos2, other: Self) -> egui::Pos2 {
+        let px = (self.inside.min + p.to_vec2()).to_vec2() * self.scale;
+        (px / other.scale - other.inside.min.to_vec2()).to_pos2()
+    }
+}
+
+/// The brush being dragged out of this window, the pane's own, for the main
+/// window's canvas. `None` while the pointer is still over this one.
+pub(crate) fn far_brush(ctx: &egui::Context, main: OnDesktop) -> Option<FarBrush> {
+    let drag = egui::DragAndDrop::payload::<BrushDrag>(ctx)?;
+    let here = OnDesktop::of(ctx)?;
+    let p = ctx.pointer_latest_pos()?;
+    if egui::Rect::from_min_size(egui::Pos2::ZERO, here.inside.size()).contains(p) {
+        return None;
+    }
+    Some(FarBrush {
+        pick: drag.0,
+        at: here.point_in(p, main),
+        released: ctx.input(|i| i.pointer.any_released()),
+    })
+}
+
 /// A row's id, the same from frame to frame.
-fn row_id(pick: Pick) -> egui::Id {
+pub(crate) fn row_id(pick: Pick) -> egui::Id {
     egui::Id::new(("locus.brush.row", pick))
 }
 

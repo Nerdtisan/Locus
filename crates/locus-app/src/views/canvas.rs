@@ -765,21 +765,28 @@ impl AppState {
     /// A brush dragged from the Brushes pane (#613, design §5): the path
     /// under the pointer is drawn as hovered, and letting go over it selects
     /// that path for the pane to draw with the brush, as a click on the
-    /// brush draws the selection: one undo step. Esc drops the brush.
+    /// brush draws the selection: one undo step. Esc drops the brush. From
+    /// the pane's own window, that window says where the pointer is.
     fn brush_drop_input(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         self.selection.drop_path.clear();
         let ctx = ui.ctx();
-        let Some(drag) = egui::DragAndDrop::payload::<crate::views::brushes::BrushDrag>(ctx) else {
-            return;
+        let (pick, pointer, released) = if let Some(far) = self.view.far_brush.take() {
+            (far.pick, Some(far.at), far.released)
+        } else {
+            let Some(drag) = egui::DragAndDrop::payload::<crate::views::brushes::BrushDrag>(ctx)
+            else {
+                return;
+            };
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                egui::DragAndDrop::clear_payload(ctx);
+                return;
+            }
+            let released = ui.input(|i| i.pointer.any_released());
+            (drag.0, ctx.pointer_latest_pos(), released)
         };
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            egui::DragAndDrop::clear_payload(ctx);
-            return;
-        }
         // Over the canvas itself, not a window above it.
-        let Some(p) = ctx
-            .pointer_latest_pos()
-            .filter(|p| rect.contains(*p) && ctx.layer_id_at(*p) == Some(ui.layer_id()))
+        let Some(p) =
+            pointer.filter(|p| rect.contains(*p) && ctx.layer_id_at(*p) == Some(ui.layer_id()))
         else {
             return;
         };
@@ -791,10 +798,10 @@ impl AppState {
         let chain = crate::chain::chain(self.doc.sketcher.document(), id);
         let path = if chain.is_empty() { vec![id] } else { chain };
         ctx.set_cursor_icon(egui::CursorIcon::Copy);
-        if ui.input(|i| i.pointer.any_released()) {
+        if released {
             egui::DragAndDrop::clear_payload(ctx);
             self.selection.items.set_all(path);
-            self.view.dropped_brush = Some(drag.0);
+            self.view.dropped_brush = Some(pick);
         } else {
             self.selection.drop_path = path.into_iter().collect();
         }
