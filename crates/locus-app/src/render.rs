@@ -209,6 +209,8 @@ pub enum Emphasis {
     Hidden,
     /// A source a boolean's result replaces (#602): dimmed and dashed.
     Replaced,
+    /// An object whose outline is hidden (#698): a faint guide.
+    Unstroked,
 }
 
 pub struct Frame<'a> {
@@ -321,6 +323,8 @@ impl Frame<'_> {
             Emphasis::Hover => self.pal.hover,
             Emphasis::Hidden => Color32::TRANSPARENT,
             Emphasis::Replaced => self.pal.free.gamma_multiply(0.45),
+            Emphasis::Unstroked if item.constrained => self.pal.constrained.gamma_multiply(0.35),
+            Emphasis::Unstroked => self.pal.free.gamma_multiply(0.35),
             Emphasis::None if item.construction => self.pal.construction,
             Emphasis::None if item.constrained => self.pal.constrained,
             Emphasis::None => self.pal.free,
@@ -343,7 +347,7 @@ impl Frame<'_> {
             }
             drawn += 1;
             let colour = self.colour(item, e);
-            let width = if matches!(e, Emphasis::None | Emphasis::Replaced) {
+            let width = if matches!(e, Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked) {
                 STROKE_W
             } else {
                 STROKE_W + 1.2

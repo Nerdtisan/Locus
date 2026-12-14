@@ -363,6 +363,9 @@ pub struct Display {
     pub profiles: bool,
     /// Fill regions with their objects' style fill, as exported (#338).
     pub fills: bool,
+    /// Outlines the user hid (#698) show as a faint guide. Off, they show
+    /// only when hovered or selected, for a clean preview.
+    pub hidden_outlines: bool,
     /// A hovered or selected hatched region says on the canvas when its
     /// hatch isn't written (#599, #697).
     pub hatch_notes: bool,
@@ -382,6 +385,7 @@ impl Default for Display {
             points: true,
             profiles: false,
             fills: true,
+            hidden_outlines: true,
             hatch_notes: true,
         }
     }

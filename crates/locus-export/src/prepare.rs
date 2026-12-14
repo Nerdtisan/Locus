@@ -10,7 +10,7 @@
 use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
-use crate::pipeline::{ExportModel, collect};
+use crate::pipeline::{ExportModel, Reach, collect};
 use crate::profile::{MachineKind, MachineProfile};
 use crate::validate::{Issue, IssueKind, Report, Severity, validate_for};
 use locus_doc::Document;
@@ -51,7 +51,17 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
     // A pen plotter draws lines, not fills: a hatched gradient is its lines
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
-    model.hatch_fills(profile.is_some_and(|p| p.machine == MachineKind::Plotter));
+    let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
+    model.hatch_fills(plotter);
+    // Nor does a lines-only format take a plain fill: of a hidden outline
+    // with nothing else, nothing goes out (#698).
+    if plotter || profile.is_some_and(|p| !p.keeps_fills()) {
+        for u in model.layers.iter_mut().flat_map(|l| &mut l.unstroked) {
+            if u.reach == Reach::Fill {
+                u.reach = Reach::Nothing;
+            }
+        }
+    }
     let fixes = if auto_fix {
         autofix(&mut model)
     } else {

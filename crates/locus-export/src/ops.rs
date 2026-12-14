@@ -9,11 +9,12 @@
 //! come out as arcs.
 
 use crate::gradient_hatch::GradientArea;
-use crate::pipeline::{ExportLayer, ExportModel, ExportPath, PathSeg, Shape};
+use crate::pipeline::{ExportLayer, ExportModel, ExportPath, PathSeg, Reach, Shape};
 use core::f64::consts::TAU;
 use locus_doc::{Compensation, EngraveMode, EngraveParams, EntityId, Operation, Overlap};
 use locus_geom::{Arc, Circle, EXPORT_TOL, Line, Piece, Vec2};
 use locus_region::{Area, Edge, Join, Loop, Seg};
+use std::collections::BTreeSet;
 
 /// Applies every layer's operation transform.
 pub fn apply_operations(model: &mut ExportModel) {
@@ -317,16 +318,23 @@ fn blade_path(p: &ExportPath, o: f64) -> ExportPath {
 /// the origin) so neighbouring shapes line up. Alternate lines run in
 /// opposite directions; the order stage then minimises travel.
 fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
+    // A hidden outline isn't marked, but its inside is engraved (#698, owner
+    // 2026-12-14).
+    let hidden = std::mem::take(&mut layer.hidden_loops);
     let loops: Vec<Loop> = layer
         .paths
         .iter()
         .filter(|q| q.closed)
+        .chain(&hidden)
         .map(loop_of)
         .map(|l| if l.area() >= 0.0 { l } else { l.reversed() })
         .collect();
     if !p.mode.line() {
         // Not marked, but kept for the preview (#531).
-        let (closed, open): (Vec<_>, Vec<_>) = layer.paths.drain(..).partition(|q| q.closed);
+        // So are the drawn sides of an outline with a hidden one.
+        let sides: BTreeSet<EntityId> = hidden.iter().flat_map(ExportPath::entities).collect();
+        let (closed, mut open): (Vec<_>, Vec<_>) = layer.paths.drain(..).partition(|q| q.closed);
+        open.retain(|q| !q.entities().iter().all(|e| sides.contains(e)));
         layer.paths = open;
         layer.edges = closed;
     }
@@ -340,16 +348,18 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
             hatch: Vec::new(),
         })
         .collect();
-    if loops.is_empty() {
-        return;
-    }
     // A region with a gradient hatch takes it instead of the layer's own
-    // fill (#436). Line mode fills nothing.
+    // fill (#436), also when its outline is hidden (#698) and leaves no loop
+    // here. Line mode fills nothing.
     if p.mode != EngraveMode::Line {
         layer
             .paths
             .extend(areas.iter().flat_map(|a| a.hatch.iter().cloned()));
     }
+    if loops.is_empty() {
+        return;
+    }
+    let own = layer.paths.len();
     let shape = Fillable {
         area: Area { loops },
         overlap: p.overlap,
@@ -388,6 +398,45 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
                 area = locus_region::boolean(&area, &cut, locus_region::BoolOp::Subtract);
             }
             layer.paths.extend(rings(&area, p.hatch_spacing));
+        }
+    }
+    if p.mode != EngraveMode::Line {
+        engraved_inside(layer, own, &hidden, &shape);
+        layer.edges.extend(hidden);
+    }
+}
+
+/// Which hidden outlines (#698) the fill, `layer.paths` from `own` on, shows:
+/// those a line starts on, and those inside a filled one.
+fn engraved_inside(layer: &mut ExportLayer, own: usize, hidden: &[ExportPath], shape: &Fillable) {
+    let marked: BTreeSet<EntityId> = layer.paths[own..]
+        .iter()
+        .flat_map(|q| &q.segs)
+        .map(|s| s.entity)
+        .collect();
+    if marked.is_empty() {
+        return;
+    }
+    let seen: BTreeSet<EntityId> = hidden
+        .iter()
+        .filter(|h| {
+            h.entities().iter().any(|e| marked.contains(e))
+                || probe(&loop_of(h)).is_some_and(|q| {
+                    let around = |l: &&Loop| l.winding(q) != 0;
+                    let mine = |l: &&Loop| l.edges.iter().any(|e| e.seg.distance(q) <= EXPORT_TOL);
+                    shape
+                        .area
+                        .loops
+                        .iter()
+                        .filter(|l| !mine(l))
+                        .any(|l| around(&l))
+                })
+        })
+        .flat_map(ExportPath::entities)
+        .collect();
+    for u in &mut layer.unstroked {
+        if u.entities.iter().any(|e| seen.contains(e)) {
+            u.reach = Reach::Lines;
         }
     }
 }
