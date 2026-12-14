@@ -180,19 +180,43 @@ fn path_wide(patch: &StylePatch) -> bool {
         || patch.stroke_on.is_some()
 }
 
-/// Do the paths of `ids` mix caps, joins, alignment or dashes (#619)?
+/// Is a path of `ids` more than one stroke by its styles (#619): another
+/// width, pen or line style along it, or a **This curve** profile? Whether
+/// the outline shows doesn't count.
 fn path_split(doc: &Document, ids: &[EntityId]) -> bool {
     let key = |id: &EntityId| {
         doc.entity(*id).map(|e| {
-            let l = &doc.drawn_style(e).line;
-            (l.cap, l.join, l.align, l.dash)
+            let s = doc.drawn_style(e);
+            (s.width, s.pen, s.line)
         })
     };
     ids.iter().any(|id| {
         let path = doc.path_of(*id);
-        let first = path.first().map(key);
-        path.iter().any(|m| Some(key(m)) != first)
+        let first = path.first().and_then(key);
+        let alone =
+            |(_, _, l): &(f64, u32, locus_doc::LineStyle)| l.varying().is_some_and(|p| p.alone);
+        path.len() > 1
+            && (first.as_ref().is_some_and(alone) || path.iter().any(|m| key(m) != first))
     })
+}
+
+/// Do see-through strokes overlap along a path of `ids` (#619), merged or
+/// not?
+fn path_overlaps(doc: &Document, ids: &[EntityId]) -> bool {
+    let joints = doc.stroke_joints(&doc.strokes());
+    !joints.is_empty()
+        && ids.iter().any(|id| {
+            let path = doc.path_of(*id);
+            joints.iter().any(|j| path.contains(&j.curves.0))
+        })
+}
+
+/// **Merge overlaps** (#619), the document's setting; `true` when clicked.
+pub(crate) fn merge_overlaps_box(ui: &mut Ui, doc: &Document) -> bool {
+    let mut on = !doc.keeps_overlaps();
+    crate::theme::checkbox(ui, &mut on, "Merge overlaps")
+        .on_hover_text("For the whole document, on screen and in exports. On: a see-through path stays even where its style changes. Off: the overlap is darker, and a diamond on the canvas marks it while Stroke width is on")
+        .changed()
 }
 
 /// Would a path-wide edit of `ids` reach curves that aren't selected?
@@ -282,6 +306,8 @@ impl AppState {
         let machine = on_machine_layer(doc, &ids);
         let reaches = path_reaches_more(doc, &ids);
         let split = path_split(doc, &ids);
+        let overlaps = split && path_overlaps(doc, &ids);
+        let keeps = doc.keeps_overlaps();
         let key = egui::Id::new(PENDING);
         // A held edit only belongs to the selection it was made on.
         let mut pending: StylePatch = ui
@@ -310,7 +336,7 @@ impl AppState {
         merge(&mut pending, &edit);
         // #619: cap, join, alignment and dashes reach the connected path, so
         // it stays one stroke; This curve keeps them on the selection.
-        let mut one_style = false;
+        let (mut one_style, mut merge_click) = (false, false);
         if reaches {
             let alone = &mut self.view.path_alone;
             ui.horizontal(|ui| {
@@ -339,12 +365,19 @@ impl AppState {
         }
         if split {
             ui.horizontal_wrapped(|ui| {
-                ui.weak("This path mixes caps, joins or dashes, so it darkens where they meet.");
+                ui.weak(match (overlaps, keeps) {
+                    (false, _) => "This path has more than one stroke style.",
+                    (true, false) => "This path has more than one stroke style. The overlaps where they meet are merged.",
+                    (true, true) => "This path has more than one stroke style, so it darkens where they meet.",
+                });
                 one_style = ui
                     .small_button("Use one style for this path")
-                    .on_hover_text("Give the whole path this curve's cap, join, align and dashes")
+                    .on_hover_text("Give the whole path this curve's width and line style. Colour, opacity and Show outline stay as they are")
                     .clicked();
             });
+            if overlaps {
+                merge_click = merge_overlaps_box(ui, doc);
+            }
         }
         if machine {
             ui.weak("Cut, Score, Engrave and Drag-knife layers export in the machine profile's colour and hairline.");
@@ -372,6 +405,9 @@ impl AppState {
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if show {
             self.set_stroke_preview(true);
+        }
+        if merge_click {
+            self.apply_reporting(&Command::SetKeepOverlaps { on: !keeps });
         }
         if one_style {
             self.one_style_for_path(&ids);
@@ -518,17 +554,21 @@ impl AppState {
     }
 
     /// **Use one style for this path** (#619): every curve of the selected
-    /// curves' paths takes the first one's cap, join, alignment and dashes,
-    /// so the path is one stroke again. One undo step.
+    /// curves' paths takes the first one's width, pen and line style, so the
+    /// path is one stroke again. Its **This curve** profile then runs along
+    /// the whole path. Colour, opacity and Show outline stay. One undo step.
     pub(crate) fn one_style_for_path(&mut self, ids: &[EntityId]) {
         let doc = self.doc.sketcher.document();
-        let Some(line) = ids
+        let Some(mut style) = ids
             .first()
             .and_then(|id| doc.entity(*id))
-            .map(|e| doc.drawn_style(e).line)
+            .map(|e| e.style.clone())
         else {
             return;
         };
+        if let Some(p) = &mut style.line.profile {
+            p.alone = false;
+        }
         let mut entities: Vec<EntityId> = Vec::new();
         for id in ids {
             for m in doc.path_of(*id) {
@@ -543,11 +583,11 @@ impl AppState {
         self.apply_reporting(&Command::SetStyle {
             entities,
             patch: StylePatch {
-                cap: Some(line.cap),
-                join: Some(line.join),
-                align: Some(line.align),
-                dash: Some(line.dash),
-                ..StylePatch::default()
+                stroke: None,
+                fill: None,
+                opacity: None,
+                stroke_on: None,
+                ..StylePatch::all(style)
             },
         });
     }
@@ -2077,6 +2117,129 @@ mod tests {
         }
         c.undo();
         assert_eq!(cap_of(&c, sides[2]), Cap::Butt, "one undo step");
+    }
+
+    /// #619: a width or a This curve profile splits a path too. One style
+    /// takes them along, and leaves colour, opacity and Show outline.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn one_style_takes_the_width_and_a_profile_along() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        let one = c.document().strokes().len();
+        assert!(!path_split(c.document(), &sides));
+        let set = |c: &mut AppState, ids: Vec<EntityId>, patch| {
+            assert!(c.apply_reporting(&Command::SetStyle {
+                entities: ids,
+                patch
+            }));
+        };
+        let mut profile = locus_stroke::ProfilePreset::TaperEnd.profile(0);
+        profile.alone = true;
+        set(
+            &mut c,
+            vec![sides[0]],
+            StylePatch {
+                width: Some(3.0),
+                profile: Some(Some(profile)),
+                ..StylePatch::default()
+            },
+        );
+        set(
+            &mut c,
+            vec![sides[2]],
+            StylePatch {
+                stroke_on: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        assert!(path_split(c.document(), &[sides[1]]));
+        c.one_style_for_path(&[sides[0]]);
+        assert!(!path_split(c.document(), &[sides[1]]));
+        for id in &sides {
+            let s = &c.document().entity(*id).unwrap().style;
+            assert_eq!(s.width, 3.0);
+            assert!(s.line.varying().is_some_and(|p| !p.alone));
+            assert_eq!(s.stroke_off, *id == sides[2], "Show outline stays");
+        }
+        let show = StylePatch {
+            stroke_on: Some(true),
+            ..StylePatch::default()
+        };
+        set(&mut c, sides.to_vec(), show);
+        assert_eq!(c.document().strokes().len(), one);
+    }
+
+    /// #619: the Inspector says what the overlaps do, and its Merge overlaps
+    /// box changes it for the document, in one undo step. With nothing
+    /// selected the box is in the Document section.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+    fn merge_overlaps_is_in_the_inspector() {
+        use egui::{Event, PointerButton, RawInput, pos2, vec2};
+        let mut c = AppState::default();
+        let faded = Style {
+            opacity: 0.4,
+            ..Style::default()
+        };
+        let sides = rect(&mut c, &faded);
+        c.view.path_alone = true;
+        c.apply_style_patch(&[sides[2]], butt());
+        let mut settings = crate::settings::Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<Event>| {
+            t += 0.05;
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(400.0, 2400.0),
+                )),
+                time: Some(t),
+                events,
+                ..RawInput::default()
+            };
+            let out = ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings));
+            out.platform_output.accesskit_update.unwrap().nodes
+        };
+        for ids in [vec![sides[0]], Vec::new()] {
+            c.select_entities(&ids);
+            for keeps in [false, true] {
+                assert_eq!(c.document().keeps_overlaps(), keeps);
+                let _ = frame(&mut c, Vec::new());
+                let nodes = frame(&mut c, Vec::new());
+                let says = |t: &str| {
+                    nodes.iter().any(|(_, n)| {
+                        n.label().is_some_and(|l| l.contains(t))
+                            || n.value().is_some_and(|l| l.contains(t))
+                    })
+                };
+                assert_eq!(says("it darkens where they meet"), keeps && !ids.is_empty());
+                assert_eq!(says("are merged"), !keeps && !ids.is_empty());
+                let boxes: Vec<_> = nodes
+                    .iter()
+                    .filter(|(_, n)| n.label().is_some_and(|l| l == "Merge overlaps"))
+                    .filter_map(|(_, n)| n.bounds())
+                    .collect();
+                assert_eq!(boxes.len(), 1);
+                let b = boxes[0];
+                let at = pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32);
+                let btn = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = frame(&mut c, vec![Event::PointerMoved(at)]);
+                let _ = frame(&mut c, vec![btn(true)]);
+                let _ = frame(&mut c, vec![btn(false)]);
+                assert_eq!(c.document().keeps_overlaps(), !keeps, "clicked");
+            }
+        }
+        assert_eq!(c.undo_label(), Some("Merge stroke overlaps"));
+        c.undo();
+        assert!(c.document().keeps_overlaps(), "one undo step");
     }
 
     /// #619: the Inspector offers Use one style for this path on a split
