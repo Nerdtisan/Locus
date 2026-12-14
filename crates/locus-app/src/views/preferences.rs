@@ -17,9 +17,13 @@ pub enum Ask {
     ImportLibrary,
     UndoImport,
     /// The library's folder (#571), desktop only.
+    #[cfg(not(target_arch = "wasm32"))]
     ShowLibrary,
+    #[cfg(not(target_arch = "wasm32"))]
     ChangeLibraryFolder,
+    #[cfg(not(target_arch = "wasm32"))]
     OwnLibraryFolder,
+    #[cfg(not(target_arch = "wasm32"))]
     RetryLibrary,
 }
 

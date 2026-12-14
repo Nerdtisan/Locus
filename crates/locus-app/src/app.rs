@@ -1123,8 +1123,6 @@ impl eframe::App for App {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some(ask) => self.library_place(ask),
-            #[cfg(target_arch = "wasm32")]
-            Some(_) => {}
             None => {}
         }
         self.library_windows(ui.ctx());
