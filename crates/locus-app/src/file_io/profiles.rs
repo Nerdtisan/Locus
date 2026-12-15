@@ -373,8 +373,11 @@ impl Manager {
                     self.editor(&mut cols[1], settings, exporters, &mut out);
                 });
             });
-        // Esc closes it too (#517); unsaved edits ask first (#712).
-        if !open || esc {
+        // Esc closes it too (#517); unsaved edits ask first (#712), and Esc
+        // on that question is its Cancel.
+        if esc && self.leaving.is_some() {
+            self.answer(Answer::Cancel, settings, &mut out);
+        } else if !open || esc {
             self.close();
         }
         out
@@ -789,6 +792,53 @@ mod tests {
         assert_eq!(out, vec![Request::Changed(a.clone())]);
         m.close();
         assert!(!m.open, "nothing unsaved, no question");
+    }
+
+    /// #712 with #517: Esc closes the dialog, and with unsaved edits it asks
+    /// first; Esc on the question cancels it, a second Esc closes nothing
+    /// that has edits, and with nothing unsaved Esc just closes.
+    #[test]
+    fn esc_with_unsaved_edits_asks_first() {
+        let ctx = egui::Context::default();
+        let registry = locus_export::Registry::builtin();
+        let mut s = Settings::default();
+        let a = new_profile(&mut s).unwrap();
+        let mut m = Manager::default();
+        m.open(Some(&a));
+        let frame = |m: &mut Manager, s: &mut Settings, esc: bool| {
+            let mut input = egui::RawInput::default();
+            if esc {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run_ui(input, |ui| {
+                m.window(ui.ctx(), s, &registry);
+            });
+        };
+        frame(&mut m, &mut s, false);
+        // An edit that isn't saved.
+        let mut p = profile::find(&a, &s.library.machines).unwrap();
+        p.name = "Changed".into();
+        m.draft = Some(p);
+        frame(&mut m, &mut s, false);
+        assert!(m.unsaved());
+        // Esc: asks, and stays open with the edit.
+        frame(&mut m, &mut s, true);
+        assert!(m.open && m.leaving == Some(Leave::Close) && m.draft.is_some());
+        // Esc on the question is its Cancel.
+        frame(&mut m, &mut s, true);
+        assert!(m.open && m.leaving.is_none() && m.draft.is_some());
+        // Nothing unsaved: Esc closes.
+        m.draft = None;
+        frame(&mut m, &mut s, false);
+        assert!(!m.unsaved());
+        frame(&mut m, &mut s, true);
+        assert!(!m.open);
     }
 
     #[test]
