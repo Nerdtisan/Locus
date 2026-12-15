@@ -213,6 +213,7 @@ impl Manager {
     }
 
     /// Edits not yet saved.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no quit there
     pub(super) fn unsaved(&self) -> bool {
         self.dirty && self.draft.is_some()
     }
