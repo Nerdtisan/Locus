@@ -282,7 +282,10 @@ impl AppState {
             .and_then(|l| doc.image(l))
             .map_or(0.0, |img| img.placement.rotation);
         // Keys first, consumed, so Select's own Esc / Enter don't see them.
-        if over || !self.tools.typed.is_empty() || self.tools.transform.grip.is_some() {
+        if super::dialog::takes_keys(ui.ctx(), over)
+            || !self.tools.typed.is_empty()
+            || self.tools.transform.grip.is_some()
+        {
             let (esc, enter, text, back) = ui.ctx().input_mut(|i| {
                 let text: String = i
                     .events

@@ -167,7 +167,7 @@ impl GpuBlend {
         }
         if target_bytes(size) > caps.max_target {
             return Some(
-                "The canvas needs more graphics memory than GPU blending may use (512 MB, or                  256 MB on built-in graphics), so the Raster preview draws it.",
+                "The canvas needs more graphics memory than GPU blending may use (512 MB, or 256 MB on built-in graphics), so the Raster preview draws it.",
             );
         }
         None

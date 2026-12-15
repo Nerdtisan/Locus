@@ -197,7 +197,7 @@ impl BlendRenderer {
                 "Drawn in software, matching PNG export. May redraw briefly while zooming"
             }
             BlendRenderer::Gpu => {
-                "Drawn by the graphics card, smooth while zooming. Uses at most 512 MB of                  graphics memory (256 MB on built-in graphics); a larger canvas is drawn by                  the Raster preview"
+                "Drawn by the graphics card, smooth while zooming. Uses at most 512 MB of graphics memory (256 MB on built-in graphics); a larger canvas is drawn by the Raster preview"
             }
         }
     }

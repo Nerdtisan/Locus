@@ -483,7 +483,7 @@ impl Mcp {
                 if self.saved.allow_docker {
                     ui.add_space(4.0);
                     ui.label(
-                        "Docker clients are allowed: programs running in Docker containers on this computer                          can also try to connect (through host.docker.internal). They still need the access token.",
+                        "Docker clients are allowed: programs running in Docker containers on this computer can also try to connect (through host.docker.internal). They still need the access token.",
                     );
                 }
                 if self.saved.allow_network {
@@ -543,7 +543,7 @@ impl Mcp {
                             "Allow Docker clients (host.docker.internal)",
                         )
                         .on_hover_text(
-                            "For AI clients running in Docker Desktop on this computer, such as Open WebUI.                              Any program in a container here can then try to connect; it still needs the token.",
+                            "For AI clients running in Docker Desktop on this computer, such as Open WebUI. Any program in a container here can then try to connect; it still needs the token.",
                         );
                         self.network_settings(ui);
                         if ui.button("Turn on…").clicked() {

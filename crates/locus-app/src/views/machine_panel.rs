@@ -279,21 +279,7 @@ pub(crate) fn fit_message(b: Aabb, bed: &Bed, units: Units) -> Option<String> {
 
 /// A length field in the display units; the value is millimetres.
 fn len_drag(ui: &mut Ui, mm: &mut f64, units: Units) -> egui::Response {
-    let k = match units {
-        Units::Mm => 1.0,
-        Units::Inch => 25.4,
-    };
-    let mut v = *mm / k;
-    let r = ui.add(
-        egui::DragValue::new(&mut v)
-            .speed(0.5 / k)
-            .max_decimals(3)
-            .suffix(format!(" {}", units.label())),
-    );
-    if r.changed() {
-        *mm = v * k;
-    }
-    r
+    crate::theme::length(ui, mm, units, f64::MIN..=f64::MAX, 0.5)
 }
 
 /// The width of a path's true-width band here, in points, or `None`: shown
