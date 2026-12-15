@@ -8,6 +8,8 @@ mod app;
 mod chain;
 mod constrain;
 #[cfg(not(target_arch = "wasm32"))]
+mod crash_log;
+#[cfg(not(target_arch = "wasm32"))]
 mod data_dir;
 mod demo;
 mod dialog;
@@ -79,6 +81,8 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     }
+    // #724: where a panic happened, in the data folder.
+    crash_log::install(data_dir::dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
