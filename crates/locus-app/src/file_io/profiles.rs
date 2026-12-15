@@ -219,6 +219,7 @@ impl Manager {
             return out;
         }
         let mut open = true;
+        let mut esc = false;
         crate::dialog::Dialog::new("Machine profiles")
             .front(std::mem::take(&mut self.front))
             .open(&mut open)
@@ -226,6 +227,7 @@ impl Manager {
             .resizable(true)
             .default_size([640.0, 460.0])
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 if let Some(m) = &self.message {
                     ui.colored_label(ui.visuals().warn_fg_color, m);
                 }
@@ -239,7 +241,7 @@ impl Manager {
                     );
                 });
             });
-        if !open {
+        if !open || esc {
             self.open = false;
             self.draft = None;
             self.message = None;

@@ -642,6 +642,7 @@ impl WebPlugins {
             return;
         }
         let mut open = true;
+        let mut esc = false;
         let mut uninstall = None;
         // The same size as the desktop's (#361).
         crate::dialog::Dialog::new("Plugin manager")
@@ -651,6 +652,7 @@ impl WebPlugins {
             .resizable(true)
             .default_size([680.0, 480.0])
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 if self.installed.is_empty() {
                     ui.weak("No plugins installed.");
                 }
@@ -694,7 +696,7 @@ impl WebPlugins {
                 Msg::Removed(r)
             });
         }
-        if !open {
+        if !open || esc {
             self.manage = false;
             self.confirm = None;
         }

@@ -654,6 +654,7 @@ impl Plugins {
             return;
         }
         let mut open = true;
+        let mut esc = false;
         let mut uninstall = None;
         let mut toggle: Option<(String, bool)> = None;
         let mut readme: Option<String> = None;
@@ -664,6 +665,7 @@ impl Plugins {
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 if ui.button("Install plugin…").clicked() {
                     self.pending_install = true;
                 }
@@ -789,7 +791,7 @@ impl Plugins {
             }
             self.changed();
         }
-        if !open {
+        if !open || esc {
             self.manage = false;
             self.confirm = None;
         }
@@ -802,17 +804,19 @@ impl Plugins {
             return;
         };
         let mut open = true;
+        let mut esc = false;
         crate::dialog::Dialog::new(format!("{name}: README"))
             .front(std::mem::take(&mut self.readme_front))
             .open(&mut open)
             .resizable(true)
             .default_size([560.0, 480.0])
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 egui::ScrollArea::vertical()
                     .max_height(480.0)
                     .show(ui, |ui| ui.label(text.as_str()));
             });
-        if !open {
+        if !open || esc {
             self.readme = None;
         }
     }
