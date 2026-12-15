@@ -218,11 +218,17 @@ pub fn reference_command_at(
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(ImportError::TooLarge);
     }
-    let imported = match detect(file_name, bytes).ok_or(ImportError::UnknownFormat)? {
+    let mut imported = match detect(file_name, bytes).ok_or(ImportError::UnknownFormat)? {
         Format::Svg => import_svg(bytes)?,
         Format::Dxf => import_dxf(bytes)?,
     };
     let name = layer_name(file_name);
+    let skipped = locus_doc::reference::refused(&imported.shapes);
+    if skipped > 0 {
+        imported.warn(format!(
+            "Skipped {skipped} shape(s) that can't be drawn, such as a curve that ends where it starts."
+        ));
+    }
     let cmd = locus_doc::reference::import_shapes_command(doc, &name, &imported.shapes)
         .map_err(|e| ImportError::Document(e.to_string()))?;
     Ok((cmd, imported.warnings))

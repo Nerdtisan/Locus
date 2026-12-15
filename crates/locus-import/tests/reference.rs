@@ -214,3 +214,27 @@ fn an_svg_picture_is_a_locked_reference_image_never_exported() {
     s.apply(&cmd).unwrap();
     assert!(s.document().images().is_empty() && !s.document().entities().is_empty());
 }
+
+/// #715: handles on each other or on an end don't refuse the import; a
+/// curve that ends where it starts is skipped, and said so. One undo step.
+#[test]
+fn coincident_handles_import_and_bad_curves_are_skipped() {
+    let svg =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40">
+      <path d="M0 0 C5 5 5 5 10 0"/>
+      <path d="M0 10 C0 10 10 10 10 20"/>
+      <path d="M20 20 C25 30 30 25 20 20"/>
+    </svg>"#;
+    let mut s = Sketcher::new(Document::new());
+    let (cmd, warnings) = reference_command(s.document(), "a.svg", svg).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.starts_with("Skipped 1 shape")),
+        "{warnings:?}"
+    );
+    s.apply(&cmd).unwrap();
+    let doc = s.document();
+    // Two curves, each with its own two handle points and two ends.
+    assert_eq!(doc.entities().len(), 10);
+    s.undo().unwrap();
+    assert!(s.document().entities().is_empty());
+}

@@ -76,13 +76,14 @@ pub fn import_command(doc: &Document, name: &str, paths: &[GenPath]) -> Result<C
 /// allocate in order, one ID each, so the layer gets the next ID and every
 /// point and curve the ones after it. Apply the command to the same document
 /// it was built from. End points shared bit-for-bit become one point, so
-/// imported paths stay connected.
+/// imported paths stay connected; a curve's handles always get their own
+/// (#715). A shape no entity can hold is left out ([`refused`] counts them).
 pub fn import_shapes_command(
     doc: &Document,
     name: &str,
     shapes: &[ImportShape],
 ) -> Result<Command, DocError> {
-    if shapes.is_empty() {
+    if !shapes.iter().any(|s| fit(s) == Fit::Entity) {
         return Err(DocError::Invalid("there is no geometry to import".into()));
     }
     let mut ids = Ids(doc.next_id());
@@ -137,12 +138,13 @@ pub fn shapes_command(
     label: &str,
     groups: &[ShapeGroup],
 ) -> Result<Command, DocError> {
-    if groups.iter().all(|g| g.shapes.is_empty()) {
+    let adds = |g: &&ShapeGroup| g.shapes.iter().any(|s| fit(s) == Fit::Entity);
+    if !groups.iter().any(|g| adds(&g)) {
         return Err(DocError::Invalid("there is no geometry to add".into()));
     }
     let mut ids = Ids(doc.next_id());
     let mut commands = Vec::new();
-    for g in groups.iter().filter(|g| !g.shapes.is_empty()) {
+    for g in groups.iter().filter(adds) {
         let layer = match &g.target {
             ShapeTarget::Layer(l) => {
                 let layer = doc.layer(*l).ok_or(DocError::UnknownLayer(*l))?;
@@ -183,32 +185,77 @@ impl Ids {
     }
 }
 
-/// `AddEntity` commands for `shapes` on `layer`: points first where new,
-/// shared bit-for-bit, then each curve.
+/// What a shape becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Entity,
+    /// A line or curve of no length: nothing to draw.
+    Nothing,
+    /// The document would refuse it, and the whole command with it.
+    Refused,
+}
+
+fn fit(shape: &ImportShape) -> Fit {
+    let same = |p: Vec2, q: Vec2| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits();
+    let ok = Vec2::is_finite;
+    let (finite, distinct) = match *shape {
+        ImportShape::Line { a, b } => {
+            if same(a, b) {
+                return Fit::Nothing;
+            }
+            (ok(a) && ok(b), true)
+        }
+        ImportShape::Arc { center, start, end } => (
+            ok(center) && ok(start) && ok(end),
+            !same(center, start) && !same(center, end) && !same(start, end),
+        ),
+        ImportShape::Circle { center, radius } => (ok(center), radius.is_finite() && radius > 0.0),
+        ImportShape::Cubic { a, c1, c2, b } => {
+            if same(a, b) && same(a, c1) && same(a, c2) {
+                return Fit::Nothing;
+            }
+            (ok(a) && ok(c1) && ok(c2) && ok(b), !same(a, b))
+        }
+    };
+    if finite && distinct {
+        Fit::Entity
+    } else {
+        Fit::Refused
+    }
+}
+
+/// How many of `shapes` are left out of the command because the document
+/// would refuse them, such as a curve that ends where it starts (#715).
+#[must_use]
+pub fn refused(shapes: &[ImportShape]) -> usize {
+    shapes.iter().filter(|s| fit(s) == Fit::Refused).count()
+}
+
+/// `AddEntity` commands for `shapes` on `layer`: points first, then each
+/// curve. End points and centres are shared bit-for-bit; a control handle
+/// is its curve's own, as coincident handles are still two points (#715).
 fn push_shapes(commands: &mut Vec<Command>, ids: &mut Ids, layer: LayerId, shapes: &[ImportShape]) {
     let mut points: HashMap<(u64, u64), EntityId> = HashMap::new();
+    let new_point = |p: Vec2, commands: &mut Vec<Command>, ids: &mut Ids| {
+        commands.push(Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point { pos: p },
+        });
+        EntityId::new(ids.next())
+    };
     let mut point = |p: Vec2, commands: &mut Vec<Command>, ids: &mut Ids| {
         *points
             .entry((p.x.to_bits(), p.y.to_bits()))
-            .or_insert_with(|| {
-                commands.push(Command::AddEntity {
-                    layer,
-                    construction: false,
-                    style: Default::default(),
-                    geom: Geom::Point { pos: p },
-                });
-                EntityId::new(ids.next())
-            })
+            .or_insert_with(|| new_point(p, commands, ids))
     };
-    for shape in shapes {
+    for shape in shapes.iter().filter(|s| fit(s) == Fit::Entity) {
         let geom = match *shape {
-            ImportShape::Line { a, b } => {
-                let (start, end) = (point(a, commands, ids), point(b, commands, ids));
-                if start == end {
-                    continue;
-                }
-                Geom::Line { start, end }
-            }
+            ImportShape::Line { a, b } => Geom::Line {
+                start: point(a, commands, ids),
+                end: point(b, commands, ids),
+            },
             ImportShape::Arc { center, start, end } => Geom::Arc {
                 center: point(center, commands, ids),
                 start: point(start, commands, ids),
@@ -220,8 +267,8 @@ fn push_shapes(commands: &mut Vec<Command>, ids: &mut Ids, layer: LayerId, shape
             },
             ImportShape::Cubic { a, c1, c2, b } => Geom::Bezier {
                 start: point(a, commands, ids),
-                start_ctrl: point(c1, commands, ids),
-                end_ctrl: point(c2, commands, ids),
+                start_ctrl: new_point(c1, commands, ids),
+                end_ctrl: new_point(c2, commands, ids),
                 end: point(b, commands, ids),
             },
         };
@@ -621,6 +668,44 @@ mod tests {
         ed.undo().unwrap();
         assert!(ed.document().entities().is_empty());
         assert!(shapes_command(ed.document(), "x", &[]).is_err());
+    }
+
+    /// #715: coincident handles, or a handle on an end, are still separate
+    /// points; a shape the document would refuse is left out and counted.
+    #[test]
+    fn handles_are_their_own_points_and_bad_shapes_are_left_out() {
+        let v = Vec2::new;
+        let cubic = |a, c1, c2, b| ImportShape::Cubic { a, c1, c2, b };
+        let shapes = [
+            // Handles on each other, then on the ends.
+            cubic(v(0.0, 0.0), v(5.0, 5.0), v(5.0, 5.0), v(10.0, 0.0)),
+            cubic(v(10.0, 0.0), v(10.0, 0.0), v(20.0, 0.0), v(20.0, 0.0)),
+            // Refused: a loop, a flat arc and a non-finite line.
+            cubic(v(1.0, 1.0), v(2.0, 3.0), v(3.0, 2.0), v(1.0, 1.0)),
+            ImportShape::Arc {
+                center: v(0.0, 0.0),
+                start: v(0.0, 0.0),
+                end: v(1.0, 0.0),
+            },
+            ImportShape::Line {
+                a: v(f64::NAN, 0.0),
+                b: v(1.0, 0.0),
+            },
+            // Nothing to draw, not counted.
+            ImportShape::Line {
+                a: v(4.0, 4.0),
+                b: v(4.0, 4.0),
+            },
+        ];
+        assert_eq!(refused(&shapes), 3);
+        let mut ed = Editor::new(Document::new());
+        let cmd = import_shapes_command(ed.document(), "a.svg", &shapes).unwrap();
+        ed.apply(&cmd).unwrap();
+        // Three end points (one shared), four handles and two curves.
+        assert_eq!(ed.document().entities().len(), 9);
+        ed.undo().unwrap();
+        assert!(ed.document().entities().is_empty());
+        assert!(import_shapes_command(ed.document(), "a.svg", &shapes[2..]).is_err());
     }
 
     /// #463 (owner decision): a free X/Y scale stretches a vector reference;

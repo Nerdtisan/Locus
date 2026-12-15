@@ -283,6 +283,17 @@ pub fn import_command(
     locus_doc::reference::import_command(doc, name, &from_paths(paths))
 }
 
+/// How many of an importer's segments [`import_command`] leaves out (#715).
+#[must_use]
+pub fn skipped_by_import(paths: &[Path]) -> usize {
+    let shapes: Vec<_> = from_paths(paths)
+        .iter()
+        .flat_map(|p| &p.segments)
+        .map(|s| s.shape.into())
+        .collect();
+    locus_doc::reference::refused(&shapes)
+}
+
 /// Validated modifier output as a document cache: shared end points become
 /// shared points, so paths stay connected in the document.
 #[must_use]

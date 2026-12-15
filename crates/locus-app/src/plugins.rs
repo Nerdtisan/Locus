@@ -50,7 +50,7 @@ use locus_doc::generated::{GenPath, PluginRef, modifier_input};
 use locus_doc::{EntityId, LayerId};
 use locus_geom::Vec2;
 use locus_plugin_host::archive::MAX_ARCHIVE_BYTES;
-use locus_plugin_host::doc::{from_stored, import_command, resolve, to_paths};
+use locus_plugin_host::doc::{from_stored, import_command, resolve, skipped_by_import, to_paths};
 use locus_plugin_host::export::PluginExporter;
 use locus_plugin_host::registry::{Installed, Registry};
 use locus_plugin_host::runner::RegistryRunner;
@@ -442,11 +442,19 @@ impl Plugins {
         let result = read_limited(&path, MAX_IMPORT_BYTES)
             .and_then(|bytes| self.plugin(id)?.import(&bytes).map_err(|e| e.to_string()))
             .and_then(|paths| {
-                import_command(canvas.document(), &layer, &paths).map_err(|e| e.to_string())
-            })
-            .and_then(|cmd| canvas.apply(&cmd).map_err(|e| e.to_string()));
-        if let Err(e) = result {
-            self.message = Some(format!("Couldn't import the file: {e}"));
+                let cmd =
+                    import_command(canvas.document(), &layer, &paths).map_err(|e| e.to_string())?;
+                canvas.apply(&cmd).map_err(|e| e.to_string())?;
+                Ok(skipped_by_import(&paths))
+            });
+        match result {
+            Ok(0) => {}
+            Ok(n) => {
+                self.message = Some(format!(
+                    "Imported, but skipped {n} shape(s) that can't be drawn"
+                ));
+            }
+            Err(e) => self.message = Some(format!("Couldn't import the file: {e}")),
         }
     }
 
