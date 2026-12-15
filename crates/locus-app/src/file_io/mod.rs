@@ -280,7 +280,9 @@ impl FileIo {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty(canvas)
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && (self.dirty(canvas) || self.profiles.unsaved())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Action::Quit);
@@ -1405,7 +1407,11 @@ impl FileIo {
             if let Some(save_first) = choice
                 && let Some(action) = self.pending.take()
                 // A cancelled or failed save keeps the user where they are.
-                && (!save_first || self.save(canvas, false))
+                // Profile edits only matter to quitting: they outlast the
+                // document (#712).
+                && (!save_first
+                    || (!matches!(action, Action::Quit) || self.profiles.save_edits(settings))
+                        && (!self.dirty(canvas) || self.save(canvas, false)))
             {
                 self.perform(ctx, canvas, action);
             }
@@ -1832,6 +1838,37 @@ mod tests {
         })
         .unwrap();
         ed.into_document()
+    }
+
+    /// #712: closing the window with unsaved machine profile edits asks, as
+    /// an unsaved document does, though the document is unchanged.
+    #[test]
+    fn closing_with_unsaved_profile_edits_asks_first() {
+        let ctx = egui::Context::default();
+        let mut files = FileIo::new(&ctx, None);
+        let mut canvas = AppState::default();
+        let mut settings = Settings::default();
+        let mut p = profiles::all(&settings)[0].clone();
+        p.id = "mine".into();
+        settings.library.machines.push(p.clone());
+        let frame =
+            |files: &mut FileIo, canvas: &mut AppState, settings: &mut Settings, close: bool| {
+                let mut input = egui::RawInput::default();
+                if close {
+                    input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .events
+                        .push(egui::ViewportEvent::Close);
+                }
+                ctx.run_ui(input, |ui| files.update(ui.ctx(), canvas, settings))
+            };
+        frame(&mut files, &mut canvas, &mut settings, false);
+        p.name = "Changed".into();
+        files.profiles.edit_for_test(p);
+        frame(&mut files, &mut canvas, &mut settings, true);
+        assert!(matches!(files.pending, Some(Action::Quit)));
     }
 
     #[test]

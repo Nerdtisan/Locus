@@ -212,6 +212,38 @@ impl Manager {
         }
     }
 
+    /// Edits not yet saved.
+    pub(super) fn unsaved(&self) -> bool {
+        self.dirty && self.draft.is_some()
+    }
+
+    /// Store the edits, for the quit prompt. On failure the dialog comes
+    /// up saying why, and the edits stay.
+    pub(super) fn save_edits(&mut self, settings: &mut Settings) -> bool {
+        let Some(p) = &self.draft else { return true };
+        match store(p, settings) {
+            Ok(()) => {
+                self.dirty = false;
+                self.draft = None;
+                true
+            }
+            Err(e) => {
+                self.message = Some(e);
+                self.open = true;
+                self.front = true;
+                false
+            }
+        }
+    }
+
+    /// An unsaved edit of the saved profile `p`.
+    #[cfg(test)]
+    pub(super) fn edit_for_test(&mut self, p: MachineProfile) {
+        self.open(Some(&p.id));
+        self.draft = Some(p);
+        self.dirty = true;
+    }
+
     /// Show `id`, asking first if that would drop unsaved edits.
     fn select(&mut self, id: String) {
         if self.dirty && self.selected.as_deref() != Some(id.as_str()) {
