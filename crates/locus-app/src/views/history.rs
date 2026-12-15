@@ -217,7 +217,7 @@ fn timeline(ui: &mut Ui, app: &mut AppState) {
                         ("Move later", pos + 1, pos + 1 < count),
                     ] {
                         if ui
-                            .add_enabled(ok, egui::Button::new(label))
+                            .add_enabled(ok, egui::Button::new(label)).on_disabled_hover_text("It is already at that end of the timeline")
                             .on_hover_text("Change its place in the timeline; refused if it would come before a feature it uses")
                             .clicked()
                         {

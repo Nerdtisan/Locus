@@ -285,6 +285,11 @@ pub(crate) fn keys(ui: &Ui, kind: Confirm, can: bool) -> Option<Answer> {
     })
 }
 
+/// For a window with nothing to confirm: true when Esc asks to close it.
+pub(crate) fn closes(ui: &Ui) -> bool {
+    keys(ui, Confirm::Primary, false) == Some(Answer::Cancel)
+}
+
 /// A dialog's buttons, at the right: `cancel`, then `confirm`, filled with
 /// the accent when it is the safe primary action. `ok` is `Err(why)` while it
 /// can't run yet, shown on hover. Reads [`keys`] too.
@@ -518,5 +523,62 @@ mod tests {
             let r = Dialog::new("Closed").open(&mut open).show(ui.ctx(), |_| 1);
             assert_eq!(r, None);
         });
+    }
+
+    /// #517: every window reads Enter and Esc through the shared helpers, so
+    /// a new one can't drift. An `egui::Window` is only this module's and a
+    /// pane's on the web.
+    #[test]
+    fn every_window_uses_the_shared_keys() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        // Spelt in two halves, so this test doesn't find itself.
+        let window = concat!("Dialog", "::new(");
+        let raw = concat!("egui::Window", "::new(");
+        let used = ["footer(", "keys(", "closes("];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let (mut bad, mut seen) = (Vec::new(), 0);
+        for f in files {
+            let name = f.strip_prefix(&src).unwrap_or(&f).display().to_string();
+            let name = name.replace('\\', "/");
+            if name == "dialog.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            if name != "app.rs" && text.contains(raw) {
+                bad.push(format!("{name}: use dialog::Dialog, not egui::Window"));
+            }
+            for (i, _) in text.match_indices(window) {
+                // The system's file and message boxes aren't ours.
+                let before = &text[..i];
+                if before.ends_with("File") || before.ends_with("Message") {
+                    continue;
+                }
+                seen += 1;
+                // As far as the next function or window.
+                let rest = &text[i + window.len()..];
+                let end = ["\n    fn ", "\n    pub", "\nfn ", "\npub", window]
+                    .iter()
+                    .filter_map(|next| rest.find(next))
+                    .min()
+                    .unwrap_or(rest.len());
+                if !used.iter().any(|u| rest[..end].contains(u)) {
+                    let line = before.lines().count();
+                    bad.push(format!("{name}:{line}: no footer, keys or closes"));
+                }
+            }
+        }
+        assert!(seen > 20, "the scan found only {seen} windows");
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

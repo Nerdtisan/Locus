@@ -15,8 +15,6 @@ use egui::{Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, ve
 /// The mockup's dialog width (`.dlg{width:268px}`); Text is 320.
 pub(crate) const WIDTH: f32 = 268.0;
 pub(crate) const WIDE: f32 = 320.0;
-/// The label column of a dialog row (`.row .lb{flex:0 0 92px}`).
-const LABEL_W: f32 = 92.0;
 
 /// The accent and the ink drawn on it (`--accent`, `--accent-ink`).
 pub(crate) fn accent(ui: &Ui) -> (Color32, Color32) {
@@ -101,21 +99,8 @@ pub(crate) fn command_dialog<R>(
     area.inner
 }
 
-/// One dialog row: a muted label in the label column, then `add`.
-pub(crate) fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(LABEL_W, ui.spacing().interact_size.y),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_width(LABEL_W);
-                ui.weak(label);
-            },
-        );
-        add(ui)
-    })
-    .inner
-}
+/// One dialog row: the app's form row (#517).
+pub(crate) use crate::theme::form_row as row;
 
 /// A selection box (`.selbox`): filled in the accent colour with a ✕ while
 /// something is picked, dashed and muted while waiting for a pick. `active`

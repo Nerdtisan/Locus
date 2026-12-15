@@ -1092,6 +1092,7 @@ impl TabViewer for Viewer<'_> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        crate::theme::set_units(ui.ctx(), self.settings.units);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ui.ctx().clone();

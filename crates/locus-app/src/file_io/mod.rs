@@ -738,10 +738,10 @@ impl FileIo {
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(text);
-                ui.horizontal(|ui| {
-                    import = ui.button("Import downsampled").clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
+                let kind = crate::dialog::Confirm::Primary;
+                let a = crate::dialog::footer(ui, "Import downsampled", "Cancel", kind, Ok(()));
+                import = a == Some(crate::dialog::Answer::Confirm);
+                cancel = a == Some(crate::dialog::Answer::Cancel);
             });
         if import && let Some(img) = self.large_image.take() {
             self.add_reference(canvas, &img.name, &img.bytes);
@@ -1427,7 +1427,8 @@ impl FileIo {
                 .show(ctx, |ui| {
                     ui.label(msg);
                     ui.weak("Autosave is stored in this browser only.");
-                    if ui.button("OK").clicked() {
+                    let kind = crate::dialog::Confirm::Primary;
+                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.notice = None;
                     }
                 });
@@ -1440,7 +1441,8 @@ impl FileIo {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(msg);
-                    if ui.button("OK").clicked() {
+                    let kind = crate::dialog::Confirm::Primary;
+                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.reference_notice = None;
                     }
                 });
@@ -1452,7 +1454,8 @@ impl FileIo {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(msg);
-                    if ui.button("OK").clicked() {
+                    let kind = crate::dialog::Confirm::Primary;
+                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.error = None;
                     }
                 });

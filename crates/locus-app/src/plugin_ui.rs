@@ -115,20 +115,26 @@ pub fn show_panel(
             if let Some(e) = &panel.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
-            ui.horizontal(|ui| match running {
+            match running {
                 Some(t) => {
-                    ui.spinner();
-                    ui.label(format!("Running… {:.1} s", t.as_secs_f32()));
-                    stop = ui
-                        .button("Cancel")
-                        .on_hover_text("Stop the plugin. Nothing is changed.")
-                        .clicked();
+                    let esc = crate::dialog::closes(ui);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Running… {:.1} s", t.as_secs_f32()));
+                        stop = esc
+                            || ui
+                                .button("Cancel")
+                                .on_hover_text("Stop the plugin. Nothing is changed.")
+                                .clicked();
+                    });
                 }
                 None => {
-                    apply = ui.button(verb).clicked();
-                    close = ui.button("Close").clicked();
+                    let kind = crate::dialog::Confirm::Primary;
+                    let a = crate::dialog::footer(ui, verb, "Close", kind, Ok(()));
+                    apply = a == Some(crate::dialog::Answer::Confirm);
+                    close = a == Some(crate::dialog::Answer::Cancel);
                 }
-            });
+            }
         });
     if stop {
         PanelAction::Stop

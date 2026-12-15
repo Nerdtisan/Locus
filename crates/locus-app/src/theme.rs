@@ -267,6 +267,83 @@ impl Widget for Checkbox<'_> {
     }
 }
 
+/// The label column of a form row (`.row .lb{flex:0 0 92px}`).
+const LABEL_W: f32 = 92.0;
+
+/// One row of a form: a muted label in the label column, then `add`. It
+/// wraps, and where the field would have less room than the label column
+/// the label goes above it, so a narrow pane never cuts it off (#517).
+pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // What shows of the pane: a wider row above may have stretched it.
+    let width = (ui.clip_rect().right() - ui.cursor().left()).min(ui.available_width());
+    let shown = ui.scope(|ui| {
+        ui.set_max_width(width.max(60.0));
+        if width < 2.0 * LABEL_W {
+            ui.weak(label);
+            return ui.horizontal_wrapped(add).inner;
+        }
+        let row = ui.horizontal_wrapped(|ui| {
+            let size = vec2(LABEL_W, ui.spacing().interact_size.y);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_width(LABEL_W);
+                ui.weak(label);
+            });
+            add(ui)
+        });
+        row.inner
+    });
+    shown.inner
+}
+
+/// Sets the display unit every length field shows (#517). The app does this
+/// each frame, for every window.
+pub fn set_units(ctx: &egui::Context, units: Units) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("locus-units"), units));
+}
+
+/// The display unit; mm until the app says otherwise.
+pub fn units(ui: &Ui) -> Units {
+    ui.data(|d| d.get_temp(egui::Id::new("locus-units")))
+        .unwrap_or_default()
+}
+
+/// A number field whose value is a length in millimetres.
+pub trait LengthField: Sized {
+    /// Shows and reads it in `units`. The value, range and speed stay in
+    /// millimetres.
+    #[must_use]
+    fn length(self, units: Units) -> Self;
+
+    /// [`LengthField::length`] when `suffix` says it is a length, else that
+    /// suffix: for helpers told each field's unit as text.
+    #[must_use]
+    fn unit(self, suffix: &str, units: Units) -> Self;
+}
+
+impl LengthField for egui::DragValue<'_> {
+    fn length(self, units: Units) -> Self {
+        let field = self.suffix(format!(" {}", units.label()));
+        if units == Units::Mm {
+            return field;
+        }
+        field
+            .custom_formatter(|mm, decimals| {
+                let most = *decimals.end() + 1;
+                egui::emath::format_with_decimals_in_range(mm / 25.4, *decimals.start()..=most)
+            })
+            .custom_parser(|text| text.trim().parse::<f64>().ok().map(|v| v * 25.4))
+    }
+
+    fn unit(self, suffix: &str, units: Units) -> Self {
+        if suffix == " mm" {
+            self.length(units)
+        } else {
+            self.suffix(suffix)
+        }
+    }
+}
+
 /// A length held in millimetres, dragged and typed in the display unit
 /// (#517). `range` and `speed` are in millimetres.
 pub fn length(
@@ -276,22 +353,13 @@ pub fn length(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) -> Response {
-    let (k, decimals) = match units {
-        Units::Mm => (1.0, 3),
-        Units::Inch => (25.4, 4),
-    };
-    let mut v = *mm / k;
-    let r = ui.add(
-        egui::DragValue::new(&mut v)
-            .range(range.start() / k..=range.end() / k)
-            .speed(speed / k)
-            .max_decimals(decimals)
-            .suffix(format!(" {}", units.label())),
-    );
-    if r.changed() {
-        *mm = v * k;
-    }
-    r
+    ui.add(
+        egui::DragValue::new(mm)
+            .range(range)
+            .speed(speed)
+            .max_decimals(3)
+            .length(units),
+    )
 }
 
 /// A number field's edit: the value while it is dragged, then the value to
@@ -720,5 +788,26 @@ mod tests {
         assert!(frame(&mut text, false, vec![]).1);
         frame(&mut text, false, vec![egui::Event::Text("a/2".to_owned())]);
         assert_eq!(text, "a/2");
+    }
+
+    /// #517: a length field reads and shows inches, and stays mm inside.
+    #[test]
+    fn a_length_field_shows_the_display_unit() {
+        let ctx = egui::Context::default();
+        let shown = |units| {
+            set_units(&ctx, units);
+            let mut mm = 25.4;
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let units = super::units(ui);
+                ui.add(egui::DragValue::new(&mut mm).length(units));
+            });
+            let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().concat()
+        };
+        assert_eq!(shown(Units::Mm), "25.4 mm");
+        assert_eq!(shown(Units::Inch), "1 in");
     }
 }
