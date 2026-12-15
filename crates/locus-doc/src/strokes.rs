@@ -111,7 +111,7 @@ struct Curve {
 
 /// A curve's ends in its own direction; the inner `None` is closed on
 /// itself. The outer `None` isn't a curve that strokes.
-fn ends(doc: &Document, id: EntityId, e: &Entity) -> Option<Option<(Vec2, Vec2)>> {
+pub(crate) fn ends(doc: &Document, id: EntityId, e: &Entity) -> Option<Option<(Vec2, Vec2)>> {
     if e.construction {
         return None;
     }

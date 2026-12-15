@@ -30,6 +30,14 @@ pub struct RegionCache {
     cut: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
 }
 
+impl RegionCache {
+    /// The curves the regions were last built from, so nothing need fit a
+    /// Bézier's arcs again.
+    pub(crate) fn curves(&self) -> impl Iterator<Item = Curve> + '_ {
+        self.layers.values().flat_map(|(c, _)| c.iter().copied())
+    }
+}
+
 /// The curves regions are built from: lines, circles, arcs and Béziers (as arcs) that are not
 /// construction geometry and sit on a visible layer (hiding a layer hides
 /// its regions too).

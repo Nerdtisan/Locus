@@ -4,7 +4,8 @@
 //! Regions (the faces `locus-region` finds after each solve) are shaded on
 //! hover and selected by clicking inside them, holes respected, alongside
 //! entity selection. Booleans are made with a Fusion-style "combine": the
-//! selected regions become the targets, the user clicks tool regions, sees
+//! selected regions' whole shapes (#706) become the targets, the user clicks
+//! the shapes to use on them, sees
 //! the result previewed, and applies it as one `AddBoolean` command. Recipe
 //! results are drawn filled and outlined in their own colour, and the Regions
 //! panel lists recipes to edit or delete.
@@ -13,9 +14,11 @@ use crate::hit::Mods;
 use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
+use locus_doc::shapes::Shapes;
 use locus_doc::{Boolean, BooleanId, Command, EntityId};
 use locus_geom::Vec2;
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -49,6 +52,9 @@ pub(crate) struct Combine {
     pub tools: BTreeSet<RegionKey>,
     /// The recipe being edited, if this combine edits one.
     pub editing: Option<BooleanId>,
+    /// The regions selected when it was started, which `targets` grew from
+    /// (#706). Empty once the sides are what the user made them otherwise.
+    pub from: BTreeSet<RegionKey>,
 }
 
 /// Region selection and boolean tool state. UI only, never in the document.
@@ -59,6 +65,12 @@ pub(crate) struct RegionUi {
     pub combine: Option<Combine>,
     /// The recipe highlighted from the panel.
     pub focus: Option<BooleanId>,
+    /// Boolean picks take single regions, not whole shapes (#706).
+    pub single: bool,
+    /// The document's shapes, and the booleans that cut nothing away, each
+    /// for the scene it was worked out on.
+    shapes: RefCell<Option<(u64, Arc<Shapes>)>>,
+    idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
 }
 
 impl RegionUi {
@@ -109,6 +121,9 @@ fn empty_reason(op: BoolOp) -> &'static str {
         BoolOp::Intersect => "Nothing left: the two sides don't overlap.",
     }
 }
+
+/// Why a subtract changes nothing (#706).
+const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
 
 /// What to click next while setting a boolean up (#602).
 fn pick_prompt(op: BoolOp, picked: usize) -> &'static str {
@@ -453,23 +468,112 @@ impl AppState {
         }
     }
 
-    /// A click on the canvas in combine mode: toggle a tool region.
-    pub(crate) fn combine_click(&mut self, hit: Option<RegionKey>) {
-        if let (Some(c), Some(k)) = (&mut self.selection.regions.combine, hit)
-            && !c.tools.remove(&k)
+    /// The document's whole shapes (#706), kept until it changes.
+    fn shapes(&self) -> Arc<Shapes> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.shapes.borrow_mut();
+        match &*kept {
+            // Regions wait for a drag to end, and so does this.
+            Some((s, shapes)) if *s == stamp || self.tools.dragging => shapes.clone(),
+            _ => {
+                let shapes = Arc::new(self.doc.sketcher.shapes());
+                *kept = Some((stamp, shapes.clone()));
+                shapes
+            }
+        }
+    }
+
+    /// Whether `op`'s picks take whole shapes (#706), not single regions.
+    fn picks_shapes(&self, op: BoolOp) -> bool {
+        match op {
+            BoolOp::Subtract | BoolOp::Union | BoolOp::Intersect => !self.selection.regions.single,
+        }
+    }
+
+    /// The regions a click on `k` takes while a boolean is set up (#706):
+    /// its whole shape, or only `k`.
+    pub(crate) fn combine_pick(&self, k: &RegionKey) -> BTreeSet<RegionKey> {
+        match &self.selection.regions.combine {
+            Some(c) if self.picks_shapes(c.op) => {
+                let taken = c.targets.iter().cloned().collect();
+                self.shapes().pick(k, &taken)
+            }
+            _ => BTreeSet::from([k.clone()]),
+        }
+    }
+
+    /// What `op` is done to, from the regions selected: their whole shapes,
+    /// or only them.
+    fn combine_targets(&self, op: BoolOp, from: &BTreeSet<RegionKey>) -> Vec<RegionKey> {
+        if self.picks_shapes(op) {
+            self.shapes().grow(from).into_iter().collect()
+        } else {
+            from.iter().cloned().collect()
+        }
+    }
+
+    /// Whole shapes or single regions for boolean picks (#706). What is kept
+    /// follows, while it is still what was selected; clicks made stay.
+    pub(crate) fn set_single_areas(&mut self, single: bool) {
+        self.selection.regions.single = single;
+        if let Some(c) = &self.selection.regions.combine
+            && !c.from.is_empty()
         {
-            c.tools.insert(k);
+            let targets = self.combine_targets(c.op, &c.from);
+            if let Some(c) = &mut self.selection.regions.combine {
+                c.targets = targets;
+            }
+        }
+    }
+
+    /// The stored booleans that cut nothing away (#706).
+    fn idle_booleans(&self) -> Arc<BTreeSet<BooleanId>> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.idle.borrow_mut();
+        match &*kept {
+            Some((s, ids)) if *s == stamp || self.tools.dragging => ids.clone(),
+            _ => {
+                let s = &self.doc.sketcher;
+                let ids: BTreeSet<BooleanId> = s
+                    .document()
+                    .booleans()
+                    .iter()
+                    .filter(|(_, b)| b.cuts_nothing(self.regions(), s.cut_out()))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let ids = Arc::new(ids);
+                *kept = Some((stamp, ids.clone()));
+                ids
+            }
+        }
+    }
+
+    /// A click on the canvas in combine mode: add what is there to the
+    /// tools, or drop it if all of it is picked.
+    pub(crate) fn combine_click(&mut self, hit: Option<RegionKey>) {
+        let Some(k) = hit else { return };
+        let pick = self.combine_pick(&k);
+        let shapes = self.shapes();
+        if let Some(c) = &mut self.selection.regions.combine {
+            if !pick.is_subset(&c.tools) {
+                c.tools.extend(pick);
+            } else if self.selection.regions.single {
+                c.tools.remove(&k);
+            } else {
+                c.tools = shapes.unpick(&c.tools, &pick);
+            }
         }
     }
 
     /// Start a boolean from the selected regions. A union with no further
     /// picks applies straight away; subtract and intersect wait for tools.
     pub(crate) fn start_combine(&mut self, op: BoolOp) {
-        let targets: Vec<RegionKey> = self.selection.regions.selected.iter().cloned().collect();
-        if targets.is_empty() {
+        let from = self.selection.regions.selected.clone();
+        if from.is_empty() {
             self.doc.notice = Some("Select one or more regions first".to_owned());
             return;
         }
+        let targets = self.combine_targets(op, &from);
         if op == BoolOp::Union {
             self.apply_boolean(
                 None,
@@ -487,6 +591,7 @@ impl AppState {
             targets,
             tools: BTreeSet::new(),
             editing: None,
+            from,
         });
         self.selection.regions.selected.clear();
     }
@@ -510,6 +615,7 @@ impl AppState {
                 targets,
                 tools,
                 editing: Some(id),
+                from: BTreeSet::new(),
             });
         }
     }
@@ -539,6 +645,7 @@ impl AppState {
         {
             let tools: BTreeSet<RegionKey> = c.targets.iter().cloned().collect();
             c.targets = std::mem::replace(&mut c.tools, tools).into_iter().collect();
+            c.from.clear();
         }
     }
 
@@ -579,6 +686,14 @@ impl AppState {
             Ok(a) if is_empty(&a) => Some(empty_reason(b.op).to_owned()),
             Ok(_) => None,
         }
+    }
+
+    /// Whether the subtract being set up would cut nothing away (#706). It
+    /// can still be applied: the shapes may be moved together later.
+    pub(crate) fn combine_cuts_nothing(&self) -> bool {
+        self.combine_recipe().is_some_and(|(_, b)| {
+            b.validate().is_ok() && b.cuts_nothing(self.regions(), self.doc.sketcher.cut_out())
+        })
     }
 
     pub(crate) fn finish_combine(&mut self) {
@@ -1046,7 +1161,10 @@ impl AppState {
         if let Some(k) = &self.selection.regions.hover
             && !(self.selection.regions.selected.contains(k) && self.fill_shown(k))
         {
-            shade(k, with_alpha(t.hover, 50));
+            // All a click would take (#706).
+            for k in &self.combine_pick(k) {
+                shade(k, with_alpha(t.hover, 50));
+            }
         }
     }
 
@@ -1056,8 +1174,23 @@ impl AppState {
         let n = self.regions().len();
         let selected = self.selection.regions.selected.len();
         ui.label(format!("{n} regions · {selected} selected"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Booleans pick:");
+            let now = self.selection.regions.single;
+            let options = [(false, "Whole shapes"), (true, "Single areas")];
+            if let Some(single) = crate::theme::segmented(ui, now, &options) {
+                self.set_single_areas(single);
+            }
+        })
+        .response
+        .on_hover_text(
+            "Whole shapes: a click takes the whole outline you drew, overlaps included. \
+             Single areas: a click takes only the area between the lines around it.",
+        );
         if let Some(c) = &self.selection.regions.combine {
-            let (op, picked) = (c.op, c.tools.len());
+            let shapes = self.shapes();
+            let (op, picked) = (c.op, shapes.count(&c.tools));
+            let kept = shapes.count(&c.targets.iter().cloned().collect());
             let verb = if c.editing.is_some() {
                 "Editing"
             } else {
@@ -1066,7 +1199,7 @@ impl AppState {
             ui.separator();
             ui.strong(format!("{verb} {}", op_name(op)));
             let (keep, cut) = sides(op);
-            ui.label(format!("{keep} (blue): {}", c.targets.len()));
+            ui.label(format!("{keep} (blue): {kept}"));
             ui.label(format!("{cut} (red): {picked}"));
             ui.strong(pick_prompt(op, picked));
             let blocker = self.combine_blocker();
@@ -1076,6 +1209,8 @@ impl AppState {
                 .filter(|_| picked > 0 || op == BoolOp::Union)
             {
                 ui.colored_label(ui.visuals().warn_fg_color, why);
+            } else if self.combine_cuts_nothing() {
+                ui.colored_label(ui.visuals().warn_fg_color, CUTS_NOTHING);
             }
             if op == BoolOp::Subtract
                 && ui
@@ -1120,6 +1255,8 @@ impl AppState {
         ui.strong("Booleans");
         // Each row: its result, and Keep sources, when it is a shape (#602).
         type Row = (BooleanId, String, Option<String>, bool, Option<bool>);
+        let idle = self.idle_booleans();
+        let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
         let rows: Vec<Row> = self
             .doc
             .sketcher
@@ -1132,9 +1269,9 @@ impl AppState {
                     "{} · {} {}, {} {}",
                     op_name(b.op),
                     keep.to_lowercase(),
-                    b.targets.len(),
+                    count(&b.targets),
                     cut.to_lowercase(),
-                    b.tools.len()
+                    count(&b.tools)
                 );
                 let (err, swap) = match self.doc.sketcher.boolean_results().get(id) {
                     Some(Err(e)) => (Some(e.to_string()), false),
@@ -1204,6 +1341,9 @@ impl AppState {
                     }
                 }
             });
+            if idle.contains(&id) {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("  ⚠ {CUTS_NOTHING}"));
+            }
             if let Some(e) = err {
                 let e = if shape.is_some() {
                     format!("{e}: its sources are shown and exported as they are")
@@ -1952,6 +2092,8 @@ mod tests {
         c.set_tool(Tool::Select);
         let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
         let b = c.region_at(Vec2::new(30.0, 20.0)).unwrap();
+        // Only the overlap, so some lines are still the second rectangle's.
+        c.set_single_areas(true);
         c.selection.regions.selected.insert(a);
         c.start_combine(BoolOp::Subtract);
         c.combine_click(Some(b));
@@ -2124,7 +2266,6 @@ mod tests {
             },
         );
         c.start_combine(BoolOp::Subtract);
-        c.combine_click(Some(at(&c, 30.0, 20.0)));
         c.combine_click(Some(at(&c, 50.0, 40.0)));
         c.finish_combine();
         let (id, b) = c
@@ -2188,5 +2329,228 @@ mod tests {
         assert!(c.document().boolean(id).unwrap().result.is_some());
         assert_eq!(c.undo_label(), Some("Make the result a shape"));
         assert_eq!(c.doc.scene.results.len(), 1);
+    }
+
+    /// The owner's A13 rectangles: 40 × 30 at the origin, and 40 × 40 at
+    /// (20, 10), each area red.
+    #[allow(clippy::unwrap_used)]
+    fn two_rectangles() -> AppState {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        assert_eq!(c.regions().len(), 3);
+        c
+    }
+
+    /// The text the Regions panel shows.
+    fn panel_text(c: &mut AppState) -> String {
+        let ctx = egui::Context::default();
+        let mut texts = String::new();
+        for _ in 0..2 {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+        }
+        texts
+    }
+
+    /// #706: booleans take whole shapes, for all three operations, wherever
+    /// in a shape the clicks are: the right area, no source lines left over,
+    /// one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn booleans_take_whole_shapes() {
+        let (first, overlap, second) = ((5.0, 5.0), (30.0, 20.0), (50.0, 40.0));
+        for (op, want) in [
+            (BoolOp::Subtract, 800.0),
+            (BoolOp::Union, 2400.0),
+            (BoolOp::Intersect, 400.0),
+        ] {
+            for click in [second, overlap] {
+                let mut c = two_rectangles();
+                let at = |c: &AppState, p: (f64, f64)| c.region_at(Vec2::new(p.0, p.1)).unwrap();
+                let (a, b) = (at(&c, first), at(&c, click));
+                c.selection.regions.selected.insert(a);
+                if op == BoolOp::Union {
+                    c.selection.regions.selected.insert(at(&c, second));
+                    c.start_combine(op);
+                } else {
+                    c.start_combine(op);
+                    // What the pointer shades is what a click takes.
+                    let shaded = c.combine_pick(&b);
+                    assert_eq!(shaded.len(), 2);
+                    c.combine_click(Some(b));
+                    assert_eq!(c.selection.regions.combine.as_ref().unwrap().tools, shaded);
+                    let text = panel_text(&mut c);
+                    assert!(
+                        text.contains("(blue): 1") && text.contains("(red): 1"),
+                        "{text}"
+                    );
+                    assert!(!text.contains(CUTS_NOTHING));
+                    c.finish_combine();
+                }
+                let results = c.doc.sketcher.boolean_results();
+                let area = results.values().next().unwrap().as_ref().unwrap().area();
+                assert!((area - want).abs() < 1e-6, "{op:?}: {area}");
+                assert_eq!(c.doc.scene.replaced.curves.len(), 8, "{op:?}: lines left");
+                assert_eq!(c.regions().len(), 4);
+                c.undo();
+                assert!(c.document().booleans().is_empty(), "one step");
+            }
+        }
+    }
+
+    /// #706 Single areas: picks are exactly what is clicked, as before, and
+    /// a subtract that takes nothing away says so but can be applied.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn single_areas_and_a_subtract_that_cuts_nothing() {
+        let mut c = two_rectangles();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (a, o, b) = (at(&c, 5.0, 5.0), at(&c, 30.0, 20.0), at(&c, 50.0, 40.0));
+        c.selection.regions.selected.insert(a.clone());
+        c.start_combine(BoolOp::Subtract);
+        let kept = |c: &AppState| {
+            c.selection
+                .regions
+                .combine
+                .as_ref()
+                .unwrap()
+                .targets
+                .clone()
+        };
+        assert_eq!(kept(&c).len(), 2);
+        // What is kept follows the switch, both ways.
+        c.set_single_areas(true);
+        assert_eq!(kept(&c), vec![a.clone()]);
+        c.set_single_areas(false);
+        assert_eq!(kept(&c).len(), 2);
+        c.set_single_areas(true);
+        c.combine_click(Some(o.clone()));
+        c.combine_click(Some(b.clone()));
+        c.combine_click(Some(o.clone()));
+        let (_, recipe) = c.combine_recipe().unwrap();
+        assert_eq!((recipe.targets, recipe.tools), (vec![a], vec![b]));
+        assert!(panel_text(&mut c).contains(CUTS_NOTHING));
+        assert_eq!(c.combine_blocker(), None);
+        c.finish_combine();
+        assert_eq!(c.document().booleans().len(), 1);
+        assert!(panel_text(&mut c).contains(CUTS_NOTHING), "on its row");
+        // Cutting the overlap out of the second does take something.
+        c.undo();
+        c.selection.regions.selected.insert(o.clone());
+        c.set_single_areas(false);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(at(&c, 50.0, 40.0)));
+        c.finish_combine();
+        assert!(!panel_text(&mut c).contains(CUTS_NOTHING));
+    }
+
+    /// #706: a stored boolean, or one a command brings (MCP, plugins), keeps
+    /// the regions it names: loading, showing and editing it without a click
+    /// change nothing in the file.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn stored_booleans_keep_their_regions() {
+        for (op, want) in [
+            (BoolOp::Subtract, 800.0),
+            (BoolOp::Union, 2000.0),
+            (BoolOp::Intersect, 0.0),
+        ] {
+            let mut c = two_rectangles();
+            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+            let boolean = Boolean {
+                op,
+                targets: vec![at(&c, 5.0, 5.0)],
+                tools: vec![at(&c, 50.0, 40.0)],
+                result: None,
+            };
+            c.apply_reporting(&Command::AddBoolean {
+                boolean: boolean.clone(),
+            });
+            let id = *c.document().booleans().keys().next().unwrap();
+            assert_eq!(c.document().boolean(id), Some(&boolean));
+            let file = locus_doc::file::save(c.document()).unwrap();
+            c.load(locus_doc::file::load(&file).unwrap());
+            c.selection.regions.focus = None;
+            let _ = panel_text(&mut c);
+            c.edit_recipe(id);
+            let _ = panel_text(&mut c);
+            if op == BoolOp::Intersect {
+                c.cancel_combine(); // empty, so it can't be applied
+            } else {
+                c.finish_combine();
+            }
+            assert_eq!(locus_doc::file::save(c.document()).unwrap(), file, "{op:?}");
+            let area = c.doc.sketcher.boolean_results()[&id]
+                .as_ref()
+                .unwrap()
+                .area();
+            assert!((area - want).abs() < 1e-6, "{op:?}: {area}");
+        }
+    }
+
+    /// A frame of setting a boolean up on two detailed, overlapping shapes
+    /// (#706).
+    #[test]
+    #[ignore = "a timing"]
+    #[allow(clippy::unwrap_used)]
+    fn setting_up_on_detailed_shapes() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let mut add = |geom| {
+            let cmd = Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            };
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        };
+        for x in [0.0, 25.0] {
+            let p: Vec<EntityId> = (0..400)
+                .map(|k| {
+                    let a = f64::from(k) * std::f64::consts::TAU / 400.0;
+                    let r = 25.0 + 2.0 * (a * 40.0).sin();
+                    let pos = Vec2::new(x + r * a.cos(), r * a.sin());
+                    add(locus_doc::Geom::Point { pos })
+                })
+                .collect();
+            for k in 0..400 {
+                let (start, end) = (p[k], p[(k + 1) % 400]);
+                add(locus_doc::Geom::Line { start, end });
+            }
+        }
+        c.rebuild();
+        let at = |c: &AppState, x: f64| c.region_at(Vec2::new(x, 0.0)).unwrap();
+        let (a, b) = (at(&c, -15.0), at(&c, 40.0));
+        c.selection.regions.selected.insert(a);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(b));
+        let time = |what: &str, f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            println!("{what}: {:.2?}", t.elapsed() / 20);
+        };
+        time("why Apply waits", &|| drop(c.combine_blocker()));
+        time("cuts nothing", &|| assert!(!c.combine_cuts_nothing()));
+        time("hover", &|| drop(c.combine_pick(&at(&c, 12.0))));
     }
 }
