@@ -63,6 +63,7 @@ impl Preferences {
         }
         let mut open = self.open;
         let mut ask = None;
+        let mut esc = false;
         crate::dialog::Dialog::new("Preferences")
             .front(std::mem::take(&mut self.front))
             .open(&mut open)
@@ -71,11 +72,14 @@ impl Preferences {
             .collapsible(false)
             .resizable(true)
             .show(ctx, |ui| {
+                // Changes apply as they are made, so only Esc: it closes.
+                let kind = crate::dialog::Confirm::Primary;
+                esc = crate::dialog::keys(ui, kind, false).is_some();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| ask = contents(ui, settings, library));
             });
-        self.open = open;
+        self.open = open && !esc;
         ask
     }
 }
@@ -140,13 +144,10 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
     section(ui, "Geometry", |ui| {
         row(ui, "Expand tolerance", |ui| {
             use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
-            ui.add(
-                egui::DragValue::new(&mut settings.expand_tol)
-                    .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
-                    .speed(0.001)
-                    .suffix(" mm"),
-            )
-            .on_hover_text("How closely Expand to geometry follows curved strokes")
+            let range = MIN_EXPAND_TOL..=MAX_EXPAND_TOL;
+            let units = settings.units;
+            crate::theme::length(ui, &mut settings.expand_tol, units, range, 0.001)
+                .on_hover_text("How closely Expand to geometry follows curved strokes")
         });
     });
     section(ui, "Layer blending", |ui| {
@@ -329,5 +330,39 @@ mod tests {
         };
         assert_eq!(radio("Raster preview"), Some(false));
         assert_eq!(radio("GPU blending"), Some(true));
+    }
+
+    /// #517: at its smallest the window cuts nothing off.
+    #[test]
+    fn preferences_fit_their_minimum_width() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        let library = LibraryInfo::default();
+        // The minimum width, less the window's margins.
+        let width = 324.0;
+        let mut frame = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 2000.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| {
+                contents(ui, &mut settings, &library);
+            })
+        };
+        let _ = frame();
+        let over: Vec<String> = frame()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.visual_bounding_rect().right() > width => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(over.is_empty(), "{over:?}");
     }
 }

@@ -481,7 +481,7 @@ impl AppState {
             self.tools.pattern.cancel_pick();
             return;
         }
-        if resp.hovered() {
+        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
             let (esc, enter) = ui.ctx().input_mut(|i| {
                 (
                     i.consume_key(Modifiers::NONE, Key::Escape),

@@ -1549,7 +1549,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                     let mut shown = s.stroke_off != Some(true);
                     if crate::theme::checkbox(ui, &mut shown, "Show outline")
                         .on_hover_text(
-                            "Off hides the outline only: the fill inside still shows and                              exports, and the curves still take constraints and snap.                              A hidden outline isn't drawn, cut or plotted.",
+                            "Off hides the outline only: the fill inside still shows and exports, and the curves still take constraints and snap. A hidden outline isn't drawn, cut or plotted.",
                         )
                         .changed()
                     {

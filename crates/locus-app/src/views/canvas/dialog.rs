@@ -18,16 +18,24 @@ pub(crate) const WIDE: f32 = 320.0;
 /// The label column of a dialog row (`.row .lb{flex:0 0 92px}`).
 const LABEL_W: f32 = 92.0;
 
-/// The mockup's accent and the ink drawn on it (`--accent`, `--accent-ink`).
+/// The accent and the ink drawn on it (`--accent`, `--accent-ink`).
 pub(crate) fn accent(ui: &Ui) -> (Color32, Color32) {
-    if ui.visuals().dark_mode {
-        (
-            Color32::from_rgb(76, 147, 236),
-            Color32::from_rgb(13, 20, 32),
-        )
-    } else {
-        (Color32::from_rgb(31, 111, 209), Color32::WHITE)
-    }
+    let t = crate::theme::tokens(ui);
+    (t.accent, t.accent_ink)
+}
+
+/// Where [`command_dialog`] notes that the pointer is over it.
+fn over_id() -> egui::Id {
+    egui::Id::new("command-dialog-over")
+}
+
+/// Does a dialog tool read Enter and Esc this frame? With the pointer on the
+/// canvas, or on the tool's dialog while no field of it has the keyboard
+/// (#517: there they did nothing).
+pub(crate) fn takes_keys(ctx: &egui::Context, on_canvas: bool) -> bool {
+    on_canvas
+        || (ctx.data(|d| d.get_temp::<bool>(over_id())) == Some(true)
+            && ctx.memory(|m| m.focused()).is_none())
 }
 
 /// What a dialog shows in its header.
@@ -61,7 +69,7 @@ pub(crate) fn command_dialog<R>(
     extra: impl FnOnce(&mut Ui),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    egui::Area::new(egui::Id::new("command-dialog"))
+    let area = egui::Area::new(egui::Id::new("command-dialog"))
         .order(egui::Order::Foreground)
         .anchor(
             Align2::RIGHT_TOP,
@@ -87,8 +95,10 @@ pub(crate) fn command_dialog<R>(
                     add(ui)
                 })
                 .inner
-        })
-        .inner
+        });
+    let over = area.response.contains_pointer();
+    ui.ctx().data_mut(|d| d.insert_temp(over_id(), over));
+    area.inner
 }
 
 /// One dialog row: a muted label in the label column, then `add`.
