@@ -114,6 +114,9 @@ fn sides(op: BoolOp) -> (&'static str, &'static str) {
 }
 
 /// Why a boolean came out empty (#592).
+/// Why a union of one thing can't be applied.
+const NEEDS_A_SECOND: &str = "Union needs a second shape: click one to add it.";
+
 fn empty_reason(op: BoolOp) -> &'static str {
     match op {
         BoolOp::Union => "Nothing left: the shapes have no area.",
@@ -565,8 +568,19 @@ impl AppState {
         }
     }
 
-    /// Start a boolean from the selected regions. A union with no further
-    /// picks applies straight away; subtract and intersect wait for tools.
+    /// Whether a union of `keys` would merge nothing: one shape, or one
+    /// region when single regions are picked.
+    fn lone_union(&self, keys: &BTreeSet<RegionKey>) -> bool {
+        if self.picks_shapes(BoolOp::Union) {
+            self.shapes().count(keys) < 2
+        } else {
+            keys.len() < 2
+        }
+    }
+
+    /// Start a boolean from the selected regions. A union of two or more
+    /// applies straight away; a lone one waits for more, as subtract and
+    /// intersect wait for tools.
     pub(crate) fn start_combine(&mut self, op: BoolOp) {
         let from = self.selection.regions.selected.clone();
         if from.is_empty() {
@@ -574,7 +588,7 @@ impl AppState {
             return;
         }
         let targets = self.combine_targets(op, &from);
-        if op == BoolOp::Union {
+        if op == BoolOp::Union && !self.lone_union(&targets.iter().cloned().collect()) {
             self.apply_boolean(
                 None,
                 Boolean {
@@ -665,7 +679,7 @@ impl AppState {
     /// Why the boolean being set up can't be applied yet (#602), if so:
     /// nothing picked, a missing source, or nothing left.
     pub(crate) fn combine_blocker(&self) -> Option<String> {
-        let (_, b) = self.combine_recipe()?;
+        let (editing, b) = self.combine_recipe()?;
         if b.targets.is_empty() {
             let (keep, _) = sides(b.op);
             return Some(format!(
@@ -677,6 +691,14 @@ impl AppState {
                 "{} first.",
                 pick_prompt(b.op, 0).trim_end_matches('.')
             ));
+        }
+        // An edit is only stopped at one region, so a stored union of a
+        // shape's own pieces can still be applied.
+        let picked: BTreeSet<RegionKey> = b.targets.iter().chain(&b.tools).cloned().collect();
+        if b.op == BoolOp::Union
+            && (picked.len() < 2 || editing.is_none() && self.lone_union(&picked))
+        {
+            return Some(NEEDS_A_SECOND.to_owned());
         }
         if let Err(e) = b.validate() {
             return Some(e.to_string());
@@ -1511,6 +1533,28 @@ mod tests {
         c.edit_recipe(id);
         c.cancel_combine();
         assert_eq!(c.document().boolean(id).unwrap().op, BoolOp::Union);
+    }
+
+    /// Union with one shape picked waits for a second instead of making a
+    /// boolean that merges nothing, in both pick modes.
+    #[test]
+    fn a_union_of_one_shape_waits_for_a_second() {
+        for single in [false, true] {
+            let mut c = two_rectangles();
+            c.selection.regions.single = single;
+            let at = |c: &AppState, x, y| c.region_at(Vec2::new(x, y)).unwrap();
+            let (first, second) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+            c.selection.regions.click(Some(&first), Mods::default());
+            c.start_combine(BoolOp::Union);
+            assert!(c.document().booleans().is_empty(), "single {single}");
+            assert_eq!(c.combine_blocker().as_deref(), Some(NEEDS_A_SECOND));
+            c.finish_combine();
+            assert!(c.document().booleans().is_empty(), "single {single}");
+            c.combine_click(Some(second));
+            assert_eq!(c.combine_blocker(), None, "single {single}");
+            c.finish_combine();
+            assert_eq!(c.document().booleans().len(), 1, "single {single}");
+        }
     }
 
     #[test]
