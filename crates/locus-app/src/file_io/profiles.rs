@@ -168,6 +168,23 @@ pub(super) enum Request {
     Changed(String),
 }
 
+/// What the user asked for while edits were unsaved.
+#[derive(Debug, Clone, PartialEq)]
+enum Leave {
+    /// Close the dialog.
+    Close,
+    /// Show this profile instead.
+    Select(String),
+}
+
+/// The answer to "save your changes?".
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    Save,
+    Discard,
+    Cancel,
+}
+
 /// The profile manager dialog's state (design §6.4).
 #[derive(Debug, Default)]
 pub(super) struct Manager {
@@ -177,6 +194,10 @@ pub(super) struct Manager {
     selected: Option<String>,
     /// The edits to the selected user profile, not yet saved.
     draft: Option<MachineProfile>,
+    /// The draft differs from the saved profile.
+    dirty: bool,
+    /// Waiting to be told what to do with unsaved edits.
+    leaving: Option<Leave>,
     /// Waiting for "Delete" to be confirmed.
     confirm_delete: bool,
     message: Option<String>,
@@ -191,10 +212,124 @@ impl Manager {
         }
     }
 
+    /// Edits not yet saved.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // no quit there
+    pub(super) fn unsaved(&self) -> bool {
+        self.dirty && self.draft.is_some()
+    }
+
+    /// Store the edits, for the quit prompt. On failure the dialog comes
+    /// up saying why, and the edits stay.
+    pub(super) fn save_edits(&mut self, settings: &mut Settings) -> bool {
+        let Some(p) = &self.draft else { return true };
+        match store(p, settings) {
+            Ok(()) => {
+                self.dirty = false;
+                self.draft = None;
+                true
+            }
+            Err(e) => {
+                self.message = Some(e);
+                self.open = true;
+                self.front = true;
+                false
+            }
+        }
+    }
+
+    /// An unsaved edit of the saved profile `p`.
+    #[cfg(test)]
+    pub(super) fn edit_for_test(&mut self, p: MachineProfile) {
+        self.open(Some(&p.id));
+        self.draft = Some(p);
+        self.dirty = true;
+    }
+
+    /// Show `id`, asking first if that would drop unsaved edits.
     fn select(&mut self, id: String) {
+        if self.dirty && self.selected.as_deref() != Some(id.as_str()) {
+            self.leaving = Some(Leave::Select(id));
+            self.front = true;
+            return;
+        }
+        if self.selected.as_deref() != Some(id.as_str()) {
+            self.draft = None;
+        }
         self.selected = Some(id);
-        self.draft = None;
         self.confirm_delete = false;
+    }
+
+    /// Close, asking first if that would drop unsaved edits.
+    fn close(&mut self) {
+        if self.dirty {
+            self.leaving = Some(Leave::Close);
+            self.front = true;
+            return;
+        }
+        self.open = false;
+        self.draft = None;
+        self.leaving = None;
+        self.message = None;
+    }
+
+    /// Act on the answer to "save your changes?". A save that fails keeps
+    /// the edits and asks again.
+    fn answer(&mut self, answer: Answer, settings: &mut Settings, out: &mut Vec<Request>) {
+        match answer {
+            Answer::Cancel => {
+                self.leaving = None;
+                return;
+            }
+            Answer::Save => {
+                let Some(p) = &self.draft else { return };
+                if let Err(e) = store(p, settings) {
+                    self.message = Some(e);
+                    return;
+                }
+                out.push(Request::Changed(p.id.clone()));
+                self.message = None;
+            }
+            Answer::Discard => {}
+        }
+        self.dirty = false;
+        self.draft = None;
+        match self.leaving.take() {
+            Some(Leave::Close) => self.close(),
+            Some(Leave::Select(id)) => self.select(id),
+            None => {}
+        }
+    }
+
+    /// The "save your changes?" line, while something waits on it.
+    fn ask(&mut self, ui: &mut egui::Ui, settings: &mut Settings, out: &mut Vec<Request>) {
+        if self.leaving.is_none() {
+            return;
+        }
+        let Some(p) = &self.draft else {
+            self.leaving = None;
+            return;
+        };
+        let valid = p.validate().is_ok();
+        let mut answer = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Save your changes to \u{201c}{}\u{201d}?", p.name),
+            );
+            if ui.add_enabled(valid, egui::Button::new("Save")).clicked() {
+                answer = Some(Answer::Save);
+            }
+            if ui.button("Discard").clicked() {
+                answer = Some(Answer::Discard);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(Answer::Cancel);
+            }
+        });
+        ui.separator();
+        if let Some(a) = answer {
+            self.answer(a, settings, out);
+        }
     }
 
     /// Imported from a file: select it.
@@ -232,20 +367,18 @@ impl Manager {
                 if let Some(m) = &self.message {
                     ui.colored_label(ui.visuals().warn_fg_color, m);
                 }
+                self.ask(ui, settings, &mut out);
                 ui.columns(2, |cols| {
                     self.list(&mut cols[0], settings, &mut out);
-                    egui::ScrollArea::vertical().id_salt("profile-editor").show(
-                        &mut cols[1],
-                        |ui| {
-                            self.editor(ui, settings, exporters, &mut out);
-                        },
-                    );
+                    self.editor(&mut cols[1], settings, exporters, &mut out);
                 });
             });
-        if !open || esc {
-            self.open = false;
-            self.draft = None;
-            self.message = None;
+        // Esc closes it too (#517); unsaved edits ask first (#712), and Esc
+        // on that question is its Cancel.
+        if esc && self.leaving.is_some() {
+            self.answer(Answer::Cancel, settings, &mut out);
+        } else if !open || esc {
+            self.close();
         }
         out
     }
@@ -334,6 +467,8 @@ impl Manager {
                     out.push(Request::Changed(p.id.clone()));
                     self.selected = None;
                     self.draft = None;
+                    self.dirty = false;
+                    self.leaving = None;
                     self.confirm_delete = false;
                 }
                 let kind = crate::dialog::Confirm::Destructive;
@@ -377,15 +512,11 @@ impl Manager {
             .clone()
             .filter(|d| d.id == id)
             .unwrap_or_else(|| saved.clone());
-        ui.add_enabled_ui(!builtin, |ui| fields(ui, &mut p, exporters));
-        let dirty = p != saved;
+        // Above the fields, so they can't scroll out of sight (#712).
         if !builtin {
-            ui.separator();
             let check = p.validate();
-            if let Err(e) = &check {
-                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
-            }
             ui.horizontal(|ui| {
+                let dirty = p != saved;
                 if ui
                     .add_enabled(dirty && check.is_ok(), egui::Button::new("Save"))
                     .on_disabled_hover_text("Nothing to save, or a field is wrong")
@@ -407,6 +538,20 @@ impl Manager {
                     p = saved.clone();
                 }
             });
+            if let Err(e) = &check {
+                ui.colored_label(ui.visuals().error_fg_color, e.to_string());
+            }
+            ui.separator();
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("profile-editor")
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!builtin, |ui| fields(ui, &mut p, exporters));
+            });
+        // What is saved now, after a Save above.
+        let stored = profile::find(&id, &settings.library.machines).unwrap_or(saved);
+        self.dirty = !builtin && p != stored;
+        if !builtin {
             self.draft = Some(p);
         }
     }
@@ -602,6 +747,98 @@ mod tests {
         assert_eq!(all(&s).last().unwrap().id, "mine");
         // Garbage never panics.
         assert!(import("{\"id\": 1", &mut s).is_err());
+    }
+
+    /// #712: unsaved edits are only dropped when the user says so.
+    #[test]
+    fn leaving_unsaved_edits_asks_first() {
+        let mut s = Settings::default();
+        let a = new_profile(&mut s).unwrap();
+        let b = new_profile(&mut s).unwrap();
+        let mut m = Manager::default();
+        m.open(Some(&a));
+        let edit = |m: &mut Manager, s: &Settings| {
+            let mut p = profile::find(&a, &s.library.machines).unwrap();
+            p.name = "Changed".into();
+            m.draft = Some(p);
+            m.dirty = true;
+        };
+        let name = |s: &Settings| profile::find(&a, &s.library.machines).unwrap().name;
+        let before = name(&s);
+        let mut out = Vec::new();
+
+        // Another profile: Cancel stays, with the edits.
+        edit(&mut m, &s);
+        m.select(b.clone());
+        assert_eq!(m.selected.as_deref(), Some(a.as_str()));
+        m.answer(Answer::Cancel, &mut s, &mut out);
+        assert!(m.leaving.is_none() && m.dirty && m.draft.is_some());
+
+        // Close, then Discard: nothing saved.
+        m.close();
+        assert!(m.open, "it asks first");
+        m.answer(Answer::Discard, &mut s, &mut out);
+        assert!(!m.open);
+        assert_eq!(name(&s), before);
+        assert!(out.is_empty());
+
+        // Another profile, then Save: saved, and on to it.
+        m.open(Some(&a));
+        edit(&mut m, &s);
+        m.select(b.clone());
+        m.answer(Answer::Save, &mut s, &mut out);
+        assert_eq!(name(&s), "Changed");
+        assert_eq!(m.selected.as_deref(), Some(b.as_str()));
+        assert_eq!(out, vec![Request::Changed(a.clone())]);
+        m.close();
+        assert!(!m.open, "nothing unsaved, no question");
+    }
+
+    /// #712 with #517: Esc closes the dialog, and with unsaved edits it asks
+    /// first; Esc on the question cancels it, a second Esc closes nothing
+    /// that has edits, and with nothing unsaved Esc just closes.
+    #[test]
+    fn esc_with_unsaved_edits_asks_first() {
+        let ctx = egui::Context::default();
+        let registry = locus_export::Registry::builtin();
+        let mut s = Settings::default();
+        let a = new_profile(&mut s).unwrap();
+        let mut m = Manager::default();
+        m.open(Some(&a));
+        let frame = |m: &mut Manager, s: &mut Settings, esc: bool| {
+            let mut input = egui::RawInput::default();
+            if esc {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run_ui(input, |ui| {
+                m.window(ui.ctx(), s, &registry);
+            });
+        };
+        frame(&mut m, &mut s, false);
+        // An edit that isn't saved.
+        let mut p = profile::find(&a, &s.library.machines).unwrap();
+        p.name = "Changed".into();
+        m.draft = Some(p);
+        frame(&mut m, &mut s, false);
+        assert!(m.unsaved());
+        // Esc: asks, and stays open with the edit.
+        frame(&mut m, &mut s, true);
+        assert!(m.open && m.leaving == Some(Leave::Close) && m.draft.is_some());
+        // Esc on the question is its Cancel.
+        frame(&mut m, &mut s, true);
+        assert!(m.open && m.leaving.is_none() && m.draft.is_some());
+        // Nothing unsaved: Esc closes.
+        m.draft = None;
+        frame(&mut m, &mut s, false);
+        assert!(!m.unsaved());
+        frame(&mut m, &mut s, true);
+        assert!(!m.open);
     }
 
     #[test]
