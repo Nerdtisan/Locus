@@ -498,6 +498,23 @@ fn copy_of(b: &Brush) -> Brush {
     }
 }
 
+/// How many paths are drawn with brush `id`. `brush_users` also lists a new
+/// line's end points, which show no brush, and each side of a rectangle.
+fn brush_paths(doc: &locus_doc::Document, id: BrushId) -> usize {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut n = 0;
+    for e in doc.brush_users(id) {
+        if seen.contains(&e) {
+            continue;
+        }
+        // Empty for a point, which draws nothing.
+        let path = crate::chain::chain(doc, e);
+        n += usize::from(!path.is_empty());
+        seen.extend(path);
+    }
+    n
+}
+
 /// Which brush new lines get (#705), and, as the canvas draws them thin
 /// while **Stroke width** is off, the way to see it.
 fn new_lines_note(ui: &mut Ui, app: &mut AppState) {
@@ -621,7 +638,7 @@ impl BrushesView {
                     let mut any = false;
                     for (id, b) in app.document().brushes().iter().filter(|(_, b)| hit(b)) {
                         any = true;
-                        let n = app.document().brush_users(*id).len();
+                        let n = brush_paths(app.document(), *id);
                         let mut tag = super::canvas::count(n, "use", "uses");
                         if twin(settings, b).is_some_and(|t| t != *b) {
                             tag.push_str(", edited");
@@ -959,7 +976,7 @@ impl BrushesView {
                     .to_owned()
             }
             Pick::Doc(id) => {
-                let n = app.document().brush_users(id).len();
+                let n = brush_paths(app.document(), id);
                 format!(
                     "Changes here redraw {} in this document, and nothing else.",
                     super::canvas::count(n, "use", "uses")
@@ -1045,9 +1062,9 @@ impl BrushesView {
             pick,
             matches!(self.confirm, Some(c) if Pick::Doc(c) == pick),
         ) {
-            let n = app.document().brush_users(id).len();
+            let n = brush_paths(app.document(), id);
             ui.horizontal_wrapped(|ui| {
-                let uses = super::canvas::count(n, "object uses", "objects use");
+                let uses = super::canvas::count(n, "path uses", "paths use");
                 ui.label(format!("{uses} it."));
                 if ui.button("Replace with plain stroke").clicked() {
                     self.confirm = None;
@@ -1219,6 +1236,35 @@ mod tests {
         assert!(says(&mut app, &gets) && !says(&mut app, "They look thin"));
         app.set_tool(crate::tools::Tool::Select);
         assert!(!says(&mut app, &gets));
+    }
+
+    /// A path counts once, however many entities carry the brush.
+    #[test]
+    fn a_brush_use_is_a_path() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::Pick as At;
+        use crate::tools::Tool;
+        let mut app = AppState::default();
+        app.set_tool(Tool::Line);
+        let b = app.apply_library_brush(&library::starters()[0], &[]);
+        assert_eq!(b, None);
+        let id = app.document().brushes().iter().next().unwrap().0;
+        let id = *id;
+        let draw = |app: &mut AppState, tool, at: &[(f64, f64)]| {
+            app.set_tool(tool);
+            for &(x, y) in at {
+                let p = At::free(Vec2::new(x, y));
+                app.tool_event(ToolEvent::Click(p), None, Units::Mm);
+            }
+            app.set_tool(Tool::Select);
+            brush_paths(app.document(), id)
+        };
+        assert_eq!(draw(&mut app, Tool::Line, &[(0.0, 0.0), (30.0, 0.0)]), 1);
+        let rect = [(0.0, 10.0), (30.0, 20.0)];
+        assert_eq!(draw(&mut app, Tool::RectCorner, &rect), 2);
+        let circle = [(60.0, 0.0), (70.0, 0.0)];
+        assert_eq!(draw(&mut app, Tool::Circle, &circle), 3);
     }
 
     /// #705: with a drawing tool active a picked brush is for new lines, and
