@@ -3,6 +3,7 @@
 //! pointer, touch and key input into tool steps and commands (SPEC §11).
 
 use crate::app::Status;
+use crate::dialog::{Answer, Confirm, footer};
 use crate::grid;
 use crate::hit::{self, BoxMode, Mods};
 use crate::infer;
@@ -539,7 +540,8 @@ impl AppState {
     }
 
     /// Asks before a delete that also removes recipes built on the
-    /// selection (#365): Delete (Enter) or Cancel (Esc).
+    /// selection (#365). Enter and Esc cancel; deleting takes a click or the
+    /// Delete key (#517).
     fn delete_prompt(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         let Some((_, n)) = self.tools.pending_delete else {
             return;
@@ -560,29 +562,29 @@ impl AppState {
                         )
                     });
                     ui.weak("It is one step: Undo brings everything back.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
-                            answer = Some(true);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            answer = Some(false);
-                        }
-                    });
+                    let kind = Confirm::Destructive;
+                    answer = footer(ui, "Delete", "Cancel", kind, Ok(()));
                 });
             });
-        let (enter, esc) = ui.input(|i| {
-            (
-                i.key_pressed(egui::Key::Enter),
-                i.key_pressed(egui::Key::Escape),
-            )
+        // The Delete key that asked for this mustn't answer it, so only
+        // from the next frame on.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let id = egui::Id::new("delete-prompt-asked");
+        let asked = ui.data_mut(|d| {
+            let seen = d.get_temp::<(u64, u64)>(id);
+            // A gap means this is a new prompt.
+            let first = seen.filter(|(_, last)| *last + 1 >= frame);
+            let first = first.map_or(frame, |(first, _)| first);
+            d.insert_temp(id, (first, frame));
+            first
         });
-        if enter {
-            answer = Some(true);
-        } else if esc {
-            answer = Some(false);
+        if frame > asked
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+        {
+            answer = Some(Answer::Confirm);
         }
-        if let Some(yes) = answer {
-            self.confirm_delete(yes);
+        if let Some(answer) = answer {
+            self.confirm_delete(answer == Answer::Confirm);
         }
     }
 
@@ -1717,5 +1719,42 @@ mod close_tests {
         assert!(pick.point.is_some());
         c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
         assert!(!c.is_drawing(), "closed: the chain ends");
+    }
+
+    /// #517: the delete prompt takes Enter and Esc as Cancel; only the
+    /// Delete key (or a click) deletes, and not the press that asked.
+    #[test]
+    fn enter_cancels_a_delete_and_the_delete_key_confirms_it() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let press = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for keys in [vec![Key::Enter], vec![Key::Escape], vec![Key::Delete]] {
+            let mut app = AppState::default();
+            let ctx = egui::Context::default();
+            let cmd = locus_doc::Command::SetKeepOverlaps { on: true };
+            app.tools.pending_delete = Some((cmd, 1));
+            let frame = |app: &mut AppState, events: Vec<Event>| {
+                let input = RawInput {
+                    events,
+                    ..RawInput::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let rect = ui.max_rect();
+                    app.delete_prompt(ui, rect);
+                });
+            };
+            // The press that asked is ignored.
+            frame(&mut app, vec![press(Key::Delete)]);
+            assert!(app.tools.pending_delete.is_some());
+            frame(&mut app, keys.iter().map(|k| press(*k)).collect());
+            assert!(app.tools.pending_delete.is_none(), "{keys:?}");
+            let deleted = app.document().keeps_overlaps();
+            assert_eq!(deleted, keys == [Key::Delete], "{keys:?}");
+        }
     }
 }

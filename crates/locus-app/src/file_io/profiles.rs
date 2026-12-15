@@ -327,7 +327,8 @@ impl Manager {
                     self.draft = None;
                     self.confirm_delete = false;
                 }
-                if ui.button("Cancel").clicked() {
+                let kind = crate::dialog::Confirm::Destructive;
+                if ui.button("Cancel").clicked() || crate::dialog::keys(ui, kind, false).is_some() {
                     self.confirm_delete = false;
                 }
             });

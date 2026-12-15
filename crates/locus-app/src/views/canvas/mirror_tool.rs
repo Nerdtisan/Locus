@@ -118,7 +118,7 @@ impl AppState {
         units: Units,
     ) {
         use egui::{Key, Modifiers};
-        if resp.hovered() {
+        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
             let (esc, enter) = ui.ctx().input_mut(|i| {
                 (
                     i.consume_key(Modifiers::NONE, Key::Escape),

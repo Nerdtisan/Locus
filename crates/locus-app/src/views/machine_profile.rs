@@ -240,9 +240,8 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
     let Some(o) = app.view.profile_offer.clone() else {
         return;
     };
-    let mut accept = false;
-    let mut dismiss = false;
-    egui::Window::new("Update layers for the machine?")
+    let mut answer = None;
+    crate::dialog::Dialog::new("Update layers for the machine?")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -263,26 +262,22 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
                         ui.end_row();
                     }
                 });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let n = o.layers.len();
-                let text = if n == 1 {
-                    "Update 1 layer".to_owned()
-                } else {
-                    format!("Update {n} layers")
-                };
-                if ui.button(text).on_hover_text("One undo step").clicked() {
-                    accept = true;
-                }
-                if ui.button("Keep as they are").clicked() {
-                    dismiss = true;
-                }
-            });
+            ui.weak("It is one undo step.");
+            let n = o.layers.len();
+            let text = if n == 1 {
+                "Update 1 layer".to_owned()
+            } else {
+                format!("Update {n} layers")
+            };
+            let kind = crate::dialog::Confirm::Primary;
+            answer = crate::dialog::footer(ui, &text, "Keep as they are", kind, Ok(()));
         });
-    if accept {
-        app.accept_profile_offer();
-    } else if dismiss || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.view.profile_offer = None;
+    match answer {
+        Some(crate::dialog::Answer::Confirm) => {
+            app.accept_profile_offer();
+        }
+        Some(crate::dialog::Answer::Cancel) => app.view.profile_offer = None,
+        None => {}
     }
 }
 
