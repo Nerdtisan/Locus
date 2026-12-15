@@ -139,8 +139,9 @@ fn profile_targets(
     path_alone: bool,
 ) -> Vec<EntityId> {
     let mut out: Vec<EntityId> = Vec::new();
-    let push = |id: EntityId, out: &mut Vec<EntityId>| {
-        if !out.contains(&id) {
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |id: EntityId, out: &mut Vec<EntityId>| {
+        if seen.insert(id) {
             out.push(id);
         }
     };
@@ -162,9 +163,10 @@ fn profile_targets(
     // one curve, they would split it into strokes that overlap where they
     // meet.
     if path_wide(patch) && !path_alone {
+        let paths = Paths::new(doc);
         for id in ids {
-            for m in doc.path_of(*id) {
-                push(m, &mut out);
+            for m in paths.of(*id) {
+                push(*m, &mut out);
             }
         }
     }
@@ -181,10 +183,41 @@ fn path_wide(patch: &StylePatch) -> bool {
         || patch.stroke_on.is_some()
 }
 
+/// The document's paths, each found once: `path_of` for every curve of a
+/// large selection is quadratic (#633).
+struct Paths {
+    paths: Vec<Vec<EntityId>>,
+    of: std::collections::HashMap<EntityId, usize>,
+}
+
+impl Paths {
+    fn new(doc: &Document) -> Self {
+        let paths = doc.all_paths();
+        let of = paths
+            .iter()
+            .enumerate()
+            .flat_map(|(k, p)| p.iter().map(move |id| (*id, k)))
+            .collect();
+        Self { paths, of }
+    }
+
+    /// The path `id` is part of, as `Document::path_of`.
+    fn of(&self, id: EntityId) -> &[EntityId] {
+        self.of
+            .get(&id)
+            .map_or(&[][..], |k| self.paths[*k].as_slice())
+    }
+}
+
 /// Is a path of `ids` more than one stroke by its styles (#619): another
 /// width, pen or line style along it, or a **This curve** profile? Whether
 /// the outline shows doesn't count.
+#[cfg(test)]
 fn path_split(doc: &Document, ids: &[EntityId]) -> bool {
+    path_split_in(doc, &Paths::new(doc), ids)
+}
+
+fn path_split_in(doc: &Document, paths: &Paths, ids: &[EntityId]) -> bool {
     let key = |id: &EntityId| {
         doc.entity(*id).map(|e| {
             let s = doc.drawn_style(e);
@@ -192,7 +225,7 @@ fn path_split(doc: &Document, ids: &[EntityId]) -> bool {
         })
     };
     ids.iter().any(|id| {
-        let path = doc.path_of(*id);
+        let path = paths.of(*id);
         let first = path.first().and_then(key);
         let alone =
             |(_, _, l): &(f64, u32, locus_doc::LineStyle)| l.varying().is_some_and(|p| p.alone);
@@ -203,11 +236,11 @@ fn path_split(doc: &Document, ids: &[EntityId]) -> bool {
 
 /// Do see-through strokes overlap along a path of `ids` (#619), merged or
 /// not?
-fn path_overlaps(doc: &Document, ids: &[EntityId]) -> bool {
+fn path_overlaps_in(doc: &Document, paths: &Paths, ids: &[EntityId]) -> bool {
     let joints = doc.stroke_joints(&doc.strokes());
     !joints.is_empty()
         && ids.iter().any(|id| {
-            let path = doc.path_of(*id);
+            let path = paths.of(*id);
             joints.iter().any(|j| path.contains(&j.curves.0))
         })
 }
@@ -221,9 +254,52 @@ pub(crate) fn merge_overlaps_box(ui: &mut Ui, doc: &Document) -> bool {
 }
 
 /// Would a path-wide edit of `ids` reach curves that aren't selected?
-fn path_reaches_more(doc: &Document, ids: &[EntityId]) -> bool {
+fn path_reaches_more_in(paths: &Paths, ids: &[EntityId]) -> bool {
+    let selected: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
     ids.iter()
-        .any(|id| doc.path_of(*id).iter().any(|m| !ids.contains(m)))
+        .any(|id| paths.of(*id).iter().any(|m| !selected.contains(m)))
+}
+
+/// What the Inspector shows of the paths a selection is on (#619).
+#[derive(Debug, Clone)]
+pub(crate) struct PathFacts {
+    /// What it was worked out for.
+    stamp: u64,
+    ids: Vec<EntityId>,
+    reaches: bool,
+    split: bool,
+    overlaps: bool,
+    /// How many times the paths were walked, for the test.
+    pub(crate) walks: u32,
+}
+
+impl AppState {
+    /// The path facts for `ids`, worked out again only when the drawing or
+    /// the selection changed. Every frame it was a walk of all curves for
+    /// each selected curve, so a selected trace froze the app (#633).
+    fn path_facts(&mut self, ids: &[EntityId]) -> (bool, bool, bool) {
+        let stamp = self.doc.scene_stamp;
+        if let Some(f) = &self.view.path_facts
+            && f.stamp == stamp
+            && f.ids == ids
+        {
+            return (f.reaches, f.split, f.overlaps);
+        }
+        let doc = self.doc.sketcher.document();
+        let paths = Paths::new(doc);
+        let split = path_split_in(doc, &paths, ids);
+        let f = PathFacts {
+            stamp,
+            ids: ids.to_vec(),
+            reaches: path_reaches_more_in(&paths, ids),
+            split,
+            overlaps: split && path_overlaps_in(doc, &paths, ids),
+            walks: self.view.path_facts.as_ref().map_or(0, |f| f.walks) + 1,
+        };
+        let out = (f.reaches, f.split, f.overlaps);
+        self.view.path_facts = Some(f);
+        out
+    }
 }
 
 /// Is any of `ids` on a layer whose export ignores object style (SPEC §7:
@@ -305,9 +381,8 @@ impl AppState {
             .and_then(|e| doc.layer(e.layer))
             .map_or([0, 0, 0], |l| l.colour);
         let machine = on_machine_layer(doc, &ids);
-        let reaches = path_reaches_more(doc, &ids);
-        let split = path_split(doc, &ids);
-        let overlaps = split && path_overlaps(doc, &ids);
+        let (reaches, split, overlaps) = self.path_facts(&ids);
+        let doc = self.doc.sketcher.document();
         let keeps = doc.keeps_overlaps();
         let key = egui::Id::new(PENDING);
         // A held edit only belongs to the selection it was made on.
@@ -571,10 +646,12 @@ impl AppState {
             p.alone = false;
         }
         let mut entities: Vec<EntityId> = Vec::new();
+        let paths = Paths::new(doc);
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
-            for m in doc.path_of(*id) {
-                if !entities.contains(&m) {
-                    entities.push(m);
+            for m in paths.of(*id) {
+                if seen.insert(*m) {
+                    entities.push(*m);
                 }
             }
         }
@@ -2117,6 +2194,40 @@ mod tests {
         }
         c.undo();
         assert_eq!(cap_of(&c, sides[2]), Cap::Butt, "one undo step");
+    }
+
+    /// #633: the Inspector works out a selection's paths once, not every
+    /// frame, and again only when the drawing or the selection changes; the
+    /// answers are those of `path_of`.
+    #[test]
+    fn a_big_selection_walks_the_paths_once() {
+        let mut c = AppState::default();
+        let sides = rect(&mut c, &Style::default());
+        let all: Vec<EntityId> = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        for _ in 0..10 {
+            c.path_facts(&all);
+        }
+        assert_eq!(c.view.path_facts.as_ref().map(|f| f.walks), Some(1));
+        // A smaller selection is another question.
+        let (reaches, ..) = c.path_facts(&sides[..1]);
+        assert_eq!(c.view.path_facts.as_ref().map(|f| f.walks), Some(2));
+        assert!(reaches, "one side runs on into the others");
+        assert!(!c.path_facts(&all).0, "all of it: nothing more to reach");
+        // The drawing changed: worked out again.
+        c.doc.scene_stamp += 1;
+        c.path_facts(&all);
+        assert_eq!(c.view.path_facts.as_ref().map(|f| f.walks), Some(4));
+        // The same as asking each curve.
+        let paths = Paths::new(c.document());
+        for id in &all {
+            assert_eq!(paths.of(*id), c.document().path_of(*id).as_slice());
+        }
     }
 
     /// #619: a width or a This curve profile splits a path too. One style

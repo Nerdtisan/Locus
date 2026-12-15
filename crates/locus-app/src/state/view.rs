@@ -92,6 +92,9 @@ pub struct ViewState {
     /// The Inspector's **This curve**: a cap, join, alignment or dash edit
     /// stays on the selected curves instead of their whole path (#619).
     pub(crate) path_alone: bool,
+    /// What the Inspector knows of the selection's paths, kept while the
+    /// drawing and the selection stay as they were (#633).
+    pub(crate) path_facts: Option<crate::views::style::PathFacts>,
 }
 
 /// A marking menu opened by right-click or a long press (design §4).
@@ -146,6 +149,7 @@ impl Default for ViewState {
             images: Default::default(),
             sharp: Default::default(),
             path_alone: false,
+            path_facts: None,
         }
     }
 }

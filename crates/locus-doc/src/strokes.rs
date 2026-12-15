@@ -383,6 +383,44 @@ impl Document {
             .find(|v: &Vec<EntityId>| v.contains(&id))
             .unwrap_or_default()
     }
+
+    /// Every path of [`Self::path_of`] at once, walking the entities once.
+    /// Each curve that strokes is in exactly one (#633): asking `path_of`
+    /// for each of a large selection is quadratic.
+    #[must_use]
+    pub fn all_paths(&self) -> Vec<Vec<EntityId>> {
+        // The curves that may run on into each other: layer, colour, opacity.
+        type Group = (
+            (LayerId, crate::style::Stroke, f64),
+            Vec<EntityId>,
+            Vec<Option<(Vec2, Vec2)>>,
+        );
+        let mut groups: Vec<Group> = Vec::new();
+        for (i, ent) in self.entities().iter() {
+            let Some(ends) = ends(self, i, ent) else {
+                continue;
+            };
+            let s = self.drawn_style(ent);
+            let key = (ent.layer, s.stroke, s.opacity);
+            let k = groups
+                .iter()
+                .position(|(q, ..)| *q == key)
+                .unwrap_or_else(|| {
+                    groups.push((key, Vec::new(), Vec::new()));
+                    groups.len() - 1
+                });
+            groups[k].1.push(i);
+            groups[k].2.push(ends);
+        }
+        groups
+            .iter()
+            .flat_map(|(_, ids, e)| {
+                walk(e, |_, _| true)
+                    .into_iter()
+                    .map(|w| w.items.iter().map(|&(i, _)| ids[i]).collect())
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
