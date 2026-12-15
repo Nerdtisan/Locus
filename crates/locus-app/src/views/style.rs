@@ -2614,7 +2614,7 @@ mod tests {
     fn the_dash_grid_gives_the_clicked_pattern() {
         let ctx = egui::Context::default();
         let size = crate::theme::PRESET_CELL;
-        let mut frame = |events: Vec<egui::Event>| {
+        let frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

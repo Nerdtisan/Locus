@@ -907,7 +907,7 @@ mod tests {
         let ctx = egui::Context::default();
         let width = 200.0;
         let rects: std::cell::RefCell<Vec<egui::Rect>> = std::cell::RefCell::default();
-        let mut frame = |events: Vec<egui::Event>| {
+        let frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
