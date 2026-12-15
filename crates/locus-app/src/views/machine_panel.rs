@@ -440,7 +440,8 @@ fn bed_canvas(
         } else {
             ui.visuals().error_fg_color
         };
-        let r = Rect::from_two_pos(to(moved.min), to(moved.max));
+        // Just outside the job, so it never lies on an outline (#707).
+        let r = Rect::from_two_pos(to(moved.min), to(moved.max)).expand(SIZE_GAP);
         for (a, b) in [
             (r.left_top(), r.right_top()),
             (r.right_top(), r.right_bottom()),
@@ -457,6 +458,7 @@ fn bed_canvas(
                 3.0,
             ));
         }
+        size_label(&painter, r, rect, colour, ui.visuals().extreme_bg_color);
     }
     let accent = ui.visuals().selection.stroke.color;
     if let Some(x) = guides.0 {
@@ -474,6 +476,24 @@ fn bed_canvas(
         );
     }
     commit
+}
+
+/// How far outside the job its size box is drawn, in points.
+const SIZE_GAP: f32 = 4.0;
+
+/// What the dashed box `r` is (#707), above its top left corner, or inside
+/// the view's edge when zoomed in past that.
+fn size_label(painter: &egui::Painter, r: Rect, view: Rect, colour: Color32, back: Color32) {
+    if !view.intersects(r) {
+        return;
+    }
+    let font = egui::FontId::proportional(11.0);
+    let text = painter.layout_no_wrap("Overall size".to_owned(), font, colour);
+    let size = text.size();
+    let last = (view.max - size - vec2(2.0, 2.0)).max(view.min);
+    let at = (r.left_top() - vec2(0.0, size.y + 2.0)).clamp(view.min + vec2(2.0, 2.0), last);
+    painter.rect_filled(Rect::from_min_size(at, size), 2.0, back);
+    painter.galley(at, text, colour);
 }
 
 /// The grid lines of a bed `size` mm across between `lo` and `hi`, `step`
@@ -1035,6 +1055,19 @@ mod tests {
             out
         }
 
+        /// Where a frame writes `text`.
+        fn label(&mut self, text: &str) -> Option<Rect> {
+            let (st, bed, paths) = (&mut self.st, &self.bed, &self.paths);
+            let out = self.ctx.run_ui(egui::RawInput::default(), |ui| {
+                let size = vec2(280.0, 210.0);
+                let _ = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, size);
+            });
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        }
+
         fn rect(&self) -> Rect {
             self.st.rect.unwrap()
         }
@@ -1054,6 +1087,29 @@ mod tests {
             }
             let done = self.frame(vec![press(from + by, false)]);
             done.or(self.frame(Vec::new()))
+        }
+    }
+
+    /// #707: the dashed box says what it is, inside the view at any zoom.
+    #[test]
+    fn the_size_box_is_labelled_at_any_zoom() {
+        let mut b = Bench::new();
+        let _ = b.label("Overall size");
+        for zoom in [1.0, 0.2, 4.0, 30.0] {
+            let (rect, bed) = (b.rect(), b.bed);
+            let bounds = job_bounds(&b.paths);
+            b.st.zoom(&bed, bounds, rect, rect.center(), zoom);
+            let at = b.label("Overall size");
+            let r = b.st.current(&bed, rect);
+            let job = Rect::from_two_pos(
+                r.to_screen(Vec2::new(40.0, 40.0), rect),
+                r.to_screen(Vec2::new(90.0, 60.0), rect),
+            );
+            assert_eq!(at.is_some(), rect.intersects(job), "{zoom}");
+            assert!(
+                at.is_none_or(|l| rect.expand(1.0).contains_rect(l)),
+                "{zoom}: {at:?}"
+            );
         }
     }
 

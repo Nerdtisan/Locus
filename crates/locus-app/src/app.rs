@@ -345,6 +345,7 @@ impl App {
         // eframe embeds viewports where it can't open windows (the web).
         // Its embedded windows ignore the position, so draw our own there.
         let embedded = ctx.embed_viewports();
+        let main = crate::views::brushes::OnDesktop::of(ctx);
         for (i, w) in windows.iter_mut().enumerate() {
             let mut tab = w.saved.tab;
             let mut viewer = Viewer {
@@ -416,6 +417,13 @@ impl App {
                     egui::CentralPanel::default_margins().show(ui, |ui| {
                         egui::ScrollArea::both().show(ui, |ui| viewer.ui(ui, &mut tab));
                     });
+                    // The canvas has drawn already: it takes this next frame.
+                    if let Some(far) =
+                        main.and_then(|m| crate::views::brushes::far_brush(ui.ctx(), m))
+                    {
+                        viewer.state.view.far_brush = Some(far);
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
                     ui.input(|i| {
                         let vp = i.viewport();
                         if let Some(r) = vp.outer_rect {
@@ -1938,7 +1946,9 @@ mod clicks {
             .into_iter()
             .find(|b| b.name == "Dots")
             .unwrap();
-        rig.app.state.apply_library_brush(&dots);
+        rig.app
+            .state
+            .apply_library_brush(&dots, &rig.app.state.brush_targets());
         rig.app.toggle_tab(crate::layout::Tab::Brushes);
         for _ in 0..6 {
             rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
@@ -1971,6 +1981,178 @@ mod clicks {
             format!("{:?}", rig.app.state.document()),
             "Size Random"
         );
+    }
+
+    /// #613, the owner's layout: Brushes in its own window, on a screen of
+    /// another scale. A drag from it sends its pointer to that window only,
+    /// and still lights up and draws the path under it in the main window.
+    /// On the web the pane's window is inside the page.
+    #[test]
+    fn a_brush_drags_out_of_its_own_window_onto_a_path() {
+        use egui::{RawInput, ViewportInfo};
+        use std::{cell::RefCell, rc::Rc};
+        const MAIN: Rect = Rect::from_min_max(pos2(100.0, 60.0), pos2(1556.0, 879.0));
+        const SCALE: f32 = 1.5;
+        let uid = locus_export::brushes::starters()
+            .iter()
+            .find(|b| b.name == "Arrow")
+            .unwrap()
+            .uid;
+        let row = crate::views::brushes::row_id(crate::views::brushes::Pick::Lib(uid));
+        // The pane's window in pixels: right of the main one.
+        let pane = Rect::from_min_size(pos2(1700.0, 30.0), vec2(600.0, 2400.0));
+        for own_window in [true, false] {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            let events: Rc<RefCell<Vec<Event>>> = Rc::default();
+            let found: Rc<RefCell<Option<Rect>>> = Rc::default();
+            if own_window {
+                rig.ctx.set_embed_viewports(false);
+                let (events, found) = (events.clone(), found.clone());
+                egui::Context::set_immediate_viewport_renderer(move |ctx, mut vp| {
+                    let info = ViewportInfo {
+                        parent: Some(vp.ids.parent),
+                        native_pixels_per_point: Some(SCALE),
+                        inner_rect: Some(pane / SCALE),
+                        ..ViewportInfo::default()
+                    };
+                    let input = RawInput {
+                        viewport_id: vp.ids.this,
+                        viewports: std::iter::once((vp.ids.this, info)).collect(),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, pane.size() / SCALE)),
+                        events: events.take(),
+                        ..RawInput::default()
+                    };
+                    let _ = ctx.run_ui(input, |ui| {
+                        (vp.viewport_ui_cb)(ui);
+                        *found.borrow_mut() = ctx.read_response(row).map(|r| r.interact_rect);
+                    });
+                });
+            }
+            let frame = |rig: &mut Rig, events: Vec<Event>| {
+                rig.clock += 1.0 / 60.0;
+                let info = ViewportInfo {
+                    native_pixels_per_point: Some(1.0),
+                    inner_rect: Some(MAIN),
+                    ..ViewportInfo::default()
+                };
+                let input = RawInput {
+                    viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MAIN.size())),
+                    time: Some(rig.clock),
+                    events,
+                    ..RawInput::default()
+                };
+                let (app, f) = (&mut rig.app, &mut rig.frame);
+                let _ = rig.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, f));
+            };
+            rig.app.undock(
+                crate::layout::Tab::Brushes,
+                pos2(900.0, 100.0),
+                vec2(400.0, 600.0),
+            );
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(-30.0, 0.0), Vec2::new(0.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            for _ in 0..4 {
+                frame(&mut rig, Vec::new());
+            }
+            let line = rig
+                .app
+                .state
+                .document()
+                .entities()
+                .iter()
+                .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Line { .. }))
+                .map(|(id, _)| id)
+                .unwrap();
+            if !own_window {
+                *found.borrow_mut() = rig.ctx.read_response(row).map(|r| r.interact_rect);
+            }
+            let shown = found.borrow().filter(|r| r.is_positive()).unwrap();
+            let from = shown.center();
+            let on_canvas = rig
+                .app
+                .state
+                .view
+                .camera
+                .to_screen(Vec2::new(-15.0, 0.0), rig.app.state.view.rect);
+            // The line's middle, from the window that gets the pointer.
+            let to = if own_window {
+                ((on_canvas + MAIN.min.to_vec2() - pane.min) / SCALE).to_pos2()
+            } else {
+                on_canvas
+            };
+            let mut send = |rig: &mut Rig, e: Vec<Event>| {
+                if own_window {
+                    *events.borrow_mut() = e;
+                    frame(rig, Vec::new());
+                } else {
+                    frame(rig, e);
+                }
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            // Let go outside the window, Windows says at once that the
+            // pointer left it too.
+            let let_go = || {
+                let mut e = vec![button(to, false)];
+                if own_window {
+                    e.push(Event::PointerGone);
+                }
+                e
+            };
+            let drag = |rig: &mut Rig, send: &mut dyn FnMut(&mut Rig, Vec<Event>)| {
+                send(rig, vec![Event::PointerMoved(from)]);
+                send(rig, vec![button(from, true)]);
+                for k in 1..=6 {
+                    let p = from.lerp(to, k as f32 / 6.0);
+                    // Leaving the window tells it the pointer is gone, but
+                    // the drag's moves keep coming.
+                    send(rig, vec![Event::PointerGone, Event::PointerMoved(p)]);
+                }
+                send(rig, Vec::new());
+            };
+            let brushed = |rig: &Rig| {
+                let e = rig.app.state.document().entity(line).unwrap();
+                e.style.line.brush.is_some()
+            };
+            let lit = |rig: &Rig| rig.app.state.selection.drop_path.contains(&line);
+            // Esc drops the brush.
+            drag(&mut rig, &mut send);
+            assert!(lit(&rig), "lights up, own window {own_window}");
+            let esc = Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            send(&mut rig, vec![esc]);
+            send(&mut rig, let_go());
+            send(&mut rig, Vec::new());
+            assert!(!lit(&rig) && !brushed(&rig), "Esc");
+            let steps = rig.app.state.undo_label().map(str::to_owned);
+            drag(&mut rig, &mut send);
+            assert!(lit(&rig));
+            send(&mut rig, let_go());
+            send(&mut rig, Vec::new());
+            send(&mut rig, Vec::new());
+            assert!(brushed(&rig), "drawn, own window {own_window}");
+            assert!(!lit(&rig));
+            assert_eq!(rig.app.state.selected(), [line]);
+            rig.app.state.undo();
+            assert!(!brushed(&rig));
+            assert_eq!(rig.app.state.undo_label().map(str::to_owned), steps);
+        }
     }
 
     /// The 599 note's first step: a rectangle's region, selected, then Fill.

@@ -12,6 +12,9 @@ pub struct ViewState {
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
     pub(crate) dropped_brush: Option<crate::views::brushes::Pick>,
+    /// A brush dragged out of the Brushes pane's own window (#613), taken by
+    /// the canvas each frame.
+    pub(crate) far_brush: Option<crate::views::brushes::FarBrush>,
     /// World ↔ screen transform.
     pub(crate) camera: View,
     /// Keep the view fitted to the content, re-fitting when the canvas
@@ -107,6 +110,7 @@ impl Default for ViewState {
     fn default() -> Self {
         Self {
             dropped_brush: None,
+            far_brush: None,
             camera: View::default(),
             auto_fit: true,
             fit_origin: true,

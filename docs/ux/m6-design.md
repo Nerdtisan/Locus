@@ -152,7 +152,7 @@ BRUSHES                                   [list|grid] [⋯]
   [+ New from selection ▾]  [Edit]  [Duplicate]  [Delete]  [Import…]  [Export…]
 ```
 
-- **Applying:** click a brush to apply it to the selection (one `SetStyle`), or drag it onto a path. With nothing selected, it sets the current style.
+- **Applying:** click a brush to apply it to the selection (one `SetStyle`), or drag it onto a path. With nothing selected, it sets the current style; so it does while a drawing tool is active, whatever is selected (#705, owner 2026-12-15). Then the pane says which brush new lines get, and that they look thin while **Stroke width** is off. A drag draws the path it is dropped on whichever tool is active, also from the pane's own window (#613; on Wayland, which doesn't say where windows are, drag from the docked pane).
 - **New from selection ▾:**
   - Calligraphic needs no selection.
   - Art, Scatter and Pattern use the selected geometry as the artwork.
