@@ -487,9 +487,18 @@ impl AppState {
         };
         let out = t.output.unwrap_or(Output::NewLayer);
         let gs = groups(img, traced, t.settings.kind, out);
+        let skipped: usize = gs
+            .iter()
+            .map(|g| locus_doc::reference::refused(&g.shapes))
+            .sum();
         match shapes_command(doc, "Auto trace", &gs) {
             Ok(cmd) => {
                 if self.apply_reporting(&cmd) {
+                    if skipped > 0 {
+                        self.doc.notice = Some(format!(
+                            "Traced, but skipped {skipped} piece(s) that can't be drawn"
+                        ));
+                    }
                     self.tools.trace.cancel();
                     self.tools.trace.source = None;
                 }
@@ -630,6 +639,55 @@ mod tests {
         assert_eq!(doc.entities().len(), before + 8, "4 points + 4 lines");
         c.undo();
         assert_eq!(c.document().entities().len(), before);
+    }
+
+    /// #715: every Corners value on the slider adds its trace, as one undo
+    /// step. Above 1, a square's corner curves have both handles on the
+    /// vertex, which lost the whole trace.
+    #[test]
+    fn every_corners_value_traces_a_square_and_a_disc() {
+        let png_of = |ink: &dyn Fn(u32, u32) -> bool| {
+            let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+                let v = if ink(x, y) { 0 } else { 255 };
+                image::Rgba([v, v, v, 255])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let square = png_of(&|x, y| (12..52).contains(&x) && (12..52).contains(&y));
+        let disc = png_of(&|x, y| (f64::from(x) - 32.0).hypot(f64::from(y) - 32.0) < 22.0);
+        for (name, png) in [("square", square), ("disc", disc)] {
+            let mut c = AppState::default();
+            c.load(locus_doc::Document::new());
+            let (cmd, _) =
+                locus_import::reference_command_at(c.document(), "p.png", &png, Vec2::ZERO)
+                    .unwrap();
+            c.apply(&cmd).unwrap();
+            let img = c.document().images().values().next().unwrap().clone();
+            let before = c.document().entities().len();
+            for step in 0..=134 {
+                let corners = f64::from(step.min(133)) / 100.0;
+                let settings = Settings {
+                    corners,
+                    ..Settings::default()
+                };
+                // The last step is the clamp's own value, just past 1.33.
+                let mut params = settings.params();
+                if step == 134 {
+                    params.curve.alpha_max = 4.0 / 3.0;
+                }
+                let traced = run(&img.data, &params, &mut || false).unwrap();
+                let gs = groups(&img, &traced, Kind::Threshold, Output::NewLayer);
+                assert_eq!(locus_doc::reference::refused(&gs[0].shapes), 0);
+                let cmd = shapes_command(c.document(), "Auto trace", &gs).unwrap();
+                c.apply(&cmd)
+                    .unwrap_or_else(|e| panic!("{name}, corners {corners}: {e}"));
+                assert!(c.document().entities().len() > before, "{name} {corners}");
+                c.undo();
+                assert_eq!(c.document().entities().len(), before);
+            }
+        }
     }
 
     #[test]
