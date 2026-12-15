@@ -303,6 +303,7 @@ impl AppState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
 
@@ -317,11 +318,13 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
                 time: Some(self.t),
-                modifiers: egui::Modifiers {
+                // Modifiers arrive as an event since egui 0.36.
+                events: std::iter::once(egui::Event::ModifiersChanged(egui::Modifiers {
                     alt,
                     ..egui::Modifiers::NONE
-                },
-                events,
+                }))
+                .chain(events)
+                .collect(),
                 ..egui::RawInput::default()
             };
             self.t += 0.05;
@@ -329,7 +332,8 @@ mod tests {
             let mut status = crate::app::Status::default();
             let _ = self
                 .ctx
-                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         }
 
         /// Press at `a`, drag to `b` (world), release.

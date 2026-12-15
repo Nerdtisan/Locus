@@ -601,7 +601,7 @@ pub(crate) fn far_brush(ctx: &egui::Context, main: OnDesktop) -> Option<FarBrush
 
 /// A row's id, the same from frame to frame.
 pub(crate) fn row_id(pick: Pick) -> egui::Id {
-    egui::Id::new(("locus.brush.row", pick))
+    egui::Id::unique(("locus.brush.row", pick))
 }
 
 impl BrushesView {
@@ -824,7 +824,7 @@ impl BrushesView {
         let mut of = None;
         ui.horizontal(|ui| {
             for t in [Type::Art, Type::Scatter, Type::Pattern] {
-                let id = egui::Id::new(("locus.brush.type", t.name()));
+                let id = egui::Id::unique(("locus.brush.type", t.name()));
                 let size = egui::vec2(w - 8.0, 36.0);
                 let shown = art.as_ref().map(|art| Brush {
                     name: String::new(),
@@ -1157,6 +1157,7 @@ impl BrushesView {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use locus_doc::{Document, Editor, Geom, Style};
     use locus_geom::Vec2;
 
@@ -1227,9 +1228,11 @@ mod tests {
         let mut settings = Settings::default();
         let ctx = egui::Context::default();
         let mut says = |app: &mut AppState, t: &str| {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                v.ui(ui, app, &mut settings);
-            });
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    v.ui(ui, app, &mut settings);
+                })
+                .cleared();
             out.shapes.iter().any(|s| match &s.shape {
                 egui::Shape::Text(x) => x.galley.text().contains(t),
                 _ => false,
@@ -1475,7 +1478,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (v, settings) = (&mut self.v, &mut self.settings);
-            let _ = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            let _ = self
+                .ctx
+                .run_ui(input, |ui| v.ui(ui, app, settings))
+                .cleared();
         }
 
         fn click(&mut self, app: &mut AppState, at: egui::Pos2) {
@@ -1516,7 +1522,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (v, settings) = (&mut self.v, &mut self.settings);
-            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            let out = self
+                .ctx
+                .run_ui(input, |ui| v.ui(ui, app, settings))
+                .cleared();
             out.shapes
                 .iter()
                 .filter_map(|c| match &c.shape {
@@ -1538,7 +1547,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (v, settings) = (&mut self.v, &mut self.settings);
-            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            let out = self
+                .ctx
+                .run_ui(input, |ui| v.ui(ui, app, settings))
+                .cleared();
             out.shapes.iter().any(|c| match &c.shape {
                 egui::Shape::Text(t) => t.galley.text() == text,
                 _ => false,
@@ -1559,7 +1571,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (v, settings) = (&mut self.v, &mut self.settings);
-            let out = self.ctx.run_ui(input, |ui| v.ui(ui, app, settings));
+            let out = self
+                .ctx
+                .run_ui(input, |ui| v.ui(ui, app, settings))
+                .cleared();
             let tree = out.platform_output.accesskit_update?;
             tree.nodes
                 .iter()
@@ -1769,7 +1784,7 @@ mod tests {
         let mut p = Pane::new();
         p.v.draft = Some(Draft::new(&app, vec![l], Type::Art));
         p.frame(&mut app, vec![]);
-        let card = egui::Id::new(("locus.brush.type", Type::Pattern.name()));
+        let card = egui::Id::unique(("locus.brush.type", Type::Pattern.name()));
         let r = p.rect(card);
         p.click(&mut app, egui::pos2(r.center().x, r.top() + 12.0));
         let d = p.v.draft.as_ref().unwrap();
@@ -1887,20 +1902,22 @@ mod tests {
                 events,
                 ..egui::RawInput::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
-                let at = |x0: f32, x1: f32| {
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_x_y_ranges(x0..=x1, 0.0..=700.0))
-                };
-                ui.scope_builder(at(0.0, 320.0), |ui| {
-                    ui.set_clip_rect(ui.max_rect());
-                    v.ui(ui, app, &mut settings);
-                });
-                ui.scope_builder(at(340.0, 900.0), |ui| {
-                    let mut status = crate::app::Status::default();
-                    app.canvas_ui(ui, &Settings::default(), &mut status);
-                });
-            });
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    let at = |x0: f32, x1: f32| {
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_x_y_ranges(x0..=x1, 0.0..=700.0))
+                    };
+                    ui.scope_builder(at(0.0, 320.0), |ui| {
+                        ui.set_clip_rect(ui.max_rect());
+                        v.ui(ui, app, &mut settings);
+                    });
+                    ui.scope_builder(at(340.0, 900.0), |ui| {
+                        let mut status = crate::app::Status::default();
+                        app.canvas_ui(ui, &Settings::default(), &mut status);
+                    });
+                })
+                .cleared();
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);

@@ -102,7 +102,7 @@ impl AppState {
             )
         };
         let (mut add, mut free, mut dismiss) = (false, false, false);
-        egui::Area::new(egui::Id::new("refusal"))
+        egui::Area::new(egui::Id::unique("refusal"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.left_top() + egui::vec2(12.0, 12.0))
             .show(ui.ctx(), |ui| {
@@ -157,10 +157,10 @@ impl AppState {
         let Some(edit) = self.tools.dim_edit.as_mut() else {
             return;
         };
-        let id = egui::Id::new("dim-edit-text");
+        let id = egui::Id::unique("dim-edit-text");
         let at = self.view.camera.to_screen(edit.at, rect) + egui::vec2(14.0, -34.0);
         let (mut commit, mut cancel) = (false, false);
-        egui::Area::new(egui::Id::new("dim-edit"))
+        egui::Area::new(egui::Id::unique("dim-edit"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
             .show(ui.ctx(), |ui| {
@@ -547,7 +547,7 @@ impl AppState {
             return;
         };
         let mut answer = None;
-        egui::Area::new(egui::Id::new("delete-prompt"))
+        egui::Area::new(egui::Id::unique("delete-prompt"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_CENTER)
             .fixed_pos(rect.center())
@@ -569,7 +569,7 @@ impl AppState {
         // The Delete key that asked for this mustn't answer it, so only
         // from the next frame on.
         let frame = ui.ctx().cumulative_frame_nr();
-        let id = egui::Id::new("delete-prompt-asked");
+        let id = egui::Id::unique("delete-prompt-asked");
         let asked = ui.data_mut(|d| {
             let seen = d.get_temp::<(u64, u64)>(id);
             // A gap means this is a new prompt.
@@ -617,7 +617,7 @@ impl AppState {
             return;
         };
         let mut delete = false;
-        let area = egui::Area::new(egui::Id::new("glyph_menu"))
+        let area = egui::Area::new(egui::Id::unique("glyph_menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
             .show(ui.ctx(), |ui| {
@@ -1398,6 +1398,7 @@ fn draw_rubber_band(painter: &egui::Painter, start: Pos2, now: Pos2) {
 mod chain_tests {
     use super::*;
     use crate::app::Status;
+    use crate::testutil::Cleared as _;
     use egui::{Event, PointerButton, RawInput, pos2, vec2};
 
     fn frame(c: &mut AppState, ctx: &egui::Context, t: f64, events: Vec<Event>) {
@@ -1412,7 +1413,9 @@ mod chain_tests {
         };
         let settings = Settings::default();
         let mut status = Status::default();
-        let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+        let _ = ctx
+            .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+            .cleared();
     }
 
     fn press(p: egui::Pos2, pressed: bool) -> Event {
@@ -1535,6 +1538,7 @@ mod chain_tests {
 #[allow(clippy::unwrap_used)]
 mod typing_tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use egui::{Event, Key, Modifiers, RawInput};
 
     fn key(k: Key) -> Event {
@@ -1561,7 +1565,9 @@ mod typing_tests {
             events: vec![key(Key::Tab), Event::Text("8".into()), key(Key::Enter)],
             ..RawInput::default()
         };
-        let _ = ctx.run_ui(input, |ui| c.tool_keys(ui, Units::Inch));
+        let _ = ctx
+            .run_ui(input, |ui| c.tool_keys(ui, Units::Inch))
+            .cleared();
         let tool = c.tools.host.tool();
         assert_eq!(tool.polygon().map(|p| p.0), Some(8), "sides, as typed");
         let f = tool.fields(Vec2::new(10.0, 0.0)).unwrap();
@@ -1629,6 +1635,7 @@ mod snap_tests {
 #[allow(clippy::unwrap_used)]
 mod close_tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use locus_doc::{EntityId, Geom};
 
     /// A pen square at 10 pt/mm, drawn up to its fourth corner, with grid
@@ -1743,10 +1750,12 @@ mod close_tests {
                     events,
                     ..RawInput::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
-                    let rect = ui.max_rect();
-                    app.delete_prompt(ui, rect);
-                });
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        let rect = ui.max_rect();
+                        app.delete_prompt(ui, rect);
+                    })
+                    .cleared();
             };
             // The press that asked is ignored.
             frame(&mut app, vec![press(Key::Delete)]);

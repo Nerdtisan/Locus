@@ -283,6 +283,7 @@ fn place_ui(ui: &mut Ui, place: &crate::library_folder::Place) -> Option<Ask> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #565: it opens, draws every section, and the renderer that isn't
     /// there is disabled.
@@ -312,9 +313,10 @@ mod tests {
                 let ctx = ui.ctx().clone();
                 p.show(&ctx, s, &info);
             })
+            .cleared()
         };
         let _ = frame(&mut p, &mut s);
-        let id = egui::Id::new(("locus-dialog", "Preferences"));
+        let id = egui::Id::unique(("locus-dialog", "Preferences"));
         assert!(ctx.memory(|m| m.area_rect(id)).is_none(), "closed");
         p.open();
         let _ = frame(&mut p, &mut s);
@@ -351,6 +353,7 @@ mod tests {
             ctx.run_ui(input, |ui| {
                 contents(ui, &mut settings, &library);
             })
+            .cleared()
         };
         let _ = frame();
         let over: Vec<String> = frame()

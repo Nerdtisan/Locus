@@ -38,6 +38,8 @@ mod scene;
 mod settings;
 mod shapes;
 mod state;
+#[cfg(test)]
+mod testutil;
 mod theme;
 mod tool;
 mod toolbar;

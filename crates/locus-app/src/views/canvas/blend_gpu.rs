@@ -720,7 +720,7 @@ impl Gpu {
             module: &'a wgpu::ShaderModule,
             vs: &'a str,
             fs: &'a str,
-            buffers: &'a [wgpu::VertexBufferLayout<'a>],
+            buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
             format: wgpu::TextureFormat,
             samples: u32,
             blend: Option<wgpu::BlendState>,
@@ -762,11 +762,11 @@ impl Gpu {
         let combine_pl = pipeline_layout(&[&pictures_layout, &combine_layout]);
         let show_pl = pipeline_layout(&[&show_layout]);
         let attrs = wgpu::vertex_attr_array![0 => Float32x2];
-        let fan_buffers = [wgpu::VertexBufferLayout {
+        let fan_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: 8,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attrs,
-        }];
+        })];
         let fan = pipeline(Spec {
             layout: &fan_layout,
             module: &shapes,
@@ -1176,7 +1176,7 @@ impl Gpu {
         queue.submit([enc.finish()]);
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let data = buffer.slice(..).get_mapped_range();
+        let data = buffer.slice(..).get_mapped_range().ok()?;
         let (row, line) = (row as usize, w as usize * 4);
         let mut out = Vec::with_capacity(line * h as usize);
         for y in 0..h as usize {

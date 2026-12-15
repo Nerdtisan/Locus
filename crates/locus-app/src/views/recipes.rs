@@ -118,7 +118,7 @@ impl RecipesView {
                 let n = seen.entry(r.kind.name()).or_default();
                 *n += 1;
                 // A global id, so the Timeline's Edit can open the row (#446).
-                let id = egui::Id::new(("browser-recipe", *rid));
+                let id = egui::Id::unique(("browser-recipe", *rid));
                 egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,

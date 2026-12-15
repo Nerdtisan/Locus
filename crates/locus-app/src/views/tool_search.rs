@@ -122,7 +122,7 @@ impl ToolSearch {
             self.sel = self.sel.saturating_sub(1);
         }
         let mut run: Option<&Action> = None;
-        let area = egui::Area::new(egui::Id::new("locus-tool-search"))
+        let area = egui::Area::new(egui::Id::unique("locus-tool-search"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
             .constrain(true)

@@ -54,7 +54,7 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>, canvas: egui::
     if !canvas.is_positive() {
         return;
     }
-    egui::Area::new(egui::Id::new("nav-bar"))
+    egui::Area::new(egui::Id::unique("nav-bar"))
         .order(egui::Order::Middle)
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(pos2(canvas.center().x, canvas.bottom() - 10.0))

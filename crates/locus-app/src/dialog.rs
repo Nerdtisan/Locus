@@ -132,7 +132,7 @@ impl<'open> Dialog<'open> {
         // A fresh id (#361): windows sized before default sizes existed had
         // their cramped size stored under the bare title, which egui would
         // keep reusing. From here the user's own resize is what is kept.
-        let id = Id::new(("locus-dialog", self.title.as_str()));
+        let id = Id::unique(("locus-dialog", self.title.as_str()));
         let mut w = egui::Window::new(self.title.as_str())
             .id(id)
             .resizable(self.resizable)
@@ -172,7 +172,7 @@ impl<'open> Dialog<'open> {
     fn show_os<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         let id = ViewportId::from_hash_of(("locus-dialog", &self.title));
         // The size the user last left a resizable dialog at (#361).
-        let size_key = Id::new(id).with("size");
+        let size_key = Id::unique(id).with("size");
         let remembered = if self.resizable {
             ctx.data_mut(|d| d.get_persisted::<Vec2>(size_key))
         } else {
@@ -180,7 +180,7 @@ impl<'open> Dialog<'open> {
         };
         // Fixed for as long as the window is open: a builder that changes
         // makes egui resize (or move) the window every frame.
-        let open_key = Id::new(id).with("open-size");
+        let open_key = Id::unique(id).with("open-size");
         let default = self.initial_size();
         let size = ctx.data_mut(|d| {
             *d.get_temp_mut_or_insert_with(open_key, || {
@@ -192,7 +192,7 @@ impl<'open> Dialog<'open> {
         // the main window moves.
         let main = ctx.input(|i| i.viewport().inner_rect);
         let pos = ctx.data_mut(|d| {
-            *d.get_temp_mut_or_insert_with(Id::new(id).with("pos"), || {
+            *d.get_temp_mut_or_insert_with(Id::unique(id).with("pos"), || {
                 main.map_or(Pos2::new(200.0, 200.0), |r| centred(r, size))
             })
         });
@@ -240,7 +240,7 @@ impl<'open> Dialog<'open> {
             *open = false;
             // Re-centre next time it opens, at the size it was left.
             ctx.data_mut(|d| {
-                d.remove::<Pos2>(Id::new(id).with("pos"));
+                d.remove::<Pos2>(Id::unique(id).with("pos"));
                 d.remove::<Vec2>(open_key);
             });
         }
@@ -330,14 +330,14 @@ pub(crate) fn footer(
 /// The user asked for the OS window `id`: [`come_to_front`] brings it to the
 /// front when it is next drawn (#712).
 pub(crate) fn ask_front(ctx: &Context, id: ViewportId) {
-    ctx.data_mut(|d| d.insert_temp(Id::new(id).with("front"), true));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(id).with("front"), true));
 }
 
 /// Call inside the OS window `id`: takes the focus, once, if the user asked
 /// for the window. A window can't take it while `hidden` (the frame it
 /// opens, see [`opening`]), so then it does on the next frame.
 pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
-    let key = Id::new(id).with("front");
+    let key = Id::unique(id).with("front");
     if !hidden && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some() {
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
     }
@@ -350,14 +350,14 @@ const FOCUS: &str = "locus-window-focused";
 /// arrives; what the main window knows of it is a frame behind.
 pub(crate) fn note_focus(ctx: &Context) {
     if ctx.input(|i| i.focused) {
-        ctx.data_mut(|d| d.insert_temp(Id::new(FOCUS), true));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(FOCUS), true));
     }
 }
 
 /// Does any of Locus's windows have the focus? Call once a frame, from the
 /// main window, after every window was shown.
 pub(crate) fn app_focused(ctx: &Context) -> bool {
-    let other = ctx.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS)));
+    let other = ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(FOCUS)));
     other.unwrap_or(false) || ctx.input(|i| i.focused)
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn app_focused(ctx: &Context) -> bool {
 /// appears once, where it belongs. Keyed by the viewport and the parent's
 /// pass counter, so a dialog or pane that closes and reopens hides again.
 pub(crate) fn opening(ctx: &Context, id: ViewportId) -> bool {
-    let key = Id::new(id).with("locus-last-pass");
+    let key = Id::unique(id).with("locus-last-pass");
     let now = ctx.cumulative_pass_nr();
     let last = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(key);
@@ -399,6 +399,7 @@ fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #458: an OS window is hidden only on the pass it (re)opens.
     #[test]
@@ -463,16 +464,18 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..3 {
-            let _ = ctx.run_ui(input(), |ui| {
-                Dialog::new("Restored")
-                    .resizable(false)
-                    .show(ui.ctx(), |ui| {
-                        ui.label("Restored your autosaved sketch from this browser.")
-                    });
-            });
+            let _ = ctx
+                .run_ui(input(), |ui| {
+                    Dialog::new("Restored")
+                        .resizable(false)
+                        .show(ui.ctx(), |ui| {
+                            ui.label("Restored your autosaved sketch from this browser.")
+                        });
+                })
+                .cleared();
         }
         let rect = ctx
-            .memory(|m| m.area_rect(Id::new(("locus-dialog", "Restored"))))
+            .memory(|m| m.area_rect(Id::unique(("locus-dialog", "Restored"))))
             .expect("the window was drawn");
         assert!(rect.width() >= DEFAULT_SIZE.x - 20.0, "{rect:?}");
     }
@@ -489,15 +492,17 @@ mod tests {
             ..Default::default()
         };
         for _ in 0..3 {
-            let _ = ctx.run_ui(input(), |ui| {
-                Dialog::new("Plugin manager")
-                    .resizable(true)
-                    .default_size([680.0, 480.0])
-                    .show(ui.ctx(), |ui| ui.label("No plugins installed."));
-            });
+            let _ = ctx
+                .run_ui(input(), |ui| {
+                    Dialog::new("Plugin manager")
+                        .resizable(true)
+                        .default_size([680.0, 480.0])
+                        .show(ui.ctx(), |ui| ui.label("No plugins installed."));
+                })
+                .cleared();
         }
         let rect = ctx
-            .memory(|m| m.area_rect(Id::new(("locus-dialog", "Plugin manager"))))
+            .memory(|m| m.area_rect(Id::unique(("locus-dialog", "Plugin manager"))))
             .expect("the window was drawn");
         assert!(rect.width() >= 660.0, "{rect:?}");
         assert!(rect.height() >= 440.0, "{rect:?}");
@@ -510,19 +515,23 @@ mod tests {
         let ctx = Context::default();
         assert!(ctx.embed_viewports());
         let mut drawn = false;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let r = Dialog::new("Test").show(ui.ctx(), |_| {
-                drawn = true;
-                7
-            });
-            assert_eq!(r, Some(7));
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let r = Dialog::new("Test").show(ui.ctx(), |_| {
+                    drawn = true;
+                    7
+                });
+                assert_eq!(r, Some(7));
+            })
+            .cleared();
         assert!(drawn);
         let mut open = false;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let r = Dialog::new("Closed").open(&mut open).show(ui.ctx(), |_| 1);
-            assert_eq!(r, None);
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let r = Dialog::new("Closed").open(&mut open).show(ui.ctx(), |_| 1);
+                assert_eq!(r, None);
+            })
+            .cleared();
     }
 
     /// #517: every window reads Enter and Esc through the shared helpers, so

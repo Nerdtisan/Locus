@@ -446,7 +446,7 @@ fn drop_layer(ui: &Ui, order: &[LayerId], rects: &[egui::Rect]) -> Option<Comman
     let slot = drop_slot(rects, p.y);
     let y = rects.get(slot).map_or(list.bottom(), |r| r.top());
     let accent = crate::theme::tokens(ui).accent;
-    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.id()))
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id()))
         .hline(list.x_range(), y, egui::Stroke::new(2.0, accent));
     if !ui.input(|i| i.pointer.any_released()) {
         return None;
@@ -462,7 +462,7 @@ fn drop_layer(ui: &Ui, order: &[LayerId], rects: &[egui::Rect]) -> Option<Comman
 
 /// The row's ⋮⋮ grip: drag it to reorder the layer (#462).
 fn grip(ui: &mut Ui, id: LayerId) {
-    let r = ui.dnd_drag_source(egui::Id::new(("layer-grip", id)), LayerDrag(id), |ui| {
+    let r = ui.dnd_drag_source(egui::Id::unique(("layer-grip", id)), LayerDrag(id), |ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 18.0), Sense::hover());
         let c = ui.visuals().weak_text_color();
         for dx in [-1.5, 1.5] {
@@ -1096,11 +1096,14 @@ impl LayersView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn frame(lv: &mut LayersView, app: &mut AppState) {
         let ctx = egui::Context::default();
         let settings = Settings::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| lv.ui(ui, app, &settings));
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| lv.ui(ui, app, &settings))
+            .cleared();
     }
 
     /// Picking a layer row makes it active and the Inspector's subject; a
@@ -1157,11 +1160,13 @@ mod tests {
             ..Wants::default()
         });
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            if let Some(w) = want.take() {
-                lv.apply_wants(&mut app, w, ui, &Settings::default());
-            }
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                if let Some(w) = want.take() {
+                    lv.apply_wants(&mut app, w, ui, &Settings::default());
+                }
+            })
+            .cleared();
         assert_eq!(app.doc.active_layer, first);
         assert_eq!(app.view.browser_layer, Some(first));
         assert!(app.selection.items.is_empty());

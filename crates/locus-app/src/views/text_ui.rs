@@ -411,7 +411,7 @@ pub fn controls(
         out.style = true;
     }
     out.style |= font_picker(ui, s, cat);
-    egui::Grid::new(ui.id().with("text-style"))
+    egui::Grid::new(ui.scope_id().with("text-style"))
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Height");
@@ -549,7 +549,7 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
             }
         }
     });
-    let id = ui.id().with("font-list-height");
+    let id = ui.scope_id().with("font-list-height");
     let mut height = ui.data_mut(|d| *d.get_persisted_mut_or(id, LIST_HEIGHT_DEFAULT));
     let rows = cat.rows();
     let mut remove = None;
@@ -841,6 +841,7 @@ mod web {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod spacing_tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #491: Letter spacing is a draggable box like Height and Line
     /// spacing: no slider, and no 10 mm cap on what it shows or keeps.
@@ -858,6 +859,7 @@ mod spacing_tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 let _ = controls(ui, &mut s, &mut cat, true, 2, false);
             })
+            .cleared()
         };
         let _ = run();
         let out = run();

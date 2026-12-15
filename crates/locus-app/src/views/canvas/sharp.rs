@@ -436,6 +436,7 @@ fn oldest(used: impl Iterator<Item = u64>) -> Option<usize> {
 #[allow(clippy::unwrap_used)] // fixtures built in the test
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use locus_geom::Vec2;
 
     const BADGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="50mm" viewBox="0 0 80 50">
@@ -512,9 +513,11 @@ mod tests {
                 time: Some(start + f64::from(i) * 0.02),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
-                out = cache.texture(ui.ctx(), LayerId::new(1), img, part, (1400.0, 800.0));
-            });
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    out = cache.texture(ui.ctx(), LayerId::new(1), img, part, (1400.0, 800.0));
+                })
+                .cleared();
             if out.is_some() {
                 break;
             }
@@ -547,9 +550,11 @@ mod tests {
             ..Default::default()
         };
         let mut out = Some((egui::TextureId::default(), all()));
-        let _ = ctx.run_ui(input, |ui| {
-            out = cache.texture(ui.ctx(), LayerId::new(1), &img, all(), (10.0, 10.0));
-        });
+        let _ = ctx
+            .run_ui(input, |ui| {
+                out = cache.texture(ui.ctx(), LayerId::new(1), &img, all(), (10.0, 10.0));
+            })
+            .cleared();
         assert_eq!(out, None);
     }
 

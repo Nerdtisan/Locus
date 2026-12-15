@@ -623,7 +623,7 @@ pub(crate) fn presets_row(
 ) -> Option<GradientPatch> {
     shown.iter().flatten().find(|f| f.painted().is_some())?;
     let choices = distinct(shown);
-    let id = egui::Id::new("locus.gradient.preset_name");
+    let id = egui::Id::unique("locus.gradient.preset_name");
     let mut state: PresetMenu = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     // The first preset's gradient while the choice no longer exists.
     let which = state.which.min(choices.len().saturating_sub(1));
@@ -827,7 +827,7 @@ pub(crate) fn expand_row(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Ex
     if gs.is_empty() {
         return None;
     }
-    let id = egui::Id::new("locus.gradient.bands");
+    let id = egui::Id::unique("locus.gradient.bands");
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(DEFAULT_BANDS);
     let mut out = None;
     ui.horizontal(|ui| {
@@ -1140,6 +1140,7 @@ pub(crate) fn hatch_notes(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn red() -> Gradient {
         Gradient::linear_from([200, 0, 0])
@@ -1251,9 +1252,11 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut out = None;
-            let _ = ctx.run_ui(input, |ui| {
-                out = presets_row(ui, &shown, settings);
-            });
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    out = presets_row(ui, &shown, settings);
+                })
+                .cleared();
             out
         };
         let click = |at: egui::Pos2| {
@@ -1270,7 +1273,7 @@ mod tests {
                 vec![],
             ]
         };
-        let edit = egui::Id::new("locus.gradient.preset_name").with("edit");
+        let edit = egui::Id::unique("locus.gradient.preset_name").with("edit");
         frame(&mut settings, vec![]);
         for e in click(egui::pos2(20.0, 12.0)) {
             frame(&mut settings, e);
@@ -1343,9 +1346,11 @@ mod tests {
                 events,
                 ..egui::RawInput::default()
             };
-            let out = ctx.run_ui(input, |ui| {
-                presets_row(ui, &shown, settings);
-            });
+            let out = ctx
+                .run_ui(input, |ui| {
+                    presets_row(ui, &shown, settings);
+                })
+                .cleared();
             out.shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
@@ -1371,7 +1376,7 @@ mod tests {
                 vec![],
             ]
         };
-        let edit = egui::Id::new("locus.gradient.preset_name").with("edit");
+        let edit = egui::Id::unique("locus.gradient.preset_name").with("edit");
         frame(&mut settings, vec![]);
         for e in click(egui::pos2(20.0, 12.0)) {
             frame(&mut settings, e);
@@ -1533,7 +1538,9 @@ mod tests {
                     ..egui::RawInput::default()
                 };
                 let mut edit = None;
-                let out = ctx.run_ui(input, |ui| edit = fields(ui, shown, [0; 3]));
+                let out = ctx
+                    .run_ui(input, |ui| edit = fields(ui, shown, [0; 3]))
+                    .cleared();
                 let mut texts = Vec::new();
                 for s in &out.shapes {
                     if let egui::Shape::Text(t) = &s.shape {
@@ -1615,10 +1622,12 @@ mod tests {
                     too_dense: None,
                 };
                 let svg = locus_export::profile::find("generic-svg", &[]).unwrap();
-                let out = ctx.run_ui(input, |ui| {
-                    fields(ui, &shown, [0; 3]);
-                    hatch_notes(ui, std::slice::from_ref(&use_), Some(&svg));
-                });
+                let out = ctx
+                    .run_ui(input, |ui| {
+                        fields(ui, &shown, [0; 3]);
+                        hatch_notes(ui, std::slice::from_ref(&use_), Some(&svg));
+                    })
+                    .cleared();
                 texts = out
                     .shapes
                     .iter()
@@ -1664,9 +1673,11 @@ mod tests {
                     )),
                     ..egui::RawInput::default()
                 };
-                let out = ctx.run_ui(input, |ui| {
-                    hatch_notes(ui, std::slice::from_ref(&dense), None);
-                });
+                let out = ctx
+                    .run_ui(input, |ui| {
+                        hatch_notes(ui, std::slice::from_ref(&dense), None);
+                    })
+                    .cleared();
                 texts = out
                     .shapes
                     .iter()

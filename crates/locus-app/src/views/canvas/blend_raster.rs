@@ -242,6 +242,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
     use locus_doc::region_fill::RegionFill;
@@ -286,7 +287,9 @@ mod tests {
                 ..Default::default()
             };
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         };
         for _ in 0..3 {
             frame(&mut c, 0.02);
@@ -353,7 +356,9 @@ mod tests {
                 ..Default::default()
             };
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         }
         assert!(c.view.blend.gpu.frame.is_none(), "the GPU's frame is gone");
         assert!(c.view.blend.shown.is_some(), "Raster draws it");
