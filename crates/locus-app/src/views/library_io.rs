@@ -14,9 +14,8 @@ use locus_export::library::{self, Choice, Fate, ImportPlan, Incoming, LibKind, L
 
 use crate::settings::Settings;
 
-/// The kinds the library holds so far: machine profiles and toolbar pins
-/// move into it in a later step (ADR 0020 §8).
-pub const KINDS: [LibKind; 2] = [LibKind::Gradients, LibKind::Brushes];
+/// The kinds, in the order the windows list them.
+pub const KINDS: [LibKind; 4] = LibKind::ALL;
 
 /// The export window: which kinds go into the file.
 #[derive(Debug)]
@@ -205,6 +204,8 @@ fn file_name(kinds: &BTreeSet<LibKind>) -> String {
     match kinds.iter().collect::<Vec<_>>().as_slice() {
         [LibKind::Gradients] => "gradients.locuslib".to_owned(),
         [LibKind::Brushes] => "brushes.locuslib".to_owned(),
+        [LibKind::Machines] => "machine-profiles.locuslib".to_owned(),
+        [LibKind::Toolbar] => "toolbar-pins.locuslib".to_owned(),
         _ => "library.locuslib".to_owned(),
     }
 }
@@ -271,17 +272,6 @@ fn import_ui(ui: &mut Ui, i: &mut Import, ours: &Library) -> Option<Step> {
             } else {
                 format!("{} items are", i.plan.already)
             }
-        ));
-    }
-    let later: Vec<String> = LibKind::ALL
-        .into_iter()
-        .filter(|k| !KINDS.contains(k) && k.len(&i.theirs) > 0)
-        .map(|k| k.count(k.len(&i.theirs)))
-        .collect();
-    if !later.is_empty() {
-        ui.weak(format!(
-            "The file also has {}. This version of Locus imports gradients and brushes only, so they are left out.",
-            later.join(" and ")
         ));
     }
     if i.plan.items.is_empty() {
@@ -395,14 +385,37 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
     }
 }
 
+/// What a person needs to tell the item from another, where it has no
+/// picture: a profile's format and bed, a toolbar group's pins.
+fn details(lib: &Library, kind: LibKind, i: usize) -> Option<String> {
+    match kind {
+        LibKind::Gradients | LibKind::Brushes => None,
+        LibKind::Machines => lib.machines.get(i).map(|m| {
+            let format = m.format.to_uppercase();
+            m.bed.as_ref().map_or(format.clone(), |b| {
+                format!("{format}, bed {} × {} mm", b.width_mm, b.height_mm)
+            })
+        }),
+        LibKind::Toolbar => lib.toolbar.get(i).map(|t| match t.pins.len() {
+            1 => "1 pin".to_owned(),
+            n => format!("{n} pins"),
+        }),
+    }
+}
+
 fn item_row(ui: &mut Ui, item: &Incoming, theirs: &Library, ours: &Library, choice: &mut Choice) {
     match item.fate {
         Fate::New => {
             ui.horizontal(|ui| {
                 let mut on = *choice != Choice::Skip;
                 picture(ui, theirs, item.kind, item.index);
-                if crate::theme::checkbox(ui, &mut on, &item.name).changed() {
+                if crate::theme::checkbox(ui, &mut on, name_of(theirs, item.kind, item.index))
+                    .changed()
+                {
                     *choice = if on { Choice::KeepBoth } else { Choice::Skip };
+                }
+                if let Some(d) = details(theirs, item.kind, item.index) {
+                    ui.weak(d);
                 }
                 ui.weak("new");
             });
@@ -410,8 +423,13 @@ fn item_row(ui: &mut Ui, item: &Incoming, theirs: &Library, ours: &Library, choi
         Fate::Clash { ours: j, by_name } => {
             ui.horizontal_wrapped(|ui| {
                 picture(ui, theirs, item.kind, item.index);
-                ui.label(&item.name);
-                let why = if by_name {
+                ui.label(name_of(theirs, item.kind, item.index));
+                if let Some(d) = details(theirs, item.kind, item.index) {
+                    ui.weak(d);
+                }
+                let why = if item.kind == LibKind::Toolbar {
+                    "is different from yours"
+                } else if by_name {
                     "has the name of one of yours"
                 } else {
                     "is a changed copy of one of yours"
@@ -421,6 +439,9 @@ fn item_row(ui: &mut Ui, item: &Incoming, theirs: &Library, ours: &Library, choi
                     ui.horizontal(|ui| {
                         picture(ui, ours, item.kind, j);
                         ui.label(name_of(ours, item.kind, j));
+                        if let Some(d) = details(ours, item.kind, j) {
+                            ui.weak(d);
+                        }
                     });
                 });
             });
@@ -445,7 +466,10 @@ fn name_of(lib: &Library, kind: LibKind, i: usize) -> String {
         LibKind::Gradients => lib.gradients.get(i).map(|g| g.name.clone()),
         LibKind::Brushes => lib.brushes.get(i).map(|b| b.name.clone()),
         LibKind::Machines => lib.machines.get(i).map(|m| m.name.clone()),
-        LibKind::Toolbar => lib.toolbar.get(i).map(|t| t.group.clone()),
+        LibKind::Toolbar => lib
+            .toolbar
+            .get(i)
+            .map(|t| crate::toolbar::group_name(&t.group)),
     }
     .unwrap_or_default()
 }
@@ -553,6 +577,58 @@ mod tests {
         let k = |v: &[LibKind]| v.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(file_name(&k(&[LibKind::Gradients])), "gradients.locuslib");
         assert_eq!(file_name(&k(&KINDS)), "library.locuslib");
+    }
+
+    /// #571 step 4: a toolbar group can't be kept twice, so nothing happens
+    /// to it unasked; a profile's id survives Replace, for documents.
+    #[test]
+    fn profiles_and_pins_import_too() {
+        use locus_export::library::ToolbarGroup;
+        let machine = |id: &str, name: &str, format: &str| {
+            let mut p = locus_export::profile::presets().remove(0);
+            (p.id, p.name, p.format) = (id.into(), name.into(), format.into());
+            p
+        };
+        let pins = |p: &str| ToolbarGroup {
+            group: "select".into(),
+            pins: vec![p.into()],
+        };
+        let mut s = Settings::default();
+        s.library.machines = vec![machine("mine", "Laser", "svg")];
+        s.library.toolbar = vec![pins("select.chain")];
+        let text = library::write(&Library {
+            machines: vec![
+                machine("theirs", "Laser", "dxf"),
+                machine("new", "Plotter", "svg"),
+            ],
+            toolbar: vec![pins("select.select")],
+            ..Library::default()
+        });
+        let mut io = LibraryIo::default();
+        assert_eq!(io.start_import("x.locuslib", &text, &s), None);
+        let i = io.import.as_mut().unwrap();
+        assert_eq!(
+            i.choices,
+            [Choice::KeepBoth, Choice::KeepBoth, Choice::Skip]
+        );
+        i.choices = vec![Choice::Replace, Choice::KeepBoth, Choice::Replace];
+        let done = library::apply_import(&s.library, &i.theirs, &i.plan, &i.choices).library;
+        assert_eq!(done.machines[0].id, "mine");
+        assert_eq!(done.machines[0].format, "dxf");
+        assert_eq!(done.machines[1].id, "new");
+        assert_eq!(done.toolbar, [pins("select.select")]);
+        assert_eq!(name_of(&done, LibKind::Toolbar, 0), "Select");
+        assert_eq!(
+            details(&done, LibKind::Toolbar, 0).as_deref(),
+            Some("1 pin")
+        );
+    }
+
+    #[test]
+    fn everything_is_ticked_for_export() {
+        let mut io = LibraryIo::default();
+        io.open_export();
+        assert_eq!(io.export.unwrap().ticked.len(), LibKind::ALL.len());
     }
 
     #[test]

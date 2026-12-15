@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The live user library (#571 step 2, ADR 0020): where `library.locuslib`
-//! is kept, the move of gradient presets and brushes out of the settings,
-//! backups, and merging with another Locus that shares the file.
+//! is kept, the move of gradient presets, brushes, machine profiles and
+//! toolbar pins out of the settings, backups, and merging with another Locus that shares the file.
 //!
 //! The library in use is `Settings::library`; this module reads it in,
 //! writes it out when it changes, and merges what another computer (or a
 //! second Locus) wrote meanwhile (`library::merge`, ADR 0020 §5).
 //!
-//! The settings' own `gradient_presets` and `brushes` are left as they were
-//! at the move (frozen, not deleted), so an older Locus still finds the
+//! The settings' own `gradient_presets`, `brushes` and `profiles`, and the
+//! stored toolbar pins, are left as they were at the move (frozen, not deleted), so an older Locus still finds the
 //! state from before the upgrade. Until the move has worked, the settings
-//! stay the home of both and edits go there.
+//! stay their home and edits go there.
 //!
 //! Nothing here logs a path or anything from the file.
 
@@ -22,9 +22,10 @@ use crate::settings::{GradientPreset, Settings};
 /// `backup-1`, and the older ones move down, to this many.
 pub const BACKUPS: usize = 5;
 
-/// The kinds moved out of the settings in this step. Machines and toolbar
-/// pins follow in step 4, added to this list the same way.
-pub const MOVED_KINDS: [&str; 2] = ["gradients", "brushes"];
+/// The kinds moved out of the settings. A version that moves one more adds
+/// it here: only the kinds not moved yet are taken from the settings, so
+/// what was deleted from the library since an earlier move stays deleted.
+pub const MOVED_KINDS: [&str; 4] = ["gradients", "brushes", "machines", "toolbar"];
 
 /// The names a [`Store`] knows. Each store maps them to a file or a key.
 pub const LIBRARY: &str = "library";
@@ -159,7 +160,7 @@ pub fn platform_store() -> Option<Box<dyn Store>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Home {
-    /// The move hasn't worked yet: the settings keep gradients and brushes.
+    /// The move hasn't worked yet: the settings keep it all.
     Settings,
     /// The library file is the home.
     Live,
@@ -185,7 +186,7 @@ pub struct LibraryState {
 }
 
 impl LibraryState {
-    /// Reads the library at start, moving gradients and brushes out of the
+    /// Reads the library at start, moving the kinds it holds out of the
     /// settings the first time (ADR 0020 §6). `settings_json` is the
     /// settings as stored, kept once as a backup before anything moves.
     pub fn start(
@@ -202,24 +203,29 @@ impl LibraryState {
             said: None,
             missing: false,
         };
-        let moved = MOVED_KINDS
-            .iter()
-            .all(|k| settings.library_moved.iter().any(|m| m == k));
-        if moved {
-            s.open(settings);
-        } else {
+        let unmoved = unmoved(settings);
+        if unmoved.len() == MOVED_KINDS.len() {
             s.migrate(settings, settings_json);
+        } else {
+            s.open(settings, &unmoved);
         }
         s
     }
 
-    /// The library has moved: read it.
-    fn open(&mut self, settings: &mut Settings) {
+    /// The library has moved: read it, and bring in the kinds in `unmoved`,
+    /// which an earlier version left in the settings.
+    fn open(&mut self, settings: &mut Settings, unmoved: &[&str]) {
         match self.read() {
             Ok(Some(lib)) => {
-                settings.library = lib.clone();
+                let added = from_settings(settings, unmoved);
+                settings.library = library::merge(&Library::default(), &added, &lib);
                 self.base = lib;
                 self.home = Home::Live;
+                if settings.library == self.base {
+                    self.mark_moved(settings);
+                } else {
+                    self.save(settings);
+                }
             }
             Ok(None) => {
                 // No file although the settings say it moved: deleted, or the
@@ -230,16 +236,22 @@ impl LibraryState {
                 self.migrate(settings, None);
                 if self.home == Home::Live {
                     self.say(
-                        "The library file was missing, so gradients and brushes \
-                         were moved to it again from the settings."
+                        "The library file was missing, so what the settings \
+                         still had was moved to it again."
                             .to_owned(),
                     );
                 }
             }
             Err(why) => {
                 // Use the settings as they were at the move, read only.
-                settings.library = from_settings(settings);
-                self.base = settings.library.clone();
+                settings.library = from_settings(settings, &MOVED_KINDS);
+                // What hasn't moved yet isn't in the base: if the file can
+                // be used again later, it counts as added, not deleted.
+                let moved: Vec<&str> = MOVED_KINDS
+                    .into_iter()
+                    .filter(|k| !unmoved.contains(k))
+                    .collect();
+                self.base = from_settings(settings, &moved);
                 self.home = Home::Blocked;
                 self.say(format!(
                     "The library can't be used: {why}. Changes aren't saved."
@@ -251,7 +263,7 @@ impl LibraryState {
     /// The first start with a library: build it from the settings, merge
     /// it into a file already there, write, read back and compare.
     fn migrate(&mut self, settings: &mut Settings, settings_json: Option<&str>) {
-        let built = from_settings(settings);
+        let built = from_settings(settings, &MOVED_KINDS);
         settings.library = built.clone();
         self.base = built.clone();
         let Some(store) = self.store.as_mut() else {
@@ -267,7 +279,7 @@ impl LibraryState {
             Ok(there) => there,
             Err(why) => {
                 self.say(format!(
-                    "The library can't be used: {why}. Gradients and brushes stay in the settings."
+                    "The library can't be used: {why}. What you have made stays in the settings."
                 ));
                 return;
             }
@@ -287,17 +299,26 @@ impl LibraryState {
                 settings.library = lib.clone();
                 self.base = lib;
                 self.home = Home::Live;
-                for k in MOVED_KINDS {
-                    if !settings.library_moved.iter().any(|m| m == k) {
-                        settings.library_moved.push(k.to_owned());
-                    }
-                }
+                self.mark_moved(settings);
             }
             Err(why) => self.say(format!(
-                "Gradients and brushes couldn't move to the library ({why}). \
-                 They stay in the settings; Locus tries again next start."
+                "What you have made couldn't move to the library ({why}). \
+                 It stays in the settings; Locus tries again next start."
             )),
         }
+    }
+
+    /// Every kind is in the library file now.
+    fn mark_moved(&mut self, settings: &mut Settings) {
+        for k in unmoved(settings) {
+            settings.library_moved.push(k.to_owned());
+        }
+    }
+
+    /// Are the settings still the library's home?
+    #[must_use]
+    pub fn in_settings(&self) -> bool {
+        self.home == Home::Settings
     }
 
     /// The window got focus back: another Locus may have changed the file.
@@ -339,6 +360,8 @@ impl LibraryState {
             Home::Settings => {
                 // Not moved yet: the settings keep it, as before.
                 settings.brushes.clone_from(&settings.library.brushes);
+                settings.profiles.clone_from(&settings.library.machines);
+                settings.stored_pins.clone_from(&settings.library.toolbar);
                 settings.gradient_presets = settings
                     .library
                     .gradients
@@ -369,6 +392,12 @@ impl LibraryState {
                     Ok(()) => {
                         self.base = settings.library.clone();
                         self.failed = None;
+                        // A move counts once it was read back (ADR 0020 §7).
+                        if !unmoved(settings).is_empty()
+                            && self.read().is_ok_and(|b| b.as_ref() == Some(&self.base))
+                        {
+                            self.mark_moved(settings);
+                        }
                     }
                     Err(why) => {
                         self.failed = Some(settings.library.clone());
@@ -473,10 +502,36 @@ pub fn write_rotated(store: &mut dyn Store, lib: &Library) -> Result<(), String>
     store.write(LIBRARY, &library::write(lib))
 }
 
-/// The library the settings hold: their gradient presets (each given a
-/// uid) and brushes. Nothing else in the settings reaches it.
+/// The kinds this computer's settings haven't handed to the library yet.
+fn unmoved(settings: &Settings) -> Vec<&'static str> {
+    MOVED_KINDS
+        .into_iter()
+        .filter(|k| !settings.library_moved.iter().any(|m| m == k))
+        .collect()
+}
+
+/// The library the settings hold, of `kinds` only: their gradient presets
+/// (each given a uid), brushes, machine profiles and toolbar pins. Nothing
+/// else in the settings reaches it.
 #[must_use]
-pub fn from_settings(settings: &Settings) -> Library {
+pub fn from_settings(settings: &Settings, kinds: &[&str]) -> Library {
+    let mut lib = all_from_settings(settings);
+    if !kinds.contains(&"gradients") {
+        lib.gradients.clear();
+    }
+    if !kinds.contains(&"brushes") {
+        lib.brushes.clear();
+    }
+    if !kinds.contains(&"machines") {
+        lib.machines.clear();
+    }
+    if !kinds.contains(&"toolbar") {
+        lib.toolbar.clear();
+    }
+    lib
+}
+
+fn all_from_settings(settings: &Settings) -> Library {
     let mut gradients: Vec<library::LibGradient> = Vec::new();
     for p in &settings.gradient_presets {
         let uid = crate::settings::gradient_uid(p, &gradients);
@@ -490,6 +545,8 @@ pub fn from_settings(settings: &Settings) -> Library {
     Library {
         gradients,
         brushes: settings.brushes.clone(),
+        machines: settings.profiles.clone(),
+        toolbar: settings.stored_pins.clone(),
         ..Library::default()
     }
 }
@@ -593,7 +650,7 @@ mod tests {
         assert_eq!(st.home, Home::Live);
         assert_eq!(names(&file(&m)), ["Sunset", "Sea", "Mine"]);
         assert_eq!(s.library, file(&m));
-        assert_eq!(s.library_moved, ["gradients", "brushes"]);
+        assert_eq!(s.library_moved, MOVED_KINDS);
         assert_eq!(m.kept.borrow().get(SETTINGS_BACKUP), json.as_ref());
         // Old keys stay as they were, for an older Locus.
         assert_eq!(s.gradient_presets.len(), 2);
@@ -642,7 +699,7 @@ mod tests {
         assert!(s.library_moved.is_empty());
         assert!(
             st.take_notice()
-                .is_some_and(|n| n.contains("stay in the settings"))
+                .is_some_and(|n| n.contains("in the settings"))
         );
         // Edits meanwhile are kept in the settings, as before.
         s.library.gradients.retain(|g| g.name == "Sea");
@@ -663,7 +720,7 @@ mod tests {
         let (m, store) = mem();
         let mut s = old_settings();
         let _ = LibraryState::start(store, &mut s, None);
-        assert_eq!(s.library_moved, ["gradients", "brushes"]);
+        assert_eq!(s.library_moved, MOVED_KINDS);
         // The settings travel without the library.
         let (fresh, store) = mem();
         let mut copied = s.clone();
@@ -698,7 +755,7 @@ mod tests {
         assert_eq!(names(&s.library), ["Sunset", "Sea", "Mine"]);
         assert!(
             st.take_notice()
-                .is_some_and(|n| n.contains("stay in the settings"))
+                .is_some_and(|n| n.contains("in the settings"))
         );
     }
 
@@ -820,15 +877,7 @@ mod tests {
         const MARK: &str = "MARKER-not-for-the-library";
         let (m, store) = mem();
         let mut s = old_settings();
-        s.profiles = locus_export::profile::presets()
-            .into_iter()
-            .take(1)
-            .map(|mut p| {
-                p.id = MARK.into();
-                p.name = MARK.into();
-                p
-            })
-            .collect();
+        s.library_folder = Some(MARK.into());
         s.library_moved = Vec::new();
         let json = s.to_json().expect("json");
         assert!(json.contains(MARK));
@@ -837,6 +886,106 @@ mod tests {
         assert!(!text.contains(MARK), "{text}");
         let lib = file(&m);
         assert!(lib.machines.is_empty() && lib.toolbar.is_empty() && lib.other.is_empty());
+    }
+
+    fn machine(id: &str) -> locus_export::MachineProfile {
+        let mut p = locus_export::profile::presets().remove(0);
+        p.id = id.into();
+        p.name = id.into();
+        p
+    }
+
+    fn pins(group: &str) -> library::ToolbarGroup {
+        library::ToolbarGroup {
+            group: group.into(),
+            pins: vec!["select.chain".into()],
+        }
+    }
+
+    /// Settings from a version that moved gradients and brushes only, and
+    /// has deleted a gradient since.
+    fn half_moved(m: &MemStore) -> Settings {
+        let mut s = old_settings();
+        let mut st = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        s.library.gradients.retain(|g| g.name != "Sunset");
+        st.save(&mut s);
+        s.library_moved = vec!["gradients".into(), "brushes".into()];
+        s.profiles = vec![machine("my-laser")];
+        s.stored_pins = vec![pins("select")];
+        s
+    }
+
+    #[test]
+    fn machines_and_pins_move_later_and_nothing_deleted_comes_back() {
+        let m = MemStore::default();
+        let mut s = half_moved(&m);
+        let st = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        assert!(st.saved(&s));
+        let lib = file(&m);
+        assert_eq!(names(&lib), ["Sea", "Mine"], "Sunset stays deleted");
+        assert_eq!(lib.machines, [machine("my-laser")]);
+        assert_eq!(lib.toolbar, [pins("select")]);
+        assert_eq!(s.library_moved, MOVED_KINDS);
+        assert_eq!(s.profiles.len(), 1, "frozen, for an older Locus");
+        // Deleted after the move: the frozen copy doesn't bring it back.
+        let mut st = st;
+        s.library.machines.clear();
+        st.save(&mut s);
+        let _ = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        assert!(s.library.machines.is_empty());
+    }
+
+    /// The disk refuses during the second move: they are in use all the
+    /// same, not marked as moved, and move when it works.
+    #[test]
+    fn a_later_move_that_fails_is_tried_again() {
+        let m = MemStore::default();
+        let mut s = half_moved(&m);
+        *m.refuse.borrow_mut() = Some("the disk is full".into());
+        let mut st = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        assert!(st.take_notice().is_some());
+        assert_eq!(s.library.machines.len(), 1);
+        assert_eq!(s.library_moved.len(), 2);
+        assert!(file(&m).machines.is_empty());
+        *m.refuse.borrow_mut() = None;
+        let _ = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        assert_eq!(file(&m).machines.len(), 1);
+        assert_eq!(s.library_moved, MOVED_KINDS);
+    }
+
+    /// The library can't be read at the second move, and can later on: the
+    /// profiles count as added then, not as deleted by another computer.
+    #[test]
+    fn a_library_usable_again_later_keeps_what_had_not_moved() {
+        let m = MemStore::default();
+        let mut s = half_moved(&m);
+        let good = m.kept.borrow()[LIBRARY].clone();
+        m.kept
+            .borrow_mut()
+            .insert(LIBRARY.into(), "not json".into());
+        let mut st = LibraryState::start(Some(Box::new(m.clone())), &mut s, None);
+        assert_eq!(s.library.machines.len(), 1);
+        m.kept.borrow_mut().insert(LIBRARY.into(), good);
+        st.refresh(&mut s);
+        st.save(&mut s);
+        assert_eq!(file(&m).machines, [machine("my-laser")]);
+        assert_eq!(file(&m).toolbar, [pins("select")]);
+        assert_eq!(names(&file(&m)), ["Sea", "Mine"]);
+        assert_eq!(s.library_moved, MOVED_KINDS);
+    }
+
+    #[test]
+    fn until_the_move_works_profiles_and_pins_are_kept_in_the_settings() {
+        let (m, store) = mem();
+        *m.refuse.borrow_mut() = Some("the disk is full".into());
+        let mut s = old_settings();
+        let mut st = LibraryState::start(store, &mut s, None);
+        s.library.machines.push(machine("new"));
+        s.library.toolbar.push(pins("select"));
+        st.save(&mut s);
+        assert!(st.in_settings());
+        assert_eq!(s.profiles, [machine("new")]);
+        assert_eq!(s.stored_pins, [pins("select")]);
     }
 
     /// Settings as older builds stored them: presets from before #580 have
