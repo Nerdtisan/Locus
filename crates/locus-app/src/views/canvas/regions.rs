@@ -1538,6 +1538,7 @@ mod tests {
     /// Union with one shape picked waits for a second instead of making a
     /// boolean that merges nothing, in both pick modes.
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn a_union_of_one_shape_waits_for_a_second() {
         for single in [false, true] {
             let mut c = two_rectangles();
