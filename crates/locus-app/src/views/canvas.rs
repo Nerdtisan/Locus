@@ -436,6 +436,7 @@ impl AppState {
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.
         self.draw_machine(&painter, rect, dark);
+        self.draw_joint_marks(&frame);
         let doc = self.doc.sketcher.document();
         let guides: Vec<(Vec2, Vec2)> = self
             .selection

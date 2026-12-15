@@ -121,6 +121,9 @@ pub(crate) struct StrokeMesh {
     stamp: Option<u64>,
     /// With each object's first curve, bottom layer first, as fills paint.
     drawn: Vec<(EntityId, Drawn)>,
+    /// Where see-through strokes of one path overlap, on layers shown, while
+    /// the document keeps overlaps (#619).
+    joints: Vec<Vec2>,
 }
 
 pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
@@ -177,6 +180,15 @@ impl StrokeMesh {
         // Strokes of one path that merge (#619) are drawn where the first
         // of them is, as export paints them.
         let merged = doc.merged_strokes(&strokes);
+        self.joints.clear();
+        if doc.keeps_overlaps() {
+            self.joints.extend(
+                doc.stroke_joints(&strokes)
+                    .into_iter()
+                    .filter(|j| doc.layer(j.layer).is_some_and(|l| l.visible))
+                    .map(|j| j.at),
+            );
+        }
         let mut groups: HashMap<EntityId, usize> = HashMap::new();
         let mut objects = objects(doc, scene, strokes);
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
@@ -452,6 +464,28 @@ pub(crate) fn guides(
 }
 
 impl crate::state::AppState {
+    /// Marks where a see-through path's style changes while the document
+    /// keeps overlaps (#619): a small diamond over each darker joint. Screen
+    /// only, and only while **Stroke width** shows the overlaps.
+    pub(crate) fn draw_joint_marks(&self, frame: &crate::render::Frame<'_>) {
+        const R: f32 = 5.0;
+        if !self.stroke_preview() {
+            return;
+        }
+        for p in &self.doc.stroke_mesh.borrow().joints {
+            let c = frame.view.to_screen(*p, frame.rect);
+            if !frame.rect.expand(R).contains(c) {
+                continue;
+            }
+            let at = |x, y| c + egui::vec2(x, y);
+            frame.painter.add(egui::Shape::convex_polygon(
+                vec![at(0.0, -R), at(R, 0.0), at(0.0, R), at(-R, 0.0)],
+                frame.pal.background,
+                egui::Stroke::new(1.5, frame.pal.hover),
+            ));
+        }
+    }
+
     /// Draw the selection's extra-stroke guides (#429): thin dashed lines in
     /// the selection colour along each extra stroke's path, following any
     /// Inspector edit live.
@@ -489,6 +523,51 @@ mod tests {
         m.parts(false, f64::INFINITY)
             .flat_map(|(t, _)| t.to_vec())
             .collect()
+    }
+
+    /// #619: joints are marked only while the document keeps overlaps, and
+    /// not on a hidden layer.
+    #[test]
+    fn joints_are_marked_while_overlaps_are_kept() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom, cap| {
+            let mut style = locus_doc::Style {
+                opacity: 0.4,
+                ..Default::default()
+            };
+            style.line.cap = cap;
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let mid = Vec2::new(10.0, 0.0);
+        let [a, b, c] = [Vec2::ZERO, mid, Vec2::new(10.0, 10.0)]
+            .map(|pos| add(Geom::Point { pos }, Cap::Round));
+        add(Geom::Line { start: a, end: b }, Cap::Round);
+        add(Geom::Line { start: b, end: c }, Cap::Square);
+        let marks = |ed: &Editor| {
+            let mut m = StrokeMesh::default();
+            m.refresh(1, ed.document(), &scene_of(ed.document()));
+            m.joints
+        };
+        assert!(marks(&ed).is_empty(), "merged");
+        ed.apply(&Command::SetKeepOverlaps { on: true }).unwrap();
+        assert_eq!(marks(&ed), [mid]);
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(marks(&ed).is_empty(), "hidden layer");
     }
 
     /// The definition edit #615 makes to each kind of brush: one field that

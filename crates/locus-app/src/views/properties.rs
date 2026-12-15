@@ -832,6 +832,12 @@ impl AppState {
         });
         // Expand to geometry's tolerance (#428, owner default 0.01 mm).
         row(ui, "Expand tolerance", |ui| expand_tolerance(ui, settings));
+        // Where a see-through path's style changes (#619).
+        let doc = self.doc.sketcher.document();
+        let on = !doc.keeps_overlaps();
+        if crate::views::style::merge_overlaps_box(ui, doc) {
+            self.apply_reporting(&locus_doc::Command::SetKeepOverlaps { on });
+        }
     }
 
     /// Expand to geometry, in sight (#562): the button, why it can't run,

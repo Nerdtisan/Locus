@@ -29,6 +29,25 @@ pub struct DocStroke {
     pub closed: bool,
 }
 
+/// Where a path passes from one see-through stroke to another (#619): the
+/// spot that darkens while the document keeps overlaps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrokeJoint {
+    pub layer: LayerId,
+    pub at: Vec2,
+    /// The curves that meet there, one of each stroke.
+    pub curves: (EntityId, EntityId),
+}
+
+/// The curves of strokes that could merge, and the paths they make.
+struct Paths {
+    /// Each curve's stroke, as its place in the list given.
+    of: Vec<usize>,
+    ids: Vec<EntityId>,
+    ends: Vec<Option<(Vec2, Vec2)>>,
+    walks: Vec<locus_stroke::Walk>,
+}
+
 /// A part of a stroke: its curves, each with whether it is travelled
 /// backwards, and whether the part is closed.
 pub type Run = (Vec<(EntityId, bool)>, bool);
@@ -203,6 +222,50 @@ impl Document {
     /// style or at 100 %: those are painted as they always were.
     #[must_use]
     pub fn merged_strokes(&self, strokes: &[DocStroke]) -> BTreeMap<EntityId, EntityId> {
+        let mut out = BTreeMap::new();
+        if !self.keep_overlaps {
+            for mine in self.mergeable(strokes) {
+                self.group_paths(strokes, &mine, &mut out);
+            }
+        }
+        out
+    }
+
+    /// Where the strokes of [`Document::merged_strokes`]'s groups meet along
+    /// their paths, whether the document merges or keeps their overlaps: the
+    /// points the canvas marks while it keeps them. `strokes` is
+    /// [`Document::strokes`].
+    #[must_use]
+    pub fn stroke_joints(&self, strokes: &[DocStroke]) -> Vec<StrokeJoint> {
+        let mut out = Vec::new();
+        for mine in self.mergeable(strokes) {
+            let p = self.paths(strokes, &mine);
+            for w in &p.walks {
+                // A loop also meets where it closes.
+                let last = w.items.last().filter(|_| w.closed);
+                let next = w.items.iter().skip(1).chain(w.items.first());
+                let n = w.items.len() - usize::from(last.is_none());
+                for (a, b) in w.items.iter().zip(next).take(n) {
+                    if p.of[a.0] == p.of[b.0] {
+                        continue;
+                    }
+                    let Some((start, end)) = p.ends[a.0] else {
+                        continue;
+                    };
+                    out.push(StrokeJoint {
+                        layer: strokes[mine[p.of[a.0]]].layer,
+                        at: if a.1 { start } else { end },
+                        curves: (p.ids[a.0], p.ids[b.0]),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The strokes whose overlaps could merge, as places in `strokes`: lists
+    /// of two or more of one layer, colour and opacity.
+    fn mergeable(&self, strokes: &[DocStroke]) -> Vec<Vec<usize>> {
         let merges = |s: &DocStroke| {
             s.style.opacity < 1.0
                 && !s.style.stroke_off
@@ -214,9 +277,9 @@ impl Document {
                     .is_some_and(|l| matches!(l.operation, Operation::Draw))
         };
         let mut left: Vec<usize> = (0..strokes.len())
-            .filter(|i| !self.keep_overlaps && merges(&strokes[*i]))
+            .filter(|i| merges(&strokes[*i]))
             .collect();
-        let mut out = BTreeMap::new();
+        let mut out = Vec::new();
         while let Some(&i) = left.first() {
             let s = &strokes[i];
             let same = |j: &usize| {
@@ -225,11 +288,34 @@ impl Document {
                     && o.style.stroke == s.style.stroke
                     && o.style.opacity == s.style.opacity
             };
-            let (mine, rest) = left.iter().partition(|j| same(j));
+            let (mine, rest): (Vec<usize>, _) = left.iter().partition(|j| same(j));
             left = rest;
-            self.group_paths(strokes, &mine, &mut out);
+            if mine.len() > 1 {
+                out.push(mine);
+            }
         }
         out
+    }
+
+    /// The connected paths `strokes[mine]` run through.
+    fn paths(&self, strokes: &[DocStroke], mine: &[usize]) -> Paths {
+        let (mut of, mut ids, mut e) = (Vec::new(), Vec::new(), Vec::new());
+        for (k, i) in mine.iter().enumerate() {
+            for (id, _) in &strokes[*i].curves {
+                if let Some(x) = self.entity(*id).and_then(|x| ends(self, *id, x)) {
+                    of.push(k);
+                    ids.push(*id);
+                    e.push(x);
+                }
+            }
+        }
+        let walks = walk(&e, |_, _| true);
+        Paths {
+            of,
+            ids,
+            ends: e,
+            walks,
+        }
     }
 
     /// Adds the groups among `strokes[mine]`, all of one layer, colour and
@@ -240,22 +326,11 @@ impl Document {
         mine: &[usize],
         out: &mut BTreeMap<EntityId, EntityId>,
     ) {
-        if mine.len() < 2 {
-            return;
-        }
-        let (mut of, mut e) = (Vec::new(), Vec::new());
-        for (k, i) in mine.iter().enumerate() {
-            for (id, _) in &strokes[*i].curves {
-                if let Some(ends) = self.entity(*id).and_then(|x| ends(self, *id, x)) {
-                    of.push(k);
-                    e.push(ends);
-                }
-            }
-        }
+        let Paths { of, walks, .. } = self.paths(strokes, mine);
         // A stroke may run on past a junction its path ends at, so one
         // stroke can link two paths.
         let mut group: Vec<usize> = (0..mine.len()).collect();
-        for w in walk(&e, |_, _| true) {
+        for w in walks {
             for pair in w.items.windows(2) {
                 let (a, b) = (group[of[pair[0].0]], group[of[pair[1].0]]);
                 if a != b {
@@ -515,5 +590,71 @@ mod tests {
         // Three curves at a point: no path runs through it.
         let (ed, _) = star(&[style(Round, 0.4), style(Square, 0.4), style(Round, 0.4)]);
         assert!(groups(&ed).is_empty());
+    }
+
+    /// #619: the joints are where the path's style changes, the closing one
+    /// of a loop too, whether overlaps are kept or merged; none at 100 %.
+    #[test]
+    fn joints_are_where_the_style_changes() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let see_through = Style {
+            opacity: 0.4,
+            ..Style::default()
+        };
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: see_through.clone(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let at = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let at = at.map(|(x, y)| Vec2::new(x, y));
+        let p = at.map(|pos| add(Geom::Point { pos }));
+        // The second side runs against the others.
+        let sides = [(0, 1), (2, 1), (2, 3), (3, 0)].map(|(a, b)| {
+            add(Geom::Line {
+                start: p[a],
+                end: p[b],
+            })
+        });
+        let joints = |ed: &Editor| {
+            let doc = ed.document();
+            let mut j = doc.stroke_joints(&doc.strokes());
+            j.sort_by(|a, b| (a.at.x, a.at.y).partial_cmp(&(b.at.x, b.at.y)).unwrap());
+            j.iter().map(|j| j.at).collect::<Vec<_>>()
+        };
+        assert!(joints(&ed).is_empty(), "one style");
+        let set = |ed: &mut Editor, entities, patch| {
+            ed.apply(&Command::SetStyle { entities, patch }).unwrap();
+        };
+        let butt = || crate::style::StylePatch {
+            cap: Some(locus_stroke::Cap::Butt),
+            ..Default::default()
+        };
+        for (i, want) in [
+            (0, [at[0], at[1]]),
+            (1, [at[1], at[2]]),
+            (2, [at[3], at[2]]),
+            (3, [at[0], at[3]]),
+        ] {
+            set(&mut ed, vec![sides[i]], butt());
+            assert_eq!(joints(&ed), want, "side {i}");
+            ed.apply(&Command::SetKeepOverlaps { on: true }).unwrap();
+            assert_eq!(joints(&ed), want, "side {i}, kept");
+            ed.undo().unwrap();
+            ed.undo().unwrap();
+        }
+        set(&mut ed, vec![sides[1]], butt());
+        let opaque = crate::style::StylePatch {
+            opacity: Some(1.0),
+            ..Default::default()
+        };
+        set(&mut ed, sides.to_vec(), opaque);
+        assert!(joints(&ed).is_empty(), "opaque");
     }
 }
