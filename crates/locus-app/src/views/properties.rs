@@ -314,7 +314,7 @@ impl AppState {
                 )
         });
         // Held while it is dragged or typed: one undo step.
-        let key = egui::Id::new(("layer-opacity", id));
+        let key = egui::Id::unique(("layer-opacity", id));
         let held: Option<f64> = ui.data(|d| d.get_temp(key));
         let mut pct = held.unwrap_or(l.opacity * 100.0);
         let r = row(ui, "Opacity", |ui| {
@@ -635,7 +635,7 @@ impl AppState {
         let Some(img) = self.doc.sketcher.document().image(id).cloned() else {
             return;
         };
-        let key = egui::Id::new(("image-placement", id.get()));
+        let key = egui::Id::unique(("image-placement", id.get()));
         let pending: Option<ImagePlacement> = ui.data(|d| d.get_temp(key));
         let mut p = pending.unwrap_or(img.placement);
         section(ui, "Image", |_| {});
@@ -654,7 +654,7 @@ impl AppState {
         // free. A typed size scales about the same pivot as Calibrate
         // (#468): the centre by default, or the anchor corner.
         use crate::views::canvas::calibrate_tool::Pivot;
-        let size_key = egui::Id::new(("image-size", id.get()));
+        let size_key = egui::Id::unique(("image-size", id.get()));
         let now = img.size_mm();
         let (mut w, mut h) = ui.data(|d| d.get_temp(size_key)).unwrap_or((now.x, now.y));
         let mut uniform = self.tools.transform.uniform;
@@ -743,7 +743,7 @@ impl AppState {
     ) {
         use crate::views::canvas::dialog::row;
         use locus_doc::transform::Transform;
-        let key = egui::Id::new(("image-position", id.get()));
+        let key = egui::Id::unique(("image-position", id.get()));
         let c = img.centre();
         let now = (c.x, c.y, img.placement.rotation.to_degrees());
         let (mut x, mut y, mut deg) = ui.data(|d| d.get_temp(key)).unwrap_or(now);
@@ -1287,6 +1287,7 @@ fn size_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #391: a Reference layer's Calibrate… button in the Inspector starts
     /// the tool on that layer, clicked in real egui frames.
@@ -1323,6 +1324,7 @@ mod tests {
             };
             t += 0.05;
             ctx.run_ui(input, |ui| state.properties_ui(ui, &mut settings))
+                .cleared()
         };
         let _ = frame(&mut state, Vec::new());
         let out = frame(&mut state, Vec::new());
@@ -1421,6 +1423,7 @@ mod tests {
             ctx.run_ui(egui::RawInput::default(), |ui| {
                 state.properties_ui(ui, &mut settings);
             })
+            .cleared()
         };
         let _ = frame();
         let out = frame();
@@ -1463,9 +1466,11 @@ mod tests {
     }
 
     fn frame_again(state: &mut AppState, settings: &mut Settings, ctx: &egui::Context) {
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            state.properties_ui(ui, settings);
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                state.properties_ui(ui, settings);
+            })
+            .cleared();
     }
 
     /// The Inspector draws each context of design §2.1 without panicking:
@@ -1477,9 +1482,11 @@ mod tests {
         let mut state = AppState::default();
         let mut settings = Settings::default();
         let frame = |state: &mut AppState, settings: &mut Settings| {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                state.properties_ui(ui, settings);
-            });
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    state.properties_ui(ui, settings);
+                })
+                .cleared();
         };
         frame(&mut state, &mut settings);
         let ids: Vec<EntityId> = state.doc.scene.items.iter().map(|i| i.id).collect();
@@ -1591,9 +1598,11 @@ abcd"
             assert_eq!(is_cons(&c), Some(!start_construction));
             // The Inspector shows the row for a selected text.
             let ctx = egui::Context::default();
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                c.properties_ui(ui, &mut settings);
-            });
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.properties_ui(ui, &mut settings);
+                })
+                .cleared();
             assert!(c.construction_toggle().is_some());
         }
     }

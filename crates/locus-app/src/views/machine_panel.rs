@@ -873,6 +873,7 @@ fn legend_ui(ui: &mut Ui, app: &mut AppState, profile: Option<&locus_export::Mac
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn bed(origin: Origin) -> Bed {
         Bed {
@@ -1053,19 +1054,25 @@ mod tests {
             self.t += 0.05;
             let (st, bed, paths) = (&mut self.st, &self.bed, &self.paths);
             let mut out = None;
-            let _ = self.ctx.run_ui(input, |ui| {
-                out = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, vec2(280.0, 210.0));
-            });
+            let _ = self
+                .ctx
+                .run_ui(input, |ui| {
+                    out = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, vec2(280.0, 210.0));
+                })
+                .cleared();
             out
         }
 
         /// Where a frame writes `text`.
         fn label(&mut self, text: &str) -> Option<Rect> {
             let (st, bed, paths) = (&mut self.st, &self.bed, &self.paths);
-            let out = self.ctx.run_ui(egui::RawInput::default(), |ui| {
-                let size = vec2(280.0, 210.0);
-                let _ = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, size);
-            });
+            let out = self
+                .ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    let size = vec2(280.0, 210.0);
+                    let _ = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, size);
+                })
+                .cleared();
             out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
                 _ => None,
@@ -1147,6 +1154,8 @@ mod tests {
             delta: vec2(0.0, 120.0),
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
+
+            source: egui::MouseWheelSource::Wheel,
         }]);
         for _ in 0..10 {
             b.frame(Vec::new());
@@ -1262,10 +1271,12 @@ mod tests {
         let app = AppState::default();
         let mut st = BedView::default();
         let bed = bed(Origin::BottomLeft);
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let none = placement_controls(ui, &mut st, &app, Units::Mm, &bed, &[], Vec2::ZERO);
-            assert!(none.is_none());
-        });
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let none = placement_controls(ui, &mut st, &app, Units::Mm, &bed, &[], Vec2::ZERO);
+                assert!(none.is_none());
+            })
+            .cleared();
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         for label in ["Centre", "To origin", "Unplace"] {
             let node = nodes

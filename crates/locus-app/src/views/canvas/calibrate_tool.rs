@@ -353,6 +353,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::modify_tool::Modify;
+    use crate::testutil::Cleared as _;
     use locus_doc::Document;
 
     /// A document with an imported reference: a 10 mm line on a locked
@@ -589,7 +590,9 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings));
+            let _ = ctx
+                .run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+                .cleared();
         };
         c.view.browser_layer = Some(layer);
         for _ in 0..3 {

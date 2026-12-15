@@ -731,6 +731,7 @@ fn fields(ui: &mut egui::Ui, p: &mut MachineProfile, exporters: &locus_export::R
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     #[test]
     fn import_adds_replaces_and_refuses_presets() {
@@ -816,9 +817,11 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let _ = ctx.run_ui(input, |ui| {
-                m.window(ui.ctx(), s, &registry);
-            });
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    m.window(ui.ctx(), s, &registry);
+                })
+                .cleared();
         };
         frame(&mut m, &mut s, false);
         // An edit that isn't saved.

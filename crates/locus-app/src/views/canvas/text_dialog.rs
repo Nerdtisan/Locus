@@ -97,6 +97,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::Pick;
     use locus_doc::Document;
@@ -138,9 +139,11 @@ mod tests {
         // A deleted text closes its dialog.
         c.delete_selection();
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            c.text_dialog(ui, ui.max_rect());
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                c.text_dialog(ui, ui.max_rect());
+            })
+            .cleared();
         assert!(c.tools.text_dialog.is_none());
     }
 

@@ -360,6 +360,7 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
     use locus_doc::region_fill::RegionFill;
@@ -499,7 +500,9 @@ mod tests {
             };
             t += 0.03;
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         };
         frame(&mut c, Vec::new());
         c.view.camera.center = Vec2::new(20.0, 10.0);

@@ -620,6 +620,7 @@ pub fn reveal(file: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::library_store::MemStore;
+    use crate::testutil::Cleared as _;
     use locus_doc::gradient::Gradient;
     use locus_export::library::LibGradient;
 
@@ -987,9 +988,11 @@ mod tests {
             left_out: None,
         };
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert_eq!(asking_ui(ui, &a, &Library::default()), None);
-        });
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(asking_ui(ui, &a, &Library::default()), None);
+            })
+            .cleared();
         let said: String = out
             .shapes
             .iter()

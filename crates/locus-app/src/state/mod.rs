@@ -1502,6 +1502,7 @@ mod tests {
     use super::*;
     use crate::constrain::DimSpec;
     use crate::settings::Settings;
+    use crate::testutil::Cleared as _;
     use crate::views::layers::LayersView;
     use crate::views::parameters::ParametersView;
     use crate::views::properties::describe;
@@ -1621,9 +1622,11 @@ mod tests {
         let ctx = egui::Context::default();
         let settings = Settings::default();
         for _ in 0..n {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                lv.ui(ui, c, &settings);
-            });
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    lv.ui(ui, c, &settings);
+                })
+                .cleared();
         }
     }
 
@@ -1693,7 +1696,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut view = RecipesView::default();
         let mut frame = |c: &mut AppState| {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| view.ui(ui, c, Units::Mm));
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| view.ui(ui, c, Units::Mm))
+                .cleared();
         };
         frame(&mut c);
         c.apply_reporting(&Command::AddEntity {
@@ -1823,7 +1828,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut view = ParametersView::default();
         let mut frame = |c: &mut AppState| {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| view.ui(ui, c));
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| view.ui(ui, c))
+                .cleared();
         };
         frame(&mut c);
         assert!(c.apply_reporting(&Command::SetParameter {
@@ -2024,26 +2031,30 @@ mod tests {
     fn press_with(c: &mut AppState, key: egui::Key, modifiers: egui::Modifiers) {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
-            modifiers,
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
             ..Default::default()
         };
         let reg = crate::actions::Registry::default();
         let mut settings = Settings::default();
-        let _ = ctx.run_ui(input, |ui| {
-            let mut cx = crate::actions::Cx {
-                state: c,
-                settings: &mut settings,
-                plugins: None,
-            };
-            reg.dispatch_keys(ui.ctx(), &mut cx, true);
-        });
+        let _ = ctx
+            .run_ui(input, |ui| {
+                let mut cx = crate::actions::Cx {
+                    state: c,
+                    settings: &mut settings,
+                    plugins: None,
+                };
+                reg.dispatch_keys(ui.ctx(), &mut cx, true);
+            })
+            .cleared();
     }
 
     #[test]

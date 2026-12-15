@@ -370,7 +370,7 @@ impl App {
                 let mut open = true;
                 let mut dock_it = false;
                 let shown = egui::Window::new(tab.title())
-                    .id(egui::Id::new(("locus-pane", tab)))
+                    .id(egui::Id::unique(("locus-pane", tab)))
                     .open(&mut open)
                     .default_pos(pos)
                     .default_size(size)
@@ -998,6 +998,12 @@ struct Viewer<'a> {
 impl TabViewer for Viewer<'_> {
     type Tab = Tab;
 
+    /// One stable id per pane, from which egui_dock keeps each tab's state
+    /// (mandatory since egui_dock 0.21).
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(("locus-tab", *tab))
+    }
+
     /// The mockup's pane headers (#360): small, spaced, muted capitals.
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         egui::RichText::new(tab.title().to_uppercase())
@@ -1343,6 +1349,7 @@ mod drop_tests {
 #[allow(clippy::unwrap_used)]
 mod frame_profile {
     use super::App;
+    use crate::testutil::Cleared as _;
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     use std::time::{Duration, Instant};
 
@@ -1369,7 +1376,10 @@ mod frame_profile {
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
             let t0 = Instant::now();
-            let out = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            let out = self
+                .ctx
+                .run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+                .cleared();
             let t1 = Instant::now();
             let prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
             let verts = prims
@@ -1467,6 +1477,7 @@ mod frame_profile {
                     delta: vec2(0.0, if k < 20 { 1.0 } else { -1.0 }),
                     phase: egui::TouchPhase::Move,
                     modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Wheel,
                 },
             ]
         });
@@ -1661,6 +1672,20 @@ mod main_window {
     mod tests {
         use super::*;
 
+        /// egui 0.37 (#397) keeps the window's normal size apart from the
+        /// maximized flag and saves only the main window's settings; the
+        /// flag is still plain `maximized:true`, so it is still cleared.
+        #[test]
+        fn the_0_37_window_settings_are_still_unmaximized() {
+            let saved = "(normal_geometry:(inner_position_pixels:Some((x:0.0,y:23.0)),outer_position_pixels:None,inner_size_points:Some((x:1280.0,y:777.0))),fullscreen:false,maximized:true)";
+            let out = unmaximized(saved);
+            assert!(
+                out.contains("maximized:false") && !out.contains("maximized:true"),
+                "{out}"
+            );
+            assert!(out.contains("normal_geometry"), "the size is kept: {out}");
+        }
+
         #[test]
         fn the_saved_window_is_never_maximized_for_eframe() {
             let saved = "(inner_position_pixels:Some((x:0.0,y:23.0)),outer_position_pixels:Some((x:-8.0,y:-8.0)),fullscreen:false,maximized:true,inner_size_points:Some((x:1280.0,y:777.0)))";
@@ -1680,6 +1705,7 @@ mod main_window {
 mod clicks {
     use super::App;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
@@ -1719,7 +1745,9 @@ mod clicks {
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
-            self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+            self.ctx
+                .run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+                .cleared()
         }
 
         /// A press and a release at `p`, a frame apart, then a few frames.
@@ -1739,7 +1767,7 @@ mod clicks {
         }
 
         /// Interactive widgets whose label is `label`, by kind.
-        fn find(&self, kind: egui::WidgetType, label: &str) -> Vec<Rect> {
+        fn find(&self, kind: egui::Role, label: &str) -> Vec<Rect> {
             self.ctx.viewport(|v| {
                 v.prev_pass
                     .widgets
@@ -1747,7 +1775,7 @@ mod clicks {
                     .flat_map(|(_, w)| w.iter())
                     .filter(|w| {
                         v.prev_pass.widgets.info(w.id).is_some_and(|i| {
-                            i.typ == kind && i.label.as_deref().unwrap_or("") == label
+                            i.role == kind && i.label.as_deref().unwrap_or("") == label
                         })
                     })
                     .map(|w| w.interact_rect)
@@ -1810,7 +1838,7 @@ mod clicks {
                 focused: has_focus.get(),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| show(ui));
+            let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
         });
         rig.app.preferences.open();
         rig.frame(vec![]);
@@ -1852,7 +1880,7 @@ mod clicks {
                 focused: false,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| show(ui));
+            let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
         });
         // The titles that ask for the focus over a few frames.
         let run = |rig: &mut Rig| {
@@ -1896,6 +1924,102 @@ mod clicks {
             .shell
             .push(Shell::ShowPane(Tab::Inspector));
         assert_eq!(run(&mut rig), ["Inspector - Locus"]);
+    }
+
+    /// egui 0.37 (#397), the #458 path: an OS dialog opens hidden on its
+    /// first pass and shows on the next, and its contents are drawn on both,
+    /// so it is never stuck invisible.
+    #[test]
+    fn a_dialog_opens_hidden_then_shows_and_is_drawn_on_both_passes() {
+        use std::{cell::RefCell, rc::Rc};
+        let mut rig = Rig::new();
+        rig.ctx.set_embed_viewports(false);
+        let log: Rc<RefCell<Vec<(Option<bool>, bool)>>> = Rc::default();
+        let seen = log.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+            let id = window.ids.this;
+            let mut show = window.viewport_ui_cb;
+            let drawn = Rc::new(std::cell::Cell::new(false));
+            let flag = drawn.clone();
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 560.0))),
+                ..Default::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    flag.set(true);
+                    show(ui);
+                })
+                .cleared();
+            if window.builder.title.as_deref() == Some("Preferences") {
+                seen.borrow_mut()
+                    .push((window.builder.visible, drawn.get()));
+            }
+        });
+        rig.app.preferences.open();
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        let log = log.borrow();
+        assert_eq!(log.first(), Some(&(Some(false), true)), "{log:?}");
+        assert!(
+            log[1..].iter().all(|e| *e == (Some(true), true)),
+            "shown from the second pass: {log:?}"
+        );
+        assert!(log.len() >= 3, "{log:?}");
+    }
+
+    /// egui 0.36 (#397): a press that leaves the widget it started on counts
+    /// as a drag. A press on a curve that is let go over another part of the
+    /// window must end the canvas drag cleanly, not leave it running.
+    #[test]
+    fn a_press_on_a_curve_let_go_elsewhere_ends_the_drag() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0)] {
+            let p = Vec2::new(p.0, p.1);
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        for _ in 0..3 {
+            rig.frame(vec![]);
+        }
+        let r = rig.app.state.view.rect;
+        let (lo, hi) = rig.app.state.bounds();
+        rig.app.state.view.camera.fit(lo, hi, r);
+        rig.frame(vec![]);
+        let cam = rig.app.state.view.camera;
+        let on_edge = cam.to_screen(Vec2::new((lo.x + hi.x) / 2.0, lo.y), r);
+        let away = pos2(300.0, 60.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(on_edge)]);
+        rig.frame(vec![button(on_edge, true)]);
+        for k in 1..=6 {
+            let p = on_edge + (away - on_edge) * (k as f32 / 6.0);
+            rig.frame(vec![Event::PointerMoved(p)]);
+        }
+        rig.frame(vec![button(away, false)]);
+        for _ in 0..3 {
+            rig.frame(vec![]);
+        }
+        assert!(!rig.app.state.tools.dragging, "the drag ended");
+        // And the canvas still answers: a click on empty canvas clears.
+        let empty = r.min + vec2(20.0, 20.0);
+        rig.click(empty);
+        assert!(rig.app.state.selection.items.is_empty());
     }
 
     /// #602 in the whole app: a boolean from an older file shows "Make it a
@@ -1952,18 +2076,20 @@ mod clicks {
                     delta: vec2(0.0, -200.0),
                     phase: egui::TouchPhase::Move,
                     modifiers: Modifiers::NONE,
+
+                    source: egui::MouseWheelSource::Wheel,
                 },
             ]);
         }
         for _ in 0..3 {
             rig.frame(vec![Event::PointerMoved(r.center())]);
         }
-        let make = rig.find(egui::WidgetType::Button, "Make it a shape");
+        let make = rig.find(egui::Role::Button, "Make it a shape");
         assert!(make.len() == 1 && make[0].height() > 0.0, "{make:?}");
         rig.click(make[0].center());
         let result = |rig: &Rig| rig.app.state.document().boolean(id).unwrap().result.clone();
         assert!(result(&rig).is_some_and(|r| !r.keep_sources));
-        let keep = rig.find(egui::WidgetType::Checkbox, "Keep sources");
+        let keep = rig.find(egui::Role::CheckBox, "Keep sources");
         assert_eq!(keep.len(), 1, "no Keep sources tick box");
         rig.click(keep[0].center());
         assert!(result(&rig).is_some_and(|r| r.keep_sources));
@@ -1990,7 +2116,7 @@ mod clicks {
                 .layers()
                 .flat_map(|(_, w)| w.iter())
                 .filter_map(|w| v.prev_pass.widgets.info(w.id))
-                .filter(|i| i.typ == egui::WidgetType::ComboBox)
+                .filter(|i| i.role == egui::Role::ComboBox)
                 .filter_map(|i| i.current_text_value.clone())
                 .collect()
         });
@@ -2035,6 +2161,8 @@ mod clicks {
                     delta: vec2(0.0, -150.0),
                     phase: egui::TouchPhase::Move,
                     modifiers: Modifiers::NONE,
+
+                    source: egui::MouseWheelSource::Wheel,
                 },
             ]);
         }
@@ -2042,7 +2170,7 @@ mod clicks {
             rig.frame(vec![Event::PointerMoved(pos2(1300.0, 400.0))]);
         }
         let before = format!("{:?}", rig.app.state.document());
-        let random = rig.find(egui::WidgetType::Button, "Random");
+        let random = rig.find(egui::Role::Button, "Random");
         let at = random
             .iter()
             .filter(|r| r.is_positive())
@@ -2097,10 +2225,12 @@ mod clicks {
                         events: events.take(),
                         ..RawInput::default()
                     };
-                    let _ = ctx.run_ui(input, |ui| {
-                        (vp.viewport_ui_cb)(ui);
-                        *found.borrow_mut() = ctx.read_response(row).map(|r| r.interact_rect);
-                    });
+                    let _ = ctx
+                        .run_ui(input, |ui| {
+                            (vp.viewport_ui_cb)(ui);
+                            *found.borrow_mut() = ctx.read_response(row).map(|r| r.interact_rect);
+                        })
+                        .cleared();
                 });
             }
             let frame = |rig: &mut Rig, events: Vec<Event>| {
@@ -2118,7 +2248,10 @@ mod clicks {
                     ..RawInput::default()
                 };
                 let (app, f) = (&mut rig.app, &mut rig.frame);
-                let _ = rig.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, f));
+                let _ = rig
+                    .ctx
+                    .run_ui(input, |ui| eframe::App::ui(app, ui, f))
+                    .cleared();
             };
             rig.app.undock(
                 crate::layout::Tab::Brushes,
@@ -2246,7 +2379,7 @@ mod clicks {
         for _ in 0..4 {
             rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
         }
-        let boxes = rig.find(egui::WidgetType::Checkbox, "");
+        let boxes = rig.find(egui::Role::CheckBox, "");
         assert!(!boxes.is_empty(), "no unlabelled checkbox");
         let at = boxes[0].center();
         println!("Fill box at {at:?}; under it: {:#?}", rig.under(at));
@@ -2316,11 +2449,11 @@ mod clicks {
                 rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
             }
             let said = rig.find(
-                egui::WidgetType::Label,
+                egui::Role::Label,
                 "Hatch needs a gradient: 1 of 2 regions skipped.",
             );
             assert_eq!(said.len(), 1, "the note");
-            let make = rig.find(egui::WidgetType::Button, "Make it a gradient");
+            let make = rig.find(egui::Role::Button, "Make it a gradient");
             assert_eq!(make.len(), 1, "the button");
             // On screen at the owner's size (1456 x 819 points).
             assert!(

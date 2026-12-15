@@ -501,7 +501,7 @@ fn set_tile(ui: &mut Ui, make: FromSelection<'_>, set: impl FnOnce(Artwork)) -> 
                 return true;
             }
             Err(e) => ui.data_mut(|d| {
-                d.insert_temp(egui::Id::new(TILE_ERROR), e);
+                d.insert_temp(egui::Id::unique(TILE_ERROR), e);
             }),
         }
     }
@@ -511,9 +511,9 @@ fn set_tile(ui: &mut Ui, make: FromSelection<'_>, set: impl FnOnce(Artwork)) -> 
 /// Why the last tile could not be set, until something is.
 fn tile_error(ui: &mut Ui, changed: bool) {
     if changed {
-        ui.data_mut(|d| d.remove::<String>(egui::Id::new(TILE_ERROR)));
+        ui.data_mut(|d| d.remove::<String>(egui::Id::unique(TILE_ERROR)));
     }
-    if let Some(e) = ui.data(|d| d.get_temp::<String>(egui::Id::new(TILE_ERROR))) {
+    if let Some(e) = ui.data(|d| d.get_temp::<String>(egui::Id::unique(TILE_ERROR))) {
         ui.colored_label(ui.visuals().warn_fg_color, e);
     }
 }
@@ -890,7 +890,7 @@ pub(crate) fn card_sensing(
     sense: Sense,
     add: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    ui.scope_builder(egui::UiBuilder::new().id(id).sense(sense), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().scope_id(id).sense(sense), |ui| {
         // Last frame's interaction: the background goes under the content.
         let r = ui.response();
         let v = ui.style().interact_selectable(&r, on);
@@ -1419,6 +1419,7 @@ impl AppState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #613: the kept-end handles stay on the artwork and never cross.
     #[test]
@@ -1677,9 +1678,11 @@ mod tests {
     fn counts_show_no_decimals() {
         let ctx = egui::Context::default();
         let mut n = 64;
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            typed_count(ui, "n", &mut n, 1024, "");
-        });
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                typed_count(ui, "n", &mut n, 1024, "");
+            })
+            .cleared();
         let texts: Vec<String> = out
             .shapes
             .iter()

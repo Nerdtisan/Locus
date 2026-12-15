@@ -58,6 +58,7 @@ pub fn install(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// Symbols the UI relies on (ADR 0001).
     const CAD_SYMBOLS: [char; 7] = ['µ', '°', 'Ø', '±', '→', '×', '−'];
@@ -66,12 +67,14 @@ mod tests {
     fn embedded_font_covers_cad_symbols() {
         let ctx = egui::Context::default();
         install(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for c in CAD_SYMBOLS {
-                let has = ui.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), c));
-                assert!(has, "missing glyph {c:?}");
-            }
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                for c in CAD_SYMBOLS {
+                    let has = ui.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), c));
+                    assert!(has, "missing glyph {c:?}");
+                }
+            })
+            .cleared();
     }
 
     /// Non-ASCII characters inside string and char literals of `src`
@@ -141,14 +144,16 @@ mod tests {
         let ctx = egui::Context::default();
         install(&ctx);
         let mut missing = Vec::new();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for (c, file) in &chars {
-                let has = ui.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), *c));
-                if !has {
-                    missing.push(format!("U+{:04X} {c} ({file})", *c as u32));
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                for (c, file) in &chars {
+                    let has = ui.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), *c));
+                    if !has {
+                        missing.push(format!("U+{:04X} {c} ({file})", *c as u32));
+                    }
                 }
-            }
-        });
+            })
+            .cleared();
         assert!(missing.is_empty(), "no glyph for:\n{}", missing.join("\n"));
     }
 

@@ -15,8 +15,8 @@
 
 use crate::settings::Units;
 use egui::{
-    Color32, CornerRadius, Response, RichText, Sense, Stroke, StrokeKind, Theme, Ui, Visuals,
-    Widget, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
+    Color32, CornerRadius, Response, RichText, Role, Sense, Stroke, StrokeKind, Theme, Ui, Visuals,
+    Widget, WidgetInfo, WidgetText, pos2, vec2,
 };
 
 /// One theme's tokens, named as in the mockup's CSS.
@@ -223,7 +223,7 @@ impl Widget for Checkbox<'_> {
             .as_ref()
             .map_or_else(String::new, |g| g.text().to_owned());
         resp.widget_info(|| {
-            WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *checked, &label)
+            WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *checked, &label)
         });
         if ui.is_rect_visible(rect) {
             let t = tokens(ui);
@@ -299,12 +299,12 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
 /// Sets the display unit every length field shows (#517). The app does this
 /// each frame, for every window.
 pub fn set_units(ctx: &egui::Context, units: Units) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("locus-units"), units));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("locus-units"), units));
 }
 
 /// The display unit; mm until the app says otherwise.
 pub fn units(ui: &Ui) -> Units {
-    ui.data(|d| d.get_temp(egui::Id::new("locus-units")))
+    ui.data(|d| d.get_temp(egui::Id::unique("locus-units")))
         .unwrap_or_default()
 }
 
@@ -380,7 +380,7 @@ pub fn number(
     enabled: bool,
     build: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
 ) -> (Response, Option<Edit>) {
-    let id = ui.id().with(("number", salt));
+    let id = ui.scope_id().with(("number", salt));
     let held: Option<f64> = ui.data(|d| d.get_temp(id));
     let mut v = held.unwrap_or(value);
     let field = build(egui::DragValue::new(&mut v).update_while_editing(false));
@@ -627,6 +627,7 @@ pub fn bar(ui: &egui::Ui, fill: Color32) -> egui::Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// The token values are the mockup's.
     #[test]
@@ -692,6 +693,7 @@ mod tests {
             ctx.run_ui(input, |ui| {
                 checkbox(ui, on, "Snap");
             })
+            .cleared()
         };
         let _ = run(&mut on, false);
         let out = run(&mut on, true);
@@ -708,9 +710,11 @@ mod tests {
         let ctx = egui::Context::default();
         install(&ctx);
         let mut got = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            got = segmented(ui, 1, &[(1, "mm"), (2, "in")]);
-        });
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                got = segmented(ui, 1, &[(1, "mm"), (2, "in")]);
+            })
+            .cleared();
         assert_eq!(got, None, "nothing clicked");
     }
 
@@ -739,18 +743,22 @@ mod tests {
                     vec2(300.0, 100.0),
                 )),
                 time: Some(time),
-                modifiers: egui::Modifiers {
+                // Modifiers arrive as an event since egui 0.36.
+                events: std::iter::once(egui::Event::ModifiersChanged(egui::Modifiers {
                     shift,
                     ..egui::Modifiers::NONE
-                },
-                events,
+                }))
+                .chain(events)
+                .collect(),
                 ..egui::RawInput::default()
             };
             let mut out = (None, false);
-            let _ = ctx.run_ui(input, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(text).desired_width(60.0));
-                out = (drag_text(ui, &r, text, DragStep::degrees()), r.has_focus());
-            });
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(60.0));
+                    out = (drag_text(ui, &r, text, DragStep::degrees()), r.has_focus());
+                })
+                .cleared();
             out
         };
         let button = |pos, pressed| egui::Event::PointerButton {
@@ -797,10 +805,12 @@ mod tests {
         let shown = |units| {
             set_units(&ctx, units);
             let mut mm = 25.4;
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let units = super::units(ui);
-                ui.add(egui::DragValue::new(&mut mm).length(units));
-            });
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    let units = super::units(ui);
+                    ui.add(egui::DragValue::new(&mut mm).length(units));
+                })
+                .cleared();
             let texts = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
                 _ => None,

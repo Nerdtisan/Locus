@@ -495,7 +495,7 @@ impl crate::state::AppState {
             return;
         }
         let pending: Option<(Vec<locus_doc::EntityId>, locus_doc::StylePatch)> =
-            ctx.data(|d| d.get_temp(egui::Id::new(crate::views::style::PENDING)));
+            ctx.data(|d| d.get_temp(egui::Id::unique(crate::views::style::PENDING)));
         let patch = pending
             .as_ref()
             .filter(|(sel, _)| *sel == ids)
