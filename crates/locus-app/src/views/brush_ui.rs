@@ -4,6 +4,7 @@
 //! selection is drawn with. Every change is one command (SPEC §11).
 
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::views::style::Shared;
 use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
@@ -63,8 +64,12 @@ fn typed(
     suffix: &str,
     tip: &str,
 ) -> bool {
+    let units = crate::theme::units(ui);
     let (r, edit) = crate::theme::number(ui, salt, *v, true, |f| {
-        f.speed(speed).range(range).max_decimals(3).suffix(suffix)
+        f.speed(speed)
+            .range(range)
+            .max_decimals(3)
+            .unit(suffix, units)
     });
     r.on_hover_text(tip);
     match edit {

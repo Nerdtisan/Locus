@@ -5,6 +5,7 @@
 
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::views::text_ui::{self, TextSettings};
 use locus_doc::{Command, Document, EntityId, Geom};
 use locus_geom::Vec2;
@@ -74,7 +75,7 @@ fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
         egui::DragValue::new(&mut settings.expand_tol)
             .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
             .speed(0.001)
-            .suffix(" mm"),
+            .length(crate::theme::units(ui)),
     )
     .on_hover_text(
         "How closely Expand to geometry follows curved strokes. Smaller is more exact, with more nodes to edit. Export always uses 0.001 mm.",
@@ -252,8 +253,12 @@ impl AppState {
         });
         let mut offset = p.offset;
         let r = row(ui, "Offset", |ui| {
-            ui.add(egui::DragValue::new(&mut offset).speed(0.1).suffix(" mm"))
-                .on_hover_text("How far along the path; or drag the text on the canvas")
+            ui.add(
+                egui::DragValue::new(&mut offset)
+                    .speed(0.1)
+                    .length(crate::theme::units(ui)),
+            )
+            .on_hover_text("How far along the path; or drag the text on the canvas")
         });
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             next.2 = offset;
@@ -664,7 +669,7 @@ impl AppState {
                 egui::DragValue::new(v)
                     .range(0.001..=1.0e6)
                     .speed(0.1)
-                    .suffix(" mm"),
+                    .length(crate::theme::units(ui)),
             )
             .changed()
         };
@@ -745,8 +750,12 @@ impl AppState {
         let mut changed = false;
         for (label, v) in [("Centre X", &mut x), ("Centre Y", &mut y)] {
             changed |= row(ui, label, |ui| {
-                ui.add(egui::DragValue::new(v).speed(0.1).suffix(" mm"))
-                    .changed()
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed(0.1)
+                        .length(crate::theme::units(ui)),
+                )
+                .changed()
             });
         }
         changed |= row(ui, "Angle", |ui| {

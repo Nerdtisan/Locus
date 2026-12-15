@@ -12,6 +12,7 @@
 //! *reference* plus cached geometry (ADR 0012), so a missing font degrades to
 //! "pick another font to edit", never to broken output.
 
+use crate::theme::LengthField as _;
 use locus_doc::{DocError, TextData};
 use locus_geom::Vec2;
 use locus_text::{Align, BundledFont, FontLibrary, FontProvider, FontRef, TextStyle};
@@ -419,7 +420,7 @@ pub fn controls(
                     egui::DragValue::new(&mut s.size)
                         .range(0.1..=10_000.0)
                         .speed(0.1)
-                        .suffix(" mm"),
+                        .length(crate::theme::units(ui)),
                 )
                 .on_hover_text("Font size (the em height)")
                 .changed();
@@ -454,7 +455,7 @@ pub fn controls(
                     egui::DragValue::new(&mut s.tracking)
                         .range(-locus_doc::text::MAX_TEXT_SIZE..=locus_doc::text::MAX_TEXT_SIZE)
                         .speed(0.05)
-                        .suffix(" mm"),
+                        .length(crate::theme::units(ui)),
                 )
                 .on_hover_text("Space added between letters (tracking): drag, or click to type; negative tightens")
                 .changed();
@@ -522,8 +523,7 @@ const LIST_HEIGHT_MAX: f32 = 900.0;
 fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -> bool {
     let mut changed = false;
     let missing = cat.missing(&s.font);
-    ui.horizontal(|ui| {
-        ui.label("Font");
+    crate::theme::form_row(ui, "Font", |ui| {
         ui.strong(if missing {
             format!("{} (missing)", s.font.display_name())
         } else {

@@ -17,6 +17,7 @@
 use crate::constrain;
 use crate::settings::Settings;
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::views::{icons, op_chip};
 use egui::{DragValue, Sense, Ui};
 use locus_doc::{
@@ -895,7 +896,7 @@ fn operation_editor(
                     DragValue::new(v)
                         .range(lo..=hi)
                         .speed(0.01)
-                        .suffix(unit.to_owned()),
+                        .unit(unit, crate::theme::units(ui)),
                 );
                 *changed |= r.changed();
                 *done |= r.drag_stopped() || r.lost_focus();

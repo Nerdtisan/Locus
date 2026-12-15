@@ -700,8 +700,7 @@ impl MachinePanel {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &Settings) -> bool {
         let profile = crate::views::machine_profile::current(app.document(), settings);
         let mut manage = false;
-        ui.horizontal(|ui| {
-            ui.label("Machine");
+        crate::theme::form_row(ui, "Machine", |ui| {
             let text = profile
                 .as_ref()
                 .map_or_else(|| "None".to_owned(), |p| p.name.clone());
