@@ -61,6 +61,11 @@ struct PaneWindow {
     open_size: [f32; 2],
 }
 
+/// The OS window an undocked pane is in.
+fn pane_window(tab: Tab) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("locus-pane", tab))
+}
+
 impl PaneWindow {
     fn new(saved: layout::Window) -> Self {
         Self {
@@ -387,7 +392,7 @@ impl App {
                 }
                 dock_it || !open
             } else {
-                let id = egui::ViewportId::from_hash_of(("locus-pane", tab));
+                let id = pane_window(tab);
                 // Hidden on its first frame so it appears once, in place
                 // (#458).
                 let hidden = crate::dialog::opening(ctx, id);
@@ -399,6 +404,7 @@ impl App {
                     .with_min_inner_size(egui::vec2(200.0, 160.0));
                 ctx.show_viewport_immediate(id, builder, |ui, _class| {
                     crate::dialog::note_focus(ui.ctx());
+                    crate::dialog::come_to_front(ui.ctx(), id, hidden);
                     let mut dock_it = false;
                     egui::Panel::top("pane-window-bar").show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -462,6 +468,9 @@ impl App {
                 Shell::ShowPane(tab) => {
                     if !self.is_shown(tab) {
                         self.toggle_tab(tab);
+                    } else if self.windows.iter().any(|w| w.saved.tab == tab) {
+                        // In its own window, maybe behind this one (#712).
+                        crate::dialog::ask_front(ctx, pane_window(tab));
                     }
                 }
                 Shell::Export => self.files.open_export(&self.state, &self.settings),
@@ -1699,7 +1708,7 @@ mod clicks {
             }
         }
 
-        fn frame(&mut self, events: Vec<Event>) {
+        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.clock += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
@@ -1709,7 +1718,7 @@ mod clicks {
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
-            let _ = self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+            self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
         }
 
         /// A press and a release at `p`, a frame apart, then a few frames.
@@ -1822,6 +1831,70 @@ mod clicks {
         rig.focused = true;
         rig.frame(vec![]);
         assert!(rig.app.recheck, "back in the main window");
+    }
+
+    /// #712: asking for a window that is already open, maybe behind the main
+    /// one, brings it to the front: once, and only when asked.
+    #[test]
+    fn asking_for_an_open_window_brings_it_to_the_front() {
+        use crate::{app::Shell, layout::Tab};
+        let mut rig = Rig::new();
+        // Windows of their own, as on the desktop.
+        rig.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, window| {
+            let id = window.ids.this;
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 560.0))),
+                focused: false,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show(ui));
+        });
+        // The titles that ask for the focus over a few frames.
+        let run = |rig: &mut Rig| {
+            let mut asked = Vec::new();
+            for _ in 0..4 {
+                for w in rig.frame(vec![]).viewport_output.into_values() {
+                    if w.commands.contains(&egui::ViewportCommand::Focus) {
+                        let title = w.builder.title.unwrap_or_default();
+                        // It can't take the focus while it is hidden.
+                        assert_eq!(w.builder.visible, Some(true), "{title}");
+                        asked.push(title);
+                    }
+                }
+            }
+            asked
+        };
+        run(&mut rig);
+        for (shell, title) in [
+            (Shell::Preferences, "Preferences"),
+            (Shell::Profiles, "Machine profiles"),
+            (Shell::Export, "Export "),
+            #[cfg(not(target_arch = "wasm32"))]
+            (Shell::Mcp, "MCP server"),
+        ] {
+            for when in ["opening", "already open"] {
+                rig.app.state.view.shell.push(shell);
+                let got = run(&mut rig);
+                assert_eq!(got.len(), 1, "{title}, {when}: {got:?}");
+                assert!(got[0].starts_with(title), "{title}, {when}: {got:?}");
+            }
+            assert!(run(&mut rig).is_empty(), "{title}: not unasked");
+        }
+
+        // A pane in its own window, when something asks for it.
+        rig.app
+            .undock(Tab::Inspector, Pos2::ZERO, vec2(300.0, 300.0));
+        assert!(run(&mut rig).is_empty(), "the pane is only undocked");
+        rig.app
+            .state
+            .view
+            .shell
+            .push(Shell::ShowPane(Tab::Inspector));
+        assert_eq!(run(&mut rig), ["Inspector - Locus"]);
     }
 
     /// #602 in the whole app: a boolean from an older file shows "Make it a

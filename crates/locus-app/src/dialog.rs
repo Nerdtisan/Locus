@@ -36,6 +36,7 @@ pub struct Dialog<'open> {
     anchor: Option<(Align2, Vec2)>,
     default_size: Option<Vec2>,
     min_size: Vec2,
+    front: bool,
 }
 
 impl<'open> Dialog<'open> {
@@ -48,6 +49,7 @@ impl<'open> Dialog<'open> {
             anchor: None,
             default_size: None,
             min_size: MIN_SIZE,
+            front: false,
         }
     }
 
@@ -101,6 +103,15 @@ impl<'open> Dialog<'open> {
         self
     }
 
+    /// Bring it to the front, when `asked` (#712): pass true on the frame the
+    /// user asks for it, whether it opens now or was open behind another
+    /// window. Never for a window that opens by itself, which would take the
+    /// focus from whatever program the user is in.
+    pub fn front(mut self, asked: bool) -> Self {
+        self.front = asked;
+        self
+    }
+
     /// Draw the dialog. `None` when it is closed or not drawn.
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         if self.open.as_deref() == Some(&false) {
@@ -138,7 +149,7 @@ impl<'open> Dialog<'open> {
             w = w.open(open);
         }
         let fill = self.resizable;
-        w.show(ctx, |ui| {
+        let shown = w.show(ctx, |ui| {
             let r = add(ui);
             // A resizable window would shrink to short content; fill it, so
             // it opens at its size and then follows the user's (#361).
@@ -146,8 +157,13 @@ impl<'open> Dialog<'open> {
                 ui.allocate_space(ui.available_size());
             }
             r
-        })
-        .and_then(|r| r.inner)
+        });
+        if self.front
+            && let Some(s) = &shown
+        {
+            ctx.move_to_top(s.response.layer_id);
+        }
+        shown.and_then(|r| r.inner)
     }
 
     fn show_os<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -178,6 +194,9 @@ impl<'open> Dialog<'open> {
             })
         });
         let hidden = opening(ctx, id);
+        if self.front {
+            ask_front(ctx, id);
+        }
         let builder = ViewportBuilder::default()
             .with_visible(!hidden)
             .with_title(self.title.clone())
@@ -192,6 +211,7 @@ impl<'open> Dialog<'open> {
         let mut add = Some(add);
         let (out, closed) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
             note_focus(ui.ctx());
+            come_to_front(ui.ctx(), id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 let r = add.take().map(|f| f(ui));
                 (r, ui.min_rect())
@@ -222,6 +242,22 @@ impl<'open> Dialog<'open> {
             });
         }
         out
+    }
+}
+
+/// The user asked for the OS window `id`: [`come_to_front`] brings it to the
+/// front when it is next drawn (#712).
+pub(crate) fn ask_front(ctx: &Context, id: ViewportId) {
+    ctx.data_mut(|d| d.insert_temp(Id::new(id).with("front"), true));
+}
+
+/// Call inside the OS window `id`: takes the focus, once, if the user asked
+/// for the window. A window can't take it while `hidden` (the frame it
+/// opens, see [`opening`]), so then it does on the next frame.
+pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
+    let key = Id::new(id).with("front");
+    if !hidden && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some() {
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
     }
 }
 

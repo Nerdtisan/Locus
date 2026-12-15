@@ -93,6 +93,8 @@ pub struct Plugins {
     loaded: BTreeMap<String, Plugin>,
     panel: Option<Panel>,
     manage: bool,
+    /// The user just asked for it: bring it to the front (#712).
+    manage_front: bool,
     /// Plugin id awaiting "really uninstall?".
     confirm: Option<String>,
     message: Option<String>,
@@ -103,6 +105,8 @@ pub struct Plugins {
     pending_import: Option<String>,
     /// The README being shown: plugin name and its text.
     readme: Option<(String, String)>,
+    /// The user just asked for it: bring it to the front (#712).
+    readme_front: bool,
     /// "Install plugin…" was clicked in the manager; opens the file dialog
     /// after the frame.
     pending_install: bool,
@@ -388,6 +392,7 @@ impl Plugins {
     pub fn open_manager(&mut self) {
         self.refresh();
         self.manage = true;
+        self.manage_front = true;
     }
 
     fn install(&mut self) {
@@ -481,6 +486,7 @@ impl Plugins {
                     values,
                     target,
                     error: None,
+                    front: true,
                 });
             }
             Err(e) => self.message = Some(format!("Couldn't open the plugin: {e}")),
@@ -643,6 +649,7 @@ impl Plugins {
         let mut toggle: Option<(String, bool)> = None;
         let mut readme: Option<String> = None;
         crate::dialog::Dialog::new("Plugin manager")
+            .front(std::mem::take(&mut self.manage_front))
             .default_size([680.0, 480.0])
             .open(&mut open)
             .collapsible(false)
@@ -752,6 +759,7 @@ impl Plugins {
                 .and_then(|r| r.readme(&id))
                 .unwrap_or_else(|| "This plugin has no README.".to_owned());
             self.readme = Some((name, text));
+            self.readme_front = true;
         }
         if let Some((id, on)) = toggle {
             self.loaded.remove(&id);
@@ -786,6 +794,7 @@ impl Plugins {
         };
         let mut open = true;
         crate::dialog::Dialog::new(format!("{name}: README"))
+            .front(std::mem::take(&mut self.readme_front))
             .open(&mut open)
             .resizable(true)
             .default_size([560.0, 480.0])

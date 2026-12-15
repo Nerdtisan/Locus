@@ -122,6 +122,8 @@ pub struct WebPlugins {
     started: f64,
     next_call: u64,
     manage: bool,
+    /// The user just asked for it: bring it to the front (#712).
+    manage_front: bool,
     confirm: Option<String>,
     message: Option<String>,
 }
@@ -139,6 +141,7 @@ impl WebPlugins {
             started: 0.0,
             next_call: 0,
             manage: false,
+            manage_front: false,
             confirm: None,
             message: None,
         };
@@ -239,6 +242,7 @@ impl WebPlugins {
     /// UTILITIES ▸ Manage plugins… and OUTPUT ▸ Exporter plugins… (#325).
     pub fn open_manager(&mut self) {
         self.manage = true;
+        self.manage_front = true;
     }
 
     pub fn menu(&mut self, ui: &mut Ui, reg: &mut actions::Registry, canvas: &AppState) {
@@ -476,6 +480,7 @@ impl WebPlugins {
                     values,
                     target,
                     error: None,
+                    front: true,
                 });
             }
             (
@@ -639,6 +644,7 @@ impl WebPlugins {
         let mut uninstall = None;
         // The same size as the desktop's (#361).
         crate::dialog::Dialog::new("Plugin manager")
+            .front(std::mem::take(&mut self.manage_front))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

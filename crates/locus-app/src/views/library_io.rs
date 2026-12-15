@@ -21,6 +21,8 @@ pub const KINDS: [LibKind; 4] = LibKind::ALL;
 #[derive(Debug)]
 struct Export {
     ticked: BTreeSet<LibKind>,
+    /// The user just asked for it: bring it to the front (#712).
+    front: bool,
 }
 
 /// The import window: the file's library and what to do with each item.
@@ -30,6 +32,8 @@ struct Import {
     skipped: Skipped,
     plan: ImportPlan,
     choices: Vec<Choice>,
+    /// The user just asked for it: bring it to the front (#712).
+    front: bool,
 }
 
 /// An import that can still be undone: the library before it, and after.
@@ -58,6 +62,7 @@ impl LibraryIo {
     pub fn open_export(&mut self) {
         self.export = Some(Export {
             ticked: KINDS.into_iter().collect(),
+            front: true,
         });
     }
 
@@ -80,6 +85,7 @@ impl LibraryIo {
             skipped,
             plan,
             choices,
+            front: true,
         });
         None
     }
@@ -114,6 +120,7 @@ impl LibraryIo {
             let mut open = true;
             let mut done = false;
             crate::dialog::Dialog::new("Export library")
+                .front(std::mem::take(&mut e.front))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -131,6 +138,7 @@ impl LibraryIo {
             let mut open = true;
             let mut result = None;
             crate::dialog::Dialog::new("Import library")
+                .front(std::mem::take(&mut i.front))
                 .open(&mut open)
                 .default_size([480.0, 460.0])
                 .min_size([360.0, 240.0])

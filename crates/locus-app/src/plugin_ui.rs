@@ -43,6 +43,8 @@ pub struct Panel {
     pub values: Vec<ParamValue>,
     pub target: Target,
     pub error: Option<String>,
+    /// The user just asked for it: bring it to the front (#712).
+    pub front: bool,
 }
 
 impl Panel {
@@ -93,6 +95,7 @@ pub fn show_panel(
         Target::Edit(_) | Target::EditModifier(_) => "Apply",
     };
     crate::dialog::Dialog::new(&panel.name)
+        .front(std::mem::take(&mut panel.front))
         .default_size([420.0, 380.0])
         .collapsible(false)
         .resizable(true)

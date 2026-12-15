@@ -41,11 +41,14 @@ pub struct LibraryInfo {
 #[derive(Debug, Default)]
 pub struct Preferences {
     open: bool,
+    /// The user just asked for it: bring it to the front (#712).
+    front: bool,
 }
 
 impl Preferences {
     pub fn open(&mut self) {
         self.open = true;
+        self.front = true;
     }
 
     /// Draw it while it is open.
@@ -61,6 +64,7 @@ impl Preferences {
         let mut open = self.open;
         let mut ask = None;
         crate::dialog::Dialog::new("Preferences")
+            .front(std::mem::take(&mut self.front))
             .open(&mut open)
             .default_size([460.0, 520.0])
             .min_size([340.0, 260.0])
