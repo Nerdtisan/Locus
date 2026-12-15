@@ -620,6 +620,7 @@ Resources: current document (RON snapshot), layer list, plugin catalogue. Errors
 - AI edits are grouped into **labelled undo transactions** ("AI: added 12 entities, 9 constraints") — one undo reverts an AI action.
 - No filesystem access beyond host-mediated export/import with user confirmation; no arbitrary path writes.
 - No telemetry; the app never sends document content anywhere. Whatever the user's AI client does with returned data is outside the app — state this in the enable dialog.
+- **Crash log (desktop, #724).** The Windows exe has no console, so a panic writes a small `crash.log` in the data folder (so `LOCUS_DATA_DIR` moves it): app version, the panic's source location in Locus's own code, the message only when it is a static string, and backtrace function names. Never a formatted message, document content, file names or paths. It keeps the last five crashes under 16 KB, is written locally, never sent anywhere, and writing it never panics.
 - Rate limiting and payload size caps on write tools.
 - Plugins **cannot** call MCP or see MCP sessions.
 

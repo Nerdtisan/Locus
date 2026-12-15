@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! A small crash log (#724): the desktop exe has no console, so a panic's
+//! message used to vanish. On a panic the hook writes **where** it happened
+//! to `crash.log` in the data folder (so `LOCUS_DATA_DIR` moves it too).
+//!
+//! What goes in is chosen so nothing of the user's can (SPEC §16.4, CLAUDE.md
+//! logging rules): the app version, the panic's source location (file:line:
+//! column of Locus's own code, with any build-machine folder dropped), the
+//! message **only** when it is a static string (a formatted one can hold a
+//! document's text, a file name or a path), and the function names of the
+//! backtrace. The file keeps the last few crashes under a size cap, is
+//! written locally and never sent anywhere, and writing it never panics:
+//! every step ignores its own errors.
+
+use std::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The file, in the data folder.
+pub const FILE: &str = "crash.log";
+/// Crashes kept.
+const KEEP: usize = 5;
+/// Largest one crash may take, bytes.
+const ENTRY_CAP: usize = 4 * 1024;
+/// Largest the file may be, bytes.
+const FILE_CAP: usize = 16 * 1024;
+/// Most backtrace frames written.
+const FRAMES: usize = 24;
+/// Longest static message written, characters.
+const MESSAGE_CAP: usize = 160;
+/// The line that starts each crash.
+const MARK: &str = "--- locus crash ---";
+
+/// The message of a panic, only when it is a static string.
+#[must_use]
+pub fn message_of(payload: &dyn Any) -> Option<String> {
+    let text = payload.downcast_ref::<&'static str>()?;
+    Some(
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(MESSAGE_CAP)
+            .collect(),
+    )
+}
+
+/// A source path as Locus's own, without the folders of the machine that
+/// built it: from `crates/` on, else the last two parts.
+#[must_use]
+pub fn short_path(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    if let Some(i) = file.find("crates/") {
+        return file[i..].to_owned();
+    }
+    let parts: Vec<&str> = file.rsplit('/').take(2).collect();
+    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+}
+
+/// The function names of a printed backtrace, without addresses, hashes or
+/// the files they are in.
+#[must_use]
+pub fn frame_names(backtrace: &str) -> Vec<String> {
+    backtrace
+        .lines()
+        .filter_map(|l| {
+            let (n, name) = l.trim_start().split_once(':')?;
+            n.chars().all(|c| c.is_ascii_digit()).then_some(())?;
+            let name = name.trim();
+            // `name::h0123456789abcdef`: the hash tells nothing.
+            let name = match name.rsplit_once("::h") {
+                Some((head, hash)) if hash.len() == 16 => head,
+                _ => name,
+            };
+            Some(name.chars().filter(|c| !c.is_control()).collect())
+        })
+        .take(FRAMES)
+        .collect()
+}
+
+/// One crash as text.
+#[must_use]
+pub fn entry(
+    version: &str,
+    location: Option<(&str, u32, u32)>,
+    message: Option<&str>,
+    frames: &[String],
+) -> String {
+    let mut out = format!("{MARK}\nversion {version}\n");
+    if let Some((file, line, col)) = location {
+        out.push_str(&format!("at {}:{line}:{col}\n", short_path(file)));
+    }
+    if let Some(m) = message {
+        out.push_str(&format!("message {m}\n"));
+    }
+    for f in frames {
+        out.push_str(&format!("  {f}\n"));
+    }
+    if out.len() > ENTRY_CAP {
+        // Cut on a character boundary.
+        let mut end = ENTRY_CAP;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push('\n');
+    }
+    out
+}
+
+/// The log with `new` added: the last [`KEEP`] crashes, and under
+/// [`FILE_CAP`] bytes whatever the old file held.
+#[must_use]
+pub fn append(old: &str, new: &str) -> String {
+    let mut crashes: Vec<String> = Vec::new();
+    for line in old.lines() {
+        if line == MARK {
+            crashes.push(String::new());
+        }
+        // Anything before the first mark isn't ours.
+        if let Some(last) = crashes.last_mut() {
+            last.push_str(line);
+            last.push('\n');
+        }
+    }
+    crashes.push(new.to_owned());
+    let skip = crashes.len().saturating_sub(KEEP);
+    let mut crashes: Vec<String> = crashes.into_iter().skip(skip).collect();
+    while crashes.len() > 1 && crashes.iter().map(String::len).sum::<usize>() > FILE_CAP {
+        crashes.remove(0);
+    }
+    crashes.concat()
+}
+
+/// Add a crash to the log in `dir`. Never panics; failures are ignored.
+fn write_entry(dir: &Path, new: &str) {
+    let path = dir.join(FILE);
+    // Bounded read: a log that grew some other way isn't read whole.
+    let old = std::fs::read(&path)
+        .ok()
+        .map(|b| b.into_iter().take(4 * FILE_CAP).collect::<Vec<u8>>())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let text = append(&old, new);
+    // Written beside it and renamed, so a crash while writing keeps the old.
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Which build this is: the version and the git commit it was made from
+/// (`unknown` when the build couldn't tell).
+#[must_use]
+pub fn build() -> String {
+    format!(
+        "{} commit {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("LOCUS_GIT_HASH")
+    )
+}
+
+/// Write what a panic gives to the log in `dir`.
+fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let text = entry(
+        &build(),
+        info.location().map(|l| (l.file(), l.line(), l.column())),
+        message_of(info.payload()).as_deref(),
+        &frame_names(&backtrace),
+    );
+    write_entry(dir, &text);
+}
+
+/// Install the hook. `dir` says where the data folder is when a panic
+/// happens. The previous hook still runs.
+pub fn install(dir: fn() -> Option<PathBuf>) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // A panic while writing the log must not start another.
+        static WRITING: AtomicBool = AtomicBool::new(false);
+        if !WRITING.swap(true, Ordering::SeqCst) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(d) = dir() {
+                    record(&d, info);
+                }
+            }));
+            WRITING.store(false, Ordering::SeqCst);
+        }
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("locus-crash-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Only a static message is written: a formatted one (a `String`) or
+    /// any other payload could hold the user's text, names or paths.
+    #[test]
+    fn only_a_static_message_is_kept() {
+        assert_eq!(
+            message_of(&"called `Option::unwrap()` on a `None` value").as_deref(),
+            Some("called `Option::unwrap()` on a `None` value")
+        );
+        let formatted = format!("no such file: {}", "C:\\Users\\someone\\Secret plan.locus");
+        assert_eq!(message_of(&formatted), None);
+        assert_eq!(message_of(&42_u32), None);
+        // Control characters and length are bounded.
+        let long: &'static str = Box::leak("x\ny".repeat(500).into_boxed_str());
+        let m = message_of(&long).unwrap();
+        assert!(!m.contains('\n') && m.chars().count() <= MESSAGE_CAP);
+    }
+
+    /// The build line names the commit: hex only, or `unknown`.
+    #[test]
+    fn the_build_names_its_commit() {
+        let b = build();
+        let hash = b.rsplit(' ').next().unwrap();
+        assert!(
+            hash == "unknown" || (hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit())),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn paths_lose_the_build_machines_folders() {
+        assert_eq!(
+            short_path("C:\\Users\\adria\\src\\Locus\\crates\\locus-app\\src\\constrain.rs"),
+            "crates/locus-app/src/constrain.rs"
+        );
+        assert_eq!(
+            short_path("/home/me/.cargo/registry/src/x/winit-0.30/src/lib.rs"),
+            "src/lib.rs"
+        );
+        assert_eq!(short_path("lib.rs"), "lib.rs");
+    }
+
+    #[test]
+    fn frames_are_names_only() {
+        let bt = [
+            format!("{:>4}: locus::constrain::plan::h0123456789abcdef", 0),
+            format!("{:>14}at ./crates/locus-app/src/constrain.rs:168:38", ""),
+            format!("{:>4}: std::panicking::begin_panic", 1),
+            format!("{:>4}: <unknown>", 2),
+        ]
+        .join("\n");
+        let bt = bt.as_str();
+        let f = frame_names(bt);
+        assert_eq!(
+            f,
+            [
+                "locus::constrain::plan",
+                "std::panicking::begin_panic",
+                "<unknown>"
+            ]
+        );
+        assert!(!f.iter().any(|n| n.contains("crates/") || n.contains(".rs")));
+        assert!(frame_names(&format!("{:>4}: a\n", 1).repeat(100)).len() <= FRAMES);
+    }
+
+    #[test]
+    fn an_entry_says_where_and_nothing_of_the_document() {
+        let e = entry(
+            "0.1.0",
+            Some((
+                "C:\\Users\\adria\\x\\crates\\locus-app\\src\\constrain.rs",
+                168,
+                38,
+            )),
+            None,
+            &["locus::constrain::plan".to_owned()],
+        );
+        assert!(e.starts_with(MARK));
+        assert!(
+            e.contains("version 0.1.0")
+                && e.contains("at crates/locus-app/src/constrain.rs:168:38")
+        );
+        assert!(!e.contains("adria") && !e.contains("message"));
+        // One crash is capped, on a character boundary.
+        let big = entry("1", None, None, &vec!["é".repeat(1000); 20]);
+        assert!(big.len() <= ENTRY_CAP + 1);
+    }
+
+    #[test]
+    fn the_log_keeps_the_last_few_under_a_cap() {
+        let mut log = String::new();
+        for k in 0..20 {
+            log = append(&log, &entry(&format!("v{k}"), None, None, &[]));
+        }
+        assert_eq!(log.matches(MARK).count(), KEEP);
+        assert!(log.contains("version v19") && !log.contains("version v14"));
+        // Big entries push older ones out to stay under the file cap.
+        let mut log = String::new();
+        let frames = vec!["f".repeat(150); 24];
+        for k in 0..10 {
+            log = append(&log, &entry(&format!("v{k}"), None, None, &frames));
+        }
+        assert!(log.len() <= FILE_CAP, "{} bytes", log.len());
+        assert!(log.contains("version v9"));
+        // Junk in the old file is dropped, never kept or fatal.
+        let log = append("not ours\nat C:\\Users\\x\n", &entry("v", None, None, &[]));
+        assert_eq!(log.matches(MARK).count(), 1);
+        assert!(!log.contains("not ours"));
+    }
+
+    #[test]
+    fn writing_never_panics_and_keeps_the_file_small() {
+        let dir = scratch("write");
+        for k in 0..30 {
+            write_entry(&dir, &entry(&format!("v{k}"), None, None, &[]));
+        }
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(text.matches(MARK).count(), KEEP);
+        assert!(!dir.join(format!("{FILE}.tmp")).exists());
+        // A folder that isn't there, or is a file: ignored.
+        write_entry(&dir.join("missing").join("deeper"), "x");
+        write_entry(&dir.join(FILE), "x");
+    }
+
+    /// A real panic, through the real hook, lands in the folder it is told:
+    /// with its place and static message, and not with a formatted one.
+    #[test]
+    fn a_panic_is_written_where_the_data_folder_is() {
+        use std::sync::Mutex;
+        static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+        let dir = scratch("hook");
+        *DIR.lock().unwrap() = Some(dir.clone());
+        install(|| DIR.lock().ok().and_then(|d| d.clone()));
+        let _ = std::thread::spawn(|| {
+            let none: Option<u8> = std::hint::black_box(None);
+            none.unwrap();
+        })
+        .join();
+        let _ = std::thread::spawn(|| {
+            // Not folded into a literal by the compiler: a real formatted message.
+            let name = std::hint::black_box("C:\\Users\\someone\\plan.locus");
+            panic!("secret {name}");
+        })
+        .join();
+        // Back to the hook the test harness had.
+        drop(std::panic::take_hook());
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert!(text.contains("crash_log.rs"), "{text}");
+        assert!(text.contains("called `Option::unwrap()` on a `None` value"));
+        assert!(
+            !text.contains("secret") && !text.contains("someone"),
+            "{text}"
+        );
+    }
+}
