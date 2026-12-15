@@ -204,10 +204,8 @@ fn faces(curves: &BTreeMap<u64, Vec<Curve>>, ids: &[u64]) -> Option<Vec<Region>>
 
 fn by_entity(doc: &Document, wanted: &BTreeSet<u64>) -> BTreeMap<u64, Vec<Curve>> {
     let mut out: BTreeMap<u64, Vec<Curve>> = BTreeMap::new();
-    for c in crate::regions::region_curves(doc) {
-        if wanted.contains(&c.key) {
-            out.entry(c.key).or_default().push(c);
-        }
+    for c in crate::regions::region_curves_of(doc, wanted) {
+        out.entry(c.key).or_default().push(c);
     }
     out
 }
@@ -269,9 +267,8 @@ pub(crate) fn places(doc: &Document) -> Places {
 /// more than half inside it and together covering more than half of it (the
 /// rule of #645). Empty when nothing does.
 fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area) -> Vec<Source> {
-    let layer_of = |ids: &[u64]| -> Option<LayerId> {
-        Some(doc.entity(EntityId::new(*ids.first()?))?.layer)
-    };
+    let layer_of =
+        |ids: &[u64]| -> Option<LayerId> { Some(doc.entity(EntityId::new(*ids.first()?))?.layer) };
     let was = old
         .loops
         .iter()
@@ -308,7 +305,11 @@ fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area)
 ///
 /// `regions` are the document's regions now and `was` the outlines' places
 /// before the edit.
-pub(crate) fn update(doc: &Document, regions: &[Region], was: &Places) -> Vec<(BooleanId, Boolean)> {
+pub(crate) fn update(
+    doc: &Document,
+    regions: &[Region],
+    was: &Places,
+) -> Vec<(BooleanId, Boolean)> {
     let following: Vec<(BooleanId, &Boolean, &Follow)> = doc
         .booleans()
         .iter()
@@ -319,13 +320,15 @@ pub(crate) fn update(doc: &Document, regions: &[Region], was: &Places) -> Vec<(B
     }
     let curves = by_entity(
         doc,
-        &following.iter().flat_map(|(_, _, f)| outline_ids(f)).collect(),
+        &following
+            .iter()
+            .flat_map(|(_, _, f)| outline_ids(f))
+            .collect(),
     );
     let mut shapes: Option<Shapes> = None;
     let mut find = |old: &Area| {
-        let shapes = shapes.get_or_insert_with(|| {
-            Shapes::find(doc, regions, crate::regions::region_curves(doc))
-        });
+        let shapes = shapes
+            .get_or_insert_with(|| Shapes::find(doc, regions, crate::regions::region_curves(doc)));
         replacements(shapes, doc, regions, old)
     };
     let inside: Vec<(&Region, Option<LayerId>, locus_geom::Vec2)> = regions

@@ -5144,7 +5144,8 @@ mod tests {
             })
             .unwrap()
             .booleans[0];
-        sk.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
+        sk.apply(&Command::SetBooleanFollow { id, on: true })
+            .unwrap();
         // As opening it leaves it: loading finds an older boolean's lost
         // sources again (#645).
         load(&save(&sk.into_document()).unwrap()).unwrap()

@@ -456,7 +456,8 @@ fn pulled_apart(op: BoolOp) -> (locus_doc::Sketcher, Vec<EntityId>) {
         follow: None,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
-    s.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
+    s.apply(&Command::SetBooleanFollow { id, on: true })
+        .unwrap();
     s.apply(&Command::ModifyEntity {
         id: centres[1],
         geom: Geom::Point {

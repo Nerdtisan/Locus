@@ -48,10 +48,25 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
+    curves_where(doc, cache, |_| true)
+}
+
+/// The [`region_curves`] of the entities `ids` alone.
+pub(crate) fn region_curves_of(
+    doc: &Document,
+    ids: &std::collections::BTreeSet<u64>,
+) -> Vec<Curve> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    curves_where(doc, &mut RegionCache::default(), |id| ids.contains(&id))
+}
+
+fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> bool) -> Vec<Curve> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, e) in doc.entities().iter() {
-        if e.construction || !doc.layer(e.layer).is_some_and(|l| l.visible) {
+        if !want(id.get()) || e.construction || !doc.layer(e.layer).is_some_and(|l| l.visible) {
             continue;
         }
         let key = id.get();

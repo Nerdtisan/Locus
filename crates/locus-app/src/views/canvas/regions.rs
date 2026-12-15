@@ -71,7 +71,11 @@ pub(crate) struct RegionUi {
     /// for the scene it was worked out on.
     shapes: RefCell<Option<(u64, Arc<Shapes>)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
+    /// Why each boolean that isn't following its shapes can't (#708).
+    unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
 }
+
+type Unfollowables = std::collections::BTreeMap<BooleanId, locus_doc::follow::Unfollowable>;
 
 impl RegionUi {
     /// A click on a region (or empty space): the entity-selection rules.
@@ -121,9 +125,14 @@ fn empty_reason(op: BoolOp) -> &'static str {
     match op {
         BoolOp::Union => "Nothing left: the shapes have no area.",
         BoolOp::Subtract => "Nothing left: what you keep is entirely inside what you cut away.",
-        BoolOp::Intersect => "Nothing left: the two sides don't overlap.",
+        BoolOp::Intersect => "The Intersect is empty: the shapes don't overlap.",
     }
 }
+
+/// The Follow shapes switch (#708).
+const FOLLOW_TIP: &str = "On: the result follows the shapes you picked, even when you pull \
+    them apart. A shape drawn inside one later isn't a hole in it.\n\
+    Off: it uses the areas it was made from, and stops while they don't exist.";
 
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
@@ -551,6 +560,38 @@ impl AppState {
         }
     }
 
+    /// The stored booleans that can't be set to follow their shapes, and
+    /// why (#708).
+    fn unfollowable(&self) -> Arc<Unfollowables> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.unfollowable.borrow_mut();
+        match &*kept {
+            Some((s, why)) if *s == stamp || self.tools.dragging => why.clone(),
+            _ => {
+                let doc = self.doc.sketcher.document();
+                let mut off = doc.booleans().iter().filter(|(_, b)| b.follow.is_none());
+                let mut why = Unfollowables::new();
+                if let Some(first) = off.next() {
+                    let shapes = self.shapes();
+                    for (id, b) in std::iter::once(first).chain(off) {
+                        if let Err(e) = locus_doc::follow::of(doc, self.regions(), &shapes, b) {
+                            why.insert(*id, e);
+                        }
+                    }
+                }
+                let why = Arc::new(why);
+                *kept = Some((stamp, why.clone()));
+                why
+            }
+        }
+    }
+
+    /// Follow shapes on or off for boolean `id` (#708), one undo step.
+    pub(crate) fn follow_shapes(&mut self, id: BooleanId, on: bool) {
+        self.apply_reporting(&Command::SetBooleanFollow { id, on });
+        self.rebuild();
+    }
+
     /// A click on the canvas in combine mode: add what is there to the
     /// tools, or drop it if all of it is picked.
     pub(crate) fn combine_click(&mut self, hit: Option<RegionKey>) {
@@ -673,9 +714,10 @@ impl AppState {
                 targets: b.tools,
                 tools: b.targets,
                 result: b.result,
-                follow: None,
+                follow: b.follow.as_ref().map(locus_doc::follow::Follow::swapped),
             };
-            self.apply_boolean(Some(id), boolean);
+            let cmd = Command::EditBoolean { id, boolean };
+            self.apply_boolean_command(Some(id), &cmd);
         }
     }
 
@@ -737,25 +779,49 @@ impl AppState {
     }
 
     pub(crate) fn apply_boolean(&mut self, editing: Option<BooleanId>, mut boolean: Boolean) {
+        let doc = self.doc.sketcher.document();
+        // A new boolean of whole shapes follows them, and an edited one
+        // keeps following while it still can (#708).
+        let wanted = match editing {
+            Some(id) => doc.boolean(id).is_some_and(|b| b.follow.is_some()),
+            None => !self.selection.regions.single,
+        };
+        let follows =
+            wanted && locus_doc::follow::of(doc, self.regions(), &self.shapes(), &boolean).is_ok();
+        let follow = |id| follows.then_some(Command::SetBooleanFollow { id, on: true });
+        boolean.follow = None;
         let cmd = match editing {
-            Some(id) => Command::EditBoolean { id, boolean },
+            Some(id) => {
+                let edit = Command::EditBoolean { id, boolean };
+                match follow(id) {
+                    Some(on) => Command::Compound {
+                        label: "Edit boolean".to_owned(),
+                        commands: vec![edit, on],
+                    },
+                    None => edit,
+                }
+            }
             None => {
                 // A new boolean's result is a shape (#602), in its first
                 // target's style and fill, one undo step.
                 let id = BooleanId::new(self.doc.sketcher.document().next_id());
                 let (result, fill) = self.result_setup(id, &boolean);
                 boolean.result = Some(result);
-                let add = Command::AddBoolean { boolean };
-                match fill {
-                    Some(fill) => Command::Compound {
-                        label: format!("Add {}", op_name(add_op(&add)).to_lowercase()),
-                        commands: vec![add, fill],
-                    },
-                    None => add,
-                }
+                let label = match fill {
+                    Some(_) => format!("Add {}", op_name(boolean.op).to_lowercase()),
+                    None => "Add boolean".to_owned(),
+                };
+                let mut commands = vec![Command::AddBoolean { boolean }];
+                commands.extend(follow(id));
+                commands.extend(fill);
+                Command::Compound { label, commands }
             }
         };
-        match self.doc.sketcher.apply(&cmd) {
+        self.apply_boolean_command(editing, &cmd);
+    }
+
+    fn apply_boolean_command(&mut self, editing: Option<BooleanId>, cmd: &Command) {
+        match self.doc.sketcher.apply(cmd) {
             Ok(applied) => {
                 self.selection.regions.focus = applied.booleans.first().copied().or(editing);
                 self.selection.regions.selected.clear();
@@ -1279,8 +1345,9 @@ impl AppState {
         ui.separator();
         ui.strong("Booleans");
         // Each row: its result, and Keep sources, when it is a shape (#602).
-        type Row = (BooleanId, String, Option<String>, bool, Option<bool>);
+        type Row = (BooleanId, String, Option<String>, bool, Option<bool>, bool);
         let idle = self.idle_booleans();
+        let unfollowable = self.unfollowable();
         let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
         let rows: Vec<Row> = self
             .doc
@@ -1307,7 +1374,7 @@ impl AppState {
                     _ => (None, false),
                 };
                 let shape = b.result.as_ref().map(|r| r.keep_sources);
-                (*id, label, err, swap, shape)
+                (*id, label, err, swap, shape, b.follow.is_some())
             })
             .collect();
         if rows.is_empty() {
@@ -1318,7 +1385,8 @@ impl AppState {
         let mut made = None;
         let mut keep = None;
         let mut convert = None;
-        for (id, label, err, swap, shape) in rows {
+        let mut follow = None;
+        for (id, label, err, swap, shape, follows) in rows {
             ui.horizontal(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
                 if ui.selectable_label(focused, label).clicked() {
@@ -1331,8 +1399,22 @@ impl AppState {
                     want = Some((id, true));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
+                let why = unfollowable.get(&id);
+                let mut on = follows;
+                let switch = ui
+                    .add_enabled_ui(why.is_none(), |ui| {
+                        crate::theme::checkbox(ui, &mut on, "Follow shapes")
+                    })
+                    .inner;
+                let switch = match why {
+                    Some(why) => switch.on_disabled_hover_text(why.to_string()),
+                    None => switch.on_hover_text(FOLLOW_TIP),
+                };
+                if switch.changed() {
+                    follow = Some((id, on));
+                }
                 match shape {
                     None => {
                         if ui
@@ -1398,6 +1480,9 @@ impl AppState {
         if let Some(id) = convert {
             self.convert_to_shapes(id);
         }
+        if let Some((id, on)) = follow {
+            self.follow_shapes(id, on);
+        }
         match want {
             Some((id, true)) => {
                 if let Err(e) = self.doc.sketcher.apply(&Command::RemoveBoolean { id }) {
@@ -1427,13 +1512,6 @@ impl AppState {
             "{} region(s) · area {area:.3} mm²",
             self.selection.regions.selected.len()
         ))
-    }
-}
-
-fn add_op(c: &Command) -> BoolOp {
-    match c {
-        Command::AddBoolean { boolean } => boolean.op,
-        _ => BoolOp::Union,
     }
 }
 
@@ -2276,6 +2354,8 @@ mod tests {
         let id = *c.document().booleans().keys().next().unwrap();
         // A source that is gone (#645) is dropped when editing.
         let mut b = c.document().boolean(id).unwrap().clone();
+        // Of areas: one that follows its shapes finds them itself (#708).
+        b.follow = None;
         b.tools.push(k(999));
         c.doc
             .sketcher
@@ -2478,6 +2558,45 @@ mod tests {
                 c.undo();
                 assert!(c.document().booleans().is_empty(), "one step");
             }
+        }
+    }
+
+    /// #708: a boolean of whole shapes follows them from the start and one
+    /// of single areas doesn't; the switch is on each boolean's row.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_new_boolean_follows_its_shapes_unless_made_from_single_areas() {
+        for single in [false, true] {
+            let mut c = two_rectangles();
+            c.set_single_areas(single);
+            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+            let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+            c.selection.regions.selected.insert(a);
+            c.start_combine(BoolOp::Subtract);
+            c.combine_click(Some(b));
+            c.finish_combine();
+            let id = *c.document().booleans().keys().next().unwrap();
+            let follows = |c: &AppState| c.document().boolean(id).unwrap().follow.is_some();
+            assert_eq!(follows(&c), !single);
+            assert!(panel_text(&mut c).contains("Follow shapes"));
+            let why = c.unfollowable().get(&id).copied();
+            assert_eq!(
+                why,
+                single.then_some(locus_doc::follow::Unfollowable::SingleAreas)
+            );
+            if single {
+                continue;
+            }
+            c.swap_boolean(id);
+            assert!(follows(&c));
+            c.follow_shapes(id, false);
+            assert!(!follows(&c));
+            assert_eq!(c.undo().as_deref(), Some("Follow shapes"));
+            assert!(follows(&c));
+            // Editing it keeps it following.
+            c.edit_recipe(id);
+            c.finish_combine();
+            assert!(follows(&c));
         }
     }
 
