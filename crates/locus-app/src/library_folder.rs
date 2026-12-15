@@ -445,7 +445,12 @@ impl LibraryFolder {
             .min_size([340.0, 180.0])
             .collapsible(false)
             .resizable(true)
-            .show(ctx, |ui| pick = asking_ui(ui, a, &settings.library));
+            .show(ctx, |ui| {
+                // Enter and Esc change nothing.
+                let kind = crate::dialog::Confirm::Destructive;
+                let esc = crate::dialog::keys(ui, kind, false).is_some();
+                pick = asking_ui(ui, a, &settings.library).or(esc.then_some(Pick::Cancel));
+            });
         if !open {
             pick = Some(Pick::Cancel);
         }

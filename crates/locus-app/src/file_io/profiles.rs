@@ -354,13 +354,16 @@ impl Manager {
             return out;
         }
         let mut open = true;
+        let mut esc = false;
         crate::dialog::Dialog::new("Machine profiles")
             .front(std::mem::take(&mut self.front))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_size([640.0, 460.0])
+            .min_size([520.0, 320.0])
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 if let Some(m) = &self.message {
                     ui.colored_label(ui.visuals().warn_fg_color, m);
                 }
@@ -370,7 +373,8 @@ impl Manager {
                     self.editor(&mut cols[1], settings, exporters, &mut out);
                 });
             });
-        if !open {
+        // Esc closes it too (#517); unsaved edits ask first (#712).
+        if !open || esc {
             self.close();
         }
         out
@@ -418,6 +422,7 @@ impl Manager {
             }
             if ui
                 .add_enabled(sel.is_some(), egui::Button::new("Duplicate"))
+                .on_disabled_hover_text("Choose a profile first")
                 .clicked()
                 && let Some(src) = &sel
             {
@@ -426,7 +431,11 @@ impl Manager {
                     Err(e) => self.message = Some(e),
                 }
             }
-            if ui.add_enabled(user, egui::Button::new("Delete")).clicked() {
+            if ui
+                .add_enabled(user, egui::Button::new("Delete"))
+                .on_disabled_hover_text("Only your own profiles can be deleted")
+                .clicked()
+            {
                 self.confirm_delete = true;
             }
             if ui.button("Import .json…").clicked() {
@@ -434,6 +443,7 @@ impl Manager {
             }
             if ui
                 .add_enabled(sel.is_some(), egui::Button::new("Export .json…"))
+                .on_disabled_hover_text("Choose a profile first")
                 .clicked()
                 && let Some(p) = &sel
             {
@@ -506,6 +516,7 @@ impl Manager {
                 let dirty = p != saved;
                 if ui
                     .add_enabled(dirty && check.is_ok(), egui::Button::new("Save"))
+                    .on_disabled_hover_text("Nothing to save, or a field is wrong")
                     .clicked()
                 {
                     match store(&p, settings) {
@@ -516,7 +527,11 @@ impl Manager {
                         Err(e) => self.message = Some(e),
                     }
                 }
-                if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
+                if ui
+                    .add_enabled(dirty, egui::Button::new("Revert"))
+                    .on_disabled_hover_text("Nothing has changed")
+                    .clicked()
+                {
                     p = saved.clone();
                 }
             });

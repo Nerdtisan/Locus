@@ -18,6 +18,7 @@ use crate::render::Frame;
 use crate::scene::Shape;
 use crate::settings::Units;
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use egui::{Align2, FontId, PointerButton, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::recipe::RecipeKind;
 use locus_doc::{Command, Document, EntityId};
@@ -605,8 +606,9 @@ impl AppState {
                             let mut changed = false;
                             row(ui, "Distance", |ui| {
                                 // One undo step, when a drag is let go (#588).
+                                let units = crate::theme::units(ui);
                                 let (r, e) = crate::theme::number(ui, "offset", d, true, |f| {
-                                    f.speed(0.1).max_decimals(3).suffix(" mm")
+                                    f.speed(0.1).max_decimals(3).length(units)
                                 });
                                 r.on_hover_text("Drag or click to type, or double-click the label on the canvas for an expression");
                                 if let Some(crate::theme::Edit::Done(v)) = e

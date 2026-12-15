@@ -17,6 +17,7 @@
 use crate::constrain;
 use crate::settings::Settings;
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::views::{icons, op_chip};
 use egui::{DragValue, Sense, Ui};
 use locus_doc::{
@@ -227,10 +228,6 @@ impl LayersView {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                // Both change the sketch: Enter and Esc cancel (#517).
-                if crate::dialog::keys(ui, crate::dialog::Confirm::Destructive, false).is_some() {
-                    keep = false;
-                }
                 match &dialog {
                     Dialog::Lock { report, .. } => {
                         ui.label(format!(
@@ -251,22 +248,24 @@ impl LayersView {
                                 list_constraints(ui, doc, &g.constraints, settings);
                             }
                         }
-                        ui.horizontal(|ui| {
-                            let ok = report.conflicts.is_empty();
-                            if ui
-                                .add_enabled(ok, egui::Button::new("Lock anyway"))
-                                .clicked()
-                            {
+                        // Both change the sketch: Enter and Esc cancel (#517).
+                        let ok = if report.conflicts.is_empty() {
+                            Ok(())
+                        } else {
+                            Err("These constraints would conflict")
+                        };
+                        let kind = crate::dialog::Confirm::Destructive;
+                        match crate::dialog::footer(ui, "Lock anyway", "Cancel", kind, ok) {
+                            Some(crate::dialog::Answer::Confirm) => {
                                 run = Some(Command::SetLayerLocked {
                                     id: layer,
                                     locked: true,
                                 });
                                 keep = false;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
+                            Some(crate::dialog::Answer::Cancel) => keep = false,
+                            None => {}
+                        }
                     }
                     Dialog::Delete { plan, error, .. } => {
                         ui.label(format!(
@@ -333,16 +332,20 @@ impl LayersView {
                         ui.weak(
                             "Undo restores the layer, its geometry and every dropped constraint.",
                         );
-                        ui.horizontal(|ui| {
-                            let ok = plan.blocked_by.is_empty();
-                            if ui.add_enabled(ok, egui::Button::new("Delete")).clicked() {
+                        let ok = if plan.blocked_by.is_empty() {
+                            Ok(())
+                        } else {
+                            Err("Something still holds this layer")
+                        };
+                        let kind = crate::dialog::Confirm::Destructive;
+                        match crate::dialog::footer(ui, "Delete", "Cancel", kind, ok) {
+                            Some(crate::dialog::Answer::Confirm) => {
                                 run = Some(Command::DeleteLayer { id: layer });
                                 keep = false;
                             }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
+                            Some(crate::dialog::Answer::Cancel) => keep = false,
+                            None => {}
+                        }
                     }
                 }
             });
@@ -811,6 +814,7 @@ fn row_menu(
             !selected.is_empty(),
             egui::Button::new(format!("Move selection here ({})", selected.len())),
         )
+        .on_disabled_hover_text("Select something first")
         .clicked()
     {
         want.commands.push(Command::MoveToLayer {
@@ -822,6 +826,7 @@ fn row_menu(
     ui.separator();
     if ui
         .add_enabled(pos > 0, egui::Button::new("Move up"))
+        .on_disabled_hover_text("Already first in export order")
         .on_hover_text("Earlier in export order")
         .clicked()
     {
@@ -830,6 +835,7 @@ fn row_menu(
     }
     if ui
         .add_enabled(pos + 1 < order.len(), egui::Button::new("Move down"))
+        .on_disabled_hover_text("Already last in export order")
         .on_hover_text("Later in export order")
         .clicked()
     {
@@ -839,6 +845,7 @@ fn row_menu(
     ui.separator();
     if ui
         .add_enabled(order.len() > 1, egui::Button::new("Delete layer…"))
+        .on_disabled_hover_text("A drawing keeps at least one layer")
         .clicked()
     {
         want.delete = Some(id);
@@ -895,7 +902,7 @@ fn operation_editor(
                     DragValue::new(v)
                         .range(lo..=hi)
                         .speed(0.01)
-                        .suffix(unit.to_owned()),
+                        .unit(unit, crate::theme::units(ui)),
                 );
                 *changed |= r.changed();
                 *done |= r.drag_stopped() || r.lost_focus();

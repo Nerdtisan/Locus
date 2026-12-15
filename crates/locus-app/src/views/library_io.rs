@@ -125,6 +125,7 @@ impl LibraryIo {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    done = crate::dialog::closes(ui);
                     if let Some(o) = export_ui(ui, e, &settings.library) {
                         out = Some(o);
                         done = true;
@@ -144,7 +145,10 @@ impl LibraryIo {
                 .min_size([360.0, 240.0])
                 .collapsible(false)
                 .resizable(true)
-                .show(ctx, |ui| result = import_ui(ui, i, &settings.library));
+                .show(ctx, |ui| {
+                    let esc = crate::dialog::closes(ui);
+                    result = import_ui(ui, i, &settings.library).or(esc.then_some(Step::Cancel));
+                });
             match result {
                 Some(Step::Import) => {
                     let done =

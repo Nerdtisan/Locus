@@ -5,6 +5,7 @@
 //! reads "—", and an edit changes **only that part** of each region's own
 //! gradient ([`GradientPatch`]).
 
+use crate::theme::LengthField as _;
 use egui::{DragValue, Ui};
 use locus_doc::gradient::{Gradient, GradientKind, GradientMachine, MAX_STOPS, Stop};
 use locus_doc::region_fill::RegionFill;
@@ -271,8 +272,7 @@ pub(crate) fn fields(
             .map(|f| Type::of(f.as_ref().and_then(|f| f.gradient.as_deref()))),
     );
     let mut out = GradientPatch::default();
-    ui.horizontal(|ui| {
-        ui.label("Type");
+    crate::theme::form_row(ui, "Type", |ui| {
         let choices = [
             Type::Solid,
             Type::Linear,
@@ -383,8 +383,7 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
             out.reverse = true;
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Angle");
+    crate::theme::form_row(ui, "Angle", |ui| {
         let angle = same(gs.iter().map(|g| angle_of(g)));
         let mut deg = angle.unwrap_or_else(|| angle_of(g));
         if ui
@@ -660,8 +659,13 @@ pub(crate) fn presets_row(
                             .desired_width(110.0),
                     );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if ui.button("Rename").clicked() || enter {
                         renamed = Some((i, name.clone()));
+                    }
+                    // Esc leaves the name as it was (#517).
+                    if esc {
+                        state.rename = None;
                     }
                     return;
                 }
@@ -824,8 +828,7 @@ const HATCH: GradientMachine = GradientMachine::Hatch {
 /// 0019 decision 4).
 fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
     let shared = same(gs.iter().map(|g| is_hatched(g)));
-    ui.horizontal_wrapped(|ui| {
-        ui.label("On machines");
+    crate::theme::form_row(ui, "On machines", |ui| {
         let choices = [(Some(false), "None"), (Some(true), "Hatch")];
         if let Some(Some(on)) = crate::theme::segmented(ui, shared, &choices) {
             out.machine = Some(if on { HATCH } else { GradientMachine::None });
@@ -852,7 +855,7 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
             DragValue::new(v)
                 .range(0.02..=100.0)
                 .speed(0.02)
-                .suffix(" mm"),
+                .length(crate::theme::units(ui)),
         )
         .on_hover_text(tip)
         .changed()
@@ -901,32 +904,31 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
     }
     let always = same(gs.iter().map(|g| g.hatch_always));
     fitted(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-        ui.label("Lines");
-        for (v, label, tip) in [
-            (
-                false,
-                "When needed",
-                "Lines where the machine or the format can't draw a gradient; SVG, PDF and PNG keep the gradient",
-            ),
-            (
-                true,
-                "Always",
-                "Lines in every format, SVG, PDF and PNG too, in place of the gradient",
-            ),
-        ] {
-            if ui
-                .selectable_label(always == Some(v), label)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                out.always = Some(v);
+        crate::theme::form_row(ui, "Lines", |ui| {
+            for (v, label, tip) in [
+                (
+                    false,
+                    "When needed",
+                    "Lines where the machine or the format can't draw a gradient; SVG, PDF and PNG keep the gradient",
+                ),
+                (
+                    true,
+                    "Always",
+                    "Lines in every format, SVG, PDF and PNG too, in place of the gradient",
+                ),
+            ] {
+                if ui
+                    .selectable_label(always == Some(v), label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    out.always = Some(v);
+                }
             }
-        }
-        if always.is_none() {
-            differ(ui);
-        }
-    });
+            if always.is_none() {
+                differ(ui);
+            }
+        });
     });
 }
 
@@ -1504,7 +1506,7 @@ mod tests {
             let (_, texts) = frame(&shown, vec![]);
             assert!(find(&texts, "Dark spacing").is_none());
             let at = find(&texts, "Hatch").unwrap().center();
-            assert!(at.x < width, "Hatch is in the pane");
+            assert!(at.x < width, "Hatch is in the pane: {n} {width} {at:?}");
             let press = |pressed| egui::Event::PointerButton {
                 pos: at,
                 button: egui::PointerButton::Primary,

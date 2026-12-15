@@ -11,6 +11,7 @@
 //! all of them and leaves the others alone.
 
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use egui::{DragValue, Ui};
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{Align, Cap, Dash, DashAlign, Join, StrokeLayer, StrokeStyles};
@@ -1126,14 +1127,14 @@ fn profile_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
             return;
         };
         profile_graph(ui, &p);
-        // Whole chain or This curve (#527): whether the connected curves are
+        // Whole path or This curve (#527): whether the connected curves are
         // one stroke the profile runs along, or this curve strokes alone.
         ui.horizontal_wrapped(|ui| {
             ui.label("Apply to:");
             for (alone, label, hint) in [
                 (
                     false,
-                    "Whole chain",
+                    "Whole path",
                     "The connected curves are one stroke: the profile runs along the whole chain",
                 ),
                 (
@@ -1313,7 +1314,7 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
                         DragValue::new(v)
                             .range(0.0..=locus_stroke::MAX_DASH_LEN)
                             .speed(0.05)
-                            .suffix(" mm"),
+                            .length(crate::theme::units(ui)),
                     )
                     .on_hover_text(tip)
                     .changed();
@@ -1331,17 +1332,17 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
         });
         let mut phase = d.phase;
         let mut corners = d.align == DashAlign::Corners;
-        ui.horizontal(|ui| {
-            ui.label("Phase");
+        crate::theme::form_row(ui, "Phase", |ui| {
             changed |= ui
                 .add_enabled(
                     !corners,
                     DragValue::new(&mut phase)
                         .range(-locus_stroke::MAX_DASH_LEN..=locus_stroke::MAX_DASH_LEN)
                         .speed(0.05)
-                        .suffix(" mm"),
+                        .length(crate::theme::units(ui)),
                 )
                 .on_hover_text("Shifts the pattern along the path")
+                .on_disabled_hover_text("Untick Align to corners to set it")
                 .changed();
             changed |= crate::theme::checkbox(ui, &mut corners, "Align to corners")
                 .on_hover_text("Fit the pattern between corners, with a dash centred on every corner and path end")
@@ -1378,8 +1379,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
         // sized from the object's own width.
         let w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
         let mut preset: Option<Vec<StrokeLayer>> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Presets:");
+        crate::theme::form_row(ui, "Presets", |ui| {
             let line = |offset: f64, width: f64| StrokeLayer {
                 offset,
                 width,
@@ -1426,7 +1426,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                             .range(-locus_stroke::MAX_WIDTH..=locus_stroke::MAX_WIDTH)
                             .speed(0.05)
                             .prefix("offset ")
-                            .suffix(" mm"),
+                            .length(crate::theme::units(ui)),
                     )
                     .on_hover_text("Distance from the path: + is left of travel (outside on a clockwise shape)")
                     .changed();
@@ -1436,7 +1436,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                             .range(0.001..=locus_stroke::MAX_WIDTH)
                             .speed(0.01)
                             .prefix("w ")
-                            .suffix(" mm"),
+                            .length(crate::theme::units(ui)),
                     )
                     .on_hover_text("This stroke's width")
                     .changed();
@@ -1594,7 +1594,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                             DragValue::new(&mut w)
                                 .range(0.001..=1000.0)
                                 .speed(0.01)
-                                .suffix(" mm"),
+                                .length(crate::theme::units(ui)),
                         )
                         .changed()
                     {

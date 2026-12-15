@@ -4,6 +4,7 @@
 //! selection is drawn with. Every change is one command (SPEC §11).
 
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::views::style::Shared;
 use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
@@ -63,8 +64,12 @@ fn typed(
     suffix: &str,
     tip: &str,
 ) -> bool {
+    let units = crate::theme::units(ui);
     let (r, edit) = crate::theme::number(ui, salt, *v, true, |f| {
-        f.speed(speed).range(range).max_decimals(3).suffix(suffix)
+        f.speed(speed)
+            .range(range)
+            .max_decimals(3)
+            .unit(suffix, units)
     });
     r.on_hover_text(tip);
     match edit {
@@ -355,7 +360,9 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                 ui.add_enabled_ui(!*any, |ui| {
                     let tip = "How far each copy's hue may turn either way";
                     changed |= typed(ui, "jitter-hue", hue, 0.5, 0.0..=MAX_JITTER_HUE, "°", tip);
-                });
+                })
+                .response
+                .on_disabled_hover_text("Untick Any colour to set it");
                 changed |= crate::theme::checkbox(ui, any, "Any colour")
                     .on_hover_text("Any hue at all, whatever Hue ± says")
                     .changed();
@@ -420,7 +427,9 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                                 MAX_LIST_WEIGHT,
                                 "How often, against the others: 2 is twice as often as 1",
                             );
-                        });
+                        })
+                        .response
+                        .on_disabled_hover_text("Set Order to Random to use it");
                         if many
                             && ui
                                 .small_button("Remove")

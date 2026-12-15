@@ -316,7 +316,9 @@ impl AppState {
                         let step = crate::theme::DragStep::length(units, 0.0);
                         crate::theme::drag_text(ui, &r, &mut d.distance, step);
                         ui.weak(units.label());
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text("Pick both points first");
                 });
                 row(ui, "Scale about", |ui| {
                     if let Some(p) = super::dialog::segmented(

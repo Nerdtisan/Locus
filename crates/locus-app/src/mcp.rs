@@ -441,14 +441,10 @@ impl Mcp {
                 if req.scope == Scope::Write {
                     ui.weak("It will be one step you can undo.");
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Allow").clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button("Deny").clicked() {
-                        answer = Some(false);
-                    }
-                });
+                // Allowing takes a click: Enter and Esc deny.
+                let kind = crate::dialog::Confirm::Destructive;
+                answer = crate::dialog::footer(ui, "Allow", "Deny", kind, Ok(()))
+                    .map(|a| a == crate::dialog::Answer::Confirm);
             });
         if let Some(yes) = answer {
             live.prompts.answer(yes);
@@ -503,10 +499,11 @@ impl Mcp {
                 }
                 ui.add_space(4.0);
                 ui.weak("You can turn it off at any time. It starts with read access only.");
-                ui.horizontal(|ui| {
-                    yes = ui.button("Turn on").clicked();
-                    no = ui.button("Cancel").clicked();
-                });
+                // Turning it on takes a click: Enter and Esc cancel.
+                let kind = crate::dialog::Confirm::Destructive;
+                let answer = crate::dialog::footer(ui, "Turn on", "Cancel", kind, Ok(()));
+                yes = answer == Some(crate::dialog::Answer::Confirm);
+                no = answer == Some(crate::dialog::Answer::Cancel);
             });
         if yes {
             self.confirm_enable = false;
@@ -525,12 +522,14 @@ impl Mcp {
         let mut grants = self.saved.grants;
         let mut keep = self.saved.keep_token;
         let mut regen = false;
+        let mut esc = false;
         crate::dialog::Dialog::new("MCP server")
             .front(std::mem::take(&mut self.front))
             .open(&mut open)
             .resizable(true)
             .default_size([480.0, 520.0])
             .show(ctx, |ui| {
+                esc = crate::dialog::closes(ui);
                 match &self.live {
                     None => {
                         ui.label("Off. AI clients can't connect.");
@@ -678,7 +677,7 @@ impl Mcp {
             Some(false) => self.stop(),
             None => {}
         }
-        if !open {
+        if !open || esc {
             self.window = false;
         }
     }

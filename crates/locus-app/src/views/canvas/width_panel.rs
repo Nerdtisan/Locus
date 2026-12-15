@@ -10,6 +10,7 @@
 use super::dialog::{Header, close_footer, command_dialog, row, segmented};
 use super::width_tool::{MIN_GAP, Sides, inserted_at, moved_to, set_sides};
 use crate::state::AppState;
+use crate::theme::LengthField as _;
 use crate::theme::{Edit, number};
 use locus_stroke::{MAX_SIDE_FACTOR, MAX_WIDTH_POINTS, WidthPoint, WidthProfile};
 
@@ -138,11 +139,12 @@ impl AppState {
                             "How far the right side reaches from the path. Drag or click to type"
                         }
                     };
+                    let units = crate::theme::units(ui);
                     let (r, edit) = number(ui, "width", mm, point.is_some(), |f| {
                         f.speed(0.02)
                             .range(0.0..=MAX_SIDE_FACTOR * width)
                             .max_decimals(3)
-                            .suffix(" mm")
+                            .length(units)
                     });
                     r.on_hover_text(tip)
                         .on_disabled_hover_text("Click a handle first");
