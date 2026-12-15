@@ -148,11 +148,22 @@ fn write_entry(dir: &Path, new: &str) {
     }
 }
 
+/// Which build this is: the version and the git commit it was made from
+/// (`unknown` when the build couldn't tell).
+#[must_use]
+pub fn build() -> String {
+    format!(
+        "{} commit {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("LOCUS_GIT_HASH")
+    )
+}
+
 /// Write what a panic gives to the log in `dir`.
 fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
     let text = entry(
-        env!("CARGO_PKG_VERSION"),
+        &build(),
         info.location().map(|l| (l.file(), l.line(), l.column())),
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
@@ -206,6 +217,17 @@ mod tests {
         let long: &'static str = Box::leak("x\ny".repeat(500).into_boxed_str());
         let m = message_of(&long).unwrap();
         assert!(!m.contains('\n') && m.chars().count() <= MESSAGE_CAP);
+    }
+
+    /// The build line names the commit: hex only, or `unknown`.
+    #[test]
+    fn the_build_names_its_commit() {
+        let b = build();
+        let hash = b.rsplit(' ').next().unwrap();
+        assert!(
+            hash == "unknown" || (hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit())),
+            "{b}"
+        );
     }
 
     #[test]
