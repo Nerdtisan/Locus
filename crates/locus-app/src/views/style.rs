@@ -1156,6 +1156,85 @@ const DASH_PRESETS: [(&str, &[f64]); 5] = [
     ("Fine 1/1", &[1.0, 1.0]),
 ];
 
+/// Solid and the dash presets, as a grid of pictures (#517). `Some(None)` is
+/// Solid, `Some(Some(p))` a pattern; `solid` and `current` say which is
+/// chosen now.
+fn dash_grid(ui: &mut Ui, solid: bool, current: Option<&[f64]>) -> Option<Option<&'static [f64]>> {
+    let cells: Vec<crate::theme::PresetCell<'_>> = std::iter::once(("Solid", "No dashes"))
+        .chain(DASH_PRESETS.iter().map(|(n, _)| (*n, "Dashes")))
+        .enumerate()
+        .map(|(i, (name, tip))| crate::theme::PresetCell {
+            name,
+            tip: tip.to_owned(),
+            selected: if i == 0 {
+                solid
+            } else {
+                current == Some(DASH_PRESETS[i - 1].1)
+            },
+        })
+        .collect();
+    let ink = ui.visuals().text_color();
+    let paint = |p: &egui::Painter, r: egui::Rect, i: usize| {
+        let pattern: &[f64] = if i == 0 { &[] } else { DASH_PRESETS[i - 1].1 };
+        paint_dashes(p, r, pattern, ink);
+    };
+    let Some(crate::theme::Click::Pick(at)) = crate::theme::preset_grid(ui, &cells, &paint) else {
+        return None;
+    };
+    Some((at > 0).then(|| DASH_PRESETS[at - 1].1))
+}
+
+/// A dash pattern (mm) drawn along the middle of `r`; solid when empty.
+fn paint_dashes(p: &egui::Painter, r: egui::Rect, pattern: &[f64], ink: egui::Color32) {
+    const PX_PER_MM: f32 = 2.5;
+    let (x0, x1, y) = (r.left() + 2.0, r.right() - 2.0, r.center().y);
+    let stroke = egui::Stroke::new(2.0, ink);
+    let total: f64 = pattern.iter().sum();
+    if pattern.len() < 2 || total <= 0.0 {
+        p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
+        return;
+    }
+    let (mut x, mut i) = (x0, 0_usize);
+    while x < x1 && i < 400 {
+        #[allow(clippy::cast_possible_truncation)]
+        let len = pattern[i % pattern.len()] as f32 * PX_PER_MM;
+        if i % 2 == 0 {
+            if len <= 0.0 {
+                p.circle_filled(egui::pos2(x, y), 1.4, ink);
+            } else {
+                p.line_segment([egui::pos2(x, y), egui::pos2((x + len).min(x1), y)], stroke);
+            }
+        }
+        x += len;
+        i += 1;
+    }
+}
+
+/// An extra-stroke preset as a picture: the path in the middle and the
+/// parallel lines either side, to scale (#517).
+fn paint_strokes(p: &egui::Painter, r: egui::Rect, rows: &[StrokeLayer], ink: egui::Color32) {
+    let reach = rows
+        .iter()
+        .map(|l| l.offset.abs() + l.width / 2.0)
+        .fold(0.4_f64, f64::max);
+    #[allow(clippy::cast_possible_truncation)]
+    let k = (r.height() / 2.0 - 1.0) / reach as f32;
+    let (x0, x1) = (r.left() + 2.0, r.right() - 2.0);
+    let line = |y: f32, w: f32, c: egui::Color32| {
+        p.line_segment(
+            [egui::pos2(x0, y), egui::pos2(x1, y)],
+            egui::Stroke::new(w.max(1.0), c),
+        );
+    };
+    line(r.center().y, 2.0, ink);
+    for l in rows {
+        #[allow(clippy::cast_possible_truncation)]
+        let (off, w) = (l.offset as f32 * k, l.width as f32 * k);
+        // + is left of travel, which is up on the screen.
+        line(r.center().y - off, w, ink.gamma_multiply(0.75));
+    }
+}
+
 /// The Profile row (design §3, #426): Uniform or a preset, a small graph of
 /// the width along the path (left side up, right side down), and Flip,
 /// Mirror and Reseed. The points are edited on the canvas with the Width
@@ -1352,31 +1431,14 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
     }
     ui.vertical(|ui| {
         let current = s.dash.flatten();
-        ui.horizontal(|ui| {
-            let name = match (s.dash, current) {
-                (None, _) => "—",
-                (Some(None), _) => "Solid",
-                (Some(Some(d)), _) => DASH_PRESETS
-                    .iter()
-                    .find(|(_, p)| *p == d.pattern())
-                    .map_or("Custom", |(n, _)| *n),
-            };
-            egui::ComboBox::from_id_salt("style-dash-preset")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(s.dash == Some(None), "Solid").clicked() {
-                        out.dash = Some(None);
-                    }
-                    for (n, p) in DASH_PRESETS {
-                        if ui.selectable_label(name == n, n).clicked() {
-                            let (phase, align) =
-                                current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
-                            out.dash = Some(Dash::new(p, phase, align).ok());
-                        }
-                    }
-                });
-            mixed(ui, s.dash.is_none());
-        });
+        let chosen = dash_grid(ui, s.dash == Some(None), current.as_ref().map(|d| d.pattern()));
+        if let Some(c) = chosen {
+            out.dash = Some(c.and_then(|p| {
+                let (phase, align) = current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
+                Dash::new(p, phase, align).ok()
+            }));
+        }
+        mixed(ui, s.dash.is_none());
         let Some(d) = current else {
             return;
         };
@@ -1456,37 +1518,44 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
         // sized from the object's own width.
         let w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
         let mut preset: Option<Vec<StrokeLayer>> = None;
-        crate::theme::form_row(ui, "Presets", |ui| {
-            let line = |offset: f64, width: f64| StrokeLayer {
-                offset,
-                width,
-                ..StrokeLayer::default()
-            };
-            if ui
-                .button("Double line")
-                .on_hover_text("A second line beside the path, a gap of two widths away")
-                .clicked()
-            {
-                preset = Some(vec![line(3.0 * w, w)]);
-            }
-            if ui
-                .button("Road")
-                .on_hover_text("Two edge lines 3 mm either side; dash the path itself under Dashes for a centre line")
-                .clicked()
-            {
-                preset = Some(vec![line(3.0, w), line(-3.0, w)]);
-            }
-            if ui
-                .button("Border")
-                .on_hover_text("Thin lines just inside and outside the path")
-                .clicked()
-            {
-                preset = Some(vec![line(2.0 * w, 0.5 * w), line(-2.0 * w, 0.5 * w)]);
-            }
-            if !rows.is_empty() && ui.button("None").on_hover_text("Remove every extra stroke").clicked() {
-                preset = Some(Vec::new());
-            }
-        });
+        let line = |offset: f64, width: f64| StrokeLayer {
+            offset,
+            width,
+            ..StrokeLayer::default()
+        };
+        let mut presets: Vec<(&str, &str, Vec<StrokeLayer>)> = vec![
+            (
+                "Double line",
+                "A second line beside the path, a gap of two widths away",
+                vec![line(3.0 * w, w)],
+            ),
+            (
+                "Road",
+                "Two edge lines 3 mm either side; dash the path itself under Dashes for a centre line",
+                vec![line(3.0, w), line(-3.0, w)],
+            ),
+            (
+                "Border",
+                "Thin lines just inside and outside the path",
+                vec![line(2.0 * w, 0.5 * w), line(-2.0 * w, 0.5 * w)],
+            ),
+        ];
+        if !rows.is_empty() {
+            presets.push(("None", "Remove every extra stroke", Vec::new()));
+        }
+        let cells: Vec<crate::theme::PresetCell<'_>> = presets
+            .iter()
+            .map(|(name, tip, _)| crate::theme::PresetCell {
+                name,
+                tip: (*tip).to_owned(),
+                selected: false,
+            })
+            .collect();
+        let ink = ui.visuals().text_color();
+        let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_strokes(p, r, &presets[i].2, ink);
+        if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
+            preset = Some(presets[i].2.clone());
+        }
         if let Some(p) = preset {
             out.extra = Some(p);
             return;
@@ -1543,15 +1612,11 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                 egui::ComboBox::from_id_salt(("stroke-dash", i))
                     .selected_text(name)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(r.dash.is_none(), "Solid").clicked() {
-                            r.dash = None;
+                        let now = r.dash.as_ref().map(|d| d.pattern());
+                        if let Some(c) = dash_grid(ui, r.dash.is_none(), now) {
+                            r.dash = c.and_then(|p| Dash::new(p, 0.0, DashAlign::Exact).ok());
                             changed = true;
-                        }
-                        for (n, p) in DASH_PRESETS {
-                            if ui.selectable_label(name == n, n).clicked() {
-                                r.dash = Dash::new(p, 0.0, DashAlign::Exact).ok();
-                                changed = true;
-                            }
+                            ui.close();
                         }
                     });
                 if ui.small_button("Up").on_hover_text("Paint earlier").clicked() {
@@ -2543,5 +2608,47 @@ mod tests {
             },
         );
         assert!(stroked(&c) < shown);
+    }
+
+    /// #517: the dash presets are a grid of pictures; a click gives Solid or
+    /// the pattern, and the chosen one is marked.
+    #[test]
+    fn the_dash_grid_gives_the_clicked_pattern() {
+        let ctx = egui::Context::default();
+        let size = crate::theme::PRESET_CELL;
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 200.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut got = None;
+            let _ = ctx
+                .run_ui(input, |ui| got = dash_grid(ui, false, None))
+                .cleared();
+            got
+        };
+        let _ = frame(Vec::new());
+        // The second cell, after Solid: the first preset.
+        let at = egui::pos2(size.x * 1.5 + 4.0, size.y / 2.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut got = None;
+        for e in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+            Vec::new(),
+        ] {
+            got = got.or(frame(e));
+        }
+        assert_eq!(got, Some(Some(DASH_PRESETS[0].1)));
     }
 }

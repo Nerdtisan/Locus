@@ -301,6 +301,21 @@ impl Settings {
         true
     }
 
+    /// Move preset `i` by `by` places in the list, which is the order the
+    /// presets are shown in (#517); `false` if it would leave the list.
+    pub fn move_gradient(&mut self, i: usize, by: isize) -> bool {
+        let list = &mut self.library.gradients;
+        let Some(to) = i.checked_add_signed(by).filter(|t| *t < list.len()) else {
+            return false;
+        };
+        if i >= list.len() || to == i {
+            return false;
+        }
+        let item = list.remove(i);
+        list.insert(to, item);
+        true
+    }
+
     /// Rename preset `i`; `false` for a name that can't be used or is taken.
     pub fn rename_gradient(&mut self, i: usize, name: &str) -> bool {
         let name = name.trim();
@@ -723,5 +738,31 @@ mod tests {
         let back: Display = serde_json::from_str(&serde_json::to_string(&off).unwrap_or_default())
             .unwrap_or_default();
         assert!(!back.hatch_notes);
+    }
+
+    /// #517: a saved gradient preset moves earlier or later, and not off
+    /// the ends.
+    #[test]
+    fn gradient_presets_reorder() {
+        let mut s = Settings::default();
+        let g = locus_doc::gradient::Gradient::linear_from([0, 0, 0]);
+        for n in ["a", "b", "c"] {
+            assert!(s.keep_gradient(n, &g, false));
+        }
+        let names = |s: &Settings| {
+            s.library
+                .gradients
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(s.move_gradient(0, 1));
+        assert_eq!(names(&s), ["b", "a", "c"]);
+        assert!(s.move_gradient(2, -1));
+        assert_eq!(names(&s), ["b", "c", "a"]);
+        assert!(!s.move_gradient(0, -1), "already first");
+        assert!(!s.move_gradient(2, 1), "already last");
+        assert!(!s.move_gradient(7, 1), "no such preset");
+        assert_eq!(names(&s), ["b", "c", "a"]);
     }
 }
