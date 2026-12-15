@@ -1934,7 +1934,9 @@ mod clicks {
         use std::{cell::RefCell, rc::Rc};
         let mut rig = Rig::new();
         rig.ctx.set_embed_viewports(false);
-        let log: Rc<RefCell<Vec<(Option<bool>, bool)>>> = Rc::default();
+        // For each pass of the dialog: visible?, and was its content drawn?
+        type Pass = (Option<bool>, bool);
+        let log: Rc<RefCell<Vec<Pass>>> = Rc::default();
         let seen = log.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
             let id = window.ids.this;
