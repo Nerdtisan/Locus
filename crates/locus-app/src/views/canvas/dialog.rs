@@ -24,7 +24,7 @@ pub(crate) fn accent(ui: &Ui) -> (Color32, Color32) {
 
 /// Where [`command_dialog`] notes that the pointer is over it.
 fn over_id() -> egui::Id {
-    egui::Id::new("command-dialog-over")
+    egui::Id::unique("command-dialog-over")
 }
 
 /// Does a dialog tool read Enter and Esc this frame? With the pointer on the
@@ -67,7 +67,7 @@ pub(crate) fn command_dialog<R>(
     extra: impl FnOnce(&mut Ui),
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let area = egui::Area::new(egui::Id::new("command-dialog"))
+    let area = egui::Area::new(egui::Id::unique("command-dialog"))
         .order(egui::Order::Foreground)
         .anchor(
             Align2::RIGHT_TOP,

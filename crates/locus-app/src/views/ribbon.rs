@@ -76,7 +76,7 @@ pub fn show(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>, bar: &mut Toolba
 /// The tab strip; returns the tab showing. Which tab is open is view state
 /// for this session, kept in egui's memory.
 fn tabs(ui: &mut egui::Ui) -> RibbonTab {
-    let id = egui::Id::new("locus-ribbon-tab");
+    let id = egui::Id::unique("locus-ribbon-tab");
     let mut tab: RibbonTab = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
     let tk = crate::theme::tokens(ui);
     ui.horizontal(|ui| {
@@ -127,7 +127,7 @@ fn export_end(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>) {
     // The mockup's finish group (#360): the icon above "EXPORT", as one
     // button (#359).
     let (rect, r) = ui.allocate_exact_size(egui::vec2(56.0, 50.0), egui::Sense::click());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "EXPORT"));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "EXPORT"));
     let tk = crate::theme::tokens(ui);
     if r.hovered() {
         ui.painter().rect_filled(rect, 5.0, tk.accent_soft);
@@ -205,7 +205,7 @@ fn finish_drag(
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Tooltip,
-                egui::Id::new("ribbon-drag"),
+                egui::Id::unique("ribbon-drag"),
             ));
             let at = p + egui::vec2(14.0, 10.0);
             let color = ui.visuals().strong_text_color();
@@ -648,6 +648,7 @@ fn title_case(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #359: the SKETCH tab ends in exactly one Export button.
     #[test]
@@ -668,6 +669,7 @@ mod tests {
                 };
                 export_end(ui, &reg, &mut cx);
             })
+            .cleared()
         };
         let _ = run();
         let out = run();
@@ -857,7 +859,7 @@ mod tests {
         crate::fonts::install(&ctx);
         ctx.enable_accesskit();
         for tab in RibbonTab::ALL {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("locus-ribbon-tab"), tab));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("locus-ribbon-tab"), tab));
             let mut run = || {
                 ctx.run_ui(egui::RawInput::default(), |ui| {
                     let mut cx = Cx {
@@ -867,12 +869,14 @@ mod tests {
                     };
                     show(ui, &reg, &mut cx, &mut bar);
                 })
+                .cleared()
             };
             let _ = run();
             let tree = run()
                 .platform_output
                 .accesskit_update
                 .expect("accesskit tree");
+            let mut heights: Vec<(&str, f64)> = Vec::new();
             for &g in tab.groups() {
                 let (_, node) = tree
                     .nodes
@@ -881,11 +885,16 @@ mod tests {
                     .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(g.title())))
                     .unwrap_or_else(|| panic!("{} label", g.title()));
                 let b = node.bounds().expect("bounds");
+                heights.push((g.title(), b.height()));
+            }
+            // One line is as tall as the style makes a button (it grew in
+            // egui 0.37), so a wrapped label is the one taller than the
+            // shortest of its tab.
+            let one = heights.iter().map(|h| h.1).fold(f64::MAX, f64::min);
+            for (title, h) in heights {
                 assert!(
-                    b.height() < 20.0,
-                    "{} wraps: {:.0} px tall",
-                    g.title(),
-                    b.height()
+                    h < one + 4.0,
+                    "{title} wraps: {h:.0} px tall, one line is {one:.0}"
                 );
             }
         }

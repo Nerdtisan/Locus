@@ -1120,6 +1120,7 @@ fn bbox_of(shapes: &[Shape]) -> Option<locus_geom::Aabb> {
 #[allow(clippy::expect_used)] // a missing fixture should fail loudly
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
 
@@ -1247,7 +1248,9 @@ mod tests {
             };
             t += 0.03;
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         };
         let key = |key| Event::Key {
             key,

@@ -1229,7 +1229,7 @@ impl FileIo {
                     let header = egui::collapsing_header::CollapsingState::load_with_default_open(
                         ui.ctx(),
                         // One state for every format's window, remembered.
-                        egui::Id::new("locus.export.placement"),
+                        egui::Id::unique("locus.export.placement"),
                         true,
                     );
                     let _ = header
@@ -1828,6 +1828,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use locus_doc::{Command, Editor, Geom};
     use locus_geom::Vec2;
 
@@ -1875,6 +1876,7 @@ mod tests {
                         .push(egui::ViewportEvent::Close);
                 }
                 ctx.run_ui(input, |ui| files.update(ui.ctx(), canvas, settings))
+                    .cleared()
             };
         frame(&mut files, &mut canvas, &mut settings, false);
         p.name = "Changed".into();
@@ -2057,13 +2059,16 @@ mod tests {
                     )),
                     ..Default::default()
                 };
-                out = Some(ctx.run_ui(input, |ui| {
-                    // The window at the size the user left it.
-                    let ctx = ui.ctx().clone();
-                    files.export_panel_sized(&ctx, &mut canvas, &mut settings, [w, h]);
-                }));
+                out = Some(
+                    ctx.run_ui(input, |ui| {
+                        // The window at the size the user left it.
+                        let ctx = ui.ctx().clone();
+                        files.export_panel_sized(&ctx, &mut canvas, &mut settings, [w, h]);
+                    })
+                    .cleared(),
+                );
             }
-            let id = egui::Id::new(("locus-dialog", title));
+            let id = egui::Id::unique(("locus-dialog", title));
             let window = ctx.memory(|m| m.area_rect(id)).expect("the window");
             let bed = files.bed_view.drawn().expect("the bed");
             let tree = out

@@ -233,6 +233,7 @@ impl AppState {
 #[allow(clippy::unwrap_used)] // fixtures built in the test
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use crate::tools::Tool;
     use locus_geom::Vec2;
 
@@ -361,7 +362,9 @@ mod tests {
             };
             let settings = crate::settings::Settings::default();
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         };
         frame(&mut c, vec![], 0.02);
         c.set_tool(Tool::Paint);

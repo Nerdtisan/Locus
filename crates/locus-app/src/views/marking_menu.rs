@@ -90,7 +90,7 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
     for (k, id) in MARKING_RING.iter().enumerate() {
         let Some(a) = reg.get(id) else { continue };
         let centre = m.at + offset(k);
-        let r = egui::Area::new(egui::Id::new(("locus-marking", k)))
+        let r = egui::Area::new(egui::Id::unique(("locus-marking", k)))
             .order(egui::Order::Foreground)
             .pivot(pivot(k))
             .fixed_pos(centre)
@@ -115,7 +115,7 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
     }
     // The list beneath the ring.
     let selected = !cx.state.selection.items.is_empty();
-    let list = egui::Area::new(egui::Id::new("locus-marking-list"))
+    let list = egui::Area::new(egui::Id::unique("locus-marking-list"))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::CENTER_TOP)
         .fixed_pos(m.at + Vec2::new(0.0, RING_PT + 2.0 * BUTTON.y))

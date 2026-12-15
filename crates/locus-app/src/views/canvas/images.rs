@@ -262,6 +262,7 @@ impl AppState {
 #[allow(clippy::unwrap_used, clippy::expect_used)] // test fixtures
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn png(w: u32, h: u32) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 0, 0, 255]));
@@ -312,7 +313,9 @@ mod tests {
                 ..Default::default()
             };
             let mut status = crate::app::Status::default();
-            let _ = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
         };
         run(&mut c);
         run(&mut c);

@@ -706,6 +706,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::Pick;
     use locus_doc::{Document, Geom};
@@ -755,6 +756,7 @@ mod tests {
                 };
                 let mut status = crate::app::Status::default();
                 ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                    .cleared()
             };
             let _ = frame(&mut c);
             let out = frame(&mut c);

@@ -398,6 +398,7 @@ pub(crate) fn picture(ui: &mut Ui, knock: bool) {
 mod tests {
     use super::*;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
     use locus_doc::{Command, RegionLinks};
@@ -546,13 +547,15 @@ mod tests {
                 time: Some(time),
                 ..Default::default()
             };
-            let out = ctx.run_ui(input, |ui| {
-                if mark {
-                    c.link_facts(L1);
-                    c.mark_links(ui, L1, true);
-                }
-                c.draw_regions(ui.painter(), r, false);
-            });
+            let out = ctx
+                .run_ui(input, |ui| {
+                    if mark {
+                        c.link_facts(L1);
+                        c.mark_links(ui, L1, true);
+                    }
+                    c.draw_regions(ui.painter(), r, false);
+                })
+                .cleared();
             let meshes = out
                 .shapes
                 .iter()

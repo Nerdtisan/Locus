@@ -268,6 +268,7 @@ impl AppState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn p() -> WidthProfile {
         WidthProfile {
@@ -362,7 +363,8 @@ mod tests {
             let (app, settings, status) = (&mut self.app, &mut self.settings, &mut self.status);
             let out = self
                 .ctx
-                .run_ui(input, |ui| app.canvas_ui(ui, settings, status));
+                .run_ui(input, |ui| app.canvas_ui(ui, settings, status))
+                .cleared();
             self.texts = out
                 .shapes
                 .iter()

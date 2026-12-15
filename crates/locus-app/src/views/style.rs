@@ -384,7 +384,7 @@ impl AppState {
         let (reaches, split, overlaps) = self.path_facts(&ids);
         let doc = self.doc.sketcher.document();
         let keeps = doc.keeps_overlaps();
-        let key = egui::Id::new(PENDING);
+        let key = egui::Id::unique(PENDING);
         // A held edit only belongs to the selection it was made on.
         let mut pending: StylePatch = ui
             .data(|d| d.get_temp::<(Vec<EntityId>, StylePatch)>(key))
@@ -541,7 +541,7 @@ impl AppState {
             .map_or([0, 0, 0], |l| l.colour);
         ui.separator();
         crate::views::properties::section(ui, "Outline", |_| {});
-        let key = egui::Id::new(RESULT_PENDING);
+        let key = egui::Id::unique(RESULT_PENDING);
         let mut pending: StylePatch = ui
             .data(|d| d.get_temp::<(Vec<locus_doc::BooleanId>, StylePatch)>(key))
             .filter(|(sel, _)| *sel == ids)
@@ -691,7 +691,7 @@ impl AppState {
             keys.iter().map(|k| doc.region_fill(k).cloned()).collect();
         let fallback = self.region_layer_colour(&keys[0]);
         let regions = keys.clone();
-        let key = egui::Id::new(REGION_PENDING);
+        let key = egui::Id::unique(REGION_PENDING);
         let mut pending: FillPatch = ui
             .data(|d| d.get_temp::<(Vec<RegionKey>, FillPatch)>(key))
             .filter(|(sel, _)| *sel == keys)
@@ -1303,7 +1303,7 @@ fn shape_button(ui: &mut Ui, p: &WidthProfile, on: bool, name: &str) -> egui::Re
         }
     }
     ui.painter().add(mesh);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
     r.on_hover_text(name)
 }
 
@@ -1720,6 +1720,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     /// #451, #388: a region's fill goes off and on keeping its colour; one
     /// that never had a colour gets the fallback; a colour picked after a
@@ -2043,11 +2044,13 @@ mod tests {
                     ..Default::default()
                 };
                 let mut patch = StylePatch::default();
-                let _ = ctx.run_ui(input, |ui| {
-                    egui::Grid::new("g").show(ui, |ui| {
-                        profile_row(ui, s, &mut patch, &|_, _| {});
-                    });
-                });
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        egui::Grid::new("g").show(ui, |ui| {
+                            profile_row(ui, s, &mut patch, &|_, _| {});
+                        });
+                    })
+                    .cleared();
                 if patch.profile.is_some() {
                     out = patch;
                 }
@@ -2306,6 +2309,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+                .cleared()
         };
         let _ = frame();
         let over: Vec<String> = frame()
@@ -2351,7 +2355,9 @@ mod tests {
                 events,
                 ..RawInput::default()
             };
-            let out = ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings));
+            let out = ctx
+                .run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+                .cleared();
             out.platform_output.accesskit_update.unwrap().nodes
         };
         for ids in [vec![sides[0]], Vec::new()] {
@@ -2420,6 +2426,7 @@ mod tests {
                 ..RawInput::default()
             };
             ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+                .cleared()
         };
         let _ = frame(&mut c, Vec::new());
         let out = frame(&mut c, Vec::new());
@@ -2488,9 +2495,11 @@ mod tests {
         let shows = |c: &mut AppState| {
             let ctx = egui::Context::default();
             let mut settings = Settings::default();
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                c.properties_ui(ui, &mut settings);
-            });
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.properties_ui(ui, &mut settings);
+                })
+                .cleared();
             out.shapes
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "OUTLINE"))

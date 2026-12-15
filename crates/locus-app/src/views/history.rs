@@ -237,7 +237,7 @@ fn timeline(ui: &mut Ui, app: &mut AppState) {
     }
     // Edit: the feature's own settings, in its Browser row, opened.
     if let Some(rid) = edit {
-        let id = egui::Id::new(("browser-recipe", rid));
+        let id = egui::Id::unique(("browser-recipe", rid));
         let ctx = ui.ctx().clone();
         let mut state =
             egui::collapsing_header::CollapsingState::load_with_default_open(&ctx, id, false);

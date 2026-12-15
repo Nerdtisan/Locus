@@ -873,7 +873,7 @@ impl AppState {
     /// canvas and the Inspector share it (#620).
     pub(crate) fn shown_hatch(&self, ctx: &egui::Context) -> Arc<Vec<HatchShown>> {
         let stamp = self.doc.scene_stamp;
-        let id = egui::Id::new("locus.gradient.hatch");
+        let id = egui::Id::unique("locus.gradient.hatch");
         let kept: Option<Hatch> = ctx.data(|d| d.get_temp(id));
         match kept {
             Some((s, l)) if s == stamp => l,
@@ -1467,6 +1467,7 @@ fn note_fits(region: Rect, note: egui::Vec2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
 
     fn k(n: u64) -> RegionKey {
         RegionKey {
@@ -1479,7 +1480,9 @@ mod tests {
     fn panel(c: &mut AppState, n: usize) {
         let ctx = egui::Context::default();
         for _ in 0..n {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+                .cleared();
         }
     }
 
@@ -1661,7 +1664,9 @@ mod tests {
             screen_rect: Some(rect),
             ..egui::RawInput::default()
         };
-        let out = ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, dark));
+        let out = ctx
+            .run_ui(input, |ui| c.draw_regions(ui.painter(), rect, dark))
+            .cleared();
         let (mut colours, mut lines) = (Vec::new(), 0);
         for s in &out.shapes {
             match &s.shape {
@@ -1766,7 +1771,9 @@ mod tests {
                 screen_rect: Some(rect),
                 ..egui::RawInput::default()
             };
-            let out = ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false));
+            let out = ctx
+                .run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .cleared();
             out.shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
@@ -1872,6 +1879,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .cleared()
                 .shapes
         };
         let alpha = |c: &AppState| {
@@ -1960,6 +1968,7 @@ mod tests {
                 ..egui::RawInput::default()
             };
             ctx.run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .cleared()
                 .shapes
                 .iter()
                 .filter(|s| {
@@ -1997,6 +2006,7 @@ mod tests {
             };
             for s in ctx
                 .run_ui(input, |ui| c.draw_regions(ui.painter(), rect, false))
+                .cleared()
                 .shapes
             {
                 if let egui::Shape::Text(t) = &s.shape
@@ -2054,7 +2064,9 @@ mod tests {
             let ctx = egui::Context::default();
             let mut texts = String::new();
             for _ in 0..2 {
-                let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+                let out = ctx
+                    .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+                    .cleared();
                 texts = out
                     .shapes
                     .iter()
@@ -2205,7 +2217,9 @@ mod tests {
             let ctx = egui::Context::default();
             let mut texts = String::new();
             for _ in 0..2 {
-                let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+                let out = ctx
+                    .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+                    .cleared();
                 texts = out
                     .shapes
                     .iter()
@@ -2400,7 +2414,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut texts = String::new();
         for _ in 0..2 {
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui));
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+                .cleared();
             texts = out
                 .shapes
                 .iter()

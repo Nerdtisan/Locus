@@ -490,6 +490,7 @@ fn name_of(lib: &Library, kind: LibKind, i: usize) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use locus_doc::gradient::Gradient;
     use locus_export::library::LibGradient;
 
@@ -652,10 +653,12 @@ mod tests {
         let text = file(vec![g(1, "Sea", 90), g(2, "Dawn", 7)]);
         assert_eq!(io.start_import("x.locuslib", &text, &s), None);
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let ctx = ui.ctx().clone();
-                let _ = io.show(&ctx, &mut s);
-            });
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx().clone();
+                    let _ = io.show(&ctx, &mut s);
+                })
+                .cleared();
         }
         assert!(io.export.is_some() && io.import.is_some(), "still open");
     }
@@ -689,7 +692,9 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut choice = Choice::KeepBoth;
-            let out = ctx.run_ui(input, |ui| item_row(ui, &item, &theirs, &ours, &mut choice));
+            let out = ctx
+                .run_ui(input, |ui| item_row(ui, &item, &theirs, &ours, &mut choice))
+                .cleared();
             let texts: Vec<(String, egui::Rect)> = out
                 .shapes
                 .iter()
