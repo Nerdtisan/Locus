@@ -223,7 +223,14 @@ mod tests {
 
     #[test]
     fn frames_are_names_only() {
-        let bt = "   0: locus::constrain::plan::h0123456789abcdef\n             at ./crates/locus-app/src/constrain.rs:168:38\n   1: std::panicking::begin_panic\n   2: <unknown>\n";
+        let bt = [
+            format!("{:>4}: locus::constrain::plan::h0123456789abcdef", 0),
+            format!("{:>14}at ./crates/locus-app/src/constrain.rs:168:38", ""),
+            format!("{:>4}: std::panicking::begin_panic", 1),
+            format!("{:>4}: <unknown>", 2),
+        ]
+        .join("\n");
+        let bt = bt.as_str();
         let f = frame_names(bt);
         assert_eq!(
             f,
@@ -234,7 +241,7 @@ mod tests {
             ]
         );
         assert!(!f.iter().any(|n| n.contains("crates/") || n.contains(".rs")));
-        assert!(frame_names(&"   1: a\n".repeat(100)).len() <= FRAMES);
+        assert!(frame_names(&format!("{:>4}: a\n", 1).repeat(100)).len() <= FRAMES);
     }
 
     #[test]
