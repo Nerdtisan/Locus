@@ -74,8 +74,14 @@ pub struct Settings {
     /// User machine profiles (SPEC §7, #236, #286); presets are compiled
     /// in. Read leniently: a bad stored profile is dropped on its own
     /// rather than resetting every setting.
+    /// The ones in use are in `library`; these are frozen at the move to it
+    /// (#571), like `brushes`.
     #[serde(deserialize_with = "lenient_profiles")]
     pub profiles: Vec<locus_export::MachineProfile>,
+    /// The toolbar pins from before the library, read from their own key at
+    /// start: what the move to the library takes them from.
+    #[serde(skip)]
+    pub stored_pins: Vec<locus_export::library::ToolbarGroup>,
     /// The user's brush library (#435) as it was when it moved to the
     /// library file (#571): frozen there, for an older Locus. Until the
     /// move has worked it is still the home. Read leniently.
@@ -102,6 +108,9 @@ pub struct Settings {
     /// The kinds already moved to the library file on this computer
     /// (#571, ADR 0020 §6).
     pub library_moved: Vec<String>,
+    /// The folder the user chose for the library (#571, ADR 0020 §4), on
+    /// this computer; `None` for Locus's data folder. Desktop only.
+    pub library_folder: Option<String>,
     /// The user library in use (#571): gradient presets and brushes. Kept
     /// in its own file by `library_store`, never in the settings.
     #[serde(skip)]
@@ -398,6 +407,7 @@ impl Default for Settings {
             theme: Theme::default(),
             auto_constrain: true,
             profiles: Vec::new(),
+            stored_pins: Vec::new(),
             brushes: Vec::new(),
             display: Display::default(),
             expand_tol: default_expand_tol(),
@@ -405,6 +415,7 @@ impl Default for Settings {
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
             library_moved: Vec::new(),
+            library_folder: None,
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         }
@@ -499,6 +510,7 @@ mod tests {
     #[test]
     fn round_trips() {
         let s = Settings {
+            stored_pins: Vec::new(),
             units: Units::Inch,
             theme: Theme::Dark,
             auto_constrain: false,
@@ -529,6 +541,7 @@ mod tests {
                 close_pt: 20.0,
             },
             library_moved: vec!["gradients".into()],
+            library_folder: Some("/cloud/locus".into()),
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         };

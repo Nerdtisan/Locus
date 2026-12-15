@@ -83,14 +83,21 @@ pub struct App {
     registry: Registry,
     /// The ribbon's pinned actions (#299, design §2.3).
     toolbar: Toolbar,
+    /// Keeps `toolbar` and the library in step (#571).
+    pins: toolbar::PinSync,
     /// Tool search, S (#324, design §6.1).
     search: ToolSearch,
     settings: Settings,
     /// The user library's file (#571): read at start and on focus, written
     /// when the library changes.
     library: crate::library_store::LibraryState,
-    /// The window had focus last frame (re-read the library on regaining it).
+    /// The folder the user chose for it, if any (#571).
+    #[cfg(not(target_arch = "wasm32"))]
+    library_folder: crate::library_folder::LibraryFolder,
+    /// A window of Locus had focus last frame (re-read the library on regaining it).
     focused: bool,
+    /// Locus got the focus back: look at the library again next frame.
+    recheck: bool,
     /// The one mutable state (design §7.3).
     state: AppState,
     /// The panes' transient widget state (design §7.3).
@@ -122,14 +129,29 @@ impl App {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
         let mut settings = Settings::load(cc.storage);
-        // Gradient presets and brushes live in the library file (#571); the
-        // first start moves them there, keeping the settings as they were.
+        let registry = Registry::default();
+        // Gradients, brushes, machine profiles and toolbar pins live in the
+        // library file (#571); the first start moves them there, keeping the
+        // settings as they were.
+        settings.stored_pins = Toolbar::load(
+            cc.storage
+                .and_then(|s| s.get_string(toolbar::TOOLBAR_KEY))
+                .as_deref(),
+            |id| registry.get(id).is_some(),
+        )
+        .to_library();
         let library = crate::library_store::LibraryState::start(
             crate::library_store::platform_store(),
             &mut settings,
             cc.storage
                 .and_then(|s| s.get_string(crate::settings::SETTINGS_KEY))
                 .as_deref(),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let library_folder = crate::library_folder::LibraryFolder::start(
+            &settings,
+            &library,
+            Some(cc.egui_ctx.clone()),
         );
         cc.egui_ctx.set_theme(settings.theme.preference());
         let layout = cc.storage.map_or_else(
@@ -143,13 +165,6 @@ impl App {
                 )
             },
         );
-        let registry = Registry::default();
-        let toolbar = Toolbar::load(
-            cc.storage
-                .and_then(|s| s.get_string(toolbar::TOOLBAR_KEY))
-                .as_deref(),
-            |id| registry.get(id).is_some(),
-        );
         #[allow(unused_mut)] // mutated only on desktop
         let mut app = Self {
             dock: layout.dock,
@@ -157,7 +172,8 @@ impl App {
             tab_drag: None,
             last_drop: None,
             registry,
-            toolbar,
+            toolbar: Toolbar::default(),
+            pins: toolbar::PinSync::default(),
             search: ToolSearch::default(),
             panes: Panes::default(),
             machine_seen: false,
@@ -170,7 +186,10 @@ impl App {
             maximized: false,
             settings,
             library,
+            #[cfg(not(target_arch = "wasm32"))]
+            library_folder,
             focused: true,
+            recheck: false,
             state: {
                 let mut c = AppState::untitled();
                 c.install_fonts(&cc.egui_ctx);
@@ -189,6 +208,7 @@ impl App {
         };
         #[cfg(not(target_arch = "wasm32"))]
         app.plugins.attach(&mut app.state, &mut app.files);
+        app.sync_pins();
         app.state.doc.notice = app.library.take_notice();
         // GPU blending (#565) on eframe's own device, where it can be used:
         // egui's pass is multisampled on the desktop only (#617).
@@ -234,6 +254,38 @@ impl App {
         }
         if let Some(n) = notice {
             self.state.doc.notice = Some(n);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_folder
+            .show(ctx, &self.settings, &mut self.library);
+    }
+
+    /// Preferences ▸ Library's folder buttons (#571).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn library_place(&mut self, ask: crate::views::preferences::Ask) {
+        use crate::views::preferences::Ask;
+        match ask {
+            Ask::ShowLibrary => {
+                if let Some(file) = self.library_folder.file()
+                    && let Err(why) = crate::library_folder::reveal(&file)
+                {
+                    self.state.doc.notice = Some(why);
+                }
+            }
+            Ask::ChangeLibraryFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("A folder for the library")
+                    .pick_folder()
+                {
+                    self.library_folder
+                        .choose(dir, &mut self.settings, &mut self.library);
+                }
+            }
+            Ask::OwnLibraryFolder => self
+                .library_folder
+                .own(&mut self.settings, &mut self.library),
+            Ask::RetryLibrary => self.library_folder.refresh(&self.settings, &self.library),
+            _ => {}
         }
     }
 
@@ -346,6 +398,7 @@ impl App {
                     .with_inner_size(size)
                     .with_min_inner_size(egui::vec2(200.0, 160.0));
                 ctx.show_viewport_immediate(id, builder, |ui, _class| {
+                    crate::dialog::note_focus(ui.ctx());
                     let mut dock_it = false;
                     egui::Panel::top("pane-window-bar").show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -774,9 +827,18 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         });
     }
 
+    /// The toolbar's pins are part of the library (#571).
+    fn sync_pins(&mut self) {
+        let registry = &self.registry;
+        self.pins.sync(
+            &mut self.toolbar,
+            &mut self.settings.library.toolbar,
+            |id| registry.get(id).is_some(),
+        );
+    }
+
     /// The ribbon's tabs with the user's pinned tools (#299, #325, design §2.3).
     fn ribbon(&mut self, ui: &mut egui::Ui) {
-        // eframe stores the pins with the other settings (`save`).
         let mut cx = cx!(self);
         crate::views::ribbon::show(ui, &self.registry, &mut cx, &mut self.toolbar);
     }
@@ -1041,11 +1103,11 @@ impl eframe::App for App {
             };
         }
         // Another Locus may have changed the library meanwhile (#571).
-        let focused = ui.ctx().input(|i| i.focused);
-        if focused && !self.focused {
+        if std::mem::take(&mut self.recheck) {
             self.library.refresh(&mut self.settings);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.library_folder.refresh(&self.settings, &self.library);
         }
-        self.focused = focused;
         self.registry.sync_plugins(self.plugins.plugin_actions());
         self.shortcuts(ui.ctx());
         self.files
@@ -1067,11 +1129,12 @@ impl eframe::App for App {
         }
         self.shell_requests(ui.ctx());
         self.state.trace_dialog(ui.ctx());
-        let can_undo = self.library_io.can_undo(&self.settings);
-        match self
-            .preferences
-            .show(ui.ctx(), &mut self.settings, can_undo)
-        {
+        let info = crate::views::preferences::LibraryInfo {
+            can_undo: self.library_io.can_undo(&self.settings),
+            #[cfg(not(target_arch = "wasm32"))]
+            place: self.library_folder.place(),
+        };
+        match self.preferences.show(ui.ctx(), &mut self.settings, &info) {
             Some(crate::views::preferences::Ask::Mcp) => self.state.view.shell.push(Shell::Mcp),
             Some(crate::views::preferences::Ask::Profiles) => self.files.open_profiles(),
             Some(crate::views::preferences::Ask::ExportLibrary) => self.library_io.open_export(),
@@ -1083,6 +1146,8 @@ impl eframe::App for App {
                     self.state.doc.notice = Some(n);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(ask) => self.library_place(ask),
             None => {}
         }
         self.library_windows(ui.ctx());
@@ -1124,10 +1189,32 @@ impl eframe::App for App {
         crate::views::marking_menu::show(&ctx, &self.registry, &mut cx);
         self.search
             .show(&ctx, &self.registry, &mut cx, &self.toolbar);
+        self.sync_pins();
         self.library.save(&mut self.settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.library_folder
+                .update(&mut self.settings, &mut self.library);
+            // Which folder holds the library must outlast a crash, so it
+            // doesn't wait for eframe's autosave.
+            if self.library_folder.take_store_now()
+                && let Some(storage) = frame.storage_mut()
+            {
+                self.settings.save(storage);
+                storage.flush();
+            }
+        }
         if let Some(n) = self.library.take_notice() {
             self.state.doc.notice = Some(n);
         }
+        // Back from another program, in whichever window: Preferences shows
+        // how the library's folder is, so it counts too (#571).
+        let focused = crate::dialog::app_focused(&ctx);
+        if focused && !self.focused {
+            self.recheck = true;
+            ctx.request_repaint();
+        }
+        self.focused = focused;
         // A pane or the marking menu asked the shell for something after
         // it drained the requests: act on it next frame, not next input.
         if !self.state.view.shell.is_empty() {
@@ -1135,12 +1222,22 @@ impl eframe::App for App {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_exit(&mut self) {
+        self.library.save(&mut self.settings);
+        self.library_folder
+            .finish(&mut self.settings, &mut self.library);
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         #[cfg(not(target_arch = "wasm32"))]
         main_window::save(storage, self.maximized);
         self.settings.save(storage);
         self.files.save_state(storage);
-        if let Some(json) = self.toolbar.save() {
+        // Frozen once the pins are in the library, for an older Locus.
+        if self.library.in_settings()
+            && let Some(json) = self.toolbar.save()
+        {
             storage.set_string(toolbar::TOOLBAR_KEY, json);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1583,6 +1680,8 @@ mod clicks {
         ctx: egui::Context,
         frame: eframe::Frame,
         clock: f64,
+        /// Does the main window have the focus?
+        focused: bool,
     }
 
     impl Rig {
@@ -1596,6 +1695,7 @@ mod clicks {
                 ctx,
                 frame: eframe::Frame::_new_kittest(),
                 clock: 0.0,
+                focused: true,
             }
         }
 
@@ -1605,6 +1705,7 @@ mod clicks {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
                 time: Some(self.clock),
                 events,
+                focused: self.focused,
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
@@ -1677,6 +1778,50 @@ mod clicks {
                     .collect()
             })
         }
+    }
+
+    /// #571: coming back to Locus by clicking Preferences looks at the
+    /// library again, as clicking the main window does.
+    #[test]
+    fn focus_on_any_window_rechecks_the_library() {
+        use std::{cell::Cell, rc::Rc};
+        let mut rig = Rig::new();
+        // Preferences in a window of its own, as on the desktop.
+        rig.ctx.set_embed_viewports(false);
+        let preferences = Rc::new(Cell::new(false));
+        let has_focus = preferences.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+            let id = window.ids.this;
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 560.0))),
+                focused: has_focus.get(),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show(ui));
+        });
+        rig.app.preferences.open();
+        rig.frame(vec![]);
+        assert!(!rig.app.recheck, "nothing changed yet");
+
+        // From the main window to another program, then to Preferences.
+        rig.focused = false;
+        rig.frame(vec![]);
+        assert!(!rig.app.recheck, "in another program");
+        preferences.set(true);
+        rig.frame(vec![]);
+        assert!(rig.app.recheck, "back in Preferences");
+        rig.frame(vec![]);
+        assert!(!rig.app.recheck, "once, not every frame");
+
+        // To another program again, then to the main window.
+        preferences.set(false);
+        rig.frame(vec![]);
+        rig.focused = true;
+        rig.frame(vec![]);
+        assert!(rig.app.recheck, "back in the main window");
     }
 
     /// #602 in the whole app: a boolean from an older file shows "Make it a

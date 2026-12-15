@@ -258,7 +258,8 @@ impl Item for MachineProfile {
         self.id.clone()
     }
     fn check(&self) -> bool {
-        self.validate().is_ok()
+        // A preset can never be shadowed (§7).
+        !crate::profile::is_builtin(&self.id) && self.validate().is_ok()
     }
     fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
         // Another id: documents on the other computer keep pointing at
@@ -1122,6 +1123,66 @@ mod tests {
         let (_, done) = import(&ours, &theirs, &[Choice::Skip, Choice::Skip]);
         assert_eq!(done.library, ours);
         assert_eq!(done.added + done.replaced, 0);
+    }
+
+    /// A preset's id in a file is dropped: it would shadow the preset.
+    #[test]
+    fn a_machine_with_a_presets_id_is_left_out() {
+        let lib = Library {
+            machines: vec![crate::profile::presets()[0].clone()],
+            ..Library::default()
+        };
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert!(back.machines.is_empty());
+        assert_eq!(skipped.total(), 1);
+    }
+
+    /// A library is shared, so a machine profile in it must hold nothing
+    /// that belongs to one computer: no port, path, address or token. A new
+    /// field fails here until someone has checked that (#571).
+    #[test]
+    fn a_machine_profile_holds_nothing_of_one_computer() {
+        use crate::profile::{Bed, Defaults, MachineKind, Origin, ProfileUnits};
+        // Every field is named, so a new one doesn't compile either.
+        let p = MachineProfile {
+            id: "mine".into(),
+            name: "Mine".into(),
+            format: "svg".into(),
+            units: ProfileUnits::Mm,
+            machine: MachineKind::Laser,
+            colours: BTreeMap::new(),
+            bed: Some(Bed {
+                width_mm: 300.0,
+                height_mm: 200.0,
+                origin: Origin::default(),
+            }),
+            defaults: Defaults::default(),
+            hairlines: BTreeMap::new(),
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        let mut keys: Vec<&str> = Vec::new();
+        for part in [&v, &v["bed"], &v["defaults"]] {
+            keys.extend(part.as_object().unwrap().keys().map(String::as_str));
+        }
+        keys.sort_unstable();
+        let checked = [
+            "bed",
+            "blade_offset_mm",
+            "colours",
+            "defaults",
+            "format",
+            "hairlines",
+            "height_mm",
+            "id",
+            "kerf_mm",
+            "machine",
+            "name",
+            "origin",
+            "pen_width_mm",
+            "units",
+            "width_mm",
+        ];
+        assert_eq!(keys, checked);
     }
 
     #[test]

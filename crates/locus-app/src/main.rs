@@ -18,6 +18,8 @@ mod grid;
 mod hit;
 mod infer;
 mod layout;
+#[cfg(not(target_arch = "wasm32"))]
+mod library_folder;
 mod library_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp;

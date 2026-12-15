@@ -14,7 +14,8 @@ impl AppState {
         let Some(id) = self.doc.sketcher.document().profile() else {
             return;
         };
-        let Some(bed) = locus_export::profile::find(id, &settings.profiles).and_then(|p| p.bed)
+        let Some(bed) =
+            locus_export::profile::find(id, &settings.library.machines).and_then(|p| p.bed)
         else {
             return;
         };

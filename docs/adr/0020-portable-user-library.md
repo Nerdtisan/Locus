@@ -1,6 +1,6 @@
 # ADR-0020: Portable user library: one `.locuslib` file
 
-- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); step 1 is built.
+- **Status:** Accepted. The owner answered the four questions as recommended on 2026-12-02 (#571); all four steps are built (#571).
 - **Date:** 2026-12-01
 - **Spec:** `docs/SPEC.md §10` (files, atomic saves), `§7` (machine profiles), `§11`, `§16.4` (MCP secrets); ADR 0019 decision 1 (brush library)
 - **Issue:** Nerdtisan/Locus#571; related #435, #436, #561, #565, #286, #598
@@ -62,6 +62,8 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 **In:** gradient presets, brushes, machine profiles, toolbar pins. Later, with their features: dash and width presets, shortcuts, swatches (#561).
 
+**Machine profiles** hold only what a machine is (format, units, bed, colours, offsets), no port, path or token; a test lists their fields, so adding one means checking this again.
+
 **Never:** the MCP token, scopes and approvals (`locus.mcp`), plugin grants, recent files, window and dock layout, autosaves, or any document. The library type has **no field that could hold them**: it is built from the four lists above, never by copying the settings and removing things. A test fills every settings key with a marker and checks that none but the four kinds' appears in an export.
 
 **Can't be made portable, and why:** installed **plugins** (code, installed and approved per computer; a pin to one is kept and shows once it is installed), **fonts** (licences; documents keep text's geometry anyway, §9), and **window layout** (it fits one set of screens).
@@ -72,11 +74,13 @@ Untrusted: size checked before parsing (32 MB), counts before use (256 brushes, 
 
 ### 4. Where the file is
 
-- **Desktop:** `library.locuslib` in Locus's data folder. Preferences ▸ Library shows the path, with **Show in folder** and **Change folder…** (a cloud or network folder). Changing the folder offers to move the library there, or use the one already there.
+- **Desktop:** `library.locuslib` in Locus's data folder. Preferences ▸ Library shows the path, with **Show in folder** and **Change folder…** (a cloud or network folder). Choosing an empty folder puts a copy of the library there without another question; Locus's own copy stays in its data folder, and Preferences and a message say where the library now is. If the folder already has a library, Locus asks.
 - The chosen folder is this computer's setting; it isn't in the library.
 - **Web:** in the browser's storage, with Export (download) and Import (upload). No folder.
 - Saves are atomic (temp file and rename). The last 5 versions are kept beside it as `library.backup-1.locuslib` …; a backup is made before every import and every migration.
 - A missing folder (a cloud drive that isn't mounted) **never** starts an empty library over the user's: Locus uses the last copy it read, kept in its own data folder, says so, and writes to the chosen folder when it is back.
+- As built (step 3): Locus always works from the copy in its data folder and keeps the chosen folder's file in step, on a background thread, so a drive that doesn't answer never stops it. What the two last agreed on is kept beside the copy (`library.synced-….locuslib`) as the merge base of §5, so a deletion made while the folder was away stays deleted. A folder without the file, or with one that isn't a library, is never written to until the user chooses it again.
+- With a library there already, Locus asks: **Combine both**, **Use the one there** or Cancel; yours is kept first as `library.before-folder.locuslib`.
 
 ### 5. Two computers, one cloud folder
 
@@ -98,11 +102,13 @@ No clock is compared. Cloud tools' own conflict copies are separate files, and c
 3. A clash (same `uid` with other content, or same name) asks: **Keep both**, **Replace** or **Skip**, per item and for all. Keep both is the default. Nothing is replaced silently.
 4. **Undo import** stays in Preferences ▸ Library until the next change; it restores the backup. It is outside the document's undo, as the library isn't the document.
 
-Replacing a machine profile keeps its `id`, so documents that use it follow; keeping both gives the new one another `id`.
+Replacing a machine profile keeps its `id`, so documents that use it follow; keeping both gives the new one another `id`. A profile with a built-in preset's `id` is left out, as it would hide the preset. A toolbar group can't be kept twice: it asks **Replace** or **Skip**, and Skip is the default.
 
 ### 7. Moving today's settings
 
 At the first start with this version: backup of the settings value, the four kinds copied into a new library, the library **read back and compared item by item**, and only then used. The old keys stay untouched for two releases, so going back to an older Locus still finds them. Tested with real settings from every version that has had these keys.
+
+As built, in two moves (gradients and brushes first, machine profiles and toolbar pins later): each version takes only the kinds not moved yet on that computer from the settings, so something deleted from the library since the first move doesn't come back.
 
 ### 8. Order of work
 

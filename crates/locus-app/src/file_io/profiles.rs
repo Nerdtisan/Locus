@@ -18,7 +18,7 @@ use locus_export::profile::{self, Bed, MachineKind, Origin, ProfileUnits, is_bui
 /// Presets first, then the user's own, in settings order.
 pub(super) fn all(settings: &Settings) -> Vec<MachineProfile> {
     let mut v = profile::presets();
-    v.extend(settings.profiles.iter().cloned());
+    v.extend(settings.library.machines.iter().cloned());
     v
 }
 
@@ -35,12 +35,12 @@ pub(super) fn import(text: &str, settings: &mut Settings) -> Result<String, Stri
         );
     }
     let id = p.id.clone();
-    match settings.profiles.iter().position(|q| q.id == id) {
-        Some(i) => settings.profiles[i] = p,
-        None if settings.profiles.len() >= MAX_USER_PROFILES => {
+    match settings.library.machines.iter().position(|q| q.id == id) {
+        Some(i) => settings.library.machines[i] = p,
+        None if settings.library.machines.len() >= MAX_USER_PROFILES => {
             return Err("Too many user profiles.".to_owned());
         }
-        None => settings.profiles.push(p),
+        None => settings.library.machines.push(p),
     }
     Ok(id)
 }
@@ -70,7 +70,7 @@ fn slug(name: &str) -> String {
 /// An id based on `name` that no preset or user profile has.
 fn unique_id(name: &str, settings: &Settings) -> String {
     let base = slug(name);
-    let taken = |id: &str| is_builtin(id) || settings.profiles.iter().any(|p| p.id == id);
+    let taken = |id: &str| is_builtin(id) || settings.library.machines.iter().any(|p| p.id == id);
     if !taken(&base) {
         return base;
     }
@@ -99,14 +99,14 @@ fn unique_name(name: &str, settings: &Settings) -> String {
 /// # Errors
 /// When the user already has [`MAX_USER_PROFILES`].
 fn duplicate(src: &MachineProfile, settings: &mut Settings) -> Result<String, String> {
-    if settings.profiles.len() >= MAX_USER_PROFILES {
+    if settings.library.machines.len() >= MAX_USER_PROFILES {
         return Err("Too many user profiles.".to_owned());
     }
     let mut p = src.clone();
     p.name = unique_name(&src.name, settings);
     p.id = unique_id(&p.name, settings);
     let id = p.id.clone();
-    settings.profiles.push(p);
+    settings.library.machines.push(p);
     Ok(id)
 }
 
@@ -126,7 +126,7 @@ fn new_profile(settings: &mut Settings) -> Result<String, String> {
     let id = duplicate(&blank, settings)?;
     // "My machine copy" reads oddly for the first new one.
     let free = !all(settings).iter().any(|p| p.name == blank.name);
-    if free && let Some(p) = settings.profiles.iter_mut().find(|p| p.id == id) {
+    if free && let Some(p) = settings.library.machines.iter_mut().find(|p| p.id == id) {
         p.name.clone_from(&blank.name);
     }
     Ok(id)
@@ -143,7 +143,12 @@ fn store(draft: &MachineProfile, settings: &mut Settings) -> Result<(), String> 
     draft
         .validate()
         .map_err(|e| format!("Can't save the profile: {e}."))?;
-    match settings.profiles.iter_mut().find(|p| p.id == draft.id) {
+    match settings
+        .library
+        .machines
+        .iter_mut()
+        .find(|p| p.id == draft.id)
+    {
         Some(p) => {
             *p = draft.clone();
             Ok(())
@@ -241,11 +246,11 @@ impl Manager {
     /// Left: user profiles, then presets (locked), and the actions.
     fn list(&mut self, ui: &mut egui::Ui, settings: &mut Settings, out: &mut Vec<Request>) {
         ui.strong("Your profiles");
-        if settings.profiles.is_empty() {
+        if settings.library.machines.is_empty() {
             ui.weak("None yet. Duplicate a preset or start a new one.");
         }
         let mut pick = None;
-        for p in &settings.profiles {
+        for p in &settings.library.machines {
             let on = self.selected.as_deref() == Some(p.id.as_str());
             if ui.selectable_label(on, &p.name).clicked() {
                 pick = Some(p.id.clone());
@@ -269,7 +274,7 @@ impl Manager {
         let sel = self
             .selected
             .as_deref()
-            .and_then(|id| profile::find(id, &settings.profiles));
+            .and_then(|id| profile::find(id, &settings.library.machines));
         let user = sel.as_ref().is_some_and(|p| !is_builtin(&p.id));
         ui.horizontal_wrapped(|ui| {
             if ui.button("New").clicked() {
@@ -312,7 +317,7 @@ impl Manager {
                     p.name
                 ));
                 if ui.button("Delete").clicked() {
-                    settings.profiles.retain(|q| q.id != p.id);
+                    settings.library.machines.retain(|q| q.id != p.id);
                     out.push(Request::Changed(p.id.clone()));
                     self.selected = None;
                     self.draft = None;
@@ -337,7 +342,7 @@ impl Manager {
             ui.weak("Select a profile.");
             return;
         };
-        let Some(saved) = profile::find(&id, &settings.profiles) else {
+        let Some(saved) = profile::find(&id, &settings.library.machines) else {
             self.selected = None;
             return;
         };
@@ -573,8 +578,8 @@ mod tests {
         assert_eq!(import(&p.to_json().unwrap(), &mut s).unwrap(), "mine");
         p.name = "Renamed".into();
         import(&p.to_json().unwrap(), &mut s).unwrap();
-        assert_eq!(s.profiles.len(), 1);
-        assert_eq!(s.profiles[0].name, "Renamed");
+        assert_eq!(s.library.machines.len(), 1);
+        assert_eq!(s.library.machines[0].name, "Renamed");
         assert_eq!(all(&s).last().unwrap().id, "mine");
         // Garbage never panics.
         assert!(import("{\"id\": 1", &mut s).is_err());
@@ -599,14 +604,14 @@ mod tests {
         let src = profile::presets()[0].clone();
         let id = duplicate(&src, &mut s).unwrap();
         assert!(!is_builtin(&id));
-        let copy = s.profiles.iter().find(|p| p.id == id).unwrap();
+        let copy = s.library.machines.iter().find(|p| p.id == id).unwrap();
         assert_eq!(copy.name, format!("{} copy", src.name));
         assert_eq!(copy.colours, src.colours);
         assert!(copy.validate().is_ok());
         // Again: a fresh id and name.
         let id2 = duplicate(&src, &mut s).unwrap();
         assert_ne!(id, id2);
-        assert_eq!(s.profiles[1].name, format!("{} copy 2", src.name));
+        assert_eq!(s.library.machines[1].name, format!("{} copy 2", src.name));
     }
 
     #[test]
@@ -615,30 +620,30 @@ mod tests {
         let a = new_profile(&mut s).unwrap();
         let b = new_profile(&mut s).unwrap();
         assert_ne!(a, b);
-        assert!(s.profiles.iter().all(|p| p.validate().is_ok()));
-        assert_eq!(s.profiles[0].name, "My machine");
+        assert!(s.library.machines.iter().all(|p| p.validate().is_ok()));
+        assert_eq!(s.library.machines[0].name, "My machine");
     }
 
     #[test]
     fn store_validates_and_refuses_presets() {
         let mut s = Settings::default();
         let id = new_profile(&mut s).unwrap();
-        let mut p = s.profiles[0].clone();
+        let mut p = s.library.machines[0].clone();
         p.bed = Some(Bed {
             width_mm: 600.0,
             height_mm: 300.0,
             origin: Origin::BottomRight,
         });
         store(&p, &mut s).unwrap();
-        assert_eq!(s.profiles[0].bed, p.bed);
+        assert_eq!(s.library.machines[0].bed, p.bed);
         // Invalid: refused, stored copy unchanged.
         let mut bad = p.clone();
         bad.name = String::new();
         assert!(store(&bad, &mut s).is_err());
-        assert_eq!(s.profiles[0].name, "My machine");
+        assert_eq!(s.library.machines[0].name, "My machine");
         // A preset can't be overwritten, nor a deleted one resurrected.
         assert!(store(&profile::presets()[0], &mut s).is_err());
-        s.profiles.retain(|q| q.id != id);
+        s.library.machines.retain(|q| q.id != id);
         assert!(store(&p, &mut s).is_err());
     }
 

@@ -27,7 +27,7 @@ pub struct LayerOffer {
 /// The document's profile, looked up among the presets and user profiles.
 pub(crate) fn current(doc: &Document, settings: &Settings) -> Option<MachineProfile> {
     doc.profile()
-        .and_then(|id| locus_export::profile::find(id, &settings.profiles))
+        .and_then(|id| locus_export::profile::find(id, &settings.library.machines))
 }
 
 /// The operation a layer of `kind` gets on `machine`: the same one when the
@@ -114,7 +114,7 @@ impl AppState {
         }
         let profile = id
             .as_deref()
-            .and_then(|id| locus_export::profile::find(id, &settings.profiles));
+            .and_then(|id| locus_export::profile::find(id, &settings.library.machines));
         // A profile's pen width seeds the style new geometry gets (#287).
         if let Some(w) = profile.as_ref().and_then(|p| p.defaults.pen_width_mm) {
             self.doc.current_style.width = w;
@@ -145,7 +145,7 @@ pub fn picker_menu(ui: &mut egui::Ui, app: &mut AppState, settings: &Settings) -
     }
     ui.separator();
     let mut all = locus_export::profile::presets();
-    all.extend(settings.profiles.iter().cloned());
+    all.extend(settings.library.machines.iter().cloned());
     for p in &all {
         let on = now.as_deref() == Some(p.id.as_str());
         if ui
