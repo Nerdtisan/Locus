@@ -1073,6 +1073,7 @@ impl FileIo {
             Export,
             Cancel,
         }
+        let mut open = true;
         let mut act = None;
         let mut picked_error: Option<String> = None;
         let mut select: Option<Vec<EntityId>> = None;
@@ -1089,6 +1090,7 @@ impl FileIo {
             .map_or_else(|| "Export".to_owned(), |e| e.name().to_owned());
         crate::dialog::Dialog::new(format!("Export {title}"))
             .front(std::mem::take(&mut self.export_front))
+            .open(&mut open)
             .default_size(size)
             .min_size(EXPORT_MIN_SIZE)
             .collapsible(false)
@@ -1205,19 +1207,20 @@ impl FileIo {
                     {
                         act = Some(Do::Fix);
                     }
-                    if ui
-                        .add_enabled(
-                            available && !blocked(&panel.prepared, &panel.extra),
-                            egui::Button::new("Export…"),
-                        )
-                        .clicked()
-                    {
-                        act = Some(Do::Export);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        act = Some(Do::Cancel);
-                    }
                 });
+                let ready = if !available {
+                    Err("This format's exporter is not installed")
+                } else if blocked(&panel.prepared, &panel.extra) {
+                    Err("Errors block export")
+                } else {
+                    Ok(())
+                };
+                let kind = crate::dialog::Confirm::Primary;
+                match crate::dialog::footer(ui, "Export…", "Cancel", kind, ready) {
+                    Some(crate::dialog::Answer::Confirm) => act = Some(Do::Export),
+                    Some(crate::dialog::Answer::Cancel) => act = Some(Do::Cancel),
+                    None => {}
+                }
                 // Where the job lands on the bed (#443): the same view and
                 // placement as the Machine preview pane, below everything
                 // else and taking all the room left (#559).
@@ -1267,6 +1270,9 @@ impl FileIo {
             });
         if let Some(ids) = select {
             canvas.select_entities(&ids);
+        }
+        if !open {
+            act = Some(Do::Cancel);
         }
         match act {
             Some(Do::Fix) => {
@@ -1399,7 +1405,10 @@ impl FileIo {
                         if ui.button("Don't save").clicked() {
                             choice = Some(false);
                         }
-                        if ui.button("Cancel").clicked() {
+                        let kind = crate::dialog::Confirm::Destructive;
+                        if ui.button("Cancel").clicked()
+                            || crate::dialog::keys(ui, kind, false).is_some()
+                        {
                             self.pending = None;
                         }
                     });
@@ -1618,7 +1627,7 @@ fn profile_picker(
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "The `{}` exporter is not installed; install its plugin to export.",
+                    "The {} exporter is not installed; install its plugin to export.",
                     p.format
                 ),
             );

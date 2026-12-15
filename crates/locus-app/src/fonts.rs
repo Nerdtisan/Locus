@@ -151,4 +151,47 @@ mod tests {
         });
         assert!(missing.is_empty(), "no glyph for:\n{}", missing.join("\n"));
     }
+
+    /// #517: a run of spaces inside a line of text is a string that lost its
+    /// line continuation.
+    #[test]
+    fn no_ui_string_has_a_run_of_spaces() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &mut files);
+        let run = " ".repeat(6);
+        let mut bad = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.starts_with("//") {
+                    continue;
+                }
+                // Between the first and last quote, after a letter.
+                let (Some(a), Some(b)) = (line.find('"'), line.rfind('"')) else {
+                    continue;
+                };
+                let inside = line.get(a + 1..b).unwrap_or_default();
+                let lost = inside.match_indices(&run).any(|(i, _)| {
+                    let before = inside[..i].trim_end().chars().next_back();
+                    before.is_some_and(|c| c.is_alphabetic() || ".,;:".contains(c))
+                });
+                if lost {
+                    bad.push(format!("{}:{}", f.display(), n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
 }

@@ -544,7 +544,7 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
             if k == FontKind::System {
                 // #477: the OS's list, including session-activated fonts.
                 r.on_hover_text(
-                    "Fonts installed on this computer, as the system lists them.                      Adobe Fonts appear while Creative Cloud is running and has them                      activated; documents keep only the font's name, never the font.",
+                    "Fonts installed on this computer, as the system lists them. Adobe Fonts appear while Creative Cloud is running and has them activated; documents keep only the font's name, never the font.",
                 );
             }
         }

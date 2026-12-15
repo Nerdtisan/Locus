@@ -226,116 +226,124 @@ impl LayersView {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| match &dialog {
-                Dialog::Lock { report, .. } => {
-                    ui.label(format!(
-                        "Locking “{name}” fixes its geometry in place for the solver."
-                    ));
-                    if !report.conflicts.is_empty() {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            "These constraints would conflict, so the layer can't be locked:",
-                        );
-                        for g in &report.conflicts {
-                            list_constraints(ui, doc, &g.constraints, settings);
-                        }
-                    }
-                    if !report.redundant.is_empty() {
-                        ui.label("These constraints become redundant (over-constrained):");
-                        for g in &report.redundant {
-                            list_constraints(ui, doc, &g.constraints, settings);
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        let ok = report.conflicts.is_empty();
-                        if ui
-                            .add_enabled(ok, egui::Button::new("Lock anyway"))
-                            .clicked()
-                        {
-                            run = Some(Command::SetLayerLocked {
-                                id: layer,
-                                locked: true,
-                            });
-                            keep = false;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            keep = false;
-                        }
-                    });
+            .show(ctx, |ui| {
+                // Both change the sketch: Enter and Esc cancel (#517).
+                if crate::dialog::keys(ui, crate::dialog::Confirm::Destructive, false).is_some() {
+                    keep = false;
                 }
-                Dialog::Delete { plan, error, .. } => {
-                    ui.label(format!(
-                        "Delete “{name}” and its {} entit{}?",
-                        plan.entities.len(),
-                        if plan.entities.len() == 1 { "y" } else { "ies" }
-                    ));
-                    if !plan.recipes.is_empty() {
+                match &dialog {
+                    Dialog::Lock { report, .. } => {
                         ui.label(format!(
-                            "{} pattern(s) / plugin object(s) built on it will be deleted too.",
-                            plan.recipes.len()
+                            "Locking “{name}” fixes its geometry in place for the solver."
                         ));
+                        if !report.conflicts.is_empty() {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                "These constraints would conflict, so the layer can't be locked:",
+                            );
+                            for g in &report.conflicts {
+                                list_constraints(ui, doc, &g.constraints, settings);
+                            }
+                        }
+                        if !report.redundant.is_empty() {
+                            ui.label("These constraints become redundant (over-constrained):");
+                            for g in &report.redundant {
+                                list_constraints(ui, doc, &g.constraints, settings);
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            let ok = report.conflicts.is_empty();
+                            if ui
+                                .add_enabled(ok, egui::Button::new("Lock anyway"))
+                                .clicked()
+                            {
+                                run = Some(Command::SetLayerLocked {
+                                    id: layer,
+                                    locked: true,
+                                });
+                                keep = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
                     }
-                    if plan.constraints.is_empty() {
-                        ui.label("No constraints are affected.");
-                    } else {
+                    Dialog::Delete { plan, error, .. } => {
                         ui.label(format!(
-                            "{} constraint(s) will be dropped:",
-                            plan.constraints.len()
+                            "Delete “{name}” and its {} entit{}?",
+                            plan.entities.len(),
+                            if plan.entities.len() == 1 { "y" } else { "ies" }
                         ));
-                        list_constraints(ui, doc, &plan.constraints, settings);
-                        if !plan.touched_elsewhere.is_empty() {
+                        if !plan.recipes.is_empty() {
                             ui.label(format!(
-                                "They touch {} entit{} on other layers: {}",
-                                plan.touched_elsewhere.len(),
-                                if plan.touched_elsewhere.len() == 1 {
-                                    "y"
-                                } else {
-                                    "ies"
-                                },
-                                ids(&plan.touched_elsewhere)
+                                "{} pattern(s) / plugin object(s) built on it will be deleted too.",
+                                plan.recipes.len()
                             ));
                         }
-                    }
-                    if !plan.linked_from.is_empty() {
-                        // It cuts them or knocks out their fills (#459).
-                        let doc = app.document();
-                        let names: Vec<&str> = plan
-                            .linked_from
-                            .iter()
-                            .filter_map(|l| doc.layer(*l).map(|l| l.name.as_str()))
-                            .collect();
-                        ui.label(format!(
-                            "It no longer cuts or knocks out: {}.",
-                            names.join(", ")
-                        ));
-                    }
-                    if !plan.blocked_by.is_empty() {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!(
-                                "Entities on other layers are built on this layer's points \
+                        if plan.constraints.is_empty() {
+                            ui.label("No constraints are affected.");
+                        } else {
+                            ui.label(format!(
+                                "{} constraint(s) will be dropped:",
+                                plan.constraints.len()
+                            ));
+                            list_constraints(ui, doc, &plan.constraints, settings);
+                            if !plan.touched_elsewhere.is_empty() {
+                                ui.label(format!(
+                                    "They touch {} entit{} on other layers: {}",
+                                    plan.touched_elsewhere.len(),
+                                    if plan.touched_elsewhere.len() == 1 {
+                                        "y"
+                                    } else {
+                                        "ies"
+                                    },
+                                    ids(&plan.touched_elsewhere)
+                                ));
+                            }
+                        }
+                        if !plan.linked_from.is_empty() {
+                            // It cuts them or knocks out their fills (#459).
+                            let doc = app.document();
+                            let names: Vec<&str> = plan
+                                .linked_from
+                                .iter()
+                                .filter_map(|l| doc.layer(*l).map(|l| l.name.as_str()))
+                                .collect();
+                            ui.label(format!(
+                                "It no longer cuts or knocks out: {}.",
+                                names.join(", ")
+                            ));
+                        }
+                        if !plan.blocked_by.is_empty() {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!(
+                                    "Entities on other layers are built on this layer's points \
                                  ({}). Move them first.",
-                                ids(&plan.blocked_by)
-                            ),
-                        );
-                    }
-                    if let Some(why) = error {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!("Could not delete the layer: {why}"),
-                        );
-                    }
-                    ui.weak("Undo restores the layer, its geometry and every dropped constraint.");
-                    ui.horizontal(|ui| {
-                        let ok = plan.blocked_by.is_empty();
-                        if ui.add_enabled(ok, egui::Button::new("Delete")).clicked() {
-                            run = Some(Command::DeleteLayer { id: layer });
-                            keep = false;
+                                    ids(&plan.blocked_by)
+                                ),
+                            );
                         }
-                        if ui.button("Cancel").clicked() {
-                            keep = false;
+                        if let Some(why) = error {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("Could not delete the layer: {why}"),
+                            );
                         }
-                    });
+                        ui.weak(
+                            "Undo restores the layer, its geometry and every dropped constraint.",
+                        );
+                        ui.horizontal(|ui| {
+                            let ok = plan.blocked_by.is_empty();
+                            if ui.add_enabled(ok, egui::Button::new("Delete")).clicked() {
+                                run = Some(Command::DeleteLayer { id: layer });
+                                keep = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                    }
                 }
             });
         self.settle_dialog(app, dialog, run, keep);

@@ -15,7 +15,10 @@
 //! in egui's persisted memory per dialog title. On the web the in-app
 //! window keeps its size the same way. Stored sizes are bounded.
 
-use egui::{Align2, Context, Id, Pos2, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
+use egui::{
+    Align, Align2, Context, Id, Key, Layout, Modifiers, Pos2, RichText, Ui, Vec2, ViewportBuilder,
+    ViewportCommand, ViewportId, vec2,
+};
 
 /// Margin between the content and the OS window edge, in points.
 const MARGIN: f32 = 8.0;
@@ -243,6 +246,80 @@ impl<'open> Dialog<'open> {
         }
         out
     }
+}
+
+/// What the user answered in a dialog's footer or with a key (#517).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Confirm,
+    Cancel,
+}
+
+/// What confirming does, which decides what Enter does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    /// Enter confirms.
+    Primary,
+    /// It destroys something: Enter cancels, and it takes a click.
+    Destructive,
+}
+
+/// Enter or Esc, while no field or button has the keyboard: Enter confirms a
+/// [`Confirm::Primary`] action that can run and cancels a destructive one,
+/// Esc always cancels. The key is used up.
+pub(crate) fn keys(ui: &Ui, kind: Confirm, can: bool) -> Option<Answer> {
+    if ui.memory(|m| m.focused()).is_some() {
+        return None;
+    }
+    ui.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::Escape) {
+            return Some(Answer::Cancel);
+        }
+        if !i.consume_key(Modifiers::NONE, Key::Enter) {
+            return None;
+        }
+        match kind {
+            Confirm::Destructive => Some(Answer::Cancel),
+            Confirm::Primary => can.then_some(Answer::Confirm),
+        }
+    })
+}
+
+/// A dialog's buttons, at the right: `cancel`, then `confirm`, filled with
+/// the accent when it is the safe primary action. `ok` is `Err(why)` while it
+/// can't run yet, shown on hover. Reads [`keys`] too.
+pub(crate) fn footer(
+    ui: &mut Ui,
+    confirm: &str,
+    cancel: &str,
+    kind: Confirm,
+    ok: Result<(), &str>,
+) -> Option<Answer> {
+    let mut answer = keys(ui, kind, ok.is_ok());
+    ui.separator();
+    // One row high, or the right-to-left layout takes the height left.
+    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+        let t = crate::theme::tokens(ui);
+        let button = match kind {
+            Confirm::Primary => {
+                egui::Button::new(RichText::new(confirm).color(t.accent_ink)).fill(t.accent)
+            }
+            Confirm::Destructive => egui::Button::new(confirm),
+        };
+        let r = ui.add_enabled(ok.is_ok(), button);
+        match ok {
+            Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
+            Ok(()) => {}
+            Err(why) => {
+                r.on_disabled_hover_text(why);
+            }
+        }
+        if !cancel.is_empty() && ui.button(cancel).clicked() {
+            answer = Some(Answer::Cancel);
+        }
+    });
+    answer
 }
 
 /// The user asked for the OS window `id`: [`come_to_front`] brings it to the

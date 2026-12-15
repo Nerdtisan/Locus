@@ -13,6 +13,7 @@
 //! rounded colour button). `clippy.toml` disallows egui's own check box
 //! and colour button, so no panel styles its own.
 
+use crate::settings::Units;
 use egui::{
     Color32, CornerRadius, Response, RichText, Sense, Stroke, StrokeKind, Theme, Ui, Visuals,
     Widget, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
@@ -266,6 +267,33 @@ impl Widget for Checkbox<'_> {
     }
 }
 
+/// A length held in millimetres, dragged and typed in the display unit
+/// (#517). `range` and `speed` are in millimetres.
+pub fn length(
+    ui: &mut Ui,
+    mm: &mut f64,
+    units: Units,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+) -> Response {
+    let (k, decimals) = match units {
+        Units::Mm => (1.0, 3),
+        Units::Inch => (25.4, 4),
+    };
+    let mut v = *mm / k;
+    let r = ui.add(
+        egui::DragValue::new(&mut v)
+            .range(range.start() / k..=range.end() / k)
+            .speed(speed / k)
+            .max_decimals(decimals)
+            .suffix(format!(" {}", units.label())),
+    );
+    if r.changed() {
+        *mm = v * k;
+    }
+    r
+}
+
 /// A number field's edit: the value while it is dragged, then the value to
 /// commit, once, when it is let go or typed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -444,8 +472,9 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
     let t = tokens(ui);
     let mut picked = None;
     let n = options.len();
-    let group = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+    // Wraps, so a narrow pane never cuts an option off (#517).
+    let group = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
         let mut rects = Vec::with_capacity(n);
         for (i, &(v, label)) in options.iter().enumerate() {
             let on = v == current;
@@ -473,11 +502,14 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
     });
     let p = ui.painter();
     let line = Stroke::new(1.0, t.line);
-    for r in group.inner.iter().skip(1) {
-        p.vline(r.left(), r.y_range(), line);
-    }
-    if let (Some(first), Some(last)) = (group.inner.first(), group.inner.last()) {
-        p.rect_stroke(first.union(*last), SEG_RADIUS, line, StrokeKind::Inside);
+    // One outline and its dividers a line.
+    for one in group.inner.chunk_by(|a, b| (a.top() - b.top()).abs() < 1.0) {
+        for r in one.iter().skip(1) {
+            p.vline(r.left(), r.y_range(), line);
+        }
+        if let (Some(first), Some(last)) = (one.first(), one.last()) {
+            p.rect_stroke(first.union(*last), SEG_RADIUS, line, StrokeKind::Inside);
+        }
     }
     picked
 }

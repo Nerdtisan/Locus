@@ -339,7 +339,7 @@ impl AppState {
         let (mut one_style, mut merge_click) = (false, false);
         if reaches {
             let alone = &mut self.view.path_alone;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Cap, join, align, dashes and Show outline apply to:");
                 for (v, label, hint) in [
                     (
@@ -1128,7 +1128,7 @@ fn profile_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
         profile_graph(ui, &p);
         // Whole chain or This curve (#527): whether the connected curves are
         // one stroke the profile runs along, or this curve strokes alone.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Apply to:");
             for (alone, label, hint) in [
                 (
@@ -1549,7 +1549,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                     let mut shown = s.stroke_off != Some(true);
                     if crate::theme::checkbox(ui, &mut shown, "Show outline")
                         .on_hover_text(
-                            "Off hides the outline only: the fill inside still shows and                              exports, and the curves still take constraints and snap.                              A hidden outline isn't drawn, cut or plotted.",
+                            "Off hides the outline only: the fill inside still shows and exports, and the curves still take constraints and snap. A hidden outline isn't drawn, cut or plotted.",
                         )
                         .changed()
                     {
@@ -2168,6 +2168,46 @@ mod tests {
         };
         set(&mut c, sides.to_vec(), show);
         assert_eq!(c.document().strokes().len(), one);
+    }
+
+    /// The Inspector at its default width: no line of it runs off the edge
+    /// (the "This curve" button did, and widened the text under it).
+    #[test]
+    fn the_inspector_fits_its_width() {
+        let mut c = AppState::default();
+        let faded = Style {
+            opacity: 0.4,
+            ..Style::default()
+        };
+        let sides = rect(&mut c, &faded);
+        c.view.path_alone = true;
+        c.apply_style_patch(&[sides[2]], butt());
+        c.select_entities(&[sides[0]]);
+        let mut settings = crate::settings::Settings::default();
+        let ctx = egui::Context::default();
+        let width = 300.0;
+        let mut frame = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 2400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| c.properties_ui(ui, &mut settings))
+        };
+        let _ = frame();
+        let over: Vec<String> = frame()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.visual_bounding_rect().right() > width => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(over.is_empty(), "{over:?}");
     }
 
     /// #619: the Inspector says what the overlaps do, and its Merge overlaps

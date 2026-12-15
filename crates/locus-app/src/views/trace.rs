@@ -13,6 +13,7 @@
 //! scale, turn and pixel size), on the chosen layer, or one new layer per
 //! colour in Colours mode. Tracing never changes the reference.
 
+use crate::dialog::{Answer, Confirm, footer};
 use crate::render::Frame;
 use crate::state::AppState;
 use egui::{Color32, Stroke};
@@ -104,6 +105,8 @@ enum Job {
 pub struct TraceUi {
     /// The reference being traced; `None` while the dialog is closed.
     pub(crate) source: Option<LayerId>,
+    /// Just asked for: bring its window to the front (#712).
+    front: bool,
     pub(crate) settings: Settings,
     pub(crate) output: Option<Output>,
     /// What the current job was started for.
@@ -221,6 +224,7 @@ impl AppState {
         match source {
             Some(l) => {
                 self.tools.trace.source = Some(l);
+                self.tools.trace.front = true;
                 self.tools.trace.cancel();
             }
             None => {
@@ -312,12 +316,12 @@ impl AppState {
             .map(|img| img.placement.pixel());
         let t = &mut self.tools.trace;
         let mut open = true;
-        let (mut commit, mut close) = (false, false);
-        egui::Window::new("Auto trace")
+        let mut answer = None;
+        crate::dialog::Dialog::new("Auto trace")
+            .front(std::mem::take(&mut t.front))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(320.0)
             .show(ctx, |ui| {
                 use crate::views::canvas::dialog::row;
                 row(ui, "Source", |ui| {
@@ -335,7 +339,7 @@ impl AppState {
                 });
                 if let Some(px) = pixel {
                     ui.weak(format!(
-                        "Calibrated: {:.3} × {:.3} mm/px (#391)",
+                        "Calibrated: {:.3} × {:.3} mm/px",
                         px.x, px.y
                     ));
                 }
@@ -367,7 +371,9 @@ impl AppState {
                         let mut auto = s.level.is_none();
                         crate::theme::checkbox(ui, &mut auto, "Auto (Otsu)");
                         let mut level = s.level.unwrap_or(128);
-                        let r = ui.add_enabled(!auto, egui::Slider::new(&mut level, 0..=255));
+                        let r = ui
+                            .add_enabled(!auto, egui::Slider::new(&mut level, 0..=255))
+                            .on_disabled_hover_text("Untick Auto (Otsu) to set it");
                         s.level = if auto { None } else { Some(level) };
                         r
                     });
@@ -450,26 +456,17 @@ impl AppState {
                     }
                 };
                 ui.label(status);
-                ui.horizontal(|ui| {
-                    let ready = t.done().is_some_and(|tr| tr.segments() > 0);
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Trace"))
-                        .on_hover_text("Add the preview as geometry (one undo step)")
-                        .clicked()
-                    {
-                        commit = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
-                });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    close = true;
-                }
+                let ready = match &t.job {
+                    Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
+                    Some(Job::Done(_)) => Err("Nothing to add: change the settings"),
+                    Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
+                    _ => Err("Still tracing"),
+                };
+                answer = footer(ui, "Trace", "Cancel", Confirm::Primary, ready);
             });
-        if commit {
+        if answer == Some(Answer::Confirm) {
             self.trace_commit();
-        } else if close || !open {
+        } else if answer == Some(Answer::Cancel) || !open {
             self.tools.trace.cancel();
             self.tools.trace.source = None;
         }

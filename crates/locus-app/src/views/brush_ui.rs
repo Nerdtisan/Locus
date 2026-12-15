@@ -552,7 +552,7 @@ fn pattern_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
             ui.weak("Spacing");
             // The owner, #617: lines that run through a tile (a rope's
             // edges) stop at each gap.
-            let tip = "Gap between side tiles, before the brush's scale.                 Lines that run through a tile stop at each gap, so a                 continuous brush (a rope, a frame) shows breaks.";
+            let tip = "Gap between side tiles, before the brush's scale. Lines that run through a tile stop at each gap, so a continuous brush (a rope, a frame) shows breaks.";
             let range = 0.0..=MAX_PATTERN_SPACING;
             changed |= typed(ui, "spacing", spacing, 0.05, range, " mm", tip);
             ui.end_row();
