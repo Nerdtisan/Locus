@@ -1178,7 +1178,9 @@ fn dash_grid(ui: &mut Ui, solid: bool, current: Option<&[f64]>) -> Option<Option
         let pattern: &[f64] = if i == 0 { &[] } else { DASH_PRESETS[i - 1].1 };
         paint_dashes(p, r, pattern, ink);
     };
-    let at = crate::theme::preset_grid(ui, &cells, &paint, None)?;
+    let Some(crate::theme::Click::Pick(at)) = crate::theme::preset_grid(ui, &cells, &paint) else {
+        return None;
+    };
     Some((at > 0).then(|| DASH_PRESETS[at - 1].1))
 }
 
@@ -1551,7 +1553,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
             .collect();
         let ink = ui.visuals().text_color();
         let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_strokes(p, r, &presets[i].2, ink);
-        if let Some(i) = crate::theme::preset_grid(ui, &cells, &paint, None) {
+        if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
             preset = Some(presets[i].2.clone());
         }
         if let Some(p) = preset {
@@ -2624,7 +2626,9 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut got = None;
-            let _ = ctx.run_ui(input, |ui| got = dash_grid(ui, false, None));
+            let _ = ctx
+                .run_ui(input, |ui| got = dash_grid(ui, false, None))
+                .cleared();
             got
         };
         let _ = frame(Vec::new());

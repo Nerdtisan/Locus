@@ -610,6 +610,8 @@ struct PresetMenu {
     which: usize,
     /// The preset being renamed, and its new name.
     rename: Option<(usize, String)>,
+    /// The saved preset last right-clicked: its actions show below the grid.
+    focus: Option<usize>,
 }
 
 /// Presets ▾: apply one, keep one of the selection's gradients as one, or
@@ -653,7 +655,7 @@ pub(crate) fn presets_row(
             .collect();
         let paint =
             |p: &egui::Painter, r: egui::Rect, i: usize| paint_strip(p, r, &built[i].1, outline);
-        if let Some(i) = crate::theme::preset_grid(ui, &cells, &paint, None) {
+        if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
             pick = Some((built[i].1.clone(), false));
             ui.close();
         }
@@ -673,47 +675,53 @@ pub(crate) fn presets_row(
                 paint_strip(pt, r, &saved[i].gradient, outline);
             };
             let count = saved.len();
-            let mut menu = |ui: &mut Ui, i: usize| {
-                if let Some(g) = &current
-                    && ui
-                        .button("Update")
-                        .on_hover_text(format!(
-                            "Save the {} gradient below over this preset",
-                            Type::of(Some(g)).name()
-                        ))
+            match crate::theme::preset_grid(ui, &cells, &paint) {
+                Some(crate::theme::Click::Pick(i)) => {
+                    pick = Some((saved[i].gradient.clone(), saved[i].with_type));
+                    ui.close();
+                }
+                // A right-click picks it out, and what can be done with it
+                // shows below, so no menu opens inside this one.
+                Some(crate::theme::Click::More(i)) => state.focus = Some(i),
+                None => {}
+            }
+            if let Some(i) = state.focus.filter(|i| *i < count && state.rename.is_none()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("{}:", saved[i].name));
+                    if let Some(g) = &current
+                        && ui
+                            .small_button("Update")
+                            .on_hover_text(format!(
+                                "Save the {} gradient below over this preset",
+                                Type::of(Some(g)).name()
+                            ))
+                            .clicked()
+                    {
+                        update = Some(i);
+                    }
+                    if ui.small_button("Rename").clicked() {
+                        state.rename = Some((i, saved[i].name.clone()));
+                    }
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("Earlier").small())
+                        .on_hover_text("Move it earlier in the list")
+                        .on_disabled_hover_text("It is the first")
                         .clicked()
-                {
-                    update = Some(i);
-                    ui.close();
-                }
-                if ui.button("Rename").clicked() {
-                    state.rename = Some((i, saved[i].name.clone()));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(i > 0, egui::Button::new("Move earlier"))
-                    .on_disabled_hover_text("It is the first")
-                    .clicked()
-                {
-                    moved = Some((i, -1));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(i + 1 < count, egui::Button::new("Move later"))
-                    .on_disabled_hover_text("It is the last")
-                    .clicked()
-                {
-                    moved = Some((i, 1));
-                    ui.close();
-                }
-                if ui.button("Delete").clicked() {
-                    delete = Some(i);
-                    ui.close();
-                }
-            };
-            if let Some(i) = crate::theme::preset_grid(ui, &cells, &paint, Some(&mut menu)) {
-                pick = Some((saved[i].gradient.clone(), saved[i].with_type));
-                ui.close();
+                    {
+                        moved = Some((i, -1));
+                    }
+                    if ui
+                        .add_enabled(i + 1 < count, egui::Button::new("Later").small())
+                        .on_hover_text("Move it later in the list")
+                        .on_disabled_hover_text("It is the last")
+                        .clicked()
+                    {
+                        moved = Some((i, 1));
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        delete = Some(i);
+                    }
+                });
             }
             if let Some((i, name)) = state.rename.as_mut() {
                 let i = *i;
@@ -804,9 +812,12 @@ pub(crate) fn presets_row(
     if let Some(i) = delete {
         settings.library.gradients.remove(i);
         state.rename = None;
+        state.focus = None;
     }
-    if let Some((i, by)) = moved {
-        settings.move_gradient(i, by);
+    if let Some((i, by)) = moved
+        && settings.move_gradient(i, by)
+    {
+        state.focus = i.checked_add_signed(by);
         state.rename = None;
     }
     if cancel_rename {
@@ -1412,6 +1423,19 @@ mod tests {
         assert_eq!((p.gradient.kind, p.with_type), (GradientKind::Linear, true));
         // Update from the Conic one again.
         press("Conic", &mut settings, &mut frame);
+        // A right-click on your own preset shows what can be done with it.
+        let texts = frame(&mut settings, vec![]);
+        let cell = texts.iter().rfind(|(t, _)| t == "Mine").unwrap().1;
+        let at = egui::pos2(cell.center().x, cell.top() - 14.0);
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut settings, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut settings, vec![secondary(true)]);
+        frame(&mut settings, vec![secondary(false)]);
         press("Update", &mut settings, &mut frame);
         assert_eq!(
             settings.library.gradients[0].gradient.kind,

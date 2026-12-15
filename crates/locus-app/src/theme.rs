@@ -596,25 +596,31 @@ pub struct PresetCell<'a> {
     pub selected: bool,
 }
 
-/// A cell's right-click menu: its index.
-pub type CellMenu<'a> = &'a mut dyn FnMut(&mut Ui, usize);
+/// What a click on a preset grid's cell was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    /// Use it.
+    Pick(usize),
+    /// A right-click: more about it.
+    More(usize),
+}
 
 /// A preset cell's size: a picture over its name (#517).
 pub const PRESET_CELL: egui::Vec2 = vec2(76.0, 42.0);
 
 /// A palette of presets, each a picture over its name; it wraps at the
 /// pane's width, so it never runs off the edge. `paint` draws cell `i`'s
-/// picture in the rectangle it is given. A click returns the cell's index;
-/// `menu`, when given, is a cell's right-click menu. The look of every list
-/// of presets: gradients, dashes, strokes (#517).
+/// picture in the rectangle it is given. A click returns the cell's index,
+/// and a right-click says so, for the caller to show what else can be done
+/// with it (not a menu: one inside a popup would close it). The look of every
+/// list of presets: gradients, dashes, strokes (#517).
 pub fn preset_grid(
     ui: &mut Ui,
     cells: &[PresetCell<'_>],
     paint: &dyn Fn(&egui::Painter, egui::Rect, usize),
-    mut menu: Option<CellMenu<'_>>,
-) -> Option<usize> {
+) -> Option<Click> {
     let t = tokens(ui);
-    let mut clicked = None;
+    let mut clicked: Option<Click> = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for (i, cell) in cells.iter().enumerate() {
@@ -648,10 +654,9 @@ pub fn preset_grid(
             painter.galley(at, galley, t.ink);
             let resp = resp.on_hover_text(&cell.tip);
             if resp.clicked() {
-                clicked = Some(i);
-            }
-            if let Some(menu) = menu.as_deref_mut() {
-                resp.context_menu(|ui| menu(ui, i));
+                clicked = Some(Click::Pick(i));
+            } else if resp.secondary_clicked() {
+                clicked = Some(Click::More(i));
             }
         }
     });
@@ -917,13 +922,15 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let mut got = None;
-            let out = ctx.run_ui(input, |ui| {
-                let paint = |p: &egui::Painter, r: egui::Rect, _: usize| {
-                    rects.borrow_mut().push(r);
-                    p.rect_filled(r, 0.0, Color32::RED);
-                };
-                got = preset_grid(ui, &cells, &paint, None);
-            });
+            let out = ctx
+                .run_ui(input, |ui| {
+                    let paint = |p: &egui::Painter, r: egui::Rect, _: usize| {
+                        rects.borrow_mut().push(r);
+                        p.rect_filled(r, 0.0, Color32::RED);
+                    };
+                    got = preset_grid(ui, &cells, &paint);
+                })
+                .cleared();
             let right = out
                 .shapes
                 .iter()
@@ -962,6 +969,6 @@ mod tests {
         ] {
             clicked = clicked.or(frame(e).0);
         }
-        assert_eq!(clicked, Some(3));
+        assert_eq!(clicked, Some(Click::Pick(3)));
     }
 }
