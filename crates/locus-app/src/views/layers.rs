@@ -812,6 +812,7 @@ fn row_menu(
             !selected.is_empty(),
             egui::Button::new(format!("Move selection here ({})", selected.len())),
         )
+        .on_disabled_hover_text("Select something first")
         .clicked()
     {
         want.commands.push(Command::MoveToLayer {
@@ -823,6 +824,7 @@ fn row_menu(
     ui.separator();
     if ui
         .add_enabled(pos > 0, egui::Button::new("Move up"))
+        .on_disabled_hover_text("Already first in export order")
         .on_hover_text("Earlier in export order")
         .clicked()
     {
@@ -831,6 +833,7 @@ fn row_menu(
     }
     if ui
         .add_enabled(pos + 1 < order.len(), egui::Button::new("Move down"))
+        .on_disabled_hover_text("Already last in export order")
         .on_hover_text("Later in export order")
         .clicked()
     {
@@ -840,6 +843,7 @@ fn row_menu(
     ui.separator();
     if ui
         .add_enabled(order.len() > 1, egui::Button::new("Delete layer…"))
+        .on_disabled_hover_text("A drawing keeps at least one layer")
         .clicked()
     {
         want.delete = Some(id);

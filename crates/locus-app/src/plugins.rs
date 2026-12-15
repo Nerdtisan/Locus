@@ -681,9 +681,9 @@ impl Plugins {
                             ui.group(|ui| {
                                 ui.horizontal(|ui| {
                                     let mut on = i.enabled;
-                                    if crate::theme::checkbox(ui, &mut on, "")
+                                    if crate::theme::checkbox(ui, &mut on, "Enabled")
                                         .on_hover_text(
-                                            "Enabled. A disabled plugin stays installed; \
+                                            "A disabled plugin stays installed; \
                                              documents that use it open from their saved \
                                              geometry.",
                                         )

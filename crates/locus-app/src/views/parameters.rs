@@ -62,6 +62,10 @@ impl ParametersView {
                         }
                         if r.lost_focus() || matches!(drag, Some(Edit::Done(_))) {
                             st.drafts.remove(&key);
+                            // Esc puts it back as it was (#517).
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                return None;
+                            }
                             if text != current {
                                 return Some(text);
                             }
@@ -106,7 +110,13 @@ impl ParametersView {
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = !st.new_name.trim().is_empty() && !st.new_expr.trim().is_empty();
-                if (ui.add_enabled(ready, egui::Button::new("+ Add")).clicked() || enter) && ready {
+                if (ui
+                    .add_enabled(ready, egui::Button::new("+ Add"))
+                    .on_disabled_hover_text("Give it a name and an expression")
+                    .clicked()
+                    || enter)
+                    && ready
+                {
                     cmds.push(Command::SetParameter {
                         name: st.new_name.trim().to_owned(),
                         expr: st.new_expr.trim().to_owned(),

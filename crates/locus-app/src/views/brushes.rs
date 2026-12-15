@@ -901,6 +901,7 @@ impl BrushesView {
         ui.horizontal(|ui| {
             create = ui
                 .add_enabled(d.brush.is_ok(), egui::Button::new("Create brush"))
+                .on_disabled_hover_text("Fix what is said above first")
                 .on_hover_text("Add it to this document; then select a path and click it")
                 .clicked();
             cancel = ui.button("Cancel").clicked();
@@ -1020,7 +1021,7 @@ impl BrushesView {
                 self.duplicate(app, settings, pick, &brush);
             }
             if ui
-                .add_enabled(!locked, egui::Button::new("Delete"))
+                .add_enabled(!locked, egui::Button::new("Delete")).on_disabled_hover_text("Bundled brushes can't be deleted")
                 .clicked()
             {
                 self.delete(app, settings, pick);
@@ -1094,6 +1095,11 @@ impl BrushesView {
         );
         if r.has_focus() {
             self.name = Some((pick, text));
+            return None;
+        }
+        // Esc leaves the name as it was (#517).
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.name = None;
             return None;
         }
         let typed = self.name.take().filter(|(p, _)| *p == pick)?;

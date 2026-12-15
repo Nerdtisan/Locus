@@ -1127,14 +1127,14 @@ fn profile_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
             return;
         };
         profile_graph(ui, &p);
-        // Whole chain or This curve (#527): whether the connected curves are
+        // Whole path or This curve (#527): whether the connected curves are
         // one stroke the profile runs along, or this curve strokes alone.
         ui.horizontal_wrapped(|ui| {
             ui.label("Apply to:");
             for (alone, label, hint) in [
                 (
                     false,
-                    "Whole chain",
+                    "Whole path",
                     "The connected curves are one stroke: the profile runs along the whole chain",
                 ),
                 (
@@ -1342,6 +1342,7 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
                         .length(crate::theme::units(ui)),
                 )
                 .on_hover_text("Shifts the pattern along the path")
+                .on_disabled_hover_text("Untick Align to corners to set it")
                 .changed();
             changed |= crate::theme::checkbox(ui, &mut corners, "Align to corners")
                 .on_hover_text("Fit the pattern between corners, with a dash centred on every corner and path end")

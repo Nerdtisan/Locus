@@ -540,6 +540,7 @@ fn zoom_row(ui: &mut Ui, st: &mut BedView, bed: &Bed, paths: &[MachinePath]) {
         let job = visual_bounds(paths);
         if ui
             .add_enabled(job.is_some(), egui::Button::new("Fit job").small())
+            .on_disabled_hover_text("There is nothing to show yet")
             .on_hover_text("Show the job as large as it fits")
             .clicked()
             && let Some(b) = job
@@ -669,6 +670,7 @@ fn placement_controls(
                         app.document().placement().is_some(),
                         egui::Button::new("Unplace"),
                     )
+                    .on_disabled_hover_text("The job hasn't been placed")
                     .on_hover_text("Forget the placement: export frames the design itself again")
                     .clicked()
                 {

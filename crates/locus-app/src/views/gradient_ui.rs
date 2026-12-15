@@ -659,8 +659,13 @@ pub(crate) fn presets_row(
                             .desired_width(110.0),
                     );
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let esc = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
                     if ui.button("Rename").clicked() || enter {
                         renamed = Some((i, name.clone()));
+                    }
+                    // Esc leaves the name as it was (#517).
+                    if esc {
+                        state.rename = None;
                     }
                     return;
                 }

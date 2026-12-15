@@ -360,7 +360,9 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                 ui.add_enabled_ui(!*any, |ui| {
                     let tip = "How far each copy's hue may turn either way";
                     changed |= typed(ui, "jitter-hue", hue, 0.5, 0.0..=MAX_JITTER_HUE, "°", tip);
-                });
+                })
+                .response
+                .on_disabled_hover_text("Untick Any colour to set it");
                 changed |= crate::theme::checkbox(ui, any, "Any colour")
                     .on_hover_text("Any hue at all, whatever Hue ± says")
                     .changed();
@@ -425,7 +427,9 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                                 MAX_LIST_WEIGHT,
                                 "How often, against the others: 2 is twice as often as 1",
                             );
-                        });
+                        })
+                        .response
+                        .on_disabled_hover_text("Set Order to Random to use it");
                         if many
                             && ui
                                 .small_button("Remove")
