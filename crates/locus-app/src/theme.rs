@@ -621,44 +621,50 @@ pub fn preset_grid(
 ) -> Option<Click> {
     let t = tokens(ui);
     let mut clicked: Option<Click> = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for (i, cell) in cells.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(PRESET_CELL, egui::Sense::click());
-            let painter = ui.painter();
-            let hot = resp.hovered() || resp.has_focus();
-            let fill = if hot { t.panel_2 } else { t.canvas };
-            painter.rect_filled(rect, FIELD_RADIUS, fill);
-            let stroke = if cell.selected {
-                Stroke::new(1.5, t.accent)
-            } else {
-                Stroke::new(1.0, t.line)
-            };
-            painter.rect_stroke(rect, FIELD_RADIUS, stroke, StrokeKind::Inside);
-            let picture = egui::Rect::from_min_max(
-                rect.min + vec2(4.0, 4.0),
-                egui::pos2(rect.right() - 4.0, rect.top() + 26.0),
-            );
-            paint(painter, picture, i);
-            // One line, cut with an ellipsis where it doesn't fit.
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                cell.name.to_owned(),
-                egui::FontId::proportional(10.5),
-                if cell.selected { t.ink } else { t.muted },
-            );
-            job.wrap.max_width = rect.width() - 8.0;
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            let galley = painter.layout_job(job);
-            let at = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 28.0);
-            painter.galley(at, galley, t.ink);
-            let resp = resp.on_hover_text(&cell.tip);
-            if resp.clicked() {
-                clicked = Some(Click::Pick(i));
-            } else if resp.secondary_clicked() {
-                clicked = Some(Click::More(i));
+    // What shows of the pane: a form grid doesn't limit its cells, so the
+    // grid fits itself, with room for one cell at least.
+    let width = (ui.clip_rect().right() - ui.cursor().left()).min(ui.available_width());
+    ui.scope(|ui| {
+        ui.set_max_width(width.max(PRESET_CELL.x));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (i, cell) in cells.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(PRESET_CELL, egui::Sense::click());
+                let painter = ui.painter();
+                let hot = resp.hovered() || resp.has_focus();
+                let fill = if hot { t.panel_2 } else { t.canvas };
+                painter.rect_filled(rect, FIELD_RADIUS, fill);
+                let stroke = if cell.selected {
+                    Stroke::new(1.5, t.accent)
+                } else {
+                    Stroke::new(1.0, t.line)
+                };
+                painter.rect_stroke(rect, FIELD_RADIUS, stroke, StrokeKind::Inside);
+                let picture = egui::Rect::from_min_max(
+                    rect.min + vec2(4.0, 4.0),
+                    egui::pos2(rect.right() - 4.0, rect.top() + 26.0),
+                );
+                paint(painter, picture, i);
+                // One line, cut with an ellipsis where it doesn't fit.
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    cell.name.to_owned(),
+                    egui::FontId::proportional(10.5),
+                    if cell.selected { t.ink } else { t.muted },
+                );
+                job.wrap.max_width = rect.width() - 8.0;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = painter.layout_job(job);
+                let at = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 28.0);
+                painter.galley(at, galley, t.ink);
+                let resp = resp.on_hover_text(&cell.tip);
+                if resp.clicked() {
+                    clicked = Some(Click::Pick(i));
+                } else if resp.secondary_clicked() {
+                    clicked = Some(Click::More(i));
+                }
             }
-        }
+        });
     });
     clicked
 }
@@ -970,5 +976,57 @@ mod tests {
             clicked = clicked.or(frame(e).0);
         }
         assert_eq!(clicked, Some(Click::Pick(3)));
+    }
+
+    /// #517: in a form grid, which doesn't limit its cells, a preset grid
+    /// still stays inside the visible pane.
+    #[test]
+    fn a_preset_grid_in_a_form_grid_stays_in_the_pane() {
+        let cells: Vec<PresetCell<'_>> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| PresetCell {
+                name: n,
+                tip: String::new(),
+                selected: false,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let visible = 150.0;
+        let rects: std::cell::RefCell<Vec<egui::Rect>> = std::cell::RefCell::default();
+        let frame = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(600.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    // The pane shows only the left part of what is laid out.
+                    ui.set_clip_rect(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(visible, 600.0),
+                    ));
+                    egui::Grid::new("form").show(ui, |ui| {
+                        ui.label("Dashes");
+                        let paint = |_: &egui::Painter, r: egui::Rect, _: usize| {
+                            rects.borrow_mut().push(r);
+                        };
+                        preset_grid(ui, &cells, &paint);
+                        ui.end_row();
+                    });
+                })
+                .cleared();
+        };
+        frame();
+        rects.borrow_mut().clear();
+        frame();
+        let rects = rects.borrow();
+        assert_eq!(rects.len(), 4);
+        assert!(
+            rects.iter().all(|r| r.right() <= visible),
+            "a cell is cut off: {rects:?}"
+        );
     }
 }
