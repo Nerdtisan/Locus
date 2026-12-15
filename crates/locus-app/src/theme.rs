@@ -97,7 +97,7 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     v.window_stroke = Stroke::new(1.0, t.line);
     v.faint_bg_color = t.panel_2;
     v.extreme_bg_color = t.canvas;
-    v.code_bg_color = t.panel_2;
+    v.code.bg_color = t.panel_2;
     v.hyperlink_color = t.accent;
     v.selection.bg_fill = t.accent_soft;
     v.selection.stroke = Stroke::new(1.0, t.accent);

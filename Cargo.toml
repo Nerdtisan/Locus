@@ -33,15 +33,15 @@ locus-plugin-host = { path = "crates/locus-plugin-host" }
 
 # GUI (ADR 0001): only locus-app may use these. Same feature set as Parchment:
 # wgpu backend only, bundled fonts, winit's Linux backends (no-ops elsewhere).
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "persistence",
     "x11",
     "wayland",
 ] }
-egui = "0.37"
-egui_dock = { version = "0.22", features = ["serde"] }
+egui = "0.38"
+egui_dock = { version = "0.23", features = ["serde"] }
 serde_json = "1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 wasm-bindgen = "0.2"

@@ -1386,7 +1386,7 @@ mod frame_profile {
                 .iter()
                 .map(|p| match &p.primitive {
                     egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
-                    egui::epaint::Primitive::Callback(_) => 0,
+                    egui::epaint::Primitive::Callback(_) | egui::epaint::Primitive::Clear(_) => 0,
                 })
                 .sum();
             (t1 - t0, t1.elapsed(), verts)
@@ -2197,9 +2197,10 @@ mod clicks {
         use std::{cell::RefCell, rc::Rc};
         const MAIN: Rect = Rect::from_min_max(pos2(100.0, 60.0), pos2(1556.0, 879.0));
         const SCALE: f32 = 1.5;
+        // A row the floating pane shows whole: a press on a clipped one misses.
         let uid = locus_export::brushes::starters()
             .iter()
-            .find(|b| b.name == "Arrow")
+            .find(|b| b.name == "Quill")
             .unwrap()
             .uid;
         let row = crate::views::brushes::row_id(crate::views::brushes::Pick::Lib(uid));
