@@ -162,10 +162,15 @@ pub fn plan(kind: Kind, doc: &Document, sel: &[EntityId]) -> Result<Command, Str
                     a: s.points[0],
                     b: s.points[1],
                 }]
-            } else if s.points.len() == 1 && s.total() == 2 {
+            } else if s.points.len() == 1
+                && s.total() == 2
+                // A point on a Bézier isn't a constraint (#724): `curves`
+                // leaves Béziers out, so a point and a Bézier ends here.
+                && let Some(&curve) = s.curves().first()
+            {
                 vec![Constraint::PointOnCurve {
                     point: s.points[0],
-                    curve: s.curves()[0],
+                    curve,
                 }]
             } else {
                 return Err(bad());
@@ -589,6 +594,63 @@ mod tests {
             let cmd = plan(kind, d, &sel).unwrap();
             assert_eq!(name(&cmd), want, "{kind:?}");
         }
+    }
+
+    /// #724: no selection can panic a constraint's plan. A point and a
+    /// Bézier did (a traced drawing is full of both), and the toolbar asks
+    /// about every constraint each frame.
+    #[test]
+    fn no_selection_panics_a_plan() {
+        let mut f = fix();
+        let bez: Vec<EntityId> = [(60.0, 0.0), (62.0, 5.0), (66.0, 5.0), (68.0, 0.0)]
+            .iter()
+            .map(|&(x, y)| {
+                add(
+                    &mut f.s,
+                    Geom::Point {
+                        pos: Vec2::new(x, y),
+                    },
+                )
+            })
+            .collect();
+        let b = add(
+            &mut f.s,
+            Geom::Bezier {
+                start: bez[0],
+                start_ctrl: bez[1],
+                end_ctrl: bez[2],
+                end: bez[3],
+            },
+        );
+        let d = f.s.document();
+        // One or two of each kind, then every choice of up to four.
+        let pool = vec![f.p[0], f.p[1], f.p[2], f.l[0], f.l[1], f.c, f.a, b, bez[1]];
+        let mut sel = Vec::new();
+        let mut checked = 0;
+        fn walk(
+            d: &Document,
+            pool: &[EntityId],
+            from: usize,
+            sel: &mut Vec<EntityId>,
+            checked: &mut usize,
+        ) {
+            for kind in Kind::ALL {
+                let _ = plan(kind, d, sel);
+                *checked += 1;
+            }
+            if sel.len() == 4 {
+                return;
+            }
+            for i in from..pool.len() {
+                sel.push(pool[i]);
+                walk(d, pool, i + 1, sel, checked);
+                sel.pop();
+            }
+        }
+        walk(d, &pool, 0, &mut sel, &mut checked);
+        assert!(checked > 1000);
+        // The case that panicked: said in words.
+        assert!(plan(Kind::Coincident, d, &[f.p[0], b]).is_err());
     }
 
     #[test]
