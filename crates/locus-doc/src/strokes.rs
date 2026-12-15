@@ -388,19 +388,27 @@ impl Document {
     /// Each curve that strokes is in exactly one (#633): asking `path_of`
     /// for each of a large selection is quadratic.
     #[must_use]
-    pub fn paths(&self) -> Vec<Vec<EntityId>> {
+    pub fn all_paths(&self) -> Vec<Vec<EntityId>> {
         // The curves that may run on into each other: layer, colour, opacity.
-        let mut groups = Vec::new();
+        type Group = (
+            (LayerId, crate::style::Stroke, f64),
+            Vec<EntityId>,
+            Vec<Option<(Vec2, Vec2)>>,
+        );
+        let mut groups: Vec<Group> = Vec::new();
         for (i, ent) in self.entities().iter() {
             let Some(ends) = ends(self, i, ent) else {
                 continue;
             };
             let s = self.drawn_style(ent);
             let key = (ent.layer, s.stroke, s.opacity);
-            let k = groups.iter().position(|(q, ..)| *q == key).unwrap_or_else(|| {
-                groups.push((key, Vec::new(), Vec::new()));
-                groups.len() - 1
-            });
+            let k = groups
+                .iter()
+                .position(|(q, ..)| *q == key)
+                .unwrap_or_else(|| {
+                    groups.push((key, Vec::new(), Vec::new()));
+                    groups.len() - 1
+                });
             groups[k].1.push(i);
             groups[k].2.push(ends);
         }
