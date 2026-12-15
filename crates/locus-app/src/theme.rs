@@ -588,6 +588,76 @@ pub fn swatch(ui: &mut Ui, srgb: &mut [u8; 3]) -> Response {
     swatch_sized(ui, srgb, SWATCH)
 }
 
+/// One cell of a [`preset_grid`].
+pub struct PresetCell<'a> {
+    pub name: &'a str,
+    /// What it is or does, on hover.
+    pub tip: String,
+    pub selected: bool,
+}
+
+/// A cell's right-click menu: its index.
+pub type CellMenu<'a> = &'a mut dyn FnMut(&mut Ui, usize);
+
+/// A preset cell's size: a picture over its name (#517).
+pub const PRESET_CELL: egui::Vec2 = vec2(76.0, 42.0);
+
+/// A palette of presets, each a picture over its name; it wraps at the
+/// pane's width, so it never runs off the edge. `paint` draws cell `i`'s
+/// picture in the rectangle it is given. A click returns the cell's index;
+/// `menu`, when given, is a cell's right-click menu. The look of every list
+/// of presets: gradients, dashes, strokes (#517).
+pub fn preset_grid(
+    ui: &mut Ui,
+    cells: &[PresetCell<'_>],
+    paint: &dyn Fn(&egui::Painter, egui::Rect, usize),
+    mut menu: Option<CellMenu<'_>>,
+) -> Option<usize> {
+    let t = tokens(ui);
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (i, cell) in cells.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(PRESET_CELL, egui::Sense::click());
+            let painter = ui.painter();
+            let hot = resp.hovered() || resp.has_focus();
+            let fill = if hot { t.panel_2 } else { t.canvas };
+            painter.rect_filled(rect, FIELD_RADIUS, fill);
+            let stroke = if cell.selected {
+                Stroke::new(1.5, t.accent)
+            } else {
+                Stroke::new(1.0, t.line)
+            };
+            painter.rect_stroke(rect, FIELD_RADIUS, stroke, StrokeKind::Inside);
+            let picture = egui::Rect::from_min_max(
+                rect.min + vec2(4.0, 4.0),
+                egui::pos2(rect.right() - 4.0, rect.top() + 26.0),
+            );
+            paint(painter, picture, i);
+            // One line, cut with an ellipsis where it doesn't fit.
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                cell.name.to_owned(),
+                egui::FontId::proportional(10.5),
+                if cell.selected { t.ink } else { t.muted },
+            );
+            job.wrap.max_width = rect.width() - 8.0;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            let at = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 28.0);
+            painter.galley(at, galley, t.ink);
+            let resp = resp.on_hover_text(&cell.tip);
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+            if let Some(menu) = menu.as_deref_mut() {
+                resp.context_menu(|ui| menu(ui, i));
+            }
+        }
+    });
+    clicked
+}
+
 /// A swatch `size` px square (the Browser's layer rows use the mockup's
 /// small `.sw`).
 pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
@@ -809,5 +879,79 @@ mod tests {
         };
         assert_eq!(shown(Units::Mm), "25.4 mm");
         assert_eq!(shown(Units::Inch), "1 in");
+    }
+
+    /// #517: a preset grid wraps inside a narrow pane, and a click reports
+    /// the cell.
+    #[test]
+    fn a_preset_grid_wraps_and_reports_a_click() {
+        let names = ["One", "Two", "A rather long preset name", "Four", "Five"];
+        let cells: Vec<PresetCell<'_>> = names
+            .iter()
+            .map(|n| PresetCell {
+                name: n,
+                tip: String::new(),
+                selected: false,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let width = 200.0;
+        let rects: std::cell::RefCell<Vec<egui::Rect>> = std::cell::RefCell::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut got = None;
+            let out = ctx.run_ui(input, |ui| {
+                let paint = |p: &egui::Painter, r: egui::Rect, _: usize| {
+                    rects.borrow_mut().push(r);
+                    p.rect_filled(r, 0.0, Color32::RED);
+                };
+                got = preset_grid(ui, &cells, &paint, None);
+            });
+            let right = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.visual_bounding_rect().right()),
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            (got, right)
+        };
+        let _ = frame(Vec::new());
+        rects.borrow_mut().clear();
+        let (_, right) = frame(Vec::new());
+        let rects = rects.borrow().clone();
+        assert!(right <= width, "a name runs to {right}");
+        // 200 wide holds two 76 px cells: three rows for five cells.
+        assert!(rects.iter().all(|r| r.right() <= width), "{rects:?}");
+        let rows = rects
+            .iter()
+            .map(|r| r.top().round() as i32)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(rows.len(), 3, "{rects:?}");
+        let at = rects[3].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut clicked = None;
+        for e in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(true)],
+            vec![press(false)],
+            Vec::new(),
+        ] {
+            clicked = clicked.or(frame(e).0);
+        }
+        assert_eq!(clicked, Some(3));
     }
 }

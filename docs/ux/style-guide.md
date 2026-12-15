@@ -33,6 +33,9 @@ Don't use `egui::Window`: it can't leave the main window.
 - A length: keep millimetres, and call `.length(theme::units(ui))` on its `DragValue` (or
   `theme::length`). It shows and reads mm or inch. Never write `.suffix(" mm")`.
 - A value committed as one undo step: `theme::number`. An expression: `theme::drag_text`.
+- A list of presets (gradients, dashes, strokes): `theme::preset_grid`: a picture over a name, wrapping at the
+  pane's width, with an optional right-click menu per cell. The gradient presets use it, with Update, Rename,
+  Move earlier, Move later and Delete for your own. Draw the picture in the rectangle it gives you.
 - A choice of a few: `theme::segmented` (it wraps). On/off: `theme::checkbox`, with a label.
   A colour: `theme::swatch`.
 

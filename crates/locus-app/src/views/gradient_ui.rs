@@ -548,9 +548,19 @@ fn distinct(shown: &[Option<RegionFill>]) -> Vec<Gradient> {
 
 /// A gradient's colours along its length, as a small picture.
 pub(crate) fn strip(ui: &mut Ui, g: &Gradient) -> egui::Response {
-    const N: u16 = 24;
     let (r, resp) = ui.allocate_exact_size(egui::vec2(36.0, 12.0), egui::Sense::click());
-    let p = ui.painter();
+    paint_strip(
+        ui.painter(),
+        r,
+        g,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+    resp
+}
+
+/// [`strip`], drawn in `r`.
+fn paint_strip(p: &egui::Painter, r: egui::Rect, g: &Gradient, outline: egui::Stroke) {
+    const N: u16 = 24;
     p.rect_filled(r, 2.0, egui::Color32::WHITE);
     for i in 0..N {
         let (c, a) = g.colour((f64::from(i) + 0.5) / f64::from(N));
@@ -569,13 +579,7 @@ pub(crate) fn strip(ui: &mut Ui, g: &Gradient) -> egui::Response {
             egui::Color32::from_rgb(red, green, blue),
         );
     }
-    p.rect_stroke(
-        r,
-        2.0,
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    resp
+    p.rect_stroke(r, 2.0, outline, egui::StrokeKind::Inside);
 }
 
 /// What a preset sets besides colours.
@@ -587,16 +591,14 @@ fn sets(g: &Gradient, with_type: bool) -> &'static str {
     }
 }
 
-/// A preset's row: its colours, its name and what it sets. A click picks it.
-fn preset_row(ui: &mut Ui, name: &str, g: &Gradient, with_type: bool) -> bool {
-    let mut picked = strip(ui, g).clicked();
-    picked |= ui.button(name).clicked();
-    ui.weak(sets(g, with_type)).on_hover_text(if with_type {
-        "Picking it sets the colours and this type"
+/// What picking a preset sets (#598).
+fn preset_tip(g: &Gradient, with_type: bool) -> String {
+    let sets = sets(g, with_type);
+    if with_type {
+        format!("{sets}. Picking it sets the colours and this type")
     } else {
-        "Picking it sets the colours only: the gradient keeps its type"
-    });
-    picked
+        format!("{sets}. Picking it sets the colours only: the gradient keeps its type")
+    }
 }
 
 /// The Presets menu's text boxes and choices between frames.
@@ -630,6 +632,8 @@ pub(crate) fn presets_row(
     let mut delete = None;
     let mut update = None;
     let mut renamed = None;
+    let mut moved: Option<(usize, isize)> = None;
+    let mut cancel_rename = false;
     // It holds a text box, so only a click outside or a pick closes it (#570).
     let menu = egui::containers::menu::MenuButton::new("Presets ▾").config(
         egui::containers::menu::MenuConfig::new()
@@ -637,21 +641,84 @@ pub(crate) fn presets_row(
     );
     menu.ui(ui, |ui| {
         ui.set_min_width(240.0);
-        for (name, g) in built_in() {
-            ui.horizontal(|ui| {
-                if preset_row(ui, name, &g, false) {
-                    pick = Some((g, false));
+        let outline = ui.visuals().widgets.noninteractive.bg_stroke;
+        let built = built_in();
+        let cells: Vec<crate::theme::PresetCell<'_>> = built
+            .iter()
+            .map(|(name, g)| crate::theme::PresetCell {
+                name,
+                tip: preset_tip(g, false),
+                selected: false,
+            })
+            .collect();
+        let paint =
+            |p: &egui::Painter, r: egui::Rect, i: usize| paint_strip(p, r, &built[i].1, outline);
+        if let Some(i) = crate::theme::preset_grid(ui, &cells, &paint, None) {
+            pick = Some((built[i].1.clone(), false));
+            ui.close();
+        }
+        let saved = &settings.library.gradients;
+        if !saved.is_empty() {
+            ui.separator();
+            ui.weak("Yours (right-click for more)");
+            let cells: Vec<crate::theme::PresetCell<'_>> = saved
+                .iter()
+                .map(|p| crate::theme::PresetCell {
+                    name: &p.name,
+                    tip: preset_tip(&p.gradient, p.with_type),
+                    selected: false,
+                })
+                .collect();
+            let paint = |pt: &egui::Painter, r: egui::Rect, i: usize| {
+                paint_strip(pt, r, &saved[i].gradient, outline);
+            };
+            let count = saved.len();
+            let mut menu = |ui: &mut Ui, i: usize| {
+                if let Some(g) = &current
+                    && ui
+                        .button("Update")
+                        .on_hover_text(format!(
+                            "Save the {} gradient below over this preset",
+                            Type::of(Some(g)).name()
+                        ))
+                        .clicked()
+                {
+                    update = Some(i);
                     ui.close();
                 }
-            });
-        }
-        if !settings.library.gradients.is_empty() {
-            ui.separator();
-        }
-        for (i, p) in settings.library.gradients.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if let Some((_, name)) = state.rename.as_mut().filter(|(k, _)| *k == i) {
-                    strip(ui, &p.gradient);
+                if ui.button("Rename").clicked() {
+                    state.rename = Some((i, saved[i].name.clone()));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("Move earlier"))
+                    .on_disabled_hover_text("It is the first")
+                    .clicked()
+                {
+                    moved = Some((i, -1));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(i + 1 < count, egui::Button::new("Move later"))
+                    .on_disabled_hover_text("It is the last")
+                    .clicked()
+                {
+                    moved = Some((i, 1));
+                    ui.close();
+                }
+                if ui.button("Delete").clicked() {
+                    delete = Some(i);
+                    ui.close();
+                }
+            };
+            if let Some(i) = crate::theme::preset_grid(ui, &cells, &paint, Some(&mut menu)) {
+                pick = Some((saved[i].gradient.clone(), saved[i].with_type));
+                ui.close();
+            }
+            if let Some((i, name)) = state.rename.as_mut() {
+                let i = *i;
+                ui.horizontal(|ui| {
+                    ui.weak("Rename to");
                     let r = ui.add(
                         egui::TextEdit::singleline(name)
                             .id(id.with("rename"))
@@ -665,40 +732,10 @@ pub(crate) fn presets_row(
                     }
                     // Esc leaves the name as it was (#517).
                     if esc {
-                        state.rename = None;
+                        cancel_rename = true;
                     }
-                    return;
-                }
-                if preset_row(ui, &p.name, &p.gradient, p.with_type) {
-                    pick = Some((p.gradient.clone(), p.with_type));
-                    ui.close();
-                }
-                if let Some(g) = &current
-                    && ui
-                        .small_button("Update")
-                        .on_hover_text(format!(
-                            "Save the {} gradient below over this preset",
-                            Type::of(Some(g)).name()
-                        ))
-                        .clicked()
-                {
-                    update = Some(i);
-                }
-                if ui
-                    .small_button("Rename")
-                    .on_hover_text("Rename this preset")
-                    .clicked()
-                {
-                    state.rename = Some((i, p.name.clone()));
-                }
-                if ui
-                    .small_button("✕")
-                    .on_hover_text("Delete this preset")
-                    .clicked()
-                {
-                    delete = Some(i);
-                }
-            });
+                });
+            }
         }
         let Some(g) = &current else { return };
         ui.separator();
@@ -766,6 +803,13 @@ pub(crate) fn presets_row(
     }
     if let Some(i) = delete {
         settings.library.gradients.remove(i);
+        state.rename = None;
+    }
+    if let Some((i, by)) = moved {
+        settings.move_gradient(i, by);
+        state.rename = None;
+    }
+    if cancel_rename {
         state.rename = None;
     }
     ui.data_mut(|d| d.insert_temp(id, state));
