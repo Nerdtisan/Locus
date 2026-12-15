@@ -621,7 +621,24 @@ fn placement_controls(
     let bounds = job_bounds(paths);
     match bounds {
         None => {
-            ui.weak("Nothing to place: no exported layer has geometry.");
+            // The controls stay, greyed out with the reason, so they can be
+            // found before there is anything to place (#517).
+            let why = "Nothing to place: no exported layer has geometry";
+            ui.add_enabled_ui(false, |ui| {
+                ui.horizontal(|ui| {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    ui.label("X");
+                    len_drag(ui, &mut x, units).on_disabled_hover_text(why);
+                    ui.label("Y");
+                    len_drag(ui, &mut y, units).on_disabled_hover_text(why);
+                });
+                ui.horizontal(|ui| {
+                    for label in ["Centre", "To origin", "Unplace"] {
+                        ui.button(label).on_disabled_hover_text(why);
+                    }
+                });
+            });
+            ui.weak(format!("{why}."));
         }
         Some(b) => {
             ui.horizontal(|ui| {
@@ -1234,5 +1251,28 @@ mod tests {
         assert!(((after.min + after.max) * 0.5 - mid).length() < 1e-6);
         assert_eq!(app.undo().as_deref(), Some("Place job on bed"));
         assert_eq!(app.document().placement(), None);
+    }
+
+    /// #517: with nothing to place the placement controls are still there,
+    /// greyed out, instead of hidden.
+    #[test]
+    fn placement_controls_stay_when_there_is_nothing_to_place() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let app = AppState::default();
+        let mut st = BedView::default();
+        let bed = bed(Origin::BottomLeft);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let none = placement_controls(ui, &mut st, &app, Units::Mm, &bed, &[], Vec2::ZERO);
+            assert!(none.is_none());
+        });
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        for label in ["Centre", "To origin", "Unplace"] {
+            let node = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap_or_else(|| panic!("no {label} button"));
+            assert!(node.1.is_disabled(), "{label} is enabled");
+        }
     }
 }
