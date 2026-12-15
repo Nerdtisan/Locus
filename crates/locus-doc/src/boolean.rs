@@ -34,6 +34,11 @@ pub struct Boolean {
     /// an overlay only, the sources painted and exported as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<BooleanResult>,
+    /// The shapes it follows (#708), from which `targets` and `tools` are
+    /// kept up to date. `None` (every file before v48) is a boolean of the
+    /// areas it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<crate::follow::Follow>,
 }
 
 /// How a boolean's result is drawn and exported (#602). Its fill is an
@@ -63,6 +68,8 @@ impl BooleanResult {
 pub enum BooleanError {
     #[error("{} source region(s) no longer exist", .0.len())]
     MissingRegions(Vec<RegionKey>),
+    #[error("A shape this boolean follows is gone or no longer closed")]
+    ShapeLost,
 }
 
 impl Boolean {
@@ -82,7 +89,9 @@ impl Boolean {
                 "subtract and intersect need at least one tool region".to_owned(),
             ));
         }
-        if self.targets.len() + self.tools.len() > MAX_SOURCES {
+        if self.targets.len() + self.tools.len() > MAX_SOURCES
+            || self.follow.as_ref().is_some_and(|f| !f.within_bounds())
+        {
             return Err(DocError::Invalid(format!(
                 "a boolean may use at most {MAX_SOURCES} regions"
             )));
@@ -123,6 +132,7 @@ impl Boolean {
             targets: self.targets.clone(),
             tools: Vec::new(),
             result: None,
+            follow: None,
         };
         kept.evaluate(regions, cut).is_ok_and(|kept| {
             // Thinner than points can be told apart, all the way round.
@@ -218,6 +228,11 @@ pub(crate) fn check_chain(doc: &Document, id: BooleanId, b: &Boolean) -> Result<
 /// [`DocError::Invalid`] or [`DocError::BadValue`].
 pub(crate) fn check_all(doc: &Document) -> Result<(), DocError> {
     for (id, b) in doc.booleans() {
+        if b.follow.as_ref().is_some_and(|f| !f.within_bounds()) {
+            return Err(DocError::Invalid(
+                "a boolean follows too many shapes".to_owned(),
+            ));
+        }
         check_chain(doc, *id, b)?;
         if let Some(r) = &b.result {
             r.validate(doc)?;
@@ -258,6 +273,9 @@ pub(crate) fn add_results(doc: &Document, regions: &mut Vec<Region>) {
             let Some(b) = pending.remove(&id) else {
                 continue;
             };
+            if crate::follow::lost(doc, b) {
+                continue;
+            }
             let found = b.evaluate_by(|k| {
                 if let Ok(i) = regions.binary_search_by(|r| r.key.cmp(k)) {
                     return Some(match cut.get(i) {
@@ -410,6 +428,8 @@ pub(crate) fn carry(
     let lost: BTreeSet<&RegionKey> = doc
         .booleans
         .values()
+        // A following boolean finds its sources from its shapes (#708).
+        .filter(|b| b.follow.is_none())
         .flat_map(|b| b.targets.iter().chain(&b.tools))
         .filter(|k| result_of(doc, k).is_none())
         .filter(|k| now.binary_search_by(|r| r.key.cmp(k)).is_err())
@@ -477,6 +497,7 @@ pub(crate) fn carry(
     };
     doc.booleans
         .iter()
+        .filter(|(_, b)| b.follow.is_none())
         .filter_map(|(id, b)| {
             let targets = remap(&b.targets);
             let tools = remap(&b.tools);
@@ -573,6 +594,7 @@ mod tests {
             targets: all,
             tools: vec![],
             result: None,
+            follow: None,
         };
         b.validate().unwrap();
         let out = b.evaluate(&rs, &[]).unwrap();
@@ -593,6 +615,7 @@ mod tests {
             targets: vec![rs[0].key.clone()],
             tools: vec![gone.clone()],
             result: None,
+            follow: None,
         };
         assert_eq!(
             b.evaluate(&rs, &[]),
@@ -611,6 +634,7 @@ mod tests {
             targets,
             tools,
             result: None,
+            follow: None,
         };
         assert!(b(BoolOp::Union, vec![], vec![]).validate().is_err());
         assert!(

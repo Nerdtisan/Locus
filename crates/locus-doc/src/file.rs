@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 47;
+pub const CURRENT_VERSION: u32 = 48;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2364,7 +2364,9 @@ impl From<FileV44> for FileV47 {
 /// The newest on-disk shape. v44's shape also reads v45 and v46 files: v45
 /// (#682) added only `RefImage.svg` and v46 (#698) only `Style.stroke_off`,
 /// both omitted when unset; their versions stop an older build from dropping
-/// either without a word. When adding v48, point this at `FileV48`.
+/// either without a word. v47's shape reads v48 files the same way: v48
+/// (#708) added only `Boolean.follow`. When adding v49, point this at
+/// `FileV49`.
 type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
@@ -2467,7 +2469,7 @@ pub fn load_with(
         return Err(FileError::TooLarge(text.len()));
     }
     let header: Header = ron::from_str(text).map_err(|e| FileError::Parse(e.to_string()))?;
-    let mut latest: Latest = if header.format_version == CURRENT_VERSION {
+    let mut latest: Latest = if (47..=CURRENT_VERSION).contains(&header.format_version) {
         parse::<FileV47>(text)?
     } else if (44..=46).contains(&header.format_version) {
         FileV47::from(parse::<FileV44>(text)?)
@@ -3132,6 +3134,7 @@ mod tests {
                 targets: vec![by_area(true), by_area(false)],
                 tools: vec![by_area(false)],
                 result: None,
+                follow: None,
             },
         );
         doc
@@ -5062,22 +5065,109 @@ mod tests {
     }
 
     #[test]
-    fn v47_fixture_is_current_and_loads() {
-        let path = concat!(
+    fn v47_fixture_migrates() {
+        let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v47/plate.locus"
-        );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v47()).unwrap()).unwrap();
-        }
-        let text = std::fs::read_to_string(path).unwrap();
+        ))
+        .unwrap();
         assert!(text.contains("format_version: 47"));
         assert!(text.contains("keep_overlaps: true"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v47());
+        // No boolean from before v48 follows its shapes (#708), so each
+        // keeps its result.
+        assert!(!doc.booleans.is_empty());
+        assert!(doc.booleans.values().all(|b| b.follow.is_none()));
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("follow:"));
+        assert_eq!(load(&out).unwrap(), doc);
         assert_eq!(
-            save(&sample_v47()).unwrap(),
+            crate::Sketcher::new(doc).boolean_results(),
+            crate::Sketcher::new(sample_v47()).boolean_results()
+        );
+    }
+
+    pub(crate) fn sample_v48() -> Document {
+        // `sample_v47()` with a union of two overlapping circles that
+        // follows them (#708).
+        let mut sk = crate::Sketcher::new(sample_v47());
+        let layer = Document::default_layer();
+        let add = |sk: &mut crate::Sketcher, geom: Geom| {
+            sk.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let mut circles = Vec::new();
+        for x in [500.0, 510.0] {
+            let center = add(
+                &mut sk,
+                Geom::Point {
+                    pos: Vec2::new(x, 500.0),
+                },
+            );
+            circles.push(add(
+                &mut sk,
+                Geom::Circle {
+                    center,
+                    radius: 8.0,
+                },
+            ));
+        }
+        let targets: Vec<_> = sk
+            .regions()
+            .iter()
+            .filter(|r| {
+                !r.key.bounds.is_empty()
+                    && r.key
+                        .bounds
+                        .iter()
+                        .all(|b| circles.iter().any(|c| c.get() == *b))
+            })
+            .map(|r| r.key.clone())
+            .collect();
+        let id = sk
+            .apply(&Command::AddBoolean {
+                boolean: Boolean {
+                    op: locus_region::BoolOp::Union,
+                    targets,
+                    tools: Vec::new(),
+                    result: None,
+                    follow: None,
+                },
+            })
+            .unwrap()
+            .booleans[0];
+        sk.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
+        // As opening it leaves it: loading finds an older boolean's lost
+        // sources again (#645).
+        load(&save(&sk.into_document()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v48_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v48/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v48()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 48"));
+        assert!(text.contains("follow: Some("), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v48());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v48()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

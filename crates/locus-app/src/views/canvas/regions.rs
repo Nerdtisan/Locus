@@ -596,6 +596,7 @@ impl AppState {
                     targets,
                     tools: Vec::new(),
                     result: None,
+                    follow: None,
                 },
             );
             return;
@@ -648,6 +649,7 @@ impl AppState {
                     .editing
                     .and_then(|id| self.doc.sketcher.document().boolean(id))
                     .and_then(|b| b.result.clone()),
+                follow: None,
             },
         ))
     }
@@ -671,6 +673,7 @@ impl AppState {
                 targets: b.tools,
                 tools: b.targets,
                 result: b.result,
+                follow: None,
             };
             self.apply_boolean(Some(id), boolean);
         }
@@ -2102,6 +2105,7 @@ mod tests {
                 targets: vec![inner.clone()],
                 tools: vec![inner.clone(), by_area(false, &c)],
                 result: None,
+                follow: None,
             },
         );
         let id = *c.document().booleans().keys().next().unwrap();
@@ -2126,6 +2130,7 @@ mod tests {
                 targets: vec![inner],
                 tools: vec![by_area(false, &c)],
                 result: None,
+                follow: None,
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
@@ -2540,6 +2545,7 @@ mod tests {
                 targets: vec![at(&c, 5.0, 5.0)],
                 tools: vec![at(&c, 50.0, 40.0)],
                 result: None,
+                follow: None,
             };
             c.apply_reporting(&Command::AddBoolean {
                 boolean: boolean.clone(),

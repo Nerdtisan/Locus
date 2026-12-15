@@ -21,6 +21,7 @@ pub mod error;
 pub mod expand;
 pub mod explode;
 pub mod expr;
+pub mod follow;
 pub mod file;
 pub mod generated;
 pub mod gradient;

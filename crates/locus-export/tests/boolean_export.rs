@@ -61,6 +61,7 @@ fn a_boolean_does_not_change_the_export_today() {
                 targets: regions[..1].to_vec(),
                 tools: regions[1..].to_vec(),
                 result: None,
+                follow: None,
             },
         })
         .unwrap();
@@ -123,6 +124,7 @@ fn crescent(keep_sources: bool) -> (Editor, Vec<EntityId>, locus_doc::BooleanId)
                     style: Default::default(),
                     keep_sources,
                 }),
+                follow: None,
             },
         })
         .unwrap()
@@ -314,6 +316,7 @@ fn a_kept_curve_is_not_plotted_twice() {
                     style: Default::default(),
                     keep_sources: false,
                 }),
+                follow: None,
             },
         })
         .unwrap()
@@ -401,4 +404,97 @@ fn a_results_outline_can_be_hidden() {
     let m = prepare(ed.document(), false).model;
     assert!(m.layers[0].paths.len() > 5);
     assert!(m.layers[0].paths.iter().all(|p| !p.closed));
+}
+
+// --- #708: a boolean that follows its shapes, pulled apart ---------------
+
+/// Two circles of radius 5 at x = 0 and x = 6 and a following `op` of them,
+/// with the second then moved to x = 100. Returns the circles.
+fn pulled_apart(op: BoolOp) -> (locus_doc::Sketcher, Vec<EntityId>) {
+    let mut s = locus_doc::Sketcher::new(Document::new());
+    let mut circles = Vec::new();
+    let mut centres = Vec::new();
+    for x in [0.0, 6.0] {
+        let mut add = |geom| {
+            s.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point {
+            pos: Vec2::new(x, 0.0),
+        });
+        centres.push(center);
+        circles.push(add(Geom::Circle {
+            center,
+            radius: 5.0,
+        }));
+    }
+    let shape = |x: f64| -> Vec<locus_region::RegionKey> {
+        let at = s
+            .regions()
+            .iter()
+            .find(|r| r.contains(Vec2::new(x, 0.0)))
+            .unwrap();
+        s.shapes()
+            .grow(&[at.key.clone()].into_iter().collect())
+            .into_iter()
+            .collect()
+    };
+    let boolean = Boolean {
+        op,
+        targets: shape(-4.0),
+        tools: shape(10.0),
+        result: Some(BooleanResult {
+            style: Default::default(),
+            keep_sources: false,
+        }),
+        follow: None,
+    };
+    let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+    s.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
+    s.apply(&Command::ModifyEntity {
+        id: centres[1],
+        geom: Geom::Point {
+            pos: Vec2::new(100.0, 0.0),
+        },
+    })
+    .unwrap();
+    (s, circles)
+}
+
+#[test]
+fn an_empty_intersect_is_in_the_export_check() {
+    let (s, circles) = pulled_apart(BoolOp::Intersect);
+    let m = prepare(s.document(), false).model;
+    // Both circles go out as they are.
+    assert_eq!(entities(&m), circles);
+    let report = locus_export::validate::validate(&m);
+    let found: Vec<_> = report
+        .of_kind(locus_export::validate::IssueKind::EmptyIntersect)
+        .collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].entities, circles);
+    assert!(found[0].message.contains("don't overlap"));
+}
+
+#[test]
+fn a_subtract_pulled_apart_exports_the_first_shape_alone() {
+    let (s, circles) = pulled_apart(BoolOp::Subtract);
+    let m = prepare(s.document(), false).model;
+    let out = entities(&m);
+    assert!(!circles.iter().any(|c| out.contains(c)), "{out:?}");
+    let paths: Vec<_> = m.layers.iter().flat_map(|l| &l.paths).collect();
+    assert_eq!(paths.len(), 1);
+    let report = locus_export::validate::validate(&m);
+    assert_eq!(
+        report
+            .of_kind(locus_export::validate::IssueKind::EmptyIntersect)
+            .count(),
+        0
+    );
 }

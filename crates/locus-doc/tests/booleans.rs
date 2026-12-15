@@ -93,6 +93,7 @@ fn subtract_follows_source_edits_and_keeps_arcs() {
                 targets,
                 tools,
                 result: None,
+                follow: None,
             },
         })
         .unwrap()
@@ -148,6 +149,7 @@ fn add_edit_remove_and_undo() {
         targets: all.clone(),
         tools: vec![],
         result: None,
+        follow: None,
     };
     let id = s
         .apply(&Command::AddBoolean {
@@ -164,6 +166,7 @@ fn add_edit_remove_and_undo() {
         targets: all[..1].to_vec(),
         tools: all.clone(),
         result: None,
+        follow: None,
     };
     s.apply(&Command::EditBoolean {
         id,
@@ -187,6 +190,7 @@ fn add_edit_remove_and_undo() {
             targets: all,
             tools: vec![],
             result: None,
+            follow: None,
         },
     };
     assert!(s.apply(&bad).is_err());
@@ -205,6 +209,7 @@ fn recipes_round_trip_through_the_file() {
             targets: all,
             tools: vec![],
             result: None,
+            follow: None,
         },
     })
     .unwrap();
@@ -236,6 +241,7 @@ fn plate_less_circle(s: &mut Sketcher, tools: &[(f64, f64)]) -> (locus_doc::Bool
                 targets,
                 tools,
                 result: on(false),
+                follow: None,
             },
         })
         .unwrap()
@@ -374,6 +380,7 @@ fn chains_evaluate_in_order_and_cycles_are_refused() {
                 targets: keys,
                 tools: vec![],
                 result: on(false),
+                follow: None,
             },
         })
         .unwrap()
@@ -475,6 +482,7 @@ fn two_unions(s: &mut Sketcher) -> [locus_doc::BooleanId; 2] {
                 targets,
                 tools: vec![],
                 result: None,
+                follow: None,
             },
         })
         .unwrap()
@@ -575,6 +583,7 @@ fn a_file_with_a_lost_source_finds_it_again_on_load() {
                 targets: right,
                 tools: vec![],
                 result: None,
+                follow: None,
             },
         })
         .unwrap()
@@ -597,6 +606,7 @@ fn a_source_that_is_really_gone_still_warns_after_a_reload() {
                 targets,
                 tools,
                 result: None,
+                follow: None,
             },
         })
         .unwrap()
@@ -682,6 +692,7 @@ fn a_results_fill_stays_on_its_pieces_when_they_change() {
                 targets: plate,
                 tools: letter,
                 result: on(false),
+                follow: None,
             },
         })
         .unwrap()
@@ -759,6 +770,7 @@ fn a_subtract_that_cuts_nothing_says_so() {
             targets: targets.iter().map(|k| (*k).clone()).collect(),
             tools: tools.iter().map(|k| (*k).clone()).collect(),
             result: None,
+            follow: None,
         }
         .cuts_nothing(s.regions(), s.cut_out())
     };

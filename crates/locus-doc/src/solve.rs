@@ -119,6 +119,8 @@ pub struct Sketcher {
     /// What cut-out letters leave of each region (#564).
     cut: Vec<Option<locus_region::Area>>,
     results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+    /// Where the outlines that booleans follow are (#708).
+    places: crate::follow::Places,
     /// Region work kept between refreshes: Béziers' arcs (#505) and
     /// unchanged layers' regions (#512).
     pieces: crate::regions::RegionCache,
@@ -141,6 +143,7 @@ impl Sketcher {
             knocked: Vec::new(),
             cut: Vec::new(),
             results: BTreeMap::new(),
+            places: crate::follow::Places::new(),
             pieces: crate::regions::RegionCache::default(),
         };
         if let Ok(sol) = solve(&mut s.solver, s.editor.document()) {
@@ -600,15 +603,17 @@ impl Sketcher {
     /// its place, in the edit's undo step.
     fn refresh_carrying(&mut self) {
         let before = std::mem::take(&mut self.regions);
+        let places = std::mem::take(&mut self.places);
         self.refresh();
         let doc = self.editor.document();
         if doc.booleans().is_empty() {
             return;
         }
-        let moves = crate::boolean::carry(doc, &self.regions, |k| {
+        let mut moves = crate::boolean::carry(doc, &self.regions, |k| {
             let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
             Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
         });
+        moves.extend(crate::follow::update(doc, &self.regions, &places));
         if !moves.is_empty() {
             self.editor.carry_into_last(moves);
             self.refresh();
@@ -633,8 +638,16 @@ impl Sketcher {
         self.results = doc
             .booleans()
             .iter()
-            .map(|(id, b)| (*id, b.evaluate(&self.regions, &self.cut)))
+            .map(|(id, b)| {
+                let result = if crate::follow::lost(doc, b) {
+                    Err(BooleanError::ShapeLost)
+                } else {
+                    b.evaluate(&self.regions, &self.cut)
+                };
+                (*id, result)
+            })
             .collect();
+        self.places = crate::follow::places(doc);
     }
 
     /// Every boolean recipe's result (§6.3), as of the last solve: the exact
