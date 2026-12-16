@@ -30,6 +30,8 @@ pub(crate) enum Ask {
     Edit(BrushId, Brush),
     /// Draw these this many mm wide (#625).
     Size(SizeTarget, f64),
+    /// Draw every line with this brush so wide, mm.
+    SizeAll(BrushId, f64),
     /// Draw the selected path with this: a setting changed for it alone.
     Line(BrushUse),
 }
@@ -1347,11 +1349,11 @@ pub(crate) fn row(
     if this_line && let Some(t) = &u.tweaks {
         t.apply(&mut brush.kind);
     }
-    // One Size at a time: with all lines, a nib's own is the one to change.
-    let nib_for_all = switch && !this_line && matches!(brush.kind, BrushKind::Calligraphic { .. });
+    // One Size box, in the same place in both modes; the switch decides
+    // which lines it sizes.
+    let all_lines = switch && !this_line;
     ui.horizontal(|ui| {
-        if nib_for_all {
-        } else if let Some(target) = size {
+        if let Some(target) = size {
             // One Size for every kind of brush (#625), in place of Width.
             let mut mm = target.size();
             ui.weak("Size");
@@ -1362,9 +1364,17 @@ pub(crate) fn row(
                 0.05,
                 target.range(),
                 " mm",
-                "How wide the brush draws, for this line only. Or drag the round handle beside the line",
+                if all_lines {
+                    "How wide the brush draws, for every line with this brush"
+                } else {
+                    "How wide the brush draws, for this line only. Or drag the round handle beside the line"
+                },
             ) {
-                ask = Some(Ask::Size(target.clone(), mm));
+                ask = Some(if all_lines {
+                    Ask::SizeAll(BrushId::new(u.brush), mm)
+                } else {
+                    Ask::Size(target.clone(), mm)
+                });
             }
         } else {
             let mut pc = u.scale * 100.0;
@@ -1426,7 +1436,7 @@ pub(crate) fn row(
         // The current style has the Size box above; a nib's own would be a
         // second one.
         let edited = match brush.kind {
-            BrushKind::Calligraphic { .. } => nib_fields(ui, &brush, size.is_none() || nib_for_all),
+            BrushKind::Calligraphic { .. } => nib_fields(ui, &brush, size.is_none()),
             _ => fields(ui, &brush, None),
         };
         if let Some(b) = edited {
@@ -1516,6 +1526,7 @@ impl AppState {
                 self.apply_reporting(&Command::EditBrush { id, brush });
             }
             Ask::Size(target, mm) => self.set_brush_size(&target, mm),
+            Ask::SizeAll(id, mm) => self.set_brush_size_for_all(id, mm),
             Ask::Line(u) => {
                 // The whole path, so it stays one stroke.
                 let path = self.brush_size_target().map(|t| t.ids);
@@ -1605,6 +1616,60 @@ mod tests {
         };
         assert_eq!(id, BrushId::new(7));
         assert_eq!(b.kind, nib_of(0.5, 8.0).kind);
+    }
+
+    /// #625 (owner, b10): two lines on one brush at different scales. With
+    /// "all lines with this brush", Size sizes both, in one undo step.
+    #[test]
+    fn size_for_all_lines_sizes_every_line_with_the_brush() {
+        use locus_doc::Geom;
+        let mut app = AppState::default();
+        let brush = locus_export::brushes::starters()
+            .into_iter()
+            .find(|b| b.name == "Dots")
+            .unwrap();
+        let natural = brush.kind.natural_size(None).unwrap();
+        app.apply_reporting(&Command::AddBrush {
+            brush,
+            apply: Vec::new(),
+        });
+        let id = *app.document().brushes().keys().next().unwrap();
+        let add = |app: &mut AppState, geom, brush: Option<BrushUse>| {
+            let mut style = locus_doc::Style::default();
+            style.line.brush = brush;
+            app.doc
+                .sketcher
+                .apply(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    geom,
+                    style,
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let line = |app: &mut AppState, y: f64, scale: f64| {
+            let p = |x| Geom::Point {
+                pos: locus_geom::Vec2::new(x, y),
+            };
+            let (start, end) = (add(app, p(0.0), None), add(app, p(400.0), None));
+            let mut u = BrushUse::new(id.get());
+            u.scale = scale;
+            add(app, Geom::Line { start, end }, Some(u))
+        };
+        let lines = [line(&mut app, 0.0, 50.0), line(&mut app, 200.0, 30.0)];
+        let scales = |app: &AppState| {
+            lines.map(|l| {
+                let e = app.document().entity(l).unwrap();
+                e.style.line.brush.as_ref().unwrap().scale
+            })
+        };
+        app.brush_ask(&lines[..1], Ask::SizeAll(id, 40.0));
+        for s in scales(&app) {
+            assert!((s * natural - 40.0).abs() < 1e-9, "{s}");
+        }
+        app.undo();
+        assert_eq!(scales(&app), [50.0, 30.0]);
     }
 
     /// #613: the kept-end handles stay on the artwork and never cross.

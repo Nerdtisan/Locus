@@ -94,6 +94,11 @@ impl AppState {
                 path: None,
             });
         }
+        self.size_target_of(&selected)
+    }
+
+    fn size_target_of(&self, selected: &[EntityId]) -> Option<SizeTarget> {
+        let doc = self.document();
         if selected.len() > MAX_IDS {
             return None;
         }
@@ -112,7 +117,7 @@ impl AppState {
         }
         let mut ids: Vec<EntityId> = Vec::new();
         let mut paths: Vec<Chain> = Vec::new();
-        for id in &selected {
+        for id in selected {
             if ids.contains(id) {
                 continue;
             }
@@ -189,6 +194,38 @@ impl AppState {
                 ..StylePatch::default()
             },
         });
+    }
+
+    /// Draw every line with brush `id` `mm` wide, whatever scale each had,
+    /// as one undo step.
+    pub(crate) fn set_brush_size_for_all(&mut self, id: BrushId, mm: f64) {
+        let mut done: Vec<EntityId> = Vec::new();
+        let mut commands = Vec::new();
+        for user in self.document().brush_users(id) {
+            if done.contains(&user) {
+                continue;
+            }
+            let Some(target) = self.size_target_of(&[user]) else {
+                continue;
+            };
+            done.extend(target.ids.iter().copied());
+            let next = target.at(mm);
+            if next != target.brush {
+                commands.push(Command::SetStyle {
+                    entities: target.ids,
+                    patch: StylePatch {
+                        brush: Some(Some(next)),
+                        ..StylePatch::default()
+                    },
+                });
+            }
+        }
+        if !commands.is_empty() {
+            self.apply_reporting(&Command::Compound {
+                label: "Brush size".to_owned(),
+                commands,
+            });
+        }
     }
 
     fn size_handle(&self, target: &SizeTarget, size: f64, rect: Rect) -> Option<Handle> {
