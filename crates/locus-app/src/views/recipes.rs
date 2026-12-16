@@ -14,7 +14,9 @@ use crate::state::{AppState, to_display, to_stored};
 use crate::theme::{DragStep, Edit};
 use crate::views::icons;
 use egui::{TextEdit, Ui};
-use locus_doc::{Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind, Spread};
+use locus_doc::{
+    Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind, Rotation, Spread,
+};
 use std::collections::BTreeMap;
 
 /// How many suppress checkboxes one pattern shows (the rest stay usable via
@@ -325,11 +327,30 @@ impl RecipesView {
     }
 }
 
+/// How a pattern on a path turns its copies, in its dialog and its row.
+pub(crate) fn rotation_box(ui: &mut Ui, value: &mut Rotation) {
+    let label = |r: Rotation| match r {
+        Rotation::Along => "Lie along path",
+        Rotation::FromStart => "Turn from start",
+        Rotation::Upright => "Upright",
+    };
+    egui::ComboBox::from_id_salt("path-pattern-rotation")
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for r in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
+                ui.selectable_value(value, r, label(r));
+            }
+        });
+}
+
 /// A pattern on a path's switches (#629), and the kind they change it to.
 fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
     let mut next = kind.clone();
     let RecipeKind::AlongPath {
-        spread, turn, flip, ..
+        spread,
+        rotation,
+        flip,
+        ..
     } = &mut next
     else {
         return None;
@@ -342,7 +363,10 @@ fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
             _ => {}
         }
     });
-    crate::theme::checkbox(ui, turn, "turn with path");
+    ui.horizontal(|ui| {
+        ui.label("rotation");
+        rotation_box(ui, rotation);
+    });
     crate::theme::checkbox(ui, flip, "flip direction");
     (next != *kind).then_some(next)
 }

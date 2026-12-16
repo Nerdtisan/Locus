@@ -3,7 +3,7 @@
 //! Patterns on a path (#629, SPEC §6.2.1).
 #![allow(clippy::unwrap_used)]
 
-use locus_doc::recipe::{RecipeKind, Spread};
+use locus_doc::recipe::{RecipeKind, Rotation, Spread};
 use locus_doc::{Command, DocError, Document, EntityId, Geom, RecipeId, Sketcher};
 use locus_geom::Vec2;
 
@@ -53,7 +53,7 @@ struct P {
     start: &'static str,
     end: &'static str,
     offset: &'static str,
-    turn: bool,
+    rotation: Rotation,
     flip: bool,
 }
 
@@ -63,7 +63,7 @@ fn count(n: &str) -> P {
         start: "0",
         end: "0",
         offset: "0",
-        turn: true,
+        rotation: Rotation::Along,
         flip: false,
     }
 }
@@ -82,7 +82,7 @@ fn kind(curves: &[EntityId], p: &P) -> RecipeKind {
         start: p.start.to_owned(),
         end: p.end.to_owned(),
         offset: p.offset.to_owned(),
-        turn: p.turn,
+        rotation: p.rotation,
         flip: p.flip,
         reverse: false,
     }
@@ -267,11 +267,12 @@ fn copies_turn_with_the_path_or_keep_upright() {
         false,
     );
     let src = line(&mut sk, v(-60.0, 80.0), v(-40.0, 80.0));
-    for turn in [true, false] {
+    for rotation in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
+        let turn = rotation != Rotation::Upright;
         let p = P {
             start: "50",
             end: "50",
-            turn,
+            rotation,
             ..count("2")
         };
         let id = pattern(&mut sk, &path, &[src], &p).unwrap();
@@ -286,6 +287,84 @@ fn copies_turn_with_the_path_or_keep_upright() {
         let upright = spans.iter().all(|d| d.y.abs() < 1e-6);
         let one_turned = spans.iter().filter(|d| d.x.abs() < 1e-6).count() == 1;
         assert!(if turn { one_turned } else { upright }, "{turn}: {spans:?}");
+        sk.undo().unwrap();
+    }
+}
+
+/// Each copy lies along the path at its own point, whatever the path's
+/// direction at its start, and Flip direction doesn't turn them over.
+#[test]
+fn a_turned_copy_lies_along_the_path_at_its_own_point() {
+    let mut sk = Sketcher::new(Document::new());
+    // Up, then along x.
+    let path = chain(
+        &mut sk,
+        &[v(0.0, 0.0), v(0.0, 100.0), v(100.0, 100.0)],
+        false,
+    );
+    let src = line(&mut sk, v(-260.0, 380.0), v(-240.0, 380.0));
+    for flip in [false, true] {
+        let p = P {
+            start: "50",
+            end: "50",
+            flip,
+            ..count("2")
+        };
+        let id = pattern(&mut sk, &path, &[src], &p).unwrap();
+        let doc = sk.document();
+        let lines: Vec<(Vec2, Vec2)> = doc
+            .recipe(id)
+            .unwrap()
+            .instances()
+            .filter_map(|e| doc.line(e).map(|l| ((l.a + l.b) * 0.5, l.b - l.a)))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for (mid, span) in lines {
+            let want = if mid.y > 99.0 {
+                v(20.0, 0.0)
+            } else {
+                v(0.0, 20.0)
+            };
+            assert!(span.distance(want) < 0.05, "{flip}: {mid:?} {span:?}");
+        }
+        sk.undo().unwrap();
+    }
+}
+
+/// On the same path, Turn from start keeps the first copy at the sources'
+/// own angle and turns the next from there; Upright turns neither.
+#[test]
+fn from_start_and_upright_measure_from_the_sources_angle() {
+    let mut sk = Sketcher::new(Document::new());
+    let path = chain(
+        &mut sk,
+        &[v(0.0, 0.0), v(0.0, 100.0), v(100.0, 100.0)],
+        false,
+    );
+    let src = line(&mut sk, v(-260.0, 380.0), v(-240.0, 380.0));
+    for (rotation, top) in [
+        (Rotation::FromStart, v(0.0, -20.0)),
+        (Rotation::Upright, v(20.0, 0.0)),
+    ] {
+        let p = P {
+            start: "50",
+            end: "50",
+            rotation,
+            ..count("2")
+        };
+        let id = pattern(&mut sk, &path, &[src], &p).unwrap();
+        let doc = sk.document();
+        let lines: Vec<(Vec2, Vec2)> = doc
+            .recipe(id)
+            .unwrap()
+            .instances()
+            .filter_map(|e| doc.line(e).map(|l| ((l.a + l.b) * 0.5, l.b - l.a)))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        for (mid, span) in lines {
+            let want = if mid.y > 99.0 { top } else { v(20.0, 0.0) };
+            assert!(span.distance(want) < 0.05, "{rotation:?}: {mid:?} {span:?}");
+        }
         sk.undo().unwrap();
     }
 }
@@ -384,6 +463,22 @@ fn save_load_save_is_byte_identical() {
     let text = locus_doc::file::save(sk.document()).unwrap();
     let again = locus_doc::file::save(&locus_doc::file::load(&text).unwrap()).unwrap();
     assert_eq!(text, again);
+}
+
+#[test]
+fn every_rotation_round_trips() {
+    for rotation in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
+        let (mut sk, path, src) = setup();
+        let p = P {
+            rotation,
+            ..count("3")
+        };
+        pattern(&mut sk, &[path], &[src], &p).unwrap();
+        let text = locus_doc::file::save(sk.document()).unwrap();
+        let doc = locus_doc::file::load(&text).unwrap();
+        assert_eq!(&doc, sk.document());
+        assert_eq!(locus_doc::file::save(&doc).unwrap(), text);
+    }
 }
 
 #[test]

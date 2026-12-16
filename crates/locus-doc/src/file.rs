@@ -5224,7 +5224,7 @@ mod tests {
                 start: "20".to_owned(),
                 end: "20".to_owned(),
                 offset: "5".to_owned(),
-                turn: true,
+                rotation: crate::recipe::Rotation::Along,
                 flip: false,
                 reverse: false,
             },

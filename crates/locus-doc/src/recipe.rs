@@ -53,6 +53,20 @@ pub struct LinearDir {
     pub symmetric: bool,
 }
 
+/// How the copies of a pattern on a path are turned (#629).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Rotation {
+    /// The sources' x axis follows the path's direction at the copy's own
+    /// point. Flip direction doesn't turn copies over.
+    #[default]
+    Along,
+    /// Turned by how far the path has turned since its start, so a copy at
+    /// the start has the sources' own angle.
+    FromStart,
+    /// Not turned.
+    Upright,
+}
+
 /// How the copies of a pattern on a path are spread along it (#629). Both
 /// are expressions over the document parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,8 +132,9 @@ pub enum RecipeKind {
         start: String,
         end: String,
         offset: String,
-        /// Turn the copies with the path, or keep their orientation.
-        turn: bool,
+        /// How the copies are turned.
+        #[serde(default)]
+        rotation: Rotation,
         /// The user's Flip direction: travel the path the other way.
         flip: bool,
         /// The path was drawn right to left when the pattern was made, so
@@ -271,7 +286,7 @@ impl RecipeKind {
                 start,
                 end,
                 offset,
-                turn,
+                rotation,
                 flip,
                 reverse,
             } => Self::AlongPath {
@@ -283,7 +298,7 @@ impl RecipeKind {
                 start: f(start),
                 end: f(end),
                 offset: f(offset),
-                turn: *turn,
+                rotation: *rotation,
                 flip: *flip,
                 reverse: *reverse,
             },
@@ -620,7 +635,7 @@ pub(crate) fn slots(
             start,
             end,
             offset,
-            turn,
+            rotation,
             flip,
             reverse,
         } => crate::path_pattern::slots(
@@ -631,8 +646,9 @@ pub(crate) fn slots(
                 start,
                 end,
                 offset,
-                turn: *turn,
+                rotation: *rotation,
                 flip: flip != reverse,
+                user_flip: *flip,
             },
             sources,
         ),

@@ -3,15 +3,14 @@
 //! Where the copies of a pattern on a path go (#629, SPEC §6.2.1).
 //!
 //! The sources stay where they are. Each copy puts the centre of the sources'
-//! bounding box on the path (or `offset` to one side of it), and with `turn`
-//! is turned by how far the path has turned since its start, so a copy at the
-//! start has the sources' own angle.
+//! bounding box on the path (or `offset` to one side of it), turned as
+//! [`Rotation`] says.
 
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::error::DocError;
 use crate::ids::EntityId;
-use crate::recipe::{self, MAX_INSTANCES, Spread, Xf};
+use crate::recipe::{self, MAX_INSTANCES, Rotation, Spread, Xf};
 use locus_geom::Vec2;
 
 /// Shorter than this, in mm or radians, is "the same place".
@@ -24,8 +23,12 @@ pub(crate) struct Along<'a> {
     pub start: &'a str,
     pub end: &'a str,
     pub offset: &'a str,
-    pub turn: bool,
+    pub rotation: Rotation,
+    /// Travel against the path's own direction.
     pub flip: bool,
+    /// The user's Flip direction, part of `flip`. It changes which end the
+    /// copies start from, not which way up they are.
+    pub user_flip: bool,
 }
 
 fn invalid(message: &str) -> DocError {
@@ -125,10 +128,13 @@ pub(crate) fn slots(
             s.min(length)
         };
         let (p, dir) = path.at(s);
-        let angle = if a.turn {
-            from.cross(dir).atan2(from.dot(dir))
-        } else {
-            0.0
+        let angle = match a.rotation {
+            Rotation::Along => {
+                let up = if a.user_flip { -dir } else { dir };
+                up.y.atan2(up.x)
+            }
+            Rotation::FromStart => from.cross(dir).atan2(from.dot(dir)),
+            Rotation::Upright => 0.0,
         };
         let t = p + dir.perp() * offset - anchor;
         // The sources already are this copy.

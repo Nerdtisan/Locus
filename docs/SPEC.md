@@ -245,7 +245,7 @@ All are **associative**: stored as a recipe (source entity IDs + parameters), re
 - Instances spaced along a curve/profile by count or pitch, with orientation tangent-to-path or fixed. Useful for perforations, stitching holes, decorative borders.
 - Path: a line, arc, circle, Bézier or a connected chain of them, open or closed; not one of the sources or their copies. Distance is measured along the path as text on a path measures it.
 - **Count** spreads that many from start to end (all round a closed path with no End); **Spacing** places one every N mm. **Start** and **End** are mm in from the ends (on a closed path Start moves the first copy round), **Offset** is mm to the left of travel, **Flip direction** travels the other way. All accept expressions. New patterns run left to right however the path was drawn.
-- The sources stay where they are. A copy has the centre of the sources' bounding box on the path and, with **Turn with path**, is turned by the path's direction there; a slot that lands on the sources gets no copy. Suppress, Include and the instance limit as for the other patterns.
+- The sources stay where they are. A copy has the centre of the sources' bounding box on the path and, is turned as **Rotation** says: **Lie along path** (the default; the sources' x axis follows the path's direction at the copy's own point, and Flip direction doesn't turn copies over), **Turn from start** (by how far the path has turned since its start) or **Upright** (not at all); a slot that lands on the sources gets no copy. Suppress, Include and the instance limit as for the other patterns.
 - Later: random order, size and rotation, spacing as a percentage, an attachment point and drag handles (#755).
 
 **Constraint behaviour**

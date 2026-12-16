@@ -76,7 +76,7 @@ pub use operation::{
     Overlap,
 };
 pub use recipe::{
-    Axis, LinearDir, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind, Spread,
+    Axis, LinearDir, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind, Rotation, Spread,
 };
 pub use solve::{ConstraintGroup, DragFrame, LockReport, Sketcher, SolveState, Status};
 pub use style::{DEFAULT_WIDTH, Fill, PlotFill, Stroke, StrokeStyles, Style, StylePatch};

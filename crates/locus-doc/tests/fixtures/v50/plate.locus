@@ -2772,7 +2772,7 @@
         start: "20",
         end: "20",
         offset: "5",
-        turn: true,
+        rotation: Along,
         flip: false,
       ),
       sources: [

@@ -15,7 +15,7 @@ use crate::state::{AppState, to_stored};
 use crate::theme::DragStep;
 use egui::{PointerButton, Rect};
 use locus_doc::path_text;
-use locus_doc::{Command, EntityId, Geom, RecipeKind, Spread};
+use locus_doc::{Command, EntityId, Geom, RecipeKind, Rotation, Spread};
 
 /// The tool's values. They stay for the next pattern; the path does not.
 #[derive(Clone, Debug)]
@@ -33,7 +33,7 @@ pub struct PathPatternDraft {
     pub start: String,
     pub end: String,
     pub offset: String,
-    pub turn: bool,
+    pub rotation: Rotation,
     /// Against the way the copies would run by default (left to right).
     pub flip: bool,
     pub include_fill: bool,
@@ -53,7 +53,7 @@ impl Default for PathPatternDraft {
             start: "0".to_owned(),
             end: "0".to_owned(),
             offset: "0".to_owned(),
-            turn: true,
+            rotation: Rotation::default(),
             flip: false,
             include_fill: true,
             include_style: true,
@@ -93,7 +93,7 @@ impl AppState {
             start: to_stored(&d.start, units),
             end: to_stored(&d.end, units),
             offset: to_stored(&d.offset, units),
-            turn: d.turn,
+            rotation: d.rotation,
             flip: d.flip,
             reverse: path_text::runs_leftwards(doc, &d.curves),
         };
@@ -325,8 +325,8 @@ impl AppState {
                     field(ui, &mut d.offset, DragStep::length(units, -1e6));
                     ui.weak(unit);
                 });
-                row(ui, "", |ui| {
-                    crate::theme::checkbox(ui, &mut d.turn, "Turn with path");
+                row(ui, "Rotation", |ui| {
+                    crate::views::recipes::rotation_box(ui, &mut d.rotation);
                 });
                 row(ui, "", |ui| {
                     crate::theme::checkbox(ui, &mut d.flip, "Flip direction");
@@ -474,6 +474,23 @@ mod tests {
             };
             assert!(*reverse, "the line was drawn right to left");
             assert_eq!(*flip, ticked);
+        }
+    }
+
+    #[test]
+    fn new_patterns_lie_along_the_path_and_the_choice_is_stored() {
+        assert_eq!(PathPatternDraft::default().rotation, Rotation::Along);
+        for choice in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
+            let (mut c, line) = ready();
+            c.pick_pattern_path(line, false);
+            c.tools.path_pattern.rotation = choice;
+            assert!(c.path_pattern_ok(Units::Mm));
+            let doc = c.doc.sketcher.document();
+            let (_, r) = doc.recipes().iter().next().expect("a recipe");
+            let RecipeKind::AlongPath { rotation, .. } = &r.kind else {
+                panic!("a pattern on a path");
+            };
+            assert_eq!(*rotation, choice);
         }
     }
 
