@@ -125,6 +125,13 @@ fn violation_opt(sk: &Sketch, k: &Constraint) -> Option<f64> {
             pt(sk, p)?.distance((a + b) * 0.5)
         }
         Fix { p, at } => pt(sk, p)?.distance(at),
+        ScaledOffset {
+            p,
+            from,
+            a,
+            b,
+            factor,
+        } => (pt(sk, p)? - pt(sk, from)?).distance((pt(sk, b)? - pt(sk, a)?) * factor),
         Aligned { a, p, b } | RightAngle { a, p, b } => {
             let pp = pt(sk, p)?;
             let (u, v) = (pt(sk, a)? - pp, pt(sk, b)? - pp);

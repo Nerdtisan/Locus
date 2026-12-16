@@ -191,7 +191,11 @@ mod harness {
         // Every constraint here removes as many DOF as it has scalar equations.
         fn rows(k: &locus_solver::Constraint) -> usize {
             match k.kind {
-                Coincident(..) | Concentric(..) | Midpoint { .. } | Fix { .. } => 2,
+                Coincident(..)
+                | Concentric(..)
+                | Midpoint { .. }
+                | ScaledOffset { .. }
+                | Fix { .. } => 2,
                 Symmetric { .. } | Collinear(..) => 2,
                 _ => 1,
             }

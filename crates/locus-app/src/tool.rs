@@ -195,6 +195,11 @@ pub trait Tool {
         None
     }
     fn set_star_options(&mut self, _options: crate::star::Options) {}
+    /// The Ovoid tools' options, for a drawing tool (#648).
+    fn ovoid(&self) -> Option<crate::oval::Options> {
+        None
+    }
+    fn set_ovoid_options(&mut self, _options: crate::oval::Options) {}
 }
 
 /// The id of the built-in action that runs `op`.
@@ -370,6 +375,14 @@ impl Tool for DrawTool {
 
     fn set_star_options(&mut self, options: crate::star::Options) {
         self.draft.set_star(options);
+    }
+
+    fn ovoid(&self) -> Option<crate::oval::Options> {
+        Some(self.draft.ovoid())
+    }
+
+    fn set_ovoid_options(&mut self, options: crate::oval::Options) {
+        self.draft.set_ovoid(options);
     }
 }
 
@@ -634,6 +647,7 @@ pub struct ToolHost {
     polygon: (usize, bool),
     /// The Star tool's options, kept the same way.
     star: crate::star::Options,
+    ovoid: crate::oval::Options,
 }
 
 impl Default for ToolHost {
@@ -644,6 +658,7 @@ impl Default for ToolHost {
             active: Box::new(select),
             polygon,
             star: crate::star::Options::default(),
+            ovoid: crate::oval::Options::default(),
         }
     }
 }
@@ -684,6 +699,9 @@ impl ToolHost {
         if let Some(s) = self.active.star() {
             self.star = s;
         }
+        if let Some(o) = self.active.ovoid() {
+            self.ovoid = o;
+        }
         self.active = tool;
     }
 
@@ -711,9 +729,13 @@ impl ToolHost {
         if let Some(s) = self.active.star() {
             self.star = s;
         }
+        if let Some(o) = self.active.ovoid() {
+            self.ovoid = o;
+        }
         let mut t = DrawTool::new(kind, layer);
         t.set_polygon(self.polygon.0, self.polygon.1);
         t.set_star_options(self.star);
+        t.set_ovoid_options(self.ovoid);
         self.active = Box::new(t);
     }
 }
