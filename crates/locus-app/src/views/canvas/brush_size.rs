@@ -105,7 +105,11 @@ impl AppState {
         {
             return None;
         }
-        let kind = &doc.brush(BrushId::new(brush.brush))?.kind;
+        // As this line draws it: its own settings can change the size.
+        let mut kind = doc.brush(BrushId::new(brush.brush))?.kind.clone();
+        if let Some(t) = &brush.tweaks {
+            t.apply(&mut kind);
+        }
         let mut ids: Vec<EntityId> = Vec::new();
         let mut paths: Vec<Chain> = Vec::new();
         for id in &selected {

@@ -13,10 +13,10 @@ use locus_doc::{
     PatternFit, Span, StylePatch, Variation,
 };
 use locus_stroke::{
-    ColourJitter, JitterEach, ListColour, ListOrder, MAX_BRUSH_SCALE, MAX_COLOURS_LIMIT,
-    MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT, MAX_NIB_SIZE, MAX_PATTERN_SPACING,
-    MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE, MIN_SCATTER_SIZE,
-    MIN_SCATTER_SPACING,
+    BrushTweaks, ColourJitter, JitterEach, ListColour, ListOrder, MAX_BRUSH_SCALE,
+    MAX_COLOURS_LIMIT, MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT, MAX_NIB_SIZE,
+    MAX_PATTERN_SPACING, MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE,
+    MIN_SCATTER_SIZE, MIN_SCATTER_SPACING,
 };
 
 /// What the Brush row asks for.
@@ -30,6 +30,8 @@ pub(crate) enum Ask {
     Edit(BrushId, Brush),
     /// Draw these this many mm wide (#625).
     Size(SizeTarget, f64),
+    /// Draw the selected path with this: a setting changed for it alone.
+    Line(BrushUse),
 }
 
 /// A new nib's size for strokes `width` mm wide: twice that, so the thick
@@ -136,7 +138,7 @@ pub(crate) type FromSelection<'a> = &'a dyn Fn() -> Result<Artwork, String>;
 /// `make` (the Style section) a pattern's tiles are shown but not set.
 pub(crate) fn fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -> Option<Brush> {
     match brush.kind {
-        BrushKind::Calligraphic { .. } => nib_fields(ui, brush),
+        BrushKind::Calligraphic { .. } => nib_fields(ui, brush, true),
         BrushKind::Art { .. } => art_fields(ui, brush),
         BrushKind::Pattern { .. } => pattern_fields(ui, brush, make),
         BrushKind::Scatter { .. } => scatter_fields(ui, brush, make),
@@ -245,7 +247,7 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
                 0.3,
                 " %",
             );
-            changed |= span_row(ui, "Size", "Of the artwork's own size", size, pc);
+            changed |= span_row(ui, "Copy size", "Of the artwork's own size", size, pc);
             let widen = spacing.min * 0.5;
             let mm = (MIN_SCATTER_SPACING..=MAX_SCATTER_OFFSET, 1.0, widen, " mm");
             let tip = "From one copy to the next along the path, before the brush's scale";
@@ -1195,7 +1197,9 @@ fn meshed(brush: &Brush, segs: Vec<locus_region::Seg>, len: f64, base: [u8; 3]) 
 }
 
 /// The fields of a calligraphic brush.
-fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
+/// `with_size`: show the nib's own Size. A single line's size is the Size
+/// box above the fields.
+fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
     let BrushKind::Calligraphic {
         angle,
         roundness,
@@ -1219,10 +1223,13 @@ fn nib_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
             let tip = "0 % is a flat nib, 100 % a round one";
             changed |= typed(ui, "round", &mut pc, 0.5, 0.0..=100.0, " %", tip);
             ui.end_row();
-            ui.weak("Size");
-            let size = MIN_NIB_SIZE..=MAX_NIB_SIZE;
-            changed |= typed(ui, "size", &mut mm, 0.05, size, " mm", "The nib's width");
-            ui.end_row();
+            if with_size {
+                ui.weak("Size");
+                let size = MIN_NIB_SIZE..=MAX_NIB_SIZE;
+                let tip = "The nib's width, for every line drawn with it";
+                changed |= typed(ui, "size", &mut mm, 0.05, size, " mm", tip);
+                ui.end_row();
+            }
             ui.weak("Variation");
             ui.horizontal(|ui| {
                 let mut on = matches!(var, Variation::Random { .. });
@@ -1282,6 +1289,9 @@ pub(crate) fn row(
     doc: &Document,
     shared: &Shared,
     size: Option<&SizeTarget>,
+    // The Edit switch, when objects are selected; `None` for the current
+    // style, which edits the brush.
+    edit_all: Option<&mut bool>,
 ) -> Option<Ask> {
     let mut ask = None;
     let current = shared.brush.clone().flatten();
@@ -1316,11 +1326,32 @@ pub(crate) fn row(
     let Some(u) = current else {
         return ask;
     };
-    let Some(brush) = doc.brush(BrushId::new(u.brush)) else {
+    let Some(def) = doc.brush(BrushId::new(u.brush)) else {
         return ask;
     };
+    // #625: edits go to this line, or to every line with the brush.
+    let mut this_line = false;
+    let switch = edit_all.is_some();
+    if let Some(all) = edit_all {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Edit:");
+            let options = [(false, "this line"), (true, "all lines with this brush")];
+            if let Some(v) = crate::theme::segmented(ui, *all, &options) {
+                *all = v;
+            }
+        });
+        this_line = !*all;
+    }
+    // As this line draws it, while it is what is being edited.
+    let mut brush = def.clone();
+    if this_line && let Some(t) = &u.tweaks {
+        t.apply(&mut brush.kind);
+    }
+    // One Size at a time: with all lines, a nib's own is the one to change.
+    let nib_for_all = switch && !this_line && matches!(brush.kind, BrushKind::Calligraphic { .. });
     ui.horizontal(|ui| {
-        if let Some(target) = size {
+        if nib_for_all {
+        } else if let Some(target) = size {
             // One Size for every kind of brush (#625), in place of Width.
             let mut mm = target.size();
             ui.weak("Size");
@@ -1380,14 +1411,77 @@ pub(crate) fn row(
             }
         });
     }
-    if let Some(b) = fields(ui, brush, None) {
+    if this_line {
+        let edited = match brush.kind {
+            BrushKind::Calligraphic { .. } => nib_fields(ui, &brush, false),
+            _ => fields(ui, &brush, None),
+        };
+        if let Some(b) = edited {
+            ask = Some(line_edit(&u, def, &b));
+        }
+        if let Some(reset) = reset_rows(ui, &u) {
+            ask = Some(reset);
+        }
+    } else if let Some(b) = fields(ui, &brush, None) {
         ask = Some(Ask::Edit(BrushId::new(u.brush), b));
     }
     let n = doc.brush_users(BrushId::new(u.brush)).len();
-    if n > 1 {
+    if n > 1 && !this_line {
         ui.weak(format!(
             "Editing the brush changes all {n} objects drawn with it."
         ));
+    }
+    ask
+}
+
+/// `u` with these settings of its own, or none.
+fn with_tweaks(u: &BrushUse, t: BrushTweaks) -> BrushUse {
+    BrushUse {
+        tweaks: (t != BrushTweaks::default()).then(|| Box::new(t)),
+        ..u.clone()
+    }
+}
+
+/// What an edit of a line's brush settings asks for. `edited` is the brush
+/// as the line draws it, changed. What a line can't have for itself (the
+/// artwork) goes to the brush.
+fn line_edit(u: &BrushUse, def: &Brush, edited: &Brush) -> Ask {
+    let mut was = def.kind.clone();
+    if let Some(t) = &u.tweaks {
+        t.apply(&mut was);
+    }
+    let (changed, _) = BrushTweaks::between(&was, &edited.kind);
+    if changed == BrushTweaks::default() {
+        let (_, shared) = BrushTweaks::between(&def.kind, &edited.kind);
+        return Ask::Edit(
+            BrushId::new(u.brush),
+            Brush {
+                kind: shared,
+                ..edited.clone()
+            },
+        );
+    }
+    let (own, _) = BrushTweaks::between(&def.kind, &edited.kind);
+    Ask::Line(with_tweaks(u, own))
+}
+
+/// The settings this line has for itself, each with a Reset.
+fn reset_rows(ui: &mut Ui, u: &BrushUse) -> Option<Ask> {
+    let t = u.tweaks.as_deref()?;
+    let mut ask = None;
+    for setting in t.settings() {
+        ui.horizontal(|ui| {
+            ui.weak(format!("{}: changed for this line", setting.name()));
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Use the brush's own setting again")
+                .clicked()
+            {
+                let mut next = t.clone();
+                next.reset(setting);
+                ask = Some(Ask::Line(with_tweaks(u, next)));
+            }
+        });
     }
     ask
 }
@@ -1414,6 +1508,18 @@ impl AppState {
                 self.apply_reporting(&Command::EditBrush { id, brush });
             }
             Ask::Size(target, mm) => self.set_brush_size(&target, mm),
+            Ask::Line(u) => {
+                // The whole path, so it stays one stroke.
+                let path = self.brush_size_target().map(|t| t.ids);
+                let entities = path.filter(|p| !p.is_empty());
+                self.apply_reporting(&Command::SetStyle {
+                    entities: entities.unwrap_or_else(|| ids.to_vec()),
+                    patch: StylePatch {
+                        brush: Some(Some(u)),
+                        ..StylePatch::default()
+                    },
+                });
+            }
         }
     }
 
@@ -1446,6 +1552,52 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    fn nib_of(angle: f64, size: f64) -> Brush {
+        Brush {
+            name: "Nib".to_owned(),
+            uid: 0,
+            kind: BrushKind::Calligraphic {
+                angle,
+                roundness: 0.2,
+                size,
+                variation: Variation::Fixed,
+            },
+        }
+    }
+
+    /// #625: with "this line", a changed setting stays on the line and the
+    /// brush is untouched; changing it back drops it.
+    #[test]
+    fn editing_this_line_leaves_the_brush_alone() {
+        let def = nib_of(0.5, 3.0);
+        let u = BrushUse::new(7);
+        let Ask::Line(own) = line_edit(&u, &def, &nib_of(1.0, 3.0)) else {
+            panic!("a line edit");
+        };
+        assert_eq!(own.tweaks.as_ref().unwrap().angle, Some(1.0));
+        let Ask::Line(back) = line_edit(&own, &def, &nib_of(0.5, 3.0)) else {
+            panic!("a line edit");
+        };
+        assert!(back.tweaks.is_none());
+    }
+
+    /// What a line can't have for itself still edits the brush, without
+    /// taking the line's own settings with it.
+    #[test]
+    fn a_shared_setting_edits_the_brush_without_the_lines_own() {
+        let def = nib_of(0.5, 3.0);
+        let mut u = BrushUse::new(7);
+        u.tweaks = Some(Box::new(BrushTweaks {
+            angle: Some(1.0),
+            ..BrushTweaks::default()
+        }));
+        let Ask::Edit(id, b) = line_edit(&u, &def, &nib_of(1.0, 8.0)) else {
+            panic!("a brush edit");
+        };
+        assert_eq!(id, BrushId::new(7));
+        assert_eq!(b.kind, nib_of(0.5, 8.0).kind);
+    }
 
     /// #613: the kept-end handles stay on the artwork and never cross.
     #[test]
