@@ -34,6 +34,7 @@ pub mod modify;
 pub mod offset;
 pub mod operation;
 pub mod params;
+mod path_pattern;
 pub mod path_text;
 pub mod pattern;
 pub mod recipe;
