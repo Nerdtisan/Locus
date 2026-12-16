@@ -958,11 +958,10 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = opacity.unwrap_or(1.0) * 100.0;
-                if ui
+                let r = ui
                     .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .on_hover_text("The fill's opacity")
-                    .changed()
-                {
+                    .on_hover_text("The fill's opacity");
+                if crate::theme::named(r, "Fill opacity").changed() {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }
                 if opacity.is_none() {
@@ -1767,9 +1766,8 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = s.opacity.unwrap_or(1.0) * 100.0;
-                if ui
-                    .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .changed()
+                let r = ui.add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"));
+                if crate::theme::named(r, "Opacity").changed()
                 {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }

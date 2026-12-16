@@ -810,6 +810,7 @@ impl AppState {
         let manage = row(ui, "Machine", |ui| {
             crate::views::machine_profile::picker_button(
                 ui,
+                "Machine",
                 self,
                 settings,
                 egui::RichText::new(text),

@@ -415,15 +415,15 @@ pub fn controls(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Height");
-            out.style |= ui
+            let r = ui
                 .add(
                     egui::DragValue::new(&mut s.size)
                         .range(0.1..=10_000.0)
                         .speed(0.1)
                         .length(crate::theme::units(ui)),
                 )
-                .on_hover_text("Font size (the em height)")
-                .changed();
+                .on_hover_text("Font size (the em height)");
+            out.style |= crate::theme::named(r, "Height").changed();
             ui.end_row();
             ui.label("Alignment");
             let aligns = [
@@ -437,17 +437,16 @@ pub fn controls(
             }
             ui.end_row();
             ui.label("Line spacing");
-            out.style |= ui
-                .add(
-                    egui::DragValue::new(&mut s.line_spacing)
-                        .range(0.2..=10.0)
-                        .speed(0.01)
-                        .prefix("× "),
-                )
-                .changed();
+            let r = ui.add(
+                egui::DragValue::new(&mut s.line_spacing)
+                    .range(0.2..=10.0)
+                    .speed(0.01)
+                    .prefix("× "),
+            );
+            out.style |= crate::theme::named(r, "Line spacing").changed();
             ui.end_row();
             ui.label("Letter spacing");
-            out.style |= ui
+            let r = ui
                 .add(
                     // A draggable box like Height and Line spacing (#491):
                     // no slider, no 10 mm cap; bounded as the document
@@ -457,8 +456,8 @@ pub fn controls(
                         .speed(0.05)
                         .length(crate::theme::units(ui)),
                 )
-                .on_hover_text("Space added between letters (tracking): drag, or click to type; negative tightens")
-                .changed();
+                .on_hover_text("Space added between letters (tracking): drag, or click to type; negative tightens");
+            out.style |= crate::theme::named(r, "Letter spacing").changed();
             ui.end_row();
         });
     out.style |= regions_row(ui, s, cat);

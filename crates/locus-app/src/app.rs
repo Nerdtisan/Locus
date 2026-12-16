@@ -730,8 +730,7 @@ impl App {
                 |p| format!("{}
 Click to choose another machine", crate::views::machine_profile::summary(p)),
             );
-            let manage = crate::views::machine_profile::picker_button(
-                ui,
+            let manage = crate::views::machine_profile::picker_button(ui, "Machine profile",
                 &mut self.state,
                 &self.settings,
                 egui::RichText::new(picker_text).color(weak),
@@ -2200,8 +2199,23 @@ mod clicks {
         }
     }
 
+    /// A name that says nothing about which control it is: a number field
+    /// called by its unit, or a dropdown called by what is picked in it.
+    fn says_nothing(node: &egui::accesskit::Node, name: &str) -> bool {
+        use egui::accesskit::Role as R;
+        match node.role() {
+            R::SpinButton | R::Slider => name
+                .split(|c: char| !c.is_alphabetic())
+                .all(|w| matches!(w, "" | "mm" | "in" | "px" | "pt" | "deg" | "s" | "ms")),
+            R::ComboBox => node.value() == Some(name),
+            // A dropdown egui draws as a menu button.
+            R::Button => name.trim_end_matches(|c: char| !c.is_alphanumeric()) == "None",
+            _ => false,
+        }
+    }
+
     /// Every control in the window, as a screen reader gets it: its name,
-    /// or `None`. Splitters are left out: egui and egui_dock draw them and
+    /// or `None` if it has none that says which it is. Splitters are left out: egui and egui_dock draw them and
     /// give no way to name them.
     fn control_names(rig: &mut Rig) -> Vec<(String, Option<String>)> {
         use egui::accesskit::{Action, Role as R};
@@ -2229,9 +2243,11 @@ mod clicks {
                 _ => false,
             })
             .map(|(_, n)| {
-                let name = n.label().filter(|l| !l.trim().is_empty());
+                let name = n
+                    .label()
+                    .filter(|l| !l.trim().is_empty() && !says_nothing(n, l));
                 (
-                    format!("{:?} at {:?}", n.role(), n.bounds()),
+                    format!("{:?} {:?} at {:?}", n.role(), n.label(), n.bounds()),
                     name.map(str::to_owned),
                 )
             })
@@ -2276,12 +2292,31 @@ mod clicks {
         let c = control_names(&mut rig);
         assert_named("a line selected", &c, 0);
         assert_distinct("a line selected", &c);
-        for name in ["Undo", "Redo", "Save", "Line", "Drawing", "Stroke colour"] {
+        for name in [
+            "Undo",
+            "Redo",
+            "Save",
+            "Line",
+            "Drawing",
+            "Stroke colour",
+            "Opacity",
+        ] {
             assert!(
                 c.iter().any(|(_, n)| n.as_deref() == Some(name)),
                 "no control named {name}"
             );
         }
+    }
+
+    /// With nothing selected the Inspector shows the document's own rows.
+    #[test]
+    fn the_documents_machine_dropdown_is_named_for_what_it_sets() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.selection.items.clear();
+        let c = control_names(&mut rig);
+        assert_named("nothing selected", &c, 0);
+        assert_distinct("nothing selected", &c);
+        assert!(c.iter().any(|(_, n)| n.as_deref() == Some("Machine")));
     }
 
     #[test]
