@@ -5193,7 +5193,7 @@ mod tests {
     pub(crate) fn sample_v50() -> Document {
         // `sample_v49()` with two copies of a square along a line (#629).
         let mut sk = crate::Sketcher::new(sample_v49());
-        let mut add = |sk: &mut crate::Sketcher, geom: Geom| {
+        let add = |sk: &mut crate::Sketcher, geom: Geom| {
             sk.apply(&Command::AddEntity {
                 layer: Document::default_layer(),
                 construction: false,

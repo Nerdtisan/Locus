@@ -42,10 +42,11 @@ pub(crate) fn slots(
     if a.flip {
         pts.reverse();
     }
-    if closed && let Some(first) = pts.first().copied() {
-        if pts.last().is_some_and(|last| last.distance(first) > SAME) {
-            pts.push(first);
-        }
+    if closed
+        && let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied())
+        && last.distance(first) > SAME
+    {
+        pts.push(first);
     }
     let path = Polyline::new(pts);
     let length = path.length();

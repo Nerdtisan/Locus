@@ -732,6 +732,7 @@ mod tests {
                 "sketch.text_path",
                 "sketch.mirror",
                 "sketch.pattern_circ",
+                "sketch.pattern_path",
                 "sketch.pattern_rect",
                 "modify.offset",
             ]
