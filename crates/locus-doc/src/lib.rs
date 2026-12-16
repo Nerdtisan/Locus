@@ -34,6 +34,7 @@ pub mod modify;
 pub mod offset;
 pub mod operation;
 pub mod params;
+mod path_pattern;
 pub mod path_text;
 pub mod pattern;
 pub mod recipe;
@@ -74,7 +75,9 @@ pub use operation::{
     Compensation, CutParams, DragKnifeParams, EngraveMode, EngraveParams, Operation, OperationKind,
     Overlap,
 };
-pub use recipe::{Axis, LinearDir, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind};
+pub use recipe::{
+    Axis, LinearDir, MAX_INSTANCE_ENTITIES, MAX_INSTANCES, Recipe, RecipeKind, Rotation, Spread,
+};
 pub use solve::{ConstraintGroup, DragFrame, LockReport, Sketcher, SolveState, Status};
 pub use style::{DEFAULT_WIDTH, Fill, PlotFill, Stroke, StrokeStyles, Style, StylePatch};
 pub use text::TextData;

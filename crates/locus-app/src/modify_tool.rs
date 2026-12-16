@@ -25,6 +25,8 @@ pub enum Modify {
     /// Rectangular (false) or circular (true) pattern of the selection
     /// (#221, design §6.8): one dialog with two tabs and canvas handles.
     Pattern(bool),
+    /// Copies of the selection along a picked path (#629).
+    PatternOnPath,
     /// Mirror the selection about a picked line (#215, design §6.9).
     Mirror,
     /// Scale a reference from two picked points and a typed distance (#391).
@@ -38,7 +40,7 @@ pub enum Modify {
 
 impl Modify {
     #[cfg(test)]
-    pub const ALL: [Modify; 15] = [
+    pub const ALL: [Modify; 16] = [
         Modify::Trim,
         Modify::Extend,
         Modify::Break,
@@ -50,6 +52,7 @@ impl Modify {
         Modify::Transform(TransformMode::Scale),
         Modify::Pattern(false),
         Modify::Pattern(true),
+        Modify::PatternOnPath,
         Modify::Mirror,
         Modify::Calibrate,
         Modify::TextOnPath,
@@ -67,6 +70,7 @@ impl Modify {
             Modify::Offset => "Offset",
             Modify::Pattern(false) => "Rectangular Pattern",
             Modify::Pattern(true) => "Circular Pattern",
+            Modify::PatternOnPath => "Pattern on Path",
             Modify::Mirror => "Mirror",
             Modify::Calibrate => "Calibrate",
             Modify::TextOnPath => "Text on path",
@@ -135,6 +139,9 @@ impl Modify {
             (Modify::Pattern(true), _) => {
                 "Circular Pattern: select objects, pick a centre point, then drag the knob for the angle and the ring on the second copy for the count (or − / +); Enter applies"
             }
+            (Modify::PatternOnPath, _) => {
+                "Pattern on Path: select objects, click the path (Alt: just that curve), set the spread; Enter applies"
+            }
             (Modify::Transform(TransformMode::Move), _) => {
                 "Move: select geometry, then drag an arrow or the centre, or type a distance; Enter applies"
             }
@@ -158,6 +165,7 @@ impl Modify {
             | Modify::Transform(_)
             | Modify::Offset
             | Modify::Pattern(_)
+            | Modify::PatternOnPath
             | Modify::Mirror
             | Modify::Calibrate
             | Modify::TextOnPath

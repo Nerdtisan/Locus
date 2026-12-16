@@ -658,6 +658,12 @@ pub static BUILTIN: &[Action] = &[
         &[],
         Modify::Pattern(true),
     ),
+    modify(
+        "sketch.pattern_path",
+        Group::Create,
+        &[],
+        Modify::PatternOnPath,
+    ),
     // Patterns create geometry, so they sit in Create as in Fusion (design
     // §2, §6.8, #221).
     modify(

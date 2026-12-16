@@ -348,15 +348,22 @@ impl Settings {
 /// merge (#571), and different ones don't collide as `max + 1` would.
 #[must_use]
 pub fn gradient_uid(p: &GradientPreset, taken: &[locus_export::library::LibGradient]) -> u64 {
+    let uids: Vec<u64> = taken.iter().map(|g| g.uid).collect();
+    content_uid(p, &uids)
+}
+
+/// A uid for a library item with this content, none of `taken`.
+#[must_use]
+pub fn content_uid<T: Serialize>(content: &T, taken: &[u64]) -> u64 {
     // FNV-1a: stable across builds and platforms, unlike `DefaultHasher`.
-    let text = serde_json::to_string(p).unwrap_or_default();
+    let text = serde_json::to_string(content).unwrap_or_default();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     // Below u64::MAX / 2, as brush uids are, and never 0.
     let mut uid = 1 + h % (u64::MAX / 2 - 1);
-    while taken.iter().any(|g| g.uid == uid) {
+    while taken.contains(&uid) {
         uid = uid % (u64::MAX / 2 - 1) + 1;
     }
     uid

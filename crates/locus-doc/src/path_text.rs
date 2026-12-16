@@ -220,8 +220,53 @@ pub fn path(
     curves: &[EntityId],
     flip: bool,
 ) -> Result<(Vec<Vec2>, bool), DocError> {
+    let (mut pts, closed, circle) = sample(doc, curves, "text on a path")?;
+    // Open: left to right. Closed shapes: clockwise (negative area).
+    let backwards = if circle {
+        false
+    } else if closed {
+        area(&pts) > 0.0
+    } else {
+        pts[pts.len() - 1].x < pts[0].x
+    };
+    if backwards != flip {
+        pts.reverse();
+    }
+    Ok((pts, closed))
+}
+
+fn area(pts: &[Vec2]) -> f64 {
+    pts.windows(2).map(|w| w[0].cross(w[1])).sum::<f64>() + pts[pts.len() - 1].cross(pts[0])
+}
+
+/// The path through `curves` for a pattern on it (#629), and whether it is
+/// closed. An open path runs the way its chain does, which does not change
+/// when the drawing is turned (a text's left-to-right rule would reverse it);
+/// a closed one runs clockwise.
+pub(crate) fn travel(doc: &Document, curves: &[EntityId]) -> Result<(Vec<Vec2>, bool), DocError> {
+    let (mut pts, closed, circle) = sample(doc, curves, "pattern on a path")?;
+    if closed && !circle && area(&pts) > 0.0 {
+        pts.reverse();
+    }
+    Ok((pts, closed))
+}
+
+/// Whether an open path through `curves` runs right to left, so a new
+/// pattern on it should start out flipped to read left to right.
+#[must_use]
+pub fn runs_leftwards(doc: &Document, curves: &[EntityId]) -> bool {
+    travel(doc, curves).is_ok_and(|(pts, closed)| !closed && pts[pts.len() - 1].x < pts[0].x)
+}
+
+/// `curves` as a polyline in chain order, whether it is closed, and whether
+/// it is a single circle. `who` begins any error.
+fn sample(
+    doc: &Document,
+    curves: &[EntityId],
+    who: &str,
+) -> Result<(Vec<Vec2>, bool, bool), DocError> {
     let rename = |e: DocError| match e {
-        DocError::Invalid(m) => DocError::Invalid(m.replacen("offset:", "text on a path:", 1)),
+        DocError::Invalid(m) => DocError::Invalid(m.replacen("offset:", &format!("{who}:"), 1)),
         e => e,
     };
     let joins = Joins::new(doc);
@@ -274,25 +319,10 @@ pub fn path(
         }
     }
     if pts.len() < 2 {
-        return Err(DocError::Invalid(
-            "text on a path: the path is empty".to_owned(),
-        ));
+        return Err(DocError::Invalid(format!("{who}: the path is empty")));
     }
     let circle = order.len() == 1 && doc.circle(order[0].0).is_some();
-    // Open: left to right. Closed shapes: clockwise (negative area).
-    let backwards = if circle {
-        false
-    } else if closed {
-        let area: f64 = pts.windows(2).map(|w| w[0].cross(w[1])).sum::<f64>()
-            + pts[pts.len() - 1].cross(pts[0]);
-        area > 0.0
-    } else {
-        pts[pts.len() - 1].x < pts[0].x
-    };
-    if backwards != flip {
-        pts.reverse();
-    }
-    Ok((pts, closed))
+    Ok((pts, closed, circle))
 }
 
 /// Arc length along a polyline: running totals.
