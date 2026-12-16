@@ -532,19 +532,15 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
         });
     });
     ui.horizontal_wrapped(|ui| {
-        let search = ui.add(
+        let search_id = list_id.with("search");
+        // Before the field sees the keys, or it keeps Home and End.
+        ListKeys::leave_search(ui, list_id, search_id, &cat.filter);
+        ui.add(
             egui::TextEdit::singleline(&mut cat.filter)
+                .id(search_id)
                 .hint_text("Search fonts")
                 .desired_width(140.0),
         );
-        if search.has_focus()
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
-        {
-            ui.memory_mut(|m| {
-                m.request_focus(list_id);
-                m.move_focus(egui::FocusDirection::None);
-            });
-        }
         for k in FontKind::ALL {
             if k == FontKind::System && !cat.library.has_system_fonts() {
                 continue;
@@ -673,7 +669,11 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
                         egui::StrokeKind::Inside,
                     );
                 }
-                if resp.on_hover_text(name.as_str()).clicked() && !selected {
+                let resp = resp.on_hover_text(name.as_str());
+                if resp.clicked() {
+                    keys.arm(ui);
+                }
+                if resp.clicked() && !selected {
                     s.font = font.clone();
                     changed = true;
                 }
@@ -771,9 +771,54 @@ struct ListMemory {
     viewport: f32,
     /// The custom font "Remove font" is asking about.
     asking: Option<String>,
+    /// A font was clicked and nothing has been clicked since: the list
+    /// takes the keys while nothing else has the focus. It isn't given the
+    /// focus itself, which would hold back Ctrl+Z and the other shortcuts.
+    armed: bool,
+    /// Home (false) or End (true), pressed in the search box.
+    jump: Option<bool>,
 }
 
 impl ListKeys {
+    /// Down from the search box enters the list; so do Home and End, once
+    /// the caret is already where they would put it.
+    fn leave_search(ui: &egui::Ui, id: egui::Id, search: egui::Id, text: &str) {
+        if !ui.memory(|m| m.has_focus(search)) {
+            return;
+        }
+        let caret =
+            egui::TextEdit::load_state(ui.ctx(), search).and_then(|s| s.cursor.char_range());
+        let len = text.chars().count();
+        let at = |to: usize| {
+            text.is_empty() || caret.is_some_and(|c| c.is_empty() && c.primary.index.0 == to)
+        };
+        let (home, end) = (at(0), at(len));
+        let (enter, jump) = ui.input_mut(|i| {
+            use egui::{Key as K, Modifiers as M};
+            if i.consume_key(M::NONE, K::ArrowDown) {
+                (true, None)
+            } else if home && i.consume_key(M::NONE, K::Home) {
+                (true, Some(false))
+            } else if end && i.consume_key(M::NONE, K::End) {
+                (true, Some(true))
+            } else {
+                (false, None)
+            }
+        });
+        if enter {
+            ui.data_mut(|d| d.get_temp_mut_or_default::<ListMemory>(id).jump = jump);
+            ui.memory_mut(|m| {
+                m.request_focus(id);
+                m.move_focus(egui::FocusDirection::None);
+            });
+        }
+    }
+
+    /// A font was clicked: the list's keys work from here.
+    fn arm(&self, ui: &egui::Ui) {
+        ui.data_mut(|d| d.get_temp_mut_or_default::<ListMemory>(self.id).armed = true);
+    }
+
     fn begin(
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -787,7 +832,14 @@ impl ListKeys {
         let resp = ui.interact(rect, id, egui::Sense::focusable_noninteractive());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBox, true, "Font list"));
         let mem: ListMemory = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-        let focused = resp.has_focus();
+        let pressed_outside = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_none_or(|p| !rect.intersect(ui.clip_rect()).contains(p))
+        });
+        let armed = mem.armed && !pressed_outside;
+        let focused = resp.has_focus() || (armed && ui.memory(|m| m.focused().is_none()));
         let mut keys = Self {
             id,
             focused,
@@ -838,6 +890,10 @@ impl ListKeys {
                 }
                 pick = hit(K::Enter) || hit(K::Space);
             });
+            if let Some(end) = mem.jump {
+                i = if end { last } else { 0 };
+                moved = true;
+            }
             let font = rows[i].0.clone();
             if pick {
                 keys.picked = Some(font.clone());
@@ -851,6 +907,8 @@ impl ListKeys {
                     keys.scroll_to = Some(top + ROW_PT - mem.viewport);
                 }
             }
+        }
+        if resp.has_focus() {
             ui.painter().rect_stroke(
                 rect,
                 4.0,
@@ -862,6 +920,8 @@ impl ListKeys {
             let m: &mut ListMemory = d.get_temp_mut_or_default(id);
             m.highlight = keys.highlight.clone();
             m.focused = focused;
+            m.armed = armed;
+            m.jump = None;
         });
         keys
     }
@@ -1244,6 +1304,75 @@ mod font_list_keys {
             rig.frame(Vec::new());
         }
         assert_eq!(rig.memory().offset, 0.0);
+    }
+
+    /// The owner's report on the first build: Home and End did nothing
+    /// after picking a font with the mouse.
+    #[test]
+    fn home_and_end_work_after_clicking_a_font() {
+        let mut rig = Rig::new();
+        let rows = rig.cat.rows();
+        rig.click(&format!("{}, {}", rows[1].1, rows[1].2));
+        assert_eq!(rig.s.font, rows[1].0);
+        assert!(
+            rig.ctx.memory(|m| m.focused()).is_none(),
+            "shortcuts like Ctrl+Z stay free"
+        );
+        rig.key(Key::End);
+        assert_eq!(rig.memory().highlight.as_ref(), rows.last().map(|r| &r.0));
+        rig.key(Key::Home);
+        assert_eq!(rig.memory().highlight.as_ref(), Some(&rows[0].0));
+        assert_eq!(rig.s.font, rows[1].0, "looking is not picking");
+        rig.key(Key::Enter);
+        assert_eq!(rig.s.font, rows[0].0);
+    }
+
+    #[test]
+    fn a_click_elsewhere_takes_the_keys_back_from_the_list() {
+        let mut rig = Rig::new();
+        let rows = rig.cat.rows();
+        rig.click(&format!("{}, {}", rows[1].1, rows[1].2));
+        let p = Pos2::new(590.0, 790.0);
+        let button = |pressed| Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(p)]);
+        rig.frame(vec![button(true)]);
+        rig.frame(vec![button(false)]);
+        let before = rig.memory().highlight;
+        rig.key(Key::End);
+        assert_eq!(rig.memory().highlight, before);
+    }
+
+    #[test]
+    fn home_and_end_from_the_search_box_go_to_the_list() {
+        for (key, last) in [(Key::End, true), (Key::Home, false)] {
+            let mut rig = Rig::new();
+            let rows = rig.cat.rows();
+            rig.s.font = rows[2].0.clone();
+            rig.key(Key::Tab);
+            assert!(rig.ctx.text_edit_focused());
+            rig.key(key);
+            assert_eq!(rig.ctx.memory(|m| m.focused()), rig.list);
+            let want = if last { rows.last() } else { rows.first() };
+            assert_eq!(rig.memory().highlight.as_ref(), want.map(|r| &r.0));
+        }
+    }
+
+    #[test]
+    fn home_in_a_typed_search_moves_the_caret_first() {
+        let mut rig = Rig::new();
+        rig.key(Key::Tab);
+        rig.frame(vec![Event::Text("e".to_owned())]);
+        rig.frame(Vec::new());
+        assert_eq!(rig.cat.filter, "e");
+        rig.key(Key::Home);
+        assert!(rig.ctx.text_edit_focused(), "the caret moved; still typing");
+        rig.key(Key::Home);
+        assert_eq!(rig.ctx.memory(|m| m.focused()), rig.list);
     }
 
     #[test]

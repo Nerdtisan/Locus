@@ -249,7 +249,7 @@ Click to place the anchor, then type on the canvas. The Text dialog has a live p
 - **Font list**: a search box plus an **All / System / Custom** filter. Each font previews in its own face and is tagged Bundled, System, Custom or Single-line (Hershey/EMS, for plotters).
 - The list is **resizable**: drag its corner or click ⤢ Taller. The size is remembered per user, for people with hundreds of fonts.
 - **Add font…** loads a `.ttf`, `.otf` or `.ttc` file. On the desktop it is copied into the app's font folder; on the web it is kept in OPFS. Font files are untrusted input: size-bounded, parsed with `skrifa` without panicking, and refused with a message if unreadable. Documents keep the font reference, not the file (ADR 0012); a document using a missing custom font still opens and exports from its cached geometry. Added fonts appear under Custom, where they can also be removed.
-- The list is **one Tab stop** (#722): Down from the search box enters it on the current font, the arrows, Page Up / Down, Home and End move a highlight, and Enter or Space picks it. With a Custom font highlighted, **Remove font** removes it after asking.
+- The list is **one Tab stop** (#722): Down from the search box enters it on the current font, the arrows, Page Up / Down, Home and End move a highlight, and Enter or Space picks it. Home and End also enter it from the search box (once the caret is already at that end), and after a click on a font the same keys work until the next click elsewhere. With a Custom font highlighted, **Remove font** removes it after asking.
 - **Letter spacing** (tracking) in mm, typed or on a slider, with a live preview.
 - Height, alignment, and placement: free, fit to box, or on a path.
 
