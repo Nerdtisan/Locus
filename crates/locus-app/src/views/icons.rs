@@ -236,6 +236,16 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             let thin = Pen { w: d.w * 0.6, ..d };
             thin.circle((8.0, 8.0), if outer { r * 0.866 } else { 7.0 });
         }
+        "sketch.star" => {
+            let pts: Vec<(f32, f32)> = (0..10)
+                .map(|i| {
+                    let t = i as f32 * TAU / 10.0 - TAU / 4.0;
+                    let r = if i % 2 == 0 { 7.0 } else { 3.2 };
+                    (8.0 + r * t.cos(), 8.5 + r * t.sin())
+                })
+                .collect();
+            d.poly(&pts, true);
+        }
         "sketch.polygon_edge" => {
             let pts: Vec<(f32, f32)> = (0..6)
                 .map(|i| {

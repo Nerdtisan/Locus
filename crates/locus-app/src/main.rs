@@ -37,6 +37,7 @@ mod render;
 mod scene;
 mod settings;
 mod shapes;
+mod star;
 mod state;
 #[cfg(test)]
 mod testutil;

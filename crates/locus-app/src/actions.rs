@@ -557,6 +557,13 @@ pub static BUILTIN: &[Action] = &[
         Tool::PolygonEdge,
     ),
     draw(
+        "sketch.star",
+        Group::Create,
+        &["burst", "badge", "points"],
+        &[],
+        Tool::Star,
+    ),
+    draw(
         "sketch.slot",
         Group::Create,
         &[],
