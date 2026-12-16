@@ -178,9 +178,15 @@ fn menu(
         .gap(6.0)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_min_width(190.0);
-            ui.weak(title.to_uppercase());
-            actions::show(ui, reg, cx, items, Style::Pane);
+            crate::theme::menu_body(
+                ui,
+                crate::theme::menu_room(&resp.ctx, Some(resp.rect)),
+                |ui| {
+                    ui.set_min_width(190.0);
+                    ui.weak(title.to_uppercase());
+                    actions::show(ui, reg, cx, items, Style::Pane);
+                },
+            );
         });
 }
 

@@ -669,6 +669,94 @@ pub fn preset_grid(
     clicked
 }
 
+/// Space kept between a dropdown and the window's edge, frame included.
+const MENU_MARGIN: f32 = 16.0;
+
+/// How tall a dropdown may be (#767): the room on the roomier side of the
+/// button it hangs from, or the whole window for a submenu or a context
+/// menu, which egui moves to fit.
+pub fn menu_room(ctx: &egui::Context, anchor: Option<egui::Rect>) -> f32 {
+    let screen = ctx.content_rect();
+    let room = anchor.map_or(screen.height(), |a| {
+        (a.top() - screen.top()).max(screen.bottom() - a.bottom())
+    });
+    (room - MENU_MARGIN).max(48.0)
+}
+
+/// A dropdown's entries, scrolling once they are taller than `room`. Every
+/// menu and popup list goes through here (#767).
+pub fn menu_body<R>(ui: &mut Ui, room: f32, content: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        // Or egui offers only the room on the side it opened on last frame,
+        // and never turns the list upward.
+        .min_scrolled_height(room)
+        .show(ui, |ui| {
+            let r = content(ui);
+            follow_focus(ui);
+            r
+        })
+        .inner
+}
+
+/// Scroll an entry that has just taken the keyboard focus into sight.
+fn follow_focus(ui: &Ui) {
+    let focused = ui.memory(|m| m.focused());
+    let key = ui.scope_id().with("menu-focus");
+    if ui.data(|d| d.get_temp::<Option<egui::Id>>(key)) == Some(focused) {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    if let Some(r) = focused.and_then(|id| ui.ctx().read_response(id))
+        && r.layer_id == ui.layer_id()
+    {
+        ui.scroll_to_rect(r.rect.expand(2.0), None);
+    }
+}
+
+/// `ui.menu_button`, with entries that scroll in a small window.
+pub fn menu_button<'a, R>(
+    ui: &mut Ui,
+    atoms: impl egui::IntoAtoms<'a>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let anchor = (!egui::containers::menu::is_in_menu(ui)).then(|| {
+        let top = ui.cursor().top();
+        egui::Rect::from_x_y_ranges(
+            ui.cursor().x_range(),
+            top..=top + ui.spacing().interact_size.y,
+        )
+    });
+    let room = menu_room(ui.ctx(), anchor);
+    #[allow(clippy::disallowed_methods)] // wrapped here, once
+    ui.menu_button(atoms, |ui| menu_body(ui, room, content))
+}
+
+/// `response.context_menu`, with entries that scroll in a small window.
+pub fn context_menu(resp: &Response, content: impl FnOnce(&mut Ui)) {
+    let room = menu_room(&resp.ctx, None);
+    #[allow(clippy::disallowed_methods)] // wrapped here, once
+    resp.context_menu(|ui| menu_body(ui, room, content));
+}
+
+/// A combo box whose list fits the window (#767). egui's own list scrolls,
+/// but at a fixed height.
+pub trait FitsWindow {
+    fn fits(self, ui: &Ui) -> Self;
+}
+
+impl FitsWindow for egui::ComboBox<'_> {
+    fn fits(self, ui: &Ui) -> Self {
+        let top = ui.cursor().top();
+        let anchor = egui::Rect::from_x_y_ranges(
+            ui.cursor().x_range(),
+            top..=top + ui.spacing().interact_size.y,
+        );
+        let room = menu_room(ui.ctx(), Some(anchor));
+        self.height(room.min(ui.spacing().combo_height))
+    }
+}
+
 /// A swatch `size` px square (the Browser's layer rows use the mockup's
 /// small `.sw`).
 pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {

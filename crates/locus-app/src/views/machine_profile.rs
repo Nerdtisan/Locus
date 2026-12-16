@@ -202,7 +202,8 @@ pub fn picker_button(
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_min_width(260.0);
-            manage = picker_menu(ui, app, settings);
+            let room = crate::theme::menu_room(&r.ctx, Some(r.rect));
+            manage = crate::theme::menu_body(ui, room, |ui| picker_menu(ui, app, settings));
         });
     manage
 }

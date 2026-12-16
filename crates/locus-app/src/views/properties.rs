@@ -301,7 +301,7 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            egui::ComboBox::from_id_salt(("layer-blend", id))
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(("layer-blend", id)), ui)
                 .selected_text(blend.name())
                 .show_ui(ui, |ui| {
                     for m in locus_doc::BlendMode::ALL {
@@ -404,7 +404,7 @@ impl AppState {
         let mut both = None;
         if !interact {
             row(ui, "", |ui| {
-                ui.menu_button("Interact with", |ui| {
+                crate::theme::menu_button(ui, "Interact with", |ui| {
                     for (o, name) in &others {
                         if ui.button(name).clicked() {
                             both = Some(*o);
@@ -1156,7 +1156,7 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
-            egui::ComboBox::from_id_salt(id)
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(id), ui)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {

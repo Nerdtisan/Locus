@@ -291,7 +291,7 @@ impl Mcp {
                     .saved
                     .network_bind
                     .map_or_else(|| "choose…".to_owned(), |a| a.to_string());
-                egui::ComboBox::from_id_salt("mcp-bind")
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("mcp-bind"), ui)
                     .selected_text(shown)
                     .show_ui(ui, |ui| {
                         for a in &addrs {
