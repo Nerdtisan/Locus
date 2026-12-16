@@ -5172,7 +5172,7 @@ mod tests {
         // `sample_v48()` with an ellipse, held by scaled offsets (#648).
         let mut sk = crate::Sketcher::new(sample_v48());
         let made = crate::ellipse::ellipse(
-            sk.document(),
+            sk.document().next_id(),
             Document::default_layer(),
             false,
             &Default::default(),
