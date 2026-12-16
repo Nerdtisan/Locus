@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! No-op stand-in for `accesskit_unix` (#642; see README.md). Its whole public
 //! API is [`Adapter`]. This one never connects to AT-SPI: it asks for no tree,
 //! calls no handler and sends nothing.

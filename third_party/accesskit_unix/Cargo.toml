@@ -10,7 +10,7 @@
 name = "accesskit_unix"
 version = "0.24.2"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-or-later"
 description = "Locus shim: accesskit_unix's public API, doing nothing"
 publish = false
 
