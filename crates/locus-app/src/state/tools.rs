@@ -108,7 +108,7 @@ pub struct ToolState {
     pub(crate) text_settings: TextSettings,
     pub(crate) fonts: FontCatalog,
     /// The selected text being edited: its id and the not-yet-committed settings.
-    pub(crate) text_edit: Option<(EntityId, TextSettings)>,
+    pub(crate) text_edit: Option<crate::views::text_ui::TextBuffer>,
     /// The Text dialog is open on this placed text (#222), and its content
     /// should take focus on the next frame.
     pub(crate) text_dialog: Option<EntityId>,

@@ -2350,6 +2350,74 @@ mod clicks {
     }
 
     /// While it is open, a tool's key does nothing.
+    /// #745: undo and redo change the text under the open Text dialog, which
+    /// has to show the result and edit on from it.
+    #[test]
+    fn the_text_dialog_follows_undo_and_redo() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Text);
+        rig.app.state.tool_event(
+            ToolEvent::Click(Pick::free(Vec2::new(0.0, 0.0))),
+            None,
+            Units::Mm,
+        );
+        let id = rig.app.state.tools.text_dialog.unwrap();
+        rig.app.state.set_tool(Tool::Select);
+        let settle = |rig: &mut Rig| {
+            for _ in 0..6 {
+                rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+            }
+        };
+        let stored = |rig: &Rig| {
+            let e = rig.app.state.document().entity(id).unwrap();
+            let locus_doc::Geom::Text { text, .. } = &e.geom else {
+                panic!("not text");
+            };
+            crate::views::text_ui::TextSettings::from_data(text)
+        };
+        let shown = |rig: &Rig| rig.app.state.tools.text_edit.clone().unwrap().shown;
+        settle(&mut rig);
+        rig.ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        let before = stored(&rig);
+
+        // A font pick.
+        let row = rig.find_like("Libre Baskerville")[0].1.center();
+        rig.click(row);
+        settle(&mut rig);
+        let picked = stored(&rig);
+        assert_ne!(picked.font, before.font);
+        rig.app.state.undo();
+        settle(&mut rig);
+        assert_eq!(stored(&rig), before);
+        assert_eq!(shown(&rig), before, "undo of a font pick");
+        rig.app.state.redo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), picked, "redo of a font pick");
+        rig.app.state.undo();
+        settle(&mut rig);
+
+        // The next change starts from what is stored.
+        let box_ = rig.find_like("Create regions")[0].1.center();
+        rig.click(box_);
+        settle(&mut rig);
+        let styled = stored(&rig);
+        assert_ne!(styled, before, "Create regions was ticked");
+        assert_eq!(styled.font, before.font, "the undone font stays undone");
+
+        // A style change.
+        rig.app.state.undo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), before, "undo of a style change");
+        rig.app.state.redo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), styled, "redo of a style change");
+    }
+
     #[test]
     fn tool_keys_wait_for_the_marking_menu() {
         let mut rig = Rig::with_a_selected_line();
