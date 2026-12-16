@@ -1027,15 +1027,22 @@ impl AppState {
         stored: &locus_doc::TextData,
         focus: bool,
     ) {
-        let mut s = match self.tools.text_edit.take() {
-            Some((i, s)) if i == id => s,
-            _ => TextSettings::from_data(stored),
-        };
-        // An undo/redo or solver change under the buffer: show the stored text
-        // unless the user is mid-edit of the content.
         let live = TextSettings::from_data(stored);
-        if s.content != live.content && !ui.memory(|m| m.focused().is_some()) {
-            s = live;
+        let (mut s, seen) = match self.tools.text_edit.take() {
+            Some(b) if b.id == id => (b.shown, b.stored),
+            _ => (live.clone(), live.clone()),
+        };
+        let typing = ui.memory(|m| m.focused().is_some());
+        if live != seen {
+            // Undo, redo or another edit changed the text under the controls
+            // (#745): show it, keeping only content that is still being typed.
+            let typed = (typing && live.content == seen.content).then_some(s.content);
+            s = live.clone();
+            if let Some(content) = typed {
+                s.content = content;
+            }
+        } else if s.content != live.content && !typing {
+            s = live.clone();
         }
         let missing = self.tools.fonts.missing(&stored.font);
         let mut edited = text_ui::controls(ui, &mut s, &mut self.tools.fonts, !missing, 3, focus);
@@ -1051,7 +1058,11 @@ impl AppState {
         if edited.commit() && s != TextSettings::from_data(stored) {
             self.doc.notice = self.commit_text_edit(id, anchor, dir, stored, &s).err();
         }
-        self.tools.text_edit = Some((id, s));
+        self.tools.text_edit = Some(text_ui::TextBuffer {
+            id,
+            shown: s,
+            stored: live,
+        });
     }
 
     /// Apply the Text dialog's / Inspector's settings `s` to the stored text

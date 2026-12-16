@@ -1137,6 +1137,16 @@ mod spacing_tests {
     }
 }
 
+/// What the Text dialog or Inspector is showing for one text.
+#[derive(Clone)]
+pub(crate) struct TextBuffer {
+    pub id: locus_doc::EntityId,
+    /// The controls' values, including an edit that isn't committed yet.
+    pub shown: TextSettings,
+    /// The stored text when the controls were last drawn.
+    pub stored: TextSettings,
+}
+
 /// Debug builds only: see `app::clicks` (#743).
 #[cfg(all(test, debug_assertions, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used)]
