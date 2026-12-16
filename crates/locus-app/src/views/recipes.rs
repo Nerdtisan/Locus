@@ -158,6 +158,7 @@ impl RecipesView {
                 at,
                 held: false,
                 since: now,
+                keys: false,
             });
         }
         for cmd in &cmds {

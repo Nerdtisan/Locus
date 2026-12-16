@@ -1190,6 +1190,36 @@ impl AppState {
         self.view.marking.map(|m| (m, self.view.rect))
     }
 
+    /// Open the marking menu from the keyboard (#722): at the pointer when it
+    /// is over the canvas, else on the selection, else in the middle of the
+    /// canvas. Unlike a right-click, it never changes the selection.
+    pub fn open_marking_by_keys(&mut self, pointer: Option<egui::Pos2>, now: f64) {
+        let rect = self.view.rect;
+        if !rect.is_positive() {
+            return;
+        }
+        let selected = self
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| self.selection.items.contains(i.id))
+            .map(|i| i.bbox)
+            .reduce(Aabb::union)
+            .map(|b| self.view.camera.to_screen((b.min + b.max) * 0.5, rect))
+            .filter(|p| rect.contains(*p));
+        let at = pointer
+            .filter(|p| self.view.pointer_over && rect.contains(*p))
+            .or(selected)
+            .unwrap_or_else(|| rect.center());
+        self.view.marking = Some(crate::state::Marking {
+            at,
+            held: false,
+            since: now,
+            keys: true,
+        });
+    }
+
     pub fn set_marking_held(&mut self, held: bool) {
         if let Some(m) = &mut self.view.marking {
             m.held = held;

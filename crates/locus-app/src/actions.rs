@@ -249,6 +249,8 @@ pub enum Shell {
     Save,
     /// Open tool search at the pointer (S, design §6.1, #324).
     ToolSearch,
+    /// Open the marking menu from the keyboard (#722).
+    MarkingMenu,
 }
 
 /// The three kinds of action in the design (§7.1).
@@ -1156,6 +1158,17 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Canvas,
         Op::Shell(Shell::ToolSearch),
     ),
+    // #722: what a right-click opens, for the keyboard.
+    a(
+        "view.marking_menu",
+        "Marking menu",
+        Group::View,
+        &["context menu", "right click", "keyboard"],
+        "Open the marking menu, then pick with the arrows and Enter",
+        &[shift(Key::F10), key(Key::Menu)],
+        KeyScope::Global,
+        Op::Shell(Shell::MarkingMenu),
+    ),
     // ── OUTPUT (#325, design §2) ──
     a(
         "output.validate",
@@ -1687,7 +1700,8 @@ impl Registry {
     /// canvas-scoped keys also wait for the pointer to be over the canvas
     /// and for the canvas to have no typed value or dimension editor open.
     pub fn dispatch_keys(&self, ctx: &egui::Context, cx: &mut Cx<'_>, over_canvas: bool) {
-        if ctx.egui_wants_keyboard_input() {
+        // A marking menu opened from the keyboard has the keys (#722).
+        if ctx.egui_wants_keyboard_input() || cx.state.marking().is_some_and(|(m, _)| m.keys) {
             return;
         }
         let canvas_free = over_canvas && cx.state.accepts_keys();
@@ -1752,6 +1766,19 @@ pub fn show(
     items: &[Item],
     style: Style,
 ) -> bool {
+    show_into(ui, reg, cx, items, style, &mut Vec::new())
+}
+
+/// [`show`], also handing back the drawn actions' responses in order, for a
+/// menu that moves the focus itself (#722).
+pub fn show_into(
+    ui: &mut egui::Ui,
+    reg: &Registry,
+    cx: &mut Cx<'_>,
+    items: &[Item],
+    style: Style,
+    out: &mut Vec<egui::Response>,
+) -> bool {
     let mut ran = false;
     for item in items {
         match item {
@@ -1760,7 +1787,9 @@ pub fn show(
             }
             Item::Action(id) => {
                 if let Some(a) = reg.get(id) {
-                    ran |= show_one(ui, reg, cx, a, style);
+                    let (clicked, r) = show_one(ui, reg, cx, a, style);
+                    ran |= clicked;
+                    out.push(r);
                 }
             }
         }
@@ -1768,17 +1797,18 @@ pub fn show(
     ran
 }
 
-/// Draw one action; runs it on click. Returns true when it ran.
+/// Draw one action; runs it on click. Returns whether it ran, and its
+/// response.
 pub fn show_one(
     ui: &mut egui::Ui,
     reg: &Registry,
     cx: &mut Cx<'_>,
     a: &Action,
     style: Style,
-) -> bool {
+) -> (bool, egui::Response) {
     let key = reg.shortcut(a).map(|k| key_text(ui.ctx(), &k));
     let label = reg.label(a, cx.state);
-    let clicked = match (a.op.kind(), style) {
+    let (clicked, response) = match (a.op.kind(), style) {
         (ActionKind::Toggle, _) => {
             let mut on = reg.is_on(a, cx.state, cx.settings);
             let r = crate::theme::checkbox(ui, &mut on, label.as_ref());
@@ -1787,15 +1817,15 @@ pub fn show_one(
             } else {
                 r.on_hover_text(a.hint.as_ref())
             };
-            r.changed()
+            (r.changed(), r)
         }
         (ActionKind::Tool, _) => {
             let text = match &key {
                 Some(k) => format!("{label}  ({k})"),
                 None => label.into_owned(),
             };
-            ui.selectable_label(reg.is_on(a, cx.state, cx.settings), text)
-                .clicked()
+            let r = ui.selectable_label(reg.is_on(a, cx.state, cx.settings), text);
+            (r.clicked(), r)
         }
         (ActionKind::Command, _) => {
             let enabled = reg.enabled(a, cx.state);
@@ -1808,7 +1838,7 @@ pub fn show_one(
                 Enabled::No(why) => r.on_disabled_hover_text(why.as_ref()),
                 Enabled::Yes => r,
             };
-            r.clicked()
+            (r.clicked(), r)
         }
     };
     if clicked {
@@ -1817,7 +1847,7 @@ pub fn show_one(
             ui.close();
         }
     }
-    clicked
+    (clicked, response)
 }
 
 #[cfg(test)]
