@@ -22,6 +22,7 @@ mod band;
 mod bed;
 mod blend_gpu;
 mod blend_raster;
+mod brush_size;
 pub(crate) mod calibrate_tool;
 mod corner_dialog;
 mod corner_handle;
@@ -56,6 +57,7 @@ pub(crate) use blend_gpu::GpuBlend;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use blend_gpu::check::run as gpu_check;
 pub(crate) use blend_raster::BlendRaster;
+pub(crate) use brush_size::{SizeDrag, SizeTarget};
 pub(crate) use calibrate_tool::CalibrateDraft;
 pub(crate) use corner_handle::{CornerHandle, ResizePreview};
 pub(crate) use dialog::count;
@@ -369,7 +371,9 @@ impl AppState {
         } else if self.tool() == Tool::Select {
             // A gradient's handles (#436) and an existing offset's arrow
             // (#444) take their drags first.
-            if !self.gradient_pointer(ui, &resp, rect) && !self.offset_edit_pointer(ui, &resp, rect)
+            if !self.brush_size_pointer(ui, &resp, rect)
+                && !self.gradient_pointer(ui, &resp, rect)
+                && !self.offset_edit_pointer(ui, &resp, rect)
             {
                 self.offset_note_click(&resp, rect);
                 self.pick_and_select(ui, &resp, rect, settings.units, true);
@@ -497,6 +501,7 @@ impl AppState {
         }
         self.draw_slide(&frame);
         self.draw_gradient_handles(&frame);
+        self.draw_brush_size_handle(&frame);
         if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {
             draw_rubber_band(&painter, start, now);
         }
