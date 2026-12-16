@@ -169,7 +169,7 @@ pub trait Tool {
         None
     }
     /// Two heads-up fields while sizing (width and height, #334).
-    fn fields(&self, _cursor: Vec2) -> Option<[crate::tools::Field; 2]> {
+    fn fields(&self, _cursor: Vec2) -> Option<Vec<crate::tools::Field>> {
         None
     }
     fn snap(&self) -> Snap {
@@ -190,6 +190,11 @@ pub trait Tool {
     }
     /// Set the polygon tool's sides and kind (the Polygon dialog, #389).
     fn set_polygon_options(&mut self, _sides: usize, _circumscribed: bool) {}
+    /// The Star tool's options, for a drawing tool (#624).
+    fn star(&self) -> Option<crate::star::Options> {
+        None
+    }
+    fn set_star_options(&mut self, _options: crate::star::Options) {}
 }
 
 /// The id of the built-in action that runs `op`.
@@ -279,6 +284,97 @@ impl Tool for DrawTool {
         self.draft.set_style(cx.style.clone());
         self.draft.set_construction(cx.construction);
         let next = cx.doc.next_id();
+        // A star's rounding is added to its finished command, and can fail:
+        // then the clicks so far stay, to try a smaller size or rounding.
+        let star = (self.draft.tool() == DrawKind::Star).then(|| self.draft.clone());
+        let flow = self.draw_event(ev, next, cx);
+        let Some(before) = star else {
+            return flow;
+        };
+        match self.pending.take() {
+            Some(sharp) => match crate::star::rounded(cx.doc, sharp, before.star()) {
+                Some(cmd) => {
+                    self.pending = Some(cmd);
+                    flow
+                }
+                None => {
+                    self.draft = before;
+                    cx.notice = Some(Some(
+                        "The rounding doesn't fit this star: make it bigger or the rounding smaller"
+                            .to_owned(),
+                    ));
+                    Flow::Continue
+                }
+            },
+            None => flow,
+        }
+    }
+
+    fn commit(&mut self) -> Option<Command> {
+        self.pending.take()
+    }
+
+    fn committed(&mut self, ok: bool) -> After {
+        if ok {
+            After {
+                select: self.draft.take_placed(),
+                notice: None,
+            }
+        } else {
+            // The draft's predicted IDs are void after a failure.
+            self.draft.cancel();
+            After::default()
+        }
+    }
+
+    fn preview(&self, cursor: Vec2, pen: Option<(Vec2, Vec2)>) -> Vec<Shape> {
+        match pen {
+            Some((anchor, now)) => self.draft.preview_pen(anchor, now),
+            None => self.draft.preview(cursor),
+        }
+    }
+
+    fn readout(&self, cursor: Vec2) -> Option<(&'static str, f64)> {
+        self.draft.readout(cursor)
+    }
+
+    fn fields(&self, cursor: Vec2) -> Option<Vec<crate::tools::Field>> {
+        self.draft.fields(cursor)
+    }
+
+    fn snap(&self) -> Snap {
+        Snap {
+            kind: self.draft.tool(),
+            anchor: self.draft.line_anchor(),
+            curve: self.draft.curve_snap(),
+            close: self.draft.close_target(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.draft.cancel();
+        self.pending = None;
+    }
+
+    fn polygon(&self) -> Option<(usize, bool)> {
+        Some(self.draft.polygon())
+    }
+
+    fn set_polygon_options(&mut self, sides: usize, circumscribed: bool) {
+        self.draft.set_polygon(sides, circumscribed);
+    }
+
+    fn star(&self) -> Option<crate::star::Options> {
+        Some(self.draft.star())
+    }
+
+    fn set_star_options(&mut self, options: crate::star::Options) {
+        self.draft.set_star(options);
+    }
+}
+
+impl DrawTool {
+    fn draw_event(&mut self, ev: ToolEvent, next: u64, cx: &mut ToolCx<'_>) -> Flow {
         match ev {
             ToolEvent::Click(pick) => {
                 if self.draft.tool() == DrawKind::Text {
@@ -313,60 +409,6 @@ impl Tool for DrawTool {
             ToolEvent::Esc => Flow::Done,
             ToolEvent::Activate => Flow::Continue,
         }
-    }
-
-    fn commit(&mut self) -> Option<Command> {
-        self.pending.take()
-    }
-
-    fn committed(&mut self, ok: bool) -> After {
-        if ok {
-            After {
-                select: self.draft.take_placed(),
-                notice: None,
-            }
-        } else {
-            // The draft's predicted IDs are void after a failure.
-            self.draft.cancel();
-            After::default()
-        }
-    }
-
-    fn preview(&self, cursor: Vec2, pen: Option<(Vec2, Vec2)>) -> Vec<Shape> {
-        match pen {
-            Some((anchor, now)) => self.draft.preview_pen(anchor, now),
-            None => self.draft.preview(cursor),
-        }
-    }
-
-    fn readout(&self, cursor: Vec2) -> Option<(&'static str, f64)> {
-        self.draft.readout(cursor)
-    }
-
-    fn fields(&self, cursor: Vec2) -> Option<[crate::tools::Field; 2]> {
-        self.draft.fields(cursor)
-    }
-
-    fn snap(&self) -> Snap {
-        Snap {
-            kind: self.draft.tool(),
-            anchor: self.draft.line_anchor(),
-            curve: self.draft.curve_snap(),
-            close: self.draft.close_target(),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.draft.cancel();
-        self.pending = None;
-    }
-
-    fn polygon(&self) -> Option<(usize, bool)> {
-        Some(self.draft.polygon())
-    }
-
-    fn set_polygon_options(&mut self, sides: usize, circumscribed: bool) {
-        self.draft.set_polygon(sides, circumscribed);
     }
 }
 
@@ -590,6 +632,8 @@ pub struct ToolHost {
     active: Box<dyn Tool>,
     /// Polygon sides and kind, kept across tool changes as they always were.
     polygon: (usize, bool),
+    /// The Star tool's options, kept the same way.
+    star: crate::star::Options,
 }
 
 impl Default for ToolHost {
@@ -599,6 +643,7 @@ impl Default for ToolHost {
         Self {
             active: Box::new(select),
             polygon,
+            star: crate::star::Options::default(),
         }
     }
 }
@@ -636,6 +681,9 @@ impl ToolHost {
         if let Some(p) = self.active.polygon() {
             self.polygon = p;
         }
+        if let Some(s) = self.active.star() {
+            self.star = s;
+        }
         self.active = tool;
     }
 
@@ -660,8 +708,12 @@ impl ToolHost {
         if let Some(p) = self.active.polygon() {
             self.polygon = p;
         }
+        if let Some(s) = self.active.star() {
+            self.star = s;
+        }
         let mut t = DrawTool::new(kind, layer);
         t.set_polygon(self.polygon.0, self.polygon.1);
+        t.set_star_options(self.star);
         self.active = Box::new(t);
     }
 }
