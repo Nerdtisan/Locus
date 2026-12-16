@@ -1433,7 +1433,8 @@ pub(crate) fn row(
             ask = Some(Ask::Edit(BrushId::new(u.brush), b));
         }
     }
-    let n = doc.brush_users(BrushId::new(u.brush)).len();
+    // Paths, not the points that carry the brush with them (#765).
+    let n = super::brushes::brush_paths(doc, BrushId::new(u.brush));
     if n > 1 && !this_line {
         ui.weak(format!(
             "Editing the brush changes all {n} objects drawn with it."
@@ -1588,6 +1589,41 @@ mod tests {
             panic!("a line edit");
         };
         assert!(back.tweaks.is_none());
+    }
+
+    /// #765: a line's end points carry its brush but aren't counted.
+    #[test]
+    fn the_shared_note_counts_lines_not_points() {
+        let mut ed = locus_doc::Editor::new(Document::new());
+        let id = ed
+            .apply(&Command::AddBrush {
+                brush: nib_of(0.5, 3.0),
+                apply: Vec::new(),
+            })
+            .unwrap()
+            .brushes[0];
+        let mut style = locus_doc::Style::default();
+        style.line.brush = Some(BrushUse::new(id.get()));
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                geom,
+                style: style.clone(),
+            })
+            .unwrap()
+            .entities[0]
+        };
+        for y in [0.0, 20.0] {
+            let [start, end] = [0.0, 10.0].map(|x| {
+                add(locus_doc::Geom::Point {
+                    pos: locus_geom::Vec2::new(x, y),
+                })
+            });
+            add(locus_doc::Geom::Line { start, end });
+        }
+        assert_eq!(ed.document().brush_users(id).len(), 6);
+        assert_eq!(super::super::brushes::brush_paths(ed.document(), id), 2);
     }
 
     /// What a line can't have for itself still edits the brush, without

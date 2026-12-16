@@ -500,7 +500,7 @@ fn copy_of(b: &Brush) -> Brush {
 
 /// How many paths are drawn with brush `id`. `brush_users` also lists a new
 /// line's end points, which show no brush, and each side of a rectangle.
-fn brush_paths(doc: &locus_doc::Document, id: BrushId) -> usize {
+pub(crate) fn brush_paths(doc: &locus_doc::Document, id: BrushId) -> usize {
     let mut seen = std::collections::BTreeSet::new();
     let mut n = 0;
     for e in doc.brush_users(id) {
