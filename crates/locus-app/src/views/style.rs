@@ -864,8 +864,23 @@ impl AppState {
     /// current style's.
     pub(crate) fn apply_scheme_colour(&mut self, rgb: [u8; 3], stroke: bool) {
         let doc = self.doc.sketcher.document();
-        let ids = styled(doc, &self.selected());
+        let mut ids = styled(doc, &self.selected());
         if stroke {
+            // A click inside a shape selects its region and none of its
+            // curves: the outline is the curves around the region.
+            if ids.is_empty() && !self.selection.regions.selected.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let picked = &self.selection.regions.selected;
+                ids = self
+                    .regions()
+                    .iter()
+                    .filter(|r| picked.contains(&r.key))
+                    .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+                    .flat_map(|l| &l.edges)
+                    .map(|e| EntityId::new(e.source))
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+            }
             if !ids.is_empty() {
                 let patch = StylePatch {
                     stroke: Some(locus_doc::Stroke::Colour(rgb)),

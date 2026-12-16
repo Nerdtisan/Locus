@@ -1765,6 +1765,11 @@ mod clicks {
         }
 
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.raw_frame(events).cleared()
+        }
+
+        /// A frame with its texture changes still in it.
+        fn raw_frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.clock += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
@@ -1774,9 +1779,7 @@ mod clicks {
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
-            self.ctx
-                .run_ui(input, |ui| eframe::App::ui(app, ui, frame))
-                .cleared()
+            self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
         }
 
         /// A press and a release at `p`, a frame apart, then a few frames.
@@ -2244,6 +2247,173 @@ mod clicks {
                 egui::Popup::close_all(&rig.ctx);
                 rig.frame(Vec::new());
             }
+        }
+    }
+
+    /// Draws one window's frame as eframe's renderer does: take the new
+    /// textures, draw, then drop the freed ones. Returns how many shapes
+    /// asked for a texture the renderer doesn't have.
+    fn render(
+        mut out: egui::FullOutput,
+        textures: &std::cell::RefCell<std::collections::HashSet<egui::TextureId>>,
+    ) -> usize {
+        fn used(shape: &egui::Shape, into: &mut Vec<egui::TextureId>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| used(s, into)),
+                egui::Shape::Rect(r) => into.push(r.fill_texture_id()),
+                egui::Shape::Mesh(m) => into.push(m.texture_id),
+                _ => {}
+            }
+        }
+        let mut live = textures.borrow_mut();
+        live.extend(out.textures_delta.set.keys().copied());
+        let mut ids = Vec::new();
+        for s in &out.shapes {
+            used(&s.shape, &mut ids);
+        }
+        let missing = ids
+            .iter()
+            .filter(|id| **id != egui::TextureId::default() && !live.contains(id))
+            .count();
+        for id in &out.textures_delta.free {
+            live.remove(id);
+        }
+        out.textures_delta.clear();
+        missing
+    }
+
+    /// #623: the picker has all its controls on screen, however many panes
+    /// are in windows of their own. egui's picker draws its gradients from a
+    /// cache that each window's frame empties.
+    #[test]
+    fn a_colour_picker_draws_in_full_beside_pane_windows() {
+        use crate::layout::Tab;
+        use std::{cell::RefCell, rc::Rc};
+        for windows in [vec![], vec![Tab::History], vec![Tab::History, Tab::Colours]] {
+            let mut rig = Rig::with_a_selected_line();
+            rig.ctx.set_embed_viewports(false);
+            let textures: Rc<RefCell<std::collections::HashSet<egui::TextureId>>> = Rc::default();
+            let shared = textures.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 320.0))),
+                    focused: false,
+                    ..Default::default()
+                };
+                render(ctx.run_ui(input, |ui| show(ui)), &shared);
+            });
+            for tab in &windows {
+                rig.app.undock(*tab, Pos2::ZERO, vec2(300.0, 300.0));
+            }
+            for _ in 0..6 {
+                let out = rig.raw_frame(Vec::new());
+                render(out, &textures);
+            }
+            let mut wells = rig.find(egui::Role::ColorWell, "Color");
+            wells.retain(|r| r.width() > 8.0 && r.height() > 8.0);
+            assert!(wells.len() >= 2, "{wells:?}");
+            // Each of them: the Inspector's Stroke and the Browser's.
+            for well in wells {
+                let p = well.center();
+                let button = |pressed| Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut events = vec![
+                    vec![Event::PointerMoved(p)],
+                    vec![button(true)],
+                    vec![button(false)],
+                ];
+                events.resize(10, vec![]);
+                let mut missing = Vec::new();
+                for e in events {
+                    let out = rig.raw_frame(e);
+                    missing.push(render(out, &textures));
+                }
+                assert!(
+                    egui::Popup::is_any_open(&rig.ctx),
+                    "opened with {windows:?}"
+                );
+                assert!(
+                    missing.iter().all(|n| *n == 0),
+                    "shapes without their texture, per frame, with {windows:?}: {missing:?}"
+                );
+                for label in ["Saturation and brightness", "Hue"] {
+                    let found = rig.find(egui::Role::Slider, label);
+                    assert_eq!(found.len(), 1, "{label}, from {well:?}");
+                }
+                egui::Popup::close_all(&rig.ctx);
+                for _ in 0..3 {
+                    let out = rig.raw_frame(Vec::new());
+                    render(out, &textures);
+                }
+            }
+        }
+    }
+
+    /// #623: Shift+click on a scheme colour outlines a rectangle that was
+    /// selected by clicking inside it, which selects its region and none of
+    /// its curves.
+    #[test]
+    fn shift_click_on_a_scheme_colour_outlines_the_selected_region() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.rebuild();
+        let region = rig.app.state.regions()[0].clone();
+        rig.app.state.selection.items.clear();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(region.key.clone());
+        rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+            uid: 1,
+            name: "Autumn".to_owned(),
+            colours: vec![locus_export::library::LibColour {
+                name: String::new(),
+                rgb: [183, 65, 14],
+            }],
+        }];
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let tiles = rig.find(egui::Role::Button, "#b7410e");
+        let Some(tile) = tiles.first() else {
+            panic!("the scheme's colour isn't in the pane");
+        };
+        let at = tile.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::SHIFT,
+        };
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(at),
+        ]);
+        rig.frame(vec![button(true)]);
+        rig.frame(vec![button(false)]);
+        rig.frame(Vec::new());
+        for e in &region.outer.edges {
+            let id = locus_doc::EntityId::new(e.source);
+            let stroke = rig.app.state.document().entity(id).map(|e| e.style.stroke);
+            assert_eq!(stroke, Some(locus_doc::Stroke::Colour([183, 65, 14])));
         }
     }
 
