@@ -107,6 +107,9 @@ pub struct Marking {
     pub held: bool,
     /// When it opened (egui time, s): a flick doesn't draw the menu.
     pub since: f64,
+    /// Opened from the keyboard (#722): the menu holds the focus and takes
+    /// the keys until it closes.
+    pub keys: bool,
 }
 
 impl Default for ViewState {

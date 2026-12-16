@@ -662,6 +662,7 @@ impl AppState {
             at,
             held,
             since: now,
+            keys: false,
         });
     }
 

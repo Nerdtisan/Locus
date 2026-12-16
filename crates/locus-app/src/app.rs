@@ -499,6 +499,11 @@ impl App {
                 Shell::Preferences => self.preferences.open(),
                 Shell::Save => self.files.save_now(&self.state),
                 // At the pointer, as Fusion's shortcut box (design §6.1).
+                Shell::MarkingMenu => {
+                    let now = ctx.input(|i| i.time);
+                    self.state
+                        .open_marking_by_keys(ctx.pointer_latest_pos(), now);
+                }
                 Shell::ToolSearch => {
                     let at = ctx
                         .pointer_latest_pos()
@@ -1183,6 +1188,22 @@ impl eframe::App for App {
             dragged: None,
         };
         let dock_rect = ui.available_rect_before_wrap();
+        // Opened from the keyboard, the marking menu goes before the canvas
+        // and takes this frame's keys, so no tool acts on them (#722).
+        let marking_keys = viewer.state.marking().is_some_and(|(m, _)| m.keys);
+        if marking_keys {
+            let ctx = ui.ctx().clone();
+            let mut cx = Cx {
+                state: &mut *viewer.state,
+                settings: &mut *viewer.settings,
+                plugins: Some(&mut *viewer.plugins),
+            };
+            crate::views::marking_menu::show(&ctx, viewer.registry, &mut cx);
+            ctx.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+            });
+        }
         DockArea::new(&mut self.dock)
             .style(dock_style(ui.style(), &tk))
             .show_leaf_collapse_buttons(false)
@@ -1202,7 +1223,9 @@ impl eframe::App for App {
         self.pane_windows(&ctx);
         crate::views::machine_profile::profile_offer_window(&ctx, &mut self.state);
         let mut cx = cx!(self);
-        crate::views::marking_menu::show(&ctx, &self.registry, &mut cx);
+        if !marking_keys {
+            crate::views::marking_menu::show(&ctx, &self.registry, &mut cx);
+        }
         self.search
             .show(&ctx, &self.registry, &mut cx, &self.toolbar);
         self.sync_pins();
@@ -2126,6 +2149,222 @@ mod clicks {
         assert!(combos.iter().any(|t| t == "None"), "{combos:?}");
         rig.app.state.redo();
         assert!(rig.app.state.drawing_style().line.brush.is_some());
+    }
+
+    impl Rig {
+        fn key(&mut self, key: egui::Key, modifiers: Modifiers) {
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }]);
+            }
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+        }
+
+        /// The focused widget's label, "" when nothing is focused.
+        fn focused(&self) -> String {
+            let id = self.ctx.memory(|m| m.focused());
+            self.ctx.viewport(|v| {
+                id.and_then(|id| v.prev_pass.widgets.info(id))
+                    .and_then(|i| i.label.clone())
+                    .unwrap_or_default()
+            })
+        }
+
+        fn with_a_selected_line() -> Self {
+            let mut rig = Self::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.select_all();
+            rig.app.state.rebuild();
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            rig
+        }
+    }
+
+    fn keys_open(rig: &Rig) -> bool {
+        rig.app.state.marking().is_some_and(|(m, _)| m.keys)
+    }
+
+    /// #722: Shift+F10 and the Menu key open the marking menu with the focus
+    /// on it, the selection kept, and Esc closes it.
+    #[test]
+    fn the_marking_menu_opens_from_the_keyboard() {
+        for (key, modifiers) in [
+            (egui::Key::F10, Modifiers::SHIFT),
+            (egui::Key::Menu, Modifiers::NONE),
+        ] {
+            let mut rig = Rig::with_a_selected_line();
+            let before = rig.app.state.selection.items.clone();
+            rig.key(key, modifiers);
+            assert!(keys_open(&rig), "{key:?}");
+            assert!(!rig.focused().is_empty(), "a ring button has the focus");
+            assert_eq!(rig.app.state.selection.items, before);
+            rig.key(egui::Key::Escape, Modifiers::NONE);
+            assert!(rig.app.state.marking().is_none());
+            assert!(rig.ctx.memory(|m| m.focused()).is_none());
+        }
+    }
+
+    /// Left and Right go round the ring's enabled buttons; Down goes into
+    /// the list and Up from its first row comes back.
+    #[test]
+    fn arrows_move_round_the_ring_and_into_the_list() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.key(egui::Key::F10, Modifiers::SHIFT);
+        let first = rig.focused();
+        let mut seen = vec![first.clone()];
+        for _ in 0..8 {
+            rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+            let now = rig.focused();
+            if now == first {
+                break;
+            }
+            assert!(!seen.contains(&now), "{now} twice in {seen:?}");
+            seen.push(now);
+        }
+        assert_eq!(rig.focused(), first, "it comes round");
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert!(seen.iter().any(|l| l == "Delete"), "{seen:?}");
+        rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(Some(&rig.focused()), seen.last());
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(rig.focused().starts_with("Constrain"), "{}", rig.focused());
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(!rig.focused().starts_with("Constrain"));
+        rig.key(egui::Key::ArrowUp, Modifiers::NONE);
+        rig.key(egui::Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(rig.focused(), first);
+    }
+
+    /// Disabled actions never take the focus, and Tab stays in the menu.
+    #[test]
+    fn tab_stays_in_the_marking_menu_and_skips_disabled() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let reg = crate::actions::Registry::default();
+        let disabled: Vec<String> = crate::actions::MARKING_RING
+            .iter()
+            .filter_map(|id| reg.get(id))
+            .filter(|a| !reg.enabled(a, &rig.app.state).yes())
+            .map(|a| reg.label(a, &rig.app.state).into_owned())
+            .collect();
+        assert!(!disabled.is_empty());
+        rig.key(egui::Key::F10, Modifiers::SHIFT);
+        for _ in 0..30 {
+            let label = rig.focused();
+            assert!(!label.is_empty());
+            assert!(!disabled.contains(&label), "{label} is disabled");
+            let id = rig.ctx.memory(|m| m.focused()).unwrap();
+            assert!(rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .get(id)
+                    .is_some_and(|w| w.enabled && w.layer_id.order == egui::Order::Foreground)
+            }));
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert!(keys_open(&rig));
+    }
+
+    /// Enter runs the focused action and closes the menu.
+    #[test]
+    fn enter_runs_the_focused_marking_action() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.key(egui::Key::F10, Modifiers::SHIFT);
+        for _ in 0..8 {
+            if rig.focused() == "Delete" {
+                break;
+            }
+            rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+        }
+        assert_eq!(rig.focused(), "Delete");
+        let before = rig.app.state.doc.scene.items.len();
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(rig.app.state.marking().is_none());
+        assert!(rig.app.state.doc.scene.items.len() < before);
+    }
+
+    /// Constrain opens with Right, Left and Esc come back out of it.
+    #[test]
+    fn the_constrain_submenu_opens_and_closes_from_the_keyboard() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.key(egui::Key::F10, Modifiers::SHIFT);
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE);
+        for leave in [egui::Key::ArrowLeft, egui::Key::Escape] {
+            assert!(rig.focused().starts_with("Constrain"), "{}", rig.focused());
+            rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+            assert!(!rig.focused().starts_with("Constrain"), "into the submenu");
+            assert!(!rig.focused().is_empty());
+            rig.key(leave, Modifiers::NONE);
+            assert!(keys_open(&rig), "{leave:?} leaves only the submenu");
+            assert!(!egui::Popup::is_any_open(&rig.ctx));
+        }
+        assert!(rig.focused().starts_with("Constrain"));
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(
+            !rig.focused().starts_with("Constrain"),
+            "Enter opens it too"
+        );
+    }
+
+    /// A right-click still opens it for the mouse: nothing is focused.
+    #[test]
+    fn a_right_click_opens_the_marking_menu_without_the_focus() {
+        let mut rig = Rig::with_a_selected_line();
+        let p = rig.app.state.view.rect.center() + vec2(200.0, 150.0);
+        let button = |pressed| Event::PointerButton {
+            pos: p,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(p)]);
+        rig.frame(Vec::new());
+        rig.frame(vec![button(true)]);
+        rig.frame(vec![button(false)]);
+        for _ in 0..30 {
+            rig.frame(Vec::new());
+        }
+        let (m, _) = rig.app.state.marking().unwrap();
+        assert!(!m.keys);
+        assert!(rig.ctx.memory(|m| m.focused()).is_none());
+    }
+
+    /// While it is open, a tool's key does nothing.
+    #[test]
+    fn tool_keys_wait_for_the_marking_menu() {
+        let mut rig = Rig::with_a_selected_line();
+        let p = rig.app.state.view.rect.center() + vec2(200.0, 150.0);
+        rig.frame(vec![Event::PointerMoved(p)]);
+        rig.frame(Vec::new());
+        rig.key(egui::Key::F10, Modifiers::SHIFT);
+        let tool = rig.app.state.tools.host.kind();
+        rig.ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        rig.key(egui::Key::L, Modifiers::NONE);
+        assert_eq!(rig.app.state.tools.host.kind(), tool);
+        assert!(keys_open(&rig));
     }
 
     /// The A5 note (#622): with a brushed line selected and the Brushes
