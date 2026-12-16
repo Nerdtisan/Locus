@@ -68,4 +68,6 @@ goldens! {
     mixed_matches_golden: "mixed",
     // Cubic Béziers (#159): a closed arch + line, and an open S-curve on a Draw layer.
     beziers_match_golden: "beziers",
+    // Copies of a circle along a line, offset to one side (#629).
+    path_pattern_matches_golden: "path-pattern",
 }

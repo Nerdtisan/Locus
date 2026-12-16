@@ -14,7 +14,9 @@ use crate::state::{AppState, to_display, to_stored};
 use crate::theme::{DragStep, Edit};
 use crate::views::icons;
 use egui::{TextEdit, Ui};
-use locus_doc::{Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind};
+use locus_doc::{
+    Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind, Rotation, Spread,
+};
 use std::collections::BTreeMap;
 
 /// How many suppress checkboxes one pattern shows (the rest stay usable via
@@ -44,6 +46,21 @@ fn fields(kind: &RecipeKind) -> Vec<(&'static str, String)> {
         RecipeKind::Circular { count, angle, .. } => {
             vec![("count", count.clone()), ("angle °", angle.clone())]
         }
+        RecipeKind::AlongPath {
+            spread,
+            start,
+            end,
+            offset,
+            ..
+        } => vec![
+            match spread {
+                Spread::Count(n) => ("count", n.clone()),
+                Spread::Spacing(mm) => ("spacing", mm.clone()),
+            },
+            ("start", start.clone()),
+            ("end", end.clone()),
+            ("offset", offset.clone()),
+        ],
         _ => Vec::new(),
     }
 }
@@ -73,6 +90,20 @@ pub(crate) fn with_field(kind: &RecipeKind, idx: usize, text: String) -> RecipeK
                 *angle = text;
             }
         }
+        RecipeKind::AlongPath {
+            spread,
+            start,
+            end,
+            offset,
+            ..
+        } => match idx {
+            0 => match spread {
+                Spread::Count(s) | Spread::Spacing(s) => *s = text,
+            },
+            1 => *start = text,
+            2 => *end = text,
+            _ => *offset = text,
+        },
         _ => {}
     }
     k
@@ -85,7 +116,15 @@ fn detail(r: &Recipe, units: Units) -> String {
             Some(d) => format!("{}×{}", dir1.count.trim(), d.count.trim()),
             None => format!("{}×", dir1.count.trim()),
         },
-        RecipeKind::Circular { count, .. } => format!("{}×", count.trim()),
+        RecipeKind::Circular { count, .. }
+        | RecipeKind::AlongPath {
+            spread: Spread::Count(count),
+            ..
+        } => format!("{}×", count.trim()),
+        RecipeKind::AlongPath {
+            spread: Spread::Spacing(mm),
+            ..
+        } => format!("every {}", mm.trim()),
         RecipeKind::Offset { distance, expr, .. } => match expr {
             Some(e) => e.clone(),
             None => units.format_len(*distance),
@@ -179,7 +218,8 @@ impl RecipesView {
         for (i, (label, current)) in fields(&r.kind).into_iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(label);
-                let is_len = label.starts_with("spacing");
+                let is_len =
+                    matches!(label, "start" | "end" | "offset") || label.starts_with("spacing");
                 let current = if is_len {
                     to_display(&current, units)
                 } else {
@@ -220,7 +260,7 @@ impl RecipesView {
                 }
             });
         }
-        if let Some(kind) = linear_options(ui, &r.kind) {
+        if let Some(kind) = linear_options(ui, &r.kind).or_else(|| path_options(ui, &r.kind)) {
             cmds.push(Command::EditRecipe { id: rid, kind });
         }
         if let RecipeKind::Circular {
@@ -285,6 +325,50 @@ impl RecipesView {
             }
         });
     }
+}
+
+/// How a pattern on a path turns its copies, in its dialog and its row.
+pub(crate) fn rotation_box(ui: &mut Ui, value: &mut Rotation) {
+    let label = |r: Rotation| match r {
+        Rotation::Along => "Lie along path",
+        Rotation::FromStart => "Turn from start",
+        Rotation::Upright => "Upright",
+    };
+    egui::ComboBox::from_id_salt("path-pattern-rotation")
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for r in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
+                ui.selectable_value(value, r, label(r));
+            }
+        });
+}
+
+/// A pattern on a path's switches (#629), and the kind they change it to.
+fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
+    let mut next = kind.clone();
+    let RecipeKind::AlongPath {
+        spread,
+        rotation,
+        flip,
+        ..
+    } = &mut next
+    else {
+        return None;
+    };
+    ui.horizontal(|ui| {
+        let spacing = matches!(spread, Spread::Spacing(_));
+        match crate::theme::segmented(ui, spacing, &[(false, "Count"), (true, "Spacing")]) {
+            Some(true) if !spacing => *spread = Spread::Spacing("20".to_owned()),
+            Some(false) if spacing => *spread = Spread::Count("6".to_owned()),
+            _ => {}
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("rotation");
+        rotation_box(ui, rotation);
+    });
+    crate::theme::checkbox(ui, flip, "flip direction");
+    (next != *kind).then_some(next)
 }
 
 /// A rectangular pattern's other options, as when it is made (#588): each

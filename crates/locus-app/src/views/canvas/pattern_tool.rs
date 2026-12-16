@@ -244,7 +244,7 @@ pub(crate) fn recipe_preview(doc: &Document, cmd: &Command) -> Vec<Shape> {
 }
 
 /// [`recipe_preview`], or why the document refuses the recipe (#588).
-fn try_recipe_preview(doc: &Document, cmd: &Command) -> Result<Vec<Shape>, String> {
+pub(super) fn try_recipe_preview(doc: &Document, cmd: &Command) -> Result<Vec<Shape>, String> {
     let first_new = doc.next_id();
     let mut ed = Editor::new(doc.clone());
     ed.apply(cmd).map_err(|e| e.to_string())?;

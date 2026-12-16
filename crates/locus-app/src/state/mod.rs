@@ -172,6 +172,10 @@ impl AppState {
                 }
             }
             Modify::Pattern(_) => self.tools.pattern.begin(),
+            Modify::PatternOnPath => {
+                let selected = self.selection.items.iter().next().is_some();
+                self.tools.path_pattern.begin(selected);
+            }
             Modify::TextOnPath => {
                 // A text already selected is the one to bind.
                 let doc = self.doc.sketcher.document();
