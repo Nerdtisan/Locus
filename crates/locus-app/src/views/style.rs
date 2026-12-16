@@ -19,6 +19,7 @@ use locus_doc::{
     Command, Document, EntityId, Fill, Geom, OperationKind, Stroke, Style, StylePatch,
     operation::MAX_PEN,
 };
+use locus_export::library::{LibDash, Library};
 use locus_region::RegionKey;
 use locus_stroke::{DEFAULT_MITER, MAX_MITER, MIN_MITER, ProfilePreset, WidthProfile};
 
@@ -323,7 +324,7 @@ const RESULT_PENDING: &str = "locus.result_style.pending";
 
 impl AppState {
     /// The Style section: the selection's style, or the current style.
-    pub(crate) fn style_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let ids = styled(doc, &self.selected());
         let nothing = self.selection.items.is_empty();
@@ -349,7 +350,7 @@ impl AppState {
             let shown = self.drawing_style();
             let shared = Shared::of(std::slice::from_ref(&shown));
             let ask = super::brush_ui::row(ui, doc, &shared);
-            let patch = fields(ui, shared, [0, 0, 0]);
+            let patch = fields(ui, shared, [0, 0, 0], lib);
             let s = shown.clone().patched(&patch);
             if s != shown && s.validate().is_ok() {
                 self.doc.current_style = s;
@@ -364,12 +365,12 @@ impl AppState {
             ui.weak("Points have no style.");
             return;
         }
-        self.edit_styles(ui, ids);
+        self.edit_styles(ui, ids, lib);
     }
 
     /// Edit the style of `ids`, held until the pointer is released and no
     /// field has focus, then applied as one `SetStyle` (one undo step).
-    fn edit_styles(&mut self, ui: &mut Ui, ids: Vec<EntityId>) {
+    fn edit_styles(&mut self, ui: &mut Ui, ids: Vec<EntityId>, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let styles: Vec<Style> = ids
             .iter()
@@ -408,7 +409,7 @@ impl AppState {
                     .clicked();
             });
         }
-        let edit = fields(ui, shown, layer_colour);
+        let edit = fields(ui, shown, layer_colour, lib);
         merge(&mut pending, &edit);
         // #619: cap, join, alignment and dashes reach the connected path, so
         // it stays one stroke; This curve keeps them on the selection.
@@ -513,7 +514,7 @@ impl AppState {
     /// The Outline section (#602): the outline style of the boolean
     /// results among the selected regions, with the same fields as an
     /// object's style, held until settled like them, then one undo step.
-    pub(crate) fn result_style_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn result_style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let mut ids: Vec<locus_doc::BooleanId> = self
             .selection
@@ -547,7 +548,7 @@ impl AppState {
             .filter(|(sel, _)| *sel == ids)
             .map(|(_, p)| p)
             .unwrap_or_default();
-        let edit = fields(ui, Shared::of(&styles).with(&pending), layer_colour);
+        let edit = fields(ui, Shared::of(&styles).with(&pending), layer_colour, lib);
         merge(&mut pending, &edit);
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if !pending.is_empty() && settled {
@@ -1156,32 +1157,74 @@ const DASH_PRESETS: [(&str, &[f64]); 5] = [
     ("Fine 1/1", &[1.0, 1.0]),
 ];
 
-/// Solid and the dash presets, as a grid of pictures (#517). `Some(None)` is
-/// Solid, `Some(Some(p))` a pattern; `solid` and `current` say which is
-/// chosen now.
-fn dash_grid(ui: &mut Ui, solid: bool, current: Option<&[f64]>) -> Option<Option<&'static [f64]>> {
-    let cells: Vec<crate::theme::PresetCell<'_>> = std::iter::once(("Solid", "No dashes"))
-        .chain(DASH_PRESETS.iter().map(|(n, _)| (*n, "Dashes")))
+/// The names a saved dash preset can't take.
+fn dash_names() -> Vec<&'static str> {
+    std::iter::once("Solid")
+        .chain(DASH_PRESETS.iter().map(|(n, _)| *n))
+        .collect()
+}
+
+/// Solid, the built-in dash presets and then the user's own (#721), as a
+/// grid of pictures (#517). `Some(None)` is Solid. A built-in one keeps the
+/// phase and corner alignment of `current`; a saved one brings its own.
+fn dash_grid(
+    ui: &mut Ui,
+    solid: bool,
+    current: Option<Dash>,
+    saved: &[LibDash],
+) -> Option<Option<Dash>> {
+    let n = 1 + DASH_PRESETS.len();
+    let pattern = |i: usize| -> &[f64] {
+        match i {
+            0 => &[],
+            i if i < n => DASH_PRESETS[i - 1].1,
+            i => saved[i - n].dash.pattern(),
+        }
+    };
+    let cells: Vec<crate::theme::PresetCell<'_>> = dash_names()
+        .into_iter()
+        .chain(saved.iter().map(|p| p.name.as_str()))
         .enumerate()
-        .map(|(i, (name, tip))| crate::theme::PresetCell {
+        .map(|(i, name)| crate::theme::PresetCell {
             name,
-            tip: tip.to_owned(),
-            selected: if i == 0 {
-                solid
-            } else {
-                current == Some(DASH_PRESETS[i - 1].1)
+            tip: match i {
+                0 => "No dashes".to_owned(),
+                i if i < n => "Dashes".to_owned(),
+                _ => format!("{name}: one of your presets"),
+            },
+            selected: match i {
+                0 => solid,
+                i if i < n => current.is_some_and(|d| d.pattern() == pattern(i)),
+                i => current == Some(saved[i - n].dash),
             },
         })
         .collect();
     let ink = ui.visuals().text_color();
-    let paint = |p: &egui::Painter, r: egui::Rect, i: usize| {
-        let pattern: &[f64] = if i == 0 { &[] } else { DASH_PRESETS[i - 1].1 };
-        paint_dashes(p, r, pattern, ink);
-    };
+    let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_dashes(p, r, pattern(i), ink);
     let Some(crate::theme::Click::Pick(at)) = crate::theme::preset_grid(ui, &cells, &paint) else {
         return None;
     };
-    Some((at > 0).then(|| DASH_PRESETS[at - 1].1))
+    if at == 0 {
+        return Some(None);
+    }
+    if let Some(p) = at.checked_sub(n).and_then(|i| saved.get(i)) {
+        super::style_presets::clicked(ui, "dashes", p.uid);
+        return Some(Some(p.dash));
+    }
+    let (phase, align) = current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
+    Some(Dash::new(pattern(at), phase, align).ok())
+}
+
+/// A saved dash preset's picture, for the library's Import list.
+pub(crate) fn dash_picture(ui: &mut Ui, dash: &Dash) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(48.0, 20.0), egui::Sense::hover());
+    paint_dashes(ui.painter(), r, dash.pattern(), ui.visuals().text_color());
+}
+
+/// A saved stroke preset's picture, for the library's Import list.
+pub(crate) fn strokes_picture(ui: &mut Ui, rows: &[StrokeLayer]) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(48.0, 20.0), egui::Sense::hover());
+    paint_strokes(ui.painter(), r, rows, ui.visuals().text_color());
 }
 
 /// A dash pattern (mm) drawn along the middle of `r`; solid when empty.
@@ -1424,20 +1467,30 @@ fn profile_graph(ui: &mut Ui, p: &WidthProfile) {
 
 /// The Dashes row (design §3, #427): Solid or a preset, then the dash/gap
 /// pairs, the phase and Align to corners.
-fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
+fn dashes_row(
+    ui: &mut Ui,
+    s: &Shared,
+    out: &mut StylePatch,
+    mixed: &dyn Fn(&mut Ui, bool),
+    lib: &mut Library,
+) {
     ui.label("Dashes");
     if set_by_the_brush(ui, s, "a brushed stroke is solid") {
         return;
     }
     ui.vertical(|ui| {
         let current = s.dash.flatten();
-        let chosen = dash_grid(ui, s.dash == Some(None), current.as_ref().map(|d| d.pattern()));
-        if let Some(c) = chosen {
-            out.dash = Some(c.and_then(|p| {
-                let (phase, align) = current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
-                Dash::new(p, phase, align).ok()
-            }));
+        if let Some(c) = dash_grid(ui, s.dash == Some(None), current, &lib.dashes) {
+            out.dash = Some(c);
         }
+        super::style_presets::controls(
+            ui,
+            "dashes",
+            &mut lib.dashes,
+            &dash_names(),
+            current,
+            "Give the line the dashes you want first",
+        );
         mixed(ui, s.dash.is_none());
         let Some(d) = current else {
             return;
@@ -1506,7 +1559,13 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
 /// extra stroke with its offset, width, colour, pen and dash. Rows paint in
 /// list order; Up and Down reorder, Remove drops a row, + adds a copy of the last row offset
 /// by its width. At most 15 extra strokes.
-fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
+fn strokes_row(
+    ui: &mut Ui,
+    s: &Shared,
+    out: &mut StylePatch,
+    mixed: &dyn Fn(&mut Ui, bool),
+    lib: &mut Library,
+) {
     ui.label("Strokes");
     ui.vertical(|ui| {
         ui.weak("Extra parallel strokes along the path: double lines, road markings, borders.");
@@ -1540,6 +1599,16 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                 vec![line(2.0 * w, 0.5 * w), line(-2.0 * w, 0.5 * w)],
             ),
         ];
+        // The user's own (#721), after the built-in ones.
+        let built_in = presets.len();
+        for p in &lib.strokes {
+            presets.push((
+                p.name.as_str(),
+                "One of your presets",
+                super::style_presets::strokes_for(p, w),
+            ));
+        }
+        let yours = built_in..presets.len();
         if !rows.is_empty() {
             presets.push(("None", "Remove every extra stroke", Vec::new()));
         }
@@ -1553,9 +1622,26 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
             .collect();
         let ink = ui.visuals().text_color();
         let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_strokes(p, r, &presets[i].2, ink);
+        let mut picked = None;
         if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
             preset = Some(presets[i].2.clone());
+            if yours.contains(&i) {
+                picked = Some(lib.strokes[i - built_in].uid);
+            }
         }
+        if let Some(uid) = picked {
+            super::style_presets::clicked(ui, "strokes", uid);
+        }
+        drop(cells);
+        drop(presets);
+        super::style_presets::controls(
+            ui,
+            "strokes",
+            &mut lib.strokes,
+            &["Double line", "Road", "Border", "None"],
+            (!rows.is_empty()).then(|| super::style_presets::strokes_to_keep(&rows, w)),
+            "Add the extra strokes you want first",
+        );
         if let Some(p) = preset {
             out.extra = Some(p);
             return;
@@ -1604,17 +1690,18 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                     changed = true;
                 }
                 let name = r.dash.map_or("Solid", |d| {
-                    DASH_PRESETS
-                        .iter()
-                        .find(|(_, p)| *p == d.pattern())
-                        .map_or("Custom", |(n, _)| *n)
+                    let saved = lib.dashes.iter().find(|p| p.dash == d);
+                    let built = DASH_PRESETS.iter().find(|(_, p)| *p == d.pattern());
+                    saved
+                        .map(|p| p.name.as_str())
+                        .or(built.map(|(n, _)| *n))
+                        .unwrap_or("Custom")
                 });
                 egui::ComboBox::from_id_salt(("stroke-dash", i))
                     .selected_text(name)
                     .show_ui(ui, |ui| {
-                        let now = r.dash.as_ref().map(|d| d.pattern());
-                        if let Some(c) = dash_grid(ui, r.dash.is_none(), now) {
-                            r.dash = c.and_then(|p| Dash::new(p, 0.0, DashAlign::Exact).ok());
+                        if let Some(c) = dash_grid(ui, r.dash.is_none(), r.dash, &lib.dashes) {
+                            r.dash = c;
                             changed = true;
                             ui.close();
                         }
@@ -1674,7 +1761,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
 
 /// Draw the fields; returns what the user changed this frame. Objects
 /// have no Fill: regions do (#451).
-fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
+fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3], lib: &mut Library) -> StylePatch {
     let mut out = StylePatch::default();
     let mixed = |ui: &mut Ui, m: bool| {
         if m {
@@ -1763,8 +1850,8 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
 
             profile_row(ui, &s, &mut out, &mixed);
             caps_joins(ui, &s, &mut out, &mixed);
-            dashes_row(ui, &s, &mut out, &mixed);
-            strokes_row(ui, &s, &mut out, &mixed);
+            dashes_row(ui, &s, &mut out, &mixed, lib);
+            strokes_row(ui, &s, &mut out, &mixed, lib);
 
             ui.label("Opacity");
             ui.horizontal(|ui| {
@@ -2627,7 +2714,7 @@ mod tests {
             };
             let mut got = None;
             let _ = ctx
-                .run_ui(input, |ui| got = dash_grid(ui, false, None))
+                .run_ui(input, |ui| got = dash_grid(ui, false, None, &[]))
                 .cleared();
             got
         };
@@ -2649,6 +2736,30 @@ mod tests {
         ] {
             got = got.or(frame(e));
         }
-        assert_eq!(got, Some(Some(DASH_PRESETS[0].1)));
+        let want = Dash::new(DASH_PRESETS[0].1, 0.0, DashAlign::Exact).ok();
+        assert_eq!(got, Some(want));
+    }
+
+    /// #721: a saved preset goes on as an ordinary style edit, so it is one
+    /// undo step, and the drawing keeps the dashes themselves.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn applying_a_saved_preset_is_one_undo_step() {
+        let mut c = AppState::default();
+        let id = line(&mut c, 0.0, Style::default());
+        let before = c.document().entity(id).unwrap().style.clone();
+        let dash = Dash::new(&[7.0, 1.0], 0.5, DashAlign::Exact).unwrap();
+        let mut lib = Library::default();
+        super::super::style_presets::add(&mut lib.dashes, &dash_names(), "Stitch", dash).unwrap();
+        c.apply_style_patch(
+            &[id],
+            StylePatch {
+                dash: Some(Some(lib.dashes[0].dash)),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(c.document().entity(id).unwrap().style.line.dash, Some(dash));
+        c.undo();
+        assert_eq!(c.document().entity(id).unwrap().style, before);
     }
 }

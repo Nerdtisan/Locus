@@ -15,7 +15,7 @@ use locus_export::library::{self, Choice, Fate, ImportPlan, Incoming, LibKind, L
 use crate::settings::Settings;
 
 /// The kinds, in the order the windows list them.
-pub const KINDS: [LibKind; 4] = LibKind::ALL;
+pub const KINDS: [LibKind; 6] = LibKind::ALL;
 
 /// The export window: which kinds go into the file.
 #[derive(Debug)]
@@ -215,6 +215,8 @@ fn items(n: usize) -> String {
 fn file_name(kinds: &BTreeSet<LibKind>) -> String {
     match kinds.iter().collect::<Vec<_>>().as_slice() {
         [LibKind::Gradients] => "gradients.locuslib".to_owned(),
+        [LibKind::Dashes] => "dash-presets.locuslib".to_owned(),
+        [LibKind::Strokes] => "stroke-presets.locuslib".to_owned(),
         [LibKind::Brushes] => "brushes.locuslib".to_owned(),
         [LibKind::Machines] => "machine-profiles.locuslib".to_owned(),
         [LibKind::Toolbar] => "toolbar-pins.locuslib".to_owned(),
@@ -393,6 +395,16 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
                 crate::views::brush_ui::picture(ui, b, egui::vec2(48.0, 20.0));
             }
         }
+        LibKind::Dashes => {
+            if let Some(d) = lib.dashes.get(index) {
+                crate::views::style::dash_picture(ui, &d.dash);
+            }
+        }
+        LibKind::Strokes => {
+            if let Some(s) = lib.strokes.get(index) {
+                crate::views::style::strokes_picture(ui, &s.strokes);
+            }
+        }
         LibKind::Machines | LibKind::Toolbar => {}
     }
 }
@@ -401,7 +413,7 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
 /// picture: a profile's format and bed, a toolbar group's pins.
 fn details(lib: &Library, kind: LibKind, i: usize) -> Option<String> {
     match kind {
-        LibKind::Gradients | LibKind::Brushes => None,
+        LibKind::Gradients | LibKind::Dashes | LibKind::Strokes | LibKind::Brushes => None,
         LibKind::Machines => lib.machines.get(i).map(|m| {
             let format = m.format.to_uppercase();
             m.bed.as_ref().map_or(format.clone(), |b| {
@@ -476,6 +488,8 @@ fn item_row(ui: &mut Ui, item: &Incoming, theirs: &Library, ours: &Library, choi
 fn name_of(lib: &Library, kind: LibKind, i: usize) -> String {
     match kind {
         LibKind::Gradients => lib.gradients.get(i).map(|g| g.name.clone()),
+        LibKind::Dashes => lib.dashes.get(i).map(|d| d.name.clone()),
+        LibKind::Strokes => lib.strokes.get(i).map(|s| s.name.clone()),
         LibKind::Brushes => lib.brushes.get(i).map(|b| b.name.clone()),
         LibKind::Machines => lib.machines.get(i).map(|m| m.name.clone()),
         LibKind::Toolbar => lib
