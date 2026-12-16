@@ -38,6 +38,8 @@ fn style(corner: Option<Artwork>, spacing: f64) -> LineStyle {
         name: String::new(),
         uid: 0,
         kind: BrushKind::Pattern {
+            mirror: false,
+            offset: 0.0,
             side: block(2.0, 2.0, [200, 0, 0]),
             inner: corner.clone(),
             outer: corner,
@@ -159,6 +161,8 @@ fn a_colour_split_after_placing_draws_as_before() {
             name: String::new(),
             uid: 0,
             kind: BrushKind::Pattern {
+                mirror: false,
+                offset: 0.0,
                 side,
                 inner: None,
                 outer: None,

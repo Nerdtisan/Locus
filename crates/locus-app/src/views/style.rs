@@ -324,7 +324,7 @@ const RESULT_PENDING: &str = "locus.result_style.pending";
 
 impl AppState {
     /// The Style section: the selection's style, or the current style.
-    pub(crate) fn style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
+    pub(crate) fn style_ui(&mut self, ui: &mut Ui, edit_all: &mut bool, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let ids = styled(doc, &self.selected());
         let nothing = self.selection.items.is_empty();
@@ -349,7 +349,8 @@ impl AppState {
             // New brush comes back with Redo.
             let shown = self.drawing_style();
             let shared = Shared::of(std::slice::from_ref(&shown));
-            let ask = super::brush_ui::row(ui, doc, &shared);
+            let size = self.brush_size_target();
+            let ask = super::brush_ui::row(ui, doc, &shared, size.as_ref(), None);
             let patch = fields(ui, shared, [0, 0, 0], lib, &mut None);
             let s = shown.clone().patched(&patch);
             if s != shown && s.validate().is_ok() {
@@ -365,12 +366,18 @@ impl AppState {
             ui.weak("Points have no style.");
             return;
         }
-        self.edit_styles(ui, ids, lib);
+        self.edit_styles(ui, ids, edit_all, lib);
     }
 
     /// Edit the style of `ids`, held until the pointer is released and no
     /// field has focus, then applied as one `SetStyle` (one undo step).
-    fn edit_styles(&mut self, ui: &mut Ui, ids: Vec<EntityId>, lib: &mut Library) {
+    fn edit_styles(
+        &mut self,
+        ui: &mut Ui,
+        ids: Vec<EntityId>,
+        edit_all: &mut bool,
+        lib: &mut Library,
+    ) {
         let doc = self.doc.sketcher.document();
         let styles: Vec<Style> = ids
             .iter()
@@ -393,7 +400,8 @@ impl AppState {
             .map(|(_, p)| p)
             .unwrap_or_default();
         let shown = Shared::of(&styles).with(&pending);
-        let ask = super::brush_ui::row(ui, doc, &shown);
+        let size = self.brush_size_target();
+        let ask = super::brush_ui::row(ui, doc, &shown, size.as_ref(), Some(edit_all));
         // The canvas draws plain lines until Stroke width is on, so a brush
         // or a width shape seems to do nothing (owner test, #430).
         let mut show = false;
@@ -1878,22 +1886,25 @@ fn fields(
                 ui.end_row();
 
                 ui.label("Width");
-                ui.horizontal(|ui| {
-                    let mut w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
-                    if ui
-                        .add(
-                            DragValue::new(&mut w)
-                                .range(0.001..=1000.0)
-                                .speed(0.01)
-                                .length(crate::theme::units(ui)),
-                        )
-                        .changed()
-                    {
-                        out.width = Some(w);
-                    }
-                    mixed(ui, s.width.is_none());
-                });
-                ui.end_row();
+                // #625: a brush has its own Size; Width does nothing to it.
+                if !set_by_the_brush(ui, &s, "Size, under Brush, sets how wide the line is") {
+                    ui.horizontal(|ui| {
+                        let mut w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
+                        if ui
+                            .add(
+                                DragValue::new(&mut w)
+                                    .range(0.001..=1000.0)
+                                    .speed(0.01)
+                                    .length(crate::theme::units(ui)),
+                            )
+                            .changed()
+                        {
+                            out.width = Some(w);
+                        }
+                        mixed(ui, s.width.is_none());
+                    });
+                    ui.end_row();
+                }
 
                 ui.label("Pen");
                 ui.horizontal(|ui| {
