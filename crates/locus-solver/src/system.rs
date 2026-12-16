@@ -141,6 +141,7 @@ impl System {
                 match k {
                     Coincident(..)
                     | Fix { .. }
+                    | ScaledOffset { .. }
                     | Midpoint { .. }
                     | Symmetric { .. }
                     | Collinear(..)
@@ -360,6 +361,7 @@ fn validate(sk: &Sketch) -> Result<(), SketchError> {
                 None
             }
             Fix { at, .. } => Some(at.x + at.y),
+            ScaledOffset { factor, .. } => Some(factor),
             Coincident(..) | PointOnCurve(..) | Aligned { .. } | RightAngle { .. } => None,
             Distance { .. } | HorizontalDistance { .. } | VerticalDistance { .. } => None,
         };
@@ -516,6 +518,16 @@ impl Ctx<'_> {
                 let (a, b) = self.line(line);
                 let d = self.p(p).minus(a.mid(b));
                 *out = [d.x, d.y];
+            }
+            ScaledOffset {
+                p,
+                from,
+                a,
+                b,
+                factor,
+            } => {
+                let (d, v) = (self.p(p).minus(self.p(from)), self.p(b).minus(self.p(a)));
+                *out = [d.x - v.x * factor, d.y - v.y * factor];
             }
             Fix { p, at } => {
                 let q = self.p(p);

@@ -20,22 +20,27 @@ use std::time::Instant;
 /// room for slow CI runners.
 const FRAME_BUDGET_MS: f64 = 16.0;
 
-#[test]
-fn drag_frames_stay_within_the_section_3_budget_at_500_entities() {
+/// The worst frame of each drag, in ms, where a frame costs the fastest of
+/// its `runs` timings.
+fn assert_drag_frames_within_budget(runs: usize) {
     let f = fixtures::generated(72);
     assert_eq!(f.exact.curves.len(), 504);
     for d in &f.drags {
-        let mut sk = f.exact.clone();
-        let mut solver = LmSolver::new();
-        let mut worst = 0.0f64;
-        // The first frame includes the drag's symbolic analysis.
-        for &to in &d.path {
-            let t = Instant::now();
-            let rep = solver.drag(&mut sk, d.point, to).unwrap();
-            worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
-            assert!(rep.converged && rep.at_target, "{}: {rep:?}", d.name);
+        let mut fastest = vec![f64::INFINITY; d.path.len()];
+        for _ in 0..runs {
+            // A new sketch and solver each run, so the first frame pays for
+            // the drag's symbolic analysis every time.
+            let mut sk = f.exact.clone();
+            let mut solver = LmSolver::new();
+            for (&to, best) in d.path.iter().zip(&mut fastest) {
+                let t = Instant::now();
+                let rep = solver.drag(&mut sk, d.point, to).unwrap();
+                *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                assert!(rep.converged && rep.at_target, "{}: {rep:?}", d.name);
+            }
+            assert!(check::satisfied(&sk), "{}", d.name);
         }
-        assert!(check::satisfied(&sk), "{}", d.name);
+        let worst = fastest.into_iter().fold(0.0, f64::max);
         println!("{}: worst frame {worst:.2} ms", d.name);
         assert!(
             worst < FRAME_BUDGET_MS,
@@ -43,6 +48,27 @@ fn drag_frames_stay_within_the_section_3_budget_at_500_entities() {
             d.name
         );
     }
+}
+
+/// Timed once, a frame that the OS preempts on a shared CI runner looks like
+/// a slow solve (#751: 24.8 ms against a usual ~1.5 ms). The solve is
+/// deterministic, so frame k does the same work in every run: the fastest of
+/// its runs is the solver's cost and the rest is the machine. This is still
+/// the worst frame against the full 16 ms. A median or percentile over the
+/// frames would let one genuinely slow frame through; this doesn't, because
+/// that frame is slow in every run.
+#[test]
+fn drag_frames_stay_within_the_section_3_budget_at_500_entities() {
+    assert_drag_frames_within_budget(7);
+}
+
+/// The strict form, every frame timed once, as a user feels it. Ignored by
+/// default because noise on a shared runner fails it; run it on a quiet
+/// machine and for performance work (#732).
+#[test]
+#[ignore = "timing-sensitive; run locally with --ignored"]
+fn drag_frames_stay_within_the_section_3_budget_timed_once() {
+    assert_drag_frames_within_budget(1);
 }
 
 /// A point on a fixed circle, dragged outside it.

@@ -11,6 +11,7 @@
 //! plan predicts their IDs: the document hands out IDs sequentially
 //! (ADR 0003), and a compound runs its commands in order.
 
+use crate::oval;
 use crate::scene::Shape;
 use crate::shapes;
 use crate::star;
@@ -54,6 +55,18 @@ pub enum Tool {
     /// Centre, then the tip of a point; points and inner radius in the Star
     /// dialog or the heads-up fields (#624).
     Star,
+    /// An ellipse: centre, end of an axis, then the width (#648).
+    Ellipse,
+    /// An ellipse in the box between two opposite corners.
+    EllipseBox,
+    /// An ellipse from both ends of an axis, then the width.
+    EllipseEnds,
+    /// An egg: centre, its small end, then the width (#648).
+    Ovoid,
+    /// An egg in the box between two opposite corners.
+    OvoidBox,
+    /// An egg from its big end to its small end, then the width.
+    OvoidEnds,
     /// Centre, centre, then the width (#158).
     Slot,
     /// Bézier pen: click for corners, click-drag for smooth points (#160).
@@ -69,8 +82,22 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// What an Ellipse or Ovoid tool draws, and how it is placed (#648).
+    pub fn oval(self) -> Option<(oval::Kind, oval::Way)> {
+        use oval::{Kind, Way};
+        Some(match self {
+            Tool::Ellipse => (Kind::Ellipse, Way::Centre),
+            Tool::EllipseBox => (Kind::Ellipse, Way::Box),
+            Tool::EllipseEnds => (Kind::Ellipse, Way::Ends),
+            Tool::Ovoid => (Kind::Ovoid, Way::Centre),
+            Tool::OvoidBox => (Kind::Ovoid, Way::Box),
+            Tool::OvoidEnds => (Kind::Ovoid, Way::Ends),
+            _ => return None,
+        })
+    }
+
     #[cfg(test)]
-    pub const DRAWING: [Tool; 17] = [
+    pub const DRAWING: [Tool; 23] = [
         Tool::Point,
         Tool::Line,
         Tool::RectCorner,
@@ -85,6 +112,12 @@ impl Tool {
         Tool::Polygon,
         Tool::PolygonEdge,
         Tool::Star,
+        Tool::Ellipse,
+        Tool::EllipseBox,
+        Tool::EllipseEnds,
+        Tool::Ovoid,
+        Tool::OvoidBox,
+        Tool::OvoidEnds,
         Tool::Slot,
         Tool::Bezier,
         Tool::Text,
@@ -105,6 +138,12 @@ impl Tool {
             Tool::Polygon => "Polygon",
             Tool::PolygonEdge => "Edge Polygon",
             Tool::Star => "Star",
+            Tool::Ellipse => "Center Ellipse",
+            Tool::EllipseBox => "2-Point Ellipse",
+            Tool::EllipseEnds => "3-Point Ellipse",
+            Tool::Ovoid => "Center Ovoid",
+            Tool::OvoidBox => "2-Point Ovoid",
+            Tool::OvoidEnds => "3-Point Ovoid",
             Tool::Slot => "Slot",
             Tool::Bezier => "Bézier Pen",
             Tool::Text => "Text",
@@ -163,6 +202,24 @@ impl Tool {
             (Tool::Star, _) => {
                 "Star: click the tip of a point, or type the radius; Tab for points and the inner radius"
             }
+            (Tool::Ellipse, 0) => "Ellipse: click the centre",
+            (Tool::Ellipse, 1) => "Ellipse: click one end, or type the length",
+            (Tool::EllipseBox, 0) => "Ellipse: click one corner of the box around it",
+            (Tool::EllipseBox, _) => {
+                "Ellipse: click the opposite corner, or type the width; Tab for the height"
+            }
+            (Tool::EllipseEnds, 0) => "Ellipse: click one end",
+            (Tool::EllipseEnds, 1) => "Ellipse: click the other end, or type the length",
+            (Tool::Ellipse | Tool::EllipseEnds, _) => "Ellipse: click to set the width, or type it",
+            (Tool::Ovoid, 0) => "Ovoid: click the centre",
+            (Tool::Ovoid, 1) => "Ovoid: click the tip of the small end, or type the length",
+            (Tool::OvoidBox, 0) => "Ovoid: click one corner of the box around it",
+            (Tool::OvoidBox, _) => {
+                "Ovoid: click the opposite corner, or type the width; Tab for the height"
+            }
+            (Tool::OvoidEnds, 0) => "Ovoid: click the tip of the big end",
+            (Tool::OvoidEnds, 1) => "Ovoid: click the tip of the small end, or type the length",
+            (Tool::Ovoid | Tool::OvoidEnds, _) => "Ovoid: click to set the width, or type it",
             (Tool::Slot, 0) => "Slot: click the first centre",
             (Tool::Slot, 1) => "Slot: click the second centre",
             (Tool::Slot, _) => "Slot: click to set the width, or type it",
@@ -443,6 +500,21 @@ impl Plan {
         }
     }
 
+    /// Hold the existing `point` on what the click `n` snapped to.
+    fn join(&mut self, n: Node, point: EntityId) {
+        match n {
+            Node::New(_) => {}
+            Node::Existing(id, _) => self.constrain(Constraint::Coincident { a: point, b: id }),
+            Node::Origin => self.constrain(Constraint::Fix { point }),
+            Node::Midpoint(_, line) => self.constrain(Constraint::Midpoint { point, line }),
+            Node::OnCurve(_, curve) => self.constrain(Constraint::PointOnCurve { point, curve }),
+            Node::OnTwo(_, a, b) => {
+                self.constrain(Constraint::PointOnCurve { point, curve: a });
+                self.constrain(Constraint::PointOnCurve { point, curve: b });
+            }
+        }
+    }
+
     fn constrain(&mut self, constraint: Constraint) {
         self.commands.push(Command::AddConstraint { constraint });
         self.alloc();
@@ -490,6 +562,7 @@ pub struct Draft {
     sides: usize,
     circumscribed: bool,
     star: star::Options,
+    ovoid: oval::Options,
     /// An inner radius typed for the star being drawn, locked like `dims`.
     inner: Option<f64>,
     /// Pen: the last anchor's outgoing handle (set when it is smooth), and
@@ -523,6 +596,7 @@ impl Draft {
             sides: 6,
             circumscribed: false,
             star: star::Options::default(),
+            ovoid: oval::Options::default(),
             inner: None,
             out: None,
             last_curve: None,
@@ -552,6 +626,15 @@ impl Draft {
 
     pub fn set_star(&mut self, options: star::Options) {
         self.star = options.clamped();
+    }
+
+    /// How the Ovoid tools' next egg looks (#648).
+    pub fn ovoid(&self) -> oval::Options {
+        self.ovoid
+    }
+
+    pub fn set_ovoid(&mut self, options: oval::Options) {
+        self.ovoid = options.clamped();
     }
 
     /// Put new geometry on `layer`.
@@ -603,6 +686,10 @@ impl Draft {
             }
             Tool::Circle2 | Tool::Circle3 | Tool::Bezier | Tool::Text | Tool::Measure => true,
             Tool::ArcTangent | Tool::Paint => false,
+            Tool::Ellipse | Tool::Ovoid | Tool::EllipseEnds | Tool::OvoidEnds => {
+                self.nodes.len() < 2
+            }
+            Tool::EllipseBox | Tool::OvoidBox => false,
             // The "through" click is only a guide.
             Tool::ArcThreePoint => self.nodes.len() < 2,
         }
@@ -666,6 +753,12 @@ impl Draft {
             Tool::PolygonEdge => self.click_edge_polygon(here, plan),
             Tool::Star => self.click_star(here, plan, None),
             Tool::Slot => self.click_slot(here, plan, None),
+            Tool::Ellipse
+            | Tool::EllipseBox
+            | Tool::EllipseEnds
+            | Tool::Ovoid
+            | Tool::OvoidBox
+            | Tool::OvoidEnds => self.click_oval(here, pick.pos, plan, None),
             Tool::Bezier => self.pen(pick, None, doc_next_id),
             Tool::Text => self.click_text(here, plan),
             Tool::Measure => {
@@ -1278,6 +1371,119 @@ impl Draft {
         }
     }
 
+    /// The Ellipse and Ovoid tools (#648): a click on the way to the shape,
+    /// or the one that draws it. `width` is a typed width.
+    fn click_oval(&mut self, here: Node, cursor: Vec2, plan: Plan, width: Option<f64>) -> Outcome {
+        let Some((kind, way)) = self.tool.oval() else {
+            return Outcome::Pending;
+        };
+        match (way, self.nodes.len()) {
+            (_, 0) => {
+                self.nodes.push(here);
+                Outcome::Pending
+            }
+            (oval::Way::Box, _) => {
+                let frame = oval::in_box(self.nodes[0].pos(), self.rect_corner(cursor));
+                if frame.half.length() < MIN_SIZE_MM || frame.other < MIN_SIZE_MM {
+                    return Outcome::Pending;
+                }
+                let dims = self.dims;
+                let level = frame.half.x > 0.0;
+                let (length, width) = if level {
+                    (dims[0], dims[1])
+                } else {
+                    (dims[1], dims[0])
+                };
+                self.commit_oval(kind, way, frame, length, width, plan)
+            }
+            (_, 1) => {
+                let first = self.nodes[0];
+                if first.pos().distance(here.pos()) < MIN_SIZE_MM {
+                    return Outcome::Pending;
+                }
+                self.nodes.push(here);
+                Outcome::Pending
+            }
+            _ => {
+                let (from, to) = (self.nodes[0].pos(), self.nodes[1].pos());
+                let across = width.unwrap_or_else(|| oval::width_at(from, to, cursor));
+                if across < MIN_SIZE_MM {
+                    return Outcome::Pending;
+                }
+                let frame = oval::on_axis(way, from, to, across);
+                self.commit_oval(kind, way, frame, self.dims[0], width, plan)
+            }
+        }
+    }
+
+    fn commit_oval(
+        &mut self,
+        kind: oval::Kind,
+        way: oval::Way,
+        frame: oval::Frame,
+        length: Option<f64>,
+        width: Option<f64>,
+        mut plan: Plan,
+    ) -> Outcome {
+        let Some(made) = oval::make(
+            kind,
+            self.ovoid,
+            frame,
+            plan.next,
+            plan.layer,
+            plan.construction,
+            &plan.style,
+        ) else {
+            return Outcome::Rejected(match kind {
+                oval::Kind::Ovoid => "An ovoid has to be longer than it is wide",
+                oval::Kind::Ellipse => "That ellipse has no size",
+            });
+        };
+        let entities = made
+            .commands
+            .iter()
+            .filter(|c| matches!(c, Command::AddEntity { .. }))
+            .count();
+        plan.next += entities as u64;
+        plan.commands.extend(made.commands);
+        // Flipping an egg turns it end for end, so its points swap too.
+        let flipped = kind == oval::Kind::Ovoid && self.ovoid.flip;
+        let (near, far) = if flipped {
+            (made.ends[2], made.ends[0])
+        } else {
+            (made.ends[0], made.ends[2])
+        };
+        // What the clicks snapped to holds the points they placed.
+        match way {
+            oval::Way::Centre => {
+                plan.join(self.nodes[0], made.centre);
+                plan.join(self.nodes[1], near);
+            }
+            oval::Way::Ends => {
+                plan.join(self.nodes[0], far);
+                plan.join(self.nodes[1], near);
+            }
+            oval::Way::Box => {}
+        }
+        for (typed, a, b) in [
+            (length, made.ends[0], made.ends[2]),
+            (width, made.ends[1], made.ends[3]),
+        ] {
+            if let Some(d) = typed {
+                plan.constrain(Constraint::Distance {
+                    a,
+                    b,
+                    dim: Dimension::driving(d),
+                });
+            }
+        }
+        self.cancel();
+        Outcome::Commit(plan.finish(match kind {
+            oval::Kind::Ellipse => "Add ellipse",
+            oval::Kind::Ovoid => "Add ovoid",
+        }))
+    }
+
     fn click_slot(&mut self, here: Node, mut plan: Plan, width: Option<f64>) -> Outcome {
         match self.nodes.len() {
             0 => {
@@ -1443,6 +1649,48 @@ impl Draft {
                 }
                 return out;
             }
+            Tool::EllipseBox | Tool::OvoidBox if self.nodes.len() == 1 => {
+                let before = self.dims;
+                self.dims[self.field] = Some(value);
+                let plan = Plan::new(
+                    doc_next_id,
+                    self.layer,
+                    self.style.clone(),
+                    self.construction,
+                );
+                let out = self.click_oval(Node::New(cursor.pos), cursor.pos, plan, None);
+                if matches!(out, Outcome::Rejected(_)) {
+                    self.dims = before;
+                }
+                return out;
+            }
+            Tool::Ellipse | Tool::EllipseEnds | Tool::Ovoid | Tool::OvoidEnds => {
+                let plan = Plan::new(
+                    doc_next_id,
+                    self.layer,
+                    self.style.clone(),
+                    self.construction,
+                );
+                return match self.nodes.as_slice() {
+                    [first] => {
+                        // The length is end to end; from a centre that is twice as far.
+                        let reach = if matches!(self.tool, Tool::Ellipse | Tool::Ovoid) {
+                            value / 2.0
+                        } else {
+                            value
+                        };
+                        let from = first.pos();
+                        let dir = (cursor.pos - from)
+                            .normalized(MIN_SIZE_MM)
+                            .unwrap_or(Vec2::new(1.0, 0.0));
+                        self.dims[0] = Some(value);
+                        self.nodes.push(Node::New(from + dir * reach));
+                        Outcome::Pending
+                    }
+                    [_, _] => self.click_oval(Node::New(cursor.pos), cursor.pos, plan, Some(value)),
+                    _ => Outcome::Pending,
+                };
+            }
             Tool::PolygonEdge if self.nodes.len() == 1 => {
                 self.dims[0] = Some(value);
                 let at = cursor.pos;
@@ -1509,7 +1757,12 @@ impl Draft {
     fn two_fields(&self) -> bool {
         matches!(
             self.tool,
-            Tool::RectCorner | Tool::RectCentre | Tool::Polygon | Tool::PolygonEdge
+            Tool::RectCorner
+                | Tool::RectCentre
+                | Tool::EllipseBox
+                | Tool::OvoidBox
+                | Tool::Polygon
+                | Tool::PolygonEdge
         ) && self.nodes.len() == 1
     }
 
@@ -1646,12 +1899,18 @@ impl Draft {
             }
             (Tool::Circle, _) | (Tool::ArcCentre, 1) => Some(("Radius", from.distance(cursor))),
             (Tool::Circle2, _) => Some(("Diameter", from.distance(cursor))),
-            (Tool::RectCorner | Tool::RectCentre, _) => {
+            (Tool::RectCorner | Tool::RectCentre | Tool::EllipseBox | Tool::OvoidBox, _) => {
                 let f = self.fields(cursor)?;
                 let a = &f[self.field];
                 Some((a.name, a.mm))
             }
-            (Tool::RectThree, 1) => Some(("Length", from.distance(cursor))),
+            (Tool::RectThree | Tool::EllipseEnds | Tool::OvoidEnds, 1) => {
+                Some(("Length", from.distance(cursor)))
+            }
+            (Tool::Ellipse | Tool::Ovoid, 1) => Some(("Length", 2.0 * from.distance(cursor))),
+            (Tool::Ellipse | Tool::EllipseEnds | Tool::Ovoid | Tool::OvoidEnds, _) => {
+                Some(("Width", oval::width_at(from, self.nodes[1].pos(), cursor)))
+            }
             (Tool::RectThree, _) => {
                 let u = (self.nodes[1].pos() - from).normalized(MIN_SIZE_MM)?;
                 Some(("Height", (cursor - from).dot(u.perp()).abs()))
@@ -1704,6 +1963,32 @@ impl Draft {
                     shapes::rect_corners(first, c1)
                 };
                 outline(&k)
+            }
+            (
+                Tool::Ellipse
+                | Tool::EllipseEnds
+                | Tool::Ovoid
+                | Tool::OvoidEnds
+                | Tool::EllipseBox
+                | Tool::OvoidBox,
+                n,
+            ) => {
+                let Some((kind, way)) = self.tool.oval() else {
+                    return Vec::new();
+                };
+                let frame = match way {
+                    oval::Way::Box => oval::in_box(first, self.rect_corner(cursor)),
+                    _ if n == 1 => return vec![guide(first, cursor)],
+                    _ => {
+                        let to = self.nodes[1].pos();
+                        oval::on_axis(way, first, to, oval::width_at(first, to, cursor))
+                    }
+                };
+                let curves = oval::outline(kind, self.ovoid, frame);
+                match self.nodes.get(1) {
+                    Some(to) if curves.is_empty() => vec![guide(first, to.pos())],
+                    _ => curves,
+                }
             }
             (Tool::RectThree, 1) => vec![guide(first, cursor)],
             (Tool::RectThree, _) => {
@@ -3197,5 +3482,230 @@ mod tests {
             "{k:?}"
         );
         assert!(s.state().converged);
+    }
+}
+
+/// #648: the six Ellipse and Ovoid tools.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod oval_tools {
+    use super::*;
+    use locus_doc::Sketcher;
+
+    fn pick(x: f64, y: f64) -> Pick {
+        Pick::free(Vec2::new(x, y))
+    }
+
+    fn run(d: &mut Draft, s: &mut Sketcher, p: Pick) -> Outcome {
+        let out = d.click(p, s.document().next_id());
+        if let Outcome::Commit(cmd) = &out {
+            s.apply(cmd).unwrap();
+        }
+        out
+    }
+
+    fn drawn(tool: Tool, clicks: &[Pick]) -> Sketcher {
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(tool);
+        for p in clicks {
+            run(&mut d, &mut s, *p);
+        }
+        s
+    }
+
+    /// The box around the drawn curves.
+    fn extent(s: &Sketcher) -> (Vec2, Vec2) {
+        let doc = s.document();
+        let (mut lo, mut hi) = (Vec2::new(1e9, 1e9), Vec2::new(-1e9, -1e9));
+        for (id, _) in doc.entities().iter() {
+            for k in 0..=256 {
+                let t = f64::from(k) / 256.0;
+                let p = match (doc.cubic(id), doc.arc(id)) {
+                    (Some(c), _) => c.eval(t),
+                    (_, Some(a)) => a.eval(t),
+                    _ => break,
+                };
+                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn each_way_draws_the_shape_where_it_was_clicked() {
+        let p = pick;
+        let cases = [
+            (
+                Tool::Ellipse,
+                vec![p(0.0, 0.0), p(80.0, 0.0), p(10.0, 30.0)],
+            ),
+            (Tool::EllipseBox, vec![p(-80.0, -30.0), p(80.0, 30.0)]),
+            (
+                Tool::EllipseEnds,
+                vec![p(-80.0, 0.0), p(80.0, 0.0), p(5.0, -30.0)],
+            ),
+            (Tool::Ovoid, vec![p(0.0, 0.0), p(80.0, 0.0), p(10.0, 50.0)]),
+            (Tool::OvoidBox, vec![p(-80.0, -50.0), p(80.0, 50.0)]),
+            (
+                Tool::OvoidEnds,
+                vec![p(-80.0, 0.0), p(80.0, 0.0), p(5.0, -50.0)],
+            ),
+        ];
+        for (tool, clicks) in cases {
+            let s = drawn(tool, &clicks);
+            let ellipse = matches!(tool.oval(), Some((oval::Kind::Ellipse, _)));
+            assert_eq!(s.regions().len(), 1, "{tool:?}");
+            assert_eq!(s.state().dof, if ellipse { 5 } else { 6 }, "{tool:?}");
+            let (lo, hi) = extent(&s);
+            let half = if ellipse { 30.0 } else { 50.0 };
+            let want = [-80.0, 80.0, -half, half];
+            for (got, want) in [lo.x, hi.x, lo.y, hi.y].into_iter().zip(want) {
+                assert!((got - want).abs() < 0.3, "{tool:?}: {lo:?} {hi:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_is_one_undo_step() {
+        for (tool, label) in [
+            (Tool::EllipseBox, "Add ellipse"),
+            (Tool::OvoidBox, "Add ovoid"),
+        ] {
+            let mut s = drawn(tool, &[pick(0.0, 0.0), pick(160.0, 90.0)]);
+            assert_eq!(s.undo().unwrap(), label);
+            assert_eq!(s.document().entities().iter().count(), 0);
+            assert!(s.document().constraints().is_empty());
+        }
+    }
+
+    /// Where an egg is tallest, which is nearer its big end.
+    fn widest_x(s: &Sketcher) -> f64 {
+        let doc = s.document();
+        let mut best = (f64::MIN, 0.0);
+        for (id, _) in doc.entities().iter() {
+            let Some(a) = doc.arc(id) else { continue };
+            for k in 0..=256 {
+                let p = a.eval(f64::from(k) / 256.0);
+                if p.y > best.0 {
+                    best = (p.y, p.x);
+                }
+            }
+        }
+        best.1
+    }
+
+    #[test]
+    fn flip_puts_the_small_end_at_the_other_end() {
+        let clicks = [pick(-80.0, -50.0), pick(80.0, 50.0)];
+        let mut d = Draft::new(Tool::OvoidBox);
+        let mut s = Sketcher::new(Document::new());
+        for p in clicks {
+            run(&mut d, &mut s, p);
+        }
+        assert!(widest_x(&s) < -10.0);
+        let mut s = Sketcher::new(Document::new());
+        d.set_ovoid(oval::Options {
+            flip: true,
+            ..d.ovoid()
+        });
+        for p in clicks {
+            run(&mut d, &mut s, p);
+        }
+        assert!(widest_x(&s) > 10.0);
+    }
+
+    #[test]
+    fn an_egg_as_wide_as_it_is_long_is_refused_and_can_be_retried() {
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(Tool::Ovoid);
+        run(&mut d, &mut s, pick(0.0, 0.0));
+        run(&mut d, &mut s, pick(40.0, 0.0));
+        let out = run(&mut d, &mut s, pick(0.0, 60.0));
+        assert!(matches!(out, Outcome::Rejected(_)));
+        let out = run(&mut d, &mut s, pick(0.0, 25.0));
+        assert!(matches!(out, Outcome::Commit(_)));
+    }
+
+    #[test]
+    fn typed_length_and_width_become_dimensions() {
+        for tool in [
+            Tool::Ellipse,
+            Tool::EllipseEnds,
+            Tool::Ovoid,
+            Tool::OvoidEnds,
+        ] {
+            let mut s = Sketcher::new(Document::new());
+            let mut d = Draft::new(tool);
+            run(&mut d, &mut s, pick(0.0, 0.0));
+            assert_eq!(d.readout(Vec2::new(10.0, 0.0)).unwrap().0, "Length");
+            let out = d.typed(120.0, pick(1.0, 0.0), s.document().next_id());
+            assert!(matches!(out, Outcome::Pending));
+            assert_eq!(d.readout(Vec2::new(10.0, 10.0)).unwrap().0, "Width");
+            let Outcome::Commit(cmd) = d.typed(70.0, pick(1.0, 9.0), s.document().next_id()) else {
+                panic!("{tool:?}");
+            };
+            s.apply(&cmd).unwrap();
+            let mut dims: Vec<f64> = s
+                .document()
+                .constraints()
+                .values()
+                .filter_map(|c| match c {
+                    Constraint::Distance { dim, .. } => Some(dim.value),
+                    _ => None,
+                })
+                .collect();
+            dims.sort_by(f64::total_cmp);
+            assert_eq!(dims, [70.0, 120.0], "{tool:?}");
+            let (lo, hi) = extent(&s);
+            assert!((hi.x - lo.x - 120.0).abs() < 0.3, "{tool:?}: {lo:?} {hi:?}");
+        }
+    }
+
+    /// In a box the typed width is the horizontal size, whichever way the
+    /// shape lies.
+    #[test]
+    fn a_box_takes_a_typed_width_and_height() {
+        for tool in [Tool::EllipseBox, Tool::OvoidBox] {
+            let mut s = Sketcher::new(Document::new());
+            let mut d = Draft::new(tool);
+            run(&mut d, &mut s, pick(0.0, 0.0));
+            let f = d.fields(Vec2::new(30.0, 40.0)).unwrap();
+            assert_eq!([f[0].name, f[1].name], ["Width", "Height"]);
+            assert!(d.tab(Some(60.0)));
+            let Outcome::Commit(cmd) = d.typed(140.0, pick(5.0, 5.0), s.document().next_id())
+            else {
+                panic!("{tool:?}");
+            };
+            s.apply(&cmd).unwrap();
+            let (lo, hi) = extent(&s);
+            assert!((hi.x - lo.x - 60.0).abs() < 0.3, "{tool:?}: {lo:?} {hi:?}");
+            assert!((hi.y - lo.y - 140.0).abs() < 0.3, "{tool:?}: {lo:?} {hi:?}");
+        }
+    }
+
+    #[test]
+    fn a_centre_clicked_on_the_origin_is_fixed_there() {
+        let s = drawn(
+            Tool::Ellipse,
+            &[Pick::at_origin(), pick(80.0, 0.0), pick(0.0, 30.0)],
+        );
+        assert_eq!(s.state().dof, 3);
+    }
+
+    #[test]
+    fn ends_clicked_on_points_are_held_by_them() {
+        let mut s = drawn(Tool::Point, &[pick(-80.0, 0.0)]);
+        let (id, _) = s.document().entities().iter().next().unwrap();
+        let mut d = Draft::new(Tool::OvoidEnds);
+        run(&mut d, &mut s, Pick::at_point(Vec2::new(-80.0, 0.0), id));
+        run(&mut d, &mut s, pick(80.0, 0.0));
+        run(&mut d, &mut s, pick(0.0, 50.0));
+        let held = s
+            .document()
+            .constraints()
+            .values()
+            .any(|c| matches!(c, Constraint::Coincident { b, .. } if *b == id));
+        assert!(held);
     }
 }

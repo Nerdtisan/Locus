@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 48;
+pub const CURRENT_VERSION: u32 = 49;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2365,8 +2365,8 @@ impl From<FileV44> for FileV47 {
 /// (#682) added only `RefImage.svg` and v46 (#698) only `Style.stroke_off`,
 /// both omitted when unset; their versions stop an older build from dropping
 /// either without a word. v47's shape reads v48 files the same way: v48
-/// (#708) added only `Boolean.follow`. When adding v49, point this at
-/// `FileV49`.
+/// (#708) added only `Boolean.follow`, and v49 (#648) only the
+/// `ScaledOffset` constraint. When adding v50, point this at `FileV50`.
 type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
@@ -5152,23 +5152,61 @@ mod tests {
     }
 
     #[test]
-    fn v48_fixture_is_current_and_loads() {
+    fn v48_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v48/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v48()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 48"));
         assert!(text.contains("follow: Some("), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v48());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("ScaledOffset"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    pub(crate) fn sample_v49() -> Document {
+        // `sample_v48()` with an ellipse, held by scaled offsets (#648).
+        let mut sk = crate::Sketcher::new(sample_v48());
+        let made = crate::ellipse::ellipse(
+            sk.document().next_id(),
+            Document::default_layer(),
+            false,
+            &Default::default(),
+            Vec2::new(700.0, 500.0),
+            Vec2::new(40.0, 0.0),
+            25.0,
+        )
+        .unwrap();
+        sk.apply(&Command::Compound {
+            label: "Add ellipse".to_owned(),
+            commands: made.commands,
+        })
+        .unwrap();
+        load(&save(&sk.into_document()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v49_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v49/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v49()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 49"));
+        assert!(text.contains("ScaledOffset("), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v49());
         assert_eq!(save(&doc).unwrap(), text);
         assert_eq!(
-            save(&sample_v48()).unwrap(),
+            save(&sample_v49()).unwrap(),
             text,
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );

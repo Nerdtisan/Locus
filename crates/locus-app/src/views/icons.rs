@@ -130,6 +130,20 @@ pub fn paint(p: &egui::Painter, rect: Rect, id: &str, label: &str, color: Color3
 }
 
 /// Draw `id`'s icon; false if it has none.
+/// The points that tell the three ways of placing an ellipse or ovoid apart.
+fn oval_marks(d: &Pen<'_>, id: &str) {
+    let marks: &[(f32, f32)] = if id.ends_with("_2pt") {
+        &[(1.5, 2.0), (14.5, 14.0)]
+    } else if id.ends_with("_3pt") {
+        &[(1.0, 8.0), (15.0, 8.0), (8.0, 3.4)]
+    } else {
+        &[(8.0, 8.0)]
+    };
+    for &at in marks {
+        d.circle(at, 1.3);
+    }
+}
+
 fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
     let d = Pen {
         p,
@@ -245,6 +259,28 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
                 })
                 .collect();
             d.poly(&pts, true);
+        }
+        "sketch.ellipse" | "sketch.ellipse_2pt" | "sketch.ellipse_3pt" => {
+            let pts: Vec<(f32, f32)> = (0..24)
+                .map(|i| {
+                    let t = i as f32 * TAU / 24.0;
+                    (8.0 + 7.0 * t.cos(), 8.0 + 4.5 * t.sin())
+                })
+                .collect();
+            d.poly(&pts, true);
+            oval_marks(&d, id);
+        }
+        "sketch.ovoid" | "sketch.ovoid_2pt" | "sketch.ovoid_3pt" => {
+            // Narrower towards the right: the small end.
+            let pts: Vec<(f32, f32)> = (0..24)
+                .map(|i| {
+                    let t = i as f32 * TAU / 24.0;
+                    let x = t.cos();
+                    (8.0 + 7.0 * x, 8.0 + 5.0 * t.sin() * (1.0 - 0.22 * x))
+                })
+                .collect();
+            d.poly(&pts, true);
+            oval_marks(&d, id);
         }
         "sketch.polygon_edge" => {
             let pts: Vec<(f32, f32)> = (0..6)
