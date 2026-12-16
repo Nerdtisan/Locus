@@ -2203,6 +2203,50 @@ mod clicks {
         }
     }
 
+    /// #623: every colour swatch in the window opens its picker, the
+    /// Inspector's as well as the Browser's.
+    #[test]
+    fn every_colour_swatch_opens_its_picker() {
+        for selected in [false, true] {
+            let mut rig = Rig::with_a_selected_line();
+            // With a scheme, and the Colours pane showing its swatches too.
+            let colour = locus_export::library::LibColour {
+                name: String::new(),
+                rgb: [183, 65, 14],
+            };
+            rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+                uid: 1,
+                name: "Autumn".to_owned(),
+                colours: vec![colour.clone(), colour],
+            }];
+            rig.app.toggle_tab(crate::layout::Tab::Palette);
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            if !selected {
+                rig.app.state.selection.items.clear();
+            }
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let mut wells = rig.find(egui::Role::ColorWell, "Color");
+            // Not the ones scrolled out of their pane.
+            wells.retain(|r| r.width() > 8.0 && r.height() > 8.0);
+            assert!(wells.len() >= 2, "{wells:?}");
+            for r in wells {
+                rig.click(r.center());
+                assert!(
+                    egui::Popup::is_any_open(&rig.ctx),
+                    "the swatch at {r:?} opened nothing, selected {selected}"
+                );
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                egui::Popup::close_all(&rig.ctx);
+                rig.frame(Vec::new());
+            }
+        }
+    }
+
     fn keys_open(rig: &Rig) -> bool {
         rig.app.state.marking().is_some_and(|(m, _)| m.keys)
     }
