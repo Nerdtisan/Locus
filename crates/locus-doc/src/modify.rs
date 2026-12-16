@@ -514,6 +514,14 @@ pub(crate) fn retarget(c: &Constraint, entity: EntityId, with: EntityId) -> Cons
             swap(line);
         }
         Constraint::Fix { point } => swap(point),
+        Constraint::ScaledOffset {
+            point, from, a, b, ..
+        } => {
+            swap(point);
+            swap(from);
+            swap(a);
+            swap(b);
+        }
         Constraint::Radius { curve, .. } | Constraint::Diameter { curve, .. } => swap(curve),
     }
     c

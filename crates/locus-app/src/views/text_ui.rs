@@ -1147,7 +1147,8 @@ pub(crate) struct TextBuffer {
     pub stored: TextSettings,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Debug builds only: see `app::clicks` (#743).
+#[cfg(all(test, debug_assertions, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used)]
 mod font_list_keys {
     use super::*;

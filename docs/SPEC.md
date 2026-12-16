@@ -151,7 +151,7 @@ crates/
 - Cubic Bézier segment (freeform; limited constraints — endpoint coincidence, endpoint tangency, fix)
 
 **v2**
-- Ellipse / elliptical arc
+- Ellipse / elliptical arc (a native entity; until then the Ellipse tool draws four constrained Béziers, #648, [ADR 0023](adr/0023-ellipses-as-constrained-beziers.md))
 - B-spline / fit-point spline
 - Text (as a container entity that generates geometry)
 
@@ -177,7 +177,7 @@ Each entity carries:
 ## 5. Constraints
 
 ### Geometric (v1)
-Coincident, point-on-curve, horizontal, vertical, parallel, perpendicular, tangent, collinear, concentric, equal (length/radius), symmetric (about line), midpoint, fix.
+Coincident, point-on-curve, horizontal, vertical, parallel, perpendicular, tangent, collinear, concentric, equal (length/radius), symmetric (about line), midpoint, fix. Format v49 (#648) adds **scaled offset**: a point held at a fixed share of the vector between two others (`point − from = factor · (b − a)`), which holds an ellipse's handles to its axes; it has no canvas symbol ([ADR 0023](adr/0023-ellipses-as-constrained-beziers.md)).
 
 ### Dimensional (v1)
 Distance (point–point, point–line, line–line parallel), horizontal distance, vertical distance, angle, radius, diameter, arc length (v2).
@@ -199,9 +199,11 @@ Distance (point–point, point–line, line–line parallel), horizontal distanc
 ## 6. Tools
 
 ### 6.1 Sketch tools (v1)
-Line / polyline, rectangle (2-point, centre, 3-point rotated), circle (centre, 2-point, 3-point), arc (3-point, centre, tangent), polygon (inscribed/circumscribed, n sides), star, slot, Bézier pen tool, point.
+Line / polyline, rectangle (2-point, centre, 3-point rotated), circle (centre, 2-point, 3-point), arc (3-point, centre, tangent), polygon (inscribed/circumscribed, n sides), star, ellipse, ovoid, slot, Bézier pen tool, point.
 
 **Star** (M7, #624): centre, then the tip of a point; 3 to 100 points. The points and the corners between them lie on two construction circles about one centre and all edges are equal, so a star can move, turn and change either radius, and a radius dimension on each circle drives it. The point count is fixed once drawn, like a polygon's sides. Points and inner corners can be rounded as they are drawn: they are ordinary fillets, one radius dimension per kind with the others equal to it. The Star dialog has presets (5-point, 6-point, burst, badge).
+
+**Ellipse and ovoid** (M7, #648): each is placed three ways: centre, an end, then the width; two opposite corners of a level box, long axis along the longer side; or both ends, then the width. An ellipse is four constrained Béziers ([ADR 0023](adr/0023-ellipses-as-constrained-beziers.md)) with five degrees of freedom. An ovoid (egg) is four tangent arcs with six: position, angle, length, width and the small end. The Ovoid dialog sets the small end's size as a share of the big end's (20 to 95 %) and can flip which end is small. A typed length or width becomes a distance dimension.
 
 **Paint brush (M6, #434, Shift+B; m6-design §5):** a freehand drag with the mouse, pen or touch becomes one chain of joined Bézier curves (fitted within a tolerance that grows with **Smoothing**, 0–100, default 50) with a width profile (§4): from a pen's pressure, or with a mouse from its speed, subtly (0.6–1.2 × the width; **Speed affects width**, on by default, turns it off). With **Contour** on, the stroke's closed outline is added instead (as **Expand to geometry**). One undo step; no format change. The palette's settings belong to the tool, not the document. Bounded: at most 20 000 samples a stroke (more are thinned evenly, never refused) and 2 000 curves (the tolerance widens until it fits). Pressure for a calligraphic nib's Pressure variation is not stored yet.
 
@@ -416,6 +418,7 @@ Export is always one-way. Native file is the source of truth.
 - Scatter brushes (format v42, #432): `BrushKind::Scatter`, its numbers fixed or ranges drawn from the use's seed, at most 10 000 copies a path.
 - Boolean results (format v43, #602): `Boolean.result` (outline style, Keep sources), omitted while `None`, and region fills keyed by a boolean. Older files load with no result, so their output is unchanged.
 - Booleans that follow their shapes (format v48, #708): `Boolean.follow` (per side, outlines as curve IDs with their holes, or a letter's or result's region key), omitted while `None`; bounded to 200,000 curve IDs. No boolean in an older file follows.
+- Scaled-offset constraints (format v49, #648): a new `ScaledOffset` constraint kind, `factor` finite and at most 1000 either way. Older files have none.
 - Scatter colour jitter (format v44, #622): `BrushKind::Scatter.jitter` (`Random { hue, saturation, lightness, any?, each }` or `List { colours: [{ rgb, weight }], order }`) and `max_colours`, both omitted at their defaults (Off, 64). Hue ± over 180°, saturation or lightness ± outside 0–1, an empty list or one over 64 colours, a weight outside 1–100 or Max colours outside 1–1024 is refused. A `.locusbrush` file with jitter is version 4. Older files have no jitter.
 - SVG picture sources (format v45, #682): `RefImage.svg`, the SVG a picture was drawn from, as plain text, omitted while unset. Over 8 MB is refused by commands; on opening, one over 8 MB or failing the SVG-picture checks (§7) is dropped with a note and the picture keeps its PNG. Older files have no SVG.
 - Hidden outlines (format v46, #698): `Style.stroke_off`, omitted while false (§4). Older files show every outline; an older build refuses a v46 file rather than draw an outline the user hid.

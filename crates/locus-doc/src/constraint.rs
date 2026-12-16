@@ -145,6 +145,16 @@ pub enum Constraint {
     Fix {
         point: EntityId,
     },
+    /// `point − from = factor · (b − a)`: a point held at a fixed share of
+    /// another pair's vector. Holds an ellipse's Bézier handles to its axes
+    /// (#648, format v49, ADR 0023).
+    ScaledOffset {
+        point: EntityId,
+        from: EntityId,
+        a: EntityId,
+        b: EntityId,
+        factor: f64,
+    },
     // ── Dimensional (SPEC §5) ────────────────────────────────────────────
     /// Point–point, point–line or (parallel) line–line distance.
     Distance {
@@ -178,6 +188,9 @@ pub enum Constraint {
     },
 }
 
+/// Largest share a [`Constraint::ScaledOffset`] may take, either way.
+pub const MAX_FACTOR: f64 = 1000.0;
+
 use EntityKind::{Arc, Bezier, Circle, Line, Point};
 
 impl Constraint {
@@ -198,6 +211,7 @@ impl Constraint {
             Constraint::Symmetric { .. } => "symmetric",
             Constraint::Midpoint { .. } => "midpoint",
             Constraint::Fix { .. } => "fix",
+            Constraint::ScaledOffset { .. } => "scaled-offset",
             Constraint::Distance { .. } => "distance",
             Constraint::HorizontalDistance { .. } => "horizontal-distance",
             Constraint::VerticalDistance { .. } => "vertical-distance",
@@ -227,6 +241,9 @@ impl Constraint {
             Constraint::Symmetric { a, b, axis } => vec![*a, *b, *axis],
             Constraint::Midpoint { point, line } => vec![*point, *line],
             Constraint::Fix { point } => vec![*point],
+            Constraint::ScaledOffset {
+                point, from, a, b, ..
+            } => vec![*point, *from, *a, *b],
             Constraint::Radius { curve, .. } | Constraint::Diameter { curve, .. } => vec![*curve],
         }
     }
@@ -406,6 +423,25 @@ impl Constraint {
             }
             Constraint::Fix { point } => {
                 kind(*point, &[Point], "point")?;
+            }
+            Constraint::ScaledOffset {
+                point,
+                from,
+                a,
+                b,
+                factor,
+            } => {
+                for p in [point, from, a, b] {
+                    kind(*p, &[Point], "point")?;
+                }
+                distinct(*point, *from)?;
+                distinct(*a, *b)?;
+                if !(factor.is_finite() && factor.abs() <= MAX_FACTOR) {
+                    return Err(DocError::BadValue {
+                        what: w,
+                        value: *factor,
+                    });
+                }
             }
             Constraint::Distance { a, b, .. } => {
                 // Line–point in either order; line–line means parallel lines.

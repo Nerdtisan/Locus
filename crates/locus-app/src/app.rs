@@ -1722,8 +1722,10 @@ mod main_window {
 }
 
 /// The whole app, headless, clicked like a user (#621): each Inspector
-/// control a test note names answers a real click.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+/// control a test note names answers a real click. Debug builds only: the
+/// tests find widgets by label, and egui records labels only with debug
+/// assertions on (#743).
+#[cfg(all(test, debug_assertions, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used)]
 mod clicks {
     use super::App;
@@ -2349,7 +2351,122 @@ mod clicks {
         assert!(rig.ctx.memory(|m| m.focused()).is_none());
     }
 
-    /// While it is open, a tool's key does nothing.
+    /// Opens the marking menu at `p` and checks that no ring button or list
+    /// covers another, and that all of it is on the canvas (#741).
+    fn assert_marking_clear(rig: &mut Rig, p: Pos2, by_keys: bool) {
+        rig.frame(vec![Event::PointerMoved(p)]);
+        rig.frame(Vec::new());
+        if by_keys {
+            rig.key(egui::Key::F10, Modifiers::SHIFT);
+        } else {
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![button(true)]);
+            rig.frame(vec![button(false)]);
+        }
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let area = |id: egui::Id| rig.ctx.memory(|m| m.area_rect(id)).unwrap();
+        let mut parts: Vec<(String, Rect)> = (0..8)
+            .map(|k| {
+                let r = area(egui::Id::unique(("locus-marking", k)));
+                (format!("slot {k}"), r)
+            })
+            .collect();
+        parts.push((
+            "list".to_owned(),
+            area(egui::Id::unique("locus-marking-list")),
+        ));
+        let canvas = rig.app.state.view.rect.expand(1.0);
+        let mut wrong = Vec::new();
+        for (i, (a, ra)) in parts.iter().enumerate() {
+            if !canvas.contains_rect(*ra) {
+                wrong.push(format!("{a} is off the canvas: {ra:?}"));
+            }
+            for (b, rb) in &parts[i + 1..] {
+                let both = ra.intersect(*rb);
+                if both.width() > 0.5 && both.height() > 0.5 {
+                    wrong.push(format!("{a} and {b} overlap by {:?}", both.size()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "at {p:?}, keys {by_keys}: {wrong:#?}");
+        rig.app.state.close_marking();
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn the_marking_ring_does_not_overlap() {
+        for by_keys in [false, true] {
+            let mut rig = Rig::with_a_selected_line();
+            let p = rig.app.state.view.rect.center() + vec2(150.0, 90.0);
+            assert_marking_clear(&mut rig, p, by_keys);
+            let mut empty = Rig::new();
+            empty.app.state.load(locus_doc::Document::new());
+            for _ in 0..4 {
+                empty.frame(Vec::new());
+            }
+            let p = empty.app.state.view.rect.center();
+            assert_marking_clear(&mut empty, p, by_keys);
+        }
+    }
+
+    #[test]
+    fn the_marking_menu_stays_whole_at_edges_and_corners() {
+        for by_keys in [false, true] {
+            let mut rig = Rig::with_a_selected_line();
+            let r = rig.app.state.view.rect.shrink(12.0);
+            let c = r.center();
+            for p in [
+                pos2(c.x, r.top()),
+                pos2(c.x, r.bottom() - 50.0),
+                pos2(r.left(), c.y - 60.0),
+                pos2(r.right(), c.y - 60.0),
+                r.left_top(),
+                r.right_top(),
+                r.left_bottom() - vec2(0.0, 50.0),
+                r.right_bottom() - vec2(0.0, 50.0),
+            ] {
+                assert_marking_clear(&mut rig, p, by_keys);
+            }
+        }
+    }
+
+    /// The menu moves in from an edge; a flick is still measured from where
+    /// the button went down.
+    #[test]
+    fn a_flick_next_to_an_edge_runs_its_slot() {
+        let mut rig = Rig::with_a_selected_line();
+        let r = rig.app.state.view.rect;
+        let p = pos2(r.center().x, r.top() + 12.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let before = rig.app.state.document().entities().iter().count();
+        rig.frame(vec![Event::PointerMoved(p)]);
+        rig.frame(Vec::new());
+        rig.frame(vec![button(p, true)]);
+        let to = p + vec2(0.0, 80.0);
+        rig.frame(vec![Event::PointerMoved(to)]);
+        rig.frame(vec![button(to, false)]);
+        rig.frame(Vec::new());
+        assert!(rig.app.state.marking().is_none());
+        assert!(
+            rig.app.state.document().entities().iter().count() < before,
+            "S is Delete"
+        );
+    }
+
     /// #745: undo and redo change the text under the open Text dialog, which
     /// has to show the result and edit on from it.
     #[test]
@@ -2418,6 +2535,7 @@ mod clicks {
         assert_eq!(shown(&rig), styled, "redo of a style change");
     }
 
+    /// While it is open, a tool's key does nothing.
     #[test]
     fn tool_keys_wait_for_the_marking_menu() {
         let mut rig = Rig::with_a_selected_line();

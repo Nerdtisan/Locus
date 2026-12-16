@@ -56,7 +56,7 @@ fn build(pts: &[(f64, f64)], r: f64, picks: &[(u8, u8, u8)]) -> Sketch {
         let p = PointId(u32::from(i) % np as u32);
         let q = PointId(u32::from(j) % np as u32);
         let (pa, qa) = (sk.point_at(p).unwrap(), sk.point_at(q).unwrap());
-        let k = match kind % 6 {
+        let k = match kind % 7 {
             0 if pa.distance(qa) > 1.0 => K::Distance {
                 p,
                 q,
@@ -102,6 +102,18 @@ fn build(pts: &[(f64, f64)], r: f64, picks: &[(u8, u8, u8)]) -> Sketch {
                 K::PointLineDistance { p, line: l, d }
             }
             5 => K::Radius { c: circle, r },
+            6 if p != q => {
+                // A new point at a share of p → q from p.
+                let factor = 0.1 + f64::from(j % 16) * 0.1;
+                let at = pa + (qa - pa) * factor;
+                K::ScaledOffset {
+                    p: sk.point(at.x, at.y),
+                    from: p,
+                    a: p,
+                    b: q,
+                    factor,
+                }
+            }
             _ => continue,
         };
         sk.constrain(k);
@@ -164,6 +176,8 @@ proptest! {
         let with = solver.analyse(&more).unwrap();
         prop_assert!(with.dof <= before.dof);
         more.constraints.pop();
+        // A scaled offset brings a point of its own.
+        more.points.truncate(base.points.len());
         let after = solver.analyse(&more).unwrap();
         prop_assert_eq!(after.dof, before.dof);
         prop_assert_eq!(after.redundant.len(), before.redundant.len());

@@ -436,12 +436,16 @@ pub async fn start(
         )?),
         None => None,
     };
-    let listener = TcpListener::bind(addr).await?;
-    let addr = listener.local_addr()?;
-    let lan = match network_bind {
-        Some(b) => Some(TcpListener::bind(SocketAddr::from((b.ip(), addr.port()))).await?),
-        None => None,
+    let (listener, lan) = match network_bind {
+        Some(b) => {
+            let (l, n) = bind_pair(addr, |port| {
+                std::net::TcpListener::bind(SocketAddr::from((b.ip(), port)))
+            })?;
+            (into_tokio(l)?, Some(into_tokio(n)?))
+        }
+        None => (TcpListener::bind(addr).await?, None),
     };
+    let addr = listener.local_addr()?;
     let network_addr = match &lan {
         Some(l) => Some(l.local_addr()?),
         None => None,
@@ -477,6 +481,46 @@ pub async fn start(
         cancel,
         clients,
     })
+}
+
+/// How many ports to try when the system picks one for both listeners.
+const PAIR_TRIES: usize = 16;
+
+/// Bind `addr` on loopback, then the network listener on the same port.
+///
+/// With port 0 the system only promises a port that is free on loopback, and
+/// the network address may already have it taken (#748), so another port is
+/// tried. A port the user chose is tried once.
+fn bind_pair<L>(
+    addr: SocketAddr,
+    mut bind_network: impl FnMut(u16) -> std::io::Result<L>,
+) -> std::io::Result<(std::net::TcpListener, L)> {
+    let tries = if addr.port() == 0 { PAIR_TRIES } else { 1 };
+    // Held until a pair is found, so the system can't offer the same port again.
+    let mut taken = Vec::new();
+    loop {
+        let local = std::net::TcpListener::bind(addr)?;
+        match bind_network(local.local_addr()?.port()) {
+            Ok(network) => return Ok((local, network)),
+            Err(e) if addr.port() == 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                taken.push(local);
+                if taken.len() == tries {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        format!(
+                            "no port was free on both 127.0.0.1 and the network address after {tries} tries"
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn into_tokio(listener: std::net::TcpListener) -> std::io::Result<TcpListener> {
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
 }
 
 /// The HTTP server on its own runtime, for a GUI that has none. Stops when
@@ -682,5 +726,84 @@ mod tests {
         assert!(same(b"abc", b"abc"));
         assert!(!same(b"abc", b"abd"));
         assert!(!same(b"abc", b"abcd"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bind_pair_tests {
+    use super::{PAIR_TRIES, bind_pair};
+    use std::io::{Error, ErrorKind};
+    use std::net::{SocketAddr, TcpListener};
+
+    fn any_port() -> SocketAddr {
+        "127.0.0.1:0".parse().unwrap()
+    }
+
+    /// A real "address in use": the loopback listener already holds `port`.
+    fn collide(port: u16) -> Error {
+        TcpListener::bind(("127.0.0.1", port)).unwrap_err()
+    }
+
+    /// #748: the port the system picked is taken on the network address.
+    #[test]
+    fn a_taken_network_port_means_another_port() {
+        let mut asked = Vec::new();
+        let (local, network) = bind_pair(any_port(), |port| {
+            asked.push(port);
+            if asked.len() <= 2 {
+                let e = collide(port);
+                assert_eq!(e.kind(), ErrorKind::AddrInUse);
+                Err(e)
+            } else {
+                Ok(port)
+            }
+        })
+        .unwrap();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(local.local_addr().unwrap().port(), network);
+        assert!(!asked[..2].contains(&network), "a fresh port each time");
+    }
+
+    #[test]
+    fn it_gives_up_with_a_clear_error() {
+        let mut tries = 0;
+        let e = bind_pair::<()>(any_port(), |port| {
+            tries += 1;
+            Err(collide(port))
+        })
+        .unwrap_err();
+        assert_eq!(tries, PAIR_TRIES);
+        assert_eq!(e.kind(), ErrorKind::AddrInUse);
+        assert!(e.to_string().contains("no port was free on both"), "{e}");
+    }
+
+    #[test]
+    fn a_chosen_port_is_tried_once() {
+        // A port that was free a moment ago stands in for the user's choice.
+        let port = TcpListener::bind(any_port())
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut tries = 0;
+        let e = bind_pair::<()>(SocketAddr::from(([127, 0, 0, 1], port)), |port| {
+            tries += 1;
+            Err(collide(port))
+        })
+        .unwrap_err();
+        assert_eq!(tries, 1);
+        assert_eq!(e.kind(), ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let mut tries = 0;
+        let e = bind_pair::<()>(any_port(), |_| {
+            tries += 1;
+            Err(Error::from(ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!((tries, e.kind()), (1, ErrorKind::PermissionDenied));
     }
 }

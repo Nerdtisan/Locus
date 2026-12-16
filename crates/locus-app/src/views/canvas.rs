@@ -36,6 +36,7 @@ mod mirror_tool;
 mod offset_handle;
 mod offset_tool;
 mod offsets;
+mod ovoid_dialog;
 pub(crate) mod paint;
 mod path_text_tool;
 mod pattern_labels;
@@ -523,6 +524,7 @@ impl AppState {
         }
         self.polygon_dialog(ui, rect);
         self.star_dialog(ui, rect);
+        self.ovoid_dialog(ui, rect);
         if self.modify() == Some(Modify::Width) {
             self.width_panel(ui, rect);
         }

@@ -18,6 +18,9 @@ use egui::{Pos2, Vec2};
 
 /// Distance from the centre to each ring button's inner edge, points.
 const RING_PT: f32 = 56.0;
+/// The same for N and S, which would otherwise reach over the diagonals
+/// either side of them (#741): past the diagonals' outer edge, plus a gap.
+const POLE_PT: f32 = RING_PT * std::f32::consts::FRAC_1_SQRT_2 + BUTTON.y + 4.4;
 /// Releasing at least this far from the centre is a flick.
 const FLICK_PT: f32 = 24.0;
 /// A held menu that hasn't moved this far is drawn after this long, s.
@@ -51,7 +54,21 @@ pub fn slot(d: Vec2) -> usize {
 /// Where slot `k`'s button is centred, relative to the ring's centre.
 fn offset(k: usize) -> Vec2 {
     let a = (k as f32 * 45.0).to_radians();
-    Vec2::new(a.sin(), -a.cos()) * RING_PT
+    let r = if k.is_multiple_of(4) {
+        POLE_PT
+    } else {
+        RING_PT
+    };
+    Vec2::new(a.sin(), -a.cos()) * r
+}
+
+/// Where the menu is drawn: at `at`, moved in as a whole so that `bounds`
+/// (ring and list, relative to the centre) stays on `canvas` (#741). On a
+/// canvas too small for it, each part is clamped by its own area instead.
+fn centre(at: Pos2, bounds: egui::Rect, canvas: egui::Rect) -> Pos2 {
+    let (lo, hi) = (canvas.min - bounds.min, canvas.max - bounds.max);
+    let fit = |v: f32, lo: f32, hi: f32| if lo <= hi { v.clamp(lo, hi) } else { v };
+    Pos2::new(fit(at.x, lo.x, hi.x), fit(at.y, lo.y, hi.y))
 }
 
 /// Draw and run the marking menu, if one is open.
@@ -86,18 +103,24 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
         return;
     }
     let aim = (m.held && moved.length() >= FLICK_PT).then(|| slot(moved));
+    // Measured as drawn last frame: the labels and the list decide the size.
+    let measured = egui::Id::unique("locus-marking-bounds");
+    let at = ctx
+        .data(|d| d.get_temp::<egui::Rect>(measured))
+        .map_or(m.at, |b| centre(m.at, b, rect));
     let mut close = false;
-    let mut areas = Vec::new();
+    let mut areas: Vec<egui::Rect> = Vec::new();
+    let mut bounds = egui::Rect::NOTHING;
     let mut parts = Parts::default();
     // The ring: one small area per slot, so the canvas stays clickable
     // between the buttons.
     for (k, id) in MARKING_RING.iter().enumerate() {
         let Some(a) = reg.get(id) else { continue };
-        let centre = m.at + offset(k);
+        let anchor = at + offset(k);
         let r = egui::Area::new(egui::Id::unique(("locus-marking", k)))
             .order(egui::Order::Foreground)
             .pivot(pivot(k))
-            .fixed_pos(centre)
+            .fixed_pos(anchor)
             .constrain_to(rect)
             .show(ctx, |ui| {
                 let enabled = reg.enabled(a, cx.state);
@@ -118,14 +141,17 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                     close = true;
                 }
             });
+        let size = r.response.rect.size();
+        bounds = bounds.union(pivot(k).anchor_size(offset(k).to_pos2(), size));
         areas.push(r.response.rect);
     }
     // The list beneath the ring.
     let selected = !cx.state.selection.items.is_empty();
+    let list_offset = Vec2::new(0.0, RING_PT + 2.0 * BUTTON.y);
     let list = egui::Area::new(egui::Id::unique("locus-marking-list"))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::CENTER_TOP)
-        .fixed_pos(m.at + Vec2::new(0.0, RING_PT + 2.0 * BUTTON.y))
+        .fixed_pos(at + list_offset)
         .constrain_to(rect)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -162,6 +188,13 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
             });
         });
     areas.push(list.response.rect);
+    bounds = bounds.union(
+        egui::Align2::CENTER_TOP.anchor_size(list_offset.to_pos2(), list.response.rect.size()),
+    );
+    if ctx.data(|d| d.get_temp(measured)) != Some(bounds) {
+        ctx.data_mut(|d| d.insert_temp(measured, bounds));
+        ctx.request_repaint();
+    }
     let outside = ctx.input(|i| {
         i.pointer.any_pressed()
             && i.pointer
