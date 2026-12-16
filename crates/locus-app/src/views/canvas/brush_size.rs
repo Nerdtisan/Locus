@@ -550,4 +550,69 @@ mod tests {
         c.set_brush_size(&d.target, d.now);
         assert!((scale(&c, ids[0]) - 7.0 / 3.0).abs() < 1e-3);
     }
+
+    /// Esc while the handle is held drops the drag: the size stays, nothing
+    /// is recorded, and the rest of the press does nothing else.
+    #[test]
+    fn esc_cancels_a_handle_drag() {
+        use crate::testutil::Cleared as _;
+        let (mut c, ids) = brushed(nib(), &[100.0]);
+        c.view.auto_fit = false;
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect()),
+                time: Some(t),
+                events,
+                ..egui::RawInput::default()
+            };
+            t += 0.05;
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut c, vec![]);
+        frame(&mut c, vec![]);
+        c.view.camera.center = Vec2::new(50.0, 0.0);
+        c.view.camera.pt_per_mm = 4.0;
+        frame(&mut c, vec![]);
+        let steps = c.doc.sketcher.document().clone();
+        let label = c.undo_label().map(str::to_owned);
+        let target = c.brush_size_target().unwrap();
+        let h = c.size_handle(&target, target.size(), c.view.rect).unwrap();
+        let at = |k: f32| h.knob + h.dir * k;
+        frame(&mut c, vec![egui::Event::PointerMoved(at(0.0))]);
+        frame(&mut c, vec![button(at(0.0), true)]);
+        frame(&mut c, vec![egui::Event::PointerMoved(at(40.0))]);
+        frame(&mut c, vec![egui::Event::PointerMoved(at(80.0))]);
+        assert!(c.tools.size_drag.as_ref().is_some_and(|d| d.now > 10.0));
+        frame(
+            &mut c,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(c.tools.size_drag.is_none(), "cancelled");
+        frame(&mut c, vec![egui::Event::PointerMoved(at(120.0))]);
+        frame(&mut c, vec![egui::Event::PointerMoved(at(160.0))]);
+        frame(&mut c, vec![button(at(160.0), false)]);
+        frame(&mut c, vec![]);
+        assert!((scale(&c, ids[0]) - 1.0).abs() < 1e-12, "Size is back");
+        assert_eq!(c.undo_label().map(str::to_owned), label, "no undo step");
+        assert!(c.doc.sketcher.document() == &steps, "nothing changed");
+        assert_eq!(c.selected(), ids, "still selected");
+    }
 }
