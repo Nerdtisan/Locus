@@ -94,7 +94,8 @@ impl<'a> Tiles<'a> {
             spacing: spacing * u.scale,
             flip: (u.flip_along, u.flip_across),
             k: u.scale,
-            offset: offset * u.scale,
+            // Not scaled: the distance is what the user typed, at any Size.
+            offset: *offset,
             mirror: *mirror,
         })
     }

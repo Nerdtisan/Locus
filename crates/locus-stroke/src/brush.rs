@@ -183,8 +183,8 @@ pub enum BrushKind {
         spacing: f64,
         #[serde(default)]
         colour: ArtColour,
-        /// The tiles' distance to the path's left, mm of artwork (#625,
-        /// format v52).
+        /// The tiles' distance to the path's left, mm on the page whatever
+        /// the use's scale (#625, format v52).
         #[serde(default, skip_serializing_if = "is_zero_mm")]
         offset: f64,
         /// Every second side tile is mirrored across the path (#625).

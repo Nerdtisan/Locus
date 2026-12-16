@@ -34,6 +34,10 @@ fn block(lo: f64, hi: f64) -> Artwork {
 
 /// Points all round what `kind` draws on a line from 0 to `len` along x.
 fn drawn(kind: BrushKind, len: f64) -> Vec<Vec2> {
+    drawn_at(kind, len, 1.0)
+}
+
+fn drawn_at(kind: BrushKind, len: f64, scale: f64) -> Vec<Vec2> {
     let brush = Brush {
         name: String::new(),
         uid: 0,
@@ -41,6 +45,7 @@ fn drawn(kind: BrushKind, len: f64) -> Vec<Vec2> {
     };
     brush.validate().unwrap();
     let mut u = BrushUse::new(1);
+    u.scale = scale;
     u.resolved = Some(std::sync::Arc::new(brush));
     let style = LineStyle {
         brush: Some(u),
@@ -130,21 +135,28 @@ fn two_long_tapers_share_the_line() {
 }
 
 fn pattern(offset: f64, mirror: bool) -> Vec<Vec2> {
-    drawn(
-        BrushKind::Pattern {
-            side: block(1.0, 3.0),
-            outer: None,
-            inner: None,
-            start: None,
-            end: None,
-            fit: PatternFit::AddSpace,
-            spacing: 10.0,
-            colour: ArtColour::Keep,
-            offset,
-            mirror,
-        },
-        60.0,
-    )
+    drawn(tiles(offset, mirror), 60.0)
+}
+
+fn tiles(offset: f64, mirror: bool) -> BrushKind {
+    BrushKind::Pattern {
+        side: block(1.0, 3.0),
+        outer: None,
+        inner: None,
+        start: None,
+        end: None,
+        fit: PatternFit::AddSpace,
+        spacing: 10.0,
+        colour: ArtColour::Keep,
+        offset,
+        mirror,
+    }
+}
+
+#[test]
+fn the_distance_is_the_same_at_any_size() {
+    let p = drawn_at(tiles(5.0, false), 120.0, 3.0);
+    assert!((bottom(&p, 0.0, 120.0) - 8.0).abs() < 0.05);
 }
 
 #[test]
