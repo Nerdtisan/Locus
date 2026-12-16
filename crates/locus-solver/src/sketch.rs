@@ -117,6 +117,16 @@ pub enum ConstraintKind {
         p: PointId,
         b: PointId,
     },
+    /// `p − from = factor · (b − a)`: `p` is offset from `from` by a fixed
+    /// share of the vector from `a` to `b`. Holds an ellipse's Bézier handles
+    /// to its axes (#648, ADR 0023).
+    ScaledOffset {
+        p: PointId,
+        from: PointId,
+        a: PointId,
+        b: PointId,
+        factor: f64,
+    },
     /// The point stays at `at`.
     Fix {
         p: PointId,
@@ -190,6 +200,7 @@ impl ConstraintKind {
             Midpoint { .. } => "midpoint",
             Aligned { .. } => "aligned",
             RightAngle { .. } => "right-angle",
+            ScaledOffset { .. } => "scaled-offset",
             Fix { .. } => "fix",
             Distance { .. } => "distance",
             PointLineDistance { .. } => "point-line-distance",
@@ -227,6 +238,7 @@ impl ConstraintKind {
             | HorizontalDistance { p, q, .. }
             | VerticalDistance { p, q, .. } => (vec![p, q], vec![]),
             Fix { p, .. } => (vec![p], vec![]),
+            ScaledOffset { p, from, a, b, .. } => (vec![p, from, a, b], vec![]),
             Aligned { a, p, b } | RightAngle { a, p, b } => (vec![a, p, b], vec![]),
             PointOnCurve(p, c) | Midpoint { p, line: c } | PointLineDistance { p, line: c, .. } => {
                 (vec![p], vec![c])

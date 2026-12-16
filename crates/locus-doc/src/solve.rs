@@ -963,6 +963,19 @@ impl Lowered {
                 line: self.curve(*line)?,
             },
             // Document Fix means "stay where it is now".
+            Constraint::ScaledOffset {
+                point,
+                from,
+                a,
+                b,
+                factor,
+            } => K::ScaledOffset {
+                p: self.point(*point)?,
+                from: self.point(*from)?,
+                a: self.point(*a)?,
+                b: self.point(*b)?,
+                factor: *factor,
+            },
             Constraint::Fix { point } => K::Fix {
                 p: self.point(*point)?,
                 at: doc

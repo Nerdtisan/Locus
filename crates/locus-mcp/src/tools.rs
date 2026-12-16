@@ -569,6 +569,7 @@ fn constraint_type(c: &Constraint) -> &'static str {
         Constraint::Symmetric { .. } => "symmetric",
         Constraint::Midpoint { .. } => "midpoint",
         Constraint::Fix { .. } => "fix",
+        Constraint::ScaledOffset { .. } => "scaled_offset",
         Constraint::Distance { .. } => "distance",
         Constraint::HorizontalDistance { .. } => "horizontal_distance",
         Constraint::VerticalDistance { .. } => "vertical_distance",

@@ -16,6 +16,7 @@ pub mod constraint;
 pub mod corner;
 pub mod delete;
 pub mod document;
+pub mod ellipse;
 pub mod entity;
 pub mod error;
 pub mod expand;
