@@ -166,6 +166,7 @@ Right-click opens a ring of 8 actions around the cursor, with a list underneath.
 - **Flick:** press the right button, drag toward a slot and release, and it runs without the menu drawing. A plain right-click shows the menu until a choice or Esc.
 - **The list depends on context.** With a selection: Constrain ▸ (constraints that fit the selection), Select chain, Copy, Paste, Duplicate, Style…, Edit text (on text), Properties. On empty canvas: Paste, Select all, Fit to content. On a browser layer row: Rename, Set active, Hide/Show, Lock, Select layer's objects, Delete layer.
 - The ring and the list are both built from the action registry (§7.1).
+- **Near a canvas edge** (#741) the ring and the list move in together, so nothing is cut off or covered. A flick is still measured from where the button went down.
 - **From the keyboard** (#722): Shift+F10 or the Menu key (rebindable) opens it at the pointer, or on the selection when the pointer is off the canvas. Left and Right go round the ring, Down goes into the list, Tab goes through everything, Enter or Space runs, Esc closes. Disabled actions are skipped, and no tool sees the keys until it closes.
 
 ## 5. Shortcut map
