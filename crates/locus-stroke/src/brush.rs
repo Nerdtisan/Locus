@@ -203,6 +203,31 @@ pub const MAX_SCATTER_OFFSET: f64 = 1000.0;
 pub const MAX_PATTERN_SPACING: f64 = 1000.0;
 
 impl BrushKind {
+    /// How wide, mm, the brush draws across the path at a use's scale of 1
+    /// (#625): a nib's size, an artwork's or side tile's height, an average
+    /// scattered copy's height. `length` is the path's, mm, which only
+    /// proportional artwork needs. `None` when it can't be told.
+    #[must_use]
+    pub fn natural_size(&self, length: Option<f64>) -> Option<f64> {
+        let height = |a: &Artwork| 2.0 * a.reach().0;
+        let size = match self {
+            Self::Calligraphic { size, .. } => *size,
+            Self::Art {
+                art,
+                fit: ArtFit::Stretch,
+                ..
+            } => height(art),
+            Self::Art {
+                art,
+                fit: ArtFit::Proportional,
+                ..
+            } => height(art) * length? / art.length,
+            Self::Pattern { side, .. } => height(side),
+            Self::Scatter { art, size, .. } => height(art) * 0.5 * (size.min + size.max),
+        };
+        (size.is_finite() && size > 0.0).then_some(size)
+    }
+
     /// Every artwork in it.
     #[must_use]
     pub fn artworks(&self) -> Vec<&Artwork> {
@@ -515,6 +540,77 @@ impl Nib {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::art::{ArtSeg, ArtShape};
+
+    /// A bar 10 mm long reaching 2 mm either side of the path.
+    fn bar() -> Artwork {
+        Artwork {
+            length: 10.0,
+            shapes: vec![ArtShape {
+                loops: vec![vec![ArtSeg::Line {
+                    a: Vec2::new(0.0, -2.0),
+                    b: Vec2::new(10.0, 2.0),
+                }]],
+                closed: false,
+                width: None,
+                colour: None,
+            }],
+        }
+    }
+
+    fn art(fit: ArtFit) -> BrushKind {
+        BrushKind::Art {
+            art: bar(),
+            fit,
+            start_len: 0.0,
+            end_len: 0.0,
+            colour: ArtColour::Keep,
+        }
+    }
+
+    /// #625: what Size means for each kind of brush.
+    #[test]
+    fn natural_size_of_each_kind() {
+        let nib = BrushKind::Calligraphic {
+            angle: 0.3,
+            roundness: 0.2,
+            size: 3.0,
+            variation: Variation::Fixed,
+        };
+        assert_eq!(nib.natural_size(None), Some(3.0));
+        assert_eq!(art(ArtFit::Stretch).natural_size(None), Some(4.0));
+        let pattern = BrushKind::Pattern {
+            side: bar(),
+            outer: None,
+            inner: None,
+            start: None,
+            end: None,
+            fit: PatternFit::Stretch,
+            spacing: 0.0,
+            colour: ArtColour::Keep,
+        };
+        assert_eq!(pattern.natural_size(None), Some(4.0));
+        let scatter = BrushKind::Scatter {
+            art: bar(),
+            size: Span { min: 0.5, max: 1.5 },
+            spacing: Span::fixed(5.0),
+            offset: Span::fixed(0.0),
+            rotation: Span::fixed(0.0),
+            along: true,
+            colour: ArtColour::Keep,
+            jitter: crate::jitter::ColourJitter::Off,
+            max_colours: crate::jitter::DEFAULT_MAX_COLOURS,
+        };
+        assert_eq!(scatter.natural_size(None), Some(4.0));
+    }
+
+    #[test]
+    fn proportional_artwork_is_sized_by_its_path() {
+        let k = art(ArtFit::Proportional);
+        assert_eq!(k.natural_size(Some(25.0)), Some(10.0));
+        assert_eq!(k.natural_size(None), None);
+        assert_eq!(k.natural_size(Some(0.0)), None);
+    }
 
     fn cal(size: f64, roundness: f64) -> Brush {
         Brush {
