@@ -371,6 +371,17 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             }
             d.dot((8.0, 8.0));
         }
+        "sketch.pattern_path" => {
+            let at = |i: usize| {
+                let x = 2.0 + i as f32 * 4.0;
+                (x, 9.0 - 4.5 * (x * TAU / 16.0).sin())
+            };
+            let pts: Vec<(f32, f32)> = (0..4).map(at).collect();
+            d.poly(&pts, false);
+            for p in pts {
+                d.circle(p, 1.8);
+            }
+        }
         "sketch.linetype_construction" | "modify.construction" => {
             d.dashed((2.0, 14.0), (14.0, 2.0));
             d.dot((2.0, 14.0));
@@ -877,6 +888,7 @@ pub fn recipe(kind: &locus_doc::RecipeKind) -> &'static str {
     match kind {
         R::Linear { .. } => "sketch.pattern_rect",
         R::Circular { .. } => "sketch.pattern_circ",
+        R::AlongPath { .. } => "sketch.pattern_path",
         R::Mirror { .. } => "sketch.mirror",
         R::Offset { .. } => "modify.offset",
         R::Generated { .. } | R::Modified { .. } => "ui.plugin",
