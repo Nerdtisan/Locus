@@ -13,6 +13,7 @@ use crate::art::{Artwork, Lie, Place, Rail};
 use crate::brush::{BrushKind, BrushUse, PatternFit};
 use crate::{CORNER_TURN, Chain, Limits, StrokeError};
 use core::f64::consts::PI;
+use locus_geom::Vec2;
 use locus_region::Seg;
 
 /// The tiles of a pattern brush.
@@ -26,6 +27,8 @@ pub(crate) struct Tiles<'a> {
     spacing: f64,
     flip: (bool, bool),
     k: f64,
+    offset: f64,
+    mirror: bool,
 }
 
 /// The steepest mitre: a corner that turns by about 143°. Sharper ones
@@ -68,6 +71,8 @@ impl<'a> Tiles<'a> {
             end,
             fit,
             spacing,
+            offset,
+            mirror,
             ..
         } = kind
         else {
@@ -89,6 +94,8 @@ impl<'a> Tiles<'a> {
             spacing: spacing * u.scale,
             flip: (u.flip_along, u.flip_across),
             k: u.scale,
+            offset: offset * u.scale,
+            mirror: *mirror,
         })
     }
 
@@ -154,7 +161,7 @@ impl<'a> Tiles<'a> {
                 if let Some(art) = t
                     && s1 > s0
                 {
-                    out.push(self.along(art, s0, s1, (0.0, 0.0)));
+                    out.push(self.along(art, s0, s1, (0.0, 0.0), self.flip));
                 }
             };
             tile(self.start, 0.0, first.take);
@@ -195,7 +202,14 @@ impl<'a> Tiles<'a> {
         }
     }
 
-    fn along(&self, art: &'a Artwork, s0: f64, s1: f64, miter: (f64, f64)) -> Place<'a> {
+    fn along(
+        &self,
+        art: &'a Artwork,
+        s0: f64,
+        s1: f64,
+        miter: (f64, f64),
+        flip: (bool, bool),
+    ) -> Place<'a> {
         Place::new(
             art,
             Lie::Along {
@@ -204,8 +218,10 @@ impl<'a> Tiles<'a> {
                 k: self.k,
                 start: 0.0,
                 end: 0.0,
-                flip: self.flip,
+                flip,
                 miter,
+                taper: (0.0, 0.0),
+                offset: self.offset,
             },
         )
     }
@@ -217,7 +233,10 @@ impl<'a> Tiles<'a> {
         Place::new(
             art,
             Lie::Rigid {
-                at: b.start(),
+                // Out along the bisector, to meet the offset sides.
+                at: b.start()
+                    + Vec2::from_angle(a.tangent(1.0).angle() + half).perp()
+                        * (self.offset / half.cos().max(0.25)),
                 angle: a.tangent(1.0).angle() + half,
                 k: self.k,
                 flip: self.flip,
@@ -267,7 +286,7 @@ impl<'a> Tiles<'a> {
         let gap = (step - tile) * 0.5;
         // Only tiles that reach the corner are mitred, and no tile loses
         // more than most of itself: its ends stay in order at any height.
-        let reach = (self.side.reach().0 * self.k).max(1e-9);
+        let reach = (self.side.reach().0 * self.k + self.offset.abs()).max(1e-9);
         let most = if count > 1.0 { 0.95 } else { 0.475 } * tile / reach;
         let slope = |c: &Cut, at: f64| {
             if (c.s - at).abs() <= 1e-6 {
@@ -279,7 +298,8 @@ impl<'a> Tiles<'a> {
         for i in 0..count as usize {
             let s = start + step * i as f64 + gap;
             let miter = (slope(from, s), slope(to, s + tile));
-            out.push(self.along(self.side, s, s + tile, miter));
+            let flip = (self.flip.0, self.flip.1 != (self.mirror && i % 2 == 1));
+            out.push(self.along(self.side, s, s + tile, miter, flip));
         }
         Ok(())
     }
@@ -290,7 +310,6 @@ mod tests {
     use super::*;
     use crate::art::{ArtSeg, ArtShape};
     use crate::brush::ArtColour;
-    use locus_geom::Vec2;
 
     fn tile(length: f64) -> Artwork {
         Artwork {
@@ -309,6 +328,8 @@ mod tests {
 
     fn kind(fit: PatternFit, spacing: f64, corners: bool, ends: bool) -> BrushKind {
         BrushKind::Pattern {
+            mirror: false,
+            offset: 0.0,
             side: tile(3.0),
             outer: corners.then(|| tile(2.0)),
             inner: corners.then(|| tile(1.0)),

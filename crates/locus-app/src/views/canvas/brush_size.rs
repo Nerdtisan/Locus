@@ -380,6 +380,7 @@ mod tests {
 
     fn art(fit: ArtFit) -> BrushKind {
         BrushKind::Art {
+            taper: Default::default(),
             art: Artwork {
                 length: 10.0,
                 shapes: vec![ArtShape {

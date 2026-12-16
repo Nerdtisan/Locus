@@ -16,7 +16,7 @@ use locus_stroke::{
     BrushTweaks, ColourJitter, JitterEach, ListColour, ListOrder, MAX_BRUSH_SCALE,
     MAX_COLOURS_LIMIT, MAX_JITTER_HUE, MAX_LIST_COLOURS, MAX_LIST_WEIGHT, MAX_NIB_SIZE,
     MAX_PATTERN_SPACING, MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE, MIN_BRUSH_SCALE, MIN_NIB_SIZE,
-    MIN_SCATTER_SIZE, MIN_SCATTER_SPACING,
+    MIN_SCATTER_SIZE, MIN_SCATTER_SPACING, ScatterSide,
 };
 
 /// What the Brush row asks for.
@@ -230,6 +230,7 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
         offset,
         rotation,
         along,
+        side,
         colour,
         jitter,
         max_colours,
@@ -252,6 +253,31 @@ fn scatter_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
             let mm = (MIN_SCATTER_SPACING..=MAX_SCATTER_OFFSET, 1.0, widen, " mm");
             let tip = "From one copy to the next along the path, before the brush's scale";
             changed |= span_row(ui, "Spacing", tip, spacing, mm);
+            ui.weak("Which side");
+            let sides = [
+                (
+                    ScatterSide::On,
+                    "On the line",
+                    "Copies sit where Offset puts them",
+                ),
+                (
+                    ScatterSide::Left,
+                    "Left",
+                    "Every copy wholly to the left of the line, as the line was drawn",
+                ),
+                (
+                    ScatterSide::Right,
+                    "Right",
+                    "Every copy wholly to the right of the line, as the line was drawn",
+                ),
+                (
+                    ScatterSide::Both,
+                    "Both",
+                    "Copies left and right of the line by turns",
+                ),
+            ];
+            changed |= choice(ui, side, &sides);
+            ui.end_row();
             let mm = (-MAX_SCATTER_OFFSET..=MAX_SCATTER_OFFSET, 1.0, 1.0, " mm");
             let tip = "From the path: + to its left, − to its right";
             changed |= span_row(ui, "Offset", tip, offset, mm);
@@ -535,6 +561,8 @@ fn pattern_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
         fit,
         spacing,
         colour,
+        offset,
+        mirror,
     } = &mut kind
     else {
         return None;
@@ -569,6 +597,16 @@ fn pattern_fields(ui: &mut Ui, brush: &Brush, make: Option<FromSelection<'_>>) -
             let tip = "Gap between side tiles, before the brush's scale. Lines that run through a tile stop at each gap, so a continuous brush (a rope, a frame) shows breaks.";
             let range = 0.0..=MAX_PATTERN_SPACING;
             changed |= typed(ui, "spacing", spacing, 0.05, range, " mm", tip);
+            ui.end_row();
+            ui.weak("Distance from the line");
+            let tip = "Moves the tiles off the line: + to its left, − to its right";
+            let range = -MAX_PATTERN_SPACING..=MAX_PATTERN_SPACING;
+            changed |= typed(ui, "tile-offset", offset, 0.05, range, " mm", tip);
+            ui.end_row();
+            ui.weak("Mirror");
+            changed |= crate::theme::checkbox(ui, mirror, "Every second tile")
+                .on_hover_text("Every second tile is flipped to the other side of the line")
+                .changed();
             ui.end_row();
             ui.weak("Colours");
             changed |= colour_row(ui, colour);
@@ -655,6 +693,7 @@ fn as_drawn(art: &Artwork) -> Brush {
         name: String::new(),
         uid: 0,
         kind: BrushKind::Art {
+            taper: Default::default(),
             art: art.clone(),
             fit: ArtFit::Stretch,
             start_len: 0.0,
@@ -783,6 +822,7 @@ fn art_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
         start_len,
         end_len,
         colour,
+        taper,
     } = &mut kind
     else {
         return None;
@@ -815,6 +855,28 @@ fn art_fields(ui: &mut Ui, brush: &Brush) -> Option<Brush> {
             }
         });
         ui.end_row();
+        for (name, id, v, tip) in [
+            (
+                "Taper start",
+                "taper-start",
+                &mut taper.start,
+                "How much of the line, from its start, the brush takes to grow from a point",
+            ),
+            (
+                "Taper end",
+                "taper-end",
+                &mut taper.end,
+                "How much of the line, up to its end, the brush takes to narrow to a point",
+            ),
+        ] {
+            ui.weak(name);
+            let mut pc = *v * 100.0;
+            if typed(ui, id, &mut pc, 0.5, 0.0..=100.0, " %", tip) {
+                *v = pc / 100.0;
+                changed = true;
+            }
+            ui.end_row();
+        }
         if *fit == ArtFit::Stretch {
             ui.weak("Kept ends");
             if let Some((s, e)) = kept_ends(ui, art, *start_len, *end_len) {
@@ -1856,6 +1918,7 @@ mod tests {
             name: String::new(),
             uid: 0,
             kind: BrushKind::Art {
+                taper: Default::default(),
                 art,
                 fit: locus_stroke::ArtFit::Stretch,
                 start_len: 0.0,

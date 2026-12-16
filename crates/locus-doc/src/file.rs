@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 51;
+pub const CURRENT_VERSION: u32 = 52;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2367,8 +2367,9 @@ impl From<FileV44> for FileV47 {
 /// either without a word. v47's shape reads v48 files the same way: v48
 /// (#708) added only `Boolean.follow`, and v49 (#648) only the
 /// `ScaledOffset` constraint, and v51 (#625) only `BrushUse.tweaks`. v50 is
-/// Pattern on Path's (#629). When a version changes the shape, point this
-/// at its struct.
+/// Pattern on Path's (#629), and v52 (#625) only adds fields to brushes,
+/// omitted while unset. When a version changes the shape, point this at
+/// its struct.
 type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
@@ -4688,6 +4689,7 @@ mod tests {
                 name: "Arrow".to_owned(),
                 uid: 0,
                 kind: locus_stroke::BrushKind::Art {
+                    taper: Default::default(),
                     art,
                     fit: locus_stroke::ArtFit::Stretch,
                     start_len: 1.0,
@@ -4773,6 +4775,8 @@ mod tests {
                 name: "Rope".to_owned(),
                 uid: 8,
                 kind: locus_stroke::BrushKind::Pattern {
+                    mirror: false,
+                    offset: 0.0,
                     side: tile(1.0),
                     outer: Some(tile(0.5)),
                     inner: None,
@@ -4813,6 +4817,7 @@ mod tests {
                 name: "Leaves".to_owned(),
                 uid: 13,
                 kind: locus_stroke::BrushKind::Scatter {
+                    side: Default::default(),
                     art: locus_stroke::Artwork {
                         length: 2.0,
                         shapes: vec![locus_stroke::ArtShape {
@@ -4917,6 +4922,7 @@ mod tests {
                 name: "Confetti".to_owned(),
                 uid: 14,
                 kind: locus_stroke::BrushKind::Scatter {
+                    side: Default::default(),
                     art: locus_stroke::Artwork {
                         length: 1.0,
                         shapes: vec![locus_stroke::ArtShape {
@@ -5251,27 +5257,110 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v52() -> Document {
+        // `sample_v51()` with a line that tapers, through its own settings,
+        // and a brush with the new settings (#625).
+        let mut ed = crate::Editor::new(sample_v51());
+        let art = locus_stroke::Artwork {
+            length: 10.0,
+            shapes: vec![locus_stroke::ArtShape {
+                loops: vec![vec![locus_stroke::ArtSeg::Line {
+                    a: Vec2::ZERO,
+                    b: Vec2::new(10.0, 0.0),
+                }]],
+                closed: false,
+                width: Some(0.5),
+                colour: None,
+            }],
+        };
+        ed.apply(&Command::AddBrush {
+            brush: locus_stroke::Brush {
+                name: "Stitch".to_owned(),
+                uid: 0,
+                kind: locus_stroke::BrushKind::Pattern {
+                    side: art,
+                    outer: None,
+                    inner: None,
+                    start: None,
+                    end: None,
+                    fit: Default::default(),
+                    spacing: 1.0,
+                    colour: Default::default(),
+                    offset: 2.5,
+                    mirror: true,
+                },
+            },
+            apply: Vec::new(),
+        })
+        .unwrap();
+        let (line, mut brush) = ed
+            .document()
+            .entities()
+            .iter()
+            .find_map(|(id, e)| {
+                Some((
+                    id,
+                    e.style.line.brush.clone().filter(|u| u.tweaks.is_some())?,
+                ))
+            })
+            .unwrap();
+        if let Some(t) = &mut brush.tweaks {
+            t.taper = Some(locus_stroke::Taper {
+                start: 0.25,
+                end: 0.5,
+            });
+            t.side = Some(locus_stroke::ScatterSide::Both);
+        }
+        ed.apply(&Command::SetStyle {
+            entities: vec![line],
+            patch: crate::StylePatch {
+                brush: Some(Some(brush)),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v51_fixture_is_current_and_loads() {
+    fn v52_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v52/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v52()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 52"));
+        assert!(text.contains("mirror: true"), "{text}");
+        assert!(text.contains("taper"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v52());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v52()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+    }
+
+    #[test]
+    fn v51_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v51/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v51()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 51"));
         assert!(text.contains("tweaks"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v51());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v51()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("taper"));
+        assert_eq!(load(&out).unwrap(), doc);
     }
 
     #[test]

@@ -17,13 +17,18 @@ pub const MAX_BRUSH_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most brushes in one file, and in a user's library (as in a document).
 pub const MAX_LIBRARY_BRUSHES: usize = locus_doc::brush::MAX_BRUSHES;
 /// The newest file version read.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The file version that first had a kind of brush: what a file with it is
 /// written as, so an older build says it is too old rather than that the
 /// file is broken.
 fn since(kind: &BrushKind) -> u32 {
     match kind {
+        // Taper, tile distance and mirroring, scatter side (#625): an older
+        // build would drop them silently.
+        BrushKind::Art { taper, .. } if !taper.is_off() => 5,
+        BrushKind::Pattern { offset, mirror, .. } if *offset != 0.0 || *mirror => 5,
+        BrushKind::Scatter { side, .. } if *side != locus_stroke::ScatterSide::On => 5,
         BrushKind::Calligraphic { .. } | BrushKind::Art { .. } => 1,
         BrushKind::Pattern { .. } => 2,
         // Colour jitter (#622): an older build would drop it silently.
@@ -129,6 +134,7 @@ pub fn starters() -> Vec<Brush> {
         name: name.to_owned(),
         uid,
         kind: BrushKind::Art {
+            taper: Default::default(),
             art,
             fit: ArtFit::Stretch,
             start_len,
@@ -140,6 +146,8 @@ pub fn starters() -> Vec<Brush> {
         name: name.to_owned(),
         uid,
         kind: BrushKind::Pattern {
+            mirror: false,
+            offset: 0.0,
             side,
             outer: corner.clone(),
             inner: corner,
@@ -157,6 +165,7 @@ pub fn starters() -> Vec<Brush> {
             name: name.to_owned(),
             uid,
             kind: BrushKind::Scatter {
+                side: Default::default(),
                 art,
                 size,
                 spacing,
@@ -452,6 +461,21 @@ mod tests {
         assert_eq!(write(&parse(&text).unwrap()).unwrap(), text);
     }
 
+    /// #625: the new settings are version 5; a brush without them keeps
+    /// the version it had.
+    #[test]
+    fn the_new_settings_are_version_5() {
+        let mut b = starters()
+            .into_iter()
+            .find(|b| matches!(b.kind, BrushKind::Scatter { .. }))
+            .unwrap();
+        assert!(since(&b.kind) < 5);
+        if let BrushKind::Scatter { side, .. } = &mut b.kind {
+            *side = locus_stroke::ScatterSide::Left;
+        }
+        assert_eq!(since(&b.kind), 5);
+    }
+
     /// #622: a brush with colour jitter is written as version 4, so an
     /// older build says the file is too new rather than drop its jitter.
     #[test]
@@ -494,7 +518,7 @@ mod tests {
                 E::NotABrushFile,
             ),
             (
-                good.replace("\"locusbrush\": 3", "\"locusbrush\": 5"),
+                good.replace("\"locusbrush\": 3", "\"locusbrush\": 6"),
                 E::TooNew,
             ),
             (
