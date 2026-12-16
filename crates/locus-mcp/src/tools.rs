@@ -650,6 +650,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::PlotFill => "plot_fill",
         K::GradientHatch => "gradient_hatch",
         K::HiddenStroke => "hidden_stroke",
+        K::EmptyIntersect => "empty_intersect",
     }
 }
 

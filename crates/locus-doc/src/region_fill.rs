@@ -222,7 +222,10 @@ pub(crate) fn carry_results(
                 .collect()
         };
         let (was, is) = (of(before), of(now));
+        // A result that is gone for now keeps its fills for when it is back
+        // (an Intersect whose shapes are pulled apart, #708).
         if was.is_empty()
+            || is.is_empty()
             || was.len() == is.len()
             || !was.iter().any(|r| doc.region_fills.contains_key(&r.key))
         {

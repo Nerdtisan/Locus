@@ -250,6 +250,9 @@ pub struct ExportLayer {
     pub paths: Vec<ExportPath>,
     /// Zero-length entities set aside during collection; never written.
     pub degenerate: Vec<EntityId>,
+    /// The source curves of each Intersect whose result has no area (#708):
+    /// nothing is replaced, so they go out as they are.
+    pub empty_intersects: Vec<Vec<EntityId>>,
     /// Stroke width of a machine layer, mm: the profile's hairline, or
     /// [`DEFAULT_HAIRLINE_MM`] (SPEC §7, #284).
     pub hairline: f64,
@@ -324,6 +327,7 @@ impl ExportLayer {
             unstroked: Vec::new(),
             hidden_loops: Vec::new(),
             merged: BTreeMap::new(),
+            empty_intersects: Vec::new(),
         }
     }
 
@@ -1102,6 +1106,34 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             locus_doc::boolean::Replaced::default(),
         )
     };
+    for b in doc.booleans().values() {
+        let Some(rs) = regions else { break };
+        if b.op != locus_region::BoolOp::Intersect
+            || b.result.is_none()
+            || !b.evaluate(rs, &[]).is_ok_and(|a| a.is_empty())
+        {
+            continue;
+        }
+        let layer = b
+            .targets
+            .first()
+            .and_then(|k| locus_doc::regions::key_layer(doc, k));
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| Some(l.id) == layer) {
+            let curves: BTreeSet<u64> = b
+                .targets
+                .iter()
+                .chain(&b.tools)
+                .flat_map(|k| k.bounds.iter().copied())
+                .collect();
+            l.empty_intersects.push(
+                curves
+                    .into_iter()
+                    .map(EntityId::new)
+                    .filter(|e| doc.entity(*e).is_some())
+                    .collect(),
+            );
+        }
+    }
     let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
     if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {

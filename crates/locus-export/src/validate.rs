@@ -41,6 +41,9 @@ pub enum IssueKind {
     /// Objects whose outline is hidden (#698): their fill goes out, their
     /// outline isn't drawn, cut or scored.
     HiddenStroke,
+    /// An Intersect has no area because its shapes don't overlap (#708):
+    /// the shapes go out as they are.
+    EmptyIntersect,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +120,18 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
     for layer in &model.layers {
         degenerate(layer, &mut issues);
         hidden_strokes(layer, &mut issues);
+        for entities in &layer.empty_intersects {
+            issues.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::EmptyIntersect,
+                layer: layer.id,
+                entities: entities.clone(),
+                message: format!(
+                    "layer \"{}\": an Intersect is empty because its shapes don't overlap; they will be exported as they are",
+                    layer.name
+                ),
+            });
+        }
         open_paths(layer, &mut issues);
         duplicates(layer, &mut issues);
         self_intersections(layer, &mut issues);

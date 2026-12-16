@@ -13,6 +13,7 @@
 
 use crate::scene::Shape;
 use crate::shapes;
+use crate::star;
 use locus_doc::{
     Command, Constraint, Dimension, Document, EntityId, Geom, LayerId, Style, TextData,
 };
@@ -50,6 +51,9 @@ pub enum Tool {
     /// One side's two ends, then which side of it the polygon lies on
     /// (Fusion's Edge Polygon, #356).
     PolygonEdge,
+    /// Centre, then the tip of a point; points and inner radius in the Star
+    /// dialog or the heads-up fields (#624).
+    Star,
     /// Centre, centre, then the width (#158).
     Slot,
     /// Bézier pen: click for corners, click-drag for smooth points (#160).
@@ -66,7 +70,7 @@ pub enum Tool {
 
 impl Tool {
     #[cfg(test)]
-    pub const DRAWING: [Tool; 16] = [
+    pub const DRAWING: [Tool; 17] = [
         Tool::Point,
         Tool::Line,
         Tool::RectCorner,
@@ -80,6 +84,7 @@ impl Tool {
         Tool::ArcTangent,
         Tool::Polygon,
         Tool::PolygonEdge,
+        Tool::Star,
         Tool::Slot,
         Tool::Bezier,
         Tool::Text,
@@ -99,6 +104,7 @@ impl Tool {
             Tool::ArcTangent => "Tangent Arc",
             Tool::Polygon => "Polygon",
             Tool::PolygonEdge => "Edge Polygon",
+            Tool::Star => "Star",
             Tool::Slot => "Slot",
             Tool::Bezier => "Bézier Pen",
             Tool::Text => "Text",
@@ -153,6 +159,10 @@ impl Tool {
                 "Edge polygon: click the side's other end, or type its length; Tab for sides"
             }
             (Tool::PolygonEdge, _) => "Edge polygon: click the side of the edge it goes on",
+            (Tool::Star, 0) => "Star: click the centre",
+            (Tool::Star, _) => {
+                "Star: click the tip of a point, or type the radius; Tab for points and the inner radius"
+            }
             (Tool::Slot, 0) => "Slot: click the first centre",
             (Tool::Slot, 1) => "Slot: click the second centre",
             (Tool::Slot, _) => "Slot: click to set the width, or type it",
@@ -479,6 +489,9 @@ pub struct Draft {
     host: Option<Host>,
     sides: usize,
     circumscribed: bool,
+    star: star::Options,
+    /// An inner radius typed for the star being drawn, locked like `dims`.
+    inner: Option<f64>,
     /// Pen: the last anchor's outgoing handle (set when it is smooth), and
     /// the curve just drawn, so the next one is made tangent to it.
     out: Option<Vec2>,
@@ -509,6 +522,8 @@ impl Draft {
             host: None,
             sides: 6,
             circumscribed: false,
+            star: star::Options::default(),
+            inner: None,
             out: None,
             last_curve: None,
             style: Style::default(),
@@ -528,6 +543,15 @@ impl Draft {
     pub fn set_polygon(&mut self, sides: usize, circumscribed: bool) {
         self.sides = sides.clamp(*shapes::POLYGON_SIDES.start(), *shapes::POLYGON_SIDES.end());
         self.circumscribed = circumscribed;
+    }
+
+    /// How the Star tool's next star looks (#624).
+    pub fn star(&self) -> star::Options {
+        self.star
+    }
+
+    pub fn set_star(&mut self, options: star::Options) {
+        self.star = options.clamped();
     }
 
     /// Put new geometry on `layer`.
@@ -572,7 +596,7 @@ impl Draft {
         match self.tool {
             Tool::Select => false,
             Tool::Point | Tool::Line => true,
-            Tool::Circle | Tool::ArcCentre | Tool::Polygon => self.nodes.is_empty(),
+            Tool::Circle | Tool::ArcCentre | Tool::Polygon | Tool::Star => self.nodes.is_empty(),
             Tool::PolygonEdge => self.nodes.len() < 2,
             Tool::RectCorner | Tool::RectCentre | Tool::RectThree | Tool::Slot => {
                 self.nodes.len() < 2
@@ -598,6 +622,7 @@ impl Draft {
         self.nodes.clear();
         self.chain_first = None;
         self.dims = [None, None];
+        self.inner = None;
         self.field = 0;
         self.host = None;
         self.out = None;
@@ -639,6 +664,7 @@ impl Draft {
             Tool::ArcTangent => self.click_arc_tangent(pick, here, plan),
             Tool::Polygon => self.click_polygon(here, plan, None),
             Tool::PolygonEdge => self.click_edge_polygon(here, plan),
+            Tool::Star => self.click_star(here, plan, None),
             Tool::Slot => self.click_slot(here, plan, None),
             Tool::Bezier => self.pen(pick, None, doc_next_id),
             Tool::Text => self.click_text(here, plan),
@@ -1185,6 +1211,73 @@ impl Draft {
         Outcome::Commit(plan.finish("Add polygon"))
     }
 
+    /// The inner radius of a star with outer radius `outer`: the typed one,
+    /// or the dialog's share of the outer.
+    fn inner_radius(&self, outer: f64) -> f64 {
+        self.inner.unwrap_or(outer * self.star.ratio)
+    }
+
+    /// A sharp star (#624): points and inner corners on two construction
+    /// circles about one centre, every edge equal. That leaves it free to
+    /// move, turn, and change either radius, and nothing else. Rounding is
+    /// added to the finished command ([`star::rounded`]).
+    fn click_star(&mut self, here: Node, mut plan: Plan, radius: Option<f64>) -> Outcome {
+        let Some(&centre) = self.nodes.first() else {
+            self.nodes.push(here);
+            return Outcome::Pending;
+        };
+        let radius = radius.or(self.dims[0]);
+        let towards = self.star_towards(here.pos(), radius);
+        let outer = centre.pos().distance(towards);
+        if outer < MIN_SIZE_MM {
+            return Outcome::Pending;
+        }
+        let inner = self.inner_radius(outer);
+        let Some(pts) = star::vertices(centre.pos(), towards, self.star.points, inner) else {
+            return Outcome::Rejected("The inner radius must be smaller than the outer radius");
+        };
+        let c = plan.node(centre);
+        let circles =
+            [outer, inner].map(|radius| plan.construction(Geom::Circle { center: c, radius }));
+        let ps: Vec<EntityId> = pts.iter().map(|p| plan.point(*p)).collect();
+        let n = ps.len();
+        let lines: Vec<EntityId> = (0..n).map(|i| plan.line(ps[i], ps[(i + 1) % n])).collect();
+        for (i, point) in ps.iter().enumerate() {
+            plan.constrain(Constraint::PointOnCurve {
+                point: *point,
+                curve: circles[i % 2],
+            });
+        }
+        for w in lines.windows(2) {
+            plan.constrain(Constraint::Equal { a: w[0], b: w[1] });
+        }
+        for (curve, typed) in circles.into_iter().zip([radius, self.inner]) {
+            if let Some(r) = typed {
+                plan.constrain(Constraint::Radius {
+                    curve,
+                    dim: Dimension::driving(r),
+                });
+            }
+        }
+        self.cancel();
+        Outcome::Commit(plan.finish("Add star"))
+    }
+
+    /// Where the first point's tip goes for the cursor at `at`: there, or
+    /// that way at a locked or typed radius.
+    fn star_towards(&self, at: Vec2, radius: Option<f64>) -> Vec2 {
+        let from = self.nodes.first().map_or(at, |n| n.pos());
+        match radius {
+            Some(r) => {
+                from + (at - from)
+                    .normalized(MIN_SIZE_MM)
+                    .unwrap_or(Vec2::new(1.0, 0.0))
+                    * r
+            }
+            None => at,
+        }
+    }
+
     fn click_slot(&mut self, here: Node, mut plan: Plan, width: Option<f64>) -> Outcome {
         match self.nodes.len() {
             0 => {
@@ -1325,6 +1418,31 @@ impl Draft {
                 self.field = 0;
                 return Outcome::Pending;
             }
+            Tool::Star if self.nodes.len() == 1 && self.field == 1 => {
+                self.set_points(value);
+                self.field = 0;
+                return Outcome::Pending;
+            }
+            Tool::Star if self.nodes.len() == 1 => {
+                let before = self.inner;
+                let radius = if self.field == 2 {
+                    self.inner = Some(value);
+                    None
+                } else {
+                    Some(value)
+                };
+                let plan = Plan::new(
+                    doc_next_id,
+                    self.layer,
+                    self.style.clone(),
+                    self.construction,
+                );
+                let out = self.click_star(Node::New(cursor.pos), plan, radius);
+                if matches!(out, Outcome::Rejected(_)) {
+                    self.inner = before;
+                }
+                return out;
+            }
             Tool::PolygonEdge if self.nodes.len() == 1 => {
                 self.dims[0] = Some(value);
                 let at = cursor.pos;
@@ -1395,6 +1513,25 @@ impl Draft {
         ) && self.nodes.len() == 1
     }
 
+    /// How many heads-up fields the shape being sized has (0 for none).
+    fn field_count(&self) -> usize {
+        match self.tool {
+            Tool::Star if self.nodes.len() == 1 => 3,
+            _ if self.two_fields() => 2,
+            _ => 0,
+        }
+    }
+
+    /// The point count from a typed number: whole, within range.
+    fn set_points(&mut self, value: f64) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let points = value.round().clamp(0.0, 1000.0) as usize;
+        self.set_star(star::Options {
+            points,
+            ..self.star
+        });
+    }
+
     /// The side count from a typed number (#356): whole, within range.
     fn set_sides(&mut self, value: f64) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1406,28 +1543,53 @@ impl Draft {
     /// field it was typed in, then the other field takes the typing.
     /// Returns false when the shape has a single field.
     pub fn tab(&mut self, value: Option<f64>) -> bool {
-        if !self.two_fields() {
+        let count = self.field_count();
+        if count == 0 {
             return false;
         }
         let polygon = matches!(self.tool, Tool::Polygon | Tool::PolygonEdge);
         if let Some(v) = value.filter(|v| v.is_finite() && *v > MIN_SIZE_MM) {
-            if polygon && self.field == 1 {
-                self.set_sides(v);
-            } else {
-                self.dims[self.field] = Some(v);
+            match (self.tool, self.field) {
+                (Tool::Star, 1) => self.set_points(v),
+                (Tool::Star, 2) => self.inner = Some(v),
+                (_, 1) if polygon => self.set_sides(v),
+                (_, i) => self.dims[i] = Some(v),
             }
         }
-        self.field = 1 - self.field;
+        self.field = (self.field + 1) % count;
         true
     }
 
     /// The heads-up fields while sizing a two-field shape: name, value at
     /// the cursor (or the locked value), locked, and which takes typing.
-    pub fn fields(&self, cursor: Vec2) -> Option<[Field; 2]> {
-        if !self.two_fields() {
+    pub fn fields(&self, cursor: Vec2) -> Option<Vec<Field>> {
+        if self.field_count() == 0 {
             return None;
         }
         let d = cursor - self.nodes[0].pos();
+        if self.tool == Tool::Star {
+            let outer = self.dims[0].unwrap_or(d.length());
+            let field = |i: usize, name, mm, locked, count| Field {
+                name,
+                mm,
+                locked,
+                active: self.field == i,
+                count,
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let points = self.star.points as f64;
+            return Some(vec![
+                field(0, "Radius", outer, self.dims[0].is_some(), false),
+                field(1, "Points", points, false, true),
+                field(
+                    2,
+                    "Inner",
+                    self.inner_radius(outer),
+                    self.inner.is_some(),
+                    false,
+                ),
+            ]);
+        }
         if matches!(self.tool, Tool::Polygon | Tool::PolygonEdge) {
             let name = match self.tool {
                 Tool::PolygonEdge => "Length",
@@ -1437,7 +1599,7 @@ impl Draft {
             };
             #[allow(clippy::cast_precision_loss)]
             let sides = self.sides as f64;
-            return Some([
+            return Some(vec![
                 Field {
                     name,
                     mm: self.dims[0].unwrap_or(d.length()),
@@ -1467,7 +1629,7 @@ impl Draft {
             active: self.field == i,
             count: false,
         };
-        Some([f(0, "Width", d.x.abs()), f(1, "Height", d.y.abs())])
+        Some(vec![f(0, "Width", d.x.abs()), f(1, "Height", d.y.abs())])
     }
 
     /// The numeric value a typed entry would set, for the on-canvas readout:
@@ -1477,7 +1639,7 @@ impl Draft {
         match (self.tool, self.nodes.len()) {
             (Tool::Line, _) => Some(("Length", from.distance(cursor))),
             (Tool::Measure, _) => Some(("Distance", from.distance(cursor))),
-            (Tool::Polygon | Tool::PolygonEdge, 1) => {
+            (Tool::Polygon | Tool::PolygonEdge | Tool::Star, 1) => {
                 let f = self.fields(cursor)?;
                 let a = &f[self.field];
                 Some((a.name, a.mm))
@@ -1615,6 +1777,20 @@ impl Draft {
                         v
                     }
                     None => Vec::new(),
+                }
+            }
+            (Tool::Star, _) => {
+                let towards = self.star_towards(cursor, self.dims[0]);
+                let outer = first.distance(towards);
+                let inner = self.inner_radius(outer);
+                match star::vertices(first, towards, self.star.points, inner) {
+                    Some(pts) => {
+                        let mut v = outline(&pts);
+                        v.push(Shape::Circle(Circle::new(first, outer)));
+                        v.push(Shape::Circle(Circle::new(first, inner)));
+                        v
+                    }
+                    None => vec![guide(first, cursor)],
                 }
             }
             (Tool::Bezier, _) => {
@@ -2247,6 +2423,233 @@ mod tests {
             }
             s.end_drag().unwrap();
             regular(&s);
+        }
+    }
+
+    fn star_of(options: crate::star::Options, tip: f64) -> Sketcher {
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(Tool::Star);
+        d.set_star(options);
+        click(&mut d, &mut s, at(0.0, 0.0));
+        let Outcome::Commit(sharp) = d.click(at(0.0, tip), s.document().next_id()) else {
+            panic!("a star");
+        };
+        let cmd = crate::star::rounded(s.document(), sharp, options).expect("fits");
+        s.apply(&cmd).unwrap();
+        s
+    }
+
+    fn sharp_star(points: usize) -> crate::star::Options {
+        crate::star::Options {
+            points,
+            ratio: 0.4,
+            round_points: 0.0,
+            round_inner: 0.0,
+        }
+    }
+
+    fn round_star(points: usize) -> crate::star::Options {
+        crate::star::Options {
+            round_points: 2.0,
+            round_inner: 1.0,
+            ..sharp_star(points)
+        }
+    }
+
+    fn arc_radii(s: &Sketcher) -> Vec<f64> {
+        let doc = s.document();
+        let mut out: Vec<f64> = doc
+            .entities()
+            .iter()
+            .filter_map(|(id, _)| Some(doc.arc(id)?.radius()))
+            .collect();
+        out.sort_by(f64::total_cmp);
+        out
+    }
+
+    fn edges_are_equal(s: &Sketcher, n: usize) {
+        let l = lines(s);
+        assert_eq!(l.len(), n);
+        let len = l[0].length();
+        assert!(l.iter().all(|x| (x.length() - len).abs() < 1e-4));
+    }
+
+    /// With three points at half the radius the inner corners are straight:
+    /// there is nothing to round there, and the points still are.
+    #[test]
+    fn straight_inner_corners_are_left_alone() {
+        let s = star_of(
+            crate::star::Options {
+                ratio: 0.5,
+                ..round_star(3)
+            },
+            40.0,
+        );
+        let r = arc_radii(&s);
+        assert_eq!(r.len(), 3);
+        assert!(r.iter().all(|x| (x - 2.0).abs() < 1e-5), "{r:?}");
+    }
+
+    /// Drags the tip of the first point and lets go.
+    fn drag_a_point(s: &mut Sketcher) {
+        let vertex = pts_of(s, |g| matches!(g, Geom::Point { .. }))[1];
+        let from = s.document().point_pos(vertex).unwrap();
+        s.begin_drag(vertex).unwrap();
+        for k in 1..=10 {
+            s.drag_to(from + Vec2::new(0.3 * f64::from(k), 0.4 * f64::from(k)))
+                .unwrap();
+        }
+        s.end_drag().unwrap();
+    }
+
+    /// #624: a star can move, turn and change either radius, and nothing
+    /// else, rounded or not.
+    #[test]
+    fn a_star_has_five_degrees_of_freedom() {
+        for n in [3, 5, 12] {
+            assert_eq!(star_of(sharp_star(n), 40.0).state().dof, 5, "{n} sharp");
+            assert_eq!(star_of(round_star(n), 40.0).state().dof, 5, "{n} rounded");
+        }
+    }
+
+    #[test]
+    fn stars_stay_regular_when_a_point_is_dragged() {
+        let mut s = star_of(sharp_star(5), 40.0);
+        edges_are_equal(&s, 10);
+        drag_a_point(&mut s);
+        edges_are_equal(&s, 10);
+
+        let mut s = star_of(round_star(5), 40.0);
+        edges_are_equal(&s, 10);
+        drag_a_point(&mut s);
+        edges_are_equal(&s, 10);
+        let r = arc_radii(&s);
+        assert_eq!(r.len(), 10);
+        assert!(r[..5].iter().all(|x| (x - 1.0).abs() < 1e-5), "{r:?}");
+        assert!(r[5..].iter().all(|x| (x - 2.0).abs() < 1e-5), "{r:?}");
+    }
+
+    /// One dimension per kind of corner resizes all of that kind.
+    #[test]
+    fn one_dimension_resizes_every_rounded_point() {
+        let mut s = star_of(round_star(6), 40.0);
+        let dims: Vec<_> = s
+            .document()
+            .constraints()
+            .iter()
+            .filter_map(|(id, c)| match c {
+                Constraint::Radius { dim, .. } => Some((*id, dim.value)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dims.len(), 2);
+        let points = dims.iter().find(|d| d.1 == 2.0).unwrap().0;
+        s.apply(&Command::SetDimension {
+            id: points,
+            value: 3.0,
+        })
+        .unwrap();
+        let r = arc_radii(&s);
+        assert!(r[..6].iter().all(|x| (x - 1.0).abs() < 1e-5), "{r:?}");
+        assert!(r[6..].iter().all(|x| (x - 3.0).abs() < 1e-5), "{r:?}");
+    }
+
+    #[test]
+    fn a_star_is_one_undo_step_and_one_closed_region() {
+        for options in [sharp_star(5), round_star(5)] {
+            let mut s = star_of(options, 40.0);
+            assert_eq!(s.regions().len(), 1);
+            assert_eq!(s.undo().unwrap(), "Add star");
+            assert_eq!(s.document().entities().iter().count(), 0);
+            assert!(s.document().constraints().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rounding_that_does_not_fit_is_refused() {
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(Tool::Star);
+        click(&mut d, &mut s, at(0.0, 0.0));
+        let Outcome::Commit(sharp) = d.click(at(0.0, 5.0), s.document().next_id()) else {
+            panic!("a star");
+        };
+        let options = crate::star::Options {
+            round_points: 50.0,
+            ..sharp_star(5)
+        };
+        assert!(crate::star::rounded(s.document(), sharp, options).is_none());
+    }
+
+    /// Tab goes Radius, Points, Inner; typed radii become dimensions on
+    /// their circles, and an inner radius that isn't smaller is refused.
+    #[test]
+    fn star_fields_take_both_radii_and_the_point_count() {
+        let mut s = Sketcher::new(Document::new());
+        let mut d = Draft::new(Tool::Star);
+        click(&mut d, &mut s, at(0.0, 0.0));
+        let f = d.fields(Vec2::new(30.0, 40.0)).expect("fields");
+        let names: Vec<_> = f.iter().map(|x| (x.name, x.count)).collect();
+        assert_eq!(
+            names,
+            [("Radius", false), ("Points", true), ("Inner", false)]
+        );
+        assert!((f[2].mm - 50.0 * 0.38).abs() < 1e-9);
+        assert!(d.tab(Some(20.0)));
+        assert!(d.tab(Some(7.0)));
+        let out = d.typed(25.0, at(1.0, 0.0), s.document().next_id());
+        assert!(matches!(out, Outcome::Rejected(_)));
+        assert!(d.is_drawing());
+        let Outcome::Commit(cmd) = d.typed(8.0, at(1.0, 0.0), s.document().next_id()) else {
+            panic!("placed");
+        };
+        s.apply(&cmd).unwrap();
+        assert_eq!(count(&s, |g| matches!(g, Geom::Line { .. })), 14);
+        let mut dims: Vec<f64> = s
+            .document()
+            .constraints()
+            .values()
+            .filter_map(|c| match c {
+                Constraint::Radius { dim, .. } => Some(dim.value),
+                _ => None,
+            })
+            .collect();
+        dims.sort_by(f64::total_cmp);
+        assert_eq!(dims, [8.0, 20.0]);
+        assert_eq!(s.state().dof, 3);
+    }
+
+    #[test]
+    #[ignore = "a timing"]
+    fn a_hundred_point_star() {
+        for options in [
+            sharp_star(100),
+            crate::star::Options {
+                round_points: 0.5,
+                round_inner: 0.5,
+                ..sharp_star(100)
+            },
+        ] {
+            let t = std::time::Instant::now();
+            let mut s = star_of(options, 400.0);
+            let made = t.elapsed();
+            let t = std::time::Instant::now();
+            let vertex = pts_of(&s, |g| matches!(g, Geom::Point { .. }))[1];
+            let from = s.document().point_pos(vertex).unwrap();
+            s.begin_drag(vertex).unwrap();
+            let begin = t.elapsed();
+            let t = std::time::Instant::now();
+            for k in 1..=10 {
+                s.drag_to(from + Vec2::new(0.3 * f64::from(k), 0.4))
+                    .unwrap();
+            }
+            let frames = t.elapsed() / 10;
+            let t = std::time::Instant::now();
+            s.end_drag().unwrap();
+            println!(
+                "rounding {}: make {made:?}, drag begin {begin:?}, per frame {frames:?}, release {:?}",
+                options.round_points,
+                t.elapsed()
+            );
         }
     }
 

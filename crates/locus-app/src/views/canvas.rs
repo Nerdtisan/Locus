@@ -44,6 +44,7 @@ pub mod plugin_objects;
 mod polygon_dialog;
 mod regions;
 pub(crate) mod sharp;
+mod star_dialog;
 mod strokes;
 mod text_dialog;
 mod width_panel;
@@ -521,6 +522,7 @@ impl AppState {
             self.mirror_dialog(ui, rect);
         }
         self.polygon_dialog(ui, rect);
+        self.star_dialog(ui, rect);
         if self.modify() == Some(Modify::Width) {
             self.width_panel(ui, rect);
         }

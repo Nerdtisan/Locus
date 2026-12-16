@@ -195,6 +195,13 @@ pub enum Command {
     },
     /// Turn a boolean's result into a real shape, change its outline style
     /// or Keep sources, or (with `None`) back into an overlay (#602).
+    /// Make a boolean follow the shapes it was made from, or stop (#708).
+    /// The shapes are worked out from the boolean's regions as they are
+    /// now; stopping keeps the regions it has.
+    SetBooleanFollow {
+        id: BooleanId,
+        on: bool,
+    },
     SetBooleanResult {
         id: BooleanId,
         result: Option<crate::boolean::BooleanResult>,
@@ -410,6 +417,7 @@ impl Command {
             Command::EditBoolean { .. } => "Edit boolean".to_owned(),
             Command::RemoveBoolean { .. } => "Remove boolean".to_owned(),
             Command::SetBooleanResult { .. } => "Boolean result".to_owned(),
+            Command::SetBooleanFollow { .. } => "Follow shapes".to_owned(),
             Command::SetParameter { name, .. } => format!("Set parameter {name}"),
             Command::SetProfile { .. } => "Set machine profile".to_owned(),
             Command::SetPlacement { .. } => "Place job on bed".to_owned(),
@@ -1569,6 +1577,34 @@ fn exec(
             if before.result != *result {
                 let after = crate::boolean::Boolean {
                     result: result.clone(),
+                    ..before.clone()
+                };
+                let p = Patch::Boolean {
+                    id: *id,
+                    before: Some(before),
+                    after: Some(after),
+                };
+                record(doc, patches, p);
+            }
+        }
+        Command::SetBooleanFollow { id, on } => {
+            let before = doc
+                .boolean(*id)
+                .ok_or(DocError::UnknownBoolean(*id))?
+                .clone();
+            if before.follow.is_some() != *on {
+                let follow = if *on {
+                    let mut cache = crate::regions::RegionCache::default();
+                    let regions = crate::regions::regions_with(doc, &mut cache);
+                    let shapes = crate::shapes::Shapes::find(doc, &regions, cache.curves());
+                    let f = crate::follow::of(doc, &regions, &shapes, &before)
+                        .map_err(|e| DocError::Invalid(e.to_string()))?;
+                    Some(f)
+                } else {
+                    None
+                };
+                let after = crate::boolean::Boolean {
+                    follow,
                     ..before.clone()
                 };
                 let p = Patch::Boolean {

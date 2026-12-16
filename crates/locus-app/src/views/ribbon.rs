@@ -717,6 +717,7 @@ mod tests {
                 "sketch.polygon_circumscribed",
                 "sketch.polygon",
                 "sketch.polygon_edge",
+                "sketch.star",
                 "sketch.slot",
                 "sketch.pen",
                 "sketch.paint",

@@ -23,6 +23,7 @@ pub mod expand;
 pub mod explode;
 pub mod expr;
 pub mod file;
+pub mod follow;
 pub mod generated;
 pub mod gradient;
 pub mod ids;

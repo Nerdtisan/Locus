@@ -119,6 +119,10 @@ pub struct Sketcher {
     /// What cut-out letters leave of each region (#564).
     cut: Vec<Option<locus_region::Area>>,
     results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+    /// Where the outlines that booleans follow are (#708).
+    places: crate::follow::Places,
+    /// The followed outlines as of the last refresh.
+    outlines: crate::follow::Outlines,
     /// Region work kept between refreshes: Béziers' arcs (#505) and
     /// unchanged layers' regions (#512).
     pieces: crate::regions::RegionCache,
@@ -141,6 +145,8 @@ impl Sketcher {
             knocked: Vec::new(),
             cut: Vec::new(),
             results: BTreeMap::new(),
+            places: crate::follow::Places::new(),
+            outlines: crate::follow::Outlines::default(),
             pieces: crate::regions::RegionCache::default(),
         };
         if let Ok(sol) = solve(&mut s.solver, s.editor.document()) {
@@ -600,15 +606,22 @@ impl Sketcher {
     /// its place, in the edit's undo step.
     fn refresh_carrying(&mut self) {
         let before = std::mem::take(&mut self.regions);
+        let places = self.places.clone();
         self.refresh();
         let doc = self.editor.document();
         if doc.booleans().is_empty() {
             return;
         }
-        let moves = crate::boolean::carry(doc, &self.regions, |k| {
+        let mut moves = crate::boolean::carry(doc, &self.regions, |k| {
             let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
             Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
         });
+        moves.extend(crate::follow::update(
+            doc,
+            &self.regions,
+            &self.outlines,
+            &places,
+        ));
         if !moves.is_empty() {
             self.editor.carry_into_last(moves);
             self.refresh();
@@ -626,14 +639,26 @@ impl Sketcher {
     fn refresh(&mut self) {
         self.state = analyse(&mut self.solver, self.editor.document());
         let doc = self.editor.document();
-        self.regions = crate::regions::regions_with(doc, &mut self.pieces);
+        let outlines = crate::follow::Outlines::of(doc);
+        if outlines != self.outlines {
+            self.places = crate::follow::places(&outlines);
+            self.outlines = outlines;
+        }
+        self.regions = crate::regions::regions_following(doc, &self.outlines, &mut self.pieces);
         self.fills = crate::region_fill::resolve(doc, &self.regions);
         self.cut = crate::text_regions::cut_out(doc, &self.regions);
         self.knocked = crate::layer_links::knocked_out(doc, &self.regions, &self.fills, &self.cut);
         self.results = doc
             .booleans()
             .iter()
-            .map(|(id, b)| (*id, b.evaluate(&self.regions, &self.cut)))
+            .map(|(id, b)| {
+                let result = if crate::follow::lost(&self.outlines, b) {
+                    Err(BooleanError::ShapeLost)
+                } else {
+                    b.evaluate(&self.regions, &self.cut)
+                };
+                (*id, result)
+            })
             .collect();
     }
 
@@ -1265,5 +1290,115 @@ mod profile_505 {
         let sol = solve(&mut s, &doc).unwrap();
         let _ = ed.apply_solution_unrecorded(&sol);
         println!("solve + apply_solution: {:.1} ms", ms(t));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod following_708 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::follow::counts::{BUILDS, PLACES};
+    use crate::{Geom, Style};
+
+    fn add(s: &mut Sketcher, geom: Geom) -> EntityId {
+        s.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Style::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    /// A rectangle at `(x, y)`: its first corner and its area's shape.
+    fn rect(s: &mut Sketcher, x: f64, y: f64) -> EntityId {
+        let p = [(x, y), (x + 40.0, y), (x + 40.0, y + 30.0), (x, y + 30.0)].map(|(x, y)| {
+            add(
+                s,
+                Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            )
+        });
+        for i in 0..4 {
+            add(
+                s,
+                Geom::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                },
+            );
+        }
+        p[0]
+    }
+
+    fn shape_at(s: &Sketcher, x: f64, y: f64) -> Vec<locus_region::RegionKey> {
+        let at = Vec2::new(x, y);
+        let r = s
+            .regions()
+            .iter()
+            .find(|r| r.contains(at) && crate::boolean::result_of(s.document(), &r.key).is_none())
+            .unwrap();
+        s.shapes()
+            .grow(&std::collections::BTreeSet::from([r.key.clone()]))
+            .into_iter()
+            .collect()
+    }
+
+    fn nudge(s: &mut Sketcher, point: EntityId) -> (usize, usize) {
+        BUILDS.set(0);
+        PLACES.set(0);
+        let pos = s.document().point_pos(point).unwrap() - Vec2::new(0.5, 0.5);
+        s.apply(&Command::ModifyEntity {
+            id: point,
+            geom: Geom::Point { pos },
+        })
+        .unwrap();
+        (BUILDS.get(), PLACES.get())
+    }
+
+    /// Following must not rebuild the outlines' curves once per boolean or
+    /// per question asked: on a trace that doubled the time of every edit.
+    #[test]
+    fn followed_curves_are_built_once_per_refresh() {
+        let mut s = Sketcher::new(Document::new());
+        let mut followed = None;
+        for i in 0..3 {
+            let y = f64::from(i) * 200.0;
+            let corner = rect(&mut s, 0.0, y);
+            followed.get_or_insert(corner);
+            rect(&mut s, 20.0, y + 10.0);
+            let (a, b) = (shape_at(&s, 5.0, y + 5.0), shape_at(&s, 55.0, y + 35.0));
+            let id = s
+                .apply(&Command::AddBoolean {
+                    boolean: Boolean {
+                        op: locus_region::BoolOp::Union,
+                        targets: a,
+                        tools: b,
+                        result: Some(BooleanResult {
+                            style: Style::default(),
+                            keep_sources: false,
+                        }),
+                        follow: None,
+                    },
+                })
+                .unwrap()
+                .booleans[0];
+            s.apply(&Command::SetBooleanFollow { id, on: true })
+                .unwrap();
+        }
+        let apart = rect(&mut s, 1000.0, 1000.0);
+        assert_eq!(
+            nudge(&mut s, followed.unwrap()),
+            (1, 1),
+            "a followed shape moved: one build, its places worked out once"
+        );
+        assert_eq!(
+            nudge(&mut s, apart),
+            (1, 0),
+            "nothing followed changed: the places are kept"
+        );
     }
 }
