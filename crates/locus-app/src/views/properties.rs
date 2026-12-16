@@ -140,13 +140,13 @@ impl AppState {
             } else if !regions {
                 self.document_section(ui, settings);
                 ui.separator();
-                self.style_ui(ui, &mut settings.brush_edit_all);
+                self.style_ui(ui, &mut settings.brush_edit_all, &mut settings.library);
             } else {
                 // Regions alone (#370): their fill, and a boolean result's
                 // outline (#602).
                 ui.separator();
                 self.region_style_ui(ui, settings);
-                self.result_style_ui(ui);
+                self.result_style_ui(ui, &mut settings.library);
             }
             self.tools.text_edit = None;
             return;
@@ -178,7 +178,7 @@ impl AppState {
             // Text switches between normal and construction too (#363).
             self.construction_row(ui);
             ui.separator();
-            self.style_ui(ui, &mut settings.brush_edit_all);
+            self.style_ui(ui, &mut settings.brush_edit_all, &mut settings.library);
             self.expand_row(ui, settings);
             return;
         }
@@ -191,7 +191,7 @@ impl AppState {
         self.geometry_rows(ui, settings.units);
         if !regions {
             ui.separator();
-            self.style_ui(ui, &mut settings.brush_edit_all);
+            self.style_ui(ui, &mut settings.brush_edit_all, &mut settings.library);
             self.expand_row(ui, settings);
         }
         ui.separator();

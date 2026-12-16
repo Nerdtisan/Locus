@@ -2365,10 +2365,10 @@ impl From<FileV44> for FileV47 {
 /// (#682) added only `RefImage.svg` and v46 (#698) only `Style.stroke_off`,
 /// both omitted when unset; their versions stop an older build from dropping
 /// either without a word. v47's shape reads v48 files the same way: v48
-/// (#708) added only `Boolean.follow`, and v49 (#648) only the
-/// `ScaledOffset` constraint, and v51 (#625) only `BrushUse.tweaks`. v50 is
-/// Pattern on Path's (#629). When a version changes the shape, point this
-/// at its struct.
+/// (#708) added only `Boolean.follow`, v49 (#648) only the `ScaledOffset`
+/// constraint, v50 (#629) only the `AlongPath` recipe kind and v51 (#625) only
+/// `BrushUse.tweaks`. When a version changes the shape, point this at its
+/// struct.
 type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
@@ -5191,6 +5191,50 @@ mod tests {
         load(&save(&sk.into_document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v50() -> Document {
+        // `sample_v49()` with two copies of a square along a line (#629).
+        let mut sk = crate::Sketcher::new(sample_v49());
+        let add = |sk: &mut crate::Sketcher, geom: Geom| {
+            sk.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let pt = |x, y| Geom::Point {
+            pos: Vec2::new(x, y),
+        };
+        let a = add(&mut sk, pt(900.0, 500.0));
+        let b = add(&mut sk, pt(1100.0, 500.0));
+        let path = add(&mut sk, Geom::Line { start: a, end: b });
+        let c = add(&mut sk, pt(880.0, 540.0));
+        let circle = add(
+            &mut sk,
+            Geom::Circle {
+                center: c,
+                radius: 8.0,
+            },
+        );
+        sk.apply(&Command::AddRecipe {
+            kind: crate::recipe::RecipeKind::AlongPath {
+                curves: vec![path],
+                spread: crate::recipe::Spread::Count("2".to_owned()),
+                start: "20".to_owned(),
+                end: "20".to_owned(),
+                offset: "5".to_owned(),
+                rotation: crate::recipe::Rotation::Along,
+                flip: false,
+                reverse: false,
+            },
+            sources: vec![circle],
+        })
+        .unwrap();
+        load(&save(&sk.into_document()).unwrap()).unwrap()
+    }
+
     pub(crate) fn sample_v51() -> Document {
         // `sample_v49()` with a line drawn with a nib at its own angle (#625).
         let mut ed = crate::Editor::new(sample_v49());
@@ -5282,12 +5326,27 @@ mod tests {
         );
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 49"));
-        assert!(text.contains("ScaledOffset("), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v49());
         let out = save(&doc).unwrap();
         assert!(out.contains(&current()));
-        assert!(!out.contains("tweaks"));
+        assert!(!out.contains("AlongPath"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    #[test]
+    fn v50_fixture_migrates() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v50/plate.locus"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 50"));
+        assert!(text.contains("AlongPath("), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v50());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
         assert_eq!(load(&out).unwrap(), doc);
     }
 

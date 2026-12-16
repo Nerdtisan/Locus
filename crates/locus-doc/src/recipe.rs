@@ -53,6 +53,38 @@ pub struct LinearDir {
     pub symmetric: bool,
 }
 
+/// How the copies of a pattern on a path are turned (#629).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Rotation {
+    /// The sources' x axis follows the path's direction at the copy's own
+    /// point. Flip direction doesn't turn copies over.
+    #[default]
+    Along,
+    /// Turned by how far the path has turned since its start, so a copy at
+    /// the start has the sources' own angle.
+    FromStart,
+    /// Not turned.
+    Upright,
+}
+
+/// How the copies of a pattern on a path are spread along it (#629). Both
+/// are expressions over the document parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Spread {
+    /// This many, evenly from Start to End, or evenly all round a closed path.
+    Count(String),
+    /// One every so many millimetres from Start, as far as End.
+    Spacing(String),
+}
+
+impl Spread {
+    fn expression(&self) -> &str {
+        match self {
+            Self::Count(s) | Self::Spacing(s) => s,
+        }
+    }
+}
+
 /// What a recipe does, with its parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RecipeKind {
@@ -89,6 +121,29 @@ pub enum RecipeKind {
         /// Turn the copies with the pattern, or keep their orientation.
         rotate: bool,
     },
+    /// Copies along a line, curve or chain of curves (#629, format v50).
+    /// The sources stay where they are and are not counted. `start` and
+    /// `end` are distances in from the path's ends, `offset` a distance to
+    /// the left of travel; all three are expressions in millimetres. Not
+    /// solved (`crate::path_pattern`).
+    AlongPath {
+        curves: Vec<EntityId>,
+        spread: Spread,
+        start: String,
+        end: String,
+        offset: String,
+        /// How the copies are turned.
+        #[serde(default)]
+        rotation: Rotation,
+        /// The user's Flip direction: travel the path the other way.
+        flip: bool,
+        /// The path was drawn right to left when the pattern was made, so
+        /// travel is reversed to run left to right. Kept apart from `flip`,
+        /// which is what the user sees, and fixed then so that reshaping
+        /// the path later doesn't swap the copies end for end.
+        #[serde(default, skip_serializing_if = "is_false")]
+        reverse: bool,
+    },
     /// A generator plugin's output (SPEC §15.3, §15.5; #183). The two
     /// sources are the object's origin and direction points, in that order;
     /// the instances are the cached `output` drawn in that frame
@@ -119,6 +174,7 @@ impl RecipeKind {
             Self::Offset { .. }
             | Self::Linear { .. }
             | Self::Circular { .. }
+            | Self::AlongPath { .. }
             | Self::Generated { .. }
             | Self::Modified { .. } => false,
         }
@@ -128,7 +184,10 @@ impl RecipeKind {
     /// solve) rather than a mirror or an offset.
     #[must_use]
     pub fn is_pattern(&self) -> bool {
-        matches!(self, Self::Linear { .. } | Self::Circular { .. })
+        matches!(
+            self,
+            Self::Linear { .. } | Self::Circular { .. } | Self::AlongPath { .. }
+        )
     }
 
     /// How many copies of the source geometry the recipe currently makes.
@@ -140,7 +199,7 @@ impl RecipeKind {
             | Self::Generated { .. }
             | Self::Modified { .. } => 1,
             // Patterns: depends on the document; see `slots`.
-            Self::Linear { .. } | Self::Circular { .. } => 0,
+            Self::Linear { .. } | Self::Circular { .. } | Self::AlongPath { .. } => 0,
         }
     }
 
@@ -159,6 +218,7 @@ impl RecipeKind {
                 })
                 .collect(),
             Self::Circular { centre, .. } => vec![*centre],
+            Self::AlongPath { curves, .. } => curves.clone(),
         }
     }
 
@@ -174,6 +234,13 @@ impl RecipeKind {
                 .flat_map(|d| [d.count.as_str(), d.spacing.as_str()])
                 .collect(),
             Self::Circular { count, angle, .. } => vec![count.as_str(), angle.as_str()],
+            Self::AlongPath {
+                spread,
+                start,
+                end,
+                offset,
+                ..
+            } => vec![spread.expression(), start, end, offset],
         }
     }
 
@@ -213,6 +280,28 @@ impl RecipeKind {
                 symmetric: *symmetric,
                 rotate: *rotate,
             },
+            Self::AlongPath {
+                curves,
+                spread,
+                start,
+                end,
+                offset,
+                rotation,
+                flip,
+                reverse,
+            } => Self::AlongPath {
+                curves: curves.clone(),
+                spread: match spread {
+                    Spread::Count(s) => Spread::Count(f(s)),
+                    Spread::Spacing(s) => Spread::Spacing(f(s)),
+                },
+                start: f(start),
+                end: f(end),
+                offset: f(offset),
+                rotation: *rotation,
+                flip: *flip,
+                reverse: *reverse,
+            },
         }
     }
 
@@ -224,6 +313,7 @@ impl RecipeKind {
             Self::Offset { .. } => "Offset",
             Self::Linear { .. } => "Linear pattern",
             Self::Circular { .. } => "Circular pattern",
+            Self::AlongPath { .. } => "Pattern on path",
             Self::Generated { .. } => "Plugin object",
             Self::Modified { .. } => "Modifier",
         }
@@ -388,9 +478,21 @@ pub fn closure(doc: &Document, sources: &[EntityId]) -> BTreeSet<EntityId> {
 /// A rigid or reflecting map of the plane that generates one copy.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Xf {
-    Reflect { a: Vec2, b: Vec2 },
+    Reflect {
+        a: Vec2,
+        b: Vec2,
+    },
     Translate(Vec2),
-    Rotate { c: Vec2, angle: f64 },
+    Rotate {
+        c: Vec2,
+        angle: f64,
+    },
+    /// Turned by `angle` about `c`, then moved by `t`.
+    Rigid {
+        c: Vec2,
+        angle: f64,
+        t: Vec2,
+    },
 }
 
 impl Xf {
@@ -407,6 +509,7 @@ impl Xf {
             }
             Self::Translate(t) => p + t,
             Self::Rotate { c, angle } => c + (p - c).rotated(angle),
+            Self::Rigid { c, angle, t } => c + (p - c).rotated(angle) + t,
         }
     }
 
@@ -416,13 +519,14 @@ impl Xf {
             Self::Reflect { .. } => self.apply(p),
             Self::Translate(t) => p - t,
             Self::Rotate { c, angle } => c + (p - c).rotated(-angle),
+            Self::Rigid { c, angle, t } => c + (p - t - c).rotated(-angle),
         }
     }
 
     /// Turn or flip a **Rotate with shape** gradient as the copy is.
     pub(crate) fn turn(self, g: &mut crate::gradient::Gradient) {
         match self {
-            Self::Rotate { angle, .. } => g.frame_angle += angle,
+            Self::Rotate { angle, .. } | Self::Rigid { angle, .. } => g.frame_angle += angle,
             Self::Reflect { a, b } => {
                 let d = b - a;
                 g.frame_angle = 2.0 * d.y.atan2(d.x) - g.frame_angle;
@@ -446,6 +550,7 @@ pub(crate) fn transform(doc: &Document, kind: &RecipeKind, _k: usize) -> Result<
         RecipeKind::Offset { .. }
         | RecipeKind::Linear { .. }
         | RecipeKind::Circular { .. }
+        | RecipeKind::AlongPath { .. }
         | RecipeKind::Generated { .. }
         | RecipeKind::Modified { .. } => Err(DocError::Invalid(
             "this recipe has no single transform".to_owned(),
@@ -465,13 +570,13 @@ pub(crate) fn transform(doc: &Document, kind: &RecipeKind, _k: usize) -> Result<
     }
 }
 
-fn eval(doc: &Document, src: &str) -> Result<f64, DocError> {
+pub(crate) fn eval(doc: &Document, src: &str) -> Result<f64, DocError> {
     Ok(expr::evaluate(src, doc.parameters())?)
 }
 
 /// A whole number of copies from an expression; at least 1, and bounded so a
 /// hostile expression can't ask for billions.
-fn eval_count(doc: &Document, src: &str) -> Result<usize, DocError> {
+pub(crate) fn eval_count(doc: &Document, src: &str) -> Result<usize, DocError> {
     let v = eval(doc, src)?.floor();
     if v < 1.0 {
         return Err(DocError::Invalid(format!(
@@ -524,6 +629,29 @@ pub(crate) fn slots(
         | RecipeKind::Offset { .. }
         | RecipeKind::Generated { .. }
         | RecipeKind::Modified { .. } => Ok(Vec::new()),
+        RecipeKind::AlongPath {
+            curves,
+            spread,
+            start,
+            end,
+            offset,
+            rotation,
+            flip,
+            reverse,
+        } => crate::path_pattern::slots(
+            doc,
+            &crate::path_pattern::Along {
+                curves,
+                spread,
+                start,
+                end,
+                offset,
+                rotation: *rotation,
+                flip: flip != reverse,
+                user_flip: *flip,
+            },
+            sources,
+        ),
         RecipeKind::Linear { dir1, dir2 } => {
             let one = |d: &LinearDir| -> Result<(Vec2, f64, Vec<i64>), DocError> {
                 let n = eval_count(doc, &d.count)?;
@@ -745,6 +873,20 @@ pub(crate) fn validate(
             crate::generated::validate_modifier_sources(doc, sources)?;
             plugin.validate()?;
             output.validate()?;
+        }
+        RecipeKind::AlongPath { curves, .. } => {
+            if curves.is_empty() || curves.len() > crate::path_text::MAX_PATH_CURVES {
+                return Err(DocError::Invalid(
+                    "pattern on a path: pick a line or curve for the path".to_owned(),
+                ));
+            }
+            let copies = closure(doc, sources);
+            if curves.iter().any(|c| copies.contains(c)) {
+                return Err(DocError::Invalid(
+                    "pattern on a path: the path can't be one of the objects copied along it"
+                        .to_owned(),
+                ));
+            }
         }
         RecipeKind::Circular { centre, .. } => {
             let found = doc

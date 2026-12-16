@@ -241,8 +241,12 @@ All are **associative**: stored as a recipe (source entity IDs + parameters), re
 - Per-instance suppress; expression-driven parameters.
 - **Include region fill / Include style (M6, #536, format v33):** per pattern, set in the Pattern dialog and later in the timeline, one `SetRecipeInclude` command. With fill on, the copies' regions take the source region's fill, opacity and gradient and follow it (resolved, not stored; a copy's own fill wins; a **Rotate with shape** gradient turns with rotated copies; Explode keeps the fills). With style on (the default, as before) copies take the source's style and follow it; off, they have the default style. **Mirror and Offset have the same options (#563, format v36):** a mirror's Rotate with shape gradient flips with the copy; on an offset of one closed chain, the region the offset's own curves bound (the band round the source when outward, the area inside when inward) takes the source region's fill, and its style follows the source. New patterns and mirrors start with both on, new offsets with the style only; an older file's offsets keep the style they took when made.
 
-**Pattern along path (v2)**
+**Pattern along path (M7, #629, format v50)**
 - Instances spaced along a curve/profile by count or pitch, with orientation tangent-to-path or fixed. Useful for perforations, stitching holes, decorative borders.
+- Path: a line, arc, circle, Bézier or a connected chain of them, open or closed; not one of the sources or their copies. Distance is measured along the path as text on a path measures it.
+- **Count** spreads that many from start to end (all round a closed path with no End); **Spacing** places one every N mm. **Start** and **End** are mm in from the ends (on a closed path Start moves the first copy round), **Offset** is mm to the left of travel, **Flip direction** travels the other way. All accept expressions. New patterns run left to right however the path was drawn.
+- The sources stay where they are. A copy has the centre of the sources' bounding box on the path and, is turned as **Rotation** says: **Lie along path** (the default; the sources' x axis follows the path's direction at the copy's own point, and Flip direction doesn't turn copies over), **Turn from start** (by how far the path has turned since its start) or **Upright** (not at all); a slot that lands on the sources gets no copy. Suppress, Include and the instance limit as for the other patterns.
+- Later: random order, size and rotation, spacing as a percentage, an attachment point and drag handles (#755).
 
 **Constraint behaviour**
 - Source geometry is fully editable and constrainable. Instances are **driven**: they can be referenced by other constraints (e.g. dimension to an instance) but not directly dragged.
