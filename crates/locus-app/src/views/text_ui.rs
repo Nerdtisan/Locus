@@ -385,7 +385,7 @@ pub fn controls(
             .desired_width(300.0)
             .hint_text("Text")
             .show(ui);
-        let r = out_edit.response.response.clone();
+        let r = crate::theme::named(out_edit.response.response.clone(), "Text content");
         if focus {
             // Just placed or double-clicked: the content is selected, so
             // typing replaces it (design §6.5).
@@ -537,12 +537,13 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
         let search_id = list_id.with("search");
         // Before the field sees the keys, or it keeps Home and End.
         ListKeys::leave_search(ui, list_id, search_id, &cat.filter);
-        ui.add(
+        let r = ui.add(
             egui::TextEdit::singleline(&mut cat.filter)
                 .id(search_id)
                 .hint_text("Search fonts")
                 .desired_width(140.0),
         );
+        crate::theme::named(r, "Search fonts");
         for k in FontKind::ALL {
             if k == FontKind::System && !cat.library.has_system_fonts() {
                 continue;
