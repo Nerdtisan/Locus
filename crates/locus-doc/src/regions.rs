@@ -48,10 +48,25 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
+    curves_where(doc, cache, |_| true)
+}
+
+/// The [`region_curves`] of the entities `ids` alone.
+pub(crate) fn region_curves_of(
+    doc: &Document,
+    ids: &std::collections::BTreeSet<u64>,
+) -> Vec<Curve> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    curves_where(doc, &mut RegionCache::default(), |id| ids.contains(&id))
+}
+
+fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> bool) -> Vec<Curve> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, e) in doc.entities().iter() {
-        if e.construction || !doc.layer(e.layer).is_some_and(|l| l.visible) {
+        if !want(id.get()) || e.construction || !doc.layer(e.layer).is_some_and(|l| l.visible) {
             continue;
         }
         let key = id.get();
@@ -104,6 +119,15 @@ pub fn regions(doc: &Document) -> Vec<Region> {
 /// [`regions`], reusing `cache`: Béziers' arc chains (#505) and the regions
 /// of layers whose curves are unchanged (#512).
 pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
+    regions_following(doc, &crate::follow::Outlines::of(doc), cache)
+}
+
+/// [`regions_with`] for a caller that has the followed outlines built already.
+pub(crate) fn regions_following(
+    doc: &Document,
+    outlines: &crate::follow::Outlines,
+    cache: &mut RegionCache,
+) -> Vec<Region> {
     let mut by_layer: std::collections::BTreeMap<crate::LayerId, Vec<Curve>> =
         std::collections::BTreeMap::new();
     for c in region_curves_with(doc, cache) {
@@ -148,7 +172,7 @@ pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
     out.sort_by(|a, b| a.key.cmp(&b.key));
     // Booleans' results are regions too (#602), so fills, export and every
     // other reader of regions see them without asking.
-    crate::boolean::add_results(doc, &mut out);
+    crate::boolean::add_results(doc, outlines, &mut out);
     out
 }
 

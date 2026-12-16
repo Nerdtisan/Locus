@@ -2054,6 +2054,7 @@ mod clicks {
                     targets: keys,
                     tools: Vec::new(),
                     result: None,
+                    follow: None,
                 },
             });
         rig.app.state.rebuild();

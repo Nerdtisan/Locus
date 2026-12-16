@@ -27,6 +27,8 @@ const MAX_TANGLE: usize = 400;
 #[derive(Debug, Clone, PartialEq)]
 struct Shape {
     areas: BTreeSet<RegionKey>,
+    /// The curves of its outline: how a following boolean names it (#708).
+    outline: Vec<u64>,
     /// Its outline's area, mm², holes included.
     size: f64,
 }
@@ -98,6 +100,7 @@ impl Shapes {
                     .collect();
                 let hole = |k: &RegionKey| holes.iter().any(|&j| full.shapes[j].areas.contains(k));
                 Shape {
+                    outline: s.outline.clone(),
                     areas: s.areas.iter().filter(|k| !hole(k)).cloned().collect(),
                     size: s.size,
                 }
@@ -116,6 +119,42 @@ impl Shapes {
             }
         }
         Self { shapes, of }
+    }
+
+    /// `areas` as the whole shapes they are made of (#708), or `None` if
+    /// they aren't exactly some shapes together. A shape that the others
+    /// already cover isn't named.
+    pub(crate) fn sources(&self, areas: &BTreeSet<RegionKey>) -> Option<Vec<usize>> {
+        let mut inside: Vec<usize> = areas
+            .iter()
+            .filter_map(|k| self.of.get(k))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<usize>>()
+            .into_iter()
+            .filter(|&i| self.shapes[i].areas.is_subset(areas))
+            .collect();
+        let mut i = 0;
+        while let Some(&shape) = inside.get(i) {
+            let covered = self.shapes[shape].areas.iter().all(|k| {
+                inside
+                    .iter()
+                    .any(|&o| o != shape && self.shapes[o].areas.contains(k))
+            });
+            if covered {
+                inside.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let covered: BTreeSet<&RegionKey> =
+            inside.iter().flat_map(|&i| &self.shapes[i].areas).collect();
+        (covered.len() == areas.len()).then_some(inside)
+    }
+
+    /// Each shape's outline and the regions in it, smallest first.
+    pub(crate) fn outlines(&self) -> impl Iterator<Item = (&[u64], &BTreeSet<RegionKey>)> {
+        self.shapes.iter().map(|s| (s.outline.as_slice(), &s.areas))
     }
 
     fn holding(&self, area: &RegionKey) -> impl Iterator<Item = &BTreeSet<RegionKey>> {
@@ -253,6 +292,7 @@ impl<'a> Inside<'a> {
         {
             return Some(Shape {
                 areas: BTreeSet::from([r.key.clone()]),
+                outline: ids,
                 size,
             });
         }
@@ -275,7 +315,11 @@ impl<'a> Inside<'a> {
             })
             .map(|(r, _)| r.key.clone())
             .collect();
-        (!areas.is_empty()).then_some(Shape { areas, size })
+        (!areas.is_empty()).then_some(Shape {
+            areas,
+            outline: ids,
+            size,
+        })
     }
 }
 
