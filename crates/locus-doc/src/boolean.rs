@@ -245,7 +245,11 @@ pub(crate) fn check_all(doc: &Document) -> Result<(), DocError> {
 /// key, and kept so). A boolean that uses another's result is evaluated
 /// after it; one whose sources are missing, or whose result has no area,
 /// adds nothing.
-pub(crate) fn add_results(doc: &Document, regions: &mut Vec<Region>) {
+pub(crate) fn add_results(
+    doc: &Document,
+    outlines: &crate::follow::Outlines,
+    regions: &mut Vec<Region>,
+) {
     let mut pending: BTreeMap<BooleanId, &Boolean> = doc
         .booleans()
         .iter()
@@ -273,7 +277,7 @@ pub(crate) fn add_results(doc: &Document, regions: &mut Vec<Region>) {
             let Some(b) = pending.remove(&id) else {
                 continue;
             };
-            if crate::follow::lost(doc, b) {
+            if crate::follow::lost(outlines, b) {
                 continue;
             }
             let found = b.evaluate_by(|k| {

@@ -203,11 +203,56 @@ fn faces(curves: &BTreeMap<u64, Vec<Curve>>, ids: &[u64]) -> Option<Vec<Region>>
 }
 
 fn by_entity(doc: &Document, wanted: &BTreeSet<u64>) -> BTreeMap<u64, Vec<Curve>> {
+    #[cfg(test)]
+    if !wanted.is_empty() {
+        counts::BUILDS.with(|n| n.set(n.get() + 1));
+    }
     let mut out: BTreeMap<u64, Vec<Curve>> = BTreeMap::new();
     for c in crate::regions::region_curves_of(doc, wanted) {
         out.entry(c.key).or_default().push(c);
     }
     out
+}
+
+/// How often this thread built followed curves and places, for the tests
+/// that pin both to once per refresh.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static BUILDS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static PLACES: Cell<usize> = const { Cell::new(0) };
+    }
+}
+
+/// Every outline the document's booleans follow, and those outlines' curves.
+///
+/// Building the curves means flattening their Béziers, which on a trace is
+/// most of the cost of following, so one refresh builds them once and hands
+/// them to everything that asks.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Outlines {
+    lists: BTreeSet<Vec<u64>>,
+    curves: BTreeMap<u64, Vec<Curve>>,
+}
+
+impl Outlines {
+    pub(crate) fn of(doc: &Document) -> Self {
+        let mut lists = BTreeSet::new();
+        for s in doc
+            .booleans()
+            .values()
+            .filter_map(|b| b.follow.as_ref())
+            .flat_map(Follow::sources)
+        {
+            if let Source::Shape { outline, holes } = s {
+                lists.insert(outline.clone());
+                lists.extend(holes.iter().cloned());
+            }
+        }
+        let curves = by_entity(doc, &lists.iter().flatten().copied().collect());
+        Self { lists, curves }
+    }
 }
 
 fn outline_ids(f: &Follow) -> impl Iterator<Item = u64> + '_ {
@@ -224,13 +269,12 @@ fn outline_ids(f: &Follow) -> impl Iterator<Item = u64> + '_ {
 /// Whether one of the outlines `b` follows is gone or no longer closed. Such
 /// a boolean has no result until it is closed again.
 #[must_use]
-pub(crate) fn lost(doc: &Document, b: &Boolean) -> bool {
+pub(crate) fn lost(outlines: &Outlines, b: &Boolean) -> bool {
     let Some(f) = &b.follow else {
         return false;
     };
-    let curves = by_entity(doc, &outline_ids(f).collect());
     f.sources().any(|s| match s {
-        Source::Shape { outline, .. } => faces(&curves, outline).is_none(),
+        Source::Shape { outline, .. } => faces(&outlines.curves, outline).is_none(),
         Source::Region(_) => false,
     })
 }
@@ -247,20 +291,14 @@ fn area_of(faces: &[Region]) -> Area {
 pub(crate) type Places = BTreeMap<Vec<u64>, Area>;
 
 /// The places of every outline the document's booleans follow now.
-pub(crate) fn places(doc: &Document) -> Places {
-    let follows = || doc.booleans().values().filter_map(|b| b.follow.as_ref());
-    let curves = by_entity(doc, &follows().flat_map(outline_ids).collect());
-    let mut out = Places::new();
-    for s in follows().flat_map(Follow::sources) {
-        if let Source::Shape { outline, holes } = s {
-            for ids in std::iter::once(outline).chain(holes) {
-                if let Some(f) = faces(&curves, ids) {
-                    out.insert(ids.clone(), area_of(&f));
-                }
-            }
-        }
-    }
-    out
+pub(crate) fn places(outlines: &Outlines) -> Places {
+    #[cfg(test)]
+    counts::PLACES.with(|n| n.set(n.get() + 1));
+    outlines
+        .lists
+        .iter()
+        .filter_map(|ids| Some((ids.clone(), area_of(&faces(&outlines.curves, ids)?))))
+        .collect()
 }
 
 /// The outlines that now stand where `old` was: shapes on its layer, each
@@ -303,11 +341,12 @@ fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area)
 /// replaced moved to what stands in their place, and `targets` and `tools`
 /// worked out from the outlines. Only booleans that change are returned.
 ///
-/// `regions` are the document's regions now and `was` the outlines' places
-/// before the edit.
+/// `regions` are the document's regions now, `outlines` its followed outlines
+/// now and `was` the outlines' places before the edit.
 pub(crate) fn update(
     doc: &Document,
     regions: &[Region],
+    outlines: &Outlines,
     was: &Places,
 ) -> Vec<(BooleanId, Boolean)> {
     let following: Vec<(BooleanId, &Boolean, &Follow)> = doc
@@ -318,13 +357,7 @@ pub(crate) fn update(
     if following.is_empty() {
         return Vec::new();
     }
-    let curves = by_entity(
-        doc,
-        &following
-            .iter()
-            .flat_map(|(_, _, f)| outline_ids(f))
-            .collect(),
-    );
+    let curves = &outlines.curves;
     let mut shapes: Option<Shapes> = None;
     let mut find = |old: &Area| {
         let shapes = shapes
@@ -342,14 +375,14 @@ pub(crate) fn update(
             let mut to: Vec<Source> = Vec::new();
             for s in side {
                 let found = match s {
-                    Source::Shape { outline, .. } if faces(&curves, outline).is_none() => {
+                    Source::Shape { outline, .. } if faces(curves, outline).is_none() => {
                         was.get(outline).map(&mut find).unwrap_or_default()
                     }
                     Source::Shape { outline, holes } => {
                         let holes: Vec<Vec<u64>> = holes
                             .iter()
                             .flat_map(|h| {
-                                if faces(&curves, h).is_some() {
+                                if faces(curves, h).is_some() {
                                     return vec![h.clone()];
                                 }
                                 let new = was.get(h).map(&mut find).unwrap_or_default();
@@ -385,7 +418,14 @@ pub(crate) fn update(
             targets: moved(&f.targets),
             tools: moved(&f.tools),
         };
-        let curves = by_entity(doc, &outline_ids(&follow).collect());
+        // Only an outline that was just replaced isn't built already.
+        let built;
+        let curves = if outline_ids(&follow).all(|id| curves.contains_key(&id)) {
+            curves
+        } else {
+            built = by_entity(doc, &outline_ids(&follow).collect());
+            &built
+        };
         let keys = |side: &[Source], stored: &[RegionKey]| -> Vec<RegionKey> {
             let mut keys = BTreeSet::new();
             for s in side {
@@ -394,13 +434,13 @@ pub(crate) fn update(
                         keys.insert(k.clone());
                     }
                     Source::Shape { outline, holes } => {
-                        let Some(outer) = faces(&curves, outline) else {
+                        let Some(outer) = faces(curves, outline) else {
                             // Lost: the keys stay, for when it is back.
                             return stored.to_vec();
                         };
                         let holes: Vec<Region> = holes
                             .iter()
-                            .filter_map(|h| faces(&curves, h))
+                            .filter_map(|h| faces(curves, h))
                             .flatten()
                             .collect();
                         let layer = outline

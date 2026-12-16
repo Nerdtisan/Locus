@@ -119,6 +119,15 @@ pub fn regions(doc: &Document) -> Vec<Region> {
 /// [`regions`], reusing `cache`: Béziers' arc chains (#505) and the regions
 /// of layers whose curves are unchanged (#512).
 pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
+    regions_following(doc, &crate::follow::Outlines::of(doc), cache)
+}
+
+/// [`regions_with`] for a caller that has the followed outlines built already.
+pub(crate) fn regions_following(
+    doc: &Document,
+    outlines: &crate::follow::Outlines,
+    cache: &mut RegionCache,
+) -> Vec<Region> {
     let mut by_layer: std::collections::BTreeMap<crate::LayerId, Vec<Curve>> =
         std::collections::BTreeMap::new();
     for c in region_curves_with(doc, cache) {
@@ -163,7 +172,7 @@ pub fn regions_with(doc: &Document, cache: &mut RegionCache) -> Vec<Region> {
     out.sort_by(|a, b| a.key.cmp(&b.key));
     // Booleans' results are regions too (#602), so fills, export and every
     // other reader of regions see them without asking.
-    crate::boolean::add_results(doc, &mut out);
+    crate::boolean::add_results(doc, outlines, &mut out);
     out
 }
 
