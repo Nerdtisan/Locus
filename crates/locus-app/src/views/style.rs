@@ -19,7 +19,7 @@ use locus_doc::{
     Command, Document, EntityId, Fill, Geom, OperationKind, Stroke, Style, StylePatch,
     operation::MAX_PEN,
 };
-use locus_export::library::{LibDash, Library};
+use locus_export::library::{LibDash, LibStrokes, Library};
 use locus_region::RegionKey;
 use locus_stroke::{DEFAULT_MITER, MAX_MITER, MIN_MITER, ProfilePreset, WidthProfile};
 
@@ -350,7 +350,7 @@ impl AppState {
             let shown = self.drawing_style();
             let shared = Shared::of(std::slice::from_ref(&shown));
             let ask = super::brush_ui::row(ui, doc, &shared);
-            let patch = fields(ui, shared, [0, 0, 0], lib);
+            let patch = fields(ui, shared, [0, 0, 0], lib, &mut None);
             let s = shown.clone().patched(&patch);
             if s != shown && s.validate().is_ok() {
                 self.doc.current_style = s;
@@ -409,7 +409,8 @@ impl AppState {
                     .clicked();
             });
         }
-        let edit = fields(ui, shown, layer_colour, lib);
+        let mut scaled = None;
+        let edit = fields(ui, shown, layer_colour, lib, &mut scaled);
         merge(&mut pending, &edit);
         // #619: cap, join, alignment and dashes reach the connected path, so
         // it stays one stroke; This curve keeps them on the selection.
@@ -492,6 +493,9 @@ impl AppState {
         if let Some(ask) = ask {
             self.brush_ask(&ids, ask);
         }
+        if let Some(preset) = scaled {
+            self.apply_scaled_strokes(&ids, &preset);
+        }
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<EntityId>, StylePatch)>(key));
             self.apply_style_patch(&ids, pending);
@@ -548,8 +552,13 @@ impl AppState {
             .filter(|(sel, _)| *sel == ids)
             .map(|(_, p)| p)
             .unwrap_or_default();
-        let edit = fields(ui, Shared::of(&styles).with(&pending), layer_colour, lib);
+        let mut scaled = None;
+        let shown = Shared::of(&styles).with(&pending);
+        let edit = fields(ui, shown, layer_colour, lib, &mut scaled);
         merge(&mut pending, &edit);
+        if let Some(preset) = scaled {
+            self.apply_result_styles(&ids, |s| scaled_patch(&preset, s));
+        }
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
@@ -564,12 +573,42 @@ impl AppState {
     /// Patch the outline style of booleans `ids`' results (#602), one
     /// `SetBooleanResult` each, as one undo step.
     pub(crate) fn apply_result_style(&mut self, ids: &[locus_doc::BooleanId], patch: StylePatch) {
+        self.apply_result_styles(ids, |_| patch.clone());
+    }
+
+    /// Give each of `ids` a saved preset's extra strokes at its own width
+    /// (#721), as one undo step.
+    fn apply_scaled_strokes(&mut self, ids: &[EntityId], preset: &LibStrokes) {
+        let doc = self.doc.sketcher.document();
+        let commands: Vec<Command> = ids
+            .iter()
+            .filter_map(|id| {
+                Some(Command::SetStyle {
+                    entities: vec![*id],
+                    patch: scaled_patch(preset, &doc.entity(*id)?.style),
+                })
+            })
+            .collect();
+        if !commands.is_empty() {
+            self.apply_reporting(&Command::Compound {
+                label: "Set style".to_owned(),
+                commands,
+            });
+        }
+    }
+
+    fn apply_result_styles(
+        &mut self,
+        ids: &[locus_doc::BooleanId],
+        patch: impl Fn(&Style) -> StylePatch,
+    ) {
         let doc = self.doc.sketcher.document();
         let commands: Vec<Command> = ids
             .iter()
             .filter_map(|id| {
                 let mut result = doc.boolean(*id)?.result.clone()?;
-                result.style = result.style.patched(&patch);
+                let each = patch(&result.style);
+                result.style = result.style.patched(&each);
                 Some(Command::SetBooleanResult {
                     id: *id,
                     result: Some(result),
@@ -1565,6 +1604,7 @@ fn strokes_row(
     out: &mut StylePatch,
     mixed: &dyn Fn(&mut Ui, bool),
     lib: &mut Library,
+    scaled: &mut Option<LibStrokes>,
 ) {
     ui.label("Strokes");
     ui.vertical(|ui| {
@@ -1631,6 +1671,12 @@ fn strokes_row(
         }
         if let Some(uid) = picked {
             super::style_presets::clicked(ui, "strokes", uid);
+            if s.width.is_none()
+                && let Some(p) = lib.strokes.iter().find(|p| p.uid == uid && p.scale)
+            {
+                *scaled = Some(p.clone());
+                preset = None;
+            }
         }
         drop(cells);
         drop(presets);
@@ -1761,7 +1807,23 @@ fn strokes_row(
 
 /// Draw the fields; returns what the user changed this frame. Objects
 /// have no Fill: regions do (#451).
-fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3], lib: &mut Library) -> StylePatch {
+/// A saved preset's extra strokes for a line styled `style` (#721).
+fn scaled_patch(preset: &LibStrokes, style: &Style) -> StylePatch {
+    StylePatch {
+        extra: Some(super::style_presets::strokes_for(preset, Some(style.width))),
+        ..StylePatch::default()
+    }
+}
+
+/// `scaled` is set instead of the patch's extra strokes when the preset
+/// picked scales and the lines differ in width: one patch can't say that.
+fn fields(
+    ui: &mut Ui,
+    s: Shared,
+    layer_colour: [u8; 3],
+    lib: &mut Library,
+    scaled: &mut Option<LibStrokes>,
+) -> StylePatch {
     let mut out = StylePatch::default();
     let mixed = |ui: &mut Ui, m: bool| {
         if m {
@@ -1851,7 +1913,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3], lib: &mut Library) -> S
             profile_row(ui, &s, &mut out, &mixed);
             caps_joins(ui, &s, &mut out, &mixed);
             dashes_row(ui, &s, &mut out, &mixed, lib);
-            strokes_row(ui, &s, &mut out, &mixed, lib);
+            strokes_row(ui, &s, &mut out, &mixed, lib, scaled);
 
             ui.label("Opacity");
             ui.horizontal(|ui| {
@@ -1946,6 +2008,39 @@ mod tests {
             style,
         });
         last(c)
+    }
+
+    /// #721: a scaling stroke preset on lines of different widths fits each
+    /// line, and is still one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_scaling_stroke_preset_fits_each_line() {
+        let mut c = AppState::default();
+        let wide = |w: f64| Style {
+            width: w,
+            ..Style::default()
+        };
+        let ids = [line(&mut c, 0.0, wide(0.5)), line(&mut c, 20.0, wide(2.0))];
+        let preset = LibStrokes {
+            uid: 1,
+            name: "Rails".to_owned(),
+            strokes: vec![locus_stroke::StrokeLayer {
+                offset: 3.0,
+                width: 0.5,
+                ..locus_stroke::StrokeLayer::default()
+            }],
+            scale: true,
+            line_width: Some(0.5),
+        };
+        c.apply_scaled_strokes(&ids, &preset);
+        let extra = |c: &AppState, id| c.document().entity(id).unwrap().style.line.extra.clone();
+        assert_eq!(extra(&c, ids[0]), preset.strokes);
+        let big = extra(&c, ids[1]);
+        assert!((big[0].offset - 12.0).abs() < 1e-12);
+        assert!((big[0].width - 2.0).abs() < 1e-12);
+        c.undo();
+        assert!(extra(&c, ids[0]).is_empty());
+        assert!(extra(&c, ids[1]).is_empty());
     }
 
     fn last(c: &AppState) -> EntityId {
