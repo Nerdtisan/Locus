@@ -57,6 +57,14 @@ impl Document {
         {
             // Translucent, each copy of the artwork paints every point once
             // (#613): later shapes hide earlier ones, as they do opaque.
+            // The one place a line's own settings go over the brush's (#625),
+            // so the canvas, export, the CLI and MCP agree.
+            let own = u.tweaks.as_deref().and_then(|t| {
+                let mut own = b.clone();
+                t.apply(&mut own.kind);
+                own.validate().ok().map(|()| own)
+            });
+            let b = own.as_ref().unwrap_or(b);
             u.resolved = Some(if style.opacity < 1.0 {
                 occluded(b)
             } else {
@@ -372,6 +380,103 @@ mod tests {
         assert_eq!(ed.document().entity(l).unwrap().style, Style::default());
         ed.undo().unwrap();
         assert_eq!(ed.document().brush_users(id), vec![l], "one step");
+    }
+
+    /// #625: a line's own settings draw on that line only, and survive an
+    /// edit of the brush.
+    #[test]
+    fn a_lines_own_settings_go_over_the_brush() {
+        let (mut ed, l) = line_doc();
+        let id = ed
+            .apply(&Command::AddBrush {
+                brush: nib(2.0),
+                apply: vec![l],
+            })
+            .unwrap()
+            .brushes[0];
+        let mut own = BrushUse::new(id.get());
+        own.tweaks = Some(Box::new(locus_stroke::BrushTweaks {
+            angle: Some(1.25),
+            ..Default::default()
+        }));
+        let set = |brush: BrushUse| Command::SetStyle {
+            entities: vec![l],
+            patch: StylePatch {
+                brush: Some(Some(brush)),
+                ..StylePatch::default()
+            },
+        };
+        ed.apply(&set(own.clone())).unwrap();
+        let angle = |ed: &Editor| {
+            let doc = ed.document();
+            let drawn = doc.drawn_style(doc.entity(l).unwrap());
+            drawn.line.nib().unwrap().angle
+        };
+        assert!((angle(&ed) - 1.25).abs() < 1e-12);
+        let definition = &ed.document().brush(id).unwrap().kind;
+        assert_eq!(definition, &nib(2.0).kind, "the brush is untouched");
+        ed.apply(&Command::EditBrush {
+            id,
+            brush: nib(6.0),
+        })
+        .unwrap();
+        assert!((angle(&ed) - 1.25).abs() < 1e-12);
+        ed.apply(&set(BrushUse::new(id.get()))).unwrap();
+        assert!((angle(&ed) - 0.5).abs() < 1e-12, "Reset follows the brush");
+        ed.undo().unwrap();
+        assert!((angle(&ed) - 1.25).abs() < 1e-12, "one step");
+        own.tweaks = Some(Box::new(locus_stroke::BrushTweaks {
+            roundness: Some(7.0),
+            ..Default::default()
+        }));
+        assert!(ed.apply(&set(own)).is_err());
+    }
+
+    /// #625: a copy of a line keeps its own settings, and removing the
+    /// brush takes them off with it, in one step.
+    #[test]
+    fn a_lines_own_settings_are_copied_and_go_with_the_brush() {
+        let (mut ed, l) = line_doc();
+        let id = ed
+            .apply(&Command::AddBrush {
+                brush: nib(2.0),
+                apply: vec![l],
+            })
+            .unwrap()
+            .brushes[0];
+        let mut own = BrushUse::new(id.get());
+        own.tweaks = Some(Box::new(locus_stroke::BrushTweaks {
+            angle: Some(1.25),
+            ..Default::default()
+        }));
+        ed.apply(&Command::SetStyle {
+            entities: vec![l],
+            patch: StylePatch {
+                brush: Some(Some(own.clone())),
+                ..StylePatch::default()
+            },
+        })
+        .unwrap();
+        let e = ed.document().entity(l).unwrap().clone();
+        let copy = ed
+            .apply(&Command::AddEntity {
+                layer: e.layer,
+                construction: false,
+                geom: e.geom.clone(),
+                style: e.style.clone(),
+            })
+            .unwrap()
+            .entities[0];
+        let of = |ed: &Editor, id| ed.document().entity(id).unwrap().style.line.brush.clone();
+        assert_eq!(of(&ed, copy), Some(own.clone()));
+        ed.apply(&Command::RemoveBrush {
+            id,
+            replace_with_plain: true,
+        })
+        .unwrap();
+        assert_eq!((of(&ed, l), of(&ed, copy)), (None, None));
+        ed.undo().unwrap();
+        assert_eq!((of(&ed, l), of(&ed, copy)), (Some(own.clone()), Some(own)));
     }
 
     #[test]
