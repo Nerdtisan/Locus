@@ -9,6 +9,7 @@ pub mod browser;
 pub(crate) mod brush_ui;
 pub mod brushes;
 pub mod canvas;
+pub mod colours;
 pub mod constraints;
 pub(crate) mod gradient_ui;
 pub mod history;

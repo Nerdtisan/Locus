@@ -50,6 +50,7 @@ struct Panes {
     machine: crate::views::machine_panel::MachinePanel,
     history: crate::views::history::HistoryView,
     brushes: crate::views::brushes::BrushesView,
+    colours: crate::views::colours::ColoursView,
 }
 
 /// A pane in its own OS window (#285, design §2.2). The builder keeps the
@@ -477,6 +478,7 @@ impl App {
                 Shell::ExportPng => self.files.open_export_png(&self.state, &self.settings),
                 Shell::Profiles => self.files.open_profiles(),
                 Shell::ToggleBrushes => self.toggle_tab(Tab::Brushes),
+                Shell::ToggleColours => self.toggle_tab(Tab::Colours),
                 Shell::ImportBrushes => {
                     self.files
                         .begin_import_brushes(&mut self.state, &mut self.settings);
@@ -1053,6 +1055,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Shortcuts => self.panes.shortcuts.ui(ui, self.registry),
             Tab::History => self.panes.history.ui(ui, self.state),
             Tab::Brushes => self.panes.brushes.ui(ui, self.state, self.settings),
+            Tab::Colours => self.panes.colours.ui(ui, self.state, self.settings),
             Tab::MachinePreview => {
                 let manage = self.panes.machine.ui(ui, self.state, self.settings);
                 if manage {
@@ -1104,6 +1107,7 @@ impl TabViewer for Viewer<'_> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::theme::set_units(ui.ctx(), self.settings.units);
+        crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ui.ctx().clone();
@@ -2196,6 +2200,50 @@ mod clicks {
                 rig.frame(Vec::new());
             }
             rig
+        }
+    }
+
+    /// #623: every colour swatch in the window opens its picker, the
+    /// Inspector's as well as the Browser's.
+    #[test]
+    fn every_colour_swatch_opens_its_picker() {
+        for selected in [false, true] {
+            let mut rig = Rig::with_a_selected_line();
+            // With a scheme, and the Colours pane showing its swatches too.
+            let colour = locus_export::library::LibColour {
+                name: String::new(),
+                rgb: [183, 65, 14],
+            };
+            rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+                uid: 1,
+                name: "Autumn".to_owned(),
+                colours: vec![colour.clone(), colour],
+            }];
+            rig.app.toggle_tab(crate::layout::Tab::Palette);
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            if !selected {
+                rig.app.state.selection.items.clear();
+            }
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let mut wells = rig.find(egui::Role::ColorWell, "Color");
+            // Not the ones scrolled out of their pane.
+            wells.retain(|r| r.width() > 8.0 && r.height() > 8.0);
+            assert!(wells.len() >= 2, "{wells:?}");
+            for r in wells {
+                rig.click(r.center());
+                assert!(
+                    egui::Popup::is_any_open(&rig.ctx),
+                    "the swatch at {r:?} opened nothing, selected {selected}"
+                );
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                egui::Popup::close_all(&rig.ctx);
+                rig.frame(Vec::new());
+            }
         }
     }
 

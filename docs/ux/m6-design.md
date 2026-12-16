@@ -395,3 +395,11 @@ At most two build sessions at a time. Spikes first, because they decide engine d
 14. Machine preview with the style-to-operation mapping.
 
 **Not in it:** the paint brush's freehand input (it uses the same Style and profile UI) and the OS font list (no new UI).
+
+## Colours pane (#623, M7)
+
+- **View ▸ Panes ▸ Colours**, dockable and undockable like every pane. Not in the default layout.
+- A **scheme** is a name and up to 256 named colours. The pane lists the schemes (New, Duplicate, ↑, ↓, Delete… which asks first) and edits the chosen one in place. Schemes are a kind of the user library ([ADR 0020](../adr/0020-portable-user-library.md)), so they go into Export library and the library folder; editing them is not an undo step.
+- **Using a colour:** a click on a colour in the pane fills the selected regions, or the closed shapes selected whole; **Shift+click** colours the outline of the selected curves (with nothing selected, of new lines). One undo step.
+- **Every colour picker** shows the chosen scheme's colours under the wheel. A click copies the colour in.
+- A colour taken from a scheme is a copy. Nothing in a document refers to a scheme, the file format doesn't change, and a layer's operation never follows from a scheme.

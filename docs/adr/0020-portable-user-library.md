@@ -60,7 +60,7 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 ### 2. What is in it, and what never is
 
-**In:** gradient presets, brushes, machine profiles, toolbar pins. Later, with their features: dash and width presets, shortcuts, swatches (#561).
+**In:** gradient presets, brushes, machine profiles, toolbar pins, and since M7 colour schemes (#623, kind `schemes`, no version change). Later, with their features: dash and width presets, shortcuts.
 
 **Machine profiles** hold only what a machine is (format, units, bed, colours, offsets), no port, path or token; a test lists their fields, so adding one means checking this again.
 

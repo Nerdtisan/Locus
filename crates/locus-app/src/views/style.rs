@@ -856,6 +856,82 @@ impl AppState {
 
 const REGION_PENDING: &str = "locus.region_fill.pending";
 
+impl AppState {
+    /// A click on a colour in the Colours pane (#623): the fill of the
+    /// selected regions, or of the closed shapes that are selected whole,
+    /// and with `stroke` the outline of the selected curves. One undo step
+    /// (SPEC §11). With nothing selected an outline colour becomes the
+    /// current style's.
+    pub(crate) fn apply_scheme_colour(&mut self, rgb: [u8; 3], stroke: bool) {
+        let doc = self.doc.sketcher.document();
+        let ids = styled(doc, &self.selected());
+        if stroke {
+            if !ids.is_empty() {
+                let patch = StylePatch {
+                    stroke: Some(locus_doc::Stroke::Colour(rgb)),
+                    ..StylePatch::default()
+                };
+                self.apply_style_patch(&ids, patch);
+            } else if self.selection.items.is_empty() && self.selection.regions.selected.is_empty()
+            {
+                self.doc.current_style.stroke = locus_doc::Stroke::Colour(rgb);
+                self.doc.notice = Some("New lines will be drawn in this colour.".to_owned());
+            } else {
+                self.doc.notice =
+                    Some("Select a line or shape to give its outline this colour.".to_owned());
+            }
+            return;
+        }
+        let mut keys: Vec<RegionKey> = self.selection.regions.selected.iter().cloned().collect();
+        if keys.is_empty() && !ids.is_empty() {
+            let picked: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
+            keys = self
+                .regions()
+                .iter()
+                .filter(|r| {
+                    r.outer
+                        .edges
+                        .iter()
+                        .all(|e| picked.contains(&EntityId::new(e.source)))
+                })
+                .map(|r| r.key.clone())
+                .collect();
+        }
+        if keys.is_empty() {
+            self.doc.notice = Some(
+                "Select a closed shape or a region to fill it. \
+                 Shift+click a colour for the outline."
+                    .to_owned(),
+            );
+            return;
+        }
+        let patch = FillPatch {
+            on: Some(true),
+            colour: Some(rgb),
+            ..FillPatch::default()
+        };
+        let commands: Vec<Command> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let next = patch.apply(self.resolved_fill(&k), rgb);
+                (next.as_ref() != self.doc.sketcher.document().region_fill(&k)).then(|| {
+                    Command::SetRegionFill {
+                        regions: vec![k],
+                        fill: next,
+                    }
+                })
+            })
+            .collect();
+        if commands.is_empty() {
+            return;
+        }
+        self.apply_reporting(&Command::Compound {
+            label: "Fill region".to_owned(),
+            commands,
+        });
+    }
+}
+
 /// A held edit of selected regions' fills (#451): fill on or off, a colour,
 /// an opacity. `None` leaves that part as each region has it.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1786,6 +1862,80 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    /// #623: a colour from a scheme fills a closed shape that is selected
+    /// whole, or with Shift colours its outline, each one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_scheme_colour_fills_or_strokes_the_selection_in_one_step() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [locus_geom::Vec2::ZERO, locus_geom::Vec2::new(20.0, 10.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let key = c.regions()[0].key.clone();
+        let edges: Vec<EntityId> = c.regions()[0]
+            .outer
+            .edges
+            .iter()
+            .map(|e| EntityId::new(e.source))
+            .collect();
+        let rgb = [183, 65, 14];
+        let select = |c: &mut AppState, ids: &[EntityId]| {
+            c.selection.items.clear();
+            c.selection.regions.selected.clear();
+            c.selection.items.set_all(ids.iter().copied());
+        };
+        let filled = |c: &AppState| {
+            c.resolved_fill(&key)
+                .and_then(|f| f.painted().is_some().then(|| f.fill.colour()).flatten())
+        };
+
+        // Part of the outline is not the shape: nothing is filled.
+        select(&mut c, &edges[..1]);
+        c.apply_scheme_colour(rgb, false);
+        assert_eq!(filled(&c), None);
+        assert!(c.doc.notice.take().is_some(), "it says why");
+
+        select(&mut c, &edges);
+        c.apply_scheme_colour(rgb, false);
+        assert_eq!(filled(&c), Some(rgb));
+        c.undo();
+        assert_eq!(filled(&c), None, "one undo takes the fill off");
+
+        // A selected region too.
+        select(&mut c, &[]);
+        c.selection.regions.selected.insert(key.clone());
+        c.apply_scheme_colour(rgb, false);
+        assert_eq!(filled(&c), Some(rgb));
+        c.undo();
+
+        select(&mut c, &edges);
+        c.apply_scheme_colour(rgb, true);
+        let strokes = |c: &AppState| -> Vec<locus_doc::Stroke> {
+            edges
+                .iter()
+                .map(|id| c.document().entity(*id).unwrap().style.stroke)
+                .collect()
+        };
+        assert_eq!(
+            strokes(&c),
+            vec![locus_doc::Stroke::Colour(rgb); edges.len()]
+        );
+        assert_eq!(filled(&c), None, "the outline only");
+        c.undo();
+        assert_eq!(strokes(&c), vec![locus_doc::Stroke::ByLayer; edges.len()]);
+
+        // With nothing selected, it is what new lines get.
+        select(&mut c, &[]);
+        c.apply_scheme_colour(rgb, true);
+        assert_eq!(c.doc.current_style.stroke, locus_doc::Stroke::Colour(rgb));
+    }
 
     /// #451, #388: a region's fill goes off and on keeping its colour; one
     /// that never had a colour gets the fallback; a colour picked after a

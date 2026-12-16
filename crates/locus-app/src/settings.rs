@@ -111,6 +111,12 @@ pub struct Settings {
     /// The folder the user chose for the library (#571, ADR 0020 §4), on
     /// this computer; `None` for Locus's data folder. Desktop only.
     pub library_folder: Option<String>,
+    /// Colour schemes while the library hasn't moved to its file (#623);
+    /// afterwards they are in [`Self::library`] only.
+    pub schemes: Vec<locus_export::library::LibScheme>,
+    /// The colour scheme shown in the Colours pane and under every colour
+    /// picker (#623), by uid. This computer's choice, not the library's.
+    pub scheme: Option<u64>,
     /// The user library in use (#571): gradient presets and brushes. Kept
     /// in its own file by `library_store`, never in the settings.
     #[serde(skip)]
@@ -431,6 +437,8 @@ impl Default for Settings {
             drawing: Drawing::default(),
             library_moved: Vec::new(),
             library_folder: None,
+            schemes: Vec::new(),
+            scheme: None,
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         }
@@ -557,6 +565,8 @@ mod tests {
             },
             library_moved: vec!["gradients".into()],
             library_folder: Some("/cloud/locus".into()),
+            schemes: Vec::new(),
+            scheme: Some(3),
             library: locus_export::library::Library::default(),
             gpu_unavailable: no_gpu(),
         };
