@@ -165,7 +165,12 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 let enabled = reg.enabled(a, cx.state);
                 // Labels only: the web build's font has no glyphs for the icons.
                 let label = reg.label(a, cx.state).into_owned();
+                // One line, at the label's real width. An area offers the
+                // width it had last time or the room to the canvas edge, and
+                // a label wrapped to fit that is taller than its slot and
+                // covers the next button (#754).
                 let b = egui::Button::new(label)
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .min_size(BUTTON)
                     .selected(aim == Some(k) && enabled.yes());
                 let mut resp = ui.add_enabled(enabled.yes(), b);

@@ -2604,6 +2604,10 @@ mod clicks {
             if !canvas.contains_rect(*ra) {
                 wrong.push(format!("{a} is off the canvas: {ra:?}"));
             }
+            // A wrapped label makes a button taller than its slot (#754).
+            if a != "list" && ra.height() > 31.0 {
+                wrong.push(format!("{a} is on more than one line: {ra:?}"));
+            }
             for (b, rb) in &parts[i + 1..] {
                 let both = ra.intersect(*rb);
                 if both.width() > 0.5 && both.height() > 0.5 {
@@ -2649,6 +2653,75 @@ mod clicks {
                 r.right_top(),
                 r.left_bottom() - vec2(0.0, 50.0),
                 r.right_bottom() - vec2(0.0, 50.0),
+            ] {
+                assert_marking_clear(&mut rig, p, by_keys);
+            }
+        }
+    }
+
+    /// #754: the owner's ring had "Repeat 2-Point Rectangle" over "Undo Add
+    /// rectangle" and "Normal/Construction" over "Delete": labels that wrap
+    /// to two lines make their buttons taller than their slots.
+    #[test]
+    fn the_longest_labels_do_not_overlap() {
+        for by_keys in [false, true] {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            // Opened once with short labels ("Repeat", "Undo") first: the
+            // areas remember that size when the labels grow.
+            let middle = rig.app.state.view.rect.center();
+            assert_marking_clear(&mut rig, middle, by_keys);
+            rig.app.state.set_tool(Tool::RectCorner);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.select_all();
+            rig.app.state.rebuild();
+            let reg = &rig.app.registry;
+            let Some(rect_tool) = reg
+                .actions()
+                .iter()
+                .find(|a| a.label == "2-Point Rectangle")
+                .map(|a| a.id.as_str().to_owned())
+            else {
+                panic!("no 2-Point Rectangle action");
+            };
+            rig.app.state.tools.last_action = Some(rect_tool);
+            let reg = &rig.app.registry;
+            let label = |id: &str| {
+                reg.get(id)
+                    .map(|a| reg.label(a, &rig.app.state).into_owned())
+            };
+            assert_eq!(
+                label("edit.repeat").as_deref(),
+                Some("Repeat 2-Point Rectangle")
+            );
+            assert_eq!(label("edit.undo").as_deref(), Some("Undo Add rectangle"));
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let r = rig.app.state.view.rect.shrink(12.0);
+            let c = r.center();
+            // Edges first: an area keeps the size it had when last shown, so
+            // the middle is checked after the menu has been squeezed.
+            for p in [
+                pos2(r.right(), c.y - 60.0),
+                c,
+                pos2(r.left(), c.y - 60.0),
+                c,
+                pos2(c.x, r.top()),
+                pos2(c.x, r.bottom() - 50.0),
+                r.left_top(),
+                r.right_top(),
+                r.left_bottom() - vec2(0.0, 50.0),
+                r.right_bottom() - vec2(0.0, 50.0),
+                c,
             ] {
                 assert_marking_clear(&mut rig, p, by_keys);
             }
