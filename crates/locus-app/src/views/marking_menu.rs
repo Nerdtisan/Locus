@@ -11,6 +11,9 @@
 //!   outside it or Esc.
 
 use crate::actions::{Cx, Item, MARKING_RING, Registry, Style, constraints_for, marking_list};
+use keys::{Parts, navigate};
+
+mod keys;
 use egui::{Pos2, Vec2};
 
 /// Distance from the centre to each ring button's inner edge, points.
@@ -85,6 +88,7 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
     let aim = (m.held && moved.length() >= FLICK_PT).then(|| slot(moved));
     let mut close = false;
     let mut areas = Vec::new();
+    let mut parts = Parts::default();
     // The ring: one small area per slot, so the canvas stays clickable
     // between the buttons.
     for (k, id) in MARKING_RING.iter().enumerate() {
@@ -106,6 +110,9 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 if let crate::actions::Enabled::No(why) = &enabled {
                     resp = resp.on_disabled_hover_text(why.as_ref());
                 }
+                if enabled.yes() {
+                    parts.ring.push(resp.id);
+                }
                 if resp.clicked() {
                     reg.run(a, cx);
                     close = true;
@@ -125,22 +132,33 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 ui.set_min_width(BUTTON.x);
                 if selected {
                     let fits = constraints_for(reg, cx.state);
-                    ui.add_enabled_ui(!fits.is_empty(), |ui| {
-                        ui.menu_button("Constrain", |ui| {
-                            for a in fits {
-                                if crate::actions::show_one(ui, reg, cx, a, Style::Menu) {
-                                    close = true;
+                    let any = !fits.is_empty();
+                    ui.add_enabled_ui(any, |ui| {
+                        let r = ui
+                            .menu_button("Constrain", |ui| {
+                                let mut drawn = Vec::new();
+                                for a in fits {
+                                    let (ran, r) =
+                                        crate::actions::show_one(ui, reg, cx, a, Style::Menu);
+                                    close |= ran;
+                                    drawn.push(r);
                                 }
-                            }
-                        })
-                        .response
-                        .on_disabled_hover_text("No constraint fits the selection");
+                                parts.sub = enabled_ids(&drawn);
+                            })
+                            .response
+                            .on_disabled_hover_text("No constraint fits the selection");
+                        if any {
+                            parts.list.push(r.id);
+                            parts.constrain = Some(r.id);
+                        }
                     });
                 }
                 let items: &[Item] = marking_list(selected);
-                if crate::actions::show(ui, reg, cx, items, Style::Menu) {
+                let mut drawn = Vec::new();
+                if crate::actions::show_into(ui, reg, cx, items, Style::Menu, &mut drawn) {
                     close = true;
                 }
+                parts.list.extend(enabled_ids(&drawn));
             });
         });
     areas.push(list.response.rect);
@@ -150,9 +168,21 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 .press_origin()
                 .is_some_and(|p: Pos2| !areas.iter().any(|a| a.contains(p)))
     }) && !egui::Popup::is_any_open(ctx);
-    if close || (outside && !m.held) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let dismissed = if m.keys {
+        navigate(ctx, &parts, close)
+    } else {
+        ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    };
+    if close || (outside && !m.held) || dismissed {
+        if m.keys {
+            keys::finish(ctx, &parts);
+        }
         cx.state.close_marking();
     }
+}
+
+fn enabled_ids(drawn: &[egui::Response]) -> Vec<egui::Id> {
+    drawn.iter().filter(|r| r.enabled()).map(|r| r.id).collect()
 }
 
 #[cfg(test)]

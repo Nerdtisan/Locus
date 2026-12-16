@@ -166,6 +166,7 @@ Right-click opens a ring of 8 actions around the cursor, with a list underneath.
 - **Flick:** press the right button, drag toward a slot and release, and it runs without the menu drawing. A plain right-click shows the menu until a choice or Esc.
 - **The list depends on context.** With a selection: Constrain ▸ (constraints that fit the selection), Select chain, Copy, Paste, Duplicate, Style…, Edit text (on text), Properties. On empty canvas: Paste, Select all, Fit to content. On a browser layer row: Rename, Set active, Hide/Show, Lock, Select layer's objects, Delete layer.
 - The ring and the list are both built from the action registry (§7.1).
+- **From the keyboard** (#722): Shift+F10 or the Menu key (rebindable) opens it at the pointer, or on the selection when the pointer is off the canvas. Left and Right go round the ring, Down goes into the list, Tab goes through everything, Enter or Space runs, Esc closes. Disabled actions are skipped, and no tool sees the keys until it closes.
 
 ## 5. Shortcut map
 
@@ -248,6 +249,7 @@ Click to place the anchor, then type on the canvas. The Text dialog has a live p
 - **Font list**: a search box plus an **All / System / Custom** filter. Each font previews in its own face and is tagged Bundled, System, Custom or Single-line (Hershey/EMS, for plotters).
 - The list is **resizable**: drag its corner or click ⤢ Taller. The size is remembered per user, for people with hundreds of fonts.
 - **Add font…** loads a `.ttf`, `.otf` or `.ttc` file. On the desktop it is copied into the app's font folder; on the web it is kept in OPFS. Font files are untrusted input: size-bounded, parsed with `skrifa` without panicking, and refused with a message if unreadable. Documents keep the font reference, not the file (ADR 0012); a document using a missing custom font still opens and exports from its cached geometry. Added fonts appear under Custom, where they can also be removed.
+- The list is **one Tab stop** (#722): Down from the search box enters it on the current font, the arrows, Page Up / Down, Home and End move a highlight, and Enter or Space picks it. Home and End also enter it from the search box (once the caret is already at that end), and after a click on a font the same keys work until the next click elsewhere. With a Custom font highlighted, **Remove font** removes it after asking.
 - **Letter spacing** (tracking) in mm, typed or on a slider, with a live preview.
 - Height, alignment, and placement: free, fit to box, or on a path.
 
