@@ -1422,8 +1422,16 @@ pub(crate) fn row(
         if let Some(reset) = reset_rows(ui, &u) {
             ask = Some(reset);
         }
-    } else if let Some(b) = fields(ui, &brush, None) {
-        ask = Some(Ask::Edit(BrushId::new(u.brush), b));
+    } else {
+        // The current style has the Size box above; a nib's own would be a
+        // second one.
+        let edited = match brush.kind {
+            BrushKind::Calligraphic { .. } => nib_fields(ui, &brush, size.is_none() || nib_for_all),
+            _ => fields(ui, &brush, None),
+        };
+        if let Some(b) = edited {
+            ask = Some(Ask::Edit(BrushId::new(u.brush), b));
+        }
     }
     let n = doc.brush_users(BrushId::new(u.brush)).len();
     if n > 1 && !this_line {
