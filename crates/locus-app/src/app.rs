@@ -50,6 +50,7 @@ struct Panes {
     machine: crate::views::machine_panel::MachinePanel,
     history: crate::views::history::HistoryView,
     brushes: crate::views::brushes::BrushesView,
+    colours: crate::views::colours::ColoursView,
 }
 
 /// A pane in its own OS window (#285, design §2.2). The builder keeps the
@@ -477,6 +478,7 @@ impl App {
                 Shell::ExportPng => self.files.open_export_png(&self.state, &self.settings),
                 Shell::Profiles => self.files.open_profiles(),
                 Shell::ToggleBrushes => self.toggle_tab(Tab::Brushes),
+                Shell::ToggleColours => self.toggle_tab(Tab::Colours),
                 Shell::ImportBrushes => {
                     self.files
                         .begin_import_brushes(&mut self.state, &mut self.settings);
@@ -1053,6 +1055,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Shortcuts => self.panes.shortcuts.ui(ui, self.registry),
             Tab::History => self.panes.history.ui(ui, self.state),
             Tab::Brushes => self.panes.brushes.ui(ui, self.state, self.settings),
+            Tab::Colours => self.panes.colours.ui(ui, self.state, self.settings),
             Tab::MachinePreview => {
                 let manage = self.panes.machine.ui(ui, self.state, self.settings);
                 if manage {
@@ -1104,6 +1107,7 @@ impl TabViewer for Viewer<'_> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::theme::set_units(ui.ctx(), self.settings.units);
+        crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ui.ctx().clone();

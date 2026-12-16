@@ -220,6 +220,8 @@ pub enum Shell {
     ToggleShortcuts,
     /// Show or hide the Brushes pane (#435).
     ToggleBrushes,
+    /// Show or hide the Colours pane (#623).
+    ToggleColours,
     /// Add a `.locusbrush` file to the library, or write the brushes in
     /// `ViewState::brush_export` to one (#435).
     ImportBrushes,
@@ -1136,6 +1138,16 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Canvas,
         Op::Shell(Shell::ToggleBrushes),
     ),
+    a(
+        "view.colours",
+        "Colours",
+        Group::Automation,
+        &["colour", "color", "scheme", "palette", "swatch"],
+        "Show or hide the Colours pane",
+        &[],
+        KeyScope::Canvas,
+        Op::Shell(Shell::ToggleColours),
+    ),
     // ── App bar (#324, design §2, §6.1) ──
     a(
         "file.save",
@@ -1407,7 +1419,7 @@ pub const DISPLAY_MENU: &[Item] = &[
 ];
 
 /// The View menu's layout part, after the panes.
-pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.reset_layout")];
+pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.colours"), A("view.reset_layout")];
 
 /// Help menu: the shortcut map (design §5.1).
 pub const HELP_MENU: &[Item] = &[A("view.shortcuts")];
