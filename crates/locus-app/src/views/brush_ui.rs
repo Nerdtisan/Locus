@@ -1286,7 +1286,7 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
     };
     ui.horizontal(|ui| {
         ui.label("Brush");
-        egui::ComboBox::from_id_salt("style-brush")
+        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("style-brush"), ui)
             .selected_text(name)
             .show_ui(ui, |ui| {
                 let none = shared.brush == Some(None);

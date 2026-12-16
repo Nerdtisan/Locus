@@ -746,10 +746,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
 
     /// File, Edit, View, Plugins and Help (design §2): the full command set.
     fn menus(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
+        crate::theme::menu_button(ui, "File", |ui| {
             self.files.file_menu(ui, &mut self.state, &self.settings);
             ui.separator();
-            ui.menu_button("Samples", |ui| {
+            crate::theme::menu_button(ui, "Samples", |ui| {
                 if ui.button("Demo sketch").clicked() {
                     let ctx = ui.ctx().clone();
                     self.files
@@ -771,11 +771,11 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 }
             }
         });
-        ui.menu_button("Edit", |ui| {
+        crate::theme::menu_button(ui, "Edit", |ui| {
             let mut cx = cx!(self);
             actions::show(ui, &self.registry, &mut cx, actions::EDIT_MENU, Style::Menu);
         });
-        ui.menu_button("View", |ui| {
+        crate::theme::menu_button(ui, "View", |ui| {
             {
                 let mut cx = cx!(self);
                 actions::show(ui, &self.registry, &mut cx, actions::VIEW_MENU, Style::Menu);
@@ -809,7 +809,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 );
             }
             ui.separator();
-            ui.menu_button("Theme", |ui| {
+            crate::theme::menu_button(ui, "Theme", |ui| {
                 for t in Theme::ALL {
                     if ui
                         .selectable_value(&mut self.settings.theme, t, t.label())
@@ -821,16 +821,16 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
             });
             #[cfg(not(target_arch = "wasm32"))]
             self.mcp.menu(ui);
-            ui.menu_button("Units", |ui| {
+            crate::theme::menu_button(ui, "Units", |ui| {
                 for u in Units::ALL {
                     ui.selectable_value(&mut self.settings.units, u, u.label());
                 }
             });
         });
-        ui.menu_button("Plugins", |ui| {
+        crate::theme::menu_button(ui, "Plugins", |ui| {
             self.plugins.menu(ui, &mut self.registry, &self.state);
         });
-        ui.menu_button("Help", |ui| {
+        crate::theme::menu_button(ui, "Help", |ui| {
             {
                 let mut cx = cx!(self);
                 actions::show(ui, &self.registry, &mut cx, actions::HELP_MENU, Style::Menu);
@@ -1743,6 +1743,7 @@ mod clicks {
         clock: f64,
         /// Does the main window have the focus?
         focused: bool,
+        size: egui::Vec2,
     }
 
     impl Rig {
@@ -1757,13 +1758,14 @@ mod clicks {
                 frame: eframe::Frame::_new_kittest(),
                 clock: 0.0,
                 focused: true,
+                size: vec2(1456.0, 819.0),
             }
         }
 
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.clock += 1.0 / 60.0;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.clock),
                 events,
                 focused: self.focused,
@@ -1840,6 +1842,181 @@ mod clicks {
                     })
                     .collect()
             })
+        }
+    }
+
+    /// #767: dropdowns on a small screen.
+    mod small_windows {
+        use super::*;
+
+        /// The open menus and popups, outermost first.
+        fn popups(rig: &Rig) -> Vec<(egui::LayerId, Rect)> {
+            rig.ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Foreground)
+                    .filter_map(|l| Some((l, m.area_rect(l.id)?)))
+                    .collect()
+            })
+        }
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        /// The lowest thing to click in `layer`, in sight or not: its id,
+        /// and how much of it shows.
+        fn last_entry(rig: &Rig, layer: egui::LayerId) -> (egui::Id, Rect) {
+            let last = rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .get_layer(layer)
+                    .filter(|w| w.sense.senses_click() && w.enabled && w.id != layer.id)
+                    // An entry has a label; the menu's own background has none.
+                    .filter(|w| {
+                        let info = v.prev_pass.widgets.info(w.id);
+                        info.is_some_and(|i| i.label.as_deref().is_some_and(|l| !l.is_empty()))
+                    })
+                    .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))
+                    .map(|w| (w.id, w.interact_rect))
+            });
+            let Some(last) = last else {
+                panic!("nothing to click in the menu");
+            };
+            last
+        }
+
+        fn close(rig: &mut Rig) {
+            egui::Popup::close_all(&rig.ctx);
+            rig.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            rig.app.state.close_marking();
+            settle(rig);
+        }
+
+        fn open(rig: &mut Rig, label: &str) -> (egui::LayerId, Rect) {
+            let found = rig.find_like(label);
+            let Some((_, r)) = found.iter().find(|(_, r)| r.is_positive()) else {
+                panic!("no {label} at {:?}", rig.size);
+            };
+            rig.click(r.center());
+            settle(rig);
+            let Some(p) = popups(rig).first().copied() else {
+                panic!("{label} did not open at {:?}", rig.size);
+            };
+            p
+        }
+
+        fn sized(size: egui::Vec2) -> Rig {
+            let mut rig = Rig::new();
+            rig.size = size;
+            rig.app.state.load(locus_doc::Document::new());
+            settle(&mut rig);
+            rig
+        }
+
+        const MENUS: [&str; 8] = [
+            "File",
+            "Edit",
+            "View",
+            "Help",
+            "CREATE",
+            "MODIFY",
+            "CONSTRAIN",
+            "INSPECT",
+        ];
+
+        #[test]
+        fn menus_open_inside_the_window() {
+            let mut wrong = Vec::new();
+            for size in [
+                vec2(1280.0, 720.0),
+                vec2(1100.0, 450.0),
+                vec2(1100.0, 320.0),
+            ] {
+                let mut rig = sized(size);
+                let screen = Rect::from_min_size(Pos2::ZERO, size).expand(1.0);
+                for label in MENUS {
+                    let (_, r) = open(&mut rig, label);
+                    if !screen.contains_rect(r) {
+                        wrong.push(format!("{label} at {size:?}: {r:?}"));
+                    }
+                    close(&mut rig);
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        #[test]
+        fn the_wheel_reaches_the_last_entry() {
+            for label in ["View", "CREATE", "CONSTRAIN"] {
+                let mut rig = sized(vec2(1100.0, 320.0));
+                let (layer, r) = open(&mut rig, label);
+                for _ in 0..12 {
+                    rig.frame(vec![
+                        Event::PointerMoved(r.center()),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -300.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                            source: egui::MouseWheelSource::Wheel,
+                        },
+                    ]);
+                }
+                settle(&mut rig);
+                let (_, shown) = last_entry(&rig, layer);
+                assert!(
+                    shown.height() > 8.0 && shown.bottom() <= 321.0,
+                    "{label}: {shown:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_keyboard_reaches_the_last_entry() {
+            let mut rig = sized(vec2(1100.0, 320.0));
+            let (layer, _) = open(&mut rig, "CREATE");
+            let (last, _) = last_entry(&rig, layer);
+            for _ in 0..400 {
+                if rig.ctx.memory(|m| m.has_focus(last)) {
+                    break;
+                }
+                rig.key(egui::Key::Tab, Modifiers::NONE);
+            }
+            assert!(rig.ctx.memory(|m| m.has_focus(last)), "Tab never got there");
+            settle(&mut rig);
+            let (_, shown) = last_entry(&rig, layer);
+            assert!(shown.height() > 8.0 && shown.bottom() <= 321.0, "{shown:?}");
+        }
+
+        /// The list under the marking ring is a dropdown too.
+        #[test]
+        fn the_marking_list_fits_a_short_window() {
+            let mut rig = sized(vec2(1100.0, 340.0));
+            let p = rig.app.state.view.rect.center();
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(p)]);
+            rig.frame(vec![button(true)]);
+            rig.frame(vec![button(false)]);
+            settle(&mut rig);
+            let id = egui::Id::unique("locus-marking-list");
+            let Some(r) = rig.ctx.memory(|m| m.area_rect(id)) else {
+                panic!("no list");
+            };
+            let canvas = rig.app.state.view.rect.expand(1.0);
+            assert!(canvas.contains_rect(r), "{r:?} on {canvas:?}");
         }
     }
 

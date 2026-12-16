@@ -234,7 +234,7 @@ pub fn param_widget(
         }
         (ParamKind::Choice(c), ParamValue::Choice(i)) => {
             let current = c.options.get(*i as usize).cloned().unwrap_or_default();
-            egui::ComboBox::from_id_salt(&spec.key)
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (k, o) in c.options.iter().enumerate() {
@@ -251,7 +251,7 @@ pub fn param_widget(
                 .iter()
                 .find(|(_, x)| x.to_bits() == v.to_bits())
                 .map_or_else(|| "pick a parameter".to_owned(), |(n, _)| n.clone());
-            egui::ComboBox::from_id_salt(&spec.key)
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for (name, x) in doc_params {
