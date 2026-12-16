@@ -28,6 +28,7 @@ mod mcp;
 mod modify_tool;
 #[cfg(not(target_arch = "wasm32"))]
 mod os_fonts;
+mod oval;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_job;
 mod plugin_ui;
