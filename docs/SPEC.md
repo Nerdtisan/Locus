@@ -151,7 +151,7 @@ crates/
 - Cubic Bézier segment (freeform; limited constraints — endpoint coincidence, endpoint tangency, fix)
 
 **v2**
-- Ellipse / elliptical arc
+- Ellipse / elliptical arc (a native entity; until then the Ellipse tool draws four constrained Béziers, #648, [ADR 0023](adr/0023-ellipses-as-constrained-beziers.md))
 - B-spline / fit-point spline
 - Text (as a container entity that generates geometry)
 
@@ -177,7 +177,7 @@ Each entity carries:
 ## 5. Constraints
 
 ### Geometric (v1)
-Coincident, point-on-curve, horizontal, vertical, parallel, perpendicular, tangent, collinear, concentric, equal (length/radius), symmetric (about line), midpoint, fix.
+Coincident, point-on-curve, horizontal, vertical, parallel, perpendicular, tangent, collinear, concentric, equal (length/radius), symmetric (about line), midpoint, fix. Format v49 (#648) adds **scaled offset**: a point held at a fixed share of the vector between two others (`point − from = factor · (b − a)`), which holds an ellipse's handles to its axes; it has no canvas symbol ([ADR 0023](adr/0023-ellipses-as-constrained-beziers.md)).
 
 ### Dimensional (v1)
 Distance (point–point, point–line, line–line parallel), horizontal distance, vertical distance, angle, radius, diameter, arc length (v2).
@@ -416,6 +416,7 @@ Export is always one-way. Native file is the source of truth.
 - Scatter brushes (format v42, #432): `BrushKind::Scatter`, its numbers fixed or ranges drawn from the use's seed, at most 10 000 copies a path.
 - Boolean results (format v43, #602): `Boolean.result` (outline style, Keep sources), omitted while `None`, and region fills keyed by a boolean. Older files load with no result, so their output is unchanged.
 - Booleans that follow their shapes (format v48, #708): `Boolean.follow` (per side, outlines as curve IDs with their holes, or a letter's or result's region key), omitted while `None`; bounded to 200,000 curve IDs. No boolean in an older file follows.
+- Scaled-offset constraints (format v49, #648): a new `ScaledOffset` constraint kind, `factor` finite and at most 1000 either way. Older files have none.
 - Scatter colour jitter (format v44, #622): `BrushKind::Scatter.jitter` (`Random { hue, saturation, lightness, any?, each }` or `List { colours: [{ rgb, weight }], order }`) and `max_colours`, both omitted at their defaults (Off, 64). Hue ± over 180°, saturation or lightness ± outside 0–1, an empty list or one over 64 colours, a weight outside 1–100 or Max colours outside 1–1024 is refused. A `.locusbrush` file with jitter is version 4. Older files have no jitter.
 - SVG picture sources (format v45, #682): `RefImage.svg`, the SVG a picture was drawn from, as plain text, omitted while unset. Over 8 MB is refused by commands; on opening, one over 8 MB or failing the SVG-picture checks (§7) is dropped with a note and the picture keeps its PNG. Older files have no SVG.
 - Hidden outlines (format v46, #698): `Style.stroke_off`, omitted while false (§4). Older files show every outline; an older build refuses a v46 file rather than draw an outline the user hid.
