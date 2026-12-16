@@ -6,7 +6,7 @@
 
 use egui::Ui;
 use locus_export::library::{LibDash, LibStrokes, MAX_DASHES, MAX_STROKE_PRESETS};
-use locus_stroke::{Dash, StrokeLayer};
+use locus_stroke::{Dash, MAX_DASH_LEN, MAX_WIDTH, StrokeLayer};
 use serde::Serialize;
 
 use crate::settings::MAX_PRESET_NAME;
@@ -20,6 +20,23 @@ pub(crate) trait Preset {
     fn uid(&self) -> u64;
     fn name(&self) -> &str;
     fn set_name(&mut self, name: String);
+    /// Its "Scale with line width" switch, if this kind has one and it knows
+    /// the width to scale from.
+    fn scale(&mut self) -> Option<&mut bool> {
+        None
+    }
+    /// The same switch, on what is about to be saved.
+    fn scale_of(_content: &mut Self::Content) -> Option<&mut bool> {
+        None
+    }
+}
+
+/// What is saved of a line's extra strokes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct KeptStrokes {
+    strokes: Vec<StrokeLayer>,
+    scale: bool,
+    line_width: Option<f64>,
 }
 
 impl Preset for LibDash {
@@ -40,10 +57,24 @@ impl Preset for LibDash {
 }
 
 impl Preset for LibStrokes {
-    type Content = Vec<StrokeLayer>;
+    type Content = KeptStrokes;
     const MAX: usize = MAX_STROKE_PRESETS;
-    fn new(uid: u64, name: String, strokes: Vec<StrokeLayer>) -> Self {
-        Self { uid, name, strokes }
+    fn new(uid: u64, name: String, kept: KeptStrokes) -> Self {
+        Self {
+            uid,
+            name,
+            strokes: kept.strokes,
+            scale: kept.scale,
+            line_width: kept.line_width,
+        }
+    }
+    fn scale(&mut self) -> Option<&mut bool> {
+        self.line_width?;
+        Some(&mut self.scale)
+    }
+    fn scale_of(content: &mut KeptStrokes) -> Option<&mut bool> {
+        content.line_width?;
+        Some(&mut content.scale)
     }
     fn uid(&self) -> u64 {
         self.uid
@@ -56,16 +87,42 @@ impl Preset for LibStrokes {
     }
 }
 
-/// The extra strokes a saved preset gives a line. They are kept and applied
-/// in millimetres as they were set; scaling with the line's width, if it is
-/// ever wanted, belongs in these two functions and nowhere else.
-pub(crate) fn strokes_for(saved: &LibStrokes, _line_width: f64) -> Vec<StrokeLayer> {
-    saved.strokes.clone()
+/// The extra strokes a saved preset gives a line `line_width` mm wide
+/// (`None`: the lines differ). In the millimetres it was saved with, unless
+/// the preset scales with the line's width; then offsets, widths and dashes
+/// grow as the line is to the one it was saved from.
+pub(crate) fn strokes_for(saved: &LibStrokes, line_width: Option<f64>) -> Vec<StrokeLayer> {
+    let k = match (saved.scale, saved.line_width, line_width) {
+        (true, Some(from), Some(to)) => to / from,
+        _ => return saved.strokes.clone(),
+    };
+    if !(k.is_finite() && k > 0.0) {
+        return saved.strokes.clone();
+    }
+    let scaled = |l: &StrokeLayer| StrokeLayer {
+        offset: (l.offset * k).clamp(-MAX_WIDTH, MAX_WIDTH),
+        width: (l.width * k).min(MAX_WIDTH),
+        dash: l.dash.as_ref().map(|d| {
+            let pattern: Vec<f64> = d
+                .pattern()
+                .iter()
+                .map(|v| (v * k).min(MAX_DASH_LEN))
+                .collect();
+            Dash::new(&pattern, d.phase * k, d.align).unwrap_or(*d)
+        }),
+        ..*l
+    };
+    saved.strokes.iter().map(scaled).collect()
 }
 
-/// The inverse of [`strokes_for`]: what is kept of a line's extra strokes.
-pub(crate) fn strokes_to_keep(rows: &[StrokeLayer], _line_width: f64) -> Vec<StrokeLayer> {
-    rows.to_vec()
+/// What is kept of the extra strokes of a line `line_width` mm wide
+/// (`None`: the lines differ, so the preset can't scale).
+pub(crate) fn strokes_to_keep(rows: &[StrokeLayer], line_width: Option<f64>) -> KeptStrokes {
+    KeptStrokes {
+        strokes: rows.to_vec(),
+        scale: false,
+        line_width,
+    }
 }
 
 /// `name` trimmed, if preset `but` (or a new one) may be called it.
@@ -146,9 +203,14 @@ struct State {
     rename: Option<String>,
     /// The saved preset last clicked: its buttons show under the pictures.
     chosen: Option<u64>,
+    /// Scale with line width, as ticked for the preset being saved.
+    save_scaled: bool,
     /// Why the last Save or Rename wasn't done.
     refused: Option<&'static str>,
 }
+
+const SCALE: &str = "Scale with line width";
+const SCALE_TIP: &str = "On: the extra strokes grow and shrink with the width of the line you put them on. Off: they keep the millimetres they were saved with";
 
 fn id(kind: &str) -> egui::Id {
     egui::Id::unique(("locus.style-presets", kind))
@@ -240,6 +302,9 @@ pub(crate) fn controls<T: Preset>(
                 {
                     shift(list, uid, true);
                 }
+                if let Some(scale) = list.get_mut(i).and_then(Preset::scale) {
+                    crate::theme::checkbox(ui, scale, SCALE).on_hover_text(SCALE_TIP);
+                }
                 if ui
                     .small_button("Delete")
                     .on_hover_text("Remove it from your presets. Drawings that use it don't change")
@@ -252,6 +317,11 @@ pub(crate) fn controls<T: Preset>(
         }
     }
     if let Some(mut typed) = state.save.take() {
+        let mut current = current;
+        if let Some(scale) = current.as_mut().and_then(T::scale_of) {
+            crate::theme::checkbox(ui, &mut state.save_scaled, SCALE).on_hover_text(SCALE_TIP);
+            *scale = state.save_scaled;
+        }
         match (name_box(ui, key.with("save"), &mut typed, "Save"), current) {
             (Some(true), Some(content)) => match add(list, builtin, &typed, content) {
                 Ok(()) => {
@@ -274,6 +344,7 @@ pub(crate) fn controls<T: Preset>(
         .clicked()
     {
         state.save = Some(String::new());
+        state.save_scaled = false;
         state.rename = None;
         state.refused = None;
         ui.memory_mut(|m| m.request_focus(key.with("save")));
@@ -364,16 +435,47 @@ mod tests {
         assert_eq!(names(&list), ["B", "C", "A"]);
     }
 
+    fn rails() -> Vec<StrokeLayer> {
+        vec![StrokeLayer {
+            offset: -2.5,
+            width: 0.3,
+            dash: Some(dash(3.0)),
+            ..StrokeLayer::default()
+        }]
+    }
+
     /// #721: a stroke preset keeps the millimetres it was saved with,
     /// whatever the width of the line it goes on.
     #[test]
     fn a_stroke_preset_keeps_its_millimetres() {
-        let rows = vec![StrokeLayer {
-            offset: 2.5,
-            width: 0.3,
-            ..StrokeLayer::default()
-        }];
-        let saved = LibStrokes::new(1, "Rails".into(), strokes_to_keep(&rows, 0.4));
-        assert_eq!(strokes_for(&saved, 4.0), rows);
+        let saved = LibStrokes::new(1, "Rails".into(), strokes_to_keep(&rails(), Some(0.4)));
+        assert!(!saved.scale);
+        assert_eq!(strokes_for(&saved, Some(4.0)), rails());
+    }
+
+    #[test]
+    fn a_scaling_stroke_preset_follows_the_lines_width() {
+        let mut saved = LibStrokes::new(1, "Rails".into(), strokes_to_keep(&rails(), Some(0.4)));
+        *saved.scale().unwrap() = true;
+        assert_eq!(strokes_for(&saved, Some(0.4)), rails());
+        let big = strokes_for(&saved, Some(0.8));
+        assert!((big[0].offset + 5.0).abs() < 1e-12);
+        assert!((big[0].width - 0.6).abs() < 1e-12);
+        let d = big[0].dash.as_ref().unwrap();
+        assert_eq!(d.pattern(), [6.0, 4.0]);
+        assert!((d.phase - 1.0).abs() < 1e-12);
+        // Lines of different widths have no one size to scale to.
+        assert_eq!(strokes_for(&saved, None), rails());
+    }
+
+    #[test]
+    fn the_switch_is_offered_only_where_it_can_work() {
+        let mut saved = LibStrokes::new(1, "Rails".into(), strokes_to_keep(&rails(), None));
+        assert!(saved.scale().is_none());
+        let mut plain = LibDash::new(1, "Stitch".into(), dash(1.0));
+        assert!(plain.scale().is_none());
+        let mut kept = strokes_to_keep(&rails(), Some(0.4));
+        *LibStrokes::scale_of(&mut kept).unwrap() = true;
+        assert!(LibStrokes::new(2, "Big".into(), kept).scale);
     }
 }

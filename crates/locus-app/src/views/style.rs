@@ -1605,7 +1605,7 @@ fn strokes_row(
             presets.push((
                 p.name.as_str(),
                 "One of your presets",
-                super::style_presets::strokes_for(p, w),
+                super::style_presets::strokes_for(p, s.width),
             ));
         }
         let yours = built_in..presets.len();
@@ -1639,7 +1639,7 @@ fn strokes_row(
             "strokes",
             &mut lib.strokes,
             &["Double line", "Road", "Border", "None"],
-            (!rows.is_empty()).then(|| super::style_presets::strokes_to_keep(&rows, w)),
+            (!rows.is_empty()).then(|| super::style_presets::strokes_to_keep(&rows, s.width)),
             "Add the extra strokes you want first",
         );
         if let Some(p) = preset {

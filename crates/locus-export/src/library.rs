@@ -80,6 +80,12 @@ pub struct LibStrokes {
     pub uid: u64,
     pub name: String,
     pub strokes: Vec<StrokeLayer>,
+    /// Picking it sizes the strokes to the line's width, not in millimetres.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub scale: bool,
+    /// The width of the line it was saved from, mm: what `scale` scales from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
 }
 
 /// One ribbon group's pinned actions (#299), in order.
@@ -283,6 +289,9 @@ impl Item for LibStrokes {
             && good_name(&self.name, MAX_NAME)
             && (1..=locus_stroke::MAX_STROKE_LAYERS).contains(&self.strokes.len())
             && self.strokes.iter().all(|l| l.validate().is_ok())
+            && self
+                .line_width
+                .is_none_or(|w| w > 0.0 && w <= locus_stroke::MAX_WIDTH)
     }
     fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
         Some(Self {
@@ -1050,7 +1059,25 @@ mod tests {
                 offset,
                 ..StrokeLayer::default()
             }],
+            scale: false,
+            line_width: None,
         }
+    }
+
+    /// #721: whether a stroke preset scales is kept with it; one that
+    /// doesn't is written as it was before the switch existed.
+    #[test]
+    fn a_stroke_preset_keeps_its_scale_switch() {
+        let mut lib = presets(&[], &[(1, "Rails")]);
+        assert!(!write(&lib).contains("scale"));
+        lib.strokes[0].scale = true;
+        lib.strokes[0].line_width = Some(0.5);
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(back, lib);
+        lib.strokes[0].line_width = Some(-1.0);
+        let (back, _) = parse(&write(&lib)).unwrap();
+        assert!(back.strokes.is_empty());
     }
 
     fn presets(dashes: &[(u64, &str)], lines: &[(u64, &str)]) -> Library {

@@ -95,6 +95,8 @@ Locus reads the file at start and when its window gets focus, and looks again be
 | changed | changed | both kept, ours renamed "… (this computer)" |
 | deleted | changed | theirs kept |
 
+A stroke preset may be set to scale with the line's width (#721); it then also keeps the width of the line it was saved from. An older Locus reads it as a millimetre preset.
+
 A kind's order is part of it (#721). If only one computer touched the list, its order is kept whole. If both did, the order is the file's, then what only this computer has: a reorder made here at the same time is lost, but no item is. That is accepted rather than adding ordering logic.
 
 No clock is compared. Cloud tools' own conflict copies are separate files, and can be imported.
