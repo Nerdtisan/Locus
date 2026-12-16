@@ -84,6 +84,7 @@ fn kind(curves: &[EntityId], p: &P) -> RecipeKind {
         offset: p.offset.to_owned(),
         turn: p.turn,
         flip: p.flip,
+        reverse: false,
     }
 }
 
@@ -187,6 +188,35 @@ fn offset_is_to_the_left_and_flip_travels_the_other_way() {
     })
     .unwrap();
     assert_at(&centres(&sk, id), &[(90.0, -7.0), (40.0, -7.0)]);
+}
+
+/// The automatic left-to-right reversal and the user's flip are stored
+/// apart, and travel is the two together.
+#[test]
+fn flip_is_relative_to_the_stored_reversal() {
+    let (mut sk, path, src) = setup();
+    let p = P {
+        start: "10",
+        end: "40",
+        ..count("2")
+    };
+    let id = pattern(&mut sk, &[path], &[src], &p).unwrap();
+    for (flip, reverse, first) in [(false, true, 90.0), (true, true, 10.0)] {
+        let mut k = kind(&[path], &p);
+        if let RecipeKind::AlongPath {
+            flip: f,
+            reverse: r,
+            ..
+        } = &mut k
+        {
+            (*f, *r) = (flip, reverse);
+        }
+        sk.apply(&Command::EditRecipe { id, kind: k }).unwrap();
+        assert!((centres(&sk, id)[0].x - first).abs() < 0.05);
+        let text = locus_doc::file::save(sk.document()).unwrap();
+        assert!(text.contains("reverse: true"), "{text}");
+        assert_eq!(&locus_doc::file::load(&text).unwrap(), sk.document());
+    }
 }
 
 #[test]

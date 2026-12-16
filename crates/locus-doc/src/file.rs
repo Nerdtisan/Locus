@@ -5226,6 +5226,7 @@ mod tests {
                 offset: "5".to_owned(),
                 turn: true,
                 flip: false,
+                reverse: false,
             },
             sources: vec![circle],
         })

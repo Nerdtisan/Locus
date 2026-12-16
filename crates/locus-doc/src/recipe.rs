@@ -120,8 +120,14 @@ pub enum RecipeKind {
         offset: String,
         /// Turn the copies with the path, or keep their orientation.
         turn: bool,
-        /// Travel the path the other way.
+        /// The user's Flip direction: travel the path the other way.
         flip: bool,
+        /// The path was drawn right to left when the pattern was made, so
+        /// travel is reversed to run left to right. Kept apart from `flip`,
+        /// which is what the user sees, and fixed then so that reshaping
+        /// the path later doesn't swap the copies end for end.
+        #[serde(default, skip_serializing_if = "is_false")]
+        reverse: bool,
     },
     /// A generator plugin's output (SPEC §15.3, §15.5; #183). The two
     /// sources are the object's origin and direction points, in that order;
@@ -267,6 +273,7 @@ impl RecipeKind {
                 offset,
                 turn,
                 flip,
+                reverse,
             } => Self::AlongPath {
                 curves: curves.clone(),
                 spread: match spread {
@@ -278,6 +285,7 @@ impl RecipeKind {
                 offset: f(offset),
                 turn: *turn,
                 flip: *flip,
+                reverse: *reverse,
             },
         }
     }
@@ -614,6 +622,7 @@ pub(crate) fn slots(
             offset,
             turn,
             flip,
+            reverse,
         } => crate::path_pattern::slots(
             doc,
             &crate::path_pattern::Along {
@@ -623,7 +632,7 @@ pub(crate) fn slots(
                 end,
                 offset,
                 turn: *turn,
-                flip: *flip,
+                flip: flip != reverse,
             },
             sources,
         ),

@@ -94,7 +94,8 @@ impl AppState {
             end: to_stored(&d.end, units),
             offset: to_stored(&d.offset, units),
             turn: d.turn,
-            flip: d.flip != path_text::runs_leftwards(doc, &d.curves),
+            flip: d.flip,
+            reverse: path_text::runs_leftwards(doc, &d.curves),
         };
         Ok(crate::views::recipes::with_include(
             doc,
@@ -454,6 +455,25 @@ mod tests {
                 .expect("a copy")
                 .center;
             assert_eq!(first.x > 100.0, flip, "{first:?}");
+        }
+    }
+
+    /// The Browser's "flip direction" box shows the stored `flip`, so the
+    /// automatic left-to-right reversal must not end up in it (#629).
+    #[test]
+    fn the_automatic_reversal_is_not_shown_as_a_flip() {
+        for ticked in [false, true] {
+            let (mut c, line) = ready();
+            c.pick_pattern_path(line, false);
+            c.tools.path_pattern.flip = ticked;
+            assert!(c.path_pattern_ok(Units::Mm));
+            let doc = c.doc.sketcher.document();
+            let (_, r) = doc.recipes().iter().next().expect("a recipe");
+            let RecipeKind::AlongPath { flip, reverse, .. } = &r.kind else {
+                panic!("a pattern on a path");
+            };
+            assert!(*reverse, "the line was drawn right to left");
+            assert_eq!(*flip, ticked);
         }
     }
 
