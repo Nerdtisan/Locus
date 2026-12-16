@@ -8,6 +8,24 @@ use crate::star::{Options, POINTS, PRESETS};
 use crate::state::AppState;
 use crate::tools::Tool;
 
+/// The preset buttons. All on one row: one that wraps to a second row is
+/// easily missed (#624), so the labels stay short enough for the dialog.
+fn presets(ui: &mut egui::Ui, now: &mut Options) -> Vec<egui::Rect> {
+    ui.horizontal_wrapped(|ui| {
+        PRESETS
+            .iter()
+            .map(|&(name, preset)| {
+                let r = ui.selectable_label(*now == preset, name);
+                if r.clicked() {
+                    *now = preset;
+                }
+                r.rect
+            })
+            .collect()
+    })
+    .inner
+}
+
 impl AppState {
     pub(crate) fn star_dialog(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         if self.tool() != Tool::Star {
@@ -24,13 +42,7 @@ impl AppState {
             Header::new("sketch.star", "Star"),
             |_| {},
             |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (name, preset) in PRESETS {
-                        if ui.selectable_label(now == preset, name).clicked() {
-                            now = preset;
-                        }
-                    }
-                });
+                presets(ui, &mut now);
                 row(ui, "Points", |ui| {
                     ui.add(egui::DragValue::new(&mut now.points).range(POINTS))
                         .on_hover_text("Also typed while drawing: Tab to the Points field");
@@ -77,6 +89,44 @@ impl AppState {
         }
         if close {
             self.set_tool(Tool::Select);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_presets_fit_on_one_row() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut rects = Vec::new();
+        // The first frame only measures the dialog.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let rect = ui.max_rect();
+                let header = Header::new("sketch.star", "Star");
+                rects = command_dialog(
+                    ui,
+                    rect,
+                    header,
+                    |_| {},
+                    |ui| presets(ui, &mut Options::default()),
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(rects.len(), PRESETS.len());
+        for (r, (name, _)) in rects.iter().zip(PRESETS) {
+            assert_eq!(r.top(), rects[0].top(), "{name} wrapped: {rects:?}");
         }
     }
 }

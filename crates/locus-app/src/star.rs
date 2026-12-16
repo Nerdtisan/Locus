@@ -64,8 +64,8 @@ impl Default for Options {
 
 /// The dialog's presets: they only fill in the options.
 pub const PRESETS: [(&str, Options); 4] = [
-    ("5-point star", Options::sharp(5, 0.38)),
-    ("6-point star", Options::sharp(6, 0.58)),
+    ("5-point", Options::sharp(5, 0.38)),
+    ("6-point", Options::sharp(6, 0.58)),
     ("Burst", Options::sharp(16, 0.75)),
     (
         "Badge",
