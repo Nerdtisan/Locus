@@ -215,6 +215,7 @@ impl AppState {
 
     pub fn canvas_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, status: &mut Status) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let resp = crate::theme::named(resp, "Drawing");
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
         // The user's view settings (design §2.4): the navigation bar, View
