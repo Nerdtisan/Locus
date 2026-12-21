@@ -19,8 +19,8 @@ Status: **yes** = a typed or keyboard route exists today; **gap** = none yet (tr
 | Width points | `canvas/width_tool.rs`, `width_panel.rs` | Panel: type the point's width and position; arrow keys nudge | yes |
 | Calibrate | `canvas/calibrate_tool.rs` | Type the real distance | yes |
 | Gradient handles (start, end, centre, radius, minor axis, stops) | `canvas/gradient_handles.rs` | Inspector has Angle, Ratio and the stop list; the handle **positions** cannot be typed | **gap** (slice 4, PR D) |
-| Joint (point) drag, solver aware | `views/canvas.rs` (`pick_and_select`) | Dimensions and constraints change the geometry, but a single point's X / Y cannot be typed, and a point cannot be selected from the keyboard | **gap** (slice 4, PR B) |
-| Bézier handles, pen drag | `views/canvas.rs` (`pen_drag`) | Not typed | **gap** (slice 4, PR C) |
+| Joint (point) drag, solver aware | `views/canvas.rs` (`pick_and_select`) | Ctrl+] / Ctrl+[ select a point of the selected object; the Inspector's X and Y move it through the same solver-aware move | yes (PR 786) |
+| Bézier handles, pen drag | `views/canvas.rs` (`pen_drag`) | The control points are points: Ctrl+] / Ctrl+[ reach them and the Inspector's X and Y place them | yes (PR 786) |
 | Paint brush (freehand) | `canvas/paint.rs` | Freehand by nature; draw the path with the Bézier or line tools and apply a brush to it (#613) | n/a |
 | Text-on-path, regions combine, reference calibrate pick | `path_text_tool.rs`, `regions.rs` | Click picks, not drags; reached by selecting with `]` / `[` | yes |
 
