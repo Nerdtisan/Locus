@@ -337,11 +337,17 @@ pub(crate) fn controls<T: Preset>(
             (Some(_), _) | (None, None) => state.refused = None,
             (None, Some(_)) => state.save = Some(typed),
         }
-    } else if ui
-        .add_enabled(current.is_some(), egui::Button::new("Save preset…").small())
-        .on_hover_text("Keep this in your library, to use in any drawing")
-        .on_disabled_hover_text(none)
-        .clicked()
+    } else if crate::theme::named(
+        ui.add_enabled(current.is_some(), egui::Button::new("Save preset…").small())
+            .on_hover_text("Keep this in your library, to use in any drawing")
+            .on_disabled_hover_text(none),
+        // Dashes and Strokes each have one, so each is named for its own (#642).
+        &format!(
+            "Save {} preset",
+            if kind == "dashes" { "dash" } else { "stroke" }
+        ),
+    )
+    .clicked()
     {
         state.save = Some(String::new());
         state.save_scaled = false;
