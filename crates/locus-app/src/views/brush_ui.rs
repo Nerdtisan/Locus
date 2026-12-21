@@ -1348,15 +1348,12 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
                 }
             });
             ui.end_row();
-            if matches!(var, Variation::Pressure { .. })
-                && !crate::touch::pen_pressure_seen(ui.ctx())
-            {
-                ui.label("");
-                ui.weak(PEN_HINT);
-                ui.end_row();
-            }
         });
     });
+    // Under the fields, wrapped: in the grid it ran off the panel.
+    if matches!(var, Variation::Pressure { .. }) && !crate::touch::pen_pressure_seen(ui.ctx()) {
+        ui.add(egui::Label::new(egui::RichText::new(PEN_HINT).weak()).wrap());
+    }
     changed.then(|| Brush {
         kind: BrushKind::Calligraphic {
             angle: deg.to_radians(),
