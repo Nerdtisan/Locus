@@ -40,6 +40,94 @@ impl Default for PaintSettings {
 pub struct PaintStroke {
     pub samples: Vec<Sample>,
     pub mm_per_px: f64,
+    /// The preview as drawn so far, in world mm: one piece per sample, made
+    /// as it arrives and never remade (#791). Not the document.
+    pub preview: Vec<[locus_geom::Vec2; 3]>,
+    /// Samples already in `preview`, and the smoothed width factor there.
+    fed: usize,
+    factor: f64,
+}
+
+/// How the live Paint stroke is drawn (#791).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewLook {
+    /// At its real width, as finished strokes with "Stroke width" on.
+    Width,
+    /// A thin line, as finished strokes with "Stroke width" off.
+    Hairline,
+}
+
+/// The preview stops growing at this many triangles: a stroke that long is
+/// still committed whole, it just draws its last stretch plainly.
+const PREVIEW_MAX_TRIS: usize = 400_000;
+/// How fast the previewed width follows the samples' (the fit smooths the
+/// widths over about eight pixels; one step per frame is about one).
+const PREVIEW_FOLLOW: f64 = 0.35;
+
+impl PaintStroke {
+    /// Extends the preview with the samples added since the last call, in
+    /// `style` as it will be drawn (brush resolved from the document).
+    /// Costs what the new samples cost, not the stroke's length.
+    pub fn extend_preview(&mut self, style: &locus_doc::Style, o: FreehandOptions) {
+        use locus_stroke::{Chain, LineStyle, Pressure, PressurePoint};
+        let pen = self
+            .samples
+            .iter()
+            .any(|p| p.pressure.is_some_and(|f| f > 0.0 && f < 1.0));
+        let nib = style
+            .line
+            .brush
+            .as_ref()
+            .and_then(|u| u.resolved.as_deref())
+            .is_some_and(|b| matches!(b.kind, locus_stroke::BrushKind::Calligraphic { .. }));
+        let limits = locus_stroke::Limits::default();
+        while self.fed < self.samples.len() {
+            let i = self.fed;
+            self.fed += 1;
+            if i == 0 || self.preview.len() >= PREVIEW_MAX_TRIS {
+                self.factor = locus_stroke::width_factor(&self.samples, 0, pen, o);
+                continue;
+            }
+            let (a, b) = (self.samples[i - 1], self.samples[i]);
+            let target = locus_stroke::width_factor(&self.samples, i, pen, o);
+            self.factor += (target - self.factor) * PREVIEW_FOLLOW;
+            let chain = Chain {
+                segs: vec![locus_region::Seg::Line { a: a.pos, b: b.pos }],
+                closed: false,
+            };
+            // Translucent, round caps would overlap and show darker joints:
+            // butt ends keep every point covered about once.
+            let mut line = LineStyle {
+                cap: if style.opacity < 1.0 {
+                    locus_doc::Cap::Butt
+                } else {
+                    locus_doc::Cap::Round
+                },
+                ..LineStyle::default()
+            };
+            let mut width = style.width;
+            if nib {
+                // The nib's own size and angle, its size by the pen's
+                // pressure over this piece (a mouse has none: plain size).
+                line.brush.clone_from(&style.line.brush);
+                if pen {
+                    let p = |s: &Sample| s.pressure.unwrap_or(0.5).clamp(0.0, 1.0);
+                    line.pressure = Some(Pressure {
+                        points: vec![
+                            PressurePoint::new(0.0, p(&a)),
+                            PressurePoint::new(1.0, p(&b)),
+                        ],
+                    });
+                }
+            } else {
+                // A plain line (or a brush that isn't a nib): the style's
+                // width times the pen's or the speed's factor.
+                width *= self.factor;
+            }
+            let tol = (0.25 * o.mm_per_px).max(1e-4);
+            let _ = locus_stroke::mesh(&chain, width, &line, tol, &limits, &mut self.preview);
+        }
+    }
 }
 
 /// The command that adds `f` to `layer` with `style` (the profile set,
@@ -159,6 +247,7 @@ impl AppState {
                     pressure: force,
                 }],
                 mm_per_px: 1.0 / self.view.camera.pt_per_mm,
+                ..PaintStroke::default()
             });
         }
         if resp.dragged_by(PointerButton::Primary)
@@ -176,6 +265,19 @@ impl AppState {
                         pressure: force,
                     },
                 );
+            }
+        }
+        // The preview takes the new samples (#791): the width as it will be.
+        if self.tools.paint_stroke.is_some() {
+            let style = self.document().resolved(self.drawing_style());
+            let p = self.tools.paint;
+            if let Some(s) = self.tools.paint_stroke.as_mut() {
+                let o = FreehandOptions {
+                    smoothing: p.smoothing,
+                    mm_per_px: s.mm_per_px,
+                    speed_width: p.speed_width,
+                };
+                s.extend_preview(&style, o);
             }
         }
         if resp.drag_stopped_by(PointerButton::Primary)
@@ -221,21 +323,57 @@ impl AppState {
         }
     }
 
+    /// How the stroke being painted is shown: at its width when the
+    /// "Stroke width" view option is on, else as a thin line (#791).
+    pub(crate) fn paint_preview(&self) -> PreviewLook {
+        if self.stroke_preview() {
+            PreviewLook::Width
+        } else {
+            PreviewLook::Hairline
+        }
+    }
+
+    /// The colour the finished stroke will have: the style's own, or the
+    /// active layer's, at the style's opacity (#791).
+    pub(crate) fn paint_preview_colour(&self) -> [u8; 4] {
+        let style = self.drawing_style();
+        let [r, g, b] = match style.stroke {
+            locus_doc::Stroke::Colour(c) => c,
+            locus_doc::Stroke::ByLayer => self
+                .document()
+                .layer(self.active_layer())
+                .map_or([0, 0, 0], |l| l.colour),
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let a = (style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [r, g, b, a]
+    }
+
     /// The stroke being painted, drawn as the hand goes.
     pub(crate) fn draw_paint_preview(&self, frame: &crate::render::Frame<'_>) {
         let Some(s) = &self.tools.paint_stroke else {
             return;
         };
-        let pts: Vec<egui::Pos2> = s
-            .samples
-            .iter()
-            .map(|p| frame.view.to_screen(p.pos, frame.rect))
-            .collect();
-        let w = (self.drawing_style().width * frame.view.pt_per_mm).clamp(1.5, 200.0) as f32;
-        frame.painter.add(egui::Shape::line(
-            pts,
-            egui::Stroke::new(w, frame.pal.hover),
-        ));
+        // Like finished lines, the preview follows "Stroke width": off, it is
+        // the thin line the stroke will be, so release is no jump (#791).
+        if self.paint_preview() == PreviewLook::Hairline {
+            let pts: Vec<egui::Pos2> = s
+                .samples
+                .iter()
+                .map(|p| frame.view.to_screen(p.pos, frame.rect))
+                .collect();
+            frame.painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new(1.5, frame.pal.hover),
+            ));
+            return;
+        }
+        // The stroke as it will be (#791), in its own colour or its layer's.
+        let [r, g, b, a] = self.paint_preview_colour();
+        frame.draw_triangles(std::iter::once((
+            s.preview.as_slice(),
+            egui::Color32::from_rgba_unmultiplied(r, g, b, a),
+        )));
     }
 
     /// The palette in the tool strip (m6-design §5).
@@ -281,6 +419,7 @@ mod tests {
         PaintStroke {
             samples: wave(),
             mm_per_px: 0.1,
+            ..PaintStroke::default()
         }
     }
 
@@ -437,6 +576,7 @@ mod tests {
                 3
             ],
             mm_per_px: 0.1,
+            ..PaintStroke::default()
         };
         c.paint_commit(&dot, 0.01);
         assert_eq!(c.document().entities().len(), before);
@@ -575,6 +715,7 @@ mod tests {
             let s = PaintStroke {
                 samples,
                 mm_per_px: 0.1,
+                ..PaintStroke::default()
             };
             let t0 = Instant::now();
             c.paint_commit(&s, 0.01);
@@ -653,5 +794,316 @@ mod tests {
                 t0.elapsed() / 20
             );
         }
+    }
+    /// The preview's width across the path at `x`: the extent in y of its
+    /// triangles within a thin slice of a horizontal stroke.
+    fn preview_width_at(tris: &[[Vec2; 3]], x: f64) -> f64 {
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for t in tris {
+            for p in t {
+                if (p.x - x).abs() < 0.05 {
+                    lo = lo.min(p.y);
+                    hi = hi.max(p.y);
+                }
+            }
+        }
+        hi - lo
+    }
+
+    /// A straight horizontal stroke of `n` samples, 0.5 mm apart, with a
+    /// pressure that swings (a pen) or none (a mouse at a steady speed).
+    fn straight(n: usize, pen: bool) -> Vec<Sample> {
+        (0..n)
+            .map(|i| Sample {
+                pos: Vec2::new(i as f64 * 0.5, 0.0),
+                time: i as f64 * 0.016,
+                pressure: pen.then(|| 0.5 + 0.4 * (i as f64 / 25.0).sin()),
+            })
+            .collect()
+    }
+
+    fn live(samples: &[Sample], style: &locus_doc::Style, o: FreehandOptions) -> Vec<[Vec2; 3]> {
+        let mut s = PaintStroke {
+            mm_per_px: o.mm_per_px,
+            ..PaintStroke::default()
+        };
+        // As the hand moves: a sample per frame.
+        for p in samples {
+            s.samples.push(*p);
+            s.extend_preview(style, o);
+        }
+        s.preview
+    }
+
+    /// The preview's width follows the finished stroke's profile: measured
+    /// at every 10th sample, short and long, pen and mouse, within a stated
+    /// tolerance (#791). Prints the largest difference.
+    #[test]
+    fn the_preview_width_matches_the_finished_stroke() {
+        let style = locus_doc::Style {
+            width: 1.0,
+            ..locus_doc::Style::default()
+        };
+        let o = FreehandOptions {
+            smoothing: 50.0,
+            mm_per_px: 0.1,
+            speed_width: true,
+        };
+        let mut worst = 0.0_f64;
+        for (n, pen) in [(60_usize, true), (60, false), (1500, true), (1500, false)] {
+            let samples = straight(n, pen);
+            let tris = live(&samples, &style, o);
+            let f = locus_stroke::freehand(&samples, o).unwrap().unwrap();
+            let total = (n - 1) as f64 * 0.5;
+            let mut case = 0.0_f64;
+            for i in (8..n - 8).step_by(10) {
+                let x = i as f64 * 0.5;
+                let want = f.profile.as_ref().map_or(1.0, |p| {
+                    let (l, r) = p.at(x / total);
+                    (l + r) / 2.0
+                });
+                let got = preview_width_at(&tris, x);
+                let d = (got - style.width * want).abs();
+                worst = worst.max(d);
+                case = case.max(d);
+                assert!(
+                    d < 0.15,
+                    "n {n} pen {pen} x {x}: {got} vs {}",
+                    style.width * want
+                );
+            }
+            std::println!("  n {n} pen {pen}: largest difference {case:.3} mm");
+        }
+        std::println!("largest preview width difference: {worst:.3} mm (stroke width 1 mm)");
+    }
+
+    /// A mouse stroke with a pressure nib draws at the nib's plain size, as
+    /// the finished stroke does (no pressure to follow).
+    #[test]
+    fn a_mouse_stroke_with_a_pressure_nib_previews_at_plain_size() {
+        use locus_stroke::{Brush, BrushKind, BrushUse, Variation};
+        let mut u = BrushUse::new(1);
+        u.resolved = Some(std::sync::Arc::new(Brush {
+            name: "n".to_owned(),
+            uid: 0,
+            kind: BrushKind::Calligraphic {
+                angle: 0.0,
+                roundness: 1.0,
+                size: 2.0,
+                variation: Variation::Pressure { amount: 0.8 },
+            },
+        }));
+        let mut style = locus_doc::Style::default();
+        style.line.brush = Some(u);
+        let o = FreehandOptions {
+            smoothing: 50.0,
+            mm_per_px: 0.1,
+            speed_width: true,
+        };
+        let tris = live(&straight(40, false), &style, o);
+        let w = preview_width_at(&tris, 10.0);
+        assert!((w - 2.0).abs() < 0.05, "{w}");
+    }
+
+    /// The preview is not the document: nothing is added until release, and
+    /// Esc drops it with the stroke.
+    #[test]
+    fn the_preview_changes_no_document_and_esc_drops_it() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        let mut s = stroke();
+        s.extend_preview(
+            &locus_doc::Style::default(),
+            FreehandOptions {
+                smoothing: 50.0,
+                mm_per_px: 0.1,
+                speed_width: true,
+            },
+        );
+        assert!(!s.preview.is_empty());
+        c.tools.paint_stroke = Some(s);
+        assert_eq!(c.document().entities().len(), before);
+        assert_eq!(c.undo_label(), None);
+        c.tools.paint_stroke = None;
+        assert!(c.tools.paint_stroke.is_none());
+    }
+
+    /// Timing, not a check: the cost of one frame's new sample, and of
+    /// mapping the whole preview, at stroke lengths (#791, 16 ms budget).
+    /// `cargo test --release -p locus-app -- --ignored live_preview_timing --nocapture`
+    #[test]
+    #[ignore = "timing log"]
+    fn live_preview_timing() {
+        use locus_stroke::{Brush, BrushKind, BrushUse, Variation};
+        use std::time::Instant;
+        let mut u = BrushUse::new(1);
+        u.resolved = Some(std::sync::Arc::new(Brush {
+            name: "n".to_owned(),
+            uid: 0,
+            kind: BrushKind::Calligraphic {
+                angle: 0.7,
+                roundness: 0.3,
+                size: 2.0,
+                variation: Variation::Pressure { amount: 0.8 },
+            },
+        }));
+        let mut nib = locus_doc::Style::default();
+        nib.line.brush = Some(u);
+        let plain = locus_doc::Style::default();
+        let o = FreehandOptions {
+            smoothing: 50.0,
+            mm_per_px: 0.1,
+            speed_width: true,
+        };
+        for (label, style) in [("plain", &plain), ("nib", &nib)] {
+            for n in [300_usize, 1200, 4000, 16000] {
+                let samples: Vec<Sample> = (0..n)
+                    .map(|i| Sample {
+                        pos: Vec2::new(i as f64 * 0.15, 12.0 * (i as f64 / 60.0).sin()),
+                        time: i as f64 * 0.008,
+                        pressure: Some(0.5 + 0.4 * (i as f64 / 40.0).sin()),
+                    })
+                    .collect();
+                let mut s = PaintStroke {
+                    mm_per_px: 0.1,
+                    ..PaintStroke::default()
+                };
+                let mut worst = std::time::Duration::ZERO;
+                let t0 = Instant::now();
+                for p in &samples {
+                    s.samples.push(*p);
+                    let t = Instant::now();
+                    s.extend_preview(style, o);
+                    worst = worst.max(t.elapsed());
+                }
+                let all = t0.elapsed();
+                // Mapping every triangle to the screen, as a frame draws.
+                let t = Instant::now();
+                let mapped: usize = s
+                    .preview
+                    .iter()
+                    .filter(|tri| tri.iter().any(|p| p.x > -1e9))
+                    .map(|tri| tri.iter().map(|p| (p.x * 3.0) as i64).sum::<i64>() as usize & 1)
+                    .sum();
+                let map = t.elapsed();
+                std::println!(
+                    "{label} {n} samples: {} tris, worst new-sample cost {worst:?}, mean {:?}, whole preview map {map:?} ({mapped})",
+                    s.preview.len(),
+                    all / n as u32
+                );
+            }
+        }
+    }
+
+    /// The live stroke follows the "Stroke width" option, as finished lines
+    /// do: off it is a thin line, on it has its width (#791).
+    #[test]
+    fn the_preview_follows_the_stroke_width_option() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let on = c.stroke_preview();
+        let look = |c: &AppState| c.paint_preview();
+        let want = |on| {
+            if on {
+                PreviewLook::Width
+            } else {
+                PreviewLook::Hairline
+            }
+        };
+        assert_eq!(look(&c), want(on));
+        c.set_stroke_preview(!on);
+        assert_eq!(look(&c), want(!on));
+        c.set_stroke_preview(on);
+        assert_eq!(look(&c), want(on));
+    }
+
+    /// The live stroke has the colour the finished one will: the style's
+    /// own, else its layer's (#791).
+    #[test]
+    fn the_preview_has_the_strokes_colour() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let by_layer = c.paint_preview_colour();
+        let layer = c.document().layer(c.active_layer()).map(|l| l.colour);
+        assert_eq!(Some([by_layer[0], by_layer[1], by_layer[2]]), layer);
+        assert_eq!(by_layer[3], 255);
+        c.doc.current_style.stroke = locus_doc::Stroke::Colour([12, 200, 99]);
+        c.doc.current_style.opacity = 0.5;
+        assert_eq!(c.paint_preview_colour(), [12, 200, 99, 128]);
+    }
+
+    /// Real input route (#791): pointer down, moves, an Esc key event, more
+    /// moves, pointer up. Nothing is painted, no undo step, no preview left,
+    /// and Esc stayed in the tool (it dropped the stroke, not the tool).
+    #[test]
+    fn esc_mid_stroke_leaves_nothing_behind() {
+        use egui::{Event, Pos2, Rect};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::new(0.0, 0.0);
+        c.view.camera.pt_per_mm = 5.0;
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<Event>| {
+            t += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                events,
+                ..egui::RawInput::default()
+            };
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        frame(&mut c, vec![]);
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        let s =
+            |c: &AppState, x: f64, y: f64| c.view.camera.to_screen(Vec2::new(x, y), c.view.rect);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = s(&c, -30.0, 0.0);
+        frame(&mut c, vec![Event::PointerMoved(p0)]);
+        frame(&mut c, vec![button(p0, true)]);
+        for k in 1..=30 {
+            let p = s(&c, -30.0 + k as f64, 8.0 * (k as f64 / 5.0).sin());
+            frame(&mut c, vec![Event::PointerMoved(p)]);
+        }
+        let live = c.tools.paint_stroke.as_ref().map_or(0, |s| s.preview.len());
+        assert!(live > 0, "a preview while drawing");
+        frame(
+            &mut c,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            c.tools.paint_stroke.is_none(),
+            "Esc dropped the stroke and its preview"
+        );
+        for k in 31..=40 {
+            let p = s(&c, -30.0 + k as f64, 3.0);
+            frame(&mut c, vec![Event::PointerMoved(p)]);
+        }
+        let p1 = s(&c, 10.0, 3.0);
+        frame(&mut c, vec![button(p1, false)]);
+        frame(&mut c, vec![]);
+        assert!(c.tools.paint_stroke.is_none(), "no stroke after release");
+        assert_eq!(c.document().entities().len(), before, "nothing painted");
+        assert_eq!(c.undo_label(), None, "no undo step");
+        assert_eq!(c.tool(), Tool::Paint, "Esc kept the tool");
     }
 }

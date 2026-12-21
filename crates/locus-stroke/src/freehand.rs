@@ -142,6 +142,32 @@ fn clean(samples: &[Sample]) -> Vec<Sample> {
     out
 }
 
+/// The width factor of sample `i` of `pts` (1 = the stroke's own width):
+/// from the pen's pressure when `pen`, else from the speed when
+/// `o.speed_width`. The fit and the live preview (#791) share it, so what
+/// is drawn while the hand moves is what the stroke gets.
+#[must_use]
+pub fn width_factor(pts: &[Sample], i: usize, pen: bool, o: Options) -> f64 {
+    if pen {
+        let p = pts[i].pressure.unwrap_or(0.5);
+        return PRESSURE_FACTORS.0 + (PRESSURE_FACTORS.1 - PRESSURE_FACTORS.0) * p;
+    }
+    if !o.speed_width {
+        return 1.0;
+    }
+    // Speed per sample, px/s, from its neighbours.
+    let a = pts[i.saturating_sub(1)];
+    let b = pts[(i + 1).min(pts.len() - 1)];
+    let dt = b.time - a.time;
+    let v = if dt > 1e-6 {
+        a.pos.distance(b.pos) / dt / o.mm_per_px
+    } else {
+        0.0
+    };
+    let k = v / (v + HALF_SPEED_PX);
+    MAX_SPEED_FACTOR - (MAX_SPEED_FACTOR - MIN_SPEED_FACTOR) * k
+}
+
 /// The path at even `step`s along its length, and the width factor at
 /// each point (1 without pressure or speed).
 /// The pen's pressure at each point too, when a pen gave graded force.
@@ -149,29 +175,7 @@ fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>, Opti
     let pen = pts
         .iter()
         .any(|p| p.pressure.is_some_and(|f| f > 0.0 && f < 1.0));
-    // Speed per sample, px/s, from its neighbours.
-    let speed = |i: usize| {
-        let a = pts[i.saturating_sub(1)];
-        let b = pts[(i + 1).min(pts.len() - 1)];
-        let dt = b.time - a.time;
-        if dt > 1e-6 {
-            a.pos.distance(b.pos) / dt / o.mm_per_px
-        } else {
-            0.0
-        }
-    };
-    let factor = |i: usize| {
-        if pen {
-            let p = pts[i].pressure.unwrap_or(0.5);
-            PRESSURE_FACTORS.0 + (PRESSURE_FACTORS.1 - PRESSURE_FACTORS.0) * p
-        } else if o.speed_width {
-            let v = speed(i);
-            let k = v / (v + HALF_SPEED_PX);
-            MAX_SPEED_FACTOR - (MAX_SPEED_FACTOR - MIN_SPEED_FACTOR) * k
-        } else {
-            1.0
-        }
-    };
+    let factor = |i: usize| width_factor(pts, i, pen, o);
     let force = |i: usize| pts[i].pressure.unwrap_or(0.5);
     let mut path = vec![pts[0].pos];
     let mut widths = vec![factor(0)];
