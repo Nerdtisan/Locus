@@ -87,6 +87,8 @@ pub struct ToolState {
     pub(crate) group: Option<crate::views::canvas::GroupDrag>,
     /// A selected region's gradient handle being dragged (#436).
     pub(crate) gradient_drag: Option<crate::views::canvas::GradientDrag>,
+    /// The brush Size handle being dragged (#625).
+    pub(crate) size_drag: Option<crate::views::canvas::SizeDrag>,
     /// The Width tool's target, focused point and drag (#426).
     pub(crate) width: WidthDraft,
     /// Fillet radius and chamfer sizes, edited in the command dialog.
@@ -149,6 +151,7 @@ impl Default for ToolState {
             drag_snap: None,
             group: None,
             gradient_drag: None,
+            size_drag: None,
             width: WidthDraft::default(),
             corner: CornerSettings::default(),
             corner_pick: None,

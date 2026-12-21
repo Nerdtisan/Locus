@@ -336,6 +336,11 @@ pub(crate) enum Lie {
         end: f64,
         flip: (bool, bool),
         miter: (f64, f64),
+        /// Lengths of path at each end over which the height grows from
+        /// nothing (#625), mm.
+        taper: (f64, f64),
+        /// Added to every height: to the path's left, mm (#625).
+        offset: f64,
     },
     /// Placed whole: its middle at `at`, turned and scaled.
     Rigid {
@@ -594,6 +599,8 @@ impl<'l> Pen<'l> {
             end,
             flip,
             miter,
+            taper,
+            offset,
         } = place.lie
         else {
             return Ok(Vec::new());
@@ -608,9 +615,18 @@ impl<'l> Pen<'l> {
             let y = if flip.1 { -p.y * k } else { p.y * k };
             let s = lookup(&kn, x.clamp(0.0, len));
             let f = (s - s0) / (s1 - s0);
+            let grown = |from: f64, over: f64| {
+                if over > 0.0 {
+                    (from / over).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            };
+            let y = y * grown(s - s0, taper.0) * grown(s1 - s, taper.1) + offset;
             (s + y * (miter.0 * (1.0 - f) - miter.1 * f), y)
         };
         let mitred = miter != (0.0, 0.0);
+        let tapered = taper != (0.0, 0.0);
         // Where the path's pieces meet.
         let (i0, i1) = (
             rail.cum.partition_point(|c| *c <= s0 + GAP),
@@ -627,6 +643,14 @@ impl<'l> Pen<'l> {
             .collect();
         if mitred {
             joints.extend([s0, s1]);
+        }
+        if tapered {
+            // The height's slope changes where a taper ends.
+            joints.extend(
+                [s0 + taper.0, s1 - taper.1]
+                    .into_iter()
+                    .filter(|s| *s > s0 && *s < s1),
+            );
         }
         joints.sort_by(f64::total_cmp);
         joints.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
@@ -664,7 +688,9 @@ impl<'l> Pen<'l> {
                 self.to(image(ta), &mut out)?;
                 let level = (qa.1 - qb.1).abs() <= 1e-12;
                 let across = (seg.at(ta).x - seg.at(tb).x).abs() <= 1e-12;
-                let straight = matches!(seg, ArtSeg::Line { .. }) && (!mitred || level || across);
+                let straight = matches!(seg, ArtSeg::Line { .. })
+                    && (!mitred || level || across)
+                    && (!tapered || across);
                 match straight.then(|| exact(rail, on, p, qa, qb, past)).flatten() {
                     Some(Some(e)) => self.seg(e, &mut out)?,
                     Some(None) => {}
@@ -1061,9 +1087,11 @@ pub(crate) fn bounds(rail: &Rail<'_>, places: &[Place<'_>]) -> Option<Aabb> {
             let (across, round) = p.art.reach();
             match p.lie {
                 // A mitre reaches further out, along the path's direction.
-                Lie::Along { k, miter, .. } => {
+                Lie::Along {
+                    k, miter, offset, ..
+                } => {
                     let m = miter.0.abs().max(miter.1.abs());
-                    grown(path, across * k * m.hypot(1.0))
+                    grown(path, (across * k + offset.abs()) * m.hypot(1.0))
                 }
                 Lie::Rigid { at, k, .. } => grown(Aabb::from_points(at, at), round * k),
             }

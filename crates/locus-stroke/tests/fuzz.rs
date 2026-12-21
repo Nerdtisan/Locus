@@ -476,6 +476,7 @@ fn artwork_kind() -> impl Strategy<Value = BrushKind> {
             (0.0f64..6.0, 0.0f64..6.0),
         )
             .prop_map(|(shapes, stretch, (start_len, end_len))| BrushKind::Art {
+                taper: Default::default(),
                 art: Artwork {
                     length: 10.0,
                     shapes,
@@ -498,6 +499,8 @@ fn artwork_kind() -> impl Strategy<Value = BrushKind> {
             .prop_map(|(side, mut others, fit, spacing)| {
                 let mut next = || others.pop().flatten();
                 BrushKind::Pattern {
+                    mirror: false,
+                    offset: 0.0,
                     side,
                     outer: next(),
                     inner: next(),
@@ -582,6 +585,7 @@ fn scatter_kind() -> impl Strategy<Value = BrushKind> {
         .prop_map(
             |((art, size, spacing, offset, rotation, along), (tint, jitter, max_colours))| {
                 BrushKind::Scatter {
+                    side: Default::default(),
                     art,
                     size,
                     spacing,

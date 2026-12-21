@@ -91,6 +91,7 @@ impl Type {
     fn kind(self, art: Artwork) -> BrushKind {
         match self {
             Self::Art => BrushKind::Art {
+                taper: Default::default(),
                 art,
                 fit: ArtFit::Stretch,
                 start_len: 0.0,
@@ -99,6 +100,7 @@ impl Type {
             },
             // Copies half their length apart.
             Self::Scatter => BrushKind::Scatter {
+                side: Default::default(),
                 size: Span::fixed(1.0),
                 spacing: Span::fixed(art.length * 1.5),
                 offset: Span::fixed(0.0),
@@ -110,6 +112,8 @@ impl Type {
                 art,
             },
             Self::Pattern => BrushKind::Pattern {
+                mirror: false,
+                offset: 0.0,
                 side: art,
                 outer: None,
                 inner: None,
@@ -500,7 +504,7 @@ fn copy_of(b: &Brush) -> Brush {
 
 /// How many paths are drawn with brush `id`. `brush_users` also lists a new
 /// line's end points, which show no brush, and each side of a rectangle.
-fn brush_paths(doc: &locus_doc::Document, id: BrushId) -> usize {
+pub(crate) fn brush_paths(doc: &locus_doc::Document, id: BrushId) -> usize {
     let mut seen = std::collections::BTreeSet::new();
     let mut n = 0;
     for e in doc.brush_users(id) {
