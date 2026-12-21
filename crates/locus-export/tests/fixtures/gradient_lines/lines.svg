@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="80.4mm" height="10.4mm" viewBox="0 0 80.4 10.4">
+  <g id="fills" data-name="Fills">
+    <linearGradient id="grad0" gradientUnits="userSpaceOnUse" gradientTransform="matrix(20 0 0 -10 60.2 10.2)" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0" stop-color="#000000" stop-opacity="1"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="1"/>
+    </linearGradient>
+    <path fill="url(#grad0)" fill-rule="evenodd" stroke="none" data-layer="1" d="M 60.2 10.2 L 80.2 10.2 L 80.2 0.2 L 60.2 0.2 L 60.2 10.2 Z"/>
+  </g>
+  <g id="layer-1" data-name="Layer 1" data-operation="Draw">
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.2 10.2 L 10.2 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 7.3716 0.2 L 0.2 7.3716"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.2 5.9574 L 2.4221 3.7353"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.2 3.1289 L 3.1289 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 4.5431 0.2 L 0.2 4.5431"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.2 1.7147 L 1.7147 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.3005 0.2 L 0.2 0.3005"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 6.8666 2.1191 L 0.2 8.7858"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 3.0284 10.2 L 6.8927 6.3357"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 5.8569 10.2 L 15.8569 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 20.0999 1.6138 L 11.5137 10.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 11.3574 7.5279 L 8.6853 10.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 17.1706 10.2 L 20.1 7.2706"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 30.2 7.0701 L 32.8212 4.4488"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 30.4219 4.0197 L 30.2 4.2416"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 30.2 5.6558 L 35.6558 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 38.4843 0.2 L 30.2 8.4843"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 31.4437 8.6548 L 30.2 9.8985"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 31.3127 10.2 L 41.3127 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 44.1411 0.2 L 34.1411 10.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 32.7269 10.2 L 34.7798 8.1471"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 36.9696 10.2 L 39.983 7.1865"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 39.798 10.2 L 49.798 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 50.0999 5.5549 L 45.4548 10.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 42.6264 10.2 L 47.3196 5.5068"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 32.8274 0.2 L 30.2 2.8274"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 30.2 1.4132 L 31.4132 0.2"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 30.2 0.2 L 30.2 10.2 L 50.2 10.2 L 50.2 0.2 L 30.2 0.2 Z"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 20.2 0.2 L 0.2 0.2 L 0.2 10.2 L 20.2 10.2 L 20.2 0.2 Z"/>
+    <path fill="none" stroke="#000000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 60.2 0.2 L 60.2 10.2 L 80.2 10.2 L 80.2 0.2 L 60.2 0.2 Z"/>
+  </g>
+</svg>
