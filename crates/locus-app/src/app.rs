@@ -532,7 +532,13 @@ impl App {
         // the dock last had focused.
         let at = panes
             .iter()
-            .position(|(_, t)| ctx.memory(|m| m.has_focus(pane_stop_id(*t))))
+            .position(|(_, t)| {
+                ctx.memory(|m| {
+                    m.has_focus(pane_stop_id(*t))
+                        || (*t == Tab::Canvas
+                            && self.state.view.canvas_id.is_some_and(|c| m.has_focus(c)))
+                })
+            })
             .or_else(|| {
                 here.and_then(|(node, tab)| {
                     panes
@@ -1059,10 +1065,22 @@ impl Viewer<'_> {
             egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
         });
         if self.state.view.focus_pane == Some(tab) {
-            r.request_focus();
             self.state.view.focus_pane = None;
+            if tab == Tab::Canvas {
+                // The drawing area takes the focus itself: only a focused
+                // canvas gets the arrow, nudge and zoom keys.
+                self.state.view.focus_canvas = true;
+            } else {
+                r.request_focus();
+            }
         }
-        if r.has_focus() {
+        let canvas_has = tab == Tab::Canvas
+            && self
+                .state
+                .view
+                .canvas_id
+                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
+        if r.has_focus() || canvas_has {
             // On a layer of its own: the canvas paints over its own pane.
             let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
             ui.ctx()
@@ -2249,9 +2267,13 @@ mod clicks {
             }
         }
 
-        /// The focused widget's label, "" when nothing is focused.
+        /// The focused widget's label, "" when nothing is focused; the
+        /// drawing area, whose name is AccessKit-only, reads "Drawing".
         fn focused(&self) -> String {
             let id = self.ctx.memory(|m| m.focused());
+            if id.is_some() && id == self.app.state.view.canvas_id {
+                return "Drawing".to_owned();
+            }
             self.ctx.viewport(|v| {
                 id.and_then(|id| v.prev_pass.widgets.info(id))
                     .and_then(|i| i.label.clone())
@@ -2289,7 +2311,7 @@ mod clicks {
         for _ in 0..count {
             rig.key(egui::Key::F6, Modifiers::CTRL);
             let name = rig.focused();
-            assert!(name.ends_with(" pane"), "{name:?}");
+            assert!(name.ends_with(" pane") || name == "Drawing", "{name:?}");
             seen.push(name);
         }
         let mut each = seen.clone();
@@ -2301,8 +2323,36 @@ mod clicks {
         rig.key(egui::Key::F6, Modifiers::CTRL.plus(Modifiers::SHIFT));
         assert_eq!(rig.focused(), seen[count - 1], "Shift goes back");
         // The stop is first: Tab enters the pane.
-        rig.key(egui::Key::Tab, Modifiers::NONE);
-        assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
+        if rig.focused().ends_with(" pane") {
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+            assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
+        }
+    }
+
+    /// The a12 run: with the canvas focused through Ctrl+F6 (not by the
+    /// test asking for it), the arrows reach it, and a click on
+    /// the canvas focuses it too.
+    #[test]
+    fn the_canvas_keys_work_after_ctrl_f6_and_after_a_click() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        let home = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.center != home.center,
+            "the view pans"
+        );
+        // Another pane, then a click on the canvas.
+        rig.key(egui::Key::F6, Modifiers::CTRL);
+        assert_ne!(rig.focused(), "Drawing");
+        rig.click(pos2(700.0, 400.0));
+        assert_eq!(rig.focused(), "Drawing", "a click focuses it");
     }
 
     /// #744: in a draw tool Tab moves between the on-canvas fields only.
@@ -2332,7 +2382,11 @@ mod clicks {
             rig.frame(vec![tab(false)]);
             rig.frame(vec![Event::PointerMoved(over)]);
         }
-        assert_eq!(rig.focused(), "", "Tab moved the focus onto a widget");
+        assert_eq!(
+            rig.focused().replace("Drawing", ""),
+            "",
+            "Tab moved the focus onto a widget"
+        );
         rig.key(egui::Key::Enter, Modifiers::NONE);
         assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
     }
@@ -2556,13 +2610,14 @@ mod clicks {
         assert_eq!(rig.app.state.view.camera, home, "unfocused");
         // Walk the panes to the canvas, then Tab into it.
         for _ in 0..8 {
-            if rig.focused() == "Sketch pane" {
+            if rig.focused() == "Drawing" {
                 break;
             }
             rig.key(egui::Key::F6, Modifiers::CTRL);
         }
-        assert_eq!(rig.focused(), "Sketch pane");
-        rig.key(egui::Key::Tab, Modifiers::NONE);
+        // The canvas pane's turn puts the focus on the canvas itself, as
+        // the a12 run showed: its keys only reach a focused canvas.
+        assert_eq!(rig.focused(), "Drawing");
         let mut cam = rig.app.state.view.camera;
         rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
         assert!(rig.app.state.view.camera.center != cam.center, "pans");
