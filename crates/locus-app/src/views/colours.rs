@@ -291,10 +291,12 @@ impl ColoursView {
                 ui.horizontal(|ui| {
                     let swatch = theme::swatch(ui, &mut c.rgb);
                     theme::named(swatch, &format!("Change colour {}", i + 1));
+                    let hex = hex_box(ui, &mut c.rgb);
+                    theme::named(hex, &format!("Hex of colour {}", i + 1));
                     let name = ui.add(
                         TextEdit::singleline(&mut c.name)
                             .char_limit(MAX_NAME)
-                            .hint_text(theme::hex(c.rgb))
+                            .hint_text("Name")
                             .desired_width((ui.available_width() - 84.0).max(50.0)),
                     );
                     theme::named(name, &format!("Name of colour {}", i + 1));
@@ -334,6 +336,51 @@ impl ColoursView {
                 rgb,
             });
         }
+    }
+}
+
+/// A colour as `#rrggbb` text. It is the colour's own text until it is
+/// being typed in, so a change from the picker shows at once; a half-typed or
+/// wrong value changes nothing and is put back when the box is left.
+fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
+    let id = ui.make_persistent_id("hex");
+    let focused = ui.memory(|m| m.has_focus(id));
+    if !focused {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+    }
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| theme::hex(*rgb));
+    let r = ui.add(
+        TextEdit::singleline(&mut text)
+            .id(id)
+            .char_limit(7)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(64.0),
+    );
+    if r.changed()
+        && let Some(parsed) = parse_hex(&text)
+    {
+        *rgb = parsed;
+    }
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    }
+    r
+}
+
+/// `#rrggbb`, `rrggbb`, `#rgb` or `rgb`.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let t = text.trim().trim_start_matches('#');
+    if !t.is_ascii() || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pair = |i: usize| u8::from_str_radix(t.get(i..i + 2)?, 16).ok();
+    let one = |i: usize| u8::from_str_radix(t.get(i..=i)?, 16).ok().map(|d| d * 17);
+    match t.len() {
+        6 => Some([pair(0)?, pair(2)?, pair(4)?]),
+        3 => Some([one(0)?, one(1)?, one(2)?]),
+        _ => None,
     }
 }
 
@@ -495,5 +542,68 @@ mod tests {
             }
             assert_eq!(s.library, before, "looking changes nothing");
         }
+    }
+
+    #[test]
+    fn hex_text_is_read_in_its_usual_forms() {
+        assert_eq!(parse_hex("#b7410e"), Some([183, 65, 14]));
+        assert_eq!(parse_hex("B7410E"), Some([183, 65, 14]));
+        assert_eq!(parse_hex(" #f00 "), Some([255, 0, 0]));
+        for bad in ["", "#", "#12", "#12345", "#1234567", "#gg0000", "#é00000"] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Typing a valid hex sets the colour; the box follows the colour when
+    /// it is changed some other way (the picker), and a half-typed value
+    /// leaves the colour alone.
+    #[test]
+    fn the_hex_box_sets_the_colour_and_follows_it() {
+        let ctx = egui::Context::default();
+        let mut rgb = [183, 65, 14];
+        let mut run = |events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut id = None;
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    id = Some(hex_box(ui, rgb).id);
+                })
+                .cleared();
+            id.unwrap()
+        };
+        let id = run(Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(Vec::new(), &mut rgb);
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut erase: Vec<_> = (0..7).map(|_| key(egui::Key::Backspace)).collect();
+        erase.push(egui::Event::Text("#00f".to_owned()));
+        run(erase, &mut rgb);
+        assert_eq!(rgb, [0, 0, 255], "a short form is a colour");
+        let mut type_0 = || vec![egui::Event::Text("0".to_owned())];
+        run(type_0(), &mut rgb);
+        assert_eq!(rgb, [0, 0, 255], "#00f0 is no colour: unchanged");
+        run(type_0(), &mut rgb);
+        run(type_0(), &mut rgb);
+        assert_eq!(rgb, [0, 240, 0], "#00f000");
+        // The picker changes it; the box is left first.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(Vec::new(), &mut rgb);
+        rgb = [1, 2, 3];
+        run(Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(Vec::new(), &mut rgb);
+        let mut edit = vec![key(egui::Key::Backspace), key(egui::Key::Backspace)];
+        edit.push(egui::Event::Text("ab".to_owned()));
+        run(edit, &mut rgb);
+        assert_eq!(rgb, [1, 2, 171], "the box showed #010203, not the old text");
     }
 }
