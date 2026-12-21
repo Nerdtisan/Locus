@@ -2213,6 +2213,38 @@ mod clicks {
         }
     }
 
+    /// #744: in a draw tool Tab moves between the on-canvas fields only.
+    /// It used to move the keyboard focus too, so Enter after two Tabs
+    /// placed the shape and pressed whatever had the focus (a menu).
+    #[test]
+    fn tab_in_a_draw_tool_leaves_the_focus_alone() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Polygon);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let at = pos2(700.0, 400.0);
+        rig.click(at);
+        let over = at + vec2(60.0, 0.0);
+        rig.frame(vec![Event::PointerMoved(over)]);
+        let tab = |pressed| Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..2 {
+            rig.frame(vec![tab(true)]);
+            rig.frame(vec![tab(false)]);
+            rig.frame(vec![Event::PointerMoved(over)]);
+        }
+        assert_eq!(rig.focused(), "", "Tab moved the focus onto a widget");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
+    }
+
     /// A name that says nothing about which control it is: a number field
     /// called by its unit, or a dropdown called by what is picked in it.
     fn says_nothing(node: &egui::accesskit::Node, name: &str) -> bool {
