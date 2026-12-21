@@ -174,11 +174,13 @@ pub fn picker_menu(ui: &mut egui::Ui, app: &mut AppState, settings: &Settings) -
 /// a nested menu button never opens.
 pub fn picker_button(
     ui: &mut egui::Ui,
+    name: &str,
     app: &mut AppState,
     settings: &Settings,
     text: egui::RichText,
     tip: &str,
 ) -> bool {
+    let picked = text.text().to_owned();
     let r = ui
         .add(
             egui::Button::new(text)
@@ -186,6 +188,10 @@ pub fn picker_button(
                 .right_text("    "),
         )
         .on_hover_text(tip);
+    let r = crate::theme::named(r, name);
+    // The machine picked is the dropdown's value, not its name (#642).
+    ui.ctx()
+        .accesskit_node_builder(r.id, |n| n.set_value(picked));
     let c = ui.style().interact(&r).fg_stroke.color;
     let at = egui::pos2(r.rect.right() - 10.0, r.rect.center().y);
     ui.painter().add(egui::Shape::convex_polygon(
