@@ -2560,6 +2560,44 @@ mod clicks {
         assert!(!rig.app.palette_shows_options(), "collapsed pane");
     }
 
+    /// Only the active tool's options show, under its name: Select has no
+    /// Paint options; Paint (Shift+B) shows the heading and all three.
+    #[test]
+    fn paint_options_show_only_for_paint_under_a_heading() {
+        use egui::epaint::Shape;
+        fn texts(out: &egui::FullOutput) -> String {
+            let mut v = String::new();
+            for c in &out.shapes {
+                if let Shape::Text(t) = &c.shape {
+                    v.push_str(t.galley.text());
+                    v.push('|');
+                }
+            }
+            v
+        }
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Select);
+        let mut out = rig.frame(Vec::new());
+        for _ in 0..3 {
+            out = rig.frame(Vec::new());
+        }
+        let t = texts(&out);
+        assert!(
+            !t.contains("Speed affects width") && !t.contains("Paint brush"),
+            "{t}"
+        );
+        rig.app.state.set_tool(Tool::Paint);
+        let mut out = rig.frame(Vec::new());
+        for _ in 0..3 {
+            out = rig.frame(Vec::new());
+        }
+        let t = texts(&out);
+        for want in ["Paint brush", "Smoothing", "Contour", "Speed affects width"] {
+            assert!(t.contains(want), "{want} missing in {t}");
+        }
+    }
+
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
     /// panes, each named, and round again; plain F6 still fits the view.
     #[test]
