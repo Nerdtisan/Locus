@@ -39,6 +39,23 @@ impl Contact {
     }
 }
 
+fn pen_seen_id() -> egui::Id {
+    egui::Id::unique("locus_pen_pressure_seen")
+}
+
+/// Remember that a pen reported pressure this session (#688).
+pub fn note_pen_pressure(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(pen_seen_id(), true));
+}
+
+/// Has a pen reported pressure yet this session? If not, a pen brush has
+/// nothing to follow: on Windows the pen must come through Windows Ink.
+#[must_use]
+pub fn pen_pressure_seen(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(pen_seen_id()))
+        .unwrap_or(false)
+}
+
 /// Tracks live contacts across frames.
 #[derive(Debug, Default)]
 pub struct Touches {

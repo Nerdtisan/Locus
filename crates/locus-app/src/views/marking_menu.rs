@@ -6,7 +6,9 @@
 //! * The ring never changes ([`MARKING_RING`]); actions that can't run are
 //!   dimmed, not moved.
 //! * **Flick:** press the right button, move toward a slot and release, and
-//!   it runs; the menu isn't drawn while a flick is under way.
+//!   it runs. Quicker than [`RING_AFTER_S`] nothing is drawn; held longer,
+//!   the ring shows and stays while the pointer moves, with the slot it
+//!   points at highlighted (#754). The list only comes with an open menu.
 //! * A plain right-click leaves the menu open until a choice, a press
 //!   outside it or Esc.
 
@@ -23,8 +25,9 @@ const RING_PT: f32 = 56.0;
 const POLE_PT: f32 = RING_PT * std::f32::consts::FRAC_1_SQRT_2 + BUTTON.y + 4.4;
 /// Releasing at least this far from the centre is a flick.
 const FLICK_PT: f32 = 24.0;
-/// A held menu that hasn't moved this far is drawn after this long, s.
-const SHOW_AFTER_S: f64 = 0.25;
+/// The ring is drawn once the button has been held this long, s, moved or
+/// not (#754). A flick that is over sooner shows nothing.
+const RING_AFTER_S: f64 = 0.15;
 const BUTTON: Vec2 = Vec2::new(96.0, 26.0);
 
 /// How slot `k`'s button hangs off its anchor: it grows away from the
@@ -71,6 +74,20 @@ fn centre(at: Pos2, bounds: egui::Rect, canvas: egui::Rect) -> Pos2 {
     Pos2::new(fit(at.x, lo.x, hi.x), fit(at.y, lo.y, hi.y))
 }
 
+/// What a held pointer aims at: nothing near the press point, else the ring
+/// button under it (the ring may have moved in from an edge), else the slot
+/// in its direction from the press point.
+fn aimed(at: Pos2, pointer: Option<Pos2>, buttons: &[(usize, egui::Rect)]) -> Option<usize> {
+    let p = pointer?;
+    let moved = p - at;
+    (moved.length() >= FLICK_PT).then(|| {
+        buttons
+            .iter()
+            .find(|(_, r)| r.contains(p))
+            .map_or_else(|| slot(moved), |(k, _)| *k)
+    })
+}
+
 /// Draw and run the marking menu, if one is open.
 pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
     let Some((m, rect)) = cx.state.marking() else {
@@ -83,11 +100,17 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
             i.time,
         )
     });
-    let moved = pointer.map_or(Vec2::ZERO, |p| p - m.at);
-    if m.held && released {
-        if moved.length() >= FLICK_PT {
+    // The ring's buttons as drawn last frame, for this press only.
+    let drawn_id = egui::Id::unique("locus-marking-drawn");
+    let buttons = ctx
+        .data(|d| d.get_temp::<(f64, Vec<(usize, egui::Rect)>)>(drawn_id))
+        .filter(|(since, _)| *since == m.since)
+        .map_or_else(Vec::new, |(_, b)| b);
+    let mut held = m.held;
+    if held && released {
+        if let Some(k) = aimed(m.at, pointer, &buttons) {
             cx.state.close_marking();
-            if let Some(a) = reg.get(MARKING_RING[slot(moved)])
+            if let Some(a) = reg.get(MARKING_RING[k])
                 && reg.enabled(a, cx.state).yes()
             {
                 reg.run(a, cx);
@@ -96,18 +119,34 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
         }
         // A plain right-click: the menu stays open.
         cx.state.set_marking_held(false);
+        held = false;
     }
-    let flicking = m.held && (moved.length() >= FLICK_PT || now - m.since < SHOW_AFTER_S);
-    if flicking {
+    if held {
         ctx.request_repaint();
-        return;
+        if now - m.since < RING_AFTER_S {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cx.state.close_marking();
+            }
+            return;
+        }
     }
-    let aim = (m.held && moved.length() >= FLICK_PT).then(|| slot(moved));
+    let aim = if held {
+        aimed(m.at, pointer, &buttons)
+    } else {
+        None
+    };
     // Measured as drawn last frame: the labels and the list decide the size.
     let measured = egui::Id::unique("locus-marking-bounds");
     let at = ctx
         .data(|d| d.get_temp::<egui::Rect>(measured))
         .map_or(m.at, |b| centre(m.at, b, rect));
+    if held && at.distance(m.at) > 0.5 {
+        // Moved in from an edge: show where the flick is measured from.
+        let layer = egui::LayerId::new(egui::Order::Foreground, drawn_id);
+        let ink = ctx.global_style().visuals.strong_text_color();
+        ctx.layer_painter(layer).circle_filled(m.at, 3.5, ink);
+    }
+    let mut ring: Vec<(usize, egui::Rect)> = Vec::new();
     let mut close = false;
     let mut areas: Vec<egui::Rect> = Vec::new();
     let mut bounds = egui::Rect::NOTHING;
@@ -126,9 +165,14 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 let enabled = reg.enabled(a, cx.state);
                 // Labels only: the web build's font has no glyphs for the icons.
                 let label = reg.label(a, cx.state).into_owned();
+                // One line, at the label's real width. An area offers the
+                // width it had last time or the room to the canvas edge, and
+                // a label wrapped to fit that is taller than its slot and
+                // covers the next button (#754).
                 let b = egui::Button::new(label)
+                    .wrap_mode(egui::TextWrapMode::Extend)
                     .min_size(BUTTON)
-                    .selected(aim == Some(k));
+                    .selected(aim == Some(k) && enabled.yes());
                 let mut resp = ui.add_enabled(enabled.yes(), b);
                 if let crate::actions::Enabled::No(why) = &enabled {
                     resp = resp.on_disabled_hover_text(why.as_ref());
@@ -136,6 +180,7 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 if enabled.yes() {
                     parts.ring.push(resp.id);
                 }
+                ring.push((k, resp.rect));
                 if resp.clicked() {
                     reg.run(a, cx);
                     close = true;
@@ -145,7 +190,9 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
         bounds = bounds.union(pivot(k).anchor_size(offset(k).to_pos2(), size));
         areas.push(r.response.rect);
     }
-    // The list beneath the ring.
+    ctx.data_mut(|d| d.insert_temp(drawn_id, (m.since, ring)));
+    // The list beneath the ring. While the button is held it is laid out
+    // unseen, so the ring is already where it will be on release.
     let selected = !cx.state.selection.items.is_empty();
     let list_offset = Vec2::new(0.0, RING_PT + 2.0 * BUTTON.y);
     let list = egui::Area::new(egui::Id::unique("locus-marking-list"))
@@ -153,15 +200,19 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
         .pivot(egui::Align2::CENTER_TOP)
         .fixed_pos(at + list_offset)
         .constrain_to(rect)
+        .interactable(!held)
         .show(ctx, |ui| {
+            if held {
+                ui.set_invisible();
+            }
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(BUTTON.x);
-                if selected {
-                    let fits = constraints_for(reg, cx.state);
-                    let any = !fits.is_empty();
-                    ui.add_enabled_ui(any, |ui| {
-                        let r = ui
-                            .menu_button("Constrain", |ui| {
+                crate::theme::menu_body(ui, (rect.height() - 16.0).max(48.0), |ui| {
+                    ui.set_min_width(BUTTON.x);
+                    if selected {
+                        let fits = constraints_for(reg, cx.state);
+                        let any = !fits.is_empty();
+                        ui.add_enabled_ui(any, |ui| {
+                            let r = crate::theme::menu_button(ui, "Constrain", |ui| {
                                 let mut drawn = Vec::new();
                                 for a in fits {
                                     let (ran, r) =
@@ -173,18 +224,19 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                             })
                             .response
                             .on_disabled_hover_text("No constraint fits the selection");
-                        if any {
-                            parts.list.push(r.id);
-                            parts.constrain = Some(r.id);
-                        }
-                    });
-                }
-                let items: &[Item] = marking_list(selected);
-                let mut drawn = Vec::new();
-                if crate::actions::show_into(ui, reg, cx, items, Style::Menu, &mut drawn) {
-                    close = true;
-                }
-                parts.list.extend(enabled_ids(&drawn));
+                            if any {
+                                parts.list.push(r.id);
+                                parts.constrain = Some(r.id);
+                            }
+                        });
+                    }
+                    let items: &[Item] = marking_list(selected);
+                    let mut drawn = Vec::new();
+                    if crate::actions::show_into(ui, reg, cx, items, Style::Menu, &mut drawn) {
+                        close = true;
+                    }
+                    parts.list.extend(enabled_ids(&drawn));
+                });
             });
         });
     areas.push(list.response.rect);
