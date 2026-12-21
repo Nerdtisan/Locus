@@ -3426,6 +3426,43 @@ mod clicks {
         );
     }
 
+    /// #642: clicking the word "Fill" ticks it as well as the small box.
+    #[test]
+    fn clicking_the_word_fill_ticks_it() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let key = rig.app.state.regions()[0].key.clone();
+        rig.app.state.selection.regions.selected.insert(key.clone());
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let word = rig.find(egui::Role::Label, "Fill");
+        assert_eq!(word.len(), 1, "one clickable Fill word: {word:?}");
+        rig.click(word[0].center());
+        let filled = |rig: &Rig| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .region_fill(&key)
+                .is_some_and(|f| f.painted().is_some())
+        };
+        assert!(filled(&rig), "the word ticked it");
+        // The pane grew (Type, Angle...): find the word again.
+        let word = rig.find(egui::Role::Label, "Fill");
+        assert_eq!(word.len(), 1, "{word:?}");
+        rig.click(word[0].center());
+        assert!(!filled(&rig), "and unticked it");
+    }
+
     /// #642: the way to the gradient handle boxes, as a user goes: tick
     /// Fill, pick Linear, and Start / End show their X and Y; Radial turns
     /// them into Centre / Edge. (The a13 run could not get past Fill.)

@@ -983,9 +983,14 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
     egui::Grid::new("region-fill-fields")
         .num_columns(2)
         .show(ui, |ui| {
-            ui.label("Fill");
+            // The word toggles it too: the box alone is about 10 px (#642).
+            let word = ui.add(egui::Label::new("Fill").sense(egui::Sense::click()));
             ui.horizontal(|ui| {
                 let mut v = on.unwrap_or(false);
+                if word.clicked() {
+                    v = !v;
+                    out.on = Some(v);
+                }
                 if crate::theme::checkbox(ui, &mut v, "")
                     .on_hover_text("Fill this region (lines always draw above it)")
                     .changed()
