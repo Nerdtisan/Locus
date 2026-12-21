@@ -95,8 +95,14 @@ impl PaintStroke {
                 segs: vec![locus_region::Seg::Line { a: a.pos, b: b.pos }],
                 closed: false,
             };
+            // Translucent, round caps would overlap and show darker joints:
+            // butt ends keep every point covered about once.
             let mut line = LineStyle {
-                cap: locus_doc::Cap::Round,
+                cap: if style.opacity < 1.0 {
+                    locus_doc::Cap::Butt
+                } else {
+                    locus_doc::Cap::Round
+                },
                 ..LineStyle::default()
             };
             let mut width = style.width;
@@ -328,15 +334,19 @@ impl AppState {
     }
 
     /// The colour the finished stroke will have: the style's own, or the
-    /// active layer's (#791).
-    pub(crate) fn paint_preview_colour(&self) -> [u8; 3] {
-        match self.drawing_style().stroke {
+    /// active layer's, at the style's opacity (#791).
+    pub(crate) fn paint_preview_colour(&self) -> [u8; 4] {
+        let style = self.drawing_style();
+        let [r, g, b] = match style.stroke {
             locus_doc::Stroke::Colour(c) => c,
             locus_doc::Stroke::ByLayer => self
                 .document()
                 .layer(self.active_layer())
                 .map_or([0, 0, 0], |l| l.colour),
-        }
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let a = (style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        [r, g, b, a]
     }
 
     /// The stroke being painted, drawn as the hand goes.
@@ -359,10 +369,10 @@ impl AppState {
             return;
         }
         // The stroke as it will be (#791), in its own colour or its layer's.
-        let [r, g, b] = self.paint_preview_colour();
+        let [r, g, b, a] = self.paint_preview_colour();
         frame.draw_triangles(std::iter::once((
             s.preview.as_slice(),
-            egui::Color32::from_rgb(r, g, b),
+            egui::Color32::from_rgba_unmultiplied(r, g, b, a),
         )));
     }
 
@@ -1015,11 +1025,85 @@ mod tests {
         let mut c = AppState::default();
         c.set_tool(Tool::Paint);
         let by_layer = c.paint_preview_colour();
-        assert_eq!(
-            Some(by_layer),
-            c.document().layer(c.active_layer()).map(|l| l.colour)
-        );
+        let layer = c.document().layer(c.active_layer()).map(|l| l.colour);
+        assert_eq!(Some([by_layer[0], by_layer[1], by_layer[2]]), layer);
+        assert_eq!(by_layer[3], 255);
         c.doc.current_style.stroke = locus_doc::Stroke::Colour([12, 200, 99]);
-        assert_eq!(c.paint_preview_colour(), [12, 200, 99]);
+        c.doc.current_style.opacity = 0.5;
+        assert_eq!(c.paint_preview_colour(), [12, 200, 99, 128]);
+    }
+
+    /// Real input route (#791): pointer down, moves, an Esc key event, more
+    /// moves, pointer up. Nothing is painted, no undo step, no preview left,
+    /// and Esc stayed in the tool (it dropped the stroke, not the tool).
+    #[test]
+    fn esc_mid_stroke_leaves_nothing_behind() {
+        use egui::{Event, Pos2, Rect};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::new(0.0, 0.0);
+        c.view.camera.pt_per_mm = 5.0;
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<Event>| {
+            t += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                events,
+                ..egui::RawInput::default()
+            };
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        frame(&mut c, vec![]);
+        c.set_tool(Tool::Paint);
+        let before = c.document().entities().len();
+        let s =
+            |c: &AppState, x: f64, y: f64| c.view.camera.to_screen(Vec2::new(x, y), c.view.rect);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let p0 = s(&c, -30.0, 0.0);
+        frame(&mut c, vec![Event::PointerMoved(p0)]);
+        frame(&mut c, vec![button(p0, true)]);
+        for k in 1..=30 {
+            let p = s(&c, -30.0 + k as f64, 8.0 * (k as f64 / 5.0).sin());
+            frame(&mut c, vec![Event::PointerMoved(p)]);
+        }
+        let live = c.tools.paint_stroke.as_ref().map_or(0, |s| s.preview.len());
+        assert!(live > 0, "a preview while drawing");
+        frame(
+            &mut c,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            c.tools.paint_stroke.is_none(),
+            "Esc dropped the stroke and its preview"
+        );
+        for k in 31..=40 {
+            let p = s(&c, -30.0 + k as f64, 3.0);
+            frame(&mut c, vec![Event::PointerMoved(p)]);
+        }
+        let p1 = s(&c, 10.0, 3.0);
+        frame(&mut c, vec![button(p1, false)]);
+        frame(&mut c, vec![]);
+        assert!(c.tools.paint_stroke.is_none(), "no stroke after release");
+        assert_eq!(c.document().entities().len(), before, "nothing painted");
+        assert_eq!(c.undo_label(), None, "no undo step");
+        assert_eq!(c.tool(), Tool::Paint, "Esc kept the tool");
     }
 }
