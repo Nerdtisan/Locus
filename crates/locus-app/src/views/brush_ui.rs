@@ -1296,19 +1296,45 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
             }
             ui.weak("Variation");
             ui.horizontal(|ui| {
-                let mut on = matches!(var, Variation::Random { .. });
-                if crate::theme::checkbox(ui, &mut on, "Random")
-                    .on_hover_text("Each object gets its own size, from its seed")
-                    .changed()
-                {
-                    var = if on {
-                        Variation::Random { amount: 0.3 }
-                    } else {
-                        Variation::Fixed
-                    };
-                    changed = true;
-                }
-                if let Variation::Random { amount } = &mut var {
+                // The amount carries over between Random and Pen pressure.
+                let amount = match var {
+                    Variation::Random { amount } | Variation::Pressure { amount } => amount,
+                    Variation::Fixed => 0.0,
+                };
+                let shown = match var {
+                    Variation::Fixed => "Fixed",
+                    Variation::Random { .. } => "Random",
+                    Variation::Pressure { .. } => "Pen pressure",
+                };
+                let combo = egui::ComboBox::from_id_salt("nib-variation")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (name, tip, next) in [
+                            ("Fixed", "Every line has the nib's size", Variation::Fixed),
+                            (
+                                "Random",
+                                "Each object gets its own size, from its seed",
+                                Variation::Random {
+                                    amount: if amount > 0.0 { amount } else { 0.3 },
+                                },
+                            ),
+                            (
+                                "Pen pressure",
+                                "The nib grows and shrinks with how hard a pen pressed (Paint brush with a pen); lines with no pen pressure stay the nib's size",
+                                Variation::Pressure {
+                                    amount: if amount > 0.0 { amount } else { 0.6 },
+                                },
+                            ),
+                        ] {
+                            let on = name == shown;
+                            if ui.selectable_label(on, name).on_hover_text(tip).clicked() && !on {
+                                var = next;
+                                changed = true;
+                            }
+                        }
+                    });
+                crate::theme::named(combo.response, "Variation");
+                if let Variation::Random { amount } | Variation::Pressure { amount } = &mut var {
                     let mut p = *amount * 100.0;
                     let tip = "How far the size may vary";
                     if typed(ui, "vary", &mut p, 0.5, 0.0..=100.0, " %", tip) {
