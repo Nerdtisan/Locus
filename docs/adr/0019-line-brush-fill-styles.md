@@ -705,6 +705,29 @@ A calligraphic nib's **Variation** is now **Fixed**, **Random** or **Pen pressur
 
 **Cost to remember.** An oval nib's hull sides are fitted cubics, as the fixed nib's are; the pieces are unioned with the usual boolean. A painted stroke of 2,000 curves with pressure is the heaviest case; if it is too slow, the first lever is fewer chords (the fit tolerance), not a different shape.
 
+### Measured in #688, owner run b11 (2026-12-22): cost of painting with a pressure nib
+
+The owner found painting laggy on one machine. Release build, a fast
+desktop CPU, a wavy stroke; timing tests are `#[ignore]`d in
+`nib_pressure.rs` and `canvas/paint.rs` (`--ignored --nocapture`).
+
+- Canvas mesh of a pressure nib: 19 ms at 250 segments, 66 ms at 1 000, 269 ms
+  at 4 000. The plain (fixed) nib is dearer: 25, 108 and 538 ms. Both grow
+  slightly faster than linear (about 4.4× then 5× for 4× the segments), not
+  quadratically. The pressure nib is not the slow part.
+- A whole stroke: commit 2 to 23 ms for 300 to 4 000 samples; the mesh built
+  once, 10 to 124 ms; a refresh after any other edit that leaves the stroke
+  alone, 1 to 14 ms (it re-reads every stroke: linear in the document).
+- egui's cost of the live preview line: under 1 ms per frame even at 16 000
+  samples.
+
+Nothing is quadratic or rebuilt per frame. One real waste was fixed: a sample
+was added every frame even when the pen was still, so a long hold grew the
+stroke and the preview for nothing; repeats are now skipped (the fit merged
+them anyway). Where an older laptop feels slow, the first-use mesh of a long
+stroke (about 0.1 s here, a few times that there) is the likeliest cause; a
+cheaper mesh for very long strokes is a follow-up if the owner still sees it.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

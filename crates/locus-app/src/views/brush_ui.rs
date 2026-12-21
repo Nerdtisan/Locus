@@ -44,7 +44,8 @@ fn nib_size(width: f64) -> f64 {
 }
 
 /// A new nib for strokes `width` mm wide: 45°, a fifth as thick as it is
-/// wide.
+/// wide, and sized by a pen's pressure (#688; a mouse stroke draws it at its
+/// plain size). The Inspector's and the Brushes panel's "New nib" both use it.
 pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
     let name = (1..)
         .map(|i| format!("Nib {i}"))
@@ -56,7 +57,7 @@ pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
             angle: core::f64::consts::FRAC_PI_4,
             roundness: 0.2,
             size: nib_size(width),
-            variation: Variation::Fixed,
+            variation: Variation::Pressure { amount: 0.8 },
         },
     }
 }

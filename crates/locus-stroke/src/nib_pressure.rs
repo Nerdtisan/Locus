@@ -856,4 +856,53 @@ mod tests {
         assert!(thin_end(-0.4) && !thin_end(-0.6));
         assert!(thin_end(41.4) && !thin_end(41.6));
     }
+    /// Timing, not a check (#688, owner b11 "laggy"): the canvas mesh of a long
+    /// wavy stroke, plain nib against a pressure nib. Run with
+    /// `cargo test --release -p locus-stroke -- --ignored nib_mesh_timing --nocapture`.
+    #[test]
+    #[ignore = "timing log"]
+    fn nib_mesh_timing() {
+        use std::time::Instant;
+        let lim = crate::Limits::default();
+        for n in [250_usize, 1000, 4000] {
+            let pts: Vec<Vec2> = (0..n)
+                .map(|i| {
+                    let t = i as f64 * 0.25;
+                    v(t, 12.0 * (t * 0.05).sin())
+                })
+                .collect();
+            let chain = poly(&pts, false);
+            let press = pressure(
+                &(0..=60)
+                    .map(|i| {
+                        let t = f64::from(i) / 60.0;
+                        (t, 0.5 + 0.45 * (t * 25.0).sin())
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for (label, st) in [
+                ("fixed", style(1.0, 0.3, 0.7, Variation::Fixed, None)),
+                (
+                    "pressure",
+                    style(
+                        1.0,
+                        0.3,
+                        0.7,
+                        Variation::Pressure { amount: 0.8 },
+                        Some(press),
+                    ),
+                ),
+            ] {
+                let t0 = Instant::now();
+                let mut out = Vec::new();
+                let r = crate::mesh(&chain, 1.0, &st, 0.001, &lim, &mut out);
+                std::println!(
+                    "segs {n} {label}: {:?} ms, {} tris, {:?}",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    out.len(),
+                    r.err()
+                );
+            }
+        }
+    }
 }
