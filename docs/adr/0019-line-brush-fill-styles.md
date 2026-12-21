@@ -732,6 +732,23 @@ them anyway). Where an older laptop feels slow, the first-use mesh of a long
 stroke (about 0.1 s here, a few times that there) is the likeliest cause; a
 cheaper mesh for very long strokes is a follow-up if the owner still sees it.
 
+### Built in #791 (2026-12-22): the Paint stroke previews its real width while it is drawn
+
+The preview is a list of triangles in world mm, one short piece per sample,
+made once as the sample arrives (`PaintStroke::extend_preview`): a nib piece
+uses the nib's size and angle and the pen's pressure over the piece; a plain
+line piece uses the style width times the same pen or speed factor as the fit
+(`locus_stroke::width_factor`, smoothed over a few frames). Nothing is remade,
+so a frame costs its new sample plus mapping the triangles. Release builds:
+new sample 3 µs (plain) and 33 µs (nib) on average, worst 4.7 ms once in
+16 000 samples (a buffer growing); mapping the whole preview 0.34 ms (plain)
+and 0.68 ms (nib) at 16 000 samples. Against the 16 ms frame: fine. Width
+against the finished stroke (1 mm line, a sample every 0.5 mm): largest
+difference 0.005 mm (mouse, 60 and 1 500 samples), 0.019 mm (pen, 60) and
+0.102 mm (pen, 1 500 samples, where the stored profile is reduced to 64
+points over the whole stroke); about 0.4 px at normal zoom, so no visible
+jump at release. The preview stops growing at 400 000 triangles. The preview follows the "Stroke width" view option like finished lines: off, it is a thin line (what the old preview always drew, at the style width in the hover colour); on, it has its width, so release is never a jump from wide to thin. It also has the stroke's own colour (else its layer's) and opacity. Known gap: an Art, Pattern or Scatter brush previews as a plain line of its width, and a translucent nib preview may look darker where its pieces overlap; both settle at release.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.
