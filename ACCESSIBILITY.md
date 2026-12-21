@@ -20,7 +20,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   With something selected the arrows move it instead (1 mm, Shift 10 mm); Alt+arrows always
   pan. Enter opens the Move values and Esc clears the selection.
 - Ctrl+] and Ctrl+[ select the next and previous point of the selected object; the status line
-  says which ("Point 3 of 8: x, y") and a screen reader reads it out. With a point selected,
+  says which ("Point 3 of 8: x, y"); it is marked as a polite live region, but **no screen
+  reader has been tried on it yet**. With a point selected,
   the Inspector's X and Y boxes move it, as dragging would.
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
   of the shape's box.
@@ -38,6 +39,9 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   text, 3:1 for control edges), but the colours of the drawing area itself (selection,
   handles, snap marks) are not checked yet. There is no high-contrast theme and no
   reduced-motion setting yet.
+- **What a screen reader says has not been checked for the new canvas keys.** The status line for
+  point stepping is a live region and the focus outline was seen on screen, but whether
+  Narrator or NVDA speak it is untested.
 - Changes such as errors, undo or a finished export are not announced.
 
 ## What has been tested
