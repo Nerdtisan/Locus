@@ -2273,7 +2273,6 @@ mod clicks {
         }
     }
 
-<<<<<<< HEAD
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
     /// panes, each named, and round again; plain F6 still fits the view.
     #[test]
@@ -2299,7 +2298,8 @@ mod clicks {
         // The stop is first: Tab enters the pane.
         rig.key(egui::Key::Tab, Modifiers::NONE);
         assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
-=======
+    }
+
     /// #744: in a draw tool Tab moves between the on-canvas fields only.
     /// It used to move the keyboard focus too, so Enter after two Tabs
     /// placed the shape and pressed whatever had the focus (a menu).
@@ -2330,7 +2330,6 @@ mod clicks {
         assert_eq!(rig.focused(), "", "Tab moved the focus onto a widget");
         rig.key(egui::Key::Enter, Modifiers::NONE);
         assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
->>>>>>> bugfix/744-tab-enter
     }
 
     /// A name that says nothing about which control it is: a number field
