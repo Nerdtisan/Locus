@@ -2360,6 +2360,39 @@ mod clicks {
         assert_named("Preferences", &c, 1);
     }
 
+    impl Rig {
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.to_owned())]);
+            for _ in 0..2 {
+                self.frame(Vec::new());
+            }
+        }
+
+        /// What Undo would undo: changes when a command is applied.
+        fn last_edit(&self) -> Option<String> {
+            self.app.state.undo_label().map(str::to_owned)
+        }
+    }
+
+    /// #737, through the whole window: Esc in the Inspector's Width box keeps
+    /// the old width, Enter applies the typed one.
+    #[test]
+    fn esc_in_the_inspector_width_box_keeps_the_old_width() {
+        for (end, applied) in [(egui::Key::Escape, false), (egui::Key::Enter, true)] {
+            let mut rig = Rig::with_a_selected_line();
+            let before = rig.last_edit();
+            let found = rig.find_like("Width");
+            let Some((_, row)) = found.iter().find(|(l, _)| l == "Width") else {
+                panic!("no Width row: {found:?}");
+            };
+            rig.click(pos2(row.right() + 60.0, row.center().y));
+            rig.type_text("5");
+            rig.key(end, Modifiers::NONE);
+            let after = rig.last_edit();
+            assert_eq!(after != before, applied, "{end:?}: {before:?} -> {after:?}");
+        }
+    }
+
     fn keys_open(rig: &Rig) -> bool {
         rig.app.state.marking().is_some_and(|(m, _)| m.keys)
     }
