@@ -3426,6 +3426,47 @@ mod clicks {
         );
     }
 
+    /// #642: the way to the gradient handle boxes, as a user goes: tick
+    /// Fill, pick Linear, and Start / End show their X and Y; Radial turns
+    /// them into Centre / Edge. (The a13 run could not get past Fill.)
+    #[test]
+    fn fill_then_linear_shows_the_handle_boxes() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let key = rig.app.state.regions()[0].key.clone();
+        rig.app.state.selection.regions.selected.insert(key.clone());
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let fill_box = rig.find(egui::Role::CheckBox, "")[0].center();
+        rig.click(fill_box);
+        let gradient = |rig: &Rig| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .region_fill(&key)
+                .and_then(|f| f.gradient.clone())
+        };
+        assert!(gradient(&rig).is_none(), "filled, solid");
+        let spins = |rig: &Rig| rig.find(egui::Role::SpinButton, "").len();
+        let before = spins(&rig);
+        let linear = rig.find_like("Linear");
+        assert!(!linear.is_empty(), "no Linear choice after ticking Fill");
+        rig.click(linear[0].1.center());
+        assert!(gradient(&rig).is_some(), "Linear made a gradient");
+        // Angle plus four place boxes.
+        assert!(spins(&rig) >= before + 4, "{before} -> {}", spins(&rig));
+    }
+
     /// The 599 note's step 5 (#620): a hatched gradient and a solid
     /// region, selected together, say one is skipped; "Make it a gradient"
     /// hatches both, and each keeps its own colour.
