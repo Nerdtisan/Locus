@@ -562,6 +562,7 @@ mod tests {
             name: "Two".to_owned(),
             uid: 0,
             kind: BrushKind::Art {
+                taper: Default::default(),
                 art: Artwork {
                     length: 15.0,
                     shapes: vec![sq(0.0, [255, 0, 0]), sq(5.0, [0, 0, 255])],

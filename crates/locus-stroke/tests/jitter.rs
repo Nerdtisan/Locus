@@ -40,6 +40,7 @@ fn style(shapes: Vec<ArtShape>, colour: ArtColour, jitter: ColourJitter, max: u3
         name: String::new(),
         uid: 0,
         kind: BrushKind::Scatter {
+            side: Default::default(),
             art: Artwork {
                 length: 1.0,
                 shapes,

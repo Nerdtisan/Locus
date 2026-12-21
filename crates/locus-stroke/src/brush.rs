@@ -66,6 +66,60 @@ pub enum PatternFit {
     Approximate,
 }
 
+/// How far an art brush narrows to a point at each end of the path, as a
+/// share of the path's length, 0 (not at all) ..= 1 (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Taper {
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Taper {
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> Result<(), StrokeError> {
+        for value in [self.start, self.end] {
+            if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
+                return Err(StrokeError::BadValue {
+                    what: "taper",
+                    value,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which side of the path a scatter brush's copies sit on (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScatterSide {
+    /// Where the offset puts them.
+    #[default]
+    On,
+    /// Wholly to the path's left, the offset's distance from it.
+    Left,
+    /// Wholly to its right.
+    Right,
+    /// Left and right by turns.
+    Both,
+}
+
+impl ScatterSide {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn is_on(&self) -> bool {
+        *self == Self::On
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_mm(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// What colour artwork is painted in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ArtColour {
@@ -103,6 +157,9 @@ pub enum BrushKind {
         end_len: f64,
         #[serde(default)]
         colour: ArtColour,
+        /// Narrowing to a point at the ends (#625, format v52).
+        #[serde(default, skip_serializing_if = "Taper::is_off")]
+        taper: Taper,
     },
     /// Tiles repeated along the path (#433). A tile's +x runs along the
     /// path and its top (+y) is on the path's left.
@@ -126,6 +183,13 @@ pub enum BrushKind {
         spacing: f64,
         #[serde(default)]
         colour: ArtColour,
+        /// The tiles' distance to the path's left, mm on the page whatever
+        /// the use's scale (#625, format v52).
+        #[serde(default, skip_serializing_if = "is_zero_mm")]
+        offset: f64,
+        /// Every second side tile is mirrored across the path (#625).
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        mirror: bool,
     },
     /// Copies placed along the path (#432), each number fixed or drawn per
     /// copy from the use's seed.
@@ -142,6 +206,9 @@ pub enum BrushKind {
         /// Rotation is from the path's direction, else from the page's +x.
         #[serde(default)]
         along: bool,
+        /// Which side of the path the copies sit on (#625, format v52).
+        #[serde(default, skip_serializing_if = "ScatterSide::is_on")]
+        side: ScatterSide,
         #[serde(default)]
         colour: ArtColour,
         /// Each copy's colour (#622, format v44).
@@ -336,8 +403,12 @@ impl Brush {
                 }
             }
             BrushKind::Art {
-                start_len, end_len, ..
+                start_len,
+                end_len,
+                taper,
+                ..
             } => {
+                taper.validate()?;
                 for v in [start_len, end_len] {
                     if !(v.is_finite() && (0.0..=MAX_ART_SIZE).contains(v)) {
                         return bad("protected length", *v);
@@ -368,7 +439,12 @@ impl Brush {
                     }
                 }
             }
-            BrushKind::Pattern { spacing, .. } => {
+            BrushKind::Pattern {
+                spacing, offset, ..
+            } => {
+                if !(offset.is_finite() && offset.abs() <= MAX_PATTERN_SPACING) {
+                    return bad("tile offset", *offset);
+                }
                 if !(spacing.is_finite() && (0.0..=MAX_PATTERN_SPACING).contains(spacing)) {
                     return bad("tile spacing", *spacing);
                 }
@@ -408,6 +484,10 @@ pub enum BrushSetting {
     Colours,
     ColourChanges,
     MostColours,
+    Taper,
+    TileOffset,
+    Mirror,
+    Side,
 }
 
 impl BrushSetting {
@@ -429,6 +509,10 @@ impl BrushSetting {
             Self::Colours => "Colours",
             Self::ColourChanges => "Colour changes",
             Self::MostColours => "Most colours",
+            Self::Taper => "Taper",
+            Self::TileOffset => "Distance from the line",
+            Self::Mirror => "Mirror every second tile",
+            Self::Side => "Which side",
         }
     }
 }
@@ -471,6 +555,14 @@ pub struct BrushTweaks {
     pub jitter: Option<ColourJitter>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_colours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taper: Option<Taper>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_offset: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side: Option<ScatterSide>,
 }
 
 fn differs<T: Clone + PartialEq>(def: &T, now: &T) -> Option<T> {
@@ -517,6 +609,7 @@ impl BrushTweaks {
                     start_len: s,
                     end_len: e,
                     colour: c,
+                    taper: tp,
                     ..
                 },
                 BrushKind::Art {
@@ -524,9 +617,12 @@ impl BrushTweaks {
                     start_len,
                     end_len,
                     colour,
+                    taper,
                     ..
                 },
             ) => {
+                t.taper = differs(tp, taper);
+                *taper = *tp;
                 t.art_fit = differs(f, fit);
                 t.start_len = differs(s, start_len);
                 t.end_len = differs(e, end_len);
@@ -538,15 +634,22 @@ impl BrushTweaks {
                     fit: f,
                     spacing: s,
                     colour: c,
+                    offset: o,
+                    mirror: m,
                     ..
                 },
                 BrushKind::Pattern {
                     fit,
                     spacing,
                     colour,
+                    offset,
+                    mirror,
                     ..
                 },
             ) => {
+                t.tile_offset = differs(o, offset);
+                t.mirror = differs(m, mirror);
+                (*offset, *mirror) = (*o, *m);
                 t.pattern_fit = differs(f, fit);
                 t.tile_spacing = differs(s, spacing);
                 t.colour = differs(c, colour);
@@ -559,6 +662,7 @@ impl BrushTweaks {
                     offset: of,
                     rotation: ro,
                     along: al,
+                    side: sd,
                     colour: c,
                     jitter: j,
                     max_colours: m,
@@ -570,12 +674,15 @@ impl BrushTweaks {
                     offset,
                     rotation,
                     along,
+                    side,
                     colour,
                     jitter,
                     max_colours,
                     ..
                 },
             ) => {
+                t.side = differs(sd, side);
+                *side = *sd;
                 t.size = differs(sz, size);
                 t.spacing = differs(sp, spacing);
                 t.offset = differs(of, offset);
@@ -610,8 +717,10 @@ impl BrushTweaks {
                 start_len,
                 end_len,
                 colour,
+                taper,
                 ..
             } => {
+                take(taper, self.taper.as_ref());
                 take(fit, self.art_fit.as_ref());
                 take(start_len, self.start_len.as_ref());
                 take(end_len, self.end_len.as_ref());
@@ -621,8 +730,12 @@ impl BrushTweaks {
                 fit,
                 spacing,
                 colour,
+                offset,
+                mirror,
                 ..
             } => {
+                take(offset, self.tile_offset.as_ref());
+                take(mirror, self.mirror.as_ref());
                 take(fit, self.pattern_fit.as_ref());
                 take(spacing, self.tile_spacing.as_ref());
                 take(colour, self.colour.as_ref());
@@ -633,11 +746,13 @@ impl BrushTweaks {
                 offset,
                 rotation,
                 along,
+                side,
                 colour,
                 jitter,
                 max_colours,
                 ..
             } => {
+                take(side, self.side.as_ref());
                 take(size, self.size.as_ref());
                 take(spacing, self.spacing.as_ref());
                 take(offset, self.offset.as_ref());
@@ -659,12 +774,16 @@ impl BrushTweaks {
             (self.roundness.is_some(), S::Roundness),
             (self.variation.is_some(), S::Variation),
             (self.art_fit.is_some(), S::ArtFit),
+            (self.taper.is_some(), S::Taper),
             (self.start_len.is_some(), S::KeptStart),
             (self.end_len.is_some(), S::KeptEnd),
             (self.pattern_fit.is_some(), S::PatternFit),
             (self.tile_spacing.is_some(), S::TileSpacing),
+            (self.tile_offset.is_some(), S::TileOffset),
+            (self.mirror.is_some(), S::Mirror),
             (self.size.is_some(), S::CopySize),
             (self.spacing.is_some(), S::CopySpacing),
+            (self.side.is_some(), S::Side),
             (self.offset.is_some(), S::Offset),
             (self.rotation.is_some(), S::Rotation),
             (self.along.is_some(), S::RotationFrom),
@@ -697,6 +816,10 @@ impl BrushTweaks {
             S::Colours => self.colour = None,
             S::ColourChanges => self.jitter = None,
             S::MostColours => self.max_colours = None,
+            S::Taper => self.taper = None,
+            S::TileOffset => self.tile_offset = None,
+            S::Mirror => self.mirror = None,
+            S::Side => self.side = None,
         }
     }
 
@@ -712,6 +835,12 @@ impl BrushTweaks {
             ("protected length", self.start_len, 0.0, MAX_ART_SIZE),
             ("protected length", self.end_len, 0.0, MAX_ART_SIZE),
             ("tile spacing", self.tile_spacing, 0.0, MAX_PATTERN_SPACING),
+            (
+                "tile offset",
+                self.tile_offset,
+                -MAX_PATTERN_SPACING,
+                MAX_PATTERN_SPACING,
+            ),
         ] {
             if let Some(v) = v
                 && !(v.is_finite() && (lo..=hi).contains(&v))
@@ -740,6 +869,9 @@ impl BrushTweaks {
             && !(amount.is_finite() && (0.0..=1.0).contains(&amount))
         {
             return bad("size variation", amount);
+        }
+        if let Some(t) = &self.taper {
+            t.validate()?;
         }
         if let Some(j) = &self.jitter {
             j.validate()?;
@@ -930,6 +1062,7 @@ mod tests {
 
     fn art(fit: ArtFit) -> BrushKind {
         BrushKind::Art {
+            taper: Default::default(),
             art: bar(),
             fit,
             start_len: 0.0,
@@ -950,6 +1083,8 @@ mod tests {
         assert_eq!(nib.natural_size(None), Some(3.0));
         assert_eq!(art(ArtFit::Stretch).natural_size(None), Some(4.0));
         let pattern = BrushKind::Pattern {
+            mirror: false,
+            offset: 0.0,
             side: bar(),
             outer: None,
             inner: None,
@@ -961,6 +1096,7 @@ mod tests {
         };
         assert_eq!(pattern.natural_size(None), Some(4.0));
         let scatter = BrushKind::Scatter {
+            side: Default::default(),
             art: bar(),
             size: Span { min: 0.5, max: 1.5 },
             spacing: Span::fixed(5.0),
@@ -1017,6 +1153,7 @@ mod tests {
         assert_eq!(t.settings().len(), 4);
 
         let scatter = |n: f64, along| BrushKind::Scatter {
+            side: Default::default(),
             art: bar(),
             size: Span::fixed(n),
             spacing: Span::fixed(5.0 * n),
@@ -1034,6 +1171,8 @@ mod tests {
         assert_eq!(back, scatter(2.0, true));
 
         let pattern = |fit, spacing| BrushKind::Pattern {
+            mirror: false,
+            offset: 0.0,
             side: bar(),
             outer: None,
             inner: None,

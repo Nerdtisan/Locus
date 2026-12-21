@@ -50,6 +50,7 @@ fn boxy() -> Artwork {
 
 fn kind(art: Artwork) -> BrushKind {
     BrushKind::Art {
+        taper: Default::default(),
         art,
         fit: ArtFit::Stretch,
         start_len: 0.0,

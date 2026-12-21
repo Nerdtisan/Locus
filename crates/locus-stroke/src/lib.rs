@@ -45,8 +45,8 @@ pub use art::{ArtPart, ArtSeg, ArtShape, Artwork, MAX_ART_PIECES, MAX_ART_SIZE, 
 pub use brush::{
     ArtColour, ArtFit, Brush, BrushKind, BrushSetting, BrushTweaks, BrushUse, MAX_BRUSH_NAME,
     MAX_BRUSH_SCALE, MAX_NIB_SIZE, MAX_PATTERN_SPACING, MAX_SCATTER_OFFSET, MAX_SCATTER_SIZE,
-    MIN_BRUSH_SCALE, MIN_NIB_SIZE, MIN_SCATTER_SIZE, MIN_SCATTER_SPACING, Nib, PatternFit, Span,
-    Variation,
+    MIN_BRUSH_SCALE, MIN_NIB_SIZE, MIN_SCATTER_SIZE, MIN_SCATTER_SPACING, Nib, PatternFit,
+    ScatterSide, Span, Taper, Variation,
 };
 pub use brushed::art_parts;
 pub use chain::{Chain, Walk, chains, ends as chain_ends, walk};

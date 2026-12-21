@@ -24,6 +24,7 @@ fn brush() -> Brush {
         name: "Art".into(),
         uid: 0,
         kind: BrushKind::Art {
+            taper: Default::default(),
             art: Artwork {
                 length: 10.0,
                 shapes: vec![
@@ -141,6 +142,8 @@ fn a_pattern_repeats_its_tile_in_every_format() {
         id,
         brush: Brush {
             kind: BrushKind::Pattern {
+                mirror: false,
+                offset: 0.0,
                 side: art,
                 outer: None,
                 inner: None,
@@ -178,6 +181,7 @@ fn a_scatter_repeats_its_artwork_in_every_format() {
         id,
         brush: Brush {
             kind: BrushKind::Scatter {
+                side: Default::default(),
                 art,
                 size: Span::fixed(0.5),
                 spacing: Span::fixed(10.0),
@@ -271,6 +275,7 @@ fn jittered_copies_keep_their_colours() {
         id: brush_id,
         brush: Brush {
             kind: BrushKind::Scatter {
+                side: Default::default(),
                 art,
                 size: Span::fixed(0.5),
                 spacing: Span::fixed(10.0),
