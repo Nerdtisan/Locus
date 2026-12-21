@@ -609,7 +609,7 @@ fn fields(ui: &mut egui::Ui, p: &mut MachineProfile, exporters: &locus_export::R
             ui.end_row();
             ui.label("Format");
             let installed = exporters.get(&p.format).map(|e| e.name().to_owned());
-            egui::ComboBox::from_id_salt("profile-format")
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-format"), ui)
                 .selected_text(installed.unwrap_or_else(|| format!("{} (not installed)", p.format)))
                 .show_ui(ui, |ui| {
                     for e in exporters.iter() {
@@ -618,7 +618,7 @@ fn fields(ui: &mut egui::Ui, p: &mut MachineProfile, exporters: &locus_export::R
                 });
             ui.end_row();
             ui.label("Machine");
-            egui::ComboBox::from_id_salt("profile-machine")
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-machine"), ui)
                 .selected_text(p.machine.name())
                 .show_ui(ui, |ui| {
                     for m in MachineKind::ALL {

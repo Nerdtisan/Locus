@@ -28,7 +28,11 @@ pub struct Tokens {
     pub panel: Color32,
     /// App bar, pane headers, status bar, hover.
     pub panel_2: Color32,
+    /// Faint dividers and frames: decoration, no contrast needed.
     pub line: Color32,
+    /// The edge of a control (field, button, check box, swatch, switch):
+    /// 3:1 against what it sits on (WCAG 1.4.11, #642).
+    pub border: Color32,
     pub ink: Color32,
     pub muted: Color32,
     pub accent: Color32,
@@ -37,6 +41,8 @@ pub struct Tokens {
     pub accent_soft: Color32,
     /// Text fields.
     pub canvas: Color32,
+    /// Width of control edges and the focus ring: 1 px, 2 px in high contrast.
+    pub stroke: f32,
 }
 
 /// Canvas handles (#470, M6 design §12): Bézier anchors and control
@@ -58,12 +64,14 @@ pub const LIGHT: Tokens = Tokens {
     panel: rgb(0xf6f7f9),
     panel_2: rgb(0xeceff3),
     line: rgb(0xc9cfd8),
+    border: rgb(0x768091),
     ink: rgb(0x1b2130),
-    muted: rgb(0x5f6878),
-    accent: rgb(0x1f6fd1),
+    muted: rgb(0x5a6372),
+    accent: rgb(0x1c64bc),
     accent_ink: rgb(0xffffff),
     accent_soft: rgb(0xd8e6fa),
     canvas: rgb(0xfbfcfd),
+    stroke: 1.0,
 };
 
 pub const DARK: Tokens = Tokens {
@@ -71,17 +79,67 @@ pub const DARK: Tokens = Tokens {
     panel: rgb(0x2a2f38),
     panel_2: rgb(0x323844),
     line: rgb(0x3e4552),
+    border: rgb(0x858c99),
     ink: rgb(0xe3e7ee),
     muted: rgb(0x9aa3b3),
-    accent: rgb(0x4c93ec),
+    accent: rgb(0x70a9f0),
     accent_ink: rgb(0x0d1420),
     accent_soft: rgb(0x233a5a),
     canvas: rgb(0x1c2027),
+    stroke: 1.0,
 };
+
+/// High contrast (#642 stage 4): text 7:1 (WCAG 1.4.6), control edges and the
+/// focus ring 4.5:1 and 2 px wide, on every surface. Light and dark variants
+/// so the system's light/dark choice still applies.
+pub const HC_LIGHT: Tokens = Tokens {
+    chrome: rgb(0xffffff),
+    panel: rgb(0xffffff),
+    panel_2: rgb(0xf0f0f0),
+    line: rgb(0x595959),
+    border: rgb(0x202020),
+    ink: rgb(0x000000),
+    muted: rgb(0x333333),
+    accent: rgb(0x0030a0),
+    accent_ink: rgb(0xffffff),
+    accent_soft: rgb(0xd6e2ff),
+    canvas: rgb(0xffffff),
+    stroke: 2.0,
+};
+
+pub const HC_DARK: Tokens = Tokens {
+    chrome: rgb(0x000000),
+    panel: rgb(0x000000),
+    panel_2: rgb(0x1a1a1a),
+    line: rgb(0xbfbfbf),
+    border: rgb(0xe0e0e0),
+    ink: rgb(0xffffff),
+    muted: rgb(0xd0d0d0),
+    accent: rgb(0x8cc0ff),
+    accent_ink: rgb(0x000000),
+    accent_soft: rgb(0x001c4d),
+    canvas: rgb(0x000000),
+    stroke: 2.0,
+};
+
+/// Is high contrast on for this window? Kept in the egui context, so tests
+/// and windows stay independent.
+fn contrast_id() -> egui::Id {
+    egui::Id::unique("locus_high_contrast")
+}
 
 /// The tokens of the theme `ui` is drawn in.
 pub fn tokens(ui: &egui::Ui) -> Tokens {
-    if ui.visuals().dark_mode { DARK } else { LIGHT }
+    let high = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(contrast_id()))
+        .unwrap_or(false);
+    match (high, ui.visuals().dark_mode) {
+        (false, false) => LIGHT,
+        (false, true) => DARK,
+        (true, false) => HC_LIGHT,
+        (true, true) => HC_DARK,
+    }
 }
 
 /// egui visuals from a token set.
@@ -99,8 +157,9 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     v.extreme_bg_color = t.canvas;
     v.code.bg_color = t.panel_2;
     v.hyperlink_color = t.accent;
+    v.weak_text_color = Some(t.muted);
     v.selection.bg_fill = t.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, t.accent);
+    v.selection.stroke = Stroke::new(t.stroke, t.accent);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(6);
     let w = &mut v.widgets;
@@ -114,19 +173,19 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     // active take the soft accent.
     w.inactive.bg_fill = t.canvas;
     w.inactive.weak_bg_fill = t.canvas;
-    w.inactive.bg_stroke = Stroke::new(1.0, t.line);
+    w.inactive.bg_stroke = Stroke::new(t.stroke, t.border);
     w.inactive.fg_stroke = Stroke::new(1.0, t.ink);
     w.hovered.bg_fill = t.canvas;
     w.hovered.weak_bg_fill = t.accent_soft;
-    w.hovered.bg_stroke = Stroke::new(1.0, t.line);
+    w.hovered.bg_stroke = Stroke::new(t.stroke, t.border);
     w.hovered.fg_stroke = Stroke::new(1.5, t.ink);
     w.active.bg_fill = t.accent_soft;
     w.active.weak_bg_fill = t.accent_soft;
-    w.active.bg_stroke = Stroke::new(1.0, t.accent);
+    w.active.bg_stroke = Stroke::new(t.stroke, t.accent);
     w.active.fg_stroke = Stroke::new(1.5, t.accent);
     w.open.bg_fill = t.accent_soft;
     w.open.weak_bg_fill = t.accent_soft;
-    w.open.bg_stroke = Stroke::new(1.0, t.line);
+    w.open.bg_stroke = Stroke::new(t.stroke, t.border);
     w.open.fg_stroke = Stroke::new(1.0, t.ink);
     for s in [
         &mut w.noninteractive,
@@ -171,6 +230,78 @@ pub fn install(ctx: &egui::Context) {
             s.visuals = visuals(t, dark);
             spacing(&mut s.spacing);
         });
+    }
+}
+
+/// Switch between the normal and the high-contrast token sets (#642 stage 4):
+/// refills egui's two style slots and remembers the choice for [`tokens`].
+pub fn set_high_contrast(ctx: &egui::Context, high: bool) {
+    ctx.data_mut(|d| d.insert_temp(contrast_id(), high));
+    let sets = if high {
+        [
+            (Theme::Light, &HC_LIGHT, false),
+            (Theme::Dark, &HC_DARK, true),
+        ]
+    } else {
+        [(Theme::Light, &LIGHT, false), (Theme::Dark, &DARK, true)]
+    };
+    for (theme, t, dark) in sets {
+        ctx.style_mut_of(theme, |s| s.visuals = visuals(t, dark));
+    }
+}
+
+/// Does the system ask for more contrast? The browser says so
+/// (`prefers-contrast: more`); desktop does not read the OS yet (#782).
+#[must_use]
+pub fn system_wants_contrast() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| w.match_media("(prefers-contrast: more)").ok().flatten())
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Turn the window's own motion off or on (#642 stage 4, WCAG 2.3.3): the
+/// time egui eases menus, panels, hover fades and check ticks over, and its
+/// scroll-to easing. Locus draws no motion of its own, so this is all of it.
+pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
+    let normal = egui::Style::default();
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.style_mut_of(theme, |s| {
+            if reduced {
+                s.animation_time = 0.0;
+                s.scroll_animation = egui::style::ScrollAnimation::none();
+            } else {
+                s.animation_time = normal.animation_time;
+                s.scroll_animation = normal.scroll_animation;
+            }
+        });
+    }
+}
+
+/// What the system asks for. The browser says so (`prefers-reduced-motion`);
+/// on desktop it is not read yet: Rust here forbids `unsafe`, which Windows'
+/// own query needs, so desktop follows the setting only.
+#[must_use]
+pub fn system_reduces_motion() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| {
+                w.match_media("(prefers-reduced-motion: reduce)")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
     }
 }
 
@@ -237,14 +368,14 @@ impl Widget for Checkbox<'_> {
             } else if resp.hovered() {
                 (t.canvas, t.accent)
             } else {
-                (t.canvas, t.line)
+                (t.canvas, t.border)
             };
             let p = ui.painter();
             p.rect(
                 b,
                 CHECK_RADIUS,
                 fill,
-                Stroke::new(1.0, edge),
+                Stroke::new(t.stroke, edge),
                 StrokeKind::Inside,
             );
             let ink = Stroke::new(1.6, t.accent_ink);
@@ -569,7 +700,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
         rects
     });
     let p = ui.painter();
-    let line = Stroke::new(1.0, t.line);
+    let line = Stroke::new(t.stroke, t.border);
     // One outline and its dividers a line.
     for one in group.inner.chunk_by(|a, b| (a.top() - b.top()).abs() < 1.0) {
         for r in one.iter().skip(1) {
@@ -635,9 +766,9 @@ pub fn preset_grid(
                 let fill = if hot { t.panel_2 } else { t.canvas };
                 painter.rect_filled(rect, FIELD_RADIUS, fill);
                 let stroke = if cell.selected {
-                    Stroke::new(1.5, t.accent)
+                    Stroke::new(t.stroke * 1.5, t.accent)
                 } else {
-                    Stroke::new(1.0, t.line)
+                    Stroke::new(t.stroke, t.border)
                 };
                 painter.rect_stroke(rect, FIELD_RADIUS, stroke, StrokeKind::Inside);
                 let picture = egui::Rect::from_min_max(
@@ -677,6 +808,94 @@ pub fn preset_grid(
     clicked
 }
 
+/// Space kept between a dropdown and the window's edge, frame included.
+const MENU_MARGIN: f32 = 16.0;
+
+/// How tall a dropdown may be (#767): the room on the roomier side of the
+/// button it hangs from, or the whole window for a submenu or a context
+/// menu, which egui moves to fit.
+pub fn menu_room(ctx: &egui::Context, anchor: Option<egui::Rect>) -> f32 {
+    let screen = ctx.content_rect();
+    let room = anchor.map_or(screen.height(), |a| {
+        (a.top() - screen.top()).max(screen.bottom() - a.bottom())
+    });
+    (room - MENU_MARGIN).max(48.0)
+}
+
+/// A dropdown's entries, scrolling once they are taller than `room`. Every
+/// menu and popup list goes through here (#767).
+pub fn menu_body<R>(ui: &mut Ui, room: f32, content: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        // Or egui offers only the room on the side it opened on last frame,
+        // and never turns the list upward.
+        .min_scrolled_height(room)
+        .show(ui, |ui| {
+            let r = content(ui);
+            follow_focus(ui);
+            r
+        })
+        .inner
+}
+
+/// Scroll an entry that has just taken the keyboard focus into sight.
+fn follow_focus(ui: &Ui) {
+    let focused = ui.memory(|m| m.focused());
+    let key = ui.scope_id().with("menu-focus");
+    if ui.data(|d| d.get_temp::<Option<egui::Id>>(key)) == Some(focused) {
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    if let Some(r) = focused.and_then(|id| ui.ctx().read_response(id))
+        && r.layer_id == ui.layer_id()
+    {
+        ui.scroll_to_rect(r.rect.expand(2.0), None);
+    }
+}
+
+/// `ui.menu_button`, with entries that scroll in a small window.
+pub fn menu_button<'a, R>(
+    ui: &mut Ui,
+    atoms: impl egui::IntoAtoms<'a>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let anchor = (!egui::containers::menu::is_in_menu(ui)).then(|| {
+        let top = ui.cursor().top();
+        egui::Rect::from_x_y_ranges(
+            ui.cursor().x_range(),
+            top..=top + ui.spacing().interact_size.y,
+        )
+    });
+    let room = menu_room(ui.ctx(), anchor);
+    #[allow(clippy::disallowed_methods)] // wrapped here, once
+    ui.menu_button(atoms, |ui| menu_body(ui, room, content))
+}
+
+/// `response.context_menu`, with entries that scroll in a small window.
+pub fn context_menu(resp: &Response, content: impl FnOnce(&mut Ui)) {
+    let room = menu_room(&resp.ctx, None);
+    #[allow(clippy::disallowed_methods)] // wrapped here, once
+    resp.context_menu(|ui| menu_body(ui, room, content));
+}
+
+/// A combo box whose list fits the window (#767). egui's own list scrolls,
+/// but at a fixed height.
+pub trait FitsWindow {
+    fn fits(self, ui: &Ui) -> Self;
+}
+
+impl FitsWindow for egui::ComboBox<'_> {
+    fn fits(self, ui: &Ui) -> Self {
+        let top = ui.cursor().top();
+        let anchor = egui::Rect::from_x_y_ranges(
+            ui.cursor().x_range(),
+            top..=top + ui.spacing().interact_size.y,
+        );
+        let room = menu_room(ui.ctx(), Some(anchor));
+        self.height(room.min(ui.spacing().combo_height))
+    }
+}
+
 /// Give a control the name a screen reader or voice control uses for it
 /// (#642). Call it after `on_hover_text`, which otherwise names the control
 /// by its whole tooltip.
@@ -708,8 +927,8 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
             radius - 1,
             Color32::from_rgb(srgb[0], srgb[1], srgb[2]),
         );
-        let edge = if resp.hovered() { t.accent } else { t.line };
-        p.rect_stroke(r, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let edge = if resp.hovered() { t.accent } else { t.border };
+        p.rect_stroke(r, radius, Stroke::new(t.stroke, edge), StrokeKind::Inside);
     }
     resp
 }
@@ -730,7 +949,7 @@ mod tests {
     /// The token values are the mockup's.
     #[test]
     fn tokens_are_the_mockups() {
-        assert_eq!(LIGHT.accent, Color32::from_rgb(0x1f, 0x6f, 0xd1));
+        assert_eq!(LIGHT.accent, Color32::from_rgb(0x1c, 0x64, 0xbc));
         assert_eq!(DARK.panel, Color32::from_rgb(0x2a, 0x2f, 0x38));
         let v = visuals(&DARK, true);
         assert!(v.dark_mode);
@@ -750,7 +969,7 @@ mod tests {
             let s = ctx.style_of(theme);
             let w = &s.visuals.widgets.inactive;
             assert_eq!(w.weak_bg_fill, t.canvas);
-            assert_eq!(w.bg_stroke, Stroke::new(1.0, t.line));
+            assert_eq!(w.bg_stroke, Stroke::new(1.0, t.border));
             assert_eq!(w.corner_radius, CornerRadius::same(4));
             assert_eq!(s.visuals.text_edit_bg_color(), t.canvas);
             assert_eq!(s.visuals.selection.stroke.color, t.accent);
@@ -814,6 +1033,226 @@ mod tests {
             })
             .cleared();
         assert_eq!(got, None, "nothing clicked");
+    }
+
+    /// #642 stage 4: reduced motion zeroes egui's easing in both themes and
+    /// turning it off restores it; the setting maps the system's ask.
+    #[test]
+    fn reduced_motion_stops_the_easing_and_can_be_undone() {
+        use crate::settings::ReduceMotion;
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let normal = egui::Style::default().animation_time;
+        assert!(normal > 0.0);
+        set_reduced_motion(&ctx, true);
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(ctx.style_of(theme).animation_time, 0.0);
+        }
+        set_reduced_motion(&ctx, false);
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(ctx.style_of(theme).animation_time, normal);
+        }
+        assert!(ReduceMotion::On.reduced(false));
+        assert!(!ReduceMotion::Off.reduced(true));
+        assert!(ReduceMotion::System.reduced(true));
+        assert!(!ReduceMotion::System.reduced(false));
+        // Each target offers only choices that do something (#782).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(ReduceMotion::CHOICES, [ReduceMotion::Off, ReduceMotion::On]);
+            assert_eq!(ReduceMotion::default(), ReduceMotion::Off);
+            assert_eq!(ReduceMotion::System.offered(), ReduceMotion::Off);
+        }
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(
+            ReduceMotion::CHOICES,
+            [ReduceMotion::System, ReduceMotion::Off, ReduceMotion::On]
+        );
+    }
+
+    /// WCAG 2.x contrast ratio of two sRGB colours.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// #642 stage 4, WCAG 2.2 AA in both themes: text 4.5:1 (1.4.3) on every
+    /// surface it is drawn on, and the parts of a control that identify it,
+    /// 3:1 (1.4.11). `line` is decoration and exempt.
+    #[test]
+    fn tokens_meet_wcag_in_every_palette() {
+        let mut failed = Vec::new();
+        let mut check = |theme: &str, what: &str, fg: Color32, bg: Color32, need: f64| {
+            let got = contrast(fg, bg);
+            if got < need {
+                failed.push(format!("{theme}: {what} is {got:.2}:1, needs {need}:1"));
+            }
+        };
+        for (name, t, text, ui) in [
+            ("light", LIGHT, 4.5, 3.0),
+            ("dark", DARK, 4.5, 3.0),
+            ("high-contrast light", HC_LIGHT, 7.0, 4.5),
+            ("high-contrast dark", HC_DARK, 7.0, 4.5),
+        ] {
+            // Text on every surface.
+            for (surface, bg) in [
+                ("chrome", t.chrome),
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+                ("accent_soft", t.accent_soft),
+            ] {
+                check(name, &format!("ink on {surface}"), t.ink, bg, text);
+                check(name, &format!("muted on {surface}"), t.muted, bg, text);
+            }
+            // Accent text (links, active controls) on what it sits on.
+            for (surface, bg) in [
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+                ("accent_soft", t.accent_soft),
+            ] {
+                check(
+                    name,
+                    &format!("accent text on {surface}"),
+                    t.accent,
+                    bg,
+                    text,
+                );
+            }
+            check(name, "accent_ink on accent", t.accent_ink, t.accent, text);
+            // Control edges and the accent ring against their surroundings.
+            for (surface, bg) in [
+                ("chrome", t.chrome),
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+            ] {
+                check(name, &format!("border on {surface}"), t.border, bg, ui);
+                check(name, &format!("accent ring on {surface}"), t.accent, bg, ui);
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The styles egui draws from the tokens keep the ratios: its derived
+    /// weak and disabled text, and the stroke of every interactive state.
+    #[test]
+    fn the_installed_styles_meet_wcag_aa() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for high in [false, true] {
+            set_high_contrast(&ctx, high);
+            let (text, ui) = if high { (7.0, 4.5) } else { (4.5, 3.0) };
+            let sets = if high {
+                [(Theme::Light, HC_LIGHT), (Theme::Dark, HC_DARK)]
+            } else {
+                [(Theme::Light, LIGHT), (Theme::Dark, DARK)]
+            };
+            for (theme, t) in sets {
+                let v = ctx.style_of(theme).visuals.clone();
+                for (what, fg, bg) in [
+                    ("weak text on panel", v.weak_text_color(), t.panel),
+                    ("weak text on canvas", v.weak_text_color(), t.canvas),
+                    ("hyperlink on panel", v.hyperlink_color, t.panel),
+                    (
+                        "inactive text on its field",
+                        v.widgets.inactive.fg_stroke.color,
+                        t.canvas,
+                    ),
+                    (
+                        "hovered text on its button",
+                        v.widgets.hovered.fg_stroke.color,
+                        t.accent_soft,
+                    ),
+                    (
+                        "active text on its button",
+                        v.widgets.active.fg_stroke.color,
+                        t.accent_soft,
+                    ),
+                    (
+                        "open text on its button",
+                        v.widgets.open.fg_stroke.color,
+                        t.accent_soft,
+                    ),
+                ] {
+                    assert!(
+                        contrast(fg, bg) >= text,
+                        "{theme:?}: {what} {:.2}",
+                        contrast(fg, bg)
+                    );
+                }
+                for (what, edge, bg) in [
+                    ("inactive edge", v.widgets.inactive.bg_stroke.color, t.panel),
+                    ("hovered edge", v.widgets.hovered.bg_stroke.color, t.panel),
+                    ("selection ring", v.selection.stroke.color, t.panel),
+                ] {
+                    assert!(
+                        contrast(edge, bg) >= ui,
+                        "{theme:?}: {what} {:.2}",
+                        contrast(edge, bg)
+                    );
+                }
+            }
+        }
+    }
+
+    /// #642 stage 4: the contrast switch swaps the tokens `tokens()` reads and
+    /// the styles egui draws, and back; each target offers only choices that
+    /// do something (#782).
+    #[test]
+    fn high_contrast_switches_tokens_and_styles_and_choices_fit_the_target() {
+        use crate::settings::Contrast;
+        let ctx = egui::Context::default();
+        install(&ctx);
+        set_high_contrast(&ctx, true);
+        assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill, HC_DARK.panel);
+        assert_eq!(
+            ctx.style_of(Theme::Light).visuals.panel_fill,
+            HC_LIGHT.panel
+        );
+        assert_eq!(
+            ctx.style_of(Theme::Light)
+                .visuals
+                .widgets
+                .inactive
+                .bg_stroke
+                .width,
+            2.0
+        );
+        let mut seen = None;
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| seen = Some(tokens(ui)))
+            .cleared();
+        assert!(seen == Some(HC_LIGHT) || seen == Some(HC_DARK), "{seen:?}");
+        set_high_contrast(&ctx, false);
+        assert_eq!(ctx.style_of(Theme::Dark).visuals.panel_fill, DARK.panel);
+        assert!(Contrast::High.high(false));
+        assert!(!Contrast::Normal.high(true));
+        assert!(Contrast::System.high(true));
+        assert!(!Contrast::System.high(false));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(Contrast::CHOICES, [Contrast::Normal, Contrast::High]);
+            assert_eq!(Contrast::default(), Contrast::Normal);
+            assert_eq!(Contrast::System.offered(), Contrast::Normal);
+        }
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(
+            Contrast::CHOICES,
+            [Contrast::System, Contrast::Normal, Contrast::High]
+        );
     }
 
     /// Installed for both themes, so View ▸ Theme switches the palette.

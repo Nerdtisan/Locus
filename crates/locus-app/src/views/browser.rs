@@ -155,7 +155,7 @@ fn parameter_rows(ui: &mut Ui, state: &mut AppState) {
             .selectable_label(false, text)
             .on_hover_text(format!("= {}\nDouble-click to edit", trimmed(p.value)));
         edit |= r.double_clicked();
-        r.context_menu(|ui| {
+        crate::theme::context_menu(&r, |ui| {
             if ui.button("Edit parameters…").clicked() {
                 edit = true;
                 ui.close();

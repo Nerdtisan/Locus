@@ -36,6 +36,113 @@ impl Units {
     }
 }
 
+/// Whether the window's own motion (menus opening, panels easing, hover
+/// fades, scroll easing) is turned off (#642 stage 4, WCAG 2.3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReduceMotion {
+    /// What the system asks for. Only read, and only offered, in the browser
+    /// (`prefers-reduced-motion`); desktop does not read the OS (#782).
+    System,
+    On,
+    Off,
+}
+
+impl Default for ReduceMotion {
+    fn default() -> Self {
+        Self::CHOICES[0]
+    }
+}
+
+impl ReduceMotion {
+    /// The choices this target offers: no "System" where it would do nothing.
+    #[cfg(target_arch = "wasm32")]
+    pub const CHOICES: &'static [ReduceMotion] =
+        &[ReduceMotion::System, ReduceMotion::Off, ReduceMotion::On];
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const CHOICES: &'static [ReduceMotion] = &[ReduceMotion::Off, ReduceMotion::On];
+
+    /// A saved choice this target does not offer (System, from a file made
+    /// on the web) shows and acts as Off.
+    #[must_use]
+    pub fn offered(self) -> Self {
+        if Self::CHOICES.contains(&self) {
+            self
+        } else {
+            ReduceMotion::Off
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReduceMotion::System => "System",
+            ReduceMotion::On => "On",
+            ReduceMotion::Off => "Off",
+        }
+    }
+
+    /// Is motion reduced, given what the system asks for?
+    #[must_use]
+    pub fn reduced(self, system: bool) -> bool {
+        match self {
+            ReduceMotion::System => system,
+            ReduceMotion::On => true,
+            ReduceMotion::Off => false,
+        }
+    }
+}
+
+/// Normal or high-contrast colours (#642 stage 4, WCAG 1.4.6 and 1.4.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Contrast {
+    /// What the system asks for. Only read, and only offered, in the browser
+    /// (`prefers-contrast: more`); desktop does not read the OS (#782).
+    System,
+    Normal,
+    High,
+}
+
+impl Default for Contrast {
+    fn default() -> Self {
+        Self::CHOICES[0]
+    }
+}
+
+impl Contrast {
+    /// The choices this target offers: no "System" where it would do nothing.
+    #[cfg(target_arch = "wasm32")]
+    pub const CHOICES: &'static [Contrast] = &[Contrast::System, Contrast::Normal, Contrast::High];
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const CHOICES: &'static [Contrast] = &[Contrast::Normal, Contrast::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Contrast::System => "System",
+            Contrast::Normal => "Normal",
+            Contrast::High => "High",
+        }
+    }
+
+    /// A saved choice this target does not offer shows and acts as Normal.
+    #[must_use]
+    pub fn offered(self) -> Self {
+        if Self::CHOICES.contains(&self) {
+            self
+        } else {
+            Contrast::Normal
+        }
+    }
+
+    /// Is high contrast on, given what the system asks for?
+    #[must_use]
+    pub fn high(self, system: bool) -> bool {
+        match self {
+            Contrast::System => system,
+            Contrast::Normal => false,
+            Contrast::High => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
@@ -69,6 +176,10 @@ impl Theme {
 pub struct Settings {
     pub units: Units,
     pub theme: Theme,
+    /// Turn the window's own motion off (#642 stage 4).
+    pub reduce_motion: ReduceMotion,
+    /// Normal or high-contrast colours (#642 stage 4).
+    pub contrast: Contrast,
     /// Infer coincident / horizontal / vertical constraints while drawing (§5).
     pub auto_constrain: bool,
     /// User machine profiles (SPEC §7, #236, #286); presets are compiled
@@ -105,6 +216,9 @@ pub struct Settings {
     pub blend_renderer: BlendRenderer,
     /// Drawing preferences (Preferences ▸ Drawing, #662).
     pub drawing: Drawing,
+    /// What SVG, PDF and PNG export writes gradients as (#649), asked in the
+    /// export dialog and kept between runs.
+    pub export_gradients: locus_export::GradientsAs,
     /// The Brush section's Edit switch (#625): a changed setting goes to
     /// every line with the brush, not only the selected one.
     pub brush_edit_all: bool,
@@ -430,6 +544,8 @@ impl Default for Settings {
         Self {
             units: Units::default(),
             theme: Theme::default(),
+            reduce_motion: ReduceMotion::default(),
+            contrast: Contrast::default(),
             auto_constrain: true,
             profiles: Vec::new(),
             stored_pins: Vec::new(),
@@ -439,6 +555,7 @@ impl Default for Settings {
             gradient_presets: Vec::new(),
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
+            export_gradients: locus_export::GradientsAs::default(),
             brush_edit_all: false,
             library_moved: Vec::new(),
             library_folder: None,
@@ -539,6 +656,8 @@ mod tests {
             stored_pins: Vec::new(),
             units: Units::Inch,
             theme: Theme::Dark,
+            reduce_motion: ReduceMotion::On,
+            contrast: Contrast::High,
             auto_constrain: false,
             // A user profile: a preset's id would be dropped on load.
             profiles: locus_export::profile::presets()
@@ -566,6 +685,7 @@ mod tests {
                 close_near_start: true,
                 close_pt: 20.0,
             },
+            export_gradients: locus_export::GradientsAs::Both,
             brush_edit_all: true,
             library_moved: vec!["gradients".into()],
             library_folder: Some("/cloud/locus".into()),

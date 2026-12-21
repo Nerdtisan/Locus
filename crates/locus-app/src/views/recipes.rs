@@ -334,7 +334,7 @@ pub(crate) fn rotation_box(ui: &mut Ui, value: &mut Rotation) {
         Rotation::FromStart => "Turn from start",
         Rotation::Upright => "Upright",
     };
-    egui::ComboBox::from_id_salt("path-pattern-rotation")
+    crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("path-pattern-rotation"), ui)
         .selected_text(label(*value))
         .show_ui(ui, |ui| {
             for r in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {

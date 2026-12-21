@@ -187,6 +187,82 @@ proptest! {
     }
 }
 
+/// #688: a nib that follows pressure on any path, however the pressure
+/// jumps: the outline is closed and finite, holds the smallest nib at the
+/// path's end, lies in its bounds, and the canvas mesh is finite.
+mod pressure {
+    use super::*;
+    use locus_stroke::{Pressure, PressurePoint};
+
+    proptest! {
+        #![proptest_config(match std::env::var_os("PROPTEST_CASES") {
+            Some(_) => ProptestConfig::default(),
+            None => ProptestConfig::with_cases(60),
+        })]
+        #[test]
+        fn a_pressure_nib_is_total_and_bounded(
+            parts in prop::collection::vec(seg_strategy(), 1..5),
+            closed in any::<bool>(),
+            angle in -3.2f64..3.2,
+            roundness in prop_oneof![Just(0.0), Just(1.0), 0.0f64..=1.0],
+            size in 0.2f64..6.0,
+            amount in 0.0f64..=1.0,
+            levels in prop::collection::vec((0.0f64..=1.0, 0.0f64..=1.0), 0..6),
+        ) {
+            let chain = build(&parts, closed);
+            let mut ts: Vec<f64> = levels.iter().map(|l| l.0).collect();
+            ts.sort_by(f64::total_cmp);
+            let mut points = vec![PressurePoint::new(0.0, levels.first().map_or(0.5, |l| l.1))];
+            points.extend(ts.iter().zip(&levels).map(|(t, l)| PressurePoint::new(*t, l.1)));
+            points.push(PressurePoint::new(1.0, levels.last().map_or(0.5, |l| l.1)));
+            let mut style = nib_style(angle, roundness, size);
+            if let Some(u) = style.brush.as_mut() {
+                u.resolved = Some(std::sync::Arc::new(Brush {
+                    name: String::new(),
+                    uid: 0,
+                    kind: BrushKind::Calligraphic {
+                        angle,
+                        roundness,
+                        size,
+                        variation: Variation::Pressure { amount },
+                    },
+                }));
+            }
+            style.pressure = Some(Pressure { points });
+            let out = expand(&chain, 1.0, &style, &Limits::default()).unwrap();
+            let a = out.area();
+            prop_assert!(a.is_finite() && a >= -1e-6);
+            for l in &out.loops {
+                let k = l.edges.len();
+                for i in 0..k {
+                    let (e, f) = (&l.edges[i].seg, &l.edges[(i + 1) % k].seg);
+                    prop_assert!(e.end().distance(f.start()) <= 1e-5);
+                }
+            }
+            if let Some(bb) = bounds(&chain, 1.0, &style) {
+                prop_assert!(a <= bb.width() * bb.height() + 1e-6);
+                for e in out.edges() {
+                    for t in [0.0, 0.5, 1.0] {
+                        let q = e.seg.at(t);
+                        prop_assert!(bb.contains(q, 1e-6), "{q:?} outside {bb:?}");
+                    }
+                }
+            }
+            // Never smaller than the smallest nib resting at one end.
+            if let Some(n) = style.nib() && !chain.closed {
+                let kmin = (1.0 - amount).max(0.05);
+                prop_assert!(
+                    a >= core::f64::consts::PI * n.a * n.b * kmin * kmin * 0.99 - 1e-3,
+                    "{a} {n:?}"
+                );
+            }
+            let mut tris = Vec::new();
+            mesh(&chain, 1.0, &style, 0.01, &Limits::default(), &mut tris).unwrap();
+            prop_assert!(tris.iter().flatten().all(|p| p.is_finite()));
+        }
+    }
+}
+
 fn nib_style(angle: f64, roundness: f64, size: f64) -> LineStyle {
     let mut u = BrushUse::new(1);
     u.resolved = Some(std::sync::Arc::new(Brush {
