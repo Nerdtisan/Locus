@@ -36,18 +36,21 @@ impl AppState {
                     if let Some(d) = c.dimension() {
                         if c.has_stroke_edge(doc) {
                             let mut edge = d.edge;
-                            egui::ComboBox::from_id_salt(("dim-edge", id))
-                                .selected_text(edge.name())
-                                .width(96.0)
-                                .show_ui(ui, |ui| {
-                                    for e in Edge::ALL {
-                                        ui.selectable_value(&mut edge, e, e.name());
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "Measure to the centreline or to the edge of the pen line / cut",
-                                );
+                            crate::theme::FitsWindow::fits(
+                                egui::ComboBox::from_id_salt(("dim-edge", id)),
+                                ui,
+                            )
+                            .selected_text(edge.name())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for e in Edge::ALL {
+                                    ui.selectable_value(&mut edge, e, e.name());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Measure to the centreline or to the edge of the pen line / cut",
+                            );
                             if edge != d.edge {
                                 action = Some(Command::SetDimensionEdge { id, edge });
                             }

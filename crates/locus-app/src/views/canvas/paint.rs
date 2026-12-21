@@ -112,6 +112,20 @@ pub(crate) fn stroke_command(
     }
 }
 
+/// Adds a frame's sample, unless the hand and the pen's pressure are where
+/// they were: holding still must not grow the stroke (and the preview line
+/// drawn every frame) by a sample per frame. The fit merges repeats anyway,
+/// so the stroke is the same (#688, owner b11 "laggy").
+fn add_sample(s: &mut PaintStroke, new: Sample) {
+    if s.samples
+        .last()
+        .is_some_and(|l| l.pos == new.pos && l.pressure == new.pressure)
+    {
+        return;
+    }
+    s.samples.push(new);
+}
+
 impl AppState {
     /// Drags with the Paint brush: press starts a stroke, each frame adds
     /// a sample, release commits it.
@@ -131,6 +145,9 @@ impl AppState {
             });
             (i.time, force)
         });
+        if force.is_some() {
+            crate::touch::note_pen_pressure(ui.ctx());
+        }
         let world = |p: egui::Pos2| self.view.camera.to_world(p, rect);
         if resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
@@ -151,11 +168,14 @@ impl AppState {
             if let Some(s) = self.tools.paint_stroke.as_mut()
                 && s.samples.len() < locus_stroke::MAX_SAMPLES * 4
             {
-                s.samples.push(Sample {
-                    pos,
-                    time,
-                    pressure: force,
-                });
+                add_sample(
+                    s,
+                    Sample {
+                        pos,
+                        time,
+                        pressure: force,
+                    },
+                );
             }
         }
         if resp.drag_stopped_by(PointerButton::Primary)
@@ -503,5 +523,135 @@ mod tests {
             Tool::Paint,
             "the tool stays on for the next stroke"
         );
+    }
+    /// The pen-pressure hint stays until a pen has reported pressure.
+    #[test]
+    fn the_pen_hint_goes_once_pressure_is_seen() {
+        let ctx = egui::Context::default();
+        assert!(!crate::touch::pen_pressure_seen(&ctx));
+        crate::touch::note_pen_pressure(&ctx);
+        assert!(crate::touch::pen_pressure_seen(&ctx));
+    }
+
+    /// Holding the pen still adds no samples; moving or pressing harder does.
+    #[test]
+    fn a_still_hand_adds_no_samples() {
+        let mut s = PaintStroke::default();
+        let at = |x: f64, p: Option<f64>| Sample {
+            pos: Vec2::new(x, 0.0),
+            time: 0.0,
+            pressure: p,
+        };
+        add_sample(&mut s, at(0.0, Some(0.4)));
+        add_sample(&mut s, at(0.0, Some(0.4)));
+        add_sample(&mut s, at(0.0, Some(0.4)));
+        assert_eq!(s.samples.len(), 1);
+        add_sample(&mut s, at(0.0, Some(0.6)));
+        add_sample(&mut s, at(1.0, Some(0.6)));
+        assert_eq!(s.samples.len(), 3);
+    }
+
+    /// Timing, not a check (#688, owner b11 "laggy"): commit a long pen
+    /// stroke, put a pressure nib on it, and build the canvas triangles.
+    /// `cargo test --release -p locus-app -- --ignored paint_timing --nocapture`
+    #[test]
+    #[ignore = "timing log"]
+    fn paint_timing() {
+        use std::collections::BTreeSet;
+        use std::time::Instant;
+        for n in [300_usize, 1200, 4000] {
+            let mut c = AppState::default();
+            c.set_tool(Tool::Paint);
+            let samples: Vec<Sample> = (0..n)
+                .map(|i| {
+                    let x = i as f64 * 0.15;
+                    Sample {
+                        pos: Vec2::new(x, 12.0 * (x / 9.0).sin()),
+                        time: i as f64 * 0.008,
+                        pressure: Some(0.5 + 0.4 * (i as f64 / 40.0).sin()),
+                    }
+                })
+                .collect();
+            let s = PaintStroke {
+                samples,
+                mm_per_px: 0.1,
+            };
+            let t0 = Instant::now();
+            c.paint_commit(&s, 0.01);
+            let commit = t0.elapsed();
+            let ids: Vec<EntityId> = c
+                .document()
+                .entities()
+                .iter()
+                .filter(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+                .map(|(i, _)| i)
+                .collect();
+            let nib = crate::views::brush_ui::new_nib(c.document(), 0.8);
+            let t1 = Instant::now();
+            c.add_brush(nib, &ids);
+            let brush = t1.elapsed();
+            let doc = c.document();
+            let scene = crate::scene::Scene::build(doc, &BTreeSet::new(), &BTreeSet::new());
+            let mut m = crate::views::canvas::strokes::StrokeMesh::default();
+            let t2 = Instant::now();
+            m.refresh(1, doc, &scene);
+            let tris: usize = m.parts(false, f64::INFINITY).map(|(t, _)| t.len()).sum();
+            let mesh = t2.elapsed();
+            let t3 = Instant::now();
+            m.refresh(2, doc, &scene);
+            let _ = m.parts(false, f64::INFINITY).count();
+            let again = t3.elapsed();
+            std::println!(
+                "samples {n}: curves {}, commit {:?}, add brush {:?}, mesh {:?} ({tris} tris), unchanged refresh {:?}",
+                ids.len(),
+                commit,
+                brush,
+                mesh,
+                again
+            );
+        }
+    }
+    /// Timing, not a check: egui's cost of the live preview polyline
+    /// (`draw_paint_preview`) at `n` samples, every frame of a drag.
+    #[test]
+    #[ignore = "timing log"]
+    fn preview_line_timing() {
+        use std::time::Instant;
+        for (n, w) in [
+            (300_usize, 3.0_f32),
+            (1200, 3.0),
+            (4000, 3.0),
+            (4000, 40.0),
+            (16000, 40.0),
+        ] {
+            let pts: Vec<egui::Pos2> = (0..n)
+                .map(|i| egui::pos2(i as f32 * 0.2, 80.0 + 40.0 * (i as f32 / 30.0).sin()))
+                .collect();
+            let ctx = egui::Context::default();
+            let t0 = Instant::now();
+            let mut tris = 0;
+            for _ in 0..20 {
+                let out = ctx
+                    .run_ui(egui::RawInput::default(), |ui| {
+                        ui.painter().add(egui::Shape::line(
+                            pts.clone(),
+                            egui::Stroke::new(w, egui::Color32::RED),
+                        ));
+                    })
+                    .cleared();
+                let jobs = ctx.tessellate(out.shapes, 1.0);
+                tris = jobs
+                    .iter()
+                    .map(|j| match &j.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.indices.len() / 3,
+                        _ => 0,
+                    })
+                    .sum::<usize>();
+            }
+            std::println!(
+                "preview {n} pts, width {w}: {:?} per frame, {tris} tris",
+                t0.elapsed() / 20
+            );
+        }
     }
 }
