@@ -657,165 +657,176 @@ pub(crate) fn presets_row(
         egui::containers::menu::MenuConfig::new()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
     );
+    let top = ui.cursor().top();
+    let anchor = egui::Rect::from_x_y_ranges(
+        ui.cursor().x_range(),
+        top..=top + ui.spacing().interact_size.y,
+    );
+    let room = crate::theme::menu_room(ui.ctx(), Some(anchor));
     menu.ui(ui, |ui| {
-        ui.set_min_width(240.0);
-        let outline = ui.visuals().widgets.noninteractive.bg_stroke;
-        let built = built_in();
-        let cells: Vec<crate::theme::PresetCell<'_>> = built
-            .iter()
-            .map(|(name, g)| crate::theme::PresetCell {
-                name,
-                tip: preset_tip(g, false),
-                selected: false,
-            })
-            .collect();
-        let paint =
-            |p: &egui::Painter, r: egui::Rect, i: usize| paint_strip(p, r, &built[i].1, outline);
-        if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
-            pick = Some((built[i].1.clone(), false));
-            ui.close();
-        }
-        let saved = &settings.library.gradients;
-        if !saved.is_empty() {
-            ui.separator();
-            ui.weak("Yours (right-click for more)");
-            let cells: Vec<crate::theme::PresetCell<'_>> = saved
+        crate::theme::menu_body(ui, room, |ui| {
+            ui.set_min_width(240.0);
+            let outline = ui.visuals().widgets.noninteractive.bg_stroke;
+            let built = built_in();
+            let cells: Vec<crate::theme::PresetCell<'_>> = built
                 .iter()
-                .map(|p| crate::theme::PresetCell {
-                    name: &p.name,
-                    tip: preset_tip(&p.gradient, p.with_type),
+                .map(|(name, g)| crate::theme::PresetCell {
+                    name,
+                    tip: preset_tip(g, false),
                     selected: false,
                 })
                 .collect();
-            let paint = |pt: &egui::Painter, r: egui::Rect, i: usize| {
-                paint_strip(pt, r, &saved[i].gradient, outline);
+            let paint = |p: &egui::Painter, r: egui::Rect, i: usize| {
+                paint_strip(p, r, &built[i].1, outline)
             };
-            let count = saved.len();
-            match crate::theme::preset_grid(ui, &cells, &paint) {
-                Some(crate::theme::Click::Pick(i)) => {
-                    pick = Some((saved[i].gradient.clone(), saved[i].with_type));
-                    ui.close();
-                }
-                // A right-click picks it out, and what can be done with it
-                // shows below, so no menu opens inside this one.
-                Some(crate::theme::Click::More(i)) => state.focus = Some(i),
-                None => {}
-            }
-            if let Some(i) = state.focus.filter(|i| *i < count && state.rename.is_none()) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(format!("{}:", saved[i].name));
-                    if let Some(g) = &current
-                        && ui
-                            .small_button("Update")
-                            .on_hover_text(format!(
-                                "Save the {} gradient below over this preset",
-                                Type::of(Some(g)).name()
-                            ))
-                            .clicked()
-                    {
-                        update = Some(i);
-                    }
-                    if ui.small_button("Rename").clicked() {
-                        state.rename = Some((i, saved[i].name.clone()));
-                    }
-                    if ui
-                        .add_enabled(i > 0, egui::Button::new("Earlier").small())
-                        .on_hover_text("Move it earlier in the list")
-                        .on_disabled_hover_text("It is the first")
-                        .clicked()
-                    {
-                        moved = Some((i, -1));
-                    }
-                    if ui
-                        .add_enabled(i + 1 < count, egui::Button::new("Later").small())
-                        .on_hover_text("Move it later in the list")
-                        .on_disabled_hover_text("It is the last")
-                        .clicked()
-                    {
-                        moved = Some((i, 1));
-                    }
-                    if ui.small_button("Delete").clicked() {
-                        delete = Some(i);
-                    }
-                });
-            }
-            if let Some((i, name)) = state.rename.as_mut() {
-                let i = *i;
-                ui.horizontal(|ui| {
-                    ui.weak("Rename to");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(name)
-                            .id(id.with("rename"))
-                            .char_limit(crate::settings::MAX_PRESET_NAME)
-                            .desired_width(110.0),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let esc = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-                    if ui.button("Rename").clicked() || enter {
-                        renamed = Some((i, name.clone()));
-                    }
-                    // Esc leaves the name as it was (#517).
-                    if esc {
-                        cancel_rename = true;
-                    }
-                });
-            }
-        }
-        let Some(g) = &current else { return };
-        ui.separator();
-        if choices.len() > 1 {
-            ui.label("The selected regions differ. Save which?");
-            for (i, c) in choices.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let on = strip(ui, c).clicked();
-                    let name = Type::of(Some(c)).name();
-                    if ui.selectable_label(i == which, name).clicked() || on {
-                        state.which = i;
-                    }
-                });
-            }
-        } else {
-            ui.horizontal(|ui| {
-                strip(ui, g);
-                ui.weak(Type::of(Some(g)).name());
-            });
-        }
-        let exists = settings
-            .library
-            .gradients
-            .iter()
-            .any(|p| p.name == state.name.trim());
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut state.name)
-                    .id(id.with("edit"))
-                    .hint_text("Save as…")
-                    .char_limit(crate::settings::MAX_PRESET_NAME)
-                    .desired_width(110.0),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let save = if exists { "Replace" } else { "Save" };
-            if (ui.button(save).clicked() || enter)
-                && settings.keep_gradient(&state.name, g, state.with_type)
+            if let Some(crate::theme::Click::Pick(i)) =
+                crate::theme::preset_grid(ui, &cells, &paint)
             {
-                state.name.clear();
+                pick = Some((built[i].1.clone(), false));
+                ui.close();
+            }
+            let saved = &settings.library.gradients;
+            if !saved.is_empty() {
+                ui.separator();
+                ui.weak("Yours (right-click for more)");
+                let cells: Vec<crate::theme::PresetCell<'_>> = saved
+                    .iter()
+                    .map(|p| crate::theme::PresetCell {
+                        name: &p.name,
+                        tip: preset_tip(&p.gradient, p.with_type),
+                        selected: false,
+                    })
+                    .collect();
+                let paint = |pt: &egui::Painter, r: egui::Rect, i: usize| {
+                    paint_strip(pt, r, &saved[i].gradient, outline);
+                };
+                let count = saved.len();
+                match crate::theme::preset_grid(ui, &cells, &paint) {
+                    Some(crate::theme::Click::Pick(i)) => {
+                        pick = Some((saved[i].gradient.clone(), saved[i].with_type));
+                        ui.close();
+                    }
+                    // A right-click picks it out, and what can be done with it
+                    // shows below, so no menu opens inside this one.
+                    Some(crate::theme::Click::More(i)) => state.focus = Some(i),
+                    None => {}
+                }
+                if let Some(i) = state.focus.filter(|i| *i < count && state.rename.is_none()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(format!("{}:", saved[i].name));
+                        if let Some(g) = &current
+                            && ui
+                                .small_button("Update")
+                                .on_hover_text(format!(
+                                    "Save the {} gradient below over this preset",
+                                    Type::of(Some(g)).name()
+                                ))
+                                .clicked()
+                        {
+                            update = Some(i);
+                        }
+                        if ui.small_button("Rename").clicked() {
+                            state.rename = Some((i, saved[i].name.clone()));
+                        }
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new("Earlier").small())
+                            .on_hover_text("Move it earlier in the list")
+                            .on_disabled_hover_text("It is the first")
+                            .clicked()
+                        {
+                            moved = Some((i, -1));
+                        }
+                        if ui
+                            .add_enabled(i + 1 < count, egui::Button::new("Later").small())
+                            .on_hover_text("Move it later in the list")
+                            .on_disabled_hover_text("It is the last")
+                            .clicked()
+                        {
+                            moved = Some((i, 1));
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete = Some(i);
+                        }
+                    });
+                }
+                if let Some((i, name)) = state.rename.as_mut() {
+                    let i = *i;
+                    ui.horizontal(|ui| {
+                        ui.weak("Rename to");
+                        let r = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .id(id.with("rename"))
+                                .char_limit(crate::settings::MAX_PRESET_NAME)
+                                .desired_width(110.0),
+                        );
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if ui.button("Rename").clicked() || enter {
+                            renamed = Some((i, name.clone()));
+                        }
+                        // Esc leaves the name as it was (#517).
+                        if esc {
+                            cancel_rename = true;
+                        }
+                    });
+                }
+            }
+            let Some(g) = &current else { return };
+            ui.separator();
+            if choices.len() > 1 {
+                ui.label("The selected regions differ. Save which?");
+                for (i, c) in choices.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let on = strip(ui, c).clicked();
+                        let name = Type::of(Some(c)).name();
+                        if ui.selectable_label(i == which, name).clicked() || on {
+                            state.which = i;
+                        }
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    strip(ui, g);
+                    ui.weak(Type::of(Some(g)).name());
+                });
+            }
+            let exists = settings
+                .library
+                .gradients
+                .iter()
+                .any(|p| p.name == state.name.trim());
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut state.name)
+                        .id(id.with("edit"))
+                        .hint_text("Save as…")
+                        .char_limit(crate::settings::MAX_PRESET_NAME)
+                        .desired_width(110.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let save = if exists { "Replace" } else { "Save" };
+                if (ui.button(save).clicked() || enter)
+                    && settings.keep_gradient(&state.name, g, state.with_type)
+                {
+                    state.name.clear();
+                }
+            });
+            crate::theme::checkbox(ui, &mut state.with_type, "Colours and type").on_hover_text(
+                "Off: the preset sets colours only. On: it also sets the gradient's type.",
+            );
+            ui.weak(if state.with_type {
+                format!(
+                    "Saves the colours and the type {}.",
+                    Type::of(Some(g)).name()
+                )
+            } else {
+                "Saves the colours only.".to_owned()
+            });
+            if exists {
+                let warn = ui.visuals().warn_fg_color;
+                ui.colored_label(warn, "Replaces the preset with this name.");
             }
         });
-        crate::theme::checkbox(ui, &mut state.with_type, "Colours and type").on_hover_text(
-            "Off: the preset sets colours only. On: it also sets the gradient's type.",
-        );
-        ui.weak(if state.with_type {
-            format!(
-                "Saves the colours and the type {}.",
-                Type::of(Some(g)).name()
-            )
-        } else {
-            "Saves the colours only.".to_owned()
-        });
-        if exists {
-            let warn = ui.visuals().warn_fg_color;
-            ui.colored_label(warn, "Replaces the preset with this name.");
-        }
     });
     if let (Some(i), Some(g)) = (update, &current) {
         settings.library.gradients[i].gradient = g.clone();

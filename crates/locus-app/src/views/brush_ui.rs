@@ -1368,7 +1368,7 @@ pub(crate) fn row(
     };
     ui.horizontal(|ui| {
         ui.label("Brush");
-        let combo = egui::ComboBox::from_id_salt("style-brush")
+        let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("style-brush"), ui)
             .selected_text(name)
             .show_ui(ui, |ui| {
                 let none = shared.brush == Some(None);

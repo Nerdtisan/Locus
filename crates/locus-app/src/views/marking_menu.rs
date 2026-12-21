@@ -206,13 +206,13 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                 ui.set_invisible();
             }
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(BUTTON.x);
-                if selected {
-                    let fits = constraints_for(reg, cx.state);
-                    let any = !fits.is_empty();
-                    ui.add_enabled_ui(any, |ui| {
-                        let r = ui
-                            .menu_button("Constrain", |ui| {
+                crate::theme::menu_body(ui, (rect.height() - 16.0).max(48.0), |ui| {
+                    ui.set_min_width(BUTTON.x);
+                    if selected {
+                        let fits = constraints_for(reg, cx.state);
+                        let any = !fits.is_empty();
+                        ui.add_enabled_ui(any, |ui| {
+                            let r = crate::theme::menu_button(ui, "Constrain", |ui| {
                                 let mut drawn = Vec::new();
                                 for a in fits {
                                     let (ran, r) =
@@ -224,18 +224,19 @@ pub fn show(ctx: &egui::Context, reg: &Registry, cx: &mut Cx<'_>) {
                             })
                             .response
                             .on_disabled_hover_text("No constraint fits the selection");
-                        if any {
-                            parts.list.push(r.id);
-                            parts.constrain = Some(r.id);
-                        }
-                    });
-                }
-                let items: &[Item] = marking_list(selected);
-                let mut drawn = Vec::new();
-                if crate::actions::show_into(ui, reg, cx, items, Style::Menu, &mut drawn) {
-                    close = true;
-                }
-                parts.list.extend(enabled_ids(&drawn));
+                            if any {
+                                parts.list.push(r.id);
+                                parts.constrain = Some(r.id);
+                            }
+                        });
+                    }
+                    let items: &[Item] = marking_list(selected);
+                    let mut drawn = Vec::new();
+                    if crate::actions::show_into(ui, reg, cx, items, Style::Menu, &mut drawn) {
+                        close = true;
+                    }
+                    parts.list.extend(enabled_ids(&drawn));
+                });
             });
         });
     areas.push(list.response.rect);
