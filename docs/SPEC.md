@@ -354,7 +354,7 @@ Document → Solve → Collect exportable geometry (exclude construction, refere
 
 ### Validation (blocking errors vs warnings, all reported in a pre-export panel)
 - Open paths on Cut layers (error)
-- Self-intersections (warning)
+- Self-intersections (warning); a gradient's hatch lines end on the outline by design and are not checked (#777)
 - Duplicate / overlapping segments → double cuts (error, offer auto-merge)
 - Zero-length / degenerate segments (auto-remove, report)
 - Geometry outside machine bed (warning, when profile has bed size)
