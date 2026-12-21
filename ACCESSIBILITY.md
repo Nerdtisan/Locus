@@ -11,6 +11,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The same support is built into the macOS app. It has not been tried with VoiceOver.
 - The right-click menu opens from the keyboard (Shift+F10 or the Menu key).
 - The font list in the Text dialog works from the keyboard, including resizing it.
+- Ctrl+F6 and Ctrl+Shift+F6 move the keyboard focus to the next and previous pane. Each pane
+  is named, and Tab goes on into it.
 
 ## Known limitations
 
@@ -20,7 +22,7 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - **The drawing area is not described.** A screen reader can't tell you what is drawn, and
   you can't draw or select shapes on it from the keyboard alone.
 - **Some controls have no name yet**, especially icon-only buttons and colour swatches.
-- Moving between panes from the keyboard is incomplete.
+- Panes in their own windows are not part of the Ctrl+F6 cycle.
 - Contrast has not been checked, there is no high-contrast theme, and there is no
   reduced-motion setting.
 - Changes such as errors, undo or a finished export are not announced.
