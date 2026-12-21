@@ -303,17 +303,20 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            let combo = egui::ComboBox::from_id_salt(("layer-blend", id))
-                .selected_text(blend.name())
-                .show_ui(ui, |ui| {
-                    for m in locus_doc::BlendMode::ALL {
-                        ui.selectable_value(&mut blend, m, m.name());
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "How the layer combines with those under it. Visual only: machines ignore it",
-                );
+            let combo = crate::theme::FitsWindow::fits(
+                egui::ComboBox::from_id_salt(("layer-blend", id)),
+                ui,
+            )
+            .selected_text(blend.name())
+            .show_ui(ui, |ui| {
+                for m in locus_doc::BlendMode::ALL {
+                    ui.selectable_value(&mut blend, m, m.name());
+                }
+            })
+            .response
+            .on_hover_text(
+                "How the layer combines with those under it. Visual only: machines ignore it",
+            );
             crate::theme::named(combo, "Blending")
         });
         // Held while it is dragged or typed: one undo step.
@@ -408,7 +411,7 @@ impl AppState {
         let mut both = None;
         if !interact {
             row(ui, "", |ui| {
-                ui.menu_button("Interact with", |ui| {
+                crate::theme::menu_button(ui, "Interact with", |ui| {
                     for (o, name) in &others {
                         if ui.button(name).clicked() {
                             both = Some(*o);
@@ -1197,7 +1200,7 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
-            let combo = egui::ComboBox::from_id_salt(id)
+            let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(id), ui)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {

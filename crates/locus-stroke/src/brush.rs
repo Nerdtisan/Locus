@@ -38,8 +38,9 @@ pub enum Variation {
     Fixed,
     /// Each use draws its size from its seed, in size × (1 ± amount).
     Random { amount: f64 },
-    /// Size × (1 ± amount) by pen pressure. Paths carry no pressure yet
-    /// (it comes with the paint brush, #434), so this strokes as Fixed.
+    /// Size × (1 ± amount) by the pen's pressure along the stroke (#688):
+    /// half pressure is the size, none is 1 − amount and full 1 + amount.
+    /// A stroke with no stored pressure strokes as Fixed.
     Pressure { amount: f64 },
 }
 
@@ -972,6 +973,20 @@ impl BrushUse {
             b.validate()?;
         }
         Ok(())
+    }
+
+    /// How far a pen's pressure moves the nib's size (#688), when this use's
+    /// valid calligraphic brush varies by pressure.
+    #[must_use]
+    pub fn pressure_amount(&self) -> Option<f64> {
+        self.nib()?;
+        match self.resolved.as_deref()?.kind {
+            BrushKind::Calligraphic {
+                variation: Variation::Pressure { amount },
+                ..
+            } => Some(amount),
+            _ => None,
+        }
     }
 
     /// The nib this use strokes with, when it resolves to a valid

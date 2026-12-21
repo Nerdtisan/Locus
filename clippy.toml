@@ -4,4 +4,7 @@ disallowed-methods = [
     { path = "egui::Ui::checkbox", reason = "use crate::theme::checkbox (the mockup check box, #384)" },
     { path = "egui::Checkbox::new", reason = "use crate::theme::Checkbox (the mockup check box, #384)" },
     { path = "egui::Ui::color_edit_button_srgb", reason = "use crate::theme::swatch (the mockup swatch, #384)" },
+    # Every menu scrolls in a window too short for it (#767).
+    { path = "egui::Ui::menu_button", reason = "use crate::theme::menu_button (scrolls in a small window, #767)" },
+    { path = "egui::Response::context_menu", reason = "use crate::theme::context_menu (scrolls in a small window, #767)" },
 ]

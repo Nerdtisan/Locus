@@ -401,7 +401,7 @@ impl FileIo {
         }
         #[cfg(not(target_arch = "wasm32"))]
         ui.add_enabled_ui(!self.recent.is_empty(), |ui| {
-            ui.menu_button("Open recent", |ui| {
+            crate::theme::menu_button(ui, "Open recent", |ui| {
                 for path in self.recent.clone() {
                     let label = path
                         .file_name()
@@ -437,7 +437,7 @@ impl FileIo {
             ui.close();
         }
         let mut manage = false;
-        ui.menu_button("Machine profile", |ui| {
+        crate::theme::menu_button(ui, "Machine profile", |ui| {
             manage = crate::views::machine_profile::picker_menu(ui, canvas, settings);
         })
         .response
@@ -455,7 +455,7 @@ impl FileIo {
             self.open_profiles();
             ui.close();
         }
-        ui.menu_button("Export", |ui| {
+        crate::theme::menu_button(ui, "Export", |ui| {
             if ui
                 .button("For a machine…")
                 .on_hover_text(
@@ -467,12 +467,16 @@ impl FileIo {
                 ui.close();
             }
             ui.separator();
-            crate::theme::checkbox(ui, &mut self.export_each_layer, "Each layer as a separate file")
-                .on_hover_text(if cfg!(target_arch = "wasm32") {
-                    "One file per layer on the same canvas, downloaded as a .zip."
-                } else {
-                    "One file per layer on the same canvas, written to a folder you pick."
-                });
+            crate::theme::checkbox(
+                ui,
+                &mut self.export_each_layer,
+                "Each layer as a separate file",
+            )
+            .on_hover_text(if cfg!(target_arch = "wasm32") {
+                "One file per layer on the same canvas, downloaded as a .zip."
+            } else {
+                "One file per layer on the same canvas, written to a folder you pick."
+            });
             let formats: Vec<(String, String)> = self
                 .exporters
                 .iter()
@@ -1714,7 +1718,7 @@ fn profile_picker(
     ui.horizontal(|ui| {
         ui.label("Machine");
         let current = panel.profile.as_ref().map_or("None", |p| p.name.as_str());
-        egui::ComboBox::from_id_salt("export-profile")
+        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
             .selected_text(current.to_owned())
             .width(320.0)
             .show_ui(ui, |ui| {
