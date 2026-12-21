@@ -2342,7 +2342,9 @@ mod tests {
                     })
                     .map(|w| w.interact_rect.center())
             });
-            let at = at.expect("a Width field");
+            let Some(at) = at else {
+                panic!("no Width field");
+            };
             let button = |pressed| Event::PointerButton {
                 pos: at,
                 button: PointerButton::Primary,
