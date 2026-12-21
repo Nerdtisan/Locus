@@ -942,7 +942,6 @@ impl AppState {
                         // Esc clears the selection first (egui would drop
                         // the focus instead), and lets go once it is empty.
                         escape: self.selection.items.iter().next().is_some(),
-                        ..Default::default()
                     },
                 );
             });
