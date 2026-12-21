@@ -21,7 +21,9 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   you can't draw or select shapes on it from the keyboard alone.
 - **Some controls have no name yet**, especially icon-only buttons and colour swatches.
 - Moving between panes from the keyboard is incomplete.
-- Contrast has not been checked, and there is no high-contrast theme.
+- The light and dark themes have automated contrast tests against WCAG 2.2 AA (4.5:1 for
+  text, 3:1 for control edges), but the colours of the drawing area itself (selection,
+  handles, snap marks) are not checked yet. There is no high-contrast theme yet.
 - **Reduce motion** (Preferences > Reduce motion) turns off the easing of menus, panels,
   hover and scrolling. On desktop the choices are Off (default) and On: Locus does not read
   the system's setting yet (#782). In the browser there is also System, which follows your
