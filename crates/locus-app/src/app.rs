@@ -163,6 +163,7 @@ impl App {
             &cc.egui_ctx,
             settings
                 .reduce_motion
+                .offered()
                 .reduced(crate::theme::system_reduces_motion()),
         );
         let layout = cc.storage.map_or_else(

@@ -876,6 +876,18 @@ mod tests {
         assert!(!ReduceMotion::Off.reduced(true));
         assert!(ReduceMotion::System.reduced(true));
         assert!(!ReduceMotion::System.reduced(false));
+        // Each target offers only choices that do something (#782).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(ReduceMotion::CHOICES, [ReduceMotion::Off, ReduceMotion::On]);
+            assert_eq!(ReduceMotion::default(), ReduceMotion::Off);
+            assert_eq!(ReduceMotion::System.offered(), ReduceMotion::Off);
+        }
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(
+            ReduceMotion::CHOICES,
+            [ReduceMotion::System, ReduceMotion::Off, ReduceMotion::On]
+        );
     }
 
     /// Installed for both themes, so View ▸ Theme switches the palette.

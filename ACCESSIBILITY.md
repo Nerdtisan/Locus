@@ -22,9 +22,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - **Some controls have no name yet**, especially icon-only buttons and colour swatches.
 - Moving between panes from the keyboard is incomplete.
 - Contrast has not been checked, and there is no high-contrast theme.
-- **Reduce motion** (Preferences > Reduce motion: System, On, Off) turns off the easing of
-  menus, panels, hover and scrolling. In the browser, System follows your system's setting.
-  On desktop, Locus does not read the system's setting yet, so choose On.
+- **Reduce motion** (Preferences > Reduce motion) turns off the easing of menus, panels,
+  hover and scrolling. On desktop the choices are Off (default) and On: Locus does not read
+  the system's setting yet (#782). In the browser there is also System, which follows your
+  browser's setting.
 - Changes such as errors, undo or a finished export are not announced.
 
 ## What has been tested

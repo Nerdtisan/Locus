@@ -110,15 +110,17 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
             }
         });
         row(ui, "Reduce motion", |ui| {
-            let choices = ReduceMotion::ALL.map(|m| (m, m.label()));
-            if let Some(m) = segmented(ui, settings.reduce_motion, &choices) {
+            let choices = ReduceMotion::CHOICES
+                .iter()
+                .map(|m| (*m, m.label()))
+                .collect::<Vec<_>>();
+            if let Some(m) = segmented(ui, settings.reduce_motion.offered(), &choices) {
                 settings.reduce_motion = m;
                 crate::theme::set_reduced_motion(
                     ui.ctx(),
                     m.reduced(crate::theme::system_reduces_motion()),
                 );
             }
-            ui.weak("System follows the browser; on desktop use On");
         });
     });
     section(ui, "Drawing", |ui| {

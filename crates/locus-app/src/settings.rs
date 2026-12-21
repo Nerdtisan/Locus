@@ -38,18 +38,39 @@ impl Units {
 
 /// Whether the window's own motion (menus opening, panels easing, hover
 /// fades, scroll easing) is turned off (#642 stage 4, WCAG 2.3.3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReduceMotion {
-    /// What the system asks for: read in the browser (`prefers-reduced-motion`);
-    /// not read on desktop yet, where it is the same as Off.
-    #[default]
+    /// What the system asks for. Only read, and only offered, in the browser
+    /// (`prefers-reduced-motion`); desktop does not read the OS (#782).
     System,
     On,
     Off,
 }
 
+impl Default for ReduceMotion {
+    fn default() -> Self {
+        Self::CHOICES[0]
+    }
+}
+
 impl ReduceMotion {
-    pub const ALL: [ReduceMotion; 3] = [ReduceMotion::System, ReduceMotion::On, ReduceMotion::Off];
+    /// The choices this target offers: no "System" where it would do nothing.
+    #[cfg(target_arch = "wasm32")]
+    pub const CHOICES: &'static [ReduceMotion] =
+        &[ReduceMotion::System, ReduceMotion::Off, ReduceMotion::On];
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const CHOICES: &'static [ReduceMotion] = &[ReduceMotion::Off, ReduceMotion::On];
+
+    /// A saved choice this target does not offer (System, from a file made
+    /// on the web) shows and acts as Off.
+    #[must_use]
+    pub fn offered(self) -> Self {
+        if Self::CHOICES.contains(&self) {
+            self
+        } else {
+            ReduceMotion::Off
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
