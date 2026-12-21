@@ -2285,6 +2285,8 @@ mod tests {
 
     /// #737: typing in the Width field applies on Enter, not per keystroke,
     /// so Esc can put the old value back.
+    // egui's `debug` style exists in debug builds only.
+    #[cfg(debug_assertions)]
     #[test]
     fn esc_in_the_width_field_keeps_the_old_width() {
         use egui::{Event, Key, Modifiers, PointerButton};
