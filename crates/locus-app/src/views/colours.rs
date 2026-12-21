@@ -561,7 +561,7 @@ mod tests {
     fn the_hex_box_sets_the_colour_and_follows_it() {
         let ctx = egui::Context::default();
         let mut rgb = [183, 65, 14];
-        let mut run = |events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
+        let run = |events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
             let input = egui::RawInput {
                 events,
                 ..Default::default()
@@ -588,7 +588,7 @@ mod tests {
         erase.push(egui::Event::Text("#00f".to_owned()));
         run(erase, &mut rgb);
         assert_eq!(rgb, [0, 0, 255], "a short form is a colour");
-        let mut type_0 = || vec![egui::Event::Text("0".to_owned())];
+        let type_0 = || vec![egui::Event::Text("0".to_owned())];
         run(type_0(), &mut rgb);
         assert_eq!(rgb, [0, 0, 255], "#00f0 is no colour: unchanged");
         run(type_0(), &mut rgb);
