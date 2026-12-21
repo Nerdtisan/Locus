@@ -695,6 +695,10 @@ Format v53 adds `LineStyle.pressure`: the pen's force along a painted stroke as 
 
 **Not copied by the eyedropper.** Pressure belongs to the stroke it was drawn on, not to a style, so `StylePatch::all` leaves each target's own.
 
+### Built in #649 (2026-12-21): "Gradients as" at export
+
+SVG, PDF and PNG take a whole-file choice, **Gradient / Hatch lines / Both**, over the per-gradient "Lines" setting (#599). It runs in the same step as that setting (`ExportModel::hatch_fills_as`, called by `prepare_with`), so the lines are validated and ordered like any others, and the lines are the ones the Machine view shows (#620). A gradient with no hatch settings stays a gradient (owner-approved wording in the dialog and the CLI warning), rather than being hatched with invented defaults.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.
