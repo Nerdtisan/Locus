@@ -253,6 +253,9 @@ pub enum Shell {
     ToolSearch,
     /// Open the marking menu from the keyboard (#722).
     MarkingMenu,
+    /// Move the keyboard focus to the next or previous pane (#642).
+    NextPane,
+    PrevPane,
 }
 
 /// The three kinds of action in the design (§7.1).
@@ -357,6 +360,14 @@ const fn cmd(k: Key) -> KeyboardShortcut {
 
 const fn shift(k: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(Modifiers::SHIFT, k)
+}
+
+const fn ctrl(k: Key) -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::CTRL, k)
+}
+
+const fn ctrl_shift(k: Key) -> KeyboardShortcut {
+    KeyboardShortcut::new(Modifiers::CTRL.plus(Modifiers::SHIFT), k)
 }
 
 const fn cmd_shift(k: Key) -> KeyboardShortcut {
@@ -1212,6 +1223,27 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Canvas,
         Op::Shell(Shell::ToolSearch),
     ),
+    // #642: from pane to pane without the mouse. F6 stays Zoom to fit.
+    a(
+        "view.next_pane",
+        "Next pane",
+        Group::View,
+        &["focus", "keyboard", "switch pane"],
+        "Move the keyboard focus to the next pane",
+        &[ctrl(Key::F6)],
+        KeyScope::Global,
+        Op::Shell(Shell::NextPane),
+    ),
+    a(
+        "view.prev_pane",
+        "Previous pane",
+        Group::View,
+        &["focus", "keyboard", "switch pane"],
+        "Move the keyboard focus to the previous pane",
+        &[ctrl_shift(Key::F6)],
+        KeyScope::Global,
+        Op::Shell(Shell::PrevPane),
+    ),
     // #722: what a right-click opens, for the keyboard.
     a(
         "view.marking_menu",
@@ -1755,9 +1787,13 @@ impl Registry {
     /// and for the canvas to have no typed value or dimension editor open.
     pub fn dispatch_keys(&self, ctx: &egui::Context, cx: &mut Cx<'_>, over_canvas: bool) {
         // A marking menu opened from the keyboard has the keys (#722).
-        if ctx.egui_wants_keyboard_input() || cx.state.marking().is_some_and(|(m, _)| m.keys) {
+        if ctx.text_edit_focused() || cx.state.marking().is_some_and(|(m, _)| m.keys) {
             return;
         }
+        // A button, tab or pane that has the focus leaves the chords and the
+        // function keys to us (Ctrl+F6 moves on from it, #642), but keeps the
+        // plain keys: Space and Enter press it, the arrows move in it.
+        let on_a_control = ctx.egui_wants_keyboard_input();
         let canvas_free = over_canvas && cx.state.accepts_keys();
         let select_mode = cx.state.tool() == Tool::Select && cx.state.modify().is_none();
         for &(sc, i) in &self.keys {
@@ -1767,7 +1803,25 @@ impl Registry {
                 KeyScope::Canvas => canvas_free,
                 KeyScope::CanvasSelect => canvas_free && select_mode,
             };
-            if live && pressed(ctx, sc) {
+            let reaches = !on_a_control
+                || sc.modifiers.command
+                || sc.modifiers.ctrl
+                || matches!(
+                    sc.logical_key,
+                    Key::F1
+                        | Key::F2
+                        | Key::F3
+                        | Key::F4
+                        | Key::F5
+                        | Key::F6
+                        | Key::F7
+                        | Key::F8
+                        | Key::F9
+                        | Key::F10
+                        | Key::F11
+                        | Key::F12
+                );
+            if live && reaches && pressed(ctx, sc) {
                 self.run(a, cx);
                 return;
             }
@@ -1781,7 +1835,8 @@ impl Registry {
 fn pressed(ctx: &egui::Context, sc: KeyboardShortcut) -> bool {
     ctx.input_mut(|i| {
         if sc.modifiers == Modifiers::NONE {
-            !(i.modifiers.command || i.modifiers.alt) && i.key_pressed(sc.logical_key)
+            !(i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt)
+                && i.key_pressed(sc.logical_key)
         } else {
             i.consume_shortcut(&sc)
         }

@@ -160,6 +160,20 @@ impl App {
             Some(cc.egui_ctx.clone()),
         );
         cc.egui_ctx.set_theme(settings.theme.preference());
+        crate::theme::set_high_contrast(
+            &cc.egui_ctx,
+            settings
+                .contrast
+                .offered()
+                .high(crate::theme::system_wants_contrast()),
+        );
+        crate::theme::set_reduced_motion(
+            &cc.egui_ctx,
+            settings
+                .reduce_motion
+                .offered()
+                .reduced(crate::theme::system_reduces_motion()),
+        );
         let layout = cc.storage.map_or_else(
             || layout::load(None, None, None, None),
             |s| {
@@ -506,6 +520,8 @@ impl App {
                     self.state
                         .open_marking_by_keys(ctx.pointer_latest_pos(), now);
                 }
+                Shell::NextPane => self.cycle_pane(ctx, true),
+                Shell::PrevPane => self.cycle_pane(ctx, false),
                 Shell::ToolSearch => {
                     let at = ctx
                         .pointer_latest_pos()
@@ -513,6 +529,43 @@ impl App {
                     self.search.open(at);
                 }
             }
+        }
+    }
+
+    /// Ctrl+F6: the keyboard focus goes to the next (or previous) docked
+    /// pane, which comes to the front if it is behind another tab (#642).
+    fn cycle_pane(&mut self, ctx: &egui::Context, forward: bool) {
+        let panes: Vec<_> = self.dock.iter_all_tabs().map(|(p, t)| (p, *t)).collect();
+        let n = panes.len();
+        if n == 0 {
+            return;
+        }
+        let here = self
+            .dock
+            .focused_leaf()
+            .and_then(|at| self.dock.leaf(at).ok().map(|leaf| (at, leaf.active)));
+        // From the pane that has the keyboard focus; failing that, the one
+        // the dock last had focused.
+        let at = panes
+            .iter()
+            .position(|(_, t)| ctx.memory(|m| m.has_focus(pane_stop_id(*t))))
+            .or_else(|| {
+                here.and_then(|(node, tab)| {
+                    panes
+                        .iter()
+                        .position(|(p, _)| p.node_path() == node && p.tab == tab)
+                })
+            });
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let (path, tab) = panes[next];
+        if self.dock.set_active_tab(path).is_ok() {
+            self.dock.set_focused_node_and_surface(path.node_path());
+            self.state.view.focus_pane = Some(tab);
         }
     }
 
@@ -748,10 +801,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
 
     /// File, Edit, View, Plugins and Help (design §2): the full command set.
     fn menus(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
+        crate::theme::menu_button(ui, "File", |ui| {
             self.files.file_menu(ui, &mut self.state, &self.settings);
             ui.separator();
-            ui.menu_button("Samples", |ui| {
+            crate::theme::menu_button(ui, "Samples", |ui| {
                 if ui.button("Demo sketch").clicked() {
                     let ctx = ui.ctx().clone();
                     self.files
@@ -773,11 +826,11 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 }
             }
         });
-        ui.menu_button("Edit", |ui| {
+        crate::theme::menu_button(ui, "Edit", |ui| {
             let mut cx = cx!(self);
             actions::show(ui, &self.registry, &mut cx, actions::EDIT_MENU, Style::Menu);
         });
-        ui.menu_button("View", |ui| {
+        crate::theme::menu_button(ui, "View", |ui| {
             {
                 let mut cx = cx!(self);
                 actions::show(ui, &self.registry, &mut cx, actions::VIEW_MENU, Style::Menu);
@@ -811,7 +864,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 );
             }
             ui.separator();
-            ui.menu_button("Theme", |ui| {
+            crate::theme::menu_button(ui, "Theme", |ui| {
                 for t in Theme::ALL {
                     if ui
                         .selectable_value(&mut self.settings.theme, t, t.label())
@@ -823,16 +876,16 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
             });
             #[cfg(not(target_arch = "wasm32"))]
             self.mcp.menu(ui);
-            ui.menu_button("Units", |ui| {
+            crate::theme::menu_button(ui, "Units", |ui| {
                 for u in Units::ALL {
                     ui.selectable_value(&mut self.settings.units, u, u.label());
                 }
             });
         });
-        ui.menu_button("Plugins", |ui| {
+        crate::theme::menu_button(ui, "Plugins", |ui| {
             self.plugins.menu(ui, &mut self.registry, &self.state);
         });
-        ui.menu_button("Help", |ui| {
+        crate::theme::menu_button(ui, "Help", |ui| {
             {
                 let mut cx = cx!(self);
                 actions::show(ui, &self.registry, &mut cx, actions::HELP_MENU, Style::Menu);
@@ -1002,6 +1055,40 @@ struct Viewer<'a> {
     plugins: &'a mut crate::web_plugins::WebPlugins,
 }
 
+fn pane_stop_id(tab: Tab) -> egui::Id {
+    egui::Id::unique(("locus-pane-stop", tab))
+}
+
+impl Viewer<'_> {
+    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
+    /// here, a screen reader says which pane it is in, and the pane shows
+    /// an outline while it has the keyboard focus. Tab then enters the pane.
+    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
+        let id = pane_stop_id(tab);
+        let area = ui.max_rect();
+        let r = ui.interact(
+            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
+            id,
+            egui::Sense::focusable_noninteractive(),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
+        });
+        if self.state.view.focus_pane == Some(tab) {
+            r.request_focus();
+            self.state.view.focus_pane = None;
+        }
+        if r.has_focus() {
+            ui.painter().rect_stroke(
+                area.shrink(1.0),
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
 impl TabViewer for Viewer<'_> {
     type Tab = Tab;
 
@@ -1020,6 +1107,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        self.pane_stop(ui, *tab);
         match tab {
             Tab::Canvas => {
                 self.state.canvas_ui(ui, self.settings, self.status);
@@ -1747,6 +1835,7 @@ mod clicks {
         clock: f64,
         /// Does the main window have the focus?
         focused: bool,
+        size: egui::Vec2,
     }
 
     impl Rig {
@@ -1761,6 +1850,7 @@ mod clicks {
                 frame: eframe::Frame::_new_kittest(),
                 clock: 0.0,
                 focused: true,
+                size: vec2(1456.0, 819.0),
             }
         }
 
@@ -1772,7 +1862,7 @@ mod clicks {
         fn raw_frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.clock += 1.0 / 60.0;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1456.0, 819.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.clock),
                 events,
                 focused: self.focused,
@@ -1847,6 +1937,181 @@ mod clicks {
                     })
                     .collect()
             })
+        }
+    }
+
+    /// #767: dropdowns on a small screen.
+    mod small_windows {
+        use super::*;
+
+        /// The open menus and popups, outermost first.
+        fn popups(rig: &Rig) -> Vec<(egui::LayerId, Rect)> {
+            rig.ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Foreground)
+                    .filter_map(|l| Some((l, m.area_rect(l.id)?)))
+                    .collect()
+            })
+        }
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        /// The lowest thing to click in `layer`, in sight or not: its id,
+        /// and how much of it shows.
+        fn last_entry(rig: &Rig, layer: egui::LayerId) -> (egui::Id, Rect) {
+            let last = rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .get_layer(layer)
+                    .filter(|w| w.sense.senses_click() && w.enabled && w.id != layer.id)
+                    // An entry has a label; the menu's own background has none.
+                    .filter(|w| {
+                        let info = v.prev_pass.widgets.info(w.id);
+                        info.is_some_and(|i| i.label.as_deref().is_some_and(|l| !l.is_empty()))
+                    })
+                    .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))
+                    .map(|w| (w.id, w.interact_rect))
+            });
+            let Some(last) = last else {
+                panic!("nothing to click in the menu");
+            };
+            last
+        }
+
+        fn close(rig: &mut Rig) {
+            egui::Popup::close_all(&rig.ctx);
+            rig.ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            rig.app.state.close_marking();
+            settle(rig);
+        }
+
+        fn open(rig: &mut Rig, label: &str) -> (egui::LayerId, Rect) {
+            let found = rig.find_like(label);
+            let Some((_, r)) = found.iter().find(|(_, r)| r.is_positive()) else {
+                panic!("no {label} at {:?}", rig.size);
+            };
+            rig.click(r.center());
+            settle(rig);
+            let Some(p) = popups(rig).first().copied() else {
+                panic!("{label} did not open at {:?}", rig.size);
+            };
+            p
+        }
+
+        fn sized(size: egui::Vec2) -> Rig {
+            let mut rig = Rig::new();
+            rig.size = size;
+            rig.app.state.load(locus_doc::Document::new());
+            settle(&mut rig);
+            rig
+        }
+
+        const MENUS: [&str; 8] = [
+            "File",
+            "Edit",
+            "View",
+            "Help",
+            "CREATE",
+            "MODIFY",
+            "CONSTRAIN",
+            "INSPECT",
+        ];
+
+        #[test]
+        fn menus_open_inside_the_window() {
+            let mut wrong = Vec::new();
+            for size in [
+                vec2(1280.0, 720.0),
+                vec2(1100.0, 450.0),
+                vec2(1100.0, 320.0),
+            ] {
+                let mut rig = sized(size);
+                let screen = Rect::from_min_size(Pos2::ZERO, size).expand(1.0);
+                for label in MENUS {
+                    let (_, r) = open(&mut rig, label);
+                    if !screen.contains_rect(r) {
+                        wrong.push(format!("{label} at {size:?}: {r:?}"));
+                    }
+                    close(&mut rig);
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+
+        #[test]
+        fn the_wheel_reaches_the_last_entry() {
+            for label in ["View", "CREATE", "CONSTRAIN"] {
+                let mut rig = sized(vec2(1100.0, 320.0));
+                let (layer, r) = open(&mut rig, label);
+                for _ in 0..12 {
+                    rig.frame(vec![
+                        Event::PointerMoved(r.center()),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -300.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: Modifiers::NONE,
+                            source: egui::MouseWheelSource::Wheel,
+                        },
+                    ]);
+                }
+                settle(&mut rig);
+                let (_, shown) = last_entry(&rig, layer);
+                assert!(
+                    shown.height() > 8.0 && shown.bottom() <= 321.0,
+                    "{label}: {shown:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_keyboard_reaches_the_last_entry() {
+            let mut rig = sized(vec2(1100.0, 320.0));
+            let (layer, _) = open(&mut rig, "CREATE");
+            let (last, _) = last_entry(&rig, layer);
+            for _ in 0..400 {
+                if rig.ctx.memory(|m| m.has_focus(last)) {
+                    break;
+                }
+                rig.key(egui::Key::Tab, Modifiers::NONE);
+            }
+            assert!(rig.ctx.memory(|m| m.has_focus(last)), "Tab never got there");
+            settle(&mut rig);
+            let (_, shown) = last_entry(&rig, layer);
+            assert!(shown.height() > 8.0 && shown.bottom() <= 321.0, "{shown:?}");
+        }
+
+        /// The list under the marking ring is a dropdown too.
+        #[test]
+        fn the_marking_list_fits_a_short_window() {
+            let mut rig = sized(vec2(1100.0, 340.0));
+            let p = rig.app.state.view.rect.center();
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(p)]);
+            rig.frame(vec![button(true)]);
+            rig.frame(vec![button(false)]);
+            settle(&mut rig);
+            let id = egui::Id::unique("locus-marking-list");
+            let Some(r) = rig.ctx.memory(|m| m.area_rect(id)) else {
+                panic!("no list");
+            };
+            let canvas = rig.app.state.view.rect.expand(1.0);
+            assert!(canvas.contains_rect(r), "{r:?} on {canvas:?}");
         }
     }
 
@@ -2417,6 +2682,281 @@ mod clicks {
         }
     }
 
+    /// #744: in a draw tool Tab moves between the on-canvas fields only.
+    /// It used to move the keyboard focus too, so Enter after two Tabs
+    /// placed the shape and pressed whatever had the focus (a menu).
+    #[test]
+    fn tab_in_a_draw_tool_leaves_the_focus_alone() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Polygon);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let at = pos2(700.0, 400.0);
+        rig.click(at);
+        let over = at + vec2(60.0, 0.0);
+        rig.frame(vec![Event::PointerMoved(over)]);
+        let tab = |pressed| Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for _ in 0..2 {
+            rig.frame(vec![tab(true)]);
+            rig.frame(vec![tab(false)]);
+            rig.frame(vec![Event::PointerMoved(over)]);
+        }
+        assert_eq!(rig.focused(), "", "Tab moved the focus onto a widget");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
+    }
+
+    /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
+    /// panes, each named, and round again; plain F6 still fits the view.
+    #[test]
+    fn ctrl_f6_walks_the_panes() {
+        let mut rig = Rig::with_a_selected_line();
+        let count = rig.app.dock.iter_all_tabs().count();
+        assert!(count >= 3, "{count} panes");
+        let mut seen = Vec::new();
+        for _ in 0..count {
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+            let name = rig.focused();
+            assert!(name.ends_with(" pane"), "{name:?}");
+            seen.push(name);
+        }
+        let mut each = seen.clone();
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), count, "every pane once: {seen:?}");
+        rig.key(egui::Key::F6, Modifiers::CTRL);
+        assert_eq!(rig.focused(), seen[0], "and round again");
+        rig.key(egui::Key::F6, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(rig.focused(), seen[count - 1], "Shift goes back");
+        // The stop is first: Tab enters the pane.
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
+    }
+
+    /// A right button held on the canvas, with frames at chosen times (#754).
+    struct Held {
+        rig: Rig,
+        at: Pos2,
+        lines: usize,
+    }
+
+    impl Held {
+        fn press(place: impl Fn(Rect) -> Pos2) -> Self {
+            let mut rig = Rig::with_a_selected_line();
+            let at = place(rig.app.state.view.rect);
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(Vec::new());
+            let lines = rig.app.state.document().entities().iter().count();
+            let mut held = Self { rig, at, lines };
+            held.button(at, true);
+            held
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.rig.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        fn wait(&mut self, seconds: f64) {
+            let until = self.rig.clock + seconds;
+            while self.rig.clock < until {
+                self.rig.frame(Vec::new());
+            }
+        }
+
+        fn move_to(&mut self, p: Pos2) {
+            self.rig.frame(vec![Event::PointerMoved(p)]);
+            self.rig.frame(Vec::new());
+        }
+
+        fn release(&mut self, p: Pos2) {
+            self.button(p, false);
+            self.rig.frame(Vec::new());
+        }
+
+        fn open(&self) -> bool {
+            self.rig.app.state.marking().is_some()
+        }
+
+        /// How many ring buttons were drawn in the last frame.
+        fn ring(&self) -> usize {
+            let ctx = &self.rig.ctx;
+            (0..8)
+                .filter(|k| {
+                    let layer = egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique(("locus-marking", k)),
+                    );
+                    ctx.memory(|m| m.areas().visible_last_frame(&layer))
+                })
+                .count()
+        }
+
+        /// Is the list under the ring painted?
+        fn list(&mut self) -> bool {
+            fn says(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text().starts_with("Constrain"),
+                    egui::Shape::Vec(all) => all.iter().any(says),
+                    _ => false,
+                }
+            }
+            let area = self
+                .rig
+                .ctx
+                .memory(|m| m.area_rect(egui::Id::unique("locus-marking-list")));
+            let out = self.rig.frame(Vec::new());
+            area.is_some_and(|a| {
+                out.shapes
+                    .iter()
+                    .any(|s| says(&s.shape) && a.contains(s.shape.visual_bounding_rect().center()))
+            })
+        }
+
+        fn deleted(&self) -> bool {
+            self.rig.app.state.document().entities().iter().count() < self.lines
+        }
+    }
+
+    fn mid(r: Rect) -> Pos2 {
+        r.center() + vec2(150.0, 20.0)
+    }
+
+    #[test]
+    fn a_quick_right_click_leaves_the_whole_menu_open() {
+        let mut h = Held::press(mid);
+        h.wait(0.08);
+        assert_eq!(h.ring(), 0);
+        h.release(h.at);
+        h.wait(0.3);
+        assert!(h.open());
+        assert_eq!(h.ring(), 8);
+    }
+
+    #[test]
+    fn a_quick_flick_runs_without_showing_the_ring() {
+        let mut h = Held::press(mid);
+        let to = h.at + vec2(0.0, 80.0);
+        h.move_to(to);
+        assert_eq!(h.ring(), 0);
+        h.release(to);
+        assert!(!h.open());
+        assert!(h.deleted(), "S is Delete");
+    }
+
+    #[test]
+    fn the_ring_shows_while_held_and_stays_while_moving() {
+        let mut h = Held::press(mid);
+        h.wait(0.25);
+        assert_eq!(h.ring(), 8);
+        for d in [10.0, 30.0, 60.0, 120.0] {
+            h.move_to(h.at + vec2(0.0, d));
+            assert_eq!(h.ring(), 8, "moved {d}");
+        }
+        h.release(h.at + vec2(0.0, 120.0));
+        assert!(!h.open());
+        assert!(h.deleted());
+    }
+
+    #[test]
+    fn moving_before_the_ring_shows_does_not_stop_it() {
+        let mut h = Held::press(mid);
+        h.move_to(h.at + vec2(0.0, 70.0));
+        h.wait(0.25);
+        assert_eq!(h.ring(), 8);
+    }
+
+    #[test]
+    fn the_list_waits_for_the_release() {
+        let mut h = Held::press(mid);
+        h.wait(0.3);
+        assert!(!h.list(), "no list while held");
+        h.release(h.at);
+        h.wait(0.2);
+        assert!(h.open());
+        assert!(h.list());
+    }
+
+    #[test]
+    fn coming_back_to_the_centre_runs_nothing() {
+        let mut h = Held::press(mid);
+        h.wait(0.25);
+        h.move_to(h.at + vec2(0.0, 90.0));
+        h.move_to(h.at + vec2(0.0, 8.0));
+        h.release(h.at + vec2(0.0, 8.0));
+        assert!(h.open());
+        assert!(!h.deleted());
+    }
+
+    #[test]
+    fn releasing_on_a_slot_that_cannot_run_runs_nothing() {
+        let mut h = Held::press(mid);
+        h.rig.app.state.selection.items.clear();
+        h.wait(0.25);
+        let to = h.at + vec2(0.0, 90.0);
+        h.move_to(to);
+        h.release(to);
+        assert!(!h.open());
+        assert!(!h.deleted());
+    }
+
+    #[test]
+    fn escape_cancels_a_held_menu() {
+        for held_for in [0.05, 0.3] {
+            let mut h = Held::press(mid);
+            h.wait(held_for);
+            h.rig.key(egui::Key::Escape, Modifiers::NONE);
+            assert!(!h.open(), "held {held_for}");
+            let to = h.at + vec2(0.0, 90.0);
+            h.release(to);
+            assert!(!h.deleted());
+        }
+    }
+
+    /// At the bottom edge the ring moves up: the button under the pointer
+    /// wins over the direction from the press point.
+    #[test]
+    fn releasing_on_a_ring_button_that_moved_in_runs_it() {
+        let mut h = Held::press(|r| pos2(r.center().x + 150.0, r.bottom() - 62.0));
+        h.wait(0.5);
+        let delete = h
+            .rig
+            .ctx
+            .memory(|m| m.area_rect(egui::Id::unique(("locus-marking", 4))))
+            .unwrap();
+        let to = delete.center();
+        assert!(to.y < h.at.y - 24.0, "S is above the press: {to:?}");
+        h.move_to(to);
+        h.release(to);
+        assert!(!h.open());
+        assert!(h.deleted());
+    }
+
+    #[test]
+    fn a_flick_by_direction_still_works_when_the_ring_moved_in() {
+        let mut h = Held::press(|r| pos2(r.center().x + 150.0, r.top() + 12.0));
+        h.wait(0.5);
+        let to = h.at + vec2(0.0, 30.0);
+        let under = h.rig.under(to).join(" ");
+        assert!(!under.contains("Delete"), "{under}");
+        h.move_to(to);
+        h.release(to);
+        assert!(!h.open());
+        assert!(h.deleted(), "down from the press is S, Delete");
+    }
+
     /// A name that says nothing about which control it is: a number field
     /// called by its unit, or a dropdown called by what is picked in it.
     fn says_nothing(node: &egui::accesskit::Node, name: &str) -> bool {
@@ -2576,6 +3116,39 @@ mod clicks {
         let c = control_names(&mut rig);
         // One allowed: the click area of egui's own window title bar.
         assert_named("Preferences", &c, 1);
+    }
+
+    impl Rig {
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.to_owned())]);
+            for _ in 0..2 {
+                self.frame(Vec::new());
+            }
+        }
+
+        /// What Undo would undo: changes when a command is applied.
+        fn last_edit(&self) -> Option<String> {
+            self.app.state.undo_label().map(str::to_owned)
+        }
+    }
+
+    /// #737, through the whole window: Esc in the Inspector's Width box keeps
+    /// the old width, Enter applies the typed one.
+    #[test]
+    fn esc_in_the_inspector_width_box_keeps_the_old_width() {
+        for (end, applied) in [(egui::Key::Escape, false), (egui::Key::Enter, true)] {
+            let mut rig = Rig::with_a_selected_line();
+            let before = rig.last_edit();
+            let found = rig.find_like("Width");
+            let Some((_, row)) = found.iter().find(|(l, _)| l == "Width") else {
+                panic!("no Width row: {found:?}");
+            };
+            rig.click(pos2(row.right() + 60.0, row.center().y));
+            rig.type_text("5");
+            rig.key(end, Modifiers::NONE);
+            let after = rig.last_edit();
+            assert_eq!(after != before, applied, "{end:?}: {before:?} -> {after:?}");
+        }
     }
 
     fn keys_open(rig: &Rig) -> bool {
@@ -2767,6 +3340,10 @@ mod clicks {
             if !canvas.contains_rect(*ra) {
                 wrong.push(format!("{a} is off the canvas: {ra:?}"));
             }
+            // A wrapped label makes a button taller than its slot (#754).
+            if a != "list" && ra.height() > 31.0 {
+                wrong.push(format!("{a} is on more than one line: {ra:?}"));
+            }
             for (b, rb) in &parts[i + 1..] {
                 let both = ra.intersect(*rb);
                 if both.width() > 0.5 && both.height() > 0.5 {
@@ -2812,6 +3389,75 @@ mod clicks {
                 r.right_top(),
                 r.left_bottom() - vec2(0.0, 50.0),
                 r.right_bottom() - vec2(0.0, 50.0),
+            ] {
+                assert_marking_clear(&mut rig, p, by_keys);
+            }
+        }
+    }
+
+    /// #754: the owner's ring had "Repeat 2-Point Rectangle" over "Undo Add
+    /// rectangle" and "Normal/Construction" over "Delete": labels that wrap
+    /// to two lines make their buttons taller than their slots.
+    #[test]
+    fn the_longest_labels_do_not_overlap() {
+        for by_keys in [false, true] {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            // Opened once with short labels ("Repeat", "Undo") first: the
+            // areas remember that size when the labels grow.
+            let middle = rig.app.state.view.rect.center();
+            assert_marking_clear(&mut rig, middle, by_keys);
+            rig.app.state.set_tool(Tool::RectCorner);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(40.0, 30.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.select_all();
+            rig.app.state.rebuild();
+            let reg = &rig.app.registry;
+            let Some(rect_tool) = reg
+                .actions()
+                .iter()
+                .find(|a| a.label == "2-Point Rectangle")
+                .map(|a| a.id.as_str().to_owned())
+            else {
+                panic!("no 2-Point Rectangle action");
+            };
+            rig.app.state.tools.last_action = Some(rect_tool);
+            let reg = &rig.app.registry;
+            let label = |id: &str| {
+                reg.get(id)
+                    .map(|a| reg.label(a, &rig.app.state).into_owned())
+            };
+            assert_eq!(
+                label("edit.repeat").as_deref(),
+                Some("Repeat 2-Point Rectangle")
+            );
+            assert_eq!(label("edit.undo").as_deref(), Some("Undo Add rectangle"));
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let r = rig.app.state.view.rect.shrink(12.0);
+            let c = r.center();
+            // Edges first: an area keeps the size it had when last shown, so
+            // the middle is checked after the menu has been squeezed.
+            for p in [
+                pos2(r.right(), c.y - 60.0),
+                c,
+                pos2(r.left(), c.y - 60.0),
+                c,
+                pos2(c.x, r.top()),
+                pos2(c.x, r.bottom() - 50.0),
+                r.left_top(),
+                r.right_top(),
+                r.left_bottom() - vec2(0.0, 50.0),
+                r.right_bottom() - vec2(0.0, 50.0),
+                c,
             ] {
                 assert_marking_clear(&mut rig, p, by_keys);
             }

@@ -773,6 +773,7 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
+        self.keep_tab_for_fields(ui, resp);
         if resp.hovered() || !self.tools.typed.is_empty() {
             self.tool_keys(ui, settings.units);
         }
@@ -914,6 +915,31 @@ impl AppState {
                 units,
             );
             self.tools.typed.clear();
+        }
+    }
+
+    /// Tab belongs to the heads-up fields while a shape is being sized
+    /// (#334, #744). egui reads Tab for keyboard navigation before any
+    /// widget runs, so `tool_keys` consuming it is too late: the canvas
+    /// holds the focus, and says Tab is its own, for as long as that goes
+    /// on. A field or button that has the focus already keeps it.
+    fn keep_tab_for_fields(&self, ui: &egui::Ui, resp: &egui::Response) {
+        if !self.is_drawing() {
+            return;
+        }
+        if resp.hovered() && ui.memory(|m| m.focused().is_none()) {
+            resp.request_focus();
+        }
+        if resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        tab: true,
+                        ..Default::default()
+                    },
+                );
+            });
         }
     }
 

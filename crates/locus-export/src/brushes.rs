@@ -212,7 +212,26 @@ pub fn starters() -> Vec<Brush> {
             [span(0.2, 1.4), span(0.3, 1.0), span(-2.5, 2.5), none],
             true,
         ),
+        // #688: nibs whose size follows a pen's pressure, so the Brushes
+        // panel shows a pen brush without making one first. A stroke with no
+        // pressure (a mouse) draws them at their plain size.
+        pressure_nib(15, "Pressure pen", 0.0, 1.0, 1.0),
+        pressure_nib(16, "Pressure calligraphy 45°", 45.0, 0.3, 2.0),
     ]
+}
+
+/// A calligraphic nib that varies by pen pressure.
+fn pressure_nib(uid: u64, name: &str, degrees: f64, roundness: f64, size: f64) -> Brush {
+    Brush {
+        name: name.to_owned(),
+        uid,
+        kind: BrushKind::Calligraphic {
+            angle: degrees.to_radians(),
+            roundness,
+            size,
+            variation: Variation::Pressure { amount: 0.8 },
+        },
+    }
 }
 
 /// A filled shape in the stroke's colour.

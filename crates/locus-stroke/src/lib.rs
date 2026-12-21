@@ -34,6 +34,7 @@ mod jitter;
 mod measure;
 mod multi;
 mod nib;
+mod nib_pressure;
 mod occlude;
 mod pattern;
 mod pressure;
@@ -369,8 +370,14 @@ pub fn expand(
         return Ok(boolean(&Area { loops }, &Area::default(), BoolOp::Union));
     }
     // A calligraphic brush (#430): the nib's sweep, whatever the width.
-    if let Some(n) = style.nib() {
-        return Ok(nib::clean(chain, &n, EXPORT_TOL, limits)?.area);
+    if let Some(plan) = nib_pressure::plan(style) {
+        return Ok(match plan {
+            nib_pressure::Plan::Fixed(n) => nib::clean(chain, &n, EXPORT_TOL, limits)?,
+            nib_pressure::Plan::Varying(n, s) => {
+                nib_pressure::clean(chain, &n, &s, EXPORT_TOL, limits)?
+            }
+        }
+        .area);
     }
     // Artwork on the path (#431).
     if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
@@ -479,8 +486,12 @@ pub fn outline(
         }
         return Ok(out);
     }
-    if let Some(n) = style.nib() {
-        return Ok(vary::map_back(&nib::clean(chain, &n, tol, limits)?, tol));
+    if let Some(plan) = nib_pressure::plan(style) {
+        let cleaned = match plan {
+            nib_pressure::Plan::Fixed(n) => nib::clean(chain, &n, tol, limits)?,
+            nib_pressure::Plan::Varying(n, s) => nib_pressure::clean(chain, &n, &s, tol, limits)?,
+        };
+        return Ok(vary::map_back(&cleaned, tol));
     }
     if let Some(r) = brushed::with(chain, style, limits, |rail, p| {
         art::outline(rail, p, tol, limits)
@@ -516,8 +527,11 @@ pub fn bounds(chain: &Chain, width: f64, style: &LineStyle) -> Option<Aabb> {
             })
             .reduce(Aabb::union);
     }
-    if let Some(n) = style.nib() {
-        return nib::bounds(chain, &n);
+    if let Some(plan) = nib_pressure::plan(style) {
+        return match plan {
+            nib_pressure::Plan::Fixed(n) => nib::bounds(chain, &n),
+            nib_pressure::Plan::Varying(n, s) => nib_pressure::bounds(chain, &n, &s),
+        };
     }
     // Past the bounds (§6.2.1) there is nothing to draw, so no extent.
     let limits = Limits::default();
@@ -731,9 +745,14 @@ pub fn raw_mesh(
         }
         return Ok(());
     }
-    if let Some(n) = style.nib() {
+    if let Some(plan) = nib_pressure::plan(style) {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };
-        return nib::mesh(chain, &n, tol, limits, out);
+        return match plan {
+            nib_pressure::Plan::Fixed(n) => nib::mesh(chain, &n, tol, limits, out),
+            nib_pressure::Plan::Varying(n, s) => {
+                nib_pressure::mesh(chain, &n, &s, tol, limits, out)
+            }
+        };
     }
     if style.draws_artwork() {
         let tol = if tol.is_finite() { tol.max(1e-6) } else { 1e-3 };

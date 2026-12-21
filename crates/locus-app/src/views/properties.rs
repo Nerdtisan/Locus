@@ -72,7 +72,7 @@ pub(crate) fn solve_pill(ui: &mut egui::Ui, state: &AppState) {
 fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
     let r = ui.add(
-        egui::DragValue::new(&mut settings.expand_tol)
+        egui::DragValue::new(&mut settings.expand_tol).update_while_editing(false)
             .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
             .speed(0.001)
             .length(crate::theme::units(ui)),
@@ -256,6 +256,7 @@ impl AppState {
         let r = row(ui, "Offset", |ui| {
             ui.add(
                 egui::DragValue::new(&mut offset)
+                    .update_while_editing(false)
                     .speed(0.1)
                     .length(crate::theme::units(ui)),
             )
@@ -302,17 +303,20 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            let combo = egui::ComboBox::from_id_salt(("layer-blend", id))
-                .selected_text(blend.name())
-                .show_ui(ui, |ui| {
-                    for m in locus_doc::BlendMode::ALL {
-                        ui.selectable_value(&mut blend, m, m.name());
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "How the layer combines with those under it. Visual only: machines ignore it",
-                );
+            let combo = crate::theme::FitsWindow::fits(
+                egui::ComboBox::from_id_salt(("layer-blend", id)),
+                ui,
+            )
+            .selected_text(blend.name())
+            .show_ui(ui, |ui| {
+                for m in locus_doc::BlendMode::ALL {
+                    ui.selectable_value(&mut blend, m, m.name());
+                }
+            })
+            .response
+            .on_hover_text(
+                "How the layer combines with those under it. Visual only: machines ignore it",
+            );
             crate::theme::named(combo, "Blending")
         });
         // Held while it is dragged or typed: one undo step.
@@ -322,6 +326,7 @@ impl AppState {
         let r = row(ui, "Opacity", |ui| {
             ui.add(
                 egui::DragValue::new(&mut pct)
+                    .update_while_editing(false)
                     .range(0.0..=100.0)
                     .suffix(" %"),
             )
@@ -406,7 +411,7 @@ impl AppState {
         let mut both = None;
         if !interact {
             row(ui, "", |ui| {
-                ui.menu_button("Interact with", |ui| {
+                crate::theme::menu_button(ui, "Interact with", |ui| {
                     for (o, name) in &others {
                         if ui.button(name).clicked() {
                             both = Some(*o);
@@ -669,6 +674,7 @@ impl AppState {
         let field = |ui: &mut egui::Ui, v: &mut f64| {
             ui.add(
                 egui::DragValue::new(v)
+                    .update_while_editing(false)
                     .range(0.001..=1.0e6)
                     .speed(0.1)
                     .length(crate::theme::units(ui)),
@@ -754,6 +760,7 @@ impl AppState {
             changed |= row(ui, label, |ui| {
                 ui.add(
                     egui::DragValue::new(v)
+                        .update_while_editing(false)
                         .speed(0.1)
                         .length(crate::theme::units(ui)),
                 )
@@ -761,9 +768,14 @@ impl AppState {
             });
         }
         changed |= row(ui, "Angle", |ui| {
-            ui.add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°"))
-                .on_hover_text("Counter-clockwise, about the image's centre")
-                .changed()
+            ui.add(
+                egui::DragValue::new(&mut deg)
+                    .update_while_editing(false)
+                    .speed(1.0)
+                    .suffix("°"),
+            )
+            .on_hover_text("Counter-clockwise, about the image's centre")
+            .changed()
         });
         if changed {
             ui.data_mut(|d| d.insert_temp(key, (x, y, deg)));
@@ -1159,7 +1171,7 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
-            let combo = egui::ComboBox::from_id_salt(id)
+            let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(id), ui)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
