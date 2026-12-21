@@ -309,6 +309,35 @@ impl StylePatch {
 mod tests {
     use super::*;
 
+    /// A pen's pressure belongs to the stroke it was drawn on: restyling it
+    /// keeps it, and the eyedropper (every other field) never carries one
+    /// stroke's pressure onto another (#688).
+    #[test]
+    fn restyling_keeps_the_strokes_own_pressure() {
+        let pressure = locus_stroke::Pressure {
+            points: vec![
+                locus_stroke::PressurePoint::new(0.0, 0.2),
+                locus_stroke::PressurePoint::new(1.0, 0.9),
+            ],
+        };
+        let mut mine = Style::default();
+        mine.line.pressure = Some(pressure.clone());
+        let width = mine.clone().patched(&StylePatch {
+            width: Some(2.0),
+            ..StylePatch::default()
+        });
+        assert_eq!(width.line.pressure, Some(pressure.clone()));
+        let mut other = Style::default();
+        other.line.pressure = Some(locus_stroke::Pressure {
+            points: vec![
+                locus_stroke::PressurePoint::new(0.0, 0.5),
+                locus_stroke::PressurePoint::new(1.0, 0.5),
+            ],
+        });
+        let copied = mine.patched(&StylePatch::all(other));
+        assert_eq!(copied.line.pressure, Some(pressure));
+    }
+
     #[test]
     fn default_is_valid_and_matches_the_old_draw_pen() {
         let s = Style::default();

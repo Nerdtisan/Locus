@@ -687,6 +687,18 @@ Also:
 - **Bounds:** 10 000 copies a path (§6.2.1), else `StrokeError::Limit`.
 - **UI:** Type Scatter in New from selection; Fixed or Random for each number; the artwork can be set again from the selection. **Bundled:** Dots, Leaves and Spatter.
 
+### Built in #688, step 1 (2026-12-21): pen pressure is kept per stroke
+
+Format v53 adds `LineStyle.pressure`: the pen's force along a painted stroke as 2 to 64 points `{ t, value }`, `t` by length along the whole stroke, `value` 0 to 1. The Paint brush stores it whenever a pen gave graded force, whatever brush is on, so a nib put on later can use it. Nothing draws from it yet; step 2 makes a nib's **Pen pressure** variation read it.
+
+**Why per stroke and not per curve.** The ticket asked for per-curve samples. A painted stroke is many Béziers (up to 2,000), joined end to end, and the width profile already runs along the whole chain rather than per curve (#527). Per-curve samples would be up to 64 points on each of those curves: far more data, and the force would jump at every junction where two reduced runs meet. One reduced run along the whole stroke is at most 64 points, has no seams, and follows the same rule as the profile, so the canvas, export and Expand agree. Each curve of a painted stroke carries the same value, so they stay one stroke (the style's junction test compares them equal). Cost: cutting a stroke in two leaves each half with the whole run, which is also true of a width profile today; editing pressure by hand is later work.
+
+**Not copied by the eyedropper.** Pressure belongs to the stroke it was drawn on, not to a style, so `StylePatch::all` leaves each target's own.
+
+### Built in #649 (2026-12-21): "Gradients as" at export
+
+SVG, PDF and PNG take a whole-file choice, **Gradient / Hatch lines / Both**, over the per-gradient "Lines" setting (#599). It runs in the same step as that setting (`ExportModel::hatch_fills_as`, called by `prepare_with`), so the lines are validated and ordered like any others, and the lines are the ones the Machine view shows (#620). A gradient with no hatch settings stays a gradient (owner-approved wording in the dialog and the CLI warning), rather than being hatched with invented defaults.
+
 ## Consequences
 
 - **New core crate `locus-stroke`**, and `locus-trace` (#461). Both are UI-agnostic and added to the CI wasm32 check list; editing CI is out of this pass, so the first ticket that adds a crate asks for the check list change.

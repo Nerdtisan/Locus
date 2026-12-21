@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 52;
+pub const CURRENT_VERSION: u32 = 53;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2367,8 +2367,9 @@ impl From<FileV44> for FileV47 {
 /// either without a word. v47's shape reads v48 files the same way: v48
 /// (#708) added only `Boolean.follow`, v49 (#648) only the `ScaledOffset`
 /// constraint, v50 (#629) only the `AlongPath` recipe kind, v51 (#625) only
-/// `BrushUse.tweaks` and v52 (#625) only fields of brushes, omitted while
-/// unset. When a version changes the shape, point this at its struct.
+/// `BrushUse.tweaks`, v52 (#625) only fields of brushes and v53 (#688) only
+/// `LineStyle.pressure`, each omitted while unset. When a version changes
+/// the shape, point this at its struct.
 type Latest = FileV47;
 
 fn pretty() -> PrettyConfig {
@@ -5365,28 +5366,86 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v53() -> Document {
+        // `sample_v52()` with a line a pen drew: its pressure along it (#688).
+        let mut ed = crate::Editor::new(sample_v52());
+        let mut pt = |x: f64, y: f64| {
+            ed.apply(&Command::AddEntity {
+                layer: L,
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let (a, b) = (pt(0.0, 90.0), pt(40.0, 90.0));
+        let mut style = crate::Style::default();
+        style.line.pressure = Some(locus_stroke::Pressure {
+            points: [(0.0, 0.1), (0.4, 0.8), (1.0, 0.3)]
+                .map(|(t, value)| locus_stroke::PressurePoint { t, value })
+                .to_vec(),
+        });
+        ed.apply(&Command::AddEntity {
+            layer: L,
+            construction: false,
+            style,
+            geom: Geom::Line { start: a, end: b },
+        })
+        .unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v52_fixture_is_current_and_loads() {
+    fn v53_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v53/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v53()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 53"));
+        assert!(text.contains("pressure"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v53());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v53()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+    }
+
+    #[test]
+    fn v52_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v52/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v52()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 52"));
         assert!(text.contains("mirror: true"), "{text}");
-        assert!(text.contains("taper"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v52());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v52()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("pressure"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    /// A pressure out of range or out of order is refused, not drawn.
+    #[test]
+    fn bad_pressure_in_a_file_is_refused() {
+        let text = save(&sample_v53()).unwrap();
+        for (from, to) in [("value: 0.8", "value: 1.8"), ("t: 0.4", "t: 2.0")] {
+            assert!(text.contains(from), "{from}");
+            assert!(load(&text.replacen(from, to, 1)).is_err(), "{from}");
+        }
     }
 
     #[test]

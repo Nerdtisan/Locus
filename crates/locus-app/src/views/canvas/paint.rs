@@ -58,6 +58,9 @@ pub(crate) fn stroke_command(
     if style.line.brush.is_none() {
         style.line.profile.clone_from(&f.profile);
     }
+    // Kept whatever the drawing style is, so a nib put on later can use it
+    // (#688); a mouse stroke has none and clears any left in the style.
+    style.line.pressure.clone_from(&f.pressure);
     let mut id = next;
     let mut commands = Vec::with_capacity(f.cubics.len() * 4 + 2);
     let mut add = |commands: &mut Vec<Command>, geom: Geom| {
@@ -294,6 +297,87 @@ mod tests {
         assert_eq!(c.undo_label(), Some("Paint stroke"));
         c.undo();
         assert_eq!(c.document().entities().len(), before);
+    }
+
+    /// A pen's force along the stroke.
+    fn pen_stroke() -> PaintStroke {
+        let mut s = stroke();
+        let n = s.samples.len() as f64;
+        for (i, p) in s.samples.iter_mut().enumerate() {
+            p.pressure = Some(0.15 + 0.7 * i as f64 / n);
+        }
+        s
+    }
+
+    fn pressures(c: &AppState) -> Vec<Option<locus_stroke::Pressure>> {
+        c.document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+            .map(|(_, e)| e.style.line.pressure.clone())
+            .collect()
+    }
+
+    /// The pen's pressure is kept on every curve of the stroke (#688), the
+    /// same value so they stay one stroke; a mouse keeps none.
+    #[test]
+    fn a_pen_stroke_keeps_its_pressure_and_a_mouse_stroke_none() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        c.paint_commit(&pen_stroke(), 0.01);
+        let all = pressures(&c);
+        assert!(all.len() > 1);
+        let first = all[0].clone().unwrap();
+        assert!(first.validate().is_ok());
+        assert!(first.at(1.0) > first.at(0.0) + 0.3, "a rising force");
+        assert!(all.iter().all(|p| p.as_ref() == Some(&first)));
+        // Carrying it makes no difference to what joins into a stroke.
+        let strokes = c.document().strokes().len();
+        c.undo();
+        c.paint_commit(&stroke(), 0.01);
+        assert!(pressures(&c).iter().all(Option::is_none));
+        assert_eq!(c.document().strokes().len(), strokes);
+    }
+
+    /// With a nib on, the width profile is left out but the pressure is
+    /// kept, so taking the brush off, or changing it, loses nothing.
+    #[test]
+    fn pressure_is_kept_whatever_brush_is_on() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        c.apply_reporting(&Command::AddBrush {
+            brush: locus_stroke::Brush {
+                name: "Nib".to_owned(),
+                uid: 0,
+                kind: locus_stroke::BrushKind::Calligraphic {
+                    angle: 0.5,
+                    roundness: 0.2,
+                    size: 2.0,
+                    variation: locus_stroke::Variation::Fixed,
+                },
+            },
+            apply: Vec::new(),
+        });
+        let id = c
+            .document()
+            .brushes()
+            .keys()
+            .map(|b| b.get())
+            .max()
+            .unwrap();
+        c.doc.current_style.line.brush = Some(locus_stroke::BrushUse::new(id));
+        c.paint_commit(&pen_stroke(), 0.01);
+        let doc = c.document();
+        let curves: Vec<_> = doc
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+            .collect();
+        assert!(!curves.is_empty());
+        for (_, e) in curves {
+            assert!(e.style.line.profile.is_none() && e.style.line.brush.is_some());
+            assert!(e.style.line.pressure.is_some());
+        }
     }
 
     /// Contour: the outline, closed, in the same single step; no Béziers

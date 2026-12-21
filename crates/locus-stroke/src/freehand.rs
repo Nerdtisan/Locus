@@ -20,6 +20,7 @@
 //! every zoom. Deterministic, bounded and panic-free on any input.
 
 use crate::StrokeError;
+use crate::pressure::{MAX_PRESSURE_POINTS, Pressure, PressurePoint};
 use crate::profile::{MAX_WIDTH_POINTS, WidthPoint, WidthProfile};
 use locus_geom::{Cubic, Vec2};
 
@@ -43,6 +44,8 @@ const MAX_RESAMPLED: usize = 4_000;
 const UNIFORM: f64 = 0.02;
 /// How far a reduced profile may stray from the measured widths.
 const PROFILE_TOL: f64 = 0.03;
+/// How far reduced pressure may stray from the measured force (0–1).
+const PRESSURE_TOL: f64 = 0.02;
 
 /// One pointer sample: where (mm), when (seconds) and a pen's pressure
 /// (0–1, `None` for a mouse or a finger).
@@ -70,6 +73,9 @@ pub struct Options {
 pub struct Freehand {
     pub cubics: Vec<Cubic>,
     pub profile: Option<WidthProfile>,
+    /// The pen's pressure along the stroke (#688), kept raw, not as a width;
+    /// `None` for a mouse or a finger, or a pen that gave no graded force.
+    pub pressure: Option<Pressure>,
 }
 
 /// The stroke `samples` make, or `None` when they are too short to be one
@@ -98,13 +104,18 @@ pub fn freehand(samples: &[Sample], o: Options) -> Result<Option<Freehand>, Stro
     }
     // Even steps of at least a quarter pixel, at most MAX_RESAMPLED.
     let step = (total / MAX_RESAMPLED as f64).max(0.25 * o.mm_per_px);
-    let (mut path, factors) = resample(&pts, step, o);
+    let (mut path, factors, forces) = resample(&pts, step, o);
     let reach = (s * 12.0 * o.mm_per_px / step).round() as usize;
     smooth(&mut path, reach);
     let tol = (0.3 + 2.7 * s) * o.mm_per_px;
     let cubics = fit(&path, tol)?;
     let profile = profile(&path, &factors);
-    Ok(Some(Freehand { cubics, profile }))
+    let pressure = forces.and_then(|f| pressure(&path, &f));
+    Ok(Some(Freehand {
+        cubics,
+        profile,
+        pressure,
+    }))
 }
 
 /// Finite samples, repeats merged, at most [`MAX_SAMPLES`].
@@ -133,7 +144,8 @@ fn clean(samples: &[Sample]) -> Vec<Sample> {
 
 /// The path at even `step`s along its length, and the width factor at
 /// each point (1 without pressure or speed).
-fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>) {
+/// The pen's pressure at each point too, when a pen gave graded force.
+fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>, Option<Vec<f64>>) {
     let pen = pts
         .iter()
         .any(|p| p.pressure.is_some_and(|f| f > 0.0 && f < 1.0));
@@ -160,8 +172,10 @@ fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>) {
             1.0
         }
     };
+    let force = |i: usize| pts[i].pressure.unwrap_or(0.5);
     let mut path = vec![pts[0].pos];
     let mut widths = vec![factor(0)];
+    let mut forces = vec![force(0)];
     // How far along the next segment the next point falls.
     let mut need = step;
     for i in 1..pts.len() {
@@ -173,6 +187,7 @@ fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>) {
             let t = d / len;
             path.push(a.lerp(b, t));
             widths.push(fa + (fb - fa) * t);
+            forces.push(force(i - 1) + (force(i) - force(i - 1)) * t);
             d += step;
         }
         need = (d - len).max(0.0);
@@ -181,12 +196,13 @@ fn resample(pts: &[Sample], step: f64, o: Options) -> (Vec<Vec2>, Vec<f64>) {
     if path.last().is_some_and(|p| p.distance(end) > 1e-9) {
         path.push(end);
         widths.push(factor(pts.len() - 1));
+        forces.push(force(pts.len() - 1));
     }
     // Widths follow the hand loosely: smoothed over about 8 screen pixels.
     let reach = ((8.0 * o.mm_per_px) / step).round() as usize;
     let mut w: Vec<Vec2> = widths.iter().map(|f| Vec2::new(*f, 0.0)).collect();
     smooth(&mut w, reach.max(1));
-    (path, w.iter().map(|v| v.x).collect())
+    (path, w.iter().map(|v| v.x).collect(), pen.then_some(forces))
 }
 
 /// A moving average `reach` points each way, twice (a tent), shrinking at
@@ -288,6 +304,43 @@ fn profile(path: &[Vec2], factors: &[f64]) -> Option<WidthProfile> {
         seed: None,
         alone: false,
     };
+    p.validate().is_ok().then_some(p)
+}
+
+/// The pen's `forces` along `path` as at most [`MAX_PRESSURE_POINTS`]
+/// points by length (#688); `None` if the path has no length.
+fn pressure(path: &[Vec2], forces: &[f64]) -> Option<Pressure> {
+    let mut ts = vec![0.0];
+    let mut acc = 0.0;
+    for w in path.windows(2) {
+        acc += w[0].distance(w[1]);
+        ts.push(acc);
+    }
+    if !(acc.is_finite() && acc > 0.0) || forces.len() != ts.len() {
+        return None;
+    }
+    let pts: Vec<(f64, f64)> = ts
+        .iter()
+        .zip(forces)
+        .map(|(t, f)| (t / acc, f.clamp(0.0, 1.0)))
+        .collect();
+    let mut tol = PRESSURE_TOL;
+    let mut keep = reduce(&pts, tol);
+    while keep.len() > MAX_PRESSURE_POINTS {
+        tol *= 1.5;
+        keep = reduce(&pts, tol);
+    }
+    let mut points: Vec<PressurePoint> = keep
+        .iter()
+        .map(|&i| PressurePoint::new(pts[i].0, pts[i].1))
+        .collect();
+    if let Some(p) = points.first_mut() {
+        p.t = 0.0;
+    }
+    if let Some(p) = points.last_mut() {
+        p.t = 1.0;
+    }
+    let p = Pressure { points };
     p.validate().is_ok().then_some(p)
 }
 
@@ -451,6 +504,47 @@ mod tests {
         assert!(p.points.len() <= MAX_WIDTH_POINTS);
         assert!(p.points.first().unwrap().left < 0.6);
         assert!(p.points.last().unwrap().left > 1.3);
+    }
+
+    /// A pen's force is kept as it was, along the stroke's length (#688).
+    #[test]
+    fn a_pen_keeps_its_pressure() {
+        let samples: Vec<Sample> = wave(300, 50.0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| Sample {
+                pressure: Some(0.1 + 0.8 * i as f64 / 299.0),
+                ..s
+            })
+            .collect();
+        let f = freehand(&samples, opts(30.0)).unwrap().unwrap();
+        let p = f.pressure.unwrap();
+        assert!(p.validate().is_ok() && p.points.len() <= crate::MAX_PRESSURE_POINTS);
+        // A ramp from 0.1 to 0.9, within the reduction's tolerance.
+        assert!((p.at(0.0) - 0.1).abs() < 0.05, "{}", p.at(0.0));
+        assert!((p.at(1.0) - 0.9).abs() < 0.05, "{}", p.at(1.0));
+        assert!((p.at(0.5) - 0.5).abs() < 0.08, "{}", p.at(0.5));
+    }
+
+    /// A mouse, or a pen that only ever gave none or full force, stores none.
+    #[test]
+    fn no_graded_force_stores_no_pressure() {
+        let mouse = wave(300, 50.0);
+        assert_eq!(
+            freehand(&mouse, opts(30.0)).unwrap().unwrap().pressure,
+            None
+        );
+        let on_off: Vec<Sample> = mouse
+            .into_iter()
+            .map(|s| Sample {
+                pressure: Some(1.0),
+                ..s
+            })
+            .collect();
+        assert_eq!(
+            freehand(&on_off, opts(30.0)).unwrap().unwrap().pressure,
+            None
+        );
     }
 
     /// Too short, or nothing usable, is no stroke; bad options are errors.

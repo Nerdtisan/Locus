@@ -354,10 +354,11 @@ Document → Solve → Collect exportable geometry (exclude construction, refere
 
 ### Validation (blocking errors vs warnings, all reported in a pre-export panel)
 - Open paths on Cut layers (error)
-- Self-intersections (warning)
+- Self-intersections (warning); a gradient's hatch lines end on the outline by design and are not checked (#777)
 - Duplicate / overlapping segments → double cuts (error, offer auto-merge)
 - Zero-length / degenerate segments (auto-remove, report)
 - Geometry outside machine bed (warning, when profile has bed size)
+- **Gradients as (#649):** SVG, PDF and PNG export asks, for the whole file and only when it has gradients, **Gradients as: Gradient / Hatch lines / Both**, kept between runs (default Gradient: each gradient as its own settings say, #599). **Hatch lines** writes each gradient as the lines of its own hatch settings (the lines the Machine view shows, #620), in place of the gradient; **Both** puts the lines over it. A gradient with no hatch settings stays a gradient in every choice, and the dialog says how many ("2 gradients have no hatch settings and stay as gradients"); a gradient too dense to hatch is reported as before. PNG draws the lines at the export's resolution. The CLI takes `--gradients gradient|lines|both` and prints the same note as a warning. Other formats and machine profiles are unchanged (a pen plotter always gets lines).
 
 ### Optimisation
 - Cut order: inner contours before outer containing contours.
@@ -425,6 +426,7 @@ Export is always one-way. Native file is the source of truth.
 - Scaled-offset constraints (format v49, #648): a new `ScaledOffset` constraint kind, `factor` finite and at most 1000 either way. Older files have none.
 - A line's own brush settings (format v51, #625): `BrushUse.tweaks`, the settings of its brush that this line has for itself (a nib's angle, a scatter brush's spacing, and so on), each omitted while it follows the brush and bounded as the brush's own. The document puts them over the brush when it resolves the use, so drawing, export and expanding agree. Older files have none.
 - More brush settings (format v52, #625): `BrushKind::Art.taper` (`{ start, end }`, shares of the path's length, 0 to 1), `BrushKind::Pattern.offset` (mm to the path's left, at any brush size) and `mirror`, and `BrushKind::Scatter.side` (`Left`, `Right`, `Both`). Each is omitted while unset, so older brushes draw as they did; a `.locusbrush` file with one is version 5.
+- A pen's pressure (format v53, #688): `LineStyle.pressure`, the force a pen gave along a painted stroke as 2 to 64 points `{ t, value }` (`t` by length along the whole stroke, 0 first and 1 last, sorted; `value` 0 to 1), omitted while unset. It is kept per stroke like the width profile, so one painted stroke's curves share it, and is only read by a nib set to **Pen pressure**. Anything else out of range is refused. Older files have none.
 - Scatter colour jitter (format v44, #622): `BrushKind::Scatter.jitter` (`Random { hue, saturation, lightness, any?, each }` or `List { colours: [{ rgb, weight }], order }`) and `max_colours`, both omitted at their defaults (Off, 64). Hue ± over 180°, saturation or lightness ± outside 0–1, an empty list or one over 64 colours, a weight outside 1–100 or Max colours outside 1–1024 is refused. A `.locusbrush` file with jitter is version 4. Older files have no jitter.
 - SVG picture sources (format v45, #682): `RefImage.svg`, the SVG a picture was drawn from, as plain text, omitted while unset. Over 8 MB is refused by commands; on opening, one over 8 MB or failing the SVG-picture checks (§7) is dropped with a note and the picture keeps its PNG. Older files have no SVG.
 - Hidden outlines (format v46, #698): `Style.stroke_off`, omitted while false (§4). Older files show every outline; an older build refuses a v46 file rather than draw an outline the user hid.
