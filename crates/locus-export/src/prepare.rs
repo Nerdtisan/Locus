@@ -10,7 +10,7 @@
 use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
-use crate::pipeline::{ExportModel, Reach, collect};
+use crate::pipeline::{ExportModel, GradientsAs, Reach, collect};
 use crate::profile::{MachineKind, MachineProfile};
 use crate::validate::{Issue, IssueKind, Report, Severity, validate_for};
 use locus_doc::Document;
@@ -24,6 +24,12 @@ pub struct Prepared {
     pub fixes: Vec<Fix>,
     /// Validation of `model` as returned: after the fixes when `auto_fix`.
     pub report: Report,
+    /// Gradients with no hatch settings, left as gradients when the file
+    /// asks for hatch lines (#649); 0 otherwise.
+    pub unhatched: usize,
+    /// Gradient fills in the document, before any became lines: SVG, PDF
+    /// and PNG ask "Gradients as" when there are any (#649).
+    pub gradients: usize,
 }
 
 impl Prepared {
@@ -44,6 +50,18 @@ pub fn prepare(doc: &Document, auto_fix: bool) -> Prepared {
 /// to the layers before validation and ordering.
 #[must_use]
 pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfile>) -> Prepared {
+    prepare_with(doc, auto_fix, profile, GradientsAs::Gradient)
+}
+
+/// [`prepare_for`] with the file's "Gradients as" choice (#649), which SVG,
+/// PDF and PNG take: the other formats pass [`GradientsAs::Gradient`].
+#[must_use]
+pub fn prepare_with(
+    doc: &Document,
+    auto_fix: bool,
+    profile: Option<&MachineProfile>,
+    gradients: GradientsAs,
+) -> Prepared {
     let mut model = collect(doc);
     if let Some(p) = profile {
         p.apply(&mut model);
@@ -52,7 +70,8 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
-    model.hatch_fills(plotter);
+    let gradient_fills = model.fills.iter().filter(|f| f.gradient.is_some()).count();
+    let unhatched = model.hatch_fills_as(plotter, gradients);
     // Nor has it opacity: its strokes stay apart, in the order that travels
     // least (#619).
     if plotter {
@@ -117,6 +136,8 @@ pub fn prepare_for(doc: &Document, auto_fix: bool, profile: Option<&MachineProfi
         model,
         fixes,
         report,
+        unhatched,
+        gradients: gradient_fills,
     }
 }
 
