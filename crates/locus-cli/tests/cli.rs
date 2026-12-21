@@ -280,6 +280,50 @@ fn export_png_with_resolution_and_background() {
     );
 }
 
+/// #649: `--gradients` picks gradient, lines or both; a gradient with no
+/// hatch settings stays a gradient, and a warning says how many.
+#[test]
+fn export_gradients_as_lines_or_both() {
+    let text = |mode: &str| {
+        let svg = scratch(&format!("gradients-{mode}.svg"));
+        let out = run_export("gradients.locus", "svg", &svg, &["--gradients", mode]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            std::fs::read_to_string(&svg).unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (gradient, warn) = text("gradient");
+    assert_eq!(gradient.matches("<linearGradient").count(), 2);
+    assert!(warn.is_empty(), "{warn}");
+    let (lines, warn) = text("lines");
+    assert_eq!(lines.matches("<linearGradient").count(), 1);
+    assert!(
+        warn.contains("warning: 1 gradient has no hatch settings and stays a gradient"),
+        "{warn}"
+    );
+    let (both, _) = text("both");
+    assert_eq!(both.matches("<linearGradient").count(), 3);
+    // Not a gradient format, or not a mode: usage errors.
+    let dxf = scratch("gradients.dxf");
+    assert_eq!(
+        run_export("gradients.locus", "dxf", &dxf, &["--gradients", "lines"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_export("gradients.locus", "svg", &dxf, &["--gradients", "some"])
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
 #[test]
 fn profiles_lists_the_presets() {
     let out = cli(&[s("profiles")]);

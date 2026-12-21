@@ -21,6 +21,7 @@ usage:
   locus-cli export <file.locus> (--format <id> | --profile <id> | --profile-file <profile.json>) [--per-layer]
                    --out <file> [--fix] [--force]
                    [--dpi <n> | --width-px <n>] [--background transparent|white]
+                   [--gradients gradient|lines|both]
                    [--plugin <file.locusplugin>]... [--plugins <dir>]
   locus-cli plugin pack --manifest <plugin.toml> --wasm <file.wasm> --out <file.locusplugin>
                         [--readme <README.md>] [--icon <icon.png>]
@@ -39,6 +40,9 @@ svg, pdf, dxf, png, plus those of exporter plugins given with --plugin (a file) 
 add their findings to validate and export; their errors block export too.
 --dpi (default 300) or --width-px sets a PNG's resolution; --background its
 background (default transparent). They apply to --format png only.
+--gradients (svg, pdf, png) writes each gradient as it says (the default), as the
+hatch lines of its own hatch settings, or both; a gradient with no hatch settings
+stays a gradient, and a warning says how many.
 plugin pack wraps a wasm32 build of a plugin into a checked .locusplugin.
 plugin run runs a generator headlessly and exports its output; params.ron is
 `(key: value, ...)`, and keys left out take the plugin's defaults.
@@ -155,6 +159,11 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 }
                 _ => {}
             }
+            if opts.gradients.is_some() && !matches!(format.as_str(), "svg" | "pdf" | "png") {
+                return Err(CliError::Usage(
+                    "--gradients applies to --format svg, pdf and png only".into(),
+                ));
+            }
             if registry.get(&format).is_none() {
                 return Err(CliError::Usage(format!(
                     "unsupported format `{}` (one of: {})",
@@ -169,7 +178,18 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 doc.profile()
                     .and_then(|id| locus_export::profile::find(id, &[]))
             });
-            let prepared = locus_export::prepare_for(&doc, opts.fix, profile.as_ref());
+            let prepared = locus_export::prepare_with(
+                &doc,
+                opts.fix,
+                profile.as_ref(),
+                opts.gradients.unwrap_or_default(),
+            );
+            if prepared.unhatched > 0 {
+                eprintln!(
+                    "warning: {}",
+                    locus_export::no_hatch_settings_note(prepared.unhatched)
+                );
+            }
             let found = plugin::validator_findings(
                 &opts.plugin_files,
                 opts.plugins_dir.as_deref(),
@@ -271,6 +291,8 @@ struct ExportOpts {
     plugins_dir: Option<PathBuf>,
     /// PNG settings, if any PNG option was given (#332).
     png: Option<locus_export::PngOptions>,
+    /// What SVG, PDF and PNG write gradients as (#649).
+    gradients: Option<locus_export::GradientsAs>,
 }
 
 impl ExportOpts {
@@ -282,6 +304,7 @@ impl ExportOpts {
         let (mut fix, mut force, mut per_layer) = (false, false, false);
         let (mut plugin_files, mut plugins_dir) = (Vec::new(), None);
         let (mut dpi, mut width_px, mut background) = (None, None, None);
+        let mut gradients = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -312,6 +335,14 @@ impl ExportOpts {
                         Some("transparent") => locus_export::Background::Transparent,
                         Some("white") => locus_export::Background::White,
                         _ => return Err("--background is transparent or white".into()),
+                    });
+                }
+                "--gradients" => {
+                    gradients = Some(match it.next().map(String::as_str) {
+                        Some("gradient") => locus_export::GradientsAs::Gradient,
+                        Some("lines") => locus_export::GradientsAs::Lines,
+                        Some("both") => locus_export::GradientsAs::Both,
+                        _ => return Err("--gradients is gradient, lines or both".into()),
                     });
                 }
                 "--format" => format = Some(it.next().ok_or("--format needs a value")?.clone()),
@@ -362,6 +393,7 @@ impl ExportOpts {
             plugin_files,
             plugins_dir,
             png,
+            gradients,
         })
     }
 }

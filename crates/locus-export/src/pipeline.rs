@@ -702,6 +702,30 @@ impl Unstroked {
     }
 }
 
+/// The note for gradients "Hatch lines" can't hatch (#649), in plain words;
+/// the export dialog and the CLI say the same.
+#[must_use]
+pub fn no_hatch_settings_note(n: usize) -> String {
+    if n == 1 {
+        "1 gradient has no hatch settings and stays a gradient".to_owned()
+    } else {
+        format!("{n} gradients have no hatch settings and stay as gradients")
+    }
+}
+
+/// What SVG, PDF and PNG write a gradient as (#649), chosen at export time
+/// for the whole file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum GradientsAs {
+    /// What each gradient says (its own "Lines" setting).
+    #[default]
+    Gradient,
+    /// The hatch lines of each gradient's own settings, in place of it.
+    Lines,
+    /// The gradient with its hatch lines over it.
+    Both,
+}
+
 /// One filled region (SPEC §6.3, #451): its outer loop and holes as closed
 /// paths, filled even-odd so the holes stay open, written under every stroke.
 #[derive(Debug, Clone, PartialEq)]
@@ -925,6 +949,12 @@ impl ExportModel {
     /// before the layer's own, in place of the fill: every one, or only those
     /// set to lines in every format (#599).
     pub fn hatch_fills(&mut self, all: bool) {
+        self.hatch_fills_keeping(all, false);
+    }
+
+    /// [`hatch_fills`](Self::hatch_fills), optionally leaving each gradient
+    /// in place under its lines (#649 "Both").
+    fn hatch_fills_keeping(&mut self, all: bool, keep: bool) {
         let mut lined = std::collections::BTreeSet::new();
         for (i, f) in self.fills.iter_mut().enumerate() {
             let always = f.gradient.as_ref().is_some_and(|(g, _)| g.hatch_always);
@@ -934,7 +964,11 @@ impl ExportModel {
             let Some(l) = self.layers.iter_mut().find(|l| l.id == f.layer) else {
                 continue;
             };
-            let mut lines = std::mem::take(&mut f.hatch);
+            let mut lines = if keep {
+                f.hatch.clone()
+            } else {
+                std::mem::take(&mut f.hatch)
+            };
             // Plain lines in the object's pen: no dashes or extra strokes.
             for p in &mut lines {
                 p.paint = Some(Paint {
@@ -943,7 +977,9 @@ impl ExportModel {
                     ..l.paint(p)
                 });
             }
-            lined.insert(i);
+            if !keep {
+                lined.insert(i);
+            }
             lines.append(&mut l.paths);
             l.paths = lines;
         }
@@ -952,6 +988,41 @@ impl ExportModel {
             i += 1;
             !lined.contains(&(i - 1))
         });
+    }
+
+    /// [`hatch_fills`](Self::hatch_fills) for a file's "Gradients as"
+    /// choice (#649): as the file says per gradient, as the hatch lines each
+    /// one's own settings give (the lines the Machine view shows, #620), or
+    /// both, the lines over the gradient. A pen plotter has no fills, so it
+    /// always gets lines. Returns how many gradients have no hatch settings
+    /// and so stay gradients; one too dense to hatch is already reported
+    /// (#620).
+    pub fn hatch_fills_as(&mut self, plotter: bool, mode: GradientsAs) -> usize {
+        match mode {
+            GradientsAs::Gradient => {
+                self.hatch_fills(plotter);
+                0
+            }
+            GradientsAs::Lines | GradientsAs::Both => {
+                let none = self.without_hatch_settings();
+                self.hatch_fills_keeping(true, !plotter && mode == GradientsAs::Both);
+                none
+            }
+        }
+    }
+
+    /// Gradients that can't be hatched because they have no hatch settings.
+    #[must_use]
+    pub fn without_hatch_settings(&self) -> usize {
+        use locus_doc::gradient::GradientMachine;
+        self.fills
+            .iter()
+            .filter(|f| {
+                f.gradient
+                    .as_ref()
+                    .is_some_and(|(g, _)| !matches!(g.machine, GradientMachine::Hatch { .. }))
+            })
+            .count()
     }
 
     /// This model with every Draw-layer path's extra strokes (#429) added as

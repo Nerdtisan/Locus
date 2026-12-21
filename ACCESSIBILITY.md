@@ -21,8 +21,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   you can't draw or select shapes on it from the keyboard alone.
 - **Some controls have no name yet**, especially icon-only buttons and colour swatches.
 - Moving between panes from the keyboard is incomplete.
-- Contrast has not been checked, there is no high-contrast theme, and there is no
-  reduced-motion setting.
+- The light and dark themes have automated contrast tests against WCAG 2.2 AA (4.5:1 for
+  text, 3:1 for control edges), but the colours of the drawing area itself (selection,
+  handles, snap marks) are not checked yet. There is no high-contrast theme and no
+  reduced-motion setting yet.
 - Changes such as errors, undo or a finished export are not announced.
 
 ## What has been tested
