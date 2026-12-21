@@ -2340,6 +2340,9 @@ mod clicks {
     #[test]
     fn the_canvas_keys_work_after_ctrl_f6_and_after_a_click() {
         let mut rig = Rig::with_a_selected_line();
+        // Nothing selected: the arrows pan (with a selection they nudge).
+        rig.app.state.selection.items.set_all([]);
+        rig.frame(Vec::new());
         for _ in 0..8 {
             if rig.focused() == "Drawing" {
                 break;
@@ -2667,12 +2670,12 @@ mod clicks {
     fn arrows_nudge_the_selection_and_alt_arrows_pan() {
         let mut rig = Rig::with_a_selected_line();
         for _ in 0..8 {
-            if rig.focused() == "Sketch pane" {
+            if rig.focused() == "Drawing" {
                 break;
             }
             rig.key(egui::Key::F6, Modifiers::CTRL);
         }
-        rig.key(egui::Key::Tab, Modifiers::NONE);
+        assert_eq!(rig.focused(), "Drawing");
         let centre = |rig: &Rig| rig.app.state.selection_center().map(|c| (c.x, c.y));
         let (x0, y0) = centre(&rig).unwrap_or_default();
         let cam = rig.app.state.view.camera;

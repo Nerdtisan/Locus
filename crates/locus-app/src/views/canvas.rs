@@ -967,6 +967,11 @@ impl AppState {
         if !resp.has_focus() || self.is_drawing() || !self.tools.typed.is_empty() {
             return;
         }
+        // A drag in progress owns Esc (it puts everything back) and the
+        // arrows; a click now focuses the canvas, so this is common.
+        if ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
         if self.view.marking.is_some() {
             return;
         }
