@@ -1306,7 +1306,7 @@ pub(crate) fn row(
     };
     ui.horizontal(|ui| {
         ui.label("Brush");
-        egui::ComboBox::from_id_salt("style-brush")
+        let combo = egui::ComboBox::from_id_salt("style-brush")
             .selected_text(name)
             .show_ui(ui, |ui| {
                 let none = shared.brush == Some(None);
@@ -1324,6 +1324,7 @@ pub(crate) fn row(
                     ask = Some(Ask::New);
                 }
             });
+        crate::theme::named(combo.response, "Brush");
     });
     let Some(u) = current else {
         return ask;
