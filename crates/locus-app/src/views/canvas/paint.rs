@@ -145,6 +145,9 @@ impl AppState {
             });
             (i.time, force)
         });
+        if force.is_some() {
+            crate::touch::note_pen_pressure(ui.ctx());
+        }
         let world = |p: egui::Pos2| self.view.camera.to_world(p, rect);
         if resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
@@ -521,6 +524,15 @@ mod tests {
             "the tool stays on for the next stroke"
         );
     }
+    /// The pen-pressure hint stays until a pen has reported pressure.
+    #[test]
+    fn the_pen_hint_goes_once_pressure_is_seen() {
+        let ctx = egui::Context::default();
+        assert!(!crate::touch::pen_pressure_seen(&ctx));
+        crate::touch::note_pen_pressure(&ctx);
+        assert!(crate::touch::pen_pressure_seen(&ctx));
+    }
+
     /// Holding the pen still adds no samples; moving or pressing harder does.
     #[test]
     fn a_still_hand_adds_no_samples() {

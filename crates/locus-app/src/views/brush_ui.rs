@@ -62,6 +62,9 @@ pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
     }
 }
 
+/// Shown with a Pen pressure nib until a pen has reported pressure (#688).
+pub(crate) const PEN_HINT: &str = "No pen pressure seen yet. Paint a stroke with the pen. If it stays plain, turn on Use Windows Ink in the pen's driver settings (Wacom: Tablet Properties, Mapping).";
+
 /// A number committed when it is let go or typed: one undo step (#560).
 fn typed(
     ui: &mut Ui,
@@ -1345,6 +1348,13 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
                 }
             });
             ui.end_row();
+            if matches!(var, Variation::Pressure { .. })
+                && !crate::touch::pen_pressure_seen(ui.ctx())
+            {
+                ui.label("");
+                ui.weak(PEN_HINT);
+                ui.end_row();
+            }
         });
     });
     changed.then(|| Brush {
