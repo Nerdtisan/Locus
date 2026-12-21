@@ -39,6 +39,9 @@ eframe = { version = "0.38", default-features = false, features = [
     "persistence",
     "x11",
     "wayland",
+    # Screen readers and speech control (#642). Nothing on Linux yet: see
+    # third_party/accesskit_unix/README.md.
+    "accesskit",
 ] }
 egui = "0.38"
 egui_dock = { version = "0.23", features = ["serde"] }
@@ -80,3 +83,6 @@ strip = true
 # See third_party/paste/README.md; removal is tracked in #99.
 [patch.crates-io]
 paste = { path = "third_party/paste" }
+# No-op SHIM for AccessKit's Linux adapter, whose zbus 5 crates have open
+# advisories. See third_party/accesskit_unix/README.md.
+accesskit_unix = { path = "third_party/accesskit_unix" }
