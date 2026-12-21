@@ -44,7 +44,7 @@ pub fn ui(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>) {
         });
     }
     // The active tool's options (polygon sides, slot width…).
-    ui.horizontal_wrapped(|ui| cx.state.tool_options_ui(ui));
+    ui.horizontal_wrapped(|ui| cx.state.tool_options_ui(ui, false));
     // Two columns as in the mockup; one when the pane is too narrow.
     let cols = if ui.available_width() < 230.0 { 1 } else { 2 };
     egui::Grid::new("palette-checks")

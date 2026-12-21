@@ -323,17 +323,17 @@ impl App {
         self.machine_seen = self.state.machine_preview();
     }
 
-    /// Is the Sketch palette on show? A floating palette is; a docked one
+    /// Is the tab (the Sketch palette, the Inspector) on show? A floating one is; a docked one
     /// only when its tab is the open one in its pane and the pane isn't
     /// collapsed. Otherwise the options bar carries the tool options, so
     /// they show somewhere whatever the layout is. (A short palette
     /// scrolls: its body is a scroll area, and the options come right
     /// after the Linetype row.)
-    fn palette_shows_options(&self) -> bool {
-        if self.windows.iter().any(|w| w.saved.tab == Tab::Palette) {
+    fn tab_on_show(&self, tab: Tab) -> bool {
+        if self.windows.iter().any(|w| w.saved.tab == tab) {
             return true;
         }
-        let Some(path) = self.dock.find_tab(&Tab::Palette) else {
+        let Some(path) = self.dock.find_tab(&tab) else {
             return false;
         };
         let Ok(leaf) = self.dock.leaf(path.node_path()) else {
@@ -931,12 +931,15 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
 
     /// The active tool's options and the next click's prompt.
     fn options_bar(&mut self, ui: &mut egui::Ui) {
-        let palette = self.palette_shows_options();
+        let palette = self.tab_on_show(Tab::Palette);
+        let inspector = self.tab_on_show(Tab::Inspector);
         ui.horizontal_wrapped(|ui| {
-            // The palette holds the tool options; unless it is really on show
-            // they stay here.
+            // The palette holds the tool options and the Inspector the Paint
+            // brush's; unless one is really on show its options stay here.
             if !palette {
-                self.state.tool_options_ui(ui);
+                self.state.tool_options_ui(ui, !inspector);
+            } else if !inspector && self.state.tool() == crate::tools::Tool::Paint {
+                self.state.paint_options_ui(ui);
             }
         });
     }
@@ -1253,7 +1256,9 @@ impl eframe::App for App {
             .frame(crate::theme::bar(ui, tk.panel_2))
             .show(ui, |ui| self.app_bar(ui));
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
-        if !self.palette_shows_options() {
+        if !self.tab_on_show(Tab::Palette)
+            || (self.state.tool() == crate::tools::Tool::Paint && !self.tab_on_show(Tab::Inspector))
+        {
             egui::Panel::top("options").show(ui, |ui| self.options_bar(ui));
         }
         self.shell_requests(ui.ctx());
@@ -2516,86 +2521,96 @@ mod clicks {
         assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
     }
 
-    /// The active tool's options show somewhere whatever the layout is
-    /// (#791 follow-up): with the palette behind another tab in its pane,
-    /// or its pane collapsed, the options bar carries them.
+    /// The Paint brush's options (Smoothing, Contour, Speed affects width)
+    /// live in the Inspector under a "Paint brush" heading, only while Paint
+    /// is the tool, and nowhere in the palette; with the Inspector closed or
+    /// behind another tab the options bar carries them, so they're never
+    /// nowhere (m6-design §5).
     #[test]
-    fn paint_options_show_when_the_palette_is_hidden() {
+    fn paint_options_live_in_the_inspector() {
         use crate::layout::Tab;
+        use egui::epaint::Shape;
         use egui_dock::{TabDestination, TabInsert};
-        let shown = |rig: &Rig| !rig.find_like("Speed affects width").is_empty();
-        let mut rig = Rig::new();
-        rig.app.state.load(locus_doc::Document::new());
+        // Texts drawn, by the pane they fall in (x of the text's origin).
+        fn texts(out: &egui::FullOutput) -> Vec<(String, f32)> {
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.x)),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn settle(rig: &mut Rig) -> Vec<(String, f32)> {
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..3 {
+                out = rig.frame(Vec::new());
+            }
+            texts(&out)
+        }
+        fn count(t: &[(String, f32)], what: &str) -> usize {
+            t.iter().filter(|(s, _)| s == what).count()
+        }
+        let all = ["Paint brush", "Smoothing", "Contour", "Speed affects width"];
+        // A line is selected throughout.
+        let mut rig = Rig::with_a_selected_line();
+        let t = settle(&mut rig);
+        for w in all {
+            assert_eq!(count(&t, w), 0, "{w} shown with Select");
+        }
+        // Paint: all four once, none in the palette's pane.
         rig.app.state.set_tool(Tool::Paint);
-        for _ in 0..4 {
-            rig.frame(Vec::new());
+        let t = settle(&mut rig);
+        for w in all {
+            assert_eq!(count(&t, w), 1, "{w} should show once: {t:?}");
         }
-        assert!(rig.app.palette_shows_options(), "the palette is on show");
-        assert!(shown(&rig), "the row is in the palette");
-        // The palette tabbed behind the Inspector in one pane.
-        let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
         let pal = rig.app.dock.find_tab(&Tab::Palette).unwrap();
-        rig.app.dock.move_tab(
-            pal,
-            TabDestination::Node(insp.node_path(), TabInsert::Append),
-        );
+        let pal_x = rig.app.dock.leaf(pal.node_path()).unwrap().rect.min.x;
         let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
-        rig.app.dock.set_active_tab(insp).unwrap();
-        for _ in 0..4 {
-            rig.frame(Vec::new());
+        let insp_rect = rig.app.dock.leaf(insp.node_path()).unwrap().rect;
+        for w in all {
+            let x = t.iter().find(|(s, _)| s == w).unwrap().1;
+            assert!(
+                x >= insp_rect.min.x - 1.0 && x <= insp_rect.max.x,
+                "{w} not in Inspector"
+            );
+            let _ = pal_x;
         }
-        assert!(!rig.app.palette_shows_options(), "palette is behind a tab");
-        assert!(shown(&rig), "the row moved to the options bar");
-        // Bring the palette tab to the front: the row is in it again.
+        // Setting one edits no document and adds no undo step, even with
+        // something selected.
+        let before = rig.app.state.doc.sketcher.document().clone();
+        let label = rig.app.state.undo_label().map(str::to_string);
+        rig.app.state.tools.paint.speed_width = !rig.app.state.tools.paint.speed_width;
+        settle(&mut rig);
+        assert!(rig.app.state.doc.sketcher.document() == &before);
+        assert_eq!(rig.app.state.undo_label().map(str::to_string), label);
+        // The Inspector behind another tab: the options bar has them.
+        let pal = rig.app.dock.find_tab(&Tab::Palette).unwrap();
+        let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
+        rig.app.dock.move_tab(
+            insp,
+            TabDestination::Node(pal.node_path(), TabInsert::Append),
+        );
         let pal = rig.app.dock.find_tab(&Tab::Palette).unwrap();
         rig.app.dock.set_active_tab(pal).unwrap();
-        for _ in 0..4 {
-            rig.frame(Vec::new());
+        assert!(!rig.app.tab_on_show(Tab::Inspector));
+        let t = settle(&mut rig);
+        for w in all {
+            assert_eq!(count(&t, w), 1, "{w} in the options bar once: {t:?}");
         }
-        assert!(rig.app.palette_shows_options());
-        assert!(shown(&rig));
-        // A collapsed pane hides it too.
-        let pal = rig.app.dock.find_tab(&Tab::Palette).unwrap();
-        rig.app.dock.leaf_mut(pal.node_path()).unwrap().collapsed = true;
-        assert!(!rig.app.palette_shows_options(), "collapsed pane");
-    }
-
-    /// Only the active tool's options show, under its name: Select has no
-    /// Paint options; Paint (Shift+B) shows the heading and all three.
-    #[test]
-    fn paint_options_show_only_for_paint_under_a_heading() {
-        use egui::epaint::Shape;
-        fn texts(out: &egui::FullOutput) -> String {
-            let mut v = String::new();
-            for c in &out.shapes {
-                if let Shape::Text(t) = &c.shape {
-                    v.push_str(t.galley.text());
-                    v.push('|');
-                }
-            }
-            v
+        // And the Inspector in front again: back there, once.
+        let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
+        rig.app.dock.set_active_tab(insp).unwrap();
+        assert!(rig.app.tab_on_show(Tab::Inspector));
+        assert!(!rig.app.tab_on_show(Tab::Palette));
+        let t = settle(&mut rig);
+        for w in all {
+            assert_eq!(count(&t, w), 1, "{w} once: {t:?}");
         }
-        let mut rig = Rig::new();
-        rig.app.state.load(locus_doc::Document::new());
-        rig.app.state.set_tool(Tool::Select);
-        let mut out = rig.frame(Vec::new());
-        for _ in 0..3 {
-            out = rig.frame(Vec::new());
-        }
-        let t = texts(&out);
-        assert!(
-            !t.contains("Speed affects width") && !t.contains("Paint brush"),
-            "{t}"
-        );
-        rig.app.state.set_tool(Tool::Paint);
-        let mut out = rig.frame(Vec::new());
-        for _ in 0..3 {
-            out = rig.frame(Vec::new());
-        }
-        let t = texts(&out);
-        for want in ["Paint brush", "Smoothing", "Contour", "Speed affects width"] {
-            assert!(t.contains(want), "{want} missing in {t}");
-        }
+        // A collapsed pane hides its tab too.
+        let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
+        rig.app.dock.leaf_mut(insp.node_path()).unwrap().collapsed = true;
+        assert!(!rig.app.tab_on_show(Tab::Inspector), "collapsed pane");
     }
 
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
