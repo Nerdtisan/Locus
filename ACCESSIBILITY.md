@@ -22,6 +22,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - Ctrl+] and Ctrl+[ select the next and previous point of the selected object; the status line
   says which ("Point 3 of 8: x, y") and a screen reader reads it out. With a point selected,
   the Inspector's X and Y boxes move it, as dragging would.
+- A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
+  of the shape's box.
 
 ## Known limitations
 
