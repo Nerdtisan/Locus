@@ -9,6 +9,8 @@ use egui::Pos2;
 use locus_doc::{ConstraintId, RecipeId};
 
 pub struct ViewState {
+    /// The pane Ctrl+F6 moved to: it takes the keyboard focus when drawn (#642).
+    pub(crate) focus_pane: Option<crate::layout::Tab>,
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
     pub(crate) dropped_brush: Option<crate::views::brushes::Pick>,
@@ -115,6 +117,7 @@ pub struct Marking {
 impl Default for ViewState {
     fn default() -> Self {
         Self {
+            focus_pane: None,
             dropped_brush: None,
             far_brush: None,
             camera: View::default(),

@@ -44,7 +44,8 @@ fn nib_size(width: f64) -> f64 {
 }
 
 /// A new nib for strokes `width` mm wide: 45°, a fifth as thick as it is
-/// wide.
+/// wide, and sized by a pen's pressure (#688; a mouse stroke draws it at its
+/// plain size). The Inspector's and the Brushes panel's "New nib" both use it.
 pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
     let name = (1..)
         .map(|i| format!("Nib {i}"))
@@ -56,10 +57,13 @@ pub(crate) fn new_nib(doc: &Document, width: f64) -> Brush {
             angle: core::f64::consts::FRAC_PI_4,
             roundness: 0.2,
             size: nib_size(width),
-            variation: Variation::Fixed,
+            variation: Variation::Pressure { amount: 0.8 },
         },
     }
 }
+
+/// Shown with a Pen pressure nib until a pen has reported pressure (#688).
+pub(crate) const PEN_HINT: &str = "No pen pressure seen yet. Paint a stroke with the pen. If it stays plain, turn on Use Windows Ink in the pen's driver settings (Wacom: Tablet Properties, Mapping).";
 
 /// A number committed when it is let go or typed: one undo step (#560).
 fn typed(
@@ -1296,19 +1300,45 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
             }
             ui.weak("Variation");
             ui.horizontal(|ui| {
-                let mut on = matches!(var, Variation::Random { .. });
-                if crate::theme::checkbox(ui, &mut on, "Random")
-                    .on_hover_text("Each object gets its own size, from its seed")
-                    .changed()
-                {
-                    var = if on {
-                        Variation::Random { amount: 0.3 }
-                    } else {
-                        Variation::Fixed
-                    };
-                    changed = true;
-                }
-                if let Variation::Random { amount } = &mut var {
+                // The amount carries over between Random and Pen pressure.
+                let amount = match var {
+                    Variation::Random { amount } | Variation::Pressure { amount } => amount,
+                    Variation::Fixed => 0.0,
+                };
+                let shown = match var {
+                    Variation::Fixed => "Fixed",
+                    Variation::Random { .. } => "Random",
+                    Variation::Pressure { .. } => "Pen pressure",
+                };
+                let combo = egui::ComboBox::from_id_salt("nib-variation")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for (name, tip, next) in [
+                            ("Fixed", "Every line has the nib's size", Variation::Fixed),
+                            (
+                                "Random",
+                                "Each object gets its own size, from its seed",
+                                Variation::Random {
+                                    amount: if amount > 0.0 { amount } else { 0.3 },
+                                },
+                            ),
+                            (
+                                "Pen pressure",
+                                "The nib grows and shrinks with how hard a pen pressed (Paint brush with a pen); lines with no pen pressure stay the nib's size",
+                                Variation::Pressure {
+                                    amount: if amount > 0.0 { amount } else { 0.6 },
+                                },
+                            ),
+                        ] {
+                            let on = name == shown;
+                            if ui.selectable_label(on, name).on_hover_text(tip).clicked() && !on {
+                                var = next;
+                                changed = true;
+                            }
+                        }
+                    });
+                crate::theme::named(combo.response, "Variation");
+                if let Variation::Random { amount } | Variation::Pressure { amount } = &mut var {
                     let mut p = *amount * 100.0;
                     let tip = "How far the size may vary";
                     if typed(ui, "vary", &mut p, 0.5, 0.0..=100.0, " %", tip) {
@@ -1320,6 +1350,10 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
             ui.end_row();
         });
     });
+    // Under the fields, wrapped: in the grid it ran off the panel.
+    if matches!(var, Variation::Pressure { .. }) && !crate::touch::pen_pressure_seen(ui.ctx()) {
+        ui.add(egui::Label::new(egui::RichText::new(PEN_HINT).weak()).wrap());
+    }
     changed.then(|| Brush {
         kind: BrushKind::Calligraphic {
             angle: deg.to_radians(),
@@ -1368,7 +1402,7 @@ pub(crate) fn row(
     };
     ui.horizontal(|ui| {
         ui.label("Brush");
-        let combo = egui::ComboBox::from_id_salt("style-brush")
+        let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("style-brush"), ui)
             .selected_text(name)
             .show_ui(ui, |ui| {
                 let none = shared.brush == Some(None);

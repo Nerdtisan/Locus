@@ -39,16 +39,16 @@ struct Span {
 }
 
 impl Nib {
-    fn is_flat(&self) -> bool {
+    pub(crate) fn is_flat(&self) -> bool {
         self.b <= FLAT
     }
 
-    fn is_round(&self) -> bool {
+    pub(crate) fn is_round(&self) -> bool {
         (self.a - self.b).abs() <= 1e-12
     }
 
     /// Half the nib's extent along x and y.
-    fn reach(&self) -> Vec2 {
+    pub(crate) fn reach(&self) -> Vec2 {
         let (s, c) = self.angle.sin_cos();
         Vec2::new(
             (self.a * c).hypot(self.b * s),
