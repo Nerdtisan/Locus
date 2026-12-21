@@ -812,6 +812,13 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.poly(&[(6.5, 7.0), (9.0, 9.5), (7.0, 12.0), (4.0, 9.0)], true);
             d.poly(&[(4.0, 9.0), (7.0, 12.0), (2.0, 14.0)], true);
         }
+        "view.colours" => {
+            // Four swatches.
+            d.rect(2.0, 2.0, 7.0, 7.0);
+            d.rect(9.0, 2.0, 14.0, 7.0);
+            d.rect(2.0, 9.0, 7.0, 14.0);
+            d.rect(9.0, 9.0, 14.0, 14.0);
+        }
         "view.shortcuts" => {
             // A keyboard.
             d.rect(1.5, 4.0, 14.5, 12.5);

@@ -15,7 +15,7 @@ use locus_export::library::{self, Choice, Fate, ImportPlan, Incoming, LibKind, L
 use crate::settings::Settings;
 
 /// The kinds, in the order the windows list them.
-pub const KINDS: [LibKind; 6] = LibKind::ALL;
+pub const KINDS: [LibKind; 7] = LibKind::ALL;
 
 /// The export window: which kinds go into the file.
 #[derive(Debug)]
@@ -218,6 +218,7 @@ fn file_name(kinds: &BTreeSet<LibKind>) -> String {
         [LibKind::Dashes] => "dash-presets.locuslib".to_owned(),
         [LibKind::Strokes] => "stroke-presets.locuslib".to_owned(),
         [LibKind::Brushes] => "brushes.locuslib".to_owned(),
+        [LibKind::Schemes] => "colour-schemes.locuslib".to_owned(),
         [LibKind::Machines] => "machine-profiles.locuslib".to_owned(),
         [LibKind::Toolbar] => "toolbar-pins.locuslib".to_owned(),
         _ => "library.locuslib".to_owned(),
@@ -395,6 +396,11 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
                 crate::views::brush_ui::picture(ui, b, egui::vec2(48.0, 20.0));
             }
         }
+        LibKind::Schemes => {
+            if let Some(s) = lib.schemes.get(index) {
+                crate::views::colours::strip(ui, &s.colours);
+            }
+        }
         LibKind::Dashes => {
             if let Some(d) = lib.dashes.get(index) {
                 crate::views::style::dash_picture(ui, &d.dash);
@@ -414,6 +420,10 @@ fn picture(ui: &mut Ui, lib: &Library, kind: LibKind, index: usize) {
 fn details(lib: &Library, kind: LibKind, i: usize) -> Option<String> {
     match kind {
         LibKind::Gradients | LibKind::Dashes | LibKind::Strokes | LibKind::Brushes => None,
+        LibKind::Schemes => lib.schemes.get(i).map(|s| match s.colours.len() {
+            1 => "1 colour".to_owned(),
+            n => format!("{n} colours"),
+        }),
         LibKind::Machines => lib.machines.get(i).map(|m| {
             let format = m.format.to_uppercase();
             m.bed.as_ref().map_or(format.clone(), |b| {
@@ -491,6 +501,7 @@ fn name_of(lib: &Library, kind: LibKind, i: usize) -> String {
         LibKind::Dashes => lib.dashes.get(i).map(|d| d.name.clone()),
         LibKind::Strokes => lib.strokes.get(i).map(|s| s.name.clone()),
         LibKind::Brushes => lib.brushes.get(i).map(|b| b.name.clone()),
+        LibKind::Schemes => lib.schemes.get(i).map(|s| s.name.clone()),
         LibKind::Machines => lib.machines.get(i).map(|m| m.name.clone()),
         LibKind::Toolbar => lib
             .toolbar

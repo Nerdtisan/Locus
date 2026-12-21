@@ -18,6 +18,8 @@ use egui::{
     Color32, CornerRadius, Response, RichText, Role, Sense, Stroke, StrokeKind, Theme, Ui, Visuals,
     Widget, WidgetInfo, WidgetText, pos2, vec2,
 };
+use locus_export::library::{LibColour, LibScheme};
+use std::sync::Arc;
 
 /// One theme's tokens, named as in the mockup's CSS.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -905,29 +907,232 @@ pub fn named(resp: Response, name: &str) -> Response {
     resp
 }
 
-/// A swatch `size` px square (the Browser's layer rows use the mockup's
-/// small `.sw`).
-pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
-    let radius = if size < SWATCH { 2 } else { FIELD_RADIUS };
-    let resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().interact_size = vec2(size, size);
-            #[allow(clippy::disallowed_methods)] // wrapped here, once
-            ui.color_edit_button_srgb(srgb)
-        })
-        .inner;
-    if ui.is_rect_visible(resp.rect) {
-        // Repaint egui's square-cornered button as the mockup's swatch.
+/// The colour scheme whose colours show under every colour picker (#623).
+fn picker_scheme_id() -> egui::Id {
+    egui::Id::unique("locus.picker.scheme")
+}
+
+/// Sets the scheme the colour pickers show; `None` shows none. Called once
+/// a frame by the app, before anything is drawn.
+pub fn set_picker_scheme(ctx: &egui::Context, scheme: Option<&LibScheme>) {
+    let id = picker_scheme_id();
+    ctx.data_mut(|d| match scheme.filter(|s| !s.colours.is_empty()) {
+        None => d.remove::<Arc<LibScheme>>(id),
+        Some(s) => {
+            if d.get_temp::<Arc<LibScheme>>(id).as_deref() != Some(s) {
+                d.insert_temp(id, Arc::new(s.clone()));
+            }
+        }
+    });
+}
+
+/// `#rrggbb`, as a colour with no name is shown.
+#[must_use]
+pub fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// One colour of a scheme, as a square to click (#623). Its name and value
+/// are its tooltip and its accessible label.
+pub fn colour_tile(
+    ui: &mut Ui,
+    id: egui::Id,
+    colour: &LibColour,
+    size: f32,
+    selected: bool,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    let label = if colour.name.is_empty() {
+        hex(colour.rgb)
+    } else {
+        format!("{} {}", colour.name, hex(colour.rgb))
+    };
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
+    if ui.is_rect_visible(rect) {
         let t = tokens(ui);
         let p = ui.painter();
-        let r = resp.rect;
+        let [r, g, b] = colour.rgb;
+        p.rect_filled(rect.shrink(1.0), 3, Color32::from_rgb(r, g, b));
+        let edge = if selected || resp.hovered() || resp.has_focus() {
+            Stroke::new(1.5, t.accent)
+        } else {
+            Stroke::new(1.0, t.line)
+        };
+        p.rect_stroke(rect, 4, edge, StrokeKind::Inside);
+    }
+    resp.on_hover_text(label)
+}
+
+/// The chosen scheme's colours, under a picker's wheel. A click copies the
+/// colour into `srgb`; true when one was clicked.
+fn picker_scheme(ui: &mut Ui, srgb: &mut [u8; 3]) -> bool {
+    let Some(s) = ui.data(|d| d.get_temp::<Arc<LibScheme>>(picker_scheme_id())) else {
+        return false;
+    };
+    let mut clicked = false;
+    ui.separator();
+    ui.set_max_width(ui.spacing().slider_width);
+    ui.add(egui::Label::new(egui::RichText::new(&s.name).small().weak()).truncate());
+    egui::ScrollArea::vertical()
+        .id_salt("locus.picker.colours")
+        .max_height(92.0)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (i, c) in s.colours.iter().enumerate() {
+                    let id = egui::Id::unique(("locus.picker.tile", i));
+                    if colour_tile(ui, id, c, 20.0, c.rgb == *srgb).clicked() {
+                        *srgb = c.rgb;
+                        clicked = true;
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// The colour picker: numbers, the colour, a saturation and brightness
+/// square and a hue bar; true when the colour changed. Drawn as meshes, not
+/// with egui's picker: that one's gradients are textures in a cache every
+/// window's frame empties, so with two panes in windows of their own they
+/// are freed before the main window draws them (#623).
+fn picker(ui: &mut Ui, key: egui::Id, srgb: &mut [u8; 3]) -> bool {
+    use egui::ecolor::HsvaGamma;
+    let before = *srgb;
+    let from = |[r, g, b]: [u8; 3]| HsvaGamma::from(Color32::from_rgb(r, g, b));
+    // Black and grey have no hue of their own: keep the one being edited.
+    let mut hsv = match ui.data(|d| d.get_temp::<([u8; 3], HsvaGamma)>(key)) {
+        Some((rgb, hsv)) if rgb == *srgb => hsv,
+        _ => from(*srgb),
+    };
+    ui.horizontal(|ui| {
+        for (value, name) in srgb.iter_mut().zip(["R ", "G ", "B "]) {
+            ui.add(egui::DragValue::new(value).speed(0.5).prefix(name));
+        }
+    });
+    if *srgb != before {
+        hsv = from(*srgb);
+    }
+    let edited = hsv;
+    let width = ui.spacing().slider_width;
+    let bar = vec2(width, ui.spacing().interact_size.y);
+    let (now, _) = ui.allocate_exact_size(bar, egui::Sense::hover());
+
+    let field = |ui: &mut Ui, size: egui::Vec2, label: &'static str| {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, enabled, label));
+        let at = resp.interact_pointer_pos().map(|p| {
+            let t = (p - rect.min) / rect.size();
+            vec2(t.x.clamp(0.0, 1.0), t.y.clamp(0.0, 1.0))
+        });
+        (rect, at)
+    };
+    let (square, at) = field(ui, vec2(width, width), "Saturation and brightness");
+    if let Some(t) = at {
+        (hsv.s, hsv.v) = (t.x, 1.0 - t.y);
+    }
+    let (hue, at) = field(ui, bar, "Hue");
+    if let Some(t) = at {
+        hsv.h = t.x;
+    }
+    if hsv != edited {
+        let c = Color32::from(hsv);
+        *srgb = [c.r(), c.g(), c.b()];
+    }
+    ui.data_mut(|d| d.insert_temp(key, (*srgb, hsv)));
+
+    let p = ui.painter();
+    let [r, g, b] = *srgb;
+    p.rect_filled(now, FIELD_RADIUS, Color32::from_rgb(r, g, b));
+    let opaque = |h, s, v| Color32::from(HsvaGamma { h, s, v, a: 1.0 });
+    p.add(gradient_mesh(square, [24, 24], |x, y| {
+        opaque(hsv.h, x, 1.0 - y)
+    }));
+    p.add(gradient_mesh(hue, [36, 1], |x, _| opaque(x, 1.0, 1.0)));
+    let ring = |c: Color32| {
+        let light = u32::from(c.r()) * 3 + u32::from(c.g()) * 6 + u32::from(c.b()) > 1275;
+        Stroke::new(
+            1.5,
+            if light {
+                Color32::BLACK
+            } else {
+                Color32::WHITE
+            },
+        )
+    };
+    let at = square.min + square.size() * vec2(hsv.s, 1.0 - hsv.v);
+    let chosen = opaque(hsv.h, hsv.s, hsv.v);
+    p.circle(at, 8.0, chosen, ring(chosen));
+    let at = egui::pos2(hue.left() + hue.width() * hsv.h, hue.center().y);
+    let chosen = opaque(hsv.h, 1.0, 1.0);
+    p.circle(at, hue.height() * 0.4, chosen, ring(chosen));
+    *srgb != before
+}
+
+/// A rectangle shaded by `colour_at`, which takes a point as fractions of
+/// the width and the height: a grid of `cells` with a colour at each corner.
+fn gradient_mesh(
+    rect: egui::Rect,
+    [columns, rows]: [u32; 2],
+    colour_at: impl Fn(f32, f32) -> Color32,
+) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    for row in 0..=rows {
+        for column in 0..=columns {
+            let t = vec2(column as f32 / columns as f32, row as f32 / rows as f32);
+            mesh.colored_vertex(rect.min + rect.size() * t, colour_at(t.x, t.y));
+            if column < columns && row < rows {
+                let i = row * (columns + 1) + column;
+                let below = i + columns + 1;
+                mesh.add_triangle(i, i + 1, below);
+                mesh.add_triangle(i + 1, below + 1, below);
+            }
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// A swatch `size` px square (the Browser's layer rows use the mockup's
+/// small `.sw`). A click opens egui's colour picker, with the chosen colour
+/// scheme's colours under it (#623).
+pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
+    let radius = if size < SWATCH { 2 } else { FIELD_RADIUS };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::ColorWell, enabled, "Color");
+        info.current_text_value = Some(hex(*srgb));
+        info
+    });
+    egui::Popup::menu(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.spacing_mut().slider_width = 275.0;
+            if picker(ui, resp.id.with("locus.picker"), srgb) {
+                resp.mark_changed();
+            }
+            if picker_scheme(ui, srgb) {
+                resp.mark_changed();
+            }
+        });
+    if ui.is_rect_visible(rect) {
+        let t = tokens(ui);
+        let p = ui.painter();
+        let r = rect;
         p.rect_filled(r, 0.0, ui.visuals().panel_fill);
         p.rect_filled(
             r.shrink(1.0),
             radius - 1,
             Color32::from_rgb(srgb[0], srgb[1], srgb[2]),
         );
-        let edge = if resp.hovered() { t.accent } else { t.border };
+        let edge = if resp.hovered() || resp.has_focus() {
+            t.accent
+        } else {
+            t.border
+        };
         p.rect_stroke(r, radius, Stroke::new(t.stroke, edge), StrokeKind::Inside);
     }
     resp
@@ -945,6 +1150,153 @@ pub fn bar(ui: &egui::Ui, fill: Color32) -> egui::Frame {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    /// #623: the picker's square and hue bar set the colour.
+    #[cfg(debug_assertions)] // finds the widgets by label, a debug-build facility
+    #[test]
+    fn the_picker_square_and_hue_bar_set_the_colour() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        let mut srgb = [255, 0, 0];
+        let frame = |events: Vec<egui::Event>, srgb: &mut [u8; 3]| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800.0, 800.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    ui.spacing_mut().slider_width = 200.0;
+                    picker(ui, egui::Id::unique("test"), srgb);
+                })
+                .cleared();
+        };
+        let find = |label: &str| {
+            ctx.viewport(|v| {
+                let mut all = v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter());
+                all.find(|w| {
+                    let info = v.prev_pass.widgets.info(w.id);
+                    info.is_some_and(|i| i.label.as_deref() == Some(label))
+                })
+                .map(|w| w.rect)
+            })
+        };
+        let click = |at: egui::Pos2, srgb: &mut [u8; 3]| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(at)], srgb);
+            frame(vec![press(true)], srgb);
+            frame(vec![press(false)], srgb);
+            frame(vec![], srgb);
+        };
+        frame(vec![], &mut srgb);
+        frame(vec![], &mut srgb);
+        let (Some(square), Some(hue)) = (find("Saturation and brightness"), find("Hue")) else {
+            panic!("the square or the hue bar is missing");
+        };
+        assert_eq!(srgb, [255, 0, 0], "drawing changes nothing");
+        click(square.left_bottom() + vec2(100.0, -0.5), &mut srgb);
+        assert!(srgb.iter().all(|c| *c < 8), "the bottom is black: {srgb:?}");
+        click(hue.left_center() + vec2(hue.width() / 3.0, 0.0), &mut srgb);
+        click(square.right_top() + vec2(-0.5, 0.5), &mut srgb);
+        let [r, g, b] = srgb;
+        assert!(
+            g > 240 && r < 40 && b < 40,
+            "a third along is green: {srgb:?}"
+        );
+    }
+
+    /// #623: the chosen scheme's colours are under the picker, and a click
+    /// on one copies it in and reports a change.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_picker_takes_a_colour_from_the_scheme() {
+        let ctx = egui::Context::default();
+        let scheme = LibScheme {
+            uid: 1,
+            name: "Autumn".to_owned(),
+            colours: vec![
+                LibColour {
+                    name: "Rust".to_owned(),
+                    rgb: [183, 65, 14],
+                },
+                LibColour {
+                    name: String::new(),
+                    rgb: [255, 191, 0],
+                },
+            ],
+        };
+        let mut srgb = [0, 0, 0];
+        let frame = |events: Vec<egui::Event>, srgb: &mut [u8; 3]| {
+            let mut changed = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800.0, 800.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    set_picker_scheme(ui.ctx(), Some(&scheme));
+                    changed = swatch(ui, srgb).changed();
+                })
+                .cleared();
+            changed
+        };
+        let click = |at: egui::Pos2| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(at), press(true)],
+                vec![press(false)],
+                vec![],
+                vec![],
+            ]
+        };
+        frame(vec![], &mut srgb);
+        for e in click(egui::pos2(16.0, 16.0)) {
+            frame(e, &mut srgb);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "opened");
+        assert_eq!(srgb, [0, 0, 0], "opening changes nothing");
+        let tile = egui::Id::unique(("locus.picker.tile", 1usize));
+        let at = ctx.read_response(tile).unwrap().rect.center();
+        let mut changed = false;
+        for e in click(at) {
+            changed |= frame(e, &mut srgb);
+        }
+        assert_eq!(srgb, [255, 191, 0]);
+        assert!(changed, "the caller is told");
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "stays open, as the wheel does"
+        );
+    }
+
+    #[test]
+    fn an_empty_scheme_shows_nothing_under_the_picker() {
+        let ctx = egui::Context::default();
+        let empty = LibScheme {
+            uid: 1,
+            name: "Empty".to_owned(),
+            colours: Vec::new(),
+        };
+        set_picker_scheme(&ctx, Some(&empty));
+        assert!(ctx.data(|d| d.get_temp::<Arc<LibScheme>>(picker_scheme_id()).is_none()));
+    }
 
     /// The token values are the mockup's.
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The live user library (#571 step 2, ADR 0020): where `library.locuslib`
-//! is kept, the move of gradient presets, brushes, machine profiles and
-//! toolbar pins out of the settings, backups, and merging with another Locus that shares the file.
+//! is kept, the move of gradient presets, brushes, colour schemes, machine
+//! profiles and toolbar pins out of the settings, backups, and merging with another Locus that shares the file.
 //!
 //! The library in use is `Settings::library`; this module reads it in,
 //! writes it out when it changes, and merges what another computer (or a
@@ -25,7 +25,7 @@ pub const BACKUPS: usize = 5;
 /// The kinds moved out of the settings. A version that moves one more adds
 /// it here: only the kinds not moved yet are taken from the settings, so
 /// what was deleted from the library since an earlier move stays deleted.
-pub const MOVED_KINDS: [&str; 4] = ["gradients", "brushes", "machines", "toolbar"];
+pub const MOVED_KINDS: [&str; 5] = ["gradients", "brushes", "schemes", "machines", "toolbar"];
 
 /// The names a [`Store`] knows. Each store maps them to a file or a key.
 pub const LIBRARY: &str = "library";
@@ -360,6 +360,7 @@ impl LibraryState {
             Home::Settings => {
                 // Not moved yet: the settings keep it, as before.
                 settings.brushes.clone_from(&settings.library.brushes);
+                settings.schemes.clone_from(&settings.library.schemes);
                 settings.profiles.clone_from(&settings.library.machines);
                 settings.stored_pins.clone_from(&settings.library.toolbar);
                 settings.gradient_presets = settings
@@ -522,6 +523,9 @@ pub fn from_settings(settings: &Settings, kinds: &[&str]) -> Library {
     if !kinds.contains(&"brushes") {
         lib.brushes.clear();
     }
+    if !kinds.contains(&"schemes") {
+        lib.schemes.clear();
+    }
     if !kinds.contains(&"machines") {
         lib.machines.clear();
     }
@@ -545,6 +549,7 @@ fn all_from_settings(settings: &Settings) -> Library {
     Library {
         gradients,
         brushes: settings.brushes.clone(),
+        schemes: settings.schemes.clone(),
         machines: settings.profiles.clone(),
         toolbar: settings.stored_pins.clone(),
         ..Library::default()
