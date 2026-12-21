@@ -48,6 +48,15 @@ pub struct PaintStroke {
     factor: f64,
 }
 
+/// How the live Paint stroke is drawn (#791).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewLook {
+    /// At its real width, as finished strokes with "Stroke width" on.
+    Width,
+    /// A thin line, as finished strokes with "Stroke width" off.
+    Hairline,
+}
+
 /// The preview stops growing at this many triangles: a stroke that long is
 /// still committed whole, it just draws its last stretch plainly.
 const PREVIEW_MAX_TRIS: usize = 400_000;
@@ -308,11 +317,35 @@ impl AppState {
         }
     }
 
+    /// How the stroke being painted is shown: at its width when the
+    /// "Stroke width" view option is on, else as a thin line (#791).
+    pub(crate) fn paint_preview(&self) -> PreviewLook {
+        if self.stroke_preview() {
+            PreviewLook::Width
+        } else {
+            PreviewLook::Hairline
+        }
+    }
+
     /// The stroke being painted, drawn as the hand goes.
     pub(crate) fn draw_paint_preview(&self, frame: &crate::render::Frame<'_>) {
         let Some(s) = &self.tools.paint_stroke else {
             return;
         };
+        // Like finished lines, the preview follows "Stroke width": off, it is
+        // the thin line the stroke will be, so release is no jump (#791).
+        if self.paint_preview() == PreviewLook::Hairline {
+            let pts: Vec<egui::Pos2> = s
+                .samples
+                .iter()
+                .map(|p| frame.view.to_screen(p.pos, frame.rect))
+                .collect();
+            frame.painter.add(egui::Shape::line(
+                pts,
+                egui::Stroke::new(1.5, frame.pal.hover),
+            ));
+            return;
+        }
         // The stroke as it will be (#791), in the active layer's colour.
         let [r, g, b] = self
             .document()
@@ -942,5 +975,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The live stroke follows the "Stroke width" option, as finished lines
+    /// do: off it is a thin line, on it has its width (#791).
+    #[test]
+    fn the_preview_follows_the_stroke_width_option() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let on = c.stroke_preview();
+        let look = |c: &AppState| c.paint_preview();
+        let want = |on| {
+            if on {
+                PreviewLook::Width
+            } else {
+                PreviewLook::Hairline
+            }
+        };
+        assert_eq!(look(&c), want(on));
+        c.set_stroke_preview(!on);
+        assert_eq!(look(&c), want(!on));
+        c.set_stroke_preview(on);
+        assert_eq!(look(&c), want(on));
     }
 }
