@@ -1063,12 +1063,17 @@ impl Viewer<'_> {
             self.state.view.focus_pane = None;
         }
         if r.has_focus() {
-            ui.painter().rect_stroke(
-                area.shrink(1.0),
-                0.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
+            // On a layer of its own: the canvas paints over its own pane.
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
+            ui.ctx()
+                .layer_painter(layer)
+                .with_clip_rect(area)
+                .rect_stroke(
+                    area.shrink(1.0),
+                    0.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
         }
     }
 }
