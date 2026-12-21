@@ -244,7 +244,7 @@ mod tests {
         }
     }
 
-    const DIALOG_ICONS: [&str; 11] = [
+    const DIALOG_ICONS: [&str; 12] = [
         "modify.width",
         "modify.offset",
         "modify.move",
@@ -252,6 +252,7 @@ mod tests {
         "modify.scale",
         "sketch.pattern_rect",
         "sketch.pattern_circ",
+        "sketch.pattern_path",
         "sketch.mirror",
         "sketch.text",
         "modify.fillet",

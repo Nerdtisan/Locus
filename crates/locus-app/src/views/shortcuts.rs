@@ -102,11 +102,12 @@ impl ShortcutsView {
     pub fn ui(&mut self, ui: &mut egui::Ui, reg: &Registry) {
         ui.horizontal(|ui| {
             ui.label("Filter");
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("key or action")
                     .desired_width(160.0),
             );
+            crate::theme::named(r, "Filter shortcuts");
         });
         ui.weak("? shows or hides this pane. Drag its tab to dock it anywhere.");
         ui.separator();

@@ -126,7 +126,8 @@ pub(crate) fn icon_button(ui: &mut Ui, icon: &str, label: &str, on: bool) -> egu
     }
     let icon_rect = egui::Rect::from_center_size(r.center(), vec2(16.0, 16.0));
     crate::views::icons::paint(ui.painter(), icon_rect, icon, label, ink);
-    resp
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    crate::theme::named(resp, label)
 }
 
 /// The hover text: the label, its first key and its hint.
@@ -148,10 +149,8 @@ fn action(ui: &mut Ui, reg: &Registry, cx: &mut Cx<'_>, id: &str) {
     };
     let on = a.op.kind() == actions::ActionKind::Toggle && reg.is_on(a, cx.state, cx.settings);
     let tip = tooltip(ui.ctx(), a);
-    if icon_button(ui, id, &a.label, on)
-        .on_hover_text(tip)
-        .clicked()
-    {
+    let r = icon_button(ui, id, &a.label, on).on_hover_text(tip);
+    if crate::theme::named(r, &a.label).clicked() {
         reg.run(a, cx);
     }
 }
@@ -173,6 +172,7 @@ fn menu(
         _ => false,
     };
     let resp = icon_button(ui, icon, title, on).on_hover_text(format!("{title} ▾"));
+    let resp = crate::theme::named(resp, title);
     egui::Popup::menu(&resp)
         .align(RectAlign::TOP_END)
         .gap(6.0)

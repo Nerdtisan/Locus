@@ -28,6 +28,7 @@ pub mod recipes;
 pub mod ribbon;
 pub mod shortcuts;
 pub mod style;
+mod style_presets;
 pub mod text_ui;
 pub mod tool_options;
 pub mod tool_search;

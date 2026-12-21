@@ -1,0 +1,52 @@
+# Accessibility
+
+We want Locus to be usable with a screen reader, by voice, from the keyboard, and with low
+vision. **WCAG 2.2 AA is our target. Locus has not been evaluated against it, and we don't
+claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/Locus/issues/642).
+
+## What has been done
+
+- On Windows, Locus describes its menus, buttons, fields and dialogs to the system
+  (through [AccessKit](https://accesskit.dev) and UI Automation).
+- The same support is built into the macOS app. It has not been tried with VoiceOver.
+- The right-click menu opens from the keyboard (Shift+F10 or the Menu key).
+- The font list in the Text dialog works from the keyboard, including resizing it.
+
+## Known limitations
+
+- **Linux has no screen reader support yet.** AccessKit's Linux adapter is switched off
+  until its dependencies are maintained again ([#761](https://github.com/Nerdtisan/Locus/issues/761)).
+- **The web version has no screen reader support.**
+- **The drawing area is not described.** A screen reader can't tell you what is drawn, and
+  you can't draw or select shapes on it from the keyboard alone.
+- **Some controls have no name yet**, especially icon-only buttons and colour swatches.
+- Moving between panes from the keyboard is incomplete.
+- Contrast has not been checked, there is no high-contrast theme, and there is no
+  reduced-motion setting.
+- Changes such as errors, undo or a finished export are not announced.
+
+## What has been tested
+
+Automated tests cover some keyboard behaviour. On Windows we check what UI Automation
+reports. Narrator, NVDA, JAWS, Voice Access, Dragon, VoiceOver and Orca have **not** been
+tested systematically. This section will name each one as it is tried.
+
+## Reporting a problem
+
+Open an [issue](https://github.com/Nerdtisan/Locus/issues/new) and say what you tried to do,
+what happened, and what you use (system, and any assistive technology, if you want to say).
+You don't need to tell us about a disability, and you don't need to attach screenshots.
+We treat something that stops you using Locus as a bug.
+
+## For contributors
+
+A change to the interface, whether made by a person or a coding agent, should:
+
+- give every new control a name that says what it does,
+- work from the keyboard, with the focus visible,
+- not use colour as the only way to tell things apart,
+- come with a test where the behaviour can be tested.
+
+## Who looks after this
+
+The Locus maintainers, on GitHub at [Nerdtisan/Locus](https://github.com/Nerdtisan/Locus).

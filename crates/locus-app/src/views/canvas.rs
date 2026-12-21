@@ -38,6 +38,7 @@ mod offset_tool;
 mod offsets;
 mod ovoid_dialog;
 pub(crate) mod paint;
+mod path_pattern_tool;
 mod path_text_tool;
 mod pattern_labels;
 mod pattern_tool;
@@ -68,6 +69,7 @@ pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
 pub(crate) use offset_tool::OffsetDraft;
+pub(crate) use path_pattern_tool::PathPatternDraft;
 pub(crate) use path_text_tool::{PathTextDraft, Slide, too_long};
 pub(crate) use pattern_tool::PatternDraft;
 pub(crate) use regions::RegionUi;
@@ -215,6 +217,7 @@ impl AppState {
 
     pub fn canvas_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, status: &mut Status) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let resp = crate::theme::named(resp, "Drawing");
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
         // The user's view settings (design §2.4): the navigation bar, View
@@ -336,6 +339,9 @@ impl AppState {
         } else if let Some(circular) = self.pattern_kind() {
             self.pattern_input(ui, &resp, rect, settings.units, circular);
             self.refresh_pattern_preview(circular, settings.units);
+        } else if self.modify() == Some(Modify::PatternOnPath) {
+            self.path_pattern_input(ui, &resp, rect, settings.units);
+            self.refresh_path_pattern_preview(settings.units);
         } else if self.modify() == Some(Modify::Calibrate) {
             self.calibrate_input(ui, &resp, rect, settings.units);
         } else if self.modify() == Some(Modify::TextOnPath) {
@@ -483,6 +489,9 @@ impl AppState {
         if self.modify() == Some(Modify::Width) {
             self.draw_width(&frame, hover);
         }
+        if self.modify() == Some(Modify::PatternOnPath) {
+            self.draw_path_pattern(&frame);
+        }
         if let Some(circular) = self.pattern_kind() {
             self.draw_pattern_draft(&frame, circular);
         }
@@ -515,6 +524,9 @@ impl AppState {
         }
         if self.modify() == Some(Modify::Offset) {
             self.offset_dialog(ui, rect, settings.units);
+        }
+        if self.modify() == Some(Modify::PatternOnPath) {
+            self.path_pattern_dialog(ui, rect, settings.units);
         }
         if let Some(circular) = self.pattern_kind() {
             self.pattern_dialog(ui, rect, circular, settings.units);
