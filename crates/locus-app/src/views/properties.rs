@@ -72,7 +72,7 @@ pub(crate) fn solve_pill(ui: &mut egui::Ui, state: &AppState) {
 fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
     let r = ui.add(
-        egui::DragValue::new(&mut settings.expand_tol)
+        egui::DragValue::new(&mut settings.expand_tol).update_while_editing(false)
             .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
             .speed(0.001)
             .length(crate::theme::units(ui)),
@@ -256,6 +256,7 @@ impl AppState {
         let r = row(ui, "Offset", |ui| {
             ui.add(
                 egui::DragValue::new(&mut offset)
+                    .update_while_editing(false)
                     .speed(0.1)
                     .length(crate::theme::units(ui)),
             )
@@ -322,6 +323,7 @@ impl AppState {
         let r = row(ui, "Opacity", |ui| {
             ui.add(
                 egui::DragValue::new(&mut pct)
+                    .update_while_editing(false)
                     .range(0.0..=100.0)
                     .suffix(" %"),
             )
@@ -669,6 +671,7 @@ impl AppState {
         let field = |ui: &mut egui::Ui, v: &mut f64| {
             ui.add(
                 egui::DragValue::new(v)
+                    .update_while_editing(false)
                     .range(0.001..=1.0e6)
                     .speed(0.1)
                     .length(crate::theme::units(ui)),
@@ -754,6 +757,7 @@ impl AppState {
             changed |= row(ui, label, |ui| {
                 ui.add(
                     egui::DragValue::new(v)
+                        .update_while_editing(false)
                         .speed(0.1)
                         .length(crate::theme::units(ui)),
                 )
@@ -761,9 +765,14 @@ impl AppState {
             });
         }
         changed |= row(ui, "Angle", |ui| {
-            ui.add(egui::DragValue::new(&mut deg).speed(1.0).suffix("°"))
-                .on_hover_text("Counter-clockwise, about the image's centre")
-                .changed()
+            ui.add(
+                egui::DragValue::new(&mut deg)
+                    .update_while_editing(false)
+                    .speed(1.0)
+                    .suffix("°"),
+            )
+            .on_hover_text("Counter-clockwise, about the image's centre")
+            .changed()
         });
         if changed {
             ui.data_mut(|d| d.insert_temp(key, (x, y, deg)));
