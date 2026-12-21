@@ -14,6 +14,11 @@ pub struct ViewState {
     /// The points Ctrl+] / Ctrl+[ walk through, from the object they started
     /// on (#642).
     pub(crate) point_walk: Vec<locus_doc::EntityId>,
+    /// The drawing area's widget, so Ctrl+F6 can tell it has the focus, and
+    /// the canvas pane's turn takes the focus onto it: its keys (arrows,
+    /// nudge, zoom, #642) only reach a focused canvas.
+    pub(crate) canvas_id: Option<egui::Id>,
+    pub(crate) focus_canvas: bool,
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
     pub(crate) dropped_brush: Option<crate::views::brushes::Pick>,
@@ -122,6 +127,8 @@ impl Default for ViewState {
         Self {
             focus_pane: None,
             point_walk: Vec::new(),
+            canvas_id: None,
+            focus_canvas: false,
             dropped_brush: None,
             far_brush: None,
             camera: View::default(),

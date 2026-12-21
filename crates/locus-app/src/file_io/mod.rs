@@ -364,8 +364,16 @@ impl FileIo {
                         && panel.profile.as_ref().is_some_and(|p| p.id == id)
                     {
                         let p = locus_export::profile::find(&id, &settings.library.machines);
-                        panel.prepared =
-                            locus_export::prepare_for(canvas.document(), panel.fixed, p.as_ref());
+                        let format = p
+                            .as_ref()
+                            .map_or_else(|| panel.format.clone(), |p| p.format.clone());
+                        panel.prepared = prepare_as(
+                            canvas.document(),
+                            panel.fixed,
+                            p.as_ref(),
+                            &format,
+                            settings.export_gradients,
+                        );
                         if let Some(p) = &p {
                             panel.format.clone_from(&p.format);
                         }
@@ -854,10 +862,22 @@ impl FileIo {
     /// hairlines and bed check whatever the format (SPEC §7, #419).
     fn begin_export(&mut self, format: &str, canvas: &AppState, settings: &Settings) {
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
-        let prepared = locus_export::prepare_for(canvas.document(), false, profile.as_ref());
+        let prepared = prepare_as(
+            canvas.document(),
+            false,
+            profile.as_ref(),
+            format,
+            settings.export_gradients,
+        );
         let extra = self.extra(&prepared);
-        // A PNG always asks for its resolution and background first (#332).
-        if prepared.report.issues.is_empty() && extra.is_empty() && format != "png" {
+        // A PNG always asks for its resolution and background first (#332);
+        // so does a file with gradients, for "Gradients as" (#649).
+        let asks_gradients = prepared.gradients > 0 && matches!(format, "svg" | "pdf");
+        if prepared.report.issues.is_empty()
+            && extra.is_empty()
+            && format != "png"
+            && !asks_gradients
+        {
             if self.export_each_layer {
                 self.write_export_per_layer(format, &prepared);
             } else {
@@ -886,7 +906,16 @@ impl FileIo {
             .profile()
             .and_then(|id| locus_export::profile::find(id, &settings.library.machines))
             .or_else(|| locus_export::profile::find("generic-svg", &[]));
-        let prepared = locus_export::prepare_for(canvas.document(), false, profile.as_ref());
+        let format = profile
+            .as_ref()
+            .map_or_else(|| "svg".to_owned(), |p| p.format.clone());
+        let prepared = prepare_as(
+            canvas.document(),
+            false,
+            profile.as_ref(),
+            &format,
+            settings.export_gradients,
+        );
         let extra = self.extra(&prepared);
         self.export_front = true;
         self.export = Some(ExportPanel {
@@ -1070,6 +1099,7 @@ impl FileIo {
             |p: &Prepared, extra: &[ExtraFinding]| p.blocked() || extra.iter().any(|f| f.error);
         enum Do {
             Fix,
+            Regrade,
             Export,
             Cancel,
         }
@@ -1176,6 +1206,16 @@ impl FileIo {
                         canvas.selected().len(),
                     );
                 }
+                if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
+                    && panel.prepared.gradients > 0
+                    && gradients_options(
+                        ui,
+                        &mut settings.export_gradients,
+                        panel.prepared.unhatched,
+                    )
+                {
+                    act = Some(Do::Regrade);
+                }
                 crate::theme::checkbox(
                     ui,
                     &mut panel.per_layer,
@@ -1257,10 +1297,12 @@ impl FileIo {
                                         offset,
                                         crate::views::machine_panel::BedLayout::Fill(room),
                                     ) {
-                                        panel.prepared = locus_export::prepare_for(
+                                        panel.prepared = prepare_as(
                                             canvas.document(),
                                             panel.fixed,
                                             panel.profile.as_ref(),
+                                            &panel.format,
+                                            settings.export_gradients,
                                         );
                                         panel.profile_changed = true;
                                     }
@@ -1276,17 +1318,34 @@ impl FileIo {
         }
         match act {
             Some(Do::Fix) => {
-                panel.prepared =
-                    locus_export::prepare_for(canvas.document(), true, panel.profile.as_ref());
+                panel.prepared = prepare_as(
+                    canvas.document(),
+                    true,
+                    panel.profile.as_ref(),
+                    &panel.format,
+                    settings.export_gradients,
+                );
                 panel.extra = extra_for(&panel.prepared);
                 panel.fixed = true;
             }
-            Some(Do::Export) => {
-                // Re-prepare: the sketch may have changed while the panel was open.
-                let prepared = locus_export::prepare_for(
+            Some(Do::Regrade) => {
+                panel.prepared = prepare_as(
                     canvas.document(),
                     panel.fixed,
                     panel.profile.as_ref(),
+                    &panel.format,
+                    settings.export_gradients,
+                );
+                panel.extra = extra_for(&panel.prepared);
+            }
+            Some(Do::Export) => {
+                // Re-prepare: the sketch may have changed while the panel was open.
+                let prepared = prepare_as(
+                    canvas.document(),
+                    panel.fixed,
+                    panel.profile.as_ref(),
+                    &panel.format,
+                    settings.export_gradients,
                 );
                 let extra = extra_for(&prepared);
                 let format = panel.format.clone();
@@ -1514,6 +1573,50 @@ struct ExportPanel {
     per_layer: bool,
 }
 
+/// [`locus_export::prepare_with`] with the "Gradients as" choice for the
+/// formats that take it, SVG, PDF and PNG (#649); the rest write gradients
+/// as they always did.
+fn prepare_as(
+    doc: &locus_doc::Document,
+    fix: bool,
+    profile: Option<&locus_export::MachineProfile>,
+    format: &str,
+    gradients: locus_export::GradientsAs,
+) -> Prepared {
+    let mode = if matches!(format, "svg" | "pdf" | "png") {
+        gradients
+    } else {
+        locus_export::GradientsAs::Gradient
+    };
+    locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// "Gradients as" in the export dialog (#649): true when the choice changed.
+fn gradients_options(
+    ui: &mut egui::Ui,
+    mode: &mut locus_export::GradientsAs,
+    unhatched: usize,
+) -> bool {
+    use locus_export::GradientsAs;
+    let before = *mode;
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Gradients as");
+        ui.radio_value(mode, GradientsAs::Gradient, "Gradient")
+            .on_hover_text("Each gradient as its own setting says");
+        ui.radio_value(mode, GradientsAs::Lines, "Hatch lines")
+            .on_hover_text(
+                "The lines a plotter or laser would draw, from each gradient's own hatch settings",
+            );
+        ui.radio_value(mode, GradientsAs::Both, "Both")
+            .on_hover_text("The gradient with its hatch lines over it");
+    });
+    if *mode != GradientsAs::Gradient && unhatched > 0 {
+        ui.weak(locus_export::no_hatch_settings_note(unhatched));
+    }
+    *mode != before
+}
+
 /// PNG settings in the export dialog (#332): resolution as DPI or pixel
 /// width, background, selection only, and the size that results.
 fn png_options(
@@ -1668,7 +1771,13 @@ fn profile_picker(
             ));
         }
         panel.format.clone_from(&p.format);
-        panel.prepared = locus_export::prepare_for(canvas.document(), panel.fixed, Some(&p));
+        panel.prepared = prepare_as(
+            canvas.document(),
+            panel.fixed,
+            Some(&p),
+            &p.format,
+            settings.export_gradients,
+        );
         panel.profile = Some(p);
         panel.profile_changed = true;
     }

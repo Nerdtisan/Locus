@@ -326,7 +326,15 @@ fn duplicates(layer: &ExportLayer, out: &mut Vec<Issue>) {
 }
 
 fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
-    let segs = flat(layer);
+    // A gradient's hatch lines (#436) are the fill's texture, not the user's
+    // paths: they run edge to edge and end on the outline, so every one
+    // "crosses" it. Only the user's own paths can cross themselves (#777).
+    let segs: Vec<&PathSeg> = layer
+        .paths
+        .iter()
+        .filter(|p| !p.paint.as_ref().is_some_and(|q| q.hatch))
+        .flat_map(|p| &p.segs)
+        .collect();
     let boxes: Vec<_> = segs.iter().map(|s| s.shape.bbox()).collect();
     let touches_end = |s: &PathSeg, p: Vec2| {
         s.shape
@@ -490,6 +498,47 @@ mod tests {
         assert_eq!(x.len(), 1);
         assert_eq!(x[0].severity, Severity::Warning);
         assert!(!r.has_errors());
+    }
+
+    /// #777: the hatch lines of a gradient end on the outline and cross the
+    /// box's sides, and are not a crossing of the user's paths; a real
+    /// bow-tie still is.
+    #[test]
+    fn hatch_lines_do_not_cross_but_a_users_bow_tie_still_does() {
+        use crate::pipeline::{ExportPath, Paint};
+        let hatch_line = |id, a, b| ExportPath {
+            segs: vec![seg(id, a, b)],
+            closed: false,
+            paint: Some(Paint {
+                stroke: [0, 0, 0],
+                width: 0.1,
+                opacity: 1.0,
+                pen: None,
+                line: locus_stroke::LineStyle::default(),
+                hatch: true,
+            }),
+        };
+        // A box, with three hatch lines through it (and past its sides).
+        let mut m = model(OperationKind::Cut, rect(1, 0.0, 0.0, 10.0, 10.0));
+        m.layers[0].paths.extend([
+            hatch_line(10, (-1.0, 2.0), (11.0, 2.0)),
+            hatch_line(11, (-1.0, 5.0), (11.0, 5.0)),
+            hatch_line(12, (5.0, -1.0), (5.0, 11.0)),
+        ]);
+        let r = validate(&m);
+        assert_eq!(r.of_kind(IssueKind::SelfIntersection).count(), 0);
+        // The same layer with a bow-tie of the user's own still warns, and
+        // only for the bow-tie.
+        m.layers[0].paths.extend(crate::pipeline::chain(vec![
+            seg(20, (20.0, 0.0), (30.0, 10.0)),
+            seg(21, (30.0, 10.0), (30.0, 0.0)),
+            seg(22, (30.0, 0.0), (20.0, 10.0)),
+            seg(23, (20.0, 10.0), (20.0, 0.0)),
+        ]));
+        let r = validate(&m);
+        let x: Vec<_> = r.of_kind(IssueKind::SelfIntersection).collect();
+        assert_eq!(x.len(), 1);
+        assert!(x[0].entities.contains(&EntityId::new(20)));
     }
 
     #[test]
