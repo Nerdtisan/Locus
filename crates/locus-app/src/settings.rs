@@ -105,6 +105,9 @@ pub struct Settings {
     pub blend_renderer: BlendRenderer,
     /// Drawing preferences (Preferences ▸ Drawing, #662).
     pub drawing: Drawing,
+    /// The Brush section's Edit switch (#625): a changed setting goes to
+    /// every line with the brush, not only the selected one.
+    pub brush_edit_all: bool,
     /// The kinds already moved to the library file on this computer
     /// (#571, ADR 0020 §6).
     pub library_moved: Vec<String>,
@@ -442,6 +445,7 @@ impl Default for Settings {
             gradient_presets: Vec::new(),
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
+            brush_edit_all: false,
             library_moved: Vec::new(),
             library_folder: None,
             schemes: Vec::new(),
@@ -570,6 +574,7 @@ mod tests {
                 close_near_start: true,
                 close_pt: 20.0,
             },
+            brush_edit_all: true,
             library_moved: vec!["gradients".into()],
             library_folder: Some("/cloud/locus".into()),
             schemes: Vec::new(),

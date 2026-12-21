@@ -8,7 +8,7 @@
 //! leaves the others' numbers as they were.
 
 use crate::art::{Lie, Place, Rail};
-use crate::brush::{BrushKind, BrushUse, Span};
+use crate::brush::{BrushKind, BrushUse, ScatterSide, Span};
 use crate::profile::SplitMix64;
 use crate::{Limits, StrokeError};
 
@@ -47,6 +47,7 @@ pub(crate) fn places<'a>(
         offset,
         rotation,
         along,
+        side,
         ..
     } = kind
     else {
@@ -82,21 +83,31 @@ pub(crate) fn places<'a>(
     }
     // Too short a path for two has its one in the middle.
     let lone = copies.len() == 1 && !rail.chain.closed;
-    let place = |(s, c): (f64, Copy)| -> Option<Place<'a>> {
+    let half = art.reach().0 * u.scale;
+    let place = |(i, (s, c)): (usize, (f64, Copy))| -> Option<Place<'a>> {
+        // To one side, the whole copy clears the path (#625).
+        let out = c.offset.abs() * u.scale + half * c.size;
+        let offset = match side {
+            ScatterSide::On => c.offset * u.scale,
+            ScatterSide::Left => out,
+            ScatterSide::Right => -out,
+            ScatterSide::Both if i % 2 == 0 => out,
+            ScatterSide::Both => -out,
+        };
         let s = if lone { total * 0.5 } else { s * stretch };
         let (p, t) = rail.at(s)?;
         let turned = if *along { t.angle() } else { 0.0 };
         Some(Place::new(
             art,
             Lie::Rigid {
-                at: p + t.perp() * (c.offset * u.scale),
+                at: p + t.perp() * offset,
                 angle: turned + c.rotation,
                 k: u.scale * c.size,
                 flip: (u.flip_along, u.flip_across),
             },
         ))
     };
-    Ok(copies.into_iter().filter_map(place).collect())
+    Ok(copies.into_iter().enumerate().filter_map(place).collect())
 }
 
 #[cfg(test)]
@@ -110,6 +121,7 @@ mod tests {
 
     fn kind(size: Span, spacing: Span, offset: Span, rotation: Span, along: bool) -> BrushKind {
         BrushKind::Scatter {
+            side: Default::default(),
             art: Artwork {
                 length: 1.0,
                 shapes: vec![ArtShape {

@@ -341,8 +341,11 @@ pub(crate) fn controls<T: Preset>(
         ui.add_enabled(current.is_some(), egui::Button::new("Save preset…").small())
             .on_hover_text("Keep this in your library, to use in any drawing")
             .on_disabled_hover_text(none),
-        // Dashes and strokes each have one: each needs its own name (#642).
-        &format!("Save {kind} preset"),
+        // Dashes and Strokes each have one, so each is named for its own (#642).
+        &format!(
+            "Save {} preset",
+            if kind == "dashes" { "dash" } else { "stroke" }
+        ),
     )
     .clicked()
     {
