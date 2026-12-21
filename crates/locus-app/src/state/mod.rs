@@ -1109,6 +1109,58 @@ impl AppState {
         self.selection.items.set_all([ids[next]]);
     }
 
+    /// Select the next (or previous) point of the selected object, wrapping
+    /// round, and say which: "Point 3 of 8: x, y mm" (#642: Ctrl+] and
+    /// Ctrl+[). Started from one or more objects it walks all their points;
+    /// started from a point it goes on through the same list.
+    pub fn select_point_step(&mut self, forward: bool, units: Units) {
+        let doc = self.doc.sketcher.document();
+        let sel: Vec<EntityId> = self.selection.items.iter().collect();
+        let current = match sel[..] {
+            [one] if self.view.point_walk.contains(&one) => Some(one),
+            _ => None,
+        };
+        if current.is_none() {
+            let mut points: Vec<EntityId> = Vec::new();
+            for id in &sel {
+                for p in doc
+                    .entity(*id)
+                    .map(|e| e.geom.point_refs())
+                    .unwrap_or_default()
+                {
+                    if !points.contains(&p) {
+                        points.push(p);
+                    }
+                }
+            }
+            if points.is_empty() {
+                self.doc.notice = Some("Select an object to walk through its points".to_owned());
+                return;
+            }
+            self.view.point_walk = points;
+        }
+        let walk = &self.view.point_walk;
+        let n = walk.len();
+        let at = current.and_then(|c| walk.iter().position(|p| *p == c));
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let id = walk[next];
+        let Some(pos) = doc.point_pos(id) else {
+            return;
+        };
+        self.doc.notice = Some(format!(
+            "Point {} of {n}: {}, {}",
+            next + 1,
+            units.format_len(pos.x),
+            units.format_len(pos.y)
+        ));
+        self.selection.items.set_all([id]);
+    }
+
     /// SELECT ▸ Select layer (#386): everything drawn on the active layer.
     pub fn select_layer(&mut self) {
         let layer = self.active_layer();

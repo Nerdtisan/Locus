@@ -11,6 +11,9 @@ use locus_doc::{ConstraintId, RecipeId};
 pub struct ViewState {
     /// The pane Ctrl+F6 moved to: it takes the keyboard focus when drawn (#642).
     pub(crate) focus_pane: Option<crate::layout::Tab>,
+    /// The points Ctrl+] / Ctrl+[ walk through, from the object they started
+    /// on (#642).
+    pub(crate) point_walk: Vec<locus_doc::EntityId>,
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
     pub(crate) dropped_brush: Option<crate::views::brushes::Pick>,
@@ -118,6 +121,7 @@ impl Default for ViewState {
     fn default() -> Self {
         Self {
             focus_pane: None,
+            point_walk: Vec::new(),
             dropped_brush: None,
             far_brush: None,
             camera: View::default(),

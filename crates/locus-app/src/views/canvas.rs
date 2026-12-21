@@ -1043,7 +1043,20 @@ impl AppState {
         for _ in 0..take(&[Key::Minus]) {
             self.zoom_by(0.8);
         }
-        let mut stepped = false;
+        // Ctrl+] / Ctrl+[: the points of the selected object, one by one.
+        let (next_point, prev_point) = ui.input_mut(|i| {
+            (
+                i.count_and_consume_key(Modifiers::COMMAND, Key::CloseBracket),
+                i.count_and_consume_key(Modifiers::COMMAND, Key::OpenBracket),
+            )
+        });
+        for _ in 0..next_point {
+            self.select_point_step(true, units);
+        }
+        for _ in 0..prev_point {
+            self.select_point_step(false, units);
+        }
+        let mut stepped = next_point + prev_point > 0;
         for _ in 0..take(&[Key::CloseBracket]) {
             self.select_step(true);
             stepped = true;

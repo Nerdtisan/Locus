@@ -951,10 +951,39 @@ impl AppState {
     }
 
     /// Geometry rows: one item's measurements, or the bounds of many.
-    fn geometry_rows(&self, ui: &mut egui::Ui, units: Units) {
+    fn geometry_rows(&mut self, ui: &mut egui::Ui, units: Units) {
         use crate::views::canvas::dialog::row;
-        let doc = self.doc.sketcher.document();
         let ids: Vec<EntityId> = self.selection.items.iter().collect();
+        if let [id] = ids[..]
+            && let Some(pos) = self.doc.sketcher.document().point_pos(id)
+            && matches!(
+                self.doc.sketcher.document().entity(id).map(|e| &e.geom),
+                Some(Geom::Point { .. })
+            )
+        {
+            // A point's position can be typed: the same move as dragging
+            // it, so constraints hold it or refuse it by name (#642).
+            let mut at = (pos.x, pos.y);
+            let mut edited = false;
+            for (name, value) in [("X", &mut at.0), ("Y", &mut at.1)] {
+                let r = row(ui, name, |ui| {
+                    let r = ui.add(
+                        egui::DragValue::new(value)
+                            .update_while_editing(false)
+                            .speed(0.1)
+                            .length(crate::theme::units(ui)),
+                    );
+                    crate::theme::named(r, &format!("Point {name}"))
+                });
+                edited |= r.drag_stopped() || (r.changed() && !r.dragged());
+            }
+            if edited && (at.0 != pos.x || at.1 != pos.y) {
+                self.move_entities(&[id], Vec2::new(at.0 - pos.x, at.1 - pos.y), units);
+            }
+            ui.weak("Add a driving value with Dimension (D).");
+            return;
+        }
+        let doc = self.doc.sketcher.document();
         if let [id] = ids[..] {
             for (k, v) in describe(doc, id, units)
                 .into_iter()

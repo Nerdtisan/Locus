@@ -19,6 +19,9 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   (Shift goes further), + and - zoom, and ] and [ select the next and previous object.
   With something selected the arrows move it instead (1 mm, Shift 10 mm); Alt+arrows always
   pan. Enter opens the Move values and Esc clears the selection.
+- Ctrl+] and Ctrl+[ select the next and previous point of the selected object; the status line
+  says which ("Point 3 of 8: x, y") and a screen reader reads it out. With a point selected,
+  the Inspector's X and Y boxes move it, as dragging would.
 
 ## Known limitations
 

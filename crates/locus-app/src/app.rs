@@ -990,10 +990,15 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.state.touch_modifiers_ui(ui);
                     let hint = self.state.hint();
-                    ui.add(
+                    let label = ui.add(
                         egui::Label::new(egui::RichText::new(hint.as_str()).strong()).truncate(),
-                    )
-                    .on_hover_text(hint);
+                    );
+                    // A polite live region: a screen reader says what changed
+                    // ("Point 3 of 8: ...") without moving the focus (#642).
+                    ui.ctx().accesskit_node_builder(label.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
+                    label.on_hover_text(hint);
                 });
             });
         });
@@ -2653,6 +2658,86 @@ mod clicks {
             Some(crate::modify_tool::Modify::Transform(
                 crate::modify_tool::TransformMode::Move
             ))
+        );
+    }
+
+    /// #642 slice 4: Ctrl+] / Ctrl+[ walk the points of the selected object
+    /// and say which ("Point 1 of 2: x, y"); the Inspector's X and Y move
+    /// the selected point, as one undo step.
+    #[test]
+    fn ctrl_brackets_walk_the_points_and_the_inspector_moves_one() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Sketch pane" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        let selected = |rig: &Rig| rig.app.state.selection.items.iter().collect::<Vec<_>>();
+        // Select all took the points too: keep just the line.
+        let Some(line) = selected(&rig).into_iter().find(|id| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .entity(*id)
+                .map(|e| e.geom.kind())
+                == Some(locus_doc::EntityKind::Line)
+        }) else {
+            panic!("no line")
+        };
+        rig.app.state.selection.items.set_all([line]);
+        let line = vec![line];
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let first = selected(&rig);
+        assert_eq!(first.len(), 1);
+        assert!(first != line, "a point, not the line");
+        assert!(
+            rig.app.state.hint().starts_with("Point 1 of 2: "),
+            "{}",
+            rig.app.state.hint()
+        );
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let second = selected(&rig);
+        assert!(second != first && rig.app.state.hint().starts_with("Point 2 of 2"));
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        assert_eq!(selected(&rig), first, "wraps");
+        rig.key(egui::Key::OpenBracket, Modifiers::COMMAND);
+        assert_eq!(selected(&rig), second, "and goes back");
+        // The Inspector's Y box moves it.
+        let id = second[0];
+        let point_y = |rig: &Rig| {
+            let doc = rig.app.state.doc.sketcher.document();
+            doc.point_pos(id).map_or(0.0, |p| p.y)
+        };
+        let y0 = point_y(&rig);
+        // The Y row's label has the box to its right.
+        let found = rig.find_like("Y");
+        let Some((_, label)) = found.iter().find(|(l, _)| l == "Y") else {
+            panic!("no Y row: {found:?}");
+        };
+        // The box is somewhere on the label's row: click along it until
+        // an unnamed field (not the label, not the canvas) has the focus.
+        let canvas = rig.ctx.memory(|m| m.focused());
+        let mut hit = false;
+        for dx in (10..300).step_by(10) {
+            rig.click(pos2(label.right() + dx as f32, label.center().y));
+            let now = rig.ctx.memory(|m| m.focused());
+            if now.is_some() && now != canvas && rig.focused().is_empty() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "no box on the Y row");
+        rig.type_text("5");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        let y1 = point_y(&rig);
+        assert!(
+            (y1 - 5.0).abs() < 1e-6 && y1 != y0,
+            "{y0} -> {y1}: {}",
+            rig.app.state.hint()
         );
     }
 
