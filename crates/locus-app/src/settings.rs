@@ -91,6 +91,58 @@ impl ReduceMotion {
     }
 }
 
+/// Normal or high-contrast colours (#642 stage 4, WCAG 1.4.6 and 1.4.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Contrast {
+    /// What the system asks for. Only read, and only offered, in the browser
+    /// (`prefers-contrast: more`); desktop does not read the OS (#782).
+    System,
+    Normal,
+    High,
+}
+
+impl Default for Contrast {
+    fn default() -> Self {
+        Self::CHOICES[0]
+    }
+}
+
+impl Contrast {
+    /// The choices this target offers: no "System" where it would do nothing.
+    #[cfg(target_arch = "wasm32")]
+    pub const CHOICES: &'static [Contrast] = &[Contrast::System, Contrast::Normal, Contrast::High];
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const CHOICES: &'static [Contrast] = &[Contrast::Normal, Contrast::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Contrast::System => "System",
+            Contrast::Normal => "Normal",
+            Contrast::High => "High",
+        }
+    }
+
+    /// A saved choice this target does not offer shows and acts as Normal.
+    #[must_use]
+    pub fn offered(self) -> Self {
+        if Self::CHOICES.contains(&self) {
+            self
+        } else {
+            Contrast::Normal
+        }
+    }
+
+    /// Is high contrast on, given what the system asks for?
+    #[must_use]
+    pub fn high(self, system: bool) -> bool {
+        match self {
+            Contrast::System => system,
+            Contrast::Normal => false,
+            Contrast::High => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
@@ -126,6 +178,8 @@ pub struct Settings {
     pub theme: Theme,
     /// Turn the window's own motion off (#642 stage 4).
     pub reduce_motion: ReduceMotion,
+    /// Normal or high-contrast colours (#642 stage 4).
+    pub contrast: Contrast,
     /// Infer coincident / horizontal / vertical constraints while drawing (§5).
     pub auto_constrain: bool,
     /// User machine profiles (SPEC §7, #236, #286); presets are compiled
@@ -488,6 +542,7 @@ impl Default for Settings {
             units: Units::default(),
             theme: Theme::default(),
             reduce_motion: ReduceMotion::default(),
+            contrast: Contrast::default(),
             auto_constrain: true,
             profiles: Vec::new(),
             stored_pins: Vec::new(),
@@ -598,6 +653,7 @@ mod tests {
             units: Units::Inch,
             theme: Theme::Dark,
             reduce_motion: ReduceMotion::On,
+            contrast: Contrast::High,
             auto_constrain: false,
             // A user profile: a preset's id would be dropped on load.
             profiles: locus_export::profile::presets()
