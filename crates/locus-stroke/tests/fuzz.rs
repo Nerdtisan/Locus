@@ -91,6 +91,7 @@ fn style_strategy() -> impl Strategy<Value = LineStyle> {
                 }));
                 u
             }),
+            pressure: None,
             profile: profile.map(|mut pts| {
                 pts.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let n = pts.len();
