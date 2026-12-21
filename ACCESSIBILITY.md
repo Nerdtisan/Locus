@@ -13,6 +13,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The font list in the Text dialog works from the keyboard, including resizing it.
 - Ctrl+F6 and Ctrl+Shift+F6 move the keyboard focus to the next and previous pane. Each pane
   is named, and Tab goes on into it.
+  While a pane has the focus, plain letter keys (such as tool shortcuts) go to the pane;
+  click the drawing area, or press Tab into a control, to use them again.
 
 ## Known limitations
 
