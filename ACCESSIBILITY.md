@@ -17,6 +17,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   click the drawing area, or press Tab into a control, to use them again.
 - With the drawing area focused (Ctrl+F6 to its pane, then Tab): the arrow keys pan the view
   (Shift goes further), + and - zoom, and ] and [ select the next and previous object.
+  With something selected the arrows move it instead (1 mm, Shift 10 mm); Alt+arrows always
+  pan. Enter opens the Move values and Esc clears the selection.
 
 ## Known limitations
 

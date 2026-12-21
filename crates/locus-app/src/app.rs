@@ -1063,12 +1063,17 @@ impl Viewer<'_> {
             self.state.view.focus_pane = None;
         }
         if r.has_focus() {
-            ui.painter().rect_stroke(
-                area.shrink(1.0),
-                0.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
+            // On a layer of its own: the canvas paints over its own pane.
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
+            ui.ctx()
+                .layer_painter(layer)
+                .with_clip_rect(area)
+                .rect_stroke(
+                    area.shrink(1.0),
+                    0.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
         }
     }
 }
@@ -2592,6 +2597,63 @@ mod clicks {
         assert_eq!(picked(&rig), vec![order[0]], "and round again");
         rig.key(egui::Key::OpenBracket, Modifiers::NONE);
         assert_eq!(picked(&rig), vec![order[n - 1]], "[ goes back");
+    }
+
+    /// #642 slice 3: with the canvas focused and something selected, the
+    /// arrows nudge it (1 mm, Shift 10 mm), one undo step a press; Alt +
+    /// arrows pan instead; Esc clears the selection, so the arrows pan
+    /// again; Enter opens the Move values.
+    #[test]
+    fn arrows_nudge_the_selection_and_alt_arrows_pan() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Sketch pane" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        let centre = |rig: &Rig| rig.app.state.selection_center().map(|c| (c.x, c.y));
+        let (x0, y0) = centre(&rig).unwrap_or_default();
+        let cam = rig.app.state.view.camera;
+        // Right nudges 1 mm; the view stays.
+        rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+        let (x1, y1) = centre(&rig).unwrap_or_default();
+        assert!(
+            (x1 - x0 - 1.0).abs() < 1e-6 && (y1 - y0).abs() < 1e-6,
+            "{x0} -> {x1}"
+        );
+        assert_eq!(rig.app.state.view.camera, cam, "the view did not pan");
+        assert_eq!(rig.last_edit().as_deref(), Some("Move"));
+        // Shift: 10 mm, up is +y.
+        rig.key(egui::Key::ArrowUp, Modifiers::SHIFT);
+        let (x2, y2) = centre(&rig).unwrap_or_default();
+        assert!(
+            (y2 - y1 - 10.0).abs() < 1e-6 && (x2 - x1).abs() < 1e-6,
+            "{y1} -> {y2}"
+        );
+        // Alt pans and leaves the drawing alone.
+        let before = rig.last_edit();
+        rig.key(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert!(rig.app.state.view.camera.center != cam.center, "Alt pans");
+        assert_eq!(centre(&rig), Some((x2, y2)));
+        assert_eq!(rig.last_edit(), before);
+        // Esc clears the selection; then the arrows pan.
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(rig.app.state.selection.items.iter().next().is_none());
+        let cam = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(rig.app.state.view.camera.center != cam.center, "pans again");
+        assert_eq!(rig.last_edit(), before, "nothing moved");
+        // Enter, with something selected, opens the Move values.
+        rig.app.state.select_all();
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.modify(),
+            Some(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move
+            ))
+        );
     }
 
     fn keys_open(rig: &Rig) -> bool {
