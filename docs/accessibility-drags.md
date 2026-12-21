@@ -18,7 +18,7 @@ Status: **yes** = a typed or keyboard route exists today; **gap** = none yet (tr
 | Brush size | `canvas/brush_size.rs` | Inspector Size box | yes |
 | Width points | `canvas/width_tool.rs`, `width_panel.rs` | Panel: type the point's width and position; arrow keys nudge | yes |
 | Calibrate | `canvas/calibrate_tool.rs` | Type the real distance | yes |
-| Gradient handles (start, end, centre, radius, minor axis, stops) | `canvas/gradient_handles.rs` | Inspector: Start / End (or Centre / Edge) X and Y in percent, Angle, Ratio, and the stop list | yes (PR 787) |
+| Gradient handles (start, end, centre, radius, minor axis, stops) | `canvas/gradient_handles.rs` | Inspector: Start / End (or Centre / Edge) X and Y in percent, Angle, Ratio, and the stop list | yes (PR 789) |
 | Joint (point) drag, solver aware | `views/canvas.rs` (`pick_and_select`) | Ctrl+] / Ctrl+[ select a point of the selected object; the Inspector's X and Y move it through the same solver-aware move | yes (PR 786) |
 | Bézier handles, pen drag | `views/canvas.rs` (`pen_drag`) | The control points are points: Ctrl+] / Ctrl+[ reach them and the Inspector's X and Y place them | yes (PR 786) |
 | Paint brush (freehand) | `canvas/paint.rs` | Freehand by nature; draw the path with the Bézier or line tools and apply a brush to it (#613) | n/a |
