@@ -33,8 +33,11 @@ fn places<'a>(
             fit,
             start_len,
             end_len,
+            taper,
             ..
         } => {
+            // Two tapers longer than the path between them share it.
+            let share = total / (taper.start + taper.end).max(1.0);
             let (k, start, end) = match fit {
                 ArtFit::Stretch => (u.scale, *start_len, *end_len),
                 // One scale for all of it: nothing to protect.
@@ -50,6 +53,8 @@ fn places<'a>(
                     end,
                     flip,
                     miter: (0.0, 0.0),
+                    taper: (taper.start * share, taper.end * share),
+                    offset: 0.0,
                 },
             )]
         }
