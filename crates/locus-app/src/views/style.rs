@@ -1007,7 +1007,12 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
             ui.horizontal(|ui| {
                 let mut o = opacity.unwrap_or(1.0) * 100.0;
                 let r = ui
-                    .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
+                    .add(
+                        DragValue::new(&mut o)
+                            .update_while_editing(false)
+                            .range(0.0..=100.0)
+                            .suffix(" %"),
+                    )
                     .on_hover_text("The fill's opacity");
                 if crate::theme::named(r, "Fill opacity").changed() {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
@@ -1152,6 +1157,7 @@ fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
             && ui
                 .add(
                     DragValue::new(&mut limit)
+                        .update_while_editing(false)
                         .range(MIN_MITER..=MAX_MITER)
                         .speed(0.1),
                 )
@@ -1547,7 +1553,7 @@ fn dashes_row(
                 let tip = if i % 2 == 0 { "Dash, mm" } else { "Gap, mm" };
                 changed |= ui
                     .add(
-                        DragValue::new(v)
+                        DragValue::new(v).update_while_editing(false)
                             .range(0.0..=locus_stroke::MAX_DASH_LEN)
                             .speed(0.05)
                             .length(crate::theme::units(ui)),
@@ -1572,7 +1578,7 @@ fn dashes_row(
             changed |= ui
                 .add_enabled(
                     !corners,
-                    DragValue::new(&mut phase)
+                    DragValue::new(&mut phase).update_while_editing(false)
                         .range(-locus_stroke::MAX_DASH_LEN..=locus_stroke::MAX_DASH_LEN)
                         .speed(0.05)
                         .length(crate::theme::units(ui)),
@@ -1705,7 +1711,7 @@ fn strokes_row(
                 ui.label(format!("{}.", i + 2));
                 changed |= ui
                     .add(
-                        DragValue::new(&mut r.offset)
+                        DragValue::new(&mut r.offset).update_while_editing(false)
                             .range(-locus_stroke::MAX_WIDTH..=locus_stroke::MAX_WIDTH)
                             .speed(0.05)
                             .prefix("offset ")
@@ -1715,7 +1721,7 @@ fn strokes_row(
                     .changed();
                 let field = ui
                     .add(
-                        DragValue::new(&mut r.width)
+                        DragValue::new(&mut r.width).update_while_editing(false)
                             .range(0.001..=locus_stroke::MAX_WIDTH)
                             .speed(0.01)
                             .prefix("w ")
@@ -1734,7 +1740,7 @@ fn strokes_row(
                 }
                 let mut pen = r.pen.unwrap_or(0);
                 if ui
-                    .add(DragValue::new(&mut pen).range(0..=MAX_PEN).prefix("pen "))
+                    .add(DragValue::new(&mut pen).update_while_editing(false).range(0..=MAX_PEN).prefix("pen "))
                     .on_hover_text("Plotter pen; 0 uses the object's pen")
                     .changed()
                 {
@@ -1890,7 +1896,7 @@ fn fields(
                     ui.horizontal(|ui| {
                         let mut w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
                         let r = ui.add(
-                            DragValue::new(&mut w)
+                            DragValue::new(&mut w).update_while_editing(false)
                                 .range(0.001..=1000.0)
                                 .speed(0.01)
                                 .length(crate::theme::units(ui)),
@@ -1907,7 +1913,7 @@ fn fields(
                 ui.horizontal(|ui| {
                     let mut p = s.pen.unwrap_or(1);
                     let r = ui
-                        .add(DragValue::new(&mut p).range(1..=MAX_PEN))
+                        .add(DragValue::new(&mut p).update_while_editing(false).range(1..=MAX_PEN))
                         .on_hover_text("Plotter pen number");
                     if crate::theme::named(r, "Pen").changed()
                     {
@@ -1926,7 +1932,7 @@ fn fields(
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = s.opacity.unwrap_or(1.0) * 100.0;
-                let r = ui.add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"));
+                let r = ui.add(DragValue::new(&mut o).update_while_editing(false).range(0.0..=100.0).suffix(" %"));
                 if crate::theme::named(r, "Opacity").changed()
                 {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
@@ -2274,6 +2280,87 @@ mod tests {
         );
         for id in sides {
             assert_eq!(profile_of(&c, id), None);
+        }
+    }
+
+    /// #737: typing in the Width field applies on Enter, not per keystroke,
+    /// so Esc can put the old value back.
+    #[test]
+    fn esc_in_the_width_field_keeps_the_old_width() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let key = |k| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        for (end, want) in [(Key::Escape, None), (Key::Enter, Some(7.0))] {
+            let ctx = egui::Context::default();
+            // Records each widget's label, to find the field by it.
+            ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+            let shared = Shared {
+                width: Some(0.4),
+                ..Shared::default()
+            };
+            let mut lib = Library::default();
+            let applied = std::cell::Cell::new(None);
+            let mut frame = |events: Vec<Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(500.0, 400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        let patch = fields(ui, shared.clone(), [0, 0, 0], &mut lib, &mut None);
+                        applied.set(applied.get().or(patch.width));
+                    })
+                    .cleared();
+            };
+            frame(Vec::new());
+            frame(Vec::new());
+            // The field is the draggable, focusable widget on the label's row.
+            let at = ctx.viewport(|v| {
+                let all = || v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter());
+                let label = all()
+                    .find(|w| {
+                        v.prev_pass
+                            .widgets
+                            .info(w.id)
+                            .is_some_and(|i| i.label.as_deref() == Some("Width"))
+                    })?
+                    .interact_rect;
+                all()
+                    .find(|w| {
+                        w.sense.is_focusable()
+                            && w.interact_rect.min.x > label.max.x
+                            && (w.interact_rect.center().y - label.center().y).abs() < 10.0
+                    })
+                    .map(|w| w.interact_rect.center())
+            });
+            let at = at.expect("a Width field");
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(at)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]);
+            frame(Vec::new());
+            assert!(ctx.memory(|m| m.focused()).is_some(), "a click opens it");
+            frame(vec![Event::Text("7".into())]);
+            frame(Vec::new());
+            assert_eq!(applied.get(), None, "typing applies nothing yet");
+            frame(vec![key(end)]);
+            frame(Vec::new());
+            frame(Vec::new());
+            assert_eq!(applied.get(), want, "{end:?}");
         }
     }
 

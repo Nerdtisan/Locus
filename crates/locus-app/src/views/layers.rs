@@ -898,6 +898,7 @@ fn operation_editor(
                 ui.label(label);
                 let r = ui.add(
                     DragValue::new(v)
+                        .update_while_editing(false)
                         .range(lo..=hi)
                         .speed(0.01)
                         .unit(unit, crate::theme::units(ui)),
@@ -935,7 +936,11 @@ fn operation_editor(
                     }
                     ui.end_row();
                     ui.label("Passes");
-                    let r = ui.add(DragValue::new(&mut p.passes).range(1..=1000));
+                    let r = ui.add(
+                        DragValue::new(&mut p.passes)
+                            .update_while_editing(false)
+                            .range(1..=1000),
+                    );
                     changed |= r.changed();
                     done |= r.drag_stopped() || r.lost_focus();
                     ui.end_row();

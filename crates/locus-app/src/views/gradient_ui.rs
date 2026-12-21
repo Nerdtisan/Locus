@@ -387,7 +387,12 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
         let angle = same(gs.iter().map(|g| angle_of(g)));
         let mut deg = angle.unwrap_or_else(|| angle_of(g));
         if ui
-            .add(DragValue::new(&mut deg).speed(1.0).suffix("°"))
+            .add(
+                DragValue::new(&mut deg)
+                    .update_while_editing(false)
+                    .speed(1.0)
+                    .suffix("°"),
+            )
             .on_hover_text("The gradient's direction in its frame")
             .changed()
         {
@@ -407,7 +412,12 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
             ui.label("Ratio");
             let mut pct = *r * 100.0;
             if ui
-                .add(DragValue::new(&mut pct).range(1.0..=100.0).suffix(" %"))
+                .add(
+                    DragValue::new(&mut pct)
+                        .update_while_editing(false)
+                        .range(1.0..=100.0)
+                        .suffix(" %"),
+                )
                 .changed()
             {
                 out.ratio = Some(pct / 100.0);
@@ -431,7 +441,12 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
             crate::theme::swatch(ui, &mut s.colour);
             let mut pos = s.pos * 100.0;
             if ui
-                .add(DragValue::new(&mut pos).range(0.0..=100.0).suffix(" %"))
+                .add(
+                    DragValue::new(&mut pos)
+                        .update_while_editing(false)
+                        .range(0.0..=100.0)
+                        .suffix(" %"),
+                )
                 .on_hover_text("Where the stop sits along the gradient")
                 .changed()
             {
@@ -441,6 +456,7 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
             if ui
                 .add(
                     DragValue::new(&mut op)
+                        .update_while_editing(false)
                         .range(0.0..=100.0)
                         .prefix("α ")
                         .suffix(" %"),
@@ -850,7 +866,11 @@ pub(crate) fn expand_row(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Ex
             out = Some(ExpandGradient::Bands(n));
         }
         if ui
-            .add(DragValue::new(&mut n).range(MIN_BANDS..=MAX_BANDS))
+            .add(
+                DragValue::new(&mut n)
+                    .update_while_editing(false)
+                    .range(MIN_BANDS..=MAX_BANDS),
+            )
             .on_hover_text("How many bands")
             .changed()
         {
@@ -908,6 +928,7 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
     let field = |ui: &mut Ui, v: &mut f64, tip: &str| {
         ui.add(
             DragValue::new(v)
+                .update_while_editing(false)
                 .range(0.02..=100.0)
                 .speed(0.02)
                 .length(crate::theme::units(ui)),
@@ -937,7 +958,12 @@ fn machine_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientP
             ui.end_row();
             ui.label("Hatch angle");
             c = ui
-                .add(DragValue::new(&mut angle).speed(1.0).suffix("°"))
+                .add(
+                    DragValue::new(&mut angle)
+                        .update_while_editing(false)
+                        .speed(1.0)
+                        .suffix("°"),
+                )
                 .on_hover_text("The lines' angle")
                 .changed();
             ui.end_row();
