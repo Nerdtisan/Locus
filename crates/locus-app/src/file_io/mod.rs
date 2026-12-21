@@ -1103,7 +1103,6 @@ impl FileIo {
             Export,
             Cancel,
         }
-        let gradients = settings.export_gradients;
         let mut open = true;
         let mut act = None;
         let mut picked_error: Option<String> = None;
@@ -1303,7 +1302,7 @@ impl FileIo {
                                             panel.fixed,
                                             panel.profile.as_ref(),
                                             &panel.format,
-                                            gradients,
+                                            settings.export_gradients,
                                         );
                                         panel.profile_changed = true;
                                     }
@@ -1324,7 +1323,7 @@ impl FileIo {
                     true,
                     panel.profile.as_ref(),
                     &panel.format,
-                    gradients,
+                    settings.export_gradients,
                 );
                 panel.extra = extra_for(&panel.prepared);
                 panel.fixed = true;
@@ -1335,7 +1334,7 @@ impl FileIo {
                     panel.fixed,
                     panel.profile.as_ref(),
                     &panel.format,
-                    gradients,
+                    settings.export_gradients,
                 );
                 panel.extra = extra_for(&panel.prepared);
             }
@@ -1346,7 +1345,7 @@ impl FileIo {
                     panel.fixed,
                     panel.profile.as_ref(),
                     &panel.format,
-                    gradients,
+                    settings.export_gradients,
                 );
                 let extra = extra_for(&prepared);
                 let format = panel.format.clone();
