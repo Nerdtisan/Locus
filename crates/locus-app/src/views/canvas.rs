@@ -329,6 +329,8 @@ impl AppState {
         }
         self.view.pointer_over = resp.hovered();
         self.view.rect = rect;
+        self.keep_tab_for_fields(ui, &resp);
+        self.canvas_keys(ui, &resp);
         let wanted = self.wanted_handles();
         if wanted != self.selection.handles {
             self.selection.handles = wanted;
@@ -773,7 +775,6 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        self.keep_tab_for_fields(ui, resp);
         if resp.hovered() || !self.tools.typed.is_empty() {
             self.tool_keys(ui, settings.units);
         }
@@ -924,22 +925,82 @@ impl AppState {
     /// holds the focus, and says Tab is its own, for as long as that goes
     /// on. A field or button that has the focus already keeps it.
     fn keep_tab_for_fields(&self, ui: &egui::Ui, resp: &egui::Response) {
-        if !self.is_drawing() {
-            return;
-        }
-        if resp.hovered() && ui.memory(|m| m.focused().is_none()) {
+        let drawing = self.is_drawing();
+        if drawing && resp.hovered() && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
         }
         if resp.has_focus() {
+            // The arrows are the canvas's too (pan, #642), or egui would
+            // move the focus away with them.
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     resp.id,
                     egui::EventFilter {
-                        tab: true,
+                        tab: drawing,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
                         ..Default::default()
                     },
                 );
             });
+        }
+    }
+
+    /// The drawing area's own keys, for whoever has it focused (#642):
+    /// the arrows pan (Shift: further), `+` and `-` zoom, `]` and `[` pick
+    /// the next and previous object. Plain keys, so only while the canvas
+    /// itself has the focus, and never while a draw tool is taking typed
+    /// values.
+    fn canvas_keys(&mut self, ui: &egui::Ui, resp: &egui::Response) {
+        use egui::{Key, Modifiers};
+        if !resp.has_focus() || self.is_drawing() || !self.tools.typed.is_empty() {
+            return;
+        }
+        if self.view.marking.is_some() {
+            return;
+        }
+        /// Screen points per press.
+        const STEP: f32 = 40.0;
+        let take = |keys: &[Key]| {
+            ui.input_mut(|i| {
+                keys.iter()
+                    .map(|k| {
+                        i.count_and_consume_key(Modifiers::NONE, *k)
+                            + i.count_and_consume_key(Modifiers::SHIFT, *k)
+                    })
+                    .sum::<usize>()
+            })
+        };
+        let shift = ui.input(|i| i.modifiers.shift);
+        let far = if shift { 4.0 } else { 1.0 };
+        let (mut dx, mut dy) = (0.0, 0.0);
+        // Pan the view the way the arrow points: the drawing moves the
+        // other way.
+        dx += take(&[Key::ArrowLeft]) as f32 * STEP * far;
+        dx -= take(&[Key::ArrowRight]) as f32 * STEP * far;
+        dy += take(&[Key::ArrowUp]) as f32 * STEP * far;
+        dy -= take(&[Key::ArrowDown]) as f32 * STEP * far;
+        if dx != 0.0 || dy != 0.0 {
+            self.view.camera.pan_points(egui::vec2(dx, dy));
+            self.view.auto_fit = false;
+        }
+        for _ in 0..take(&[Key::Plus, Key::Equals]) {
+            self.zoom_by(1.25);
+        }
+        for _ in 0..take(&[Key::Minus]) {
+            self.zoom_by(0.8);
+        }
+        let mut stepped = false;
+        for _ in 0..take(&[Key::CloseBracket]) {
+            self.select_step(true);
+            stepped = true;
+        }
+        for _ in 0..take(&[Key::OpenBracket]) {
+            self.select_step(false);
+            stepped = true;
+        }
+        if stepped {
+            self.rebuild();
         }
     }
 

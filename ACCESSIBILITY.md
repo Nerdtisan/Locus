@@ -15,6 +15,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   is named, and Tab goes on into it.
   While a pane has the focus, plain letter keys (such as tool shortcuts) go to the pane;
   click the drawing area, or press Tab into a control, to use them again.
+- With the drawing area focused (Ctrl+F6 to its pane, then Tab): the arrow keys pan the view
+  (Shift goes further), + and - zoom, and ] and [ select the next and previous object.
 
 ## Known limitations
 

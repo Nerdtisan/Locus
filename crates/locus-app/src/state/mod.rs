@@ -1084,6 +1084,31 @@ impl AppState {
             .set_all(self.doc.scene.items.iter().map(|i| i.id));
     }
 
+    /// Select the next (or previous) object in drawing order, wrapping
+    /// round; with nothing selected, the first (or last). With several
+    /// selected it goes on from the last (or first) of them (#642: `]` and
+    /// `[` on the canvas, the keyboard's way to pick an object).
+    pub fn select_step(&mut self, forward: bool) {
+        let ids: Vec<EntityId> = self.doc.scene.items.iter().map(|i| i.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let at: Vec<usize> = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| self.selection.items.contains(**id))
+            .map(|(n, _)| n)
+            .collect();
+        let n = ids.len();
+        let next = match (at.first(), at.last(), forward) {
+            (_, Some(&last), true) => (last + 1) % n,
+            (Some(&first), _, false) => (first + n - 1) % n,
+            (_, _, true) => 0,
+            (_, _, false) => n - 1,
+        };
+        self.selection.items.set_all([ids[next]]);
+    }
+
     /// SELECT ▸ Select layer (#386): everything drawn on the active layer.
     pub fn select_layer(&mut self) {
         let layer = self.active_layer();

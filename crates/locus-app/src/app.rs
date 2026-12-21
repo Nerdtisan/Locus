@@ -2526,6 +2526,74 @@ mod clicks {
         }
     }
 
+    /// #642 slice 2: with the drawing area focused, the arrows pan, + and -
+    /// zoom and ] and [ pick the next and previous object. Tab reaches it
+    /// from its pane's stop.
+    #[test]
+    fn the_focused_canvas_takes_the_arrows_plus_minus_and_brackets() {
+        let mut rig = Rig::with_a_selected_line();
+        // A second line, so there is something to step through.
+        rig.app.state.set_tool(Tool::Line);
+        for p in [Vec2::new(0.0, 20.0), Vec2::new(100.0, 20.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.rebuild();
+        rig.app.state.selection.items.set_all([]);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        // Not focused yet: the arrows do nothing.
+        let home = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(rig.app.state.view.camera, home, "unfocused");
+        // Walk the panes to the canvas, then Tab into it.
+        for _ in 0..8 {
+            if rig.focused() == "Sketch pane" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Sketch pane");
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        let mut cam = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
+        assert!(rig.app.state.view.camera.center != cam.center, "pans");
+        cam = rig.app.state.view.camera;
+        rig.key(egui::Key::Plus, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.pt_per_mm > cam.pt_per_mm,
+            "zooms in"
+        );
+        cam = rig.app.state.view.camera;
+        rig.key(egui::Key::Minus, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.pt_per_mm < cam.pt_per_mm,
+            "zooms out"
+        );
+        // ] walks forward and round; [ walks back.
+        let picked = |rig: &Rig| rig.app.state.selection.items.iter().collect::<Vec<_>>();
+        let n = rig.app.state.doc.scene.items.len();
+        assert!(n >= 2, "{n} objects");
+        let mut order = Vec::new();
+        for _ in 0..n {
+            rig.key(egui::Key::CloseBracket, Modifiers::NONE);
+            let now = picked(&rig);
+            assert_eq!(now.len(), 1, "one object");
+            order.push(now[0]);
+        }
+        let mut each = order.clone();
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), n, "each once: {order:?}");
+        rig.key(egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(picked(&rig), vec![order[0]], "and round again");
+        rig.key(egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(picked(&rig), vec![order[n - 1]], "[ goes back");
+    }
+
     fn keys_open(rig: &Rig) -> bool {
         rig.app.state.marking().is_some_and(|(m, _)| m.keys)
     }
