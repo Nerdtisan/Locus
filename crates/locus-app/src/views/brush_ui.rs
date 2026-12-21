@@ -5,6 +5,7 @@
 
 use crate::state::AppState;
 use crate::theme::LengthField as _;
+use crate::views::canvas::SizeTarget;
 use crate::views::style::Shared;
 use egui::{Pos2, Sense, Stroke, Ui, vec2};
 use locus_doc::{
@@ -27,6 +28,8 @@ pub(crate) enum Ask {
     New,
     /// Change a brush for every object drawn with it.
     Edit(BrushId, Brush),
+    /// Draw these this many mm wide (#625).
+    Size(SizeTarget, f64),
 }
 
 /// A new nib's size for strokes `width` mm wide: twice that, so the thick
@@ -1274,7 +1277,12 @@ pub(crate) fn new_use(doc: &Document, id: BrushId) -> BrushUse {
 }
 
 /// The Brush row for the selection (or the current style).
-pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
+pub(crate) fn row(
+    ui: &mut Ui,
+    doc: &Document,
+    shared: &Shared,
+    size: Option<&SizeTarget>,
+) -> Option<Ask> {
     let mut ask = None;
     let current = shared.brush.clone().flatten();
     let name = match (&shared.brush, &current) {
@@ -1313,22 +1321,39 @@ pub(crate) fn row(ui: &mut Ui, doc: &Document, shared: &Shared) -> Option<Ask> {
         return ask;
     };
     ui.horizontal(|ui| {
-        let mut pc = u.scale * 100.0;
-        ui.weak("Scale");
-        let range = MIN_BRUSH_SCALE * 100.0..=MAX_BRUSH_SCALE * 100.0;
-        if typed(
-            ui,
-            "scale",
-            &mut pc,
-            0.5,
-            range,
-            " %",
-            "For these objects only",
-        ) {
-            ask = Some(Ask::Use(Some(BrushUse {
-                scale: pc / 100.0,
-                ..u.clone()
-            })));
+        if let Some(target) = size {
+            // One Size for every kind of brush (#625), in place of Width.
+            let mut mm = target.size();
+            ui.weak("Size");
+            if typed(
+                ui,
+                "size",
+                &mut mm,
+                0.05,
+                target.range(),
+                " mm",
+                "How wide the brush draws, for this line only. Or drag the round handle beside the line",
+            ) {
+                ask = Some(Ask::Size(target.clone(), mm));
+            }
+        } else {
+            let mut pc = u.scale * 100.0;
+            ui.weak("Scale");
+            let range = MIN_BRUSH_SCALE * 100.0..=MAX_BRUSH_SCALE * 100.0;
+            if typed(
+                ui,
+                "scale",
+                &mut pc,
+                0.5,
+                range,
+                " %",
+                "For these objects only",
+            ) {
+                ask = Some(Ask::Use(Some(BrushUse {
+                    scale: pc / 100.0,
+                    ..u.clone()
+                })));
+            }
         }
         if brush.kind.is_random()
             && ui
@@ -1389,6 +1414,7 @@ impl AppState {
             Ask::Edit(id, brush) => {
                 self.apply_reporting(&Command::EditBrush { id, brush });
             }
+            Ask::Size(target, mm) => self.set_brush_size(&target, mm),
         }
     }
 
