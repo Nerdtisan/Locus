@@ -1952,6 +1952,36 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    /// #642: the focused canvas owns the arrows, + = -, [ ], Enter and Esc
+    /// as plain keys; no action may also bind one (the a12 run suspected a
+    /// clash with "=": there is none, and this keeps it so). Chords with
+    /// Ctrl/Cmd (zoom, Ctrl+], Ctrl+F6) are not plain keys.
+    #[test]
+    fn no_action_binds_a_plain_key_the_canvas_owns() {
+        let r = Registry::default();
+        let owned = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Plus,
+            Key::Equals,
+            Key::Minus,
+            Key::OpenBracket,
+            Key::CloseBracket,
+            Key::Enter,
+            Key::Escape,
+        ];
+        for &(sc, i) in &r.keys {
+            let plain = !sc.modifiers.command && !sc.modifiers.ctrl && !sc.modifiers.alt;
+            assert!(
+                !(plain && owned.contains(&sc.logical_key)),
+                "{:?} binds a canvas key",
+                r.actions[i].id
+            );
+        }
+    }
+
     #[test]
     fn ids_are_unique_and_namespaced() {
         let r = Registry::default();
