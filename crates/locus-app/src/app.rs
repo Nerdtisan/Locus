@@ -159,6 +159,20 @@ impl App {
             Some(cc.egui_ctx.clone()),
         );
         cc.egui_ctx.set_theme(settings.theme.preference());
+        crate::theme::set_high_contrast(
+            &cc.egui_ctx,
+            settings
+                .contrast
+                .offered()
+                .high(crate::theme::system_wants_contrast()),
+        );
+        crate::theme::set_reduced_motion(
+            &cc.egui_ctx,
+            settings
+                .reduce_motion
+                .offered()
+                .reduced(crate::theme::system_reduces_motion()),
+        );
         let layout = cc.storage.map_or_else(
             || layout::load(None, None, None, None),
             |s| {
