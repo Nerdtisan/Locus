@@ -283,7 +283,7 @@ fn group(
                 if r.clicked() {
                     run_or_explain(reg, cx, a);
                 }
-                r.context_menu(|ui| {
+                crate::theme::context_menu(&r, |ui| {
                     if ui.button("Unpin").clicked() {
                         edits.push(Edit::Unpin(id.clone(), RibbonTab::of(g)));
                         ui.close();
@@ -315,7 +315,7 @@ fn group(
                         let w = &mut ui.style_mut().visuals.widgets.inactive;
                         w.weak_bg_fill = egui::Color32::TRANSPARENT;
                         w.bg_stroke = egui::Stroke::NONE;
-                        ui.menu_button(label, |ui| {
+                        crate::theme::menu_button(ui, label, |ui| {
                             menu(ui, reg, cx, bar, g, edits);
                         })
                     })

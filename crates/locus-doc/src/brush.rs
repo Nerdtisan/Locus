@@ -538,6 +538,120 @@ mod tests {
         );
     }
 
+    /// A line a pen drew (pressure rising along it) with a nib whose size
+    /// follows pressure (#688).
+    fn pen_line() -> (Editor, EntityId) {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut style = Style::default();
+        style.line.pressure = Some(locus_stroke::Pressure {
+            points: vec![
+                locus_stroke::PressurePoint::new(0.0, 0.0),
+                locus_stroke::PressurePoint::new(1.0, 1.0),
+            ],
+        });
+        let mut add = |geom, style: Style| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let a = add(Geom::Point { pos: Vec2::ZERO }, Style::default());
+        let b = add(
+            Geom::Point {
+                pos: Vec2::new(30.0, 0.0),
+            },
+            Style::default(),
+        );
+        let l = add(Geom::Line { start: a, end: b }, style);
+        let mut brush = nib(2.0);
+        if let BrushKind::Calligraphic { variation, .. } = &mut brush.kind {
+            *variation = Variation::Pressure { amount: 0.5 };
+        }
+        ed.apply(&Command::AddBrush {
+            brush,
+            apply: vec![l],
+        })
+        .unwrap();
+        (ed, l)
+    }
+
+    /// The stroke is drawn from its stored pressure, Expand bakes the shape
+    /// in and leaves no pressure behind, and taking the brush off keeps the
+    /// pressure for a nib put on later (#688).
+    #[test]
+    fn a_pen_pressure_nib_draws_from_the_stored_pressure() {
+        let (mut ed, l) = pen_line();
+        let wide = |ed: &Editor, id| {
+            let doc = ed.document();
+            let drawn = doc.drawn_style(doc.entity(id).unwrap());
+            assert!(drawn.line.pressure.is_some());
+            let chain = locus_stroke::Chain {
+                segs: vec![locus_region::Seg::Line {
+                    a: Vec2::ZERO,
+                    b: Vec2::new(30.0, 0.0),
+                }],
+                closed: false,
+            };
+            // The nib is 2 mm: 0.5 mm half-width at no pressure, 1.5 at full.
+            let b = locus_stroke::bounds(&chain, drawn.width, &drawn.line).unwrap();
+            (b.min.x, b.max.x)
+        };
+        let (lo, hi) = wide(&ed, l);
+        // A fixed 2 mm nib at this angle reaches 0.9 mm; at full pressure 1.5×.
+        assert!(lo < -1.2 && hi > 31.2, "{lo} {hi}");
+        // Without the brush, the pressure is still there.
+        ed.apply(&Command::SetStyle {
+            entities: vec![l],
+            patch: StylePatch {
+                brush: Some(None),
+                ..StylePatch::default()
+            },
+        })
+        .unwrap();
+        assert!(
+            ed.document()
+                .entity(l)
+                .unwrap()
+                .style
+                .line
+                .pressure
+                .is_some()
+        );
+        ed.undo().unwrap();
+        ed.apply(&Command::ExpandStyle {
+            entities: vec![l],
+            tol: crate::expand::DEFAULT_EXPAND_TOL,
+            mode: crate::expand::ExpandMode::Outline,
+        })
+        .unwrap();
+        let doc = ed.document();
+        assert!(doc.entity(l).is_none());
+        assert!(
+            doc.entities()
+                .iter()
+                .all(|(_, e)| e.style.line.pressure.is_none() && e.style.line.brush.is_none())
+        );
+        // The outline is the varying nib's: it reaches 0.9 × 1.5 past the
+        // heavy end and only 0.9 × 0.5 past the light one.
+        let xs: Vec<f64> = doc
+            .entities()
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Point { pos } => Some(pos.x),
+                _ => None,
+            })
+            .collect();
+        let (min, max) = xs
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+        assert!(max > 31.2 && min > -0.6, "{min} {max}");
+    }
+
     /// A translucent object draws its artwork cut so each point is painted
     /// once (#613); opaque, the brush is drawn as it is.
     #[test]

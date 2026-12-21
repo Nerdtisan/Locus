@@ -37,8 +37,16 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - Panes in their own windows are not part of the Ctrl+F6 cycle.
 - The light and dark themes have automated contrast tests against WCAG 2.2 AA (4.5:1 for
   text, 3:1 for control edges), but the colours of the drawing area itself (selection,
-  handles, snap marks) are not checked yet. There is no high-contrast theme and no
-  reduced-motion setting yet.
+  handles, snap marks) are not checked yet.
+- **High contrast** (Preferences > Contrast) switches to stronger colours: text at 7:1, control
+  edges and the focus ring at 4.5:1 and 2 px wide, in both light and dark. On desktop the
+  choices are Normal (default) and High: Locus does not read the system's setting yet (#782).
+  In the browser there is also System, which follows your browser's setting. The drawing area
+  keeps its own colours for now.
+- **Reduce motion** (Preferences > Reduce motion) turns off the easing of menus, panels,
+  hover and scrolling. On desktop the choices are Off (default) and On: Locus does not read
+  the system's setting yet (#782). In the browser there is also System, which follows your
+  browser's setting.
 - **What a screen reader says has not been checked for the new canvas keys.** The status line for
   point stepping is a live region and the focus outline was seen on screen, but whether
   Narrator or NVDA speak it is untested.

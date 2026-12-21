@@ -1211,6 +1211,37 @@ mod tests {
         assert_eq!(app.document().brush_users(id), vec![l]);
     }
 
+    /// #688 (owner, b11): the pen brushes are in the Brushes panel's library,
+    /// and a new nib, from the panel or the Inspector, is a pressure nib.
+    #[test]
+    fn the_panel_offers_pressure_nibs_and_new_nibs_are_pressure_nibs() {
+        use locus_stroke::{BrushKind, Variation};
+        let pressure = |b: &locus_stroke::Brush| {
+            matches!(
+                b.kind,
+                BrushKind::Calligraphic {
+                    variation: Variation::Pressure { .. },
+                    ..
+                }
+            )
+        };
+        let (mut app, _) = app_with_line();
+        let pens: Vec<_> = library::starters().into_iter().filter(pressure).collect();
+        assert!(
+            pens.len() >= 2,
+            "bundled pen brushes in the panel's library"
+        );
+        app.apply_library_brush(&pens[0], &app.brush_targets());
+        let doc = app.document();
+        assert!(
+            doc.brushes()
+                .values()
+                .any(|b| b.name == pens[0].name && pressure(b))
+        );
+        let nib = brush_ui::new_nib(app.document(), 0.4);
+        assert!(pressure(&nib), "New nib draws by pen pressure");
+    }
+
     /// With nothing selected a brush becomes the current style's.
     #[test]
     fn with_nothing_selected_it_becomes_the_current_style() {
