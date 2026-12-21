@@ -4,7 +4,7 @@
 //! everything in it stays reachable where it was before too. Settings are
 //! stored and loaded leniently as they always were ([`Settings`]).
 
-use crate::settings::{BlendRenderer, Settings, Theme, Units};
+use crate::settings::{BlendRenderer, Contrast, ReduceMotion, Settings, Theme, Units};
 use egui::Ui;
 
 /// What the window asks the app to do.
@@ -107,6 +107,32 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
                 settings.theme = t;
                 // The main window's, and so every window's.
                 ui.ctx().set_theme(t.preference());
+            }
+        });
+        row(ui, "Contrast", |ui| {
+            let choices = Contrast::CHOICES
+                .iter()
+                .map(|c| (*c, c.label()))
+                .collect::<Vec<_>>();
+            if let Some(c) = segmented(ui, settings.contrast.offered(), &choices) {
+                settings.contrast = c;
+                crate::theme::set_high_contrast(
+                    ui.ctx(),
+                    c.high(crate::theme::system_wants_contrast()),
+                );
+            }
+        });
+        row(ui, "Reduce motion", |ui| {
+            let choices = ReduceMotion::CHOICES
+                .iter()
+                .map(|m| (*m, m.label()))
+                .collect::<Vec<_>>();
+            if let Some(m) = segmented(ui, settings.reduce_motion.offered(), &choices) {
+                settings.reduce_motion = m;
+                crate::theme::set_reduced_motion(
+                    ui.ctx(),
+                    m.reduced(crate::theme::system_reduces_motion()),
+                );
             }
         });
     });

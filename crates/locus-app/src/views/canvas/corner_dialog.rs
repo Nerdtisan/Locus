@@ -216,16 +216,19 @@ impl AppState {
                             ui.label(c.mode.label());
                             return;
                         }
-                        egui::ComboBox::from_id_salt("chamfer-mode")
-                            .selected_text(c.mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in ChamferMode::ALL {
-                                    if editing && mode == ChamferMode::DistanceAngle {
-                                        continue;
-                                    }
-                                    ui.selectable_value(&mut c.mode, mode, mode.label());
+                        crate::theme::FitsWindow::fits(
+                            egui::ComboBox::from_id_salt("chamfer-mode"),
+                            ui,
+                        )
+                        .selected_text(c.mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in ChamferMode::ALL {
+                                if editing && mode == ChamferMode::DistanceAngle {
+                                    continue;
                                 }
-                            });
+                                ui.selectable_value(&mut c.mode, mode, mode.label());
+                            }
+                        });
                     });
                 }
                 let mut first = true;

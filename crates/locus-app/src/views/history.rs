@@ -209,7 +209,7 @@ fn timeline(ui: &mut Ui, app: &mut AppState) {
                     edit = Some(*rid);
                 }
                 let off = r.feature_suppressed;
-                resp.context_menu(|ui| {
+                crate::theme::context_menu(&resp, |ui| {
                     menu(ui, *rid, off, &mut cmds, &mut edit);
                     ui.separator();
                     for (label, to, ok) in [

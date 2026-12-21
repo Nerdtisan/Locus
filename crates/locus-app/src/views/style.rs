@@ -1755,7 +1755,7 @@ fn strokes_row(
                         .or(built.map(|(n, _)| *n))
                         .unwrap_or("Custom")
                 });
-                let combo = egui::ComboBox::from_id_salt(("stroke-dash", i))
+                let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(("stroke-dash", i)), ui)
                     .selected_text(name)
                     .show_ui(ui, |ui| {
                         if let Some(c) = dash_grid(ui, r.dash.is_none(), r.dash, &lib.dashes) {
