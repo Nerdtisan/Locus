@@ -358,6 +358,7 @@ Document → Solve → Collect exportable geometry (exclude construction, refere
 - Duplicate / overlapping segments → double cuts (error, offer auto-merge)
 - Zero-length / degenerate segments (auto-remove, report)
 - Geometry outside machine bed (warning, when profile has bed size)
+- **Gradients as (#649):** SVG, PDF and PNG export asks, for the whole file and only when it has gradients, **Gradients as: Gradient / Hatch lines / Both**, kept between runs (default Gradient: each gradient as its own settings say, #599). **Hatch lines** writes each gradient as the lines of its own hatch settings (the lines the Machine view shows, #620), in place of the gradient; **Both** puts the lines over it. A gradient with no hatch settings stays a gradient in every choice, and the dialog says how many ("2 gradients have no hatch settings and stay as gradients"); a gradient too dense to hatch is reported as before. PNG draws the lines at the export's resolution. The CLI takes `--gradients gradient|lines|both` and prints the same note as a warning. Other formats and machine profiles are unchanged (a pen plotter always gets lines).
 
 ### Optimisation
 - Cut order: inner contours before outer containing contours.

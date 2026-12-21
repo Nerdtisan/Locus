@@ -28,7 +28,11 @@ pub struct Tokens {
     pub panel: Color32,
     /// App bar, pane headers, status bar, hover.
     pub panel_2: Color32,
+    /// Faint dividers and frames: decoration, no contrast needed.
     pub line: Color32,
+    /// The edge of a control (field, button, check box, swatch, switch):
+    /// 3:1 against what it sits on (WCAG 1.4.11, #642).
+    pub border: Color32,
     pub ink: Color32,
     pub muted: Color32,
     pub accent: Color32,
@@ -58,9 +62,10 @@ pub const LIGHT: Tokens = Tokens {
     panel: rgb(0xf6f7f9),
     panel_2: rgb(0xeceff3),
     line: rgb(0xc9cfd8),
+    border: rgb(0x768091),
     ink: rgb(0x1b2130),
-    muted: rgb(0x5f6878),
-    accent: rgb(0x1f6fd1),
+    muted: rgb(0x5a6372),
+    accent: rgb(0x1c64bc),
     accent_ink: rgb(0xffffff),
     accent_soft: rgb(0xd8e6fa),
     canvas: rgb(0xfbfcfd),
@@ -71,9 +76,10 @@ pub const DARK: Tokens = Tokens {
     panel: rgb(0x2a2f38),
     panel_2: rgb(0x323844),
     line: rgb(0x3e4552),
+    border: rgb(0x858c99),
     ink: rgb(0xe3e7ee),
     muted: rgb(0x9aa3b3),
-    accent: rgb(0x4c93ec),
+    accent: rgb(0x70a9f0),
     accent_ink: rgb(0x0d1420),
     accent_soft: rgb(0x233a5a),
     canvas: rgb(0x1c2027),
@@ -99,6 +105,7 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     v.extreme_bg_color = t.canvas;
     v.code.bg_color = t.panel_2;
     v.hyperlink_color = t.accent;
+    v.weak_text_color = Some(t.muted);
     v.selection.bg_fill = t.accent_soft;
     v.selection.stroke = Stroke::new(1.0, t.accent);
     v.window_corner_radius = CornerRadius::same(8);
@@ -114,11 +121,11 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     // active take the soft accent.
     w.inactive.bg_fill = t.canvas;
     w.inactive.weak_bg_fill = t.canvas;
-    w.inactive.bg_stroke = Stroke::new(1.0, t.line);
+    w.inactive.bg_stroke = Stroke::new(1.0, t.border);
     w.inactive.fg_stroke = Stroke::new(1.0, t.ink);
     w.hovered.bg_fill = t.canvas;
     w.hovered.weak_bg_fill = t.accent_soft;
-    w.hovered.bg_stroke = Stroke::new(1.0, t.line);
+    w.hovered.bg_stroke = Stroke::new(1.0, t.border);
     w.hovered.fg_stroke = Stroke::new(1.5, t.ink);
     w.active.bg_fill = t.accent_soft;
     w.active.weak_bg_fill = t.accent_soft;
@@ -126,7 +133,7 @@ pub fn visuals(t: &Tokens, dark: bool) -> Visuals {
     w.active.fg_stroke = Stroke::new(1.5, t.accent);
     w.open.bg_fill = t.accent_soft;
     w.open.weak_bg_fill = t.accent_soft;
-    w.open.bg_stroke = Stroke::new(1.0, t.line);
+    w.open.bg_stroke = Stroke::new(1.0, t.border);
     w.open.fg_stroke = Stroke::new(1.0, t.ink);
     for s in [
         &mut w.noninteractive,
@@ -276,7 +283,7 @@ impl Widget for Checkbox<'_> {
             } else if resp.hovered() {
                 (t.canvas, t.accent)
             } else {
-                (t.canvas, t.line)
+                (t.canvas, t.border)
             };
             let p = ui.painter();
             p.rect(
@@ -608,7 +615,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
         rects
     });
     let p = ui.painter();
-    let line = Stroke::new(1.0, t.line);
+    let line = Stroke::new(1.0, t.border);
     // One outline and its dividers a line.
     for one in group.inner.chunk_by(|a, b| (a.top() - b.top()).abs() < 1.0) {
         for r in one.iter().skip(1) {
@@ -676,7 +683,7 @@ pub fn preset_grid(
                 let stroke = if cell.selected {
                     Stroke::new(1.5, t.accent)
                 } else {
-                    Stroke::new(1.0, t.line)
+                    Stroke::new(1.0, t.border)
                 };
                 painter.rect_stroke(rect, FIELD_RADIUS, stroke, StrokeKind::Inside);
                 let picture = egui::Rect::from_min_max(
@@ -747,7 +754,7 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
             radius - 1,
             Color32::from_rgb(srgb[0], srgb[1], srgb[2]),
         );
-        let edge = if resp.hovered() { t.accent } else { t.line };
+        let edge = if resp.hovered() { t.accent } else { t.border };
         p.rect_stroke(r, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
     }
     resp
@@ -769,7 +776,7 @@ mod tests {
     /// The token values are the mockup's.
     #[test]
     fn tokens_are_the_mockups() {
-        assert_eq!(LIGHT.accent, Color32::from_rgb(0x1f, 0x6f, 0xd1));
+        assert_eq!(LIGHT.accent, Color32::from_rgb(0x1c, 0x64, 0xbc));
         assert_eq!(DARK.panel, Color32::from_rgb(0x2a, 0x2f, 0x38));
         let v = visuals(&DARK, true);
         assert!(v.dark_mode);
@@ -789,7 +796,7 @@ mod tests {
             let s = ctx.style_of(theme);
             let w = &s.visuals.widgets.inactive;
             assert_eq!(w.weak_bg_fill, t.canvas);
-            assert_eq!(w.bg_stroke, Stroke::new(1.0, t.line));
+            assert_eq!(w.bg_stroke, Stroke::new(1.0, t.border));
             assert_eq!(w.corner_radius, CornerRadius::same(4));
             assert_eq!(s.visuals.text_edit_bg_color(), t.canvas);
             assert_eq!(s.visuals.selection.stroke.color, t.accent);
@@ -888,6 +895,136 @@ mod tests {
             ReduceMotion::CHOICES,
             [ReduceMotion::System, ReduceMotion::Off, ReduceMotion::On]
         );
+    }
+
+    /// WCAG 2.x contrast ratio of two sRGB colours.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.039_28 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// #642 stage 4, WCAG 2.2 AA in both themes: text 4.5:1 (1.4.3) on every
+    /// surface it is drawn on, and the parts of a control that identify it,
+    /// 3:1 (1.4.11). `line` is decoration and exempt.
+    #[test]
+    fn tokens_meet_wcag_aa_in_both_themes() {
+        let mut failed = Vec::new();
+        let mut check = |theme: &str, what: &str, fg: Color32, bg: Color32, need: f64| {
+            let got = contrast(fg, bg);
+            if got < need {
+                failed.push(format!("{theme}: {what} is {got:.2}:1, needs {need}:1"));
+            }
+        };
+        for (name, t) in [("light", LIGHT), ("dark", DARK)] {
+            // Text on every surface.
+            for (surface, bg) in [
+                ("chrome", t.chrome),
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+                ("accent_soft", t.accent_soft),
+            ] {
+                check(name, &format!("ink on {surface}"), t.ink, bg, 4.5);
+                check(name, &format!("muted on {surface}"), t.muted, bg, 4.5);
+            }
+            // Accent text (links, active controls) on what it sits on.
+            for (surface, bg) in [
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+                ("accent_soft", t.accent_soft),
+            ] {
+                check(
+                    name,
+                    &format!("accent text on {surface}"),
+                    t.accent,
+                    bg,
+                    4.5,
+                );
+            }
+            check(name, "accent_ink on accent", t.accent_ink, t.accent, 4.5);
+            // Control edges and the accent ring against their surroundings.
+            for (surface, bg) in [
+                ("chrome", t.chrome),
+                ("panel", t.panel),
+                ("panel_2", t.panel_2),
+                ("canvas", t.canvas),
+            ] {
+                check(name, &format!("border on {surface}"), t.border, bg, 3.0);
+                check(
+                    name,
+                    &format!("accent ring on {surface}"),
+                    t.accent,
+                    bg,
+                    3.0,
+                );
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The styles egui draws from the tokens keep the ratios: its derived
+    /// weak and disabled text, and the stroke of every interactive state.
+    #[test]
+    fn the_installed_styles_meet_wcag_aa() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for (theme, t) in [(Theme::Light, LIGHT), (Theme::Dark, DARK)] {
+            let v = ctx.style_of(theme).visuals.clone();
+            for (what, fg, bg) in [
+                ("weak text on panel", v.weak_text_color(), t.panel),
+                ("weak text on canvas", v.weak_text_color(), t.canvas),
+                ("hyperlink on panel", v.hyperlink_color, t.panel),
+                (
+                    "inactive text on its field",
+                    v.widgets.inactive.fg_stroke.color,
+                    t.canvas,
+                ),
+                (
+                    "hovered text on its button",
+                    v.widgets.hovered.fg_stroke.color,
+                    t.accent_soft,
+                ),
+                (
+                    "active text on its button",
+                    v.widgets.active.fg_stroke.color,
+                    t.accent_soft,
+                ),
+                (
+                    "open text on its button",
+                    v.widgets.open.fg_stroke.color,
+                    t.accent_soft,
+                ),
+            ] {
+                assert!(
+                    contrast(fg, bg) >= 4.5,
+                    "{theme:?}: {what} {:.2}",
+                    contrast(fg, bg)
+                );
+            }
+            for (what, edge, bg) in [
+                ("inactive edge", v.widgets.inactive.bg_stroke.color, t.panel),
+                ("hovered edge", v.widgets.hovered.bg_stroke.color, t.panel),
+                ("selection ring", v.selection.stroke.color, t.panel),
+            ] {
+                assert!(
+                    contrast(edge, bg) >= 3.0,
+                    "{theme:?}: {what} {:.2}",
+                    contrast(edge, bg)
+                );
+            }
+        }
     }
 
     /// Installed for both themes, so View ▸ Theme switches the palette.
