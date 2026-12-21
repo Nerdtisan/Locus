@@ -76,6 +76,10 @@ pub struct LineStyle {
     /// plain width.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<WidthProfile>,
+    /// A pen's pressure along the stroke (#688), kept from when it was
+    /// painted. Nothing is drawn from it unless a nib asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<crate::Pressure>,
     /// The brush it is drawn with (#430, ADR 0019): while it resolves, it
     /// replaces the width, cap, join, dash and profile.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +159,9 @@ impl LineStyle {
             l.validate()?;
         }
         if let Some(p) = &self.profile {
+            p.validate()?;
+        }
+        if let Some(p) = &self.pressure {
             p.validate()?;
         }
         if let Some(b) = &self.brush {
