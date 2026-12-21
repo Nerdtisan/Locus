@@ -4,7 +4,7 @@
 //! everything in it stays reachable where it was before too. Settings are
 //! stored and loaded leniently as they always were ([`Settings`]).
 
-use crate::settings::{BlendRenderer, Settings, Theme, Units};
+use crate::settings::{BlendRenderer, ReduceMotion, Settings, Theme, Units};
 use egui::Ui;
 
 /// What the window asks the app to do.
@@ -108,6 +108,17 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
                 // The main window's, and so every window's.
                 ui.ctx().set_theme(t.preference());
             }
+        });
+        row(ui, "Reduce motion", |ui| {
+            let choices = ReduceMotion::ALL.map(|m| (m, m.label()));
+            if let Some(m) = segmented(ui, settings.reduce_motion, &choices) {
+                settings.reduce_motion = m;
+                crate::theme::set_reduced_motion(
+                    ui.ctx(),
+                    m.reduced(crate::theme::system_reduces_motion()),
+                );
+            }
+            ui.weak("System follows the browser; on desktop use On");
         });
     });
     section(ui, "Drawing", |ui| {

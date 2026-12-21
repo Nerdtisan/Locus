@@ -174,6 +174,45 @@ pub fn install(ctx: &egui::Context) {
     }
 }
 
+/// Turn the window's own motion off or on (#642 stage 4, WCAG 2.3.3): the
+/// time egui eases menus, panels, hover fades and check ticks over, and its
+/// scroll-to easing. Locus draws no motion of its own, so this is all of it.
+pub fn set_reduced_motion(ctx: &egui::Context, reduced: bool) {
+    let normal = egui::Style::default();
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.style_mut_of(theme, |s| {
+            if reduced {
+                s.animation_time = 0.0;
+                s.scroll_animation = egui::style::ScrollAnimation::none();
+            } else {
+                s.animation_time = normal.animation_time;
+                s.scroll_animation = normal.scroll_animation;
+            }
+        });
+    }
+}
+
+/// What the system asks for. The browser says so (`prefers-reduced-motion`);
+/// on desktop it is not read yet: Rust here forbids `unsafe`, which Windows'
+/// own query needs, so desktop follows the setting only.
+#[must_use]
+pub fn system_reduces_motion() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|w| {
+                w.match_media("(prefers-reduced-motion: reduce)")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|m| m.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// The mockup's check box (`.ck`, #384): a 13 px rounded box in the canvas
 /// colour with a line border; ticked, it fills with the accent and the tick
 /// is drawn in the accent's ink. `mixed` draws a dash (a mixed selection).
@@ -814,6 +853,29 @@ mod tests {
             })
             .cleared();
         assert_eq!(got, None, "nothing clicked");
+    }
+
+    /// #642 stage 4: reduced motion zeroes egui's easing in both themes and
+    /// turning it off restores it; the setting maps the system's ask.
+    #[test]
+    fn reduced_motion_stops_the_easing_and_can_be_undone() {
+        use crate::settings::ReduceMotion;
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let normal = egui::Style::default().animation_time;
+        assert!(normal > 0.0);
+        set_reduced_motion(&ctx, true);
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(ctx.style_of(theme).animation_time, 0.0);
+        }
+        set_reduced_motion(&ctx, false);
+        for theme in [Theme::Light, Theme::Dark] {
+            assert_eq!(ctx.style_of(theme).animation_time, normal);
+        }
+        assert!(ReduceMotion::On.reduced(false));
+        assert!(!ReduceMotion::Off.reduced(true));
+        assert!(ReduceMotion::System.reduced(true));
+        assert!(!ReduceMotion::System.reduced(false));
     }
 
     /// Installed for both themes, so View ▸ Theme switches the palette.

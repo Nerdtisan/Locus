@@ -36,6 +36,40 @@ impl Units {
     }
 }
 
+/// Whether the window's own motion (menus opening, panels easing, hover
+/// fades, scroll easing) is turned off (#642 stage 4, WCAG 2.3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReduceMotion {
+    /// What the system asks for: read in the browser (`prefers-reduced-motion`);
+    /// not read on desktop yet, where it is the same as Off.
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl ReduceMotion {
+    pub const ALL: [ReduceMotion; 3] = [ReduceMotion::System, ReduceMotion::On, ReduceMotion::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReduceMotion::System => "System",
+            ReduceMotion::On => "On",
+            ReduceMotion::Off => "Off",
+        }
+    }
+
+    /// Is motion reduced, given what the system asks for?
+    #[must_use]
+    pub fn reduced(self, system: bool) -> bool {
+        match self {
+            ReduceMotion::System => system,
+            ReduceMotion::On => true,
+            ReduceMotion::Off => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
@@ -69,6 +103,8 @@ impl Theme {
 pub struct Settings {
     pub units: Units,
     pub theme: Theme,
+    /// Turn the window's own motion off (#642 stage 4).
+    pub reduce_motion: ReduceMotion,
     /// Infer coincident / horizontal / vertical constraints while drawing (§5).
     pub auto_constrain: bool,
     /// User machine profiles (SPEC §7, #236, #286); presets are compiled
@@ -430,6 +466,7 @@ impl Default for Settings {
         Self {
             units: Units::default(),
             theme: Theme::default(),
+            reduce_motion: ReduceMotion::default(),
             auto_constrain: true,
             profiles: Vec::new(),
             stored_pins: Vec::new(),
@@ -539,6 +576,7 @@ mod tests {
             stored_pins: Vec::new(),
             units: Units::Inch,
             theme: Theme::Dark,
+            reduce_motion: ReduceMotion::On,
             auto_constrain: false,
             // A user profile: a preset's id would be dropped on load.
             profiles: locus_export::profile::presets()
