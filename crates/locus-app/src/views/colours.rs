@@ -354,10 +354,26 @@ fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     let r = ui.add(
         TextEdit::singleline(&mut text)
             .id(id)
-            .char_limit(7)
+            // Room for a pasted " #rrggbb\n"; `parse_hex` trims it.
+            .char_limit(16)
             .font(egui::TextStyle::Monospace)
             .desired_width(64.0),
     );
+    let had = ui.data(|d| d.get_temp::<bool>(id.with("had")).unwrap_or(false));
+    let has = r.has_focus();
+    ui.data_mut(|d| d.insert_temp(id.with("had"), has));
+    if has && !had {
+        // Select it all, so typing or pasting replaces the colour (a full
+        // box with the cursor at its end took no paste at all).
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(text.chars().count()),
+            )));
+        state.store(ui.ctx(), id);
+    }
     if r.changed()
         && let Some(parsed) = parse_hex(&text)
     {
@@ -601,9 +617,44 @@ mod tests {
         run(Vec::new(), &mut rgb);
         ctx.memory_mut(|m| m.request_focus(id));
         run(Vec::new(), &mut rgb);
-        let mut edit = vec![key(egui::Key::Backspace), key(egui::Key::Backspace)];
+        // Focusing selects it all: End puts the cursor after the text.
+        let mut edit = vec![
+            key(egui::Key::End),
+            key(egui::Key::Backspace),
+            key(egui::Key::Backspace),
+        ];
         edit.push(egui::Event::Text("ab".to_owned()));
         run(edit, &mut rgb);
         assert_eq!(rgb, [1, 2, 171], "the box showed #010203, not the old text");
+    }
+
+    /// Owner, a5c: pasting a colour into the hex box did nothing. The box
+    /// held a full `#rrggbb`, so the 7-character limit left no room for the
+    /// paste. Focusing it now selects the text, so a paste replaces it.
+    #[test]
+    fn a_colour_can_be_pasted_into_the_hex_box() {
+        for pasted in ["#123456", "123456", " #123456\n"] {
+            let ctx = egui::Context::default();
+            let mut rgb = [183, 65, 14];
+            let run = |events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut id = None;
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        id = Some(hex_box(ui, rgb).id);
+                    })
+                    .cleared();
+                id.unwrap()
+            };
+            let id = run(Vec::new(), &mut rgb);
+            ctx.memory_mut(|m| m.request_focus(id));
+            run(Vec::new(), &mut rgb);
+            run(Vec::new(), &mut rgb);
+            run(vec![egui::Event::Paste(pasted.to_owned())], &mut rgb);
+            assert_eq!(rgb, [0x12, 0x34, 0x56], "{pasted:?}");
+        }
     }
 }
