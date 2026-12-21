@@ -659,7 +659,15 @@ pub fn preset_grid(
                 let galley = painter.layout_job(job);
                 let at = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 28.0);
                 painter.galley(at, galley, t.ink);
-                let resp = resp.on_hover_text(&cell.tip);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::RadioButton,
+                        true,
+                        cell.selected,
+                        cell.name,
+                    )
+                });
+                let resp = named(resp.on_hover_text(&cell.tip), cell.name);
                 if resp.clicked() {
                     clicked = Some(Click::Pick(i));
                 } else if resp.secondary_clicked() {
@@ -669,6 +677,15 @@ pub fn preset_grid(
         });
     });
     clicked
+}
+
+/// Give a control the name a screen reader or voice control uses for it
+/// (#642). Call it after `on_hover_text`, which otherwise names the control
+/// by its whole tooltip.
+pub fn named(resp: Response, name: &str) -> Response {
+    resp.ctx
+        .accesskit_node_builder(resp.id, |n| n.set_label(name));
+    resp
 }
 
 /// The colour scheme whose colours show under every colour picker (#623).

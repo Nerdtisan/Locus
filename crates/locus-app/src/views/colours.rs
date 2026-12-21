@@ -256,11 +256,12 @@ impl ColoursView {
         let s = &mut d.shown;
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.add(
+            let name = ui.add(
                 TextEdit::singleline(&mut s.name)
                     .char_limit(MAX_NAME)
                     .desired_width(f32::INFINITY),
             );
+            theme::named(name, "Scheme name");
         });
         ui.add_space(4.0);
         if s.colours.is_empty() {
@@ -270,7 +271,11 @@ impl ColoursView {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 for (i, c) in s.colours.iter().enumerate() {
                     let id = egui::Id::unique(("locus.colours.tile", i));
-                    if theme::colour_tile(ui, id, c, 24.0, false).clicked() {
+                    let tile = theme::colour_tile(ui, id, c, 24.0, false);
+                    // Two of a scheme's colours may be the same.
+                    let tile =
+                        theme::named(tile, &format!("Colour {}, {}", i + 1, theme::hex(c.rgb)));
+                    if tile.clicked() {
                         app.apply_scheme_colour(c.rgb, ui.input(|i| i.modifiers.shift));
                     }
                 }
@@ -284,28 +289,29 @@ impl ColoursView {
         for (i, c) in s.colours.iter_mut().enumerate() {
             ui.push_id(("colour", i), |ui| {
                 ui.horizontal(|ui| {
-                    theme::swatch(ui, &mut c.rgb);
-                    ui.add(
+                    let swatch = theme::swatch(ui, &mut c.rgb);
+                    theme::named(swatch, &format!("Change colour {}", i + 1));
+                    let name = ui.add(
                         TextEdit::singleline(&mut c.name)
                             .char_limit(MAX_NAME)
                             .hint_text(theme::hex(c.rgb))
                             .desired_width((ui.available_width() - 84.0).max(50.0)),
                     );
-                    if ui
+                    theme::named(name, &format!("Name of colour {}", i + 1));
+                    let up = ui
                         .add_enabled(i > 0, egui::Button::new("↑").small())
-                        .on_hover_text("Move up")
-                        .clicked()
-                    {
+                        .on_hover_text("Move up");
+                    if theme::named(up, &format!("Move colour {} up", i + 1)).clicked() {
                         swap = Some(i - 1);
                     }
-                    if ui
+                    let down = ui
                         .add_enabled(i + 1 < n, egui::Button::new("↓").small())
-                        .on_hover_text("Move down")
-                        .clicked()
-                    {
+                        .on_hover_text("Move down");
+                    if theme::named(down, &format!("Move colour {} down", i + 1)).clicked() {
                         swap = Some(i);
                     }
-                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                    let x = ui.small_button("✕").on_hover_text("Remove");
+                    if theme::named(x, &format!("Remove colour {}", i + 1)).clicked() {
                         remove = Some(i);
                     }
                 });

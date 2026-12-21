@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The portable user library (#571, ADR 0020): one `.locuslib` file with
-//! everything the user makes outside a document — gradient presets,
-//! brushes, colour schemes, machine profiles and toolbar pins — so it can
-//! be backed up, moved to another computer or shared.
+//! everything the user makes outside a document — gradient, dash and
+//! extra-stroke presets, brushes, colour schemes, machine profiles and
+//! toolbar pins — so it can be backed up, moved to another computer or
+//! shared.
 //!
 //! ```json
 //! { "locuslib": 1, "kinds": { "brushes": [ … ], "gradients": [ … ], … } }
@@ -28,7 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use locus_doc::gradient::Gradient;
-use locus_stroke::Brush;
+use locus_stroke::{Brush, Dash, StrokeLayer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +42,9 @@ pub const LIBRARY_VERSION: u32 = 1;
 pub const MAX_LIBRARY_BYTES: usize = 32 * 1024 * 1024;
 /// Most gradient presets.
 pub const MAX_GRADIENTS: usize = 256;
+/// Most dash presets, and most extra-stroke presets (#721).
+pub const MAX_DASHES: usize = 256;
+pub const MAX_STROKE_PRESETS: usize = 256;
 /// Most machine profiles.
 pub const MAX_MACHINES: usize = 64;
 /// Most colour schemes, and colours in one (#623).
@@ -85,6 +89,28 @@ pub struct LibScheme {
     pub colours: Vec<LibColour>,
 }
 
+/// A saved dash pattern (#721).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibDash {
+    pub uid: u64,
+    pub name: String,
+    pub dash: Dash,
+}
+
+/// A saved set of extra strokes (#721), in millimetres as they were set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibStrokes {
+    pub uid: u64,
+    pub name: String,
+    pub strokes: Vec<StrokeLayer>,
+    /// Picking it sizes the strokes to the line's width, not in millimetres.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub scale: bool,
+    /// The width of the line it was saved from, mm: what `scale` scales from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
+}
+
 /// One ribbon group's pinned actions (#299), in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolbarGroup {
@@ -97,6 +123,8 @@ pub struct ToolbarGroup {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Library {
     pub gradients: Vec<LibGradient>,
+    pub dashes: Vec<LibDash>,
+    pub strokes: Vec<LibStrokes>,
     pub brushes: Vec<Brush>,
     pub schemes: Vec<LibScheme>,
     pub machines: Vec<MachineProfile>,
@@ -148,6 +176,8 @@ impl Skipped {
 fn noun(kind: &str) -> (&'static str, &'static str) {
     match kind {
         Kind::GRADIENTS => ("gradient", "gradients"),
+        Kind::DASHES => ("dash preset", "dash presets"),
+        Kind::STROKES => ("stroke preset", "stroke presets"),
         Kind::BRUSHES => ("brush", "brushes"),
         Kind::SCHEMES => ("colour scheme", "colour schemes"),
         Kind::MACHINES => ("machine profile", "machine profiles"),
@@ -159,6 +189,8 @@ fn noun(kind: &str) -> (&'static str, &'static str) {
 struct Kind;
 impl Kind {
     const GRADIENTS: &'static str = "gradients";
+    const DASHES: &'static str = "dashes";
+    const STROKES: &'static str = "strokes";
     const BRUSHES: &'static str = "brushes";
     const SCHEMES: &'static str = "schemes";
     const MACHINES: &'static str = "machines";
@@ -217,6 +249,75 @@ impl Item for LibGradient {
     }
     fn check(&self) -> bool {
         self.uid != 0 && good_name(&self.name, MAX_NAME) && self.gradient.validate().is_ok()
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        Some(Self {
+            uid: next_uid(taken, 1),
+            name: this_computer(&self.name, MAX_NAME),
+            ..self.clone()
+        })
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = MAX_NAME;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            uid: other.uid,
+            ..self.clone()
+        }
+    }
+}
+
+impl Item for LibDash {
+    const KIND: &'static str = Kind::DASHES;
+    const MAX: usize = MAX_DASHES;
+    fn key(&self) -> String {
+        self.uid.to_string()
+    }
+    // The pattern itself is checked as it is read (`Dash::new`).
+    fn check(&self) -> bool {
+        self.uid != 0 && good_name(&self.name, MAX_NAME)
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        Some(Self {
+            uid: next_uid(taken, 1),
+            name: this_computer(&self.name, MAX_NAME),
+            ..self.clone()
+        })
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = MAX_NAME;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            uid: other.uid,
+            ..self.clone()
+        }
+    }
+}
+
+impl Item for LibStrokes {
+    const KIND: &'static str = Kind::STROKES;
+    const MAX: usize = MAX_STROKE_PRESETS;
+    fn key(&self) -> String {
+        self.uid.to_string()
+    }
+    fn check(&self) -> bool {
+        self.uid != 0
+            && good_name(&self.name, MAX_NAME)
+            && (1..=locus_stroke::MAX_STROKE_LAYERS).contains(&self.strokes.len())
+            && self.strokes.iter().all(|l| l.validate().is_ok())
+            && self
+                .line_width
+                .is_none_or(|w| w > 0.0 && w <= locus_stroke::MAX_WIDTH)
     }
     fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
         Some(Self {
@@ -451,6 +552,8 @@ pub fn parse(text: &str) -> Result<(Library, Skipped), LibraryError> {
     let mut skipped = Skipped::default();
     let lib = Library {
         gradients: read_kind(kinds.remove(Kind::GRADIENTS), &mut skipped),
+        dashes: read_kind(kinds.remove(Kind::DASHES), &mut skipped),
+        strokes: read_kind(kinds.remove(Kind::STROKES), &mut skipped),
         brushes: read_kind(kinds.remove(Kind::BRUSHES), &mut skipped),
         schemes: read_kind(kinds.remove(Kind::SCHEMES), &mut skipped),
         machines: read_kind(kinds.remove(Kind::MACHINES), &mut skipped),
@@ -475,6 +578,16 @@ pub fn write(lib: &Library) -> String {
         Kind::GRADIENTS,
         serde_json::to_value(&lib.gradients),
         lib.gradients.is_empty(),
+    );
+    put(
+        Kind::DASHES,
+        serde_json::to_value(&lib.dashes),
+        lib.dashes.is_empty(),
+    );
+    put(
+        Kind::STROKES,
+        serde_json::to_value(&lib.strokes),
+        lib.strokes.is_empty(),
     );
     put(
         Kind::BRUSHES,
@@ -505,6 +618,8 @@ pub fn write(lib: &Library) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LibKind {
     Gradients,
+    Dashes,
+    Strokes,
     Brushes,
     Schemes,
     Machines,
@@ -512,8 +627,10 @@ pub enum LibKind {
 }
 
 impl LibKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Gradients,
+        Self::Dashes,
+        Self::Strokes,
         Self::Brushes,
         Self::Schemes,
         Self::Machines,
@@ -525,6 +642,8 @@ impl LibKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Gradients => "Gradients",
+            Self::Dashes => "Dash presets",
+            Self::Strokes => "Stroke presets",
             Self::Brushes => "Brushes",
             Self::Schemes => "Colour schemes",
             Self::Machines => "Machine profiles",
@@ -546,6 +665,8 @@ impl LibKind {
     const fn key(self) -> &'static str {
         match self {
             Self::Gradients => Kind::GRADIENTS,
+            Self::Dashes => Kind::DASHES,
+            Self::Strokes => Kind::STROKES,
             Self::Brushes => Kind::BRUSHES,
             Self::Schemes => Kind::SCHEMES,
             Self::Machines => Kind::MACHINES,
@@ -558,6 +679,8 @@ impl LibKind {
     pub fn len(self, lib: &Library) -> usize {
         match self {
             Self::Gradients => lib.gradients.len(),
+            Self::Dashes => lib.dashes.len(),
+            Self::Strokes => lib.strokes.len(),
             Self::Brushes => lib.brushes.len(),
             Self::Schemes => lib.schemes.len(),
             Self::Machines => lib.machines.len(),
@@ -582,6 +705,16 @@ pub fn subset(lib: &Library, kinds: &[LibKind]) -> Library {
     Library {
         gradients: if has(LibKind::Gradients) {
             lib.gradients.clone()
+        } else {
+            Vec::new()
+        },
+        dashes: if has(LibKind::Dashes) {
+            lib.dashes.clone()
+        } else {
+            Vec::new()
+        },
+        strokes: if has(LibKind::Strokes) {
+            lib.strokes.clone()
         } else {
             Vec::new()
         },
@@ -690,6 +823,8 @@ pub fn plan_import(ours: &Library, theirs: &Library, kinds: &[LibKind]) -> Impor
     for kind in kinds {
         match kind {
             LibKind::Gradients => plan_kind(*kind, &ours.gradients, &theirs.gradients, &mut plan),
+            LibKind::Dashes => plan_kind(*kind, &ours.dashes, &theirs.dashes, &mut plan),
+            LibKind::Strokes => plan_kind(*kind, &ours.strokes, &theirs.strokes, &mut plan),
             LibKind::Brushes => plan_kind(*kind, &ours.brushes, &theirs.brushes, &mut plan),
             LibKind::Schemes => plan_kind(*kind, &ours.schemes, &theirs.schemes, &mut plan),
             LibKind::Machines => plan_kind(*kind, &ours.machines, &theirs.machines, &mut plan),
@@ -758,6 +893,18 @@ pub fn apply_import(
             &ours.gradients,
             &theirs.gradients,
             &picks(LibKind::Gradients),
+            &mut out,
+        ),
+        dashes: apply_kind(
+            &ours.dashes,
+            &theirs.dashes,
+            &picks(LibKind::Dashes),
+            &mut out,
+        ),
+        strokes: apply_kind(
+            &ours.strokes,
+            &theirs.strokes,
+            &picks(LibKind::Strokes),
             &mut out,
         ),
         brushes: apply_kind(
@@ -870,6 +1017,8 @@ fn apply_kind<T: Item>(
 pub fn merge(base: &Library, ours: &Library, theirs: &Library) -> Library {
     Library {
         gradients: merge_kind(&base.gradients, &ours.gradients, &theirs.gradients),
+        dashes: merge_kind(&base.dashes, &ours.dashes, &theirs.dashes),
+        strokes: merge_kind(&base.strokes, &ours.strokes, &theirs.strokes),
         brushes: merge_kind(&base.brushes, &ours.brushes, &theirs.brushes),
         schemes: merge_kind(&base.schemes, &ours.schemes, &theirs.schemes),
         machines: merge_kind(&base.machines, &ours.machines, &theirs.machines),
@@ -1030,6 +1179,162 @@ mod tests {
         );
     }
 
+    fn dash(uid: u64, name: &str, on: f64) -> LibDash {
+        LibDash {
+            uid,
+            name: name.to_owned(),
+            dash: Dash::new(&[on, 2.0], 0.0, locus_stroke::DashAlign::Exact).unwrap(),
+        }
+    }
+
+    fn strokes(uid: u64, name: &str, offset: f64) -> LibStrokes {
+        LibStrokes {
+            uid,
+            name: name.to_owned(),
+            strokes: vec![StrokeLayer {
+                offset,
+                ..StrokeLayer::default()
+            }],
+            scale: false,
+            line_width: None,
+        }
+    }
+
+    /// #721: whether a stroke preset scales is kept with it; one that
+    /// doesn't is written as it was before the switch existed.
+    #[test]
+    fn a_stroke_preset_keeps_its_scale_switch() {
+        let mut lib = presets(&[], &[(1, "Rails")]);
+        assert!(!write(&lib).contains("scale"));
+        lib.strokes[0].scale = true;
+        lib.strokes[0].line_width = Some(0.5);
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(back, lib);
+        lib.strokes[0].line_width = Some(-1.0);
+        let (back, _) = parse(&write(&lib)).unwrap();
+        assert!(back.strokes.is_empty());
+    }
+
+    fn presets(dashes: &[(u64, &str)], lines: &[(u64, &str)]) -> Library {
+        Library {
+            dashes: dashes.iter().map(|(u, n)| dash(*u, n, 3.0)).collect(),
+            strokes: lines.iter().map(|(u, n)| strokes(*u, n, 1.0)).collect(),
+            ..Library::default()
+        }
+    }
+
+    /// #721: dash and extra-stroke presets are kinds of their own.
+    #[test]
+    fn style_presets_round_trip_and_export_on_their_own() {
+        let lib = presets(&[(1, "Stitch"), (2, "Fold")], &[(1, "Rails")]);
+        let text = write(&lib);
+        let (back, skipped) = parse(&text).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(back, lib);
+        assert_eq!(write(&back), text);
+        let only = subset(&lib, &[LibKind::Strokes]);
+        assert!(only.dashes.is_empty());
+        assert_eq!(only.strokes, lib.strokes);
+        assert!(!write(&only).contains("dashes"));
+    }
+
+    #[test]
+    fn bad_style_presets_are_skipped_and_counted() {
+        let line = serde_json::json!({"offset": 1.0, "width": 0.4});
+        let dash = serde_json::json!({"pattern": [3.0, 2.0]});
+        let file = serde_json::json!({"locuslib": 1, "kinds": {
+            "dashes": [
+                {"uid": 1, "name": "Good", "dash": dash},
+                {"uid": 2, "name": "All zero", "dash": {"pattern": [0.0, 0.0]}},
+                {"uid": 0, "name": "No uid", "dash": dash},
+                {"uid": 3, "name": " ", "dash": dash},
+                {"uid": 1, "name": "Same uid", "dash": dash},
+            ],
+            "strokes": [
+                {"uid": 1, "name": "Good", "strokes": [line]},
+                {"uid": 2, "name": "None", "strokes": []},
+                {"uid": 3, "name": "Too many", "strokes": vec![line.clone(); 16]},
+                {"uid": 4, "name": "No width", "strokes": [{"offset": 1.0, "width": -1.0}]},
+            ],
+        }});
+        let (lib, skipped) = parse(&file.to_string()).unwrap();
+        assert_eq!(lib.dashes.len(), 1);
+        assert_eq!(lib.strokes.len(), 1);
+        assert_eq!(
+            skipped.sentences(),
+            [
+                "4 dash presets were not valid and were left out.",
+                "3 stroke presets were not valid and were left out.",
+            ]
+        );
+    }
+
+    #[test]
+    fn style_preset_counts_past_the_limit_are_left_out() {
+        let lib = Library {
+            dashes: (1..=MAX_DASHES as u64 + 1)
+                .map(|u| dash(u, "d", 3.0))
+                .collect(),
+            strokes: (1..=MAX_STROKE_PRESETS as u64 + 1)
+                .map(|u| strokes(u, "s", 1.0))
+                .collect(),
+            ..Library::default()
+        };
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert_eq!(back.dashes.len(), MAX_DASHES);
+        assert_eq!(back.strokes.len(), MAX_STROKE_PRESETS);
+        assert_eq!(skipped.total(), 2);
+    }
+
+    #[test]
+    fn style_presets_import_keep_both_replace_or_skip() {
+        let ours = presets(&[(1, "Stitch")], &[(1, "Rails")]);
+        let theirs = Library {
+            dashes: vec![dash(1, "Stitch", 9.0)],
+            strokes: vec![strokes(1, "Rails", 9.0)],
+            ..Library::default()
+        };
+        let (plan, both) = import(&ours, &theirs, &[]);
+        assert_eq!(plan.items.len(), 2);
+        assert_eq!(both.library.dashes.len(), 2);
+        assert_eq!(both.library.dashes[1].name, "Stitch (2)");
+        assert_ne!(both.library.dashes[1].uid, 1);
+        assert_eq!(both.library.strokes[1].name, "Rails (2)");
+        let (_, replaced) = import(&ours, &theirs, &[Choice::Replace, Choice::Skip]);
+        assert_eq!(replaced.library.dashes, theirs.dashes);
+        assert_eq!(replaced.library.strokes, ours.strokes);
+    }
+
+    #[test]
+    fn a_renamed_style_preset_is_the_same_item() {
+        let base = presets(&[(1, "Stitch")], &[(1, "Rails")]);
+        let theirs = presets(&[(1, "Sewing")], &[(1, "Track")]);
+        assert_eq!(merge(&base, &base, &theirs), theirs);
+        assert_eq!(merge(&base, &theirs, &base), theirs);
+    }
+
+    /// #721, ADR 0020 §5: a reorder made on one computer is kept whole.
+    #[test]
+    fn a_reorder_on_one_side_is_kept() {
+        let base = presets(&[(1, "A"), (2, "B"), (3, "C")], &[(1, "A"), (2, "B")]);
+        let moved = presets(&[(3, "C"), (1, "A"), (2, "B")], &[(2, "B"), (1, "A")]);
+        assert_eq!(merge(&base, &moved, &base), moved);
+        assert_eq!(merge(&base, &base, &moved), moved);
+    }
+
+    /// #721, ADR 0020 §5: when both computers changed the list, the file's
+    /// order wins, then what only this computer has. Nothing is lost.
+    #[test]
+    fn a_reorder_on_both_sides_takes_the_files_order() {
+        let base = presets(&[(1, "A"), (2, "B"), (3, "C")], &[]);
+        let ours = presets(&[(3, "C"), (4, "Mine"), (1, "A"), (2, "B")], &[]);
+        let theirs = presets(&[(2, "B"), (1, "A"), (3, "C")], &[]);
+        let out = merge(&base, &ours, &theirs);
+        let names: Vec<&str> = out.dashes.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["B", "A", "C", "Mine"]);
+    }
+
     #[test]
     fn schemes_past_the_limit_are_left_out() {
         let lib = Library {
@@ -1080,7 +1385,7 @@ mod tests {
                 group: "create".into(),
                 pins: vec!["sketch.line".into(), "sketch.circle".into()],
             }],
-            other: BTreeMap::new(),
+            ..Library::default()
         }
     }
 
@@ -1516,9 +1821,7 @@ mod tests {
             machines: (0..MAX_MACHINES)
                 .map(|i| machine(&format!("m{i}"), "m"))
                 .collect(),
-            schemes: Vec::new(),
-            toolbar: Vec::new(),
-            other: BTreeMap::new(),
+            ..Library::default()
         };
         let t = std::time::Instant::now();
         let text = write(&lib);

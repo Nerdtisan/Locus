@@ -19,6 +19,7 @@ use locus_doc::{
     Command, Document, EntityId, Fill, Geom, OperationKind, Stroke, Style, StylePatch,
     operation::MAX_PEN,
 };
+use locus_export::library::{LibDash, LibStrokes, Library};
 use locus_region::RegionKey;
 use locus_stroke::{DEFAULT_MITER, MAX_MITER, MIN_MITER, ProfilePreset, WidthProfile};
 
@@ -323,7 +324,7 @@ const RESULT_PENDING: &str = "locus.result_style.pending";
 
 impl AppState {
     /// The Style section: the selection's style, or the current style.
-    pub(crate) fn style_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let ids = styled(doc, &self.selected());
         let nothing = self.selection.items.is_empty();
@@ -349,7 +350,7 @@ impl AppState {
             let shown = self.drawing_style();
             let shared = Shared::of(std::slice::from_ref(&shown));
             let ask = super::brush_ui::row(ui, doc, &shared);
-            let patch = fields(ui, shared, [0, 0, 0]);
+            let patch = fields(ui, shared, [0, 0, 0], lib, &mut None);
             let s = shown.clone().patched(&patch);
             if s != shown && s.validate().is_ok() {
                 self.doc.current_style = s;
@@ -364,12 +365,12 @@ impl AppState {
             ui.weak("Points have no style.");
             return;
         }
-        self.edit_styles(ui, ids);
+        self.edit_styles(ui, ids, lib);
     }
 
     /// Edit the style of `ids`, held until the pointer is released and no
     /// field has focus, then applied as one `SetStyle` (one undo step).
-    fn edit_styles(&mut self, ui: &mut Ui, ids: Vec<EntityId>) {
+    fn edit_styles(&mut self, ui: &mut Ui, ids: Vec<EntityId>, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let styles: Vec<Style> = ids
             .iter()
@@ -408,7 +409,8 @@ impl AppState {
                     .clicked();
             });
         }
-        let edit = fields(ui, shown, layer_colour);
+        let mut scaled = None;
+        let edit = fields(ui, shown, layer_colour, lib, &mut scaled);
         merge(&mut pending, &edit);
         // #619: cap, join, alignment and dashes reach the connected path, so
         // it stays one stroke; This curve keeps them on the selection.
@@ -491,6 +493,9 @@ impl AppState {
         if let Some(ask) = ask {
             self.brush_ask(&ids, ask);
         }
+        if let Some(preset) = scaled {
+            self.apply_scaled_strokes(&ids, &preset);
+        }
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<EntityId>, StylePatch)>(key));
             self.apply_style_patch(&ids, pending);
@@ -513,7 +518,7 @@ impl AppState {
     /// The Outline section (#602): the outline style of the boolean
     /// results among the selected regions, with the same fields as an
     /// object's style, held until settled like them, then one undo step.
-    pub(crate) fn result_style_ui(&mut self, ui: &mut Ui) {
+    pub(crate) fn result_style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
         let doc = self.doc.sketcher.document();
         let mut ids: Vec<locus_doc::BooleanId> = self
             .selection
@@ -547,8 +552,13 @@ impl AppState {
             .filter(|(sel, _)| *sel == ids)
             .map(|(_, p)| p)
             .unwrap_or_default();
-        let edit = fields(ui, Shared::of(&styles).with(&pending), layer_colour);
+        let mut scaled = None;
+        let shown = Shared::of(&styles).with(&pending);
+        let edit = fields(ui, shown, layer_colour, lib, &mut scaled);
         merge(&mut pending, &edit);
+        if let Some(preset) = scaled {
+            self.apply_result_styles(&ids, |s| scaled_patch(&preset, s));
+        }
         let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
@@ -563,12 +573,42 @@ impl AppState {
     /// Patch the outline style of booleans `ids`' results (#602), one
     /// `SetBooleanResult` each, as one undo step.
     pub(crate) fn apply_result_style(&mut self, ids: &[locus_doc::BooleanId], patch: StylePatch) {
+        self.apply_result_styles(ids, |_| patch.clone());
+    }
+
+    /// Give each of `ids` a saved preset's extra strokes at its own width
+    /// (#721), as one undo step.
+    fn apply_scaled_strokes(&mut self, ids: &[EntityId], preset: &LibStrokes) {
+        let doc = self.doc.sketcher.document();
+        let commands: Vec<Command> = ids
+            .iter()
+            .filter_map(|id| {
+                Some(Command::SetStyle {
+                    entities: vec![*id],
+                    patch: scaled_patch(preset, &doc.entity(*id)?.style),
+                })
+            })
+            .collect();
+        if !commands.is_empty() {
+            self.apply_reporting(&Command::Compound {
+                label: "Set style".to_owned(),
+                commands,
+            });
+        }
+    }
+
+    fn apply_result_styles(
+        &mut self,
+        ids: &[locus_doc::BooleanId],
+        patch: impl Fn(&Style) -> StylePatch,
+    ) {
         let doc = self.doc.sketcher.document();
         let commands: Vec<Command> = ids
             .iter()
             .filter_map(|id| {
                 let mut result = doc.boolean(*id)?.result.clone()?;
-                result.style = result.style.patched(&patch);
+                let each = patch(&result.style);
+                result.style = result.style.patched(&each);
                 Some(Command::SetBooleanResult {
                     id: *id,
                     result: Some(result),
@@ -1036,7 +1076,9 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
                     out.on = Some(v);
                 }
                 let mut c = colour.flatten().unwrap_or(fallback);
-                if v && crate::theme::swatch(ui, &mut c).changed() {
+                if v && crate::theme::named(crate::theme::swatch(ui, &mut c), "Fill colour")
+                    .changed()
+                {
                     out.colour = Some(c);
                 }
                 if on.is_none() || colour.is_none() {
@@ -1047,11 +1089,10 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = opacity.unwrap_or(1.0) * 100.0;
-                if ui
+                let r = ui
                     .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .on_hover_text("The fill's opacity")
-                    .changed()
-                {
+                    .on_hover_text("The fill's opacity");
+                if crate::theme::named(r, "Fill opacity").changed() {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }
                 if opacity.is_none() {
@@ -1153,11 +1194,10 @@ fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
             (Cap::Round, "Round", "A half disc, as a round pen draws"),
             (Cap::Square, "Square", "Flat, half the width past the end"),
         ] {
-            if ui
+            let r = ui
                 .selectable_label(s.cap == Some(c), name)
-                .on_hover_text(tip)
-                .clicked()
-            {
+                .on_hover_text(tip);
+            if crate::theme::named(r, &format!("{name} cap")).clicked() {
                 out.cap = Some(c);
             }
         }
@@ -1171,27 +1211,24 @@ fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
             Some(Join::Miter { limit }) => Some(limit),
             _ => None,
         };
-        if ui
+        let r = ui
             .selectable_label(miter.is_some(), "Miter")
-            .on_hover_text("Sharp corners, bevelled past the miter limit")
-            .clicked()
-        {
+            .on_hover_text("Sharp corners, bevelled past the miter limit");
+        if crate::theme::named(r, "Miter join").clicked() {
             out.join = Some(Join::Miter {
                 limit: miter.unwrap_or(DEFAULT_MITER),
             });
         }
-        if ui
+        let r = ui
             .selectable_label(s.join == Some(Join::Round), "Round")
-            .on_hover_text("Rounded corners")
-            .clicked()
-        {
+            .on_hover_text("Rounded corners");
+        if crate::theme::named(r, "Round join").clicked() {
             out.join = Some(Join::Round);
         }
-        if ui
+        let r = ui
             .selectable_label(s.join == Some(Join::Bevel), "Bevel")
-            .on_hover_text("Corners cut straight across")
-            .clicked()
-        {
+            .on_hover_text("Corners cut straight across");
+        if crate::theme::named(r, "Bevel join").clicked() {
             out.join = Some(Join::Bevel);
         }
         if let Some(mut limit) = miter
@@ -1247,32 +1284,74 @@ const DASH_PRESETS: [(&str, &[f64]); 5] = [
     ("Fine 1/1", &[1.0, 1.0]),
 ];
 
-/// Solid and the dash presets, as a grid of pictures (#517). `Some(None)` is
-/// Solid, `Some(Some(p))` a pattern; `solid` and `current` say which is
-/// chosen now.
-fn dash_grid(ui: &mut Ui, solid: bool, current: Option<&[f64]>) -> Option<Option<&'static [f64]>> {
-    let cells: Vec<crate::theme::PresetCell<'_>> = std::iter::once(("Solid", "No dashes"))
-        .chain(DASH_PRESETS.iter().map(|(n, _)| (*n, "Dashes")))
+/// The names a saved dash preset can't take.
+fn dash_names() -> Vec<&'static str> {
+    std::iter::once("Solid")
+        .chain(DASH_PRESETS.iter().map(|(n, _)| *n))
+        .collect()
+}
+
+/// Solid, the built-in dash presets and then the user's own (#721), as a
+/// grid of pictures (#517). `Some(None)` is Solid. A built-in one keeps the
+/// phase and corner alignment of `current`; a saved one brings its own.
+fn dash_grid(
+    ui: &mut Ui,
+    solid: bool,
+    current: Option<Dash>,
+    saved: &[LibDash],
+) -> Option<Option<Dash>> {
+    let n = 1 + DASH_PRESETS.len();
+    let pattern = |i: usize| -> &[f64] {
+        match i {
+            0 => &[],
+            i if i < n => DASH_PRESETS[i - 1].1,
+            i => saved[i - n].dash.pattern(),
+        }
+    };
+    let cells: Vec<crate::theme::PresetCell<'_>> = dash_names()
+        .into_iter()
+        .chain(saved.iter().map(|p| p.name.as_str()))
         .enumerate()
-        .map(|(i, (name, tip))| crate::theme::PresetCell {
+        .map(|(i, name)| crate::theme::PresetCell {
             name,
-            tip: tip.to_owned(),
-            selected: if i == 0 {
-                solid
-            } else {
-                current == Some(DASH_PRESETS[i - 1].1)
+            tip: match i {
+                0 => "No dashes".to_owned(),
+                i if i < n => "Dashes".to_owned(),
+                _ => format!("{name}: one of your presets"),
+            },
+            selected: match i {
+                0 => solid,
+                i if i < n => current.is_some_and(|d| d.pattern() == pattern(i)),
+                i => current == Some(saved[i - n].dash),
             },
         })
         .collect();
     let ink = ui.visuals().text_color();
-    let paint = |p: &egui::Painter, r: egui::Rect, i: usize| {
-        let pattern: &[f64] = if i == 0 { &[] } else { DASH_PRESETS[i - 1].1 };
-        paint_dashes(p, r, pattern, ink);
-    };
+    let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_dashes(p, r, pattern(i), ink);
     let Some(crate::theme::Click::Pick(at)) = crate::theme::preset_grid(ui, &cells, &paint) else {
         return None;
     };
-    Some((at > 0).then(|| DASH_PRESETS[at - 1].1))
+    if at == 0 {
+        return Some(None);
+    }
+    if let Some(p) = at.checked_sub(n).and_then(|i| saved.get(i)) {
+        super::style_presets::clicked(ui, "dashes", p.uid);
+        return Some(Some(p.dash));
+    }
+    let (phase, align) = current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
+    Some(Dash::new(pattern(at), phase, align).ok())
+}
+
+/// A saved dash preset's picture, for the library's Import list.
+pub(crate) fn dash_picture(ui: &mut Ui, dash: &Dash) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(48.0, 20.0), egui::Sense::hover());
+    paint_dashes(ui.painter(), r, dash.pattern(), ui.visuals().text_color());
+}
+
+/// A saved stroke preset's picture, for the library's Import list.
+pub(crate) fn strokes_picture(ui: &mut Ui, rows: &[StrokeLayer]) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(48.0, 20.0), egui::Sense::hover());
+    paint_strokes(ui.painter(), r, rows, ui.visuals().text_color());
 }
 
 /// A dash pattern (mm) drawn along the middle of `r`; solid when empty.
@@ -1515,20 +1594,30 @@ fn profile_graph(ui: &mut Ui, p: &WidthProfile) {
 
 /// The Dashes row (design §3, #427): Solid or a preset, then the dash/gap
 /// pairs, the phase and Align to corners.
-fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
+fn dashes_row(
+    ui: &mut Ui,
+    s: &Shared,
+    out: &mut StylePatch,
+    mixed: &dyn Fn(&mut Ui, bool),
+    lib: &mut Library,
+) {
     ui.label("Dashes");
     if set_by_the_brush(ui, s, "a brushed stroke is solid") {
         return;
     }
     ui.vertical(|ui| {
         let current = s.dash.flatten();
-        let chosen = dash_grid(ui, s.dash == Some(None), current.as_ref().map(|d| d.pattern()));
-        if let Some(c) = chosen {
-            out.dash = Some(c.and_then(|p| {
-                let (phase, align) = current.map_or((0.0, DashAlign::Exact), |d| (d.phase, d.align));
-                Dash::new(p, phase, align).ok()
-            }));
+        if let Some(c) = dash_grid(ui, s.dash == Some(None), current, &lib.dashes) {
+            out.dash = Some(c);
         }
+        super::style_presets::controls(
+            ui,
+            "dashes",
+            &mut lib.dashes,
+            &dash_names(),
+            current,
+            "Give the line the dashes you want first",
+        );
         mixed(ui, s.dash.is_none());
         let Some(d) = current else {
             return;
@@ -1597,7 +1686,14 @@ fn dashes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
 /// extra stroke with its offset, width, colour, pen and dash. Rows paint in
 /// list order; Up and Down reorder, Remove drops a row, + adds a copy of the last row offset
 /// by its width. At most 15 extra strokes.
-fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut Ui, bool)) {
+fn strokes_row(
+    ui: &mut Ui,
+    s: &Shared,
+    out: &mut StylePatch,
+    mixed: &dyn Fn(&mut Ui, bool),
+    lib: &mut Library,
+    scaled: &mut Option<LibStrokes>,
+) {
     ui.label("Strokes");
     ui.vertical(|ui| {
         ui.weak("Extra parallel strokes along the path: double lines, road markings, borders.");
@@ -1631,6 +1727,16 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                 vec![line(2.0 * w, 0.5 * w), line(-2.0 * w, 0.5 * w)],
             ),
         ];
+        // The user's own (#721), after the built-in ones.
+        let built_in = presets.len();
+        for p in &lib.strokes {
+            presets.push((
+                p.name.as_str(),
+                "One of your presets",
+                super::style_presets::strokes_for(p, s.width),
+            ));
+        }
+        let yours = built_in..presets.len();
         if !rows.is_empty() {
             presets.push(("None", "Remove every extra stroke", Vec::new()));
         }
@@ -1644,9 +1750,32 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
             .collect();
         let ink = ui.visuals().text_color();
         let paint = |p: &egui::Painter, r: egui::Rect, i: usize| paint_strokes(p, r, &presets[i].2, ink);
+        let mut picked = None;
         if let Some(crate::theme::Click::Pick(i)) = crate::theme::preset_grid(ui, &cells, &paint) {
             preset = Some(presets[i].2.clone());
+            if yours.contains(&i) {
+                picked = Some(lib.strokes[i - built_in].uid);
+            }
         }
+        if let Some(uid) = picked {
+            super::style_presets::clicked(ui, "strokes", uid);
+            if s.width.is_none()
+                && let Some(p) = lib.strokes.iter().find(|p| p.uid == uid && p.scale)
+            {
+                *scaled = Some(p.clone());
+                preset = None;
+            }
+        }
+        drop(cells);
+        drop(presets);
+        super::style_presets::controls(
+            ui,
+            "strokes",
+            &mut lib.strokes,
+            &["Double line", "Road", "Border", "None"],
+            (!rows.is_empty()).then(|| super::style_presets::strokes_to_keep(&rows, s.width)),
+            "Add the extra strokes you want first",
+        );
         if let Some(p) = preset {
             out.extra = Some(p);
             return;
@@ -1667,7 +1796,7 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                     )
                     .on_hover_text("Distance from the path: + is left of travel (outside on a clockwise shape)")
                     .changed();
-                changed |= ui
+                let field = ui
                     .add(
                         DragValue::new(&mut r.width)
                             .range(0.001..=locus_stroke::MAX_WIDTH)
@@ -1675,15 +1804,16 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                             .prefix("w ")
                             .length(crate::theme::units(ui)),
                     )
-                    .on_hover_text("This stroke's width")
-                    .changed();
+                    .on_hover_text("This stroke's width");
+                changed |= crate::theme::named(field, &format!("Stroke {} width", i + 1)).changed();
                 let mut own = r.colour.is_none();
                 if crate::theme::checkbox(ui, &mut own, "Object colour").changed() {
                     r.colour = if own { None } else { Some([0, 0, 0]) };
                     changed = true;
                 }
                 if let Some(c) = &mut r.colour {
-                    changed |= crate::theme::swatch(ui, c).changed();
+                    let name = format!("Stroke {} colour", i + 1);
+                    changed |= crate::theme::named(crate::theme::swatch(ui, c), &name).changed();
                 }
                 let mut pen = r.pen.unwrap_or(0);
                 if ui
@@ -1695,21 +1825,23 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
                     changed = true;
                 }
                 let name = r.dash.map_or("Solid", |d| {
-                    DASH_PRESETS
-                        .iter()
-                        .find(|(_, p)| *p == d.pattern())
-                        .map_or("Custom", |(n, _)| *n)
+                    let saved = lib.dashes.iter().find(|p| p.dash == d);
+                    let built = DASH_PRESETS.iter().find(|(_, p)| *p == d.pattern());
+                    saved
+                        .map(|p| p.name.as_str())
+                        .or(built.map(|(n, _)| *n))
+                        .unwrap_or("Custom")
                 });
-                egui::ComboBox::from_id_salt(("stroke-dash", i))
+                let combo = egui::ComboBox::from_id_salt(("stroke-dash", i))
                     .selected_text(name)
                     .show_ui(ui, |ui| {
-                        let now = r.dash.as_ref().map(|d| d.pattern());
-                        if let Some(c) = dash_grid(ui, r.dash.is_none(), now) {
-                            r.dash = c.and_then(|p| Dash::new(p, 0.0, DashAlign::Exact).ok());
+                        if let Some(c) = dash_grid(ui, r.dash.is_none(), r.dash, &lib.dashes) {
+                            r.dash = c;
                             changed = true;
                             ui.close();
                         }
                     });
+                crate::theme::named(combo.response, &format!("Stroke {} dashes", i + 1));
                 if ui.small_button("Up").on_hover_text("Paint earlier").clicked() {
                     action = Some((i, -1));
                 }
@@ -1765,7 +1897,23 @@ fn strokes_row(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mu
 
 /// Draw the fields; returns what the user changed this frame. Objects
 /// have no Fill: regions do (#451).
-fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
+/// A saved preset's extra strokes for a line styled `style` (#721).
+fn scaled_patch(preset: &LibStrokes, style: &Style) -> StylePatch {
+    StylePatch {
+        extra: Some(super::style_presets::strokes_for(preset, Some(style.width))),
+        ..StylePatch::default()
+    }
+}
+
+/// `scaled` is set instead of the patch's extra strokes when the preset
+/// picked scales and the lines differ in width: one patch can't say that.
+fn fields(
+    ui: &mut Ui,
+    s: Shared,
+    layer_colour: [u8; 3],
+    lib: &mut Library,
+    scaled: &mut Option<LibStrokes>,
+) -> StylePatch {
     let mut out = StylePatch::default();
     let mixed = |ui: &mut Ui, m: bool| {
         if m {
@@ -1812,7 +1960,7 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                         Some(Stroke::Colour(c)) => c,
                         _ => layer_colour,
                     };
-                    if crate::theme::swatch(ui, &mut c).changed() {
+                    if crate::theme::named(crate::theme::swatch(ui, &mut c), "Stroke colour").changed() {
                         out.stroke = Some(Stroke::Colour(c));
                     }
                     mixed(ui, s.stroke.is_none());
@@ -1822,15 +1970,13 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                 ui.label("Width");
                 ui.horizontal(|ui| {
                     let mut w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
-                    if ui
-                        .add(
-                            DragValue::new(&mut w)
-                                .range(0.001..=1000.0)
-                                .speed(0.01)
-                                .length(crate::theme::units(ui)),
-                        )
-                        .changed()
-                    {
+                    let r = ui.add(
+                        DragValue::new(&mut w)
+                            .range(0.001..=1000.0)
+                            .speed(0.01)
+                            .length(crate::theme::units(ui)),
+                    );
+                    if crate::theme::named(r, "Width").changed() {
                         out.width = Some(w);
                     }
                     mixed(ui, s.width.is_none());
@@ -1840,10 +1986,10 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
                 ui.label("Pen");
                 ui.horizontal(|ui| {
                     let mut p = s.pen.unwrap_or(1);
-                    if ui
+                    let r = ui
                         .add(DragValue::new(&mut p).range(1..=MAX_PEN))
-                        .on_hover_text("Plotter pen number")
-                        .changed()
+                        .on_hover_text("Plotter pen number");
+                    if crate::theme::named(r, "Pen").changed()
                     {
                         out.pen = Some(p);
                     }
@@ -1854,15 +2000,14 @@ fn fields(ui: &mut Ui, s: Shared, layer_colour: [u8; 3]) -> StylePatch {
 
             profile_row(ui, &s, &mut out, &mixed);
             caps_joins(ui, &s, &mut out, &mixed);
-            dashes_row(ui, &s, &mut out, &mixed);
-            strokes_row(ui, &s, &mut out, &mixed);
+            dashes_row(ui, &s, &mut out, &mixed, lib);
+            strokes_row(ui, &s, &mut out, &mixed, lib, scaled);
 
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = s.opacity.unwrap_or(1.0) * 100.0;
-                if ui
-                    .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .changed()
+                let r = ui.add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"));
+                if crate::theme::named(r, "Opacity").changed()
                 {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }
@@ -2024,6 +2169,39 @@ mod tests {
             style,
         });
         last(c)
+    }
+
+    /// #721: a scaling stroke preset on lines of different widths fits each
+    /// line, and is still one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_scaling_stroke_preset_fits_each_line() {
+        let mut c = AppState::default();
+        let wide = |w: f64| Style {
+            width: w,
+            ..Style::default()
+        };
+        let ids = [line(&mut c, 0.0, wide(0.5)), line(&mut c, 20.0, wide(2.0))];
+        let preset = LibStrokes {
+            uid: 1,
+            name: "Rails".to_owned(),
+            strokes: vec![locus_stroke::StrokeLayer {
+                offset: 3.0,
+                width: 0.5,
+                ..locus_stroke::StrokeLayer::default()
+            }],
+            scale: true,
+            line_width: Some(0.5),
+        };
+        c.apply_scaled_strokes(&ids, &preset);
+        let extra = |c: &AppState, id| c.document().entity(id).unwrap().style.line.extra.clone();
+        assert_eq!(extra(&c, ids[0]), preset.strokes);
+        let big = extra(&c, ids[1]);
+        assert!((big[0].offset - 12.0).abs() < 1e-12);
+        assert!((big[0].width - 2.0).abs() < 1e-12);
+        c.undo();
+        assert!(extra(&c, ids[0]).is_empty());
+        assert!(extra(&c, ids[1]).is_empty());
     }
 
     fn last(c: &AppState) -> EntityId {
@@ -2792,7 +2970,7 @@ mod tests {
             };
             let mut got = None;
             let _ = ctx
-                .run_ui(input, |ui| got = dash_grid(ui, false, None))
+                .run_ui(input, |ui| got = dash_grid(ui, false, None, &[]))
                 .cleared();
             got
         };
@@ -2814,6 +2992,30 @@ mod tests {
         ] {
             got = got.or(frame(e));
         }
-        assert_eq!(got, Some(Some(DASH_PRESETS[0].1)));
+        let want = Dash::new(DASH_PRESETS[0].1, 0.0, DashAlign::Exact).ok();
+        assert_eq!(got, Some(want));
+    }
+
+    /// #721: a saved preset goes on as an ordinary style edit, so it is one
+    /// undo step, and the drawing keeps the dashes themselves.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn applying_a_saved_preset_is_one_undo_step() {
+        let mut c = AppState::default();
+        let id = line(&mut c, 0.0, Style::default());
+        let before = c.document().entity(id).unwrap().style.clone();
+        let dash = Dash::new(&[7.0, 1.0], 0.5, DashAlign::Exact).unwrap();
+        let mut lib = Library::default();
+        super::super::style_presets::add(&mut lib.dashes, &dash_names(), "Stitch", dash).unwrap();
+        c.apply_style_patch(
+            &[id],
+            StylePatch {
+                dash: Some(Some(lib.dashes[0].dash)),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(c.document().entity(id).unwrap().style.line.dash, Some(dash));
+        c.undo();
+        assert_eq!(c.document().entity(id).unwrap().style, before);
     }
 }

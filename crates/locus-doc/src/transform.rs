@@ -493,6 +493,7 @@ pub fn transform_patterns(
             let mut with: Vec<EntityId> = Vec::new();
             match &r.kind {
                 RecipeKind::Circular { centre, .. } => with.push(*centre),
+                RecipeKind::AlongPath { curves, .. } => with.extend(curves.iter().copied()),
                 RecipeKind::Linear { dir1, dir2 } if matches!(t, Transform::Rotate { .. }) => {
                     for d in std::iter::once(dir1).chain(dir2) {
                         if let Axis::Line(l) = d.axis

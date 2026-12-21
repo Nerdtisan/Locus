@@ -71,7 +71,7 @@ pub(crate) fn solve_pill(ui: &mut egui::Ui, state: &AppState) {
 /// How closely Expand to geometry follows curved strokes.
 fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
-    ui.add(
+    let r = ui.add(
         egui::DragValue::new(&mut settings.expand_tol)
             .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
             .speed(0.001)
@@ -80,6 +80,7 @@ fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     .on_hover_text(
         "How closely Expand to geometry follows curved strokes. Smaller is more exact, with more nodes to edit. Export always uses 0.001 mm.",
     );
+    crate::theme::named(r, "Expand tolerance");
 }
 
 /// The Filled strokes choices (#578): label and hint, shared by the layer's
@@ -140,13 +141,13 @@ impl AppState {
             } else if !regions {
                 self.document_section(ui, settings);
                 ui.separator();
-                self.style_ui(ui);
+                self.style_ui(ui, &mut settings.library);
             } else {
                 // Regions alone (#370): their fill, and a boolean result's
                 // outline (#602).
                 ui.separator();
                 self.region_style_ui(ui, settings);
-                self.result_style_ui(ui);
+                self.result_style_ui(ui, &mut settings.library);
             }
             self.tools.text_edit = None;
             return;
@@ -178,7 +179,7 @@ impl AppState {
             // Text switches between normal and construction too (#363).
             self.construction_row(ui);
             ui.separator();
-            self.style_ui(ui);
+            self.style_ui(ui, &mut settings.library);
             self.expand_row(ui, settings);
             return;
         }
@@ -191,7 +192,7 @@ impl AppState {
         self.geometry_rows(ui, settings.units);
         if !regions {
             ui.separator();
-            self.style_ui(ui);
+            self.style_ui(ui, &mut settings.library);
             self.expand_row(ui, settings);
         }
         ui.separator();
@@ -301,7 +302,7 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            egui::ComboBox::from_id_salt(("layer-blend", id))
+            let combo = egui::ComboBox::from_id_salt(("layer-blend", id))
                 .selected_text(blend.name())
                 .show_ui(ui, |ui| {
                     for m in locus_doc::BlendMode::ALL {
@@ -311,7 +312,8 @@ impl AppState {
                 .response
                 .on_hover_text(
                     "How the layer combines with those under it. Visual only: machines ignore it",
-                )
+                );
+            crate::theme::named(combo, "Blending")
         });
         // Held while it is dragged or typed: one undo step.
         let key = egui::Id::unique(("layer-opacity", id));
@@ -808,6 +810,7 @@ impl AppState {
         let manage = row(ui, "Machine", |ui| {
             crate::views::machine_profile::picker_button(
                 ui,
+                "Machine",
                 self,
                 settings,
                 egui::RichText::new(text),
@@ -1027,15 +1030,22 @@ impl AppState {
         stored: &locus_doc::TextData,
         focus: bool,
     ) {
-        let mut s = match self.tools.text_edit.take() {
-            Some((i, s)) if i == id => s,
-            _ => TextSettings::from_data(stored),
-        };
-        // An undo/redo or solver change under the buffer: show the stored text
-        // unless the user is mid-edit of the content.
         let live = TextSettings::from_data(stored);
-        if s.content != live.content && !ui.memory(|m| m.focused().is_some()) {
-            s = live;
+        let (mut s, seen) = match self.tools.text_edit.take() {
+            Some(b) if b.id == id => (b.shown, b.stored),
+            _ => (live.clone(), live.clone()),
+        };
+        let typing = ui.memory(|m| m.focused().is_some());
+        if live != seen {
+            // Undo, redo or another edit changed the text under the controls
+            // (#745): show it, keeping only content that is still being typed.
+            let typed = (typing && live.content == seen.content).then_some(s.content);
+            s = live.clone();
+            if let Some(content) = typed {
+                s.content = content;
+            }
+        } else if s.content != live.content && !typing {
+            s = live.clone();
         }
         let missing = self.tools.fonts.missing(&stored.font);
         let mut edited = text_ui::controls(ui, &mut s, &mut self.tools.fonts, !missing, 3, focus);
@@ -1051,7 +1061,11 @@ impl AppState {
         if edited.commit() && s != TextSettings::from_data(stored) {
             self.doc.notice = self.commit_text_edit(id, anchor, dir, stored, &s).err();
         }
-        self.tools.text_edit = Some((id, s));
+        self.tools.text_edit = Some(text_ui::TextBuffer {
+            id,
+            shown: s,
+            stored: live,
+        });
     }
 
     /// Apply the Text dialog's / Inspector's settings `s` to the stored text
@@ -1145,7 +1159,7 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
-            egui::ComboBox::from_id_salt(id)
+            let combo = egui::ComboBox::from_id_salt(id)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
@@ -1164,8 +1178,8 @@ fn layer_list(
                     ui.set_max_width(260.0);
                     crate::views::canvas::link_view::picture(ui, id.0 != "Cut by");
                     ui.label(tip);
-                })
-                .hovered()
+                });
+            crate::theme::named(combo, id.0).hovered()
         })
         .inner
     })

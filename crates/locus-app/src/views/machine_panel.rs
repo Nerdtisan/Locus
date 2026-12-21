@@ -729,6 +729,7 @@ impl MachinePanel {
             );
             manage = crate::views::machine_profile::picker_button(
                 ui,
+                "Preview machine",
                 app,
                 settings,
                 egui::RichText::new(text),

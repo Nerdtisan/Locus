@@ -654,6 +654,7 @@ impl App {
             actions::Enabled::No(why) => r.on_disabled_hover_text(why.as_ref()),
             actions::Enabled::Yes => r.on_hover_text(tip),
         };
+        let r = crate::theme::named(r, &a.label);
         if r.clicked() {
             self.registry.run(a, &mut cx);
         }
@@ -731,8 +732,7 @@ impl App {
                 |p| format!("{}
 Click to choose another machine", crate::views::machine_profile::summary(p)),
             );
-            let manage = crate::views::machine_profile::picker_button(
-                ui,
+            let manage = crate::views::machine_profile::picker_button(ui, "Machine profile",
                 &mut self.state,
                 &self.settings,
                 egui::RichText::new(picker_text).color(weak),
@@ -2096,10 +2096,10 @@ mod clicks {
         }
         // Open the browser's Regions section (closed at first), as the
         // owner would.
-        let section = rig.find_like("Regions");
+        let section = rig.find(egui::Role::Label, "Regions");
         assert!(!section.is_empty(), "no Regions section");
         // Its arrow, left of the title, opens it.
-        let r = section[0].1;
+        let r = section[0];
         rig.click(pos2(r.min.x - 10.0, r.center().y));
         // The browser is short at this size: scroll it down to the rows,
         // as the owner would.
@@ -2417,6 +2417,167 @@ mod clicks {
         }
     }
 
+    /// A name that says nothing about which control it is: a number field
+    /// called by its unit, or a dropdown called by what is picked in it.
+    fn says_nothing(node: &egui::accesskit::Node, name: &str) -> bool {
+        use egui::accesskit::Role as R;
+        match node.role() {
+            R::SpinButton | R::Slider => name
+                .split(|c: char| !c.is_alphabetic())
+                .all(|w| matches!(w, "" | "mm" | "in" | "px" | "pt" | "deg" | "s" | "ms")),
+            R::ComboBox => node.value() == Some(name),
+            // A dropdown egui draws as a menu button.
+            R::Button => name.trim_end_matches(|c: char| !c.is_alphanumeric()) == "None",
+            _ => false,
+        }
+    }
+
+    /// Every control in the window, as a screen reader gets it: its name,
+    /// or `None` if it has none that says which it is. Splitters are left out: egui and egui_dock draw them and
+    /// give no way to name them.
+    fn control_names(rig: &mut Rig) -> Vec<(String, Option<String>)> {
+        use egui::accesskit::{Action, Role as R};
+        rig.ctx.enable_accesskit();
+        let mut out = rig.frame(Vec::new());
+        for _ in 0..6 {
+            out = rig.frame(Vec::new());
+        }
+        let Some(tree) = out.platform_output.accesskit_update else {
+            panic!("no AccessKit tree");
+        };
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| match n.role() {
+                R::Button
+                | R::CheckBox
+                | R::RadioButton
+                | R::TextInput
+                | R::MultilineTextInput
+                | R::SpinButton
+                | R::Slider
+                | R::ComboBox
+                | R::ColorWell => true,
+                R::Unknown => n.supports_action(Action::Click),
+                _ => false,
+            })
+            .map(|(_, n)| {
+                let name = n
+                    .label()
+                    .filter(|l| !l.trim().is_empty() && !says_nothing(n, l));
+                (
+                    format!("{:?} {:?} at {:?}", n.role(), n.label(), n.bounds()),
+                    name.map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_named(what: &str, controls: &[(String, Option<String>)], allowed: usize) {
+        let bare: Vec<_> = controls
+            .iter()
+            .filter(|(_, name)| name.is_none())
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            bare.len() <= allowed,
+            "{what}: give these a name (theme::named): {bare:#?}"
+        );
+    }
+
+    fn assert_distinct(what: &str, controls: &[(String, Option<String>)]) {
+        // Allowed to repeat. The close buttons are egui_dock's, one string
+        // for every pane; the other two are one setting shown in two places.
+        const SHARED: [&str; 4] = [
+            "Close tab",
+            "Close all tabs",
+            "Machine preview",
+            "Stroke width",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut twice = std::collections::BTreeSet::new();
+        for name in controls.iter().filter_map(|(_, n)| n.as_deref()) {
+            if !SHARED.contains(&name) && !seen.insert(name) {
+                twice.insert(name);
+            }
+        }
+        assert!(twice.is_empty(), "{what}: the same name twice: {twice:#?}");
+    }
+
+    /// #642: nothing to click is nameless, and no two controls sound alike.
+    #[test]
+    fn every_control_in_the_main_window_has_its_own_name() {
+        let mut rig = Rig::with_a_selected_line();
+        let c = control_names(&mut rig);
+        assert_named("a line selected", &c, 0);
+        assert_distinct("a line selected", &c);
+        for name in [
+            "Undo",
+            "Redo",
+            "Save",
+            "Line",
+            "Drawing",
+            "Stroke colour",
+            "Opacity",
+        ] {
+            assert!(
+                c.iter().any(|(_, n)| n.as_deref() == Some(name)),
+                "no control named {name}"
+            );
+        }
+    }
+
+    /// With nothing selected the Inspector shows the document's own rows.
+    #[test]
+    fn the_documents_machine_dropdown_is_named_for_what_it_sets() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.selection.items.clear();
+        let c = control_names(&mut rig);
+        assert_named("nothing selected", &c, 0);
+        assert_distinct("nothing selected", &c);
+        assert!(c.iter().any(|(_, n)| n.as_deref() == Some("Machine")));
+    }
+
+    #[test]
+    fn every_control_in_each_pane_has_its_own_name() {
+        for tab in crate::layout::Tab::PANES {
+            let mut rig = Rig::with_a_selected_line();
+            rig.app.toggle_tab(tab);
+            let what = format!("{tab:?} toggled");
+            let c = control_names(&mut rig);
+            assert_named(&what, &c, 0);
+            assert_distinct(&what, &c);
+        }
+    }
+
+    #[test]
+    fn every_control_in_the_text_dialog_has_its_own_name() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Text);
+        rig.frame(Vec::new());
+        rig.app
+            .state
+            .tool_event(ToolEvent::Click(Pick::free(Vec2::ZERO)), None, Units::Mm);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        assert!(rig.app.state.tools.text_dialog.is_some());
+        let c = control_names(&mut rig);
+        assert_named("Text dialog", &c, 0);
+        assert!(c.iter().any(|(_, n)| n.as_deref() == Some("Text content")));
+    }
+
+    /// Preferences repeats settings the main window behind it also shows,
+    /// so only nameless controls are checked.
+    #[test]
+    fn every_control_in_preferences_has_a_name() {
+        let mut rig = Rig::new();
+        rig.app.preferences.open();
+        let c = control_names(&mut rig);
+        // One allowed: the click area of egui's own window title bar.
+        assert_named("Preferences", &c, 1);
+    }
+
     fn keys_open(rig: &Rig) -> bool {
         rig.app.state.marking().is_some_and(|(m, _)| m.keys)
     }
@@ -2569,7 +2730,6 @@ mod clicks {
         assert!(rig.ctx.memory(|m| m.focused()).is_none());
     }
 
-    /// While it is open, a tool's key does nothing.
     /// Opens the marking menu at `p` and checks that no ring button or list
     /// covers another, and that all of it is on the canvas (#741).
     fn assert_marking_clear(rig: &mut Rig, p: Pos2, by_keys: bool) {
@@ -2686,6 +2846,75 @@ mod clicks {
         );
     }
 
+    /// #745: undo and redo change the text under the open Text dialog, which
+    /// has to show the result and edit on from it.
+    #[test]
+    fn the_text_dialog_follows_undo_and_redo() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Text);
+        rig.app.state.tool_event(
+            ToolEvent::Click(Pick::free(Vec2::new(0.0, 0.0))),
+            None,
+            Units::Mm,
+        );
+        let id = rig.app.state.tools.text_dialog.unwrap();
+        rig.app.state.set_tool(Tool::Select);
+        let settle = |rig: &mut Rig| {
+            for _ in 0..6 {
+                rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+            }
+        };
+        let stored = |rig: &Rig| {
+            let e = rig.app.state.document().entity(id).unwrap();
+            let locus_doc::Geom::Text { text, .. } = &e.geom else {
+                panic!("not text");
+            };
+            crate::views::text_ui::TextSettings::from_data(text)
+        };
+        let shown = |rig: &Rig| rig.app.state.tools.text_edit.clone().unwrap().shown;
+        settle(&mut rig);
+        rig.ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        let before = stored(&rig);
+
+        // A font pick.
+        let row = rig.find_like("Libre Baskerville")[0].1.center();
+        rig.click(row);
+        settle(&mut rig);
+        let picked = stored(&rig);
+        assert_ne!(picked.font, before.font);
+        rig.app.state.undo();
+        settle(&mut rig);
+        assert_eq!(stored(&rig), before);
+        assert_eq!(shown(&rig), before, "undo of a font pick");
+        rig.app.state.redo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), picked, "redo of a font pick");
+        rig.app.state.undo();
+        settle(&mut rig);
+
+        // The next change starts from what is stored.
+        let box_ = rig.find_like("Create regions")[0].1.center();
+        rig.click(box_);
+        settle(&mut rig);
+        let styled = stored(&rig);
+        assert_ne!(styled, before, "Create regions was ticked");
+        assert_eq!(styled.font, before.font, "the undone font stays undone");
+
+        // A style change.
+        rig.app.state.undo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), before, "undo of a style change");
+        rig.app.state.redo();
+        settle(&mut rig);
+        assert_eq!(shown(&rig), styled, "redo of a style change");
+    }
+
+    /// While it is open, a tool's key does nothing.
     #[test]
     fn tool_keys_wait_for_the_marking_menu() {
         let mut rig = Rig::with_a_selected_line();

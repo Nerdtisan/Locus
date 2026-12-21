@@ -51,30 +51,36 @@ fn section(
 ) -> bool {
     let id = ui.make_persistent_id(("browser", key));
     let mut add = false;
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
-        .show_header(ui, |ui| {
-            ui.label(title);
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match badge {
-                    Badge::Count(n) => {
-                        ui.weak(n.to_string());
-                    }
-                    Badge::Add(tip) => {
-                        let (rect, r) =
-                            ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
-                        let c = if r.hovered() {
-                            ui.visuals().strong_text_color()
-                        } else {
-                            ui.visuals().weak_text_color()
-                        };
-                        icons::paint(ui.painter(), rect.shrink(2.0), "ui.add", "+", c);
-                        add = r.on_hover_text(tip).clicked();
-                    }
-                },
-            );
-        })
-        .body(body);
+    let (toggle, ..) =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
+            .show_header(ui, |ui| {
+                ui.label(title);
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| match badge {
+                        Badge::Count(n) => {
+                            ui.weak(n.to_string());
+                        }
+                        Badge::Add(tip) => {
+                            let (rect, r) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                            let c = if r.hovered() {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                ui.visuals().weak_text_color()
+                            };
+                            icons::paint(ui.painter(), rect.shrink(2.0), "ui.add", "+", c);
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, tip)
+                            });
+                            add = crate::theme::named(r.on_hover_text(tip), tip).clicked();
+                        }
+                    },
+                );
+            })
+            .body(body);
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    crate::theme::named(toggle, title);
     add
 }
 
@@ -82,49 +88,52 @@ impl BrowserView {
     /// Draw the tree. `doc_name` is the open file's name, or "Untitled".
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState, settings: &Settings, doc_name: &str) {
         let root = ui.make_persistent_id("browser-root");
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
-            .show_header(ui, |ui| {
-                ui.strong(doc_name);
-            })
-            .body(|ui| {
-                let add = section(
-                    ui,
-                    "layers",
-                    "Layers",
-                    Badge::Add("Add a layer"),
-                    true,
-                    |ui| self.layers.ui(ui, state, settings),
-                );
-                if add {
-                    self.layers.request_add();
-                }
-                let n = state.document().parameters().len();
-                section(
-                    ui,
-                    "parameters",
-                    "Parameters",
-                    Badge::Count(n),
-                    true,
-                    |ui| parameter_rows(ui, state),
-                );
-                let n = state.document().recipes().len();
-                section(ui, "recipes", "Recipes", Badge::Count(n), true, |ui| {
-                    self.recipes.ui(ui, state, settings.units);
+        let (toggle, ..) =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
+                .show_header(ui, |ui| {
+                    ui.strong(doc_name);
+                })
+                .body(|ui| {
+                    let add = section(
+                        ui,
+                        "layers",
+                        "Layers",
+                        Badge::Add("Add a layer"),
+                        true,
+                        |ui| self.layers.ui(ui, state, settings),
+                    );
+                    if add {
+                        self.layers.request_add();
+                    }
+                    let n = state.document().parameters().len();
+                    section(
+                        ui,
+                        "parameters",
+                        "Parameters",
+                        Badge::Count(n),
+                        true,
+                        |ui| parameter_rows(ui, state),
+                    );
+                    let n = state.document().recipes().len();
+                    section(ui, "recipes", "Recipes", Badge::Count(n), true, |ui| {
+                        self.recipes.ui(ui, state, settings.units);
+                    });
+                    let n = state.regions().len();
+                    section(ui, "regions", "Regions", Badge::Count(n), false, |ui| {
+                        state.regions_ui(ui);
+                    });
+                    let n = state.document().constraints().len();
+                    section(
+                        ui,
+                        "constraints",
+                        "Constraints",
+                        Badge::Count(n),
+                        false,
+                        |ui| state.constraints_ui(ui, settings),
+                    );
                 });
-                let n = state.regions().len();
-                section(ui, "regions", "Regions", Badge::Count(n), false, |ui| {
-                    state.regions_ui(ui);
-                });
-                let n = state.document().constraints().len();
-                section(
-                    ui,
-                    "constraints",
-                    "Constraints",
-                    Badge::Count(n),
-                    false,
-                    |ui| state.constraints_ui(ui, settings),
-                );
-            });
+        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, doc_name));
+        crate::theme::named(toggle, doc_name);
         ui.add_space(6.0);
         ui.weak(
             "Layers hold operation settings only. Style (colour, pen, fill) lives on each object.",

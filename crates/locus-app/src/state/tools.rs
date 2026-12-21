@@ -9,7 +9,7 @@ use crate::tool::ToolHost;
 use crate::tools::Pick;
 use crate::views::canvas::{
     CalibrateDraft, CornerHandle, MirrorDraft, OffsetArrow, OffsetAxis, OffsetDraft, OffsetEdit,
-    PathTextDraft, PatternDraft, ResizePreview, Slide, WidthDraft,
+    PathPatternDraft, PathTextDraft, PatternDraft, ResizePreview, Slide, WidthDraft,
 };
 use crate::views::text_ui::{FontCatalog, TextSettings};
 use locus_doc::{ConstraintId, EntityId, RecipeId};
@@ -78,6 +78,7 @@ pub struct ToolState {
     pub(crate) trace: crate::views::trace::TraceUi,
     /// The Text on path tool's picks and options (#392).
     pub(crate) path_text: PathTextDraft,
+    pub(crate) path_pattern: PathPatternDraft,
     /// Bound text being slid along its path by a drag (#392).
     pub(crate) slide: Option<Slide>,
     /// What a point drag snaps to (#647), while one runs.
@@ -108,7 +109,7 @@ pub struct ToolState {
     pub(crate) text_settings: TextSettings,
     pub(crate) fonts: FontCatalog,
     /// The selected text being edited: its id and the not-yet-committed settings.
-    pub(crate) text_edit: Option<(EntityId, TextSettings)>,
+    pub(crate) text_edit: Option<crate::views::text_ui::TextBuffer>,
     /// The Text dialog is open on this placed text (#222), and its content
     /// should take focus on the next frame.
     pub(crate) text_dialog: Option<EntityId>,
@@ -143,6 +144,7 @@ impl Default for ToolState {
             calibrate: CalibrateDraft::default(),
             trace: Default::default(),
             path_text: PathTextDraft::default(),
+            path_pattern: PathPatternDraft::default(),
             slide: None,
             drag_snap: None,
             group: None,

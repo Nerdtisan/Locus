@@ -45,6 +45,8 @@ The owner wants all of it portable: export, import, back up, and a plain file th
   "locuslib": 1,
   "kinds": {
     "gradients": [ { "uid": 41207, "name": "Sunset 2", "with_type": true, "gradient": { … } } ],
+    "dashes":    [ { "uid": 90311, "name": "Stitch", "dash": { "pattern": [3, 1] } } ],
+    "strokes":   [ { "uid": 55102, "name": "Rails", "strokes": [ { "offset": 1.5, "width": 0.3 } ] } ],
     "brushes":   [ … as in .locusbrush … ],
     "machines":  [ … machine profiles … ],
     "toolbar":   [ { "group": "create", "pins": ["sketch.line", …] } ]
@@ -60,7 +62,7 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 ### 2. What is in it, and what never is
 
-**In:** gradient presets, brushes, machine profiles, toolbar pins, and since M7 colour schemes (#623, kind `schemes`, no version change). Later, with their features: dash and width presets, shortcuts.
+**In:** gradient presets, brushes, machine profiles, toolbar pins, since #721 dash presets and extra-stroke presets (`dashes`, `strokes`; an extra-stroke preset keeps the millimetres it was saved with), and since M7 colour schemes (#623, kind `schemes`, no version change). Later, with their features: width presets, shortcuts, swatches (#561).
 
 **Machine profiles** hold only what a machine is (format, units, bed, colours, offsets), no port, path or token; a test lists their fields, so adding one means checking this again.
 
@@ -70,7 +72,7 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 ### 3. Safety
 
-Untrusted: size checked before parsing (32 MB), counts before use (256 brushes, 64 machines, 256 gradients, 64 toolbar groups), names bounded and without control characters, every item through its own `validate`. A bad item is **skipped and counted** ("2 brushes were not valid"); it never fails the rest. No panic on any input (fuzzed by proptest). Nothing from the file is logged.
+Untrusted: size checked before parsing (32 MB), counts before use (256 brushes, 64 machines, 256 gradients, 256 dash presets, 256 extra-stroke presets, 64 toolbar groups), names bounded and without control characters, every item through its own `validate`. A bad item is **skipped and counted** ("2 brushes were not valid"); it never fails the rest. No panic on any input (fuzzed by proptest). Nothing from the file is logged.
 
 ### 4. Where the file is
 
@@ -92,6 +94,10 @@ Locus reads the file at start and when its window gets focus, and looks again be
 | changed, added or deleted | unchanged | ours |
 | changed | changed | both kept, ours renamed "… (this computer)" |
 | deleted | changed | theirs kept |
+
+A stroke preset may be set to scale with the line's width (#721); it then also keeps the width of the line it was saved from. An older Locus reads it as a millimetre preset.
+
+A kind's order is part of it (#721). If only one computer touched the list, its order is kept whole. If both did, the order is the file's, then what only this computer has: a reorder made here at the same time is lost, but no item is. That is accepted rather than adding ordering logic.
 
 No clock is compared. Cloud tools' own conflict copies are separate files, and can be imported.
 

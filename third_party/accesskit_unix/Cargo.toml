@@ -1,0 +1,24 @@
+# No-op stand-in for `accesskit_unix`, the Linux (AT-SPI) adapter. The real
+# crate depends on zbus 5, whose zvariant, zvariant_derive and zbus_names are
+# unmaintained (RUSTSEC-2026-0370, -0372, -0371). eframe's `accesskit` feature
+# always pulls the adapter in, so the root Cargo.toml's [patch.crates-io]
+# points it here. Owner decision, 2026-12-16 (#642).
+#
+# The version stays 0.24.x so accesskit_winit's requirement resolves to this
+# crate. Delete it once AccessKit is on zbus 6 (see README.md).
+[package]
+name = "accesskit_unix"
+version = "0.24.2"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Locus shim: accesskit_unix's public API, doing nothing"
+publish = false
+
+# The features dependents select between; neither changes anything here.
+[features]
+default = ["async-io"]
+async-io = []
+tokio = []
+
+[dependencies]
+accesskit = "0.25.2"

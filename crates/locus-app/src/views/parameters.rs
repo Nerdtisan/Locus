@@ -47,6 +47,8 @@ impl ParametersView {
                             .cloned()
                             .unwrap_or_else(|| current.to_owned());
                         let r = ui.add(TextEdit::singleline(&mut text).desired_width(width));
+                        let part = if which == 0 { "name" } else { "value" };
+                        let r = crate::theme::named(r, &format!("Parameter {name}, {part}"));
                         if r.has_focus() || r.changed() {
                             st.drafts.insert(key.clone(), text.clone());
                         }
@@ -97,17 +99,19 @@ impl ParametersView {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.add(
+                let r = ui.add(
                     TextEdit::singleline(&mut st.new_name)
                         .hint_text("name")
                         .desired_width(90.0),
                 );
+                crate::theme::named(r, "New parameter name");
                 ui.label("=");
                 let r = ui.add(
                     TextEdit::singleline(&mut st.new_expr)
                         .hint_text("expression")
                         .desired_width(140.0),
                 );
+                let r = crate::theme::named(r, "New parameter value");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let ready = !st.new_name.trim().is_empty() && !st.new_expr.trim().is_empty();
                 if (ui

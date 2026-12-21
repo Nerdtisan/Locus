@@ -130,14 +130,16 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
             ));
         ui.add_enabled_ui(d.close_near_start, |ui| {
             row(ui, "Close distance", |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut d.close_pt)
-                        .range(crate::settings::Drawing::CLOSE_PT)
-                        .speed(0.5)
-                        .max_decimals(0)
-                        .suffix(" pt"),
-                )
-                .on_hover_text("How near the first point a click must be, on screen");
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut d.close_pt)
+                            .range(crate::settings::Drawing::CLOSE_PT)
+                            .speed(0.5)
+                            .max_decimals(0)
+                            .suffix(" pt"),
+                    )
+                    .on_hover_text("How near the first point a click must be, on screen");
+                crate::theme::named(r, "Close distance");
             });
         });
     });
@@ -146,8 +148,9 @@ fn contents(ui: &mut Ui, settings: &mut Settings, library: &LibraryInfo) -> Opti
             use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
             let range = MIN_EXPAND_TOL..=MAX_EXPAND_TOL;
             let units = settings.units;
-            crate::theme::length(ui, &mut settings.expand_tol, units, range, 0.001)
-                .on_hover_text("How closely Expand to geometry follows curved strokes")
+            let r = crate::theme::length(ui, &mut settings.expand_tol, units, range, 0.001)
+                .on_hover_text("How closely Expand to geometry follows curved strokes");
+            crate::theme::named(r, "Expand tolerance")
         });
     });
     section(ui, "Layer blending", |ui| {

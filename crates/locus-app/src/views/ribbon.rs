@@ -423,7 +423,7 @@ fn pin_button(
         &a.label,
         color,
     );
-    r.on_hover_text(tooltip(ui, reg, cx, a, &enabled))
+    crate::theme::named(r.on_hover_text(tooltip(ui, reg, cx, a, &enabled)), &a.label)
 }
 
 fn tooltip(ui: &egui::Ui, reg: &Registry, cx: &Cx<'_>, a: &Action, enabled: &Enabled) -> String {
@@ -516,11 +516,13 @@ fn menu(
                 "",
                 pc,
             );
+            let pin_name = if pinned { "Unpin" } else { "Pin" };
             let pin = pin.on_hover_text(if pinned {
                 "Unpin from the toolbar"
             } else {
                 "Pin to the toolbar (or drag this row onto it)"
             });
+            let pin = crate::theme::named(pin, &format!("{pin_name} {}", a.label));
             pin.dnd_set_drag_payload(Dragged {
                 id: id.to_owned(),
                 from_bar: false,
@@ -732,6 +734,7 @@ mod tests {
                 "sketch.text_path",
                 "sketch.mirror",
                 "sketch.pattern_circ",
+                "sketch.pattern_path",
                 "sketch.pattern_rect",
                 "modify.offset",
             ]

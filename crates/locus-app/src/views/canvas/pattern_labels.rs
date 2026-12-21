@@ -20,6 +20,10 @@ fn label_text(kind: &RecipeKind, units: Units) -> Option<String> {
             format!("{} × {}", dir1.count, to_display(&dir1.spacing, units))
         }
         RecipeKind::Circular { count, angle, .. } => format!("{count} × {angle}°"),
+        RecipeKind::AlongPath { spread, .. } => match spread {
+            locus_doc::Spread::Count(n) => format!("{n} on path"),
+            locus_doc::Spread::Spacing(mm) => format!("every {mm} on path"),
+        },
         _ => return None,
     })
 }
