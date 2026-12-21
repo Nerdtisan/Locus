@@ -385,7 +385,7 @@ pub fn controls(
             .desired_width(300.0)
             .hint_text("Text")
             .show(ui);
-        let r = out_edit.response.response.clone();
+        let r = crate::theme::named(out_edit.response.response.clone(), "Text content");
         if focus {
             // Just placed or double-clicked: the content is selected, so
             // typing replaces it (design §6.5).
@@ -415,15 +415,15 @@ pub fn controls(
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Height");
-            out.style |= ui
+            let r = ui
                 .add(
                     egui::DragValue::new(&mut s.size)
                         .range(0.1..=10_000.0)
                         .speed(0.1)
                         .length(crate::theme::units(ui)),
                 )
-                .on_hover_text("Font size (the em height)")
-                .changed();
+                .on_hover_text("Font size (the em height)");
+            out.style |= crate::theme::named(r, "Height").changed();
             ui.end_row();
             ui.label("Alignment");
             let aligns = [
@@ -437,17 +437,16 @@ pub fn controls(
             }
             ui.end_row();
             ui.label("Line spacing");
-            out.style |= ui
-                .add(
-                    egui::DragValue::new(&mut s.line_spacing)
-                        .range(0.2..=10.0)
-                        .speed(0.01)
-                        .prefix("× "),
-                )
-                .changed();
+            let r = ui.add(
+                egui::DragValue::new(&mut s.line_spacing)
+                    .range(0.2..=10.0)
+                    .speed(0.01)
+                    .prefix("× "),
+            );
+            out.style |= crate::theme::named(r, "Line spacing").changed();
             ui.end_row();
             ui.label("Letter spacing");
-            out.style |= ui
+            let r = ui
                 .add(
                     // A draggable box like Height and Line spacing (#491):
                     // no slider, no 10 mm cap; bounded as the document
@@ -457,8 +456,8 @@ pub fn controls(
                         .speed(0.05)
                         .length(crate::theme::units(ui)),
                 )
-                .on_hover_text("Space added between letters (tracking): drag, or click to type; negative tightens")
-                .changed();
+                .on_hover_text("Space added between letters (tracking): drag, or click to type; negative tightens");
+            out.style |= crate::theme::named(r, "Letter spacing").changed();
             ui.end_row();
         });
     out.style |= regions_row(ui, s, cat);
@@ -513,6 +512,8 @@ fn regions_row(ui: &mut egui::Ui, s: &mut TextSettings, cat: &FontCatalog) -> bo
 const ROW_PT: f32 = 26.0;
 /// The list's height: remembered per user (egui's persisted memory).
 const LIST_HEIGHT_DEFAULT: f32 = 180.0;
+/// One press of Up or Down on the list's grip.
+const LIST_HEIGHT_KEY_STEP: f32 = 40.0;
 const LIST_HEIGHT_MIN: f32 = 80.0;
 const LIST_HEIGHT_MAX: f32 = 900.0;
 
@@ -535,12 +536,13 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
         let search_id = list_id.with("search");
         // Before the field sees the keys, or it keeps Home and End.
         ListKeys::leave_search(ui, list_id, search_id, &cat.filter);
-        ui.add(
+        let r = ui.add(
             egui::TextEdit::singleline(&mut cat.filter)
                 .id(search_id)
                 .hint_text("Search fonts")
                 .desired_width(140.0),
         );
+        crate::theme::named(r, "Search fonts");
         for k in FontKind::ALL {
             if k == FontKind::System && !cat.library.has_system_fonts() {
                 continue;
@@ -688,6 +690,34 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
     // Resize: drag the grip under the list, or ⤢ Taller.
     ui.horizontal(|ui| {
         let (grip, r) = ui.allocate_exact_size(egui::vec2(60.0, 10.0), egui::Sense::drag());
+        // A Tab stop (#642): it shows the focus and Up / Down resize.
+        if r.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    r.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            ui.input_mut(|i| {
+                use egui::{Key as K, Modifiers as M};
+                if i.consume_key(M::NONE, K::ArrowDown) {
+                    height += LIST_HEIGHT_KEY_STEP;
+                }
+                if i.consume_key(M::NONE, K::ArrowUp) {
+                    height -= LIST_HEIGHT_KEY_STEP;
+                }
+            });
+            ui.painter().rect_stroke(
+                grip,
+                3.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Outside,
+            );
+        }
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Font list height"));
         ui.painter().hline(
             grip.x_range(),
             grip.center().y,
@@ -697,6 +727,7 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         height += r.on_hover_text("Drag to resize the list").drag_delta().y;
+        let mut remove_button = None;
         if ui.small_button("↕ Taller").clicked() {
             height += 160.0;
         }
@@ -715,22 +746,38 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
         if let Some((_, name, _)) = rows
             .iter()
             .find(|(f, _, tag)| *tag == "Custom" && keys.highlight.as_ref() == Some(f))
-            && ui
-                .button("Remove font")
-                .on_hover_text(format!("Remove {name}"))
-                .clicked()
+            && {
+                let r = ui
+                    .button("Remove font")
+                    .on_hover_text(format!("Remove {name}"));
+                remove_button = Some(r.id);
+                r.clicked()
+            }
         {
             keys.ask(ui, Some(name.clone()));
         }
+        ui.data_mut(|d| d.insert_temp(list_id.with("remove-button"), remove_button));
     });
     if let Some(name) = keys.asking(ui) {
         ui.label(format!("Remove {name}? This can't be undone."));
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            let cancel = ui.button("Cancel");
+            if cancel.clicked() {
                 keys.ask(ui, None);
+                // The question goes, and the focus would go with it (#642).
+                let back: Option<egui::Id> = ui
+                    .data(|d| d.get_temp(list_id.with("remove-button")))
+                    .flatten();
+                if let Some(back) = back.filter(|_| cancel.has_focus()) {
+                    ui.memory_mut(|m| m.request_focus(back));
+                }
             }
             let yes = egui::RichText::new("Remove").color(ui.visuals().error_fg_color);
-            if ui.button(yes).clicked() {
+            let yes = ui.button(yes);
+            if yes.clicked() {
+                if yes.has_focus() {
+                    ui.memory_mut(|m| m.request_focus(list_id));
+                }
                 keys.ask(ui, None);
                 remove = Some(name.clone());
             }
@@ -1383,6 +1430,84 @@ mod font_list_keys {
         rig.key(Key::Home);
         assert!(rig.ctx.text_edit_focused(), "the caret moved; still typing");
         rig.key(Key::Home);
+        assert_eq!(rig.ctx.memory(|m| m.focused()), rig.list);
+    }
+
+    impl Rig {
+        fn id_of(&self, label: &str) -> egui::Id {
+            self.ctx.viewport(|v| {
+                let w = &v.prev_pass.widgets;
+                w.layers()
+                    .flat_map(|(_, all)| all.iter())
+                    .find(|x| {
+                        w.info(x.id)
+                            .is_some_and(|i| i.label.as_deref() == Some(label))
+                    })
+                    .unwrap()
+                    .id
+            })
+        }
+
+        /// Focuses the widget called `label` and presses Space on it.
+        fn press(&mut self, label: &str) {
+            let id = self.id_of(label);
+            self.ctx.memory_mut(|m| m.request_focus(id));
+            self.frame(Vec::new());
+            self.frame(Vec::new());
+            self.key(Key::Space);
+            self.frame(Vec::new());
+        }
+
+        fn height(&mut self) -> f32 {
+            self.frame(Vec::new());
+            let ctx = self.ctx.clone();
+            let id = self.id_of("Font list height");
+            ctx.read_response(id).unwrap().rect.top()
+        }
+    }
+
+    /// #642: the grip is a Tab stop, so it has to do something there.
+    #[test]
+    fn the_grip_resizes_the_list_from_the_keyboard() {
+        let mut rig = Rig::new();
+        let start = rig.height();
+        let grip = rig.id_of("Font list height");
+        rig.ctx.memory_mut(|m| m.request_focus(grip));
+        rig.frame(Vec::new());
+        rig.frame(Vec::new());
+        rig.key(Key::ArrowDown);
+        let taller = rig.height();
+        assert!(taller > start + 10.0, "{start} -> {taller}");
+        assert_eq!(rig.ctx.memory(|m| m.focused()), Some(grip));
+        rig.key(Key::ArrowUp);
+        assert!((rig.height() - start).abs() < 1.0);
+    }
+
+    /// #642: Cancel on the remove question used to leave the focus to
+    /// whatever came next in the dialog.
+    #[test]
+    fn cancel_returns_the_focus_to_remove_font() {
+        let mut rig = Rig::new();
+        rig.cat.kind = FontKind::Custom;
+        rig.frame(Vec::new());
+        rig.focus_list();
+        rig.press("Remove font");
+        rig.press("Cancel");
+        assert!(rig.widget("Cancel").is_none());
+        assert_eq!(
+            rig.ctx.memory(|m| m.focused()),
+            Some(rig.id_of("Remove font"))
+        );
+    }
+
+    #[test]
+    fn removing_from_the_keyboard_leaves_the_focus_on_the_list() {
+        let mut rig = Rig::new();
+        rig.cat.kind = FontKind::Custom;
+        rig.frame(Vec::new());
+        rig.focus_list();
+        rig.press("Remove font");
+        rig.press("Remove");
         assert_eq!(rig.ctx.memory(|m| m.focused()), rig.list);
     }
 
