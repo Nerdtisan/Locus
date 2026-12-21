@@ -504,6 +504,8 @@ impl App {
                     self.state
                         .open_marking_by_keys(ctx.pointer_latest_pos(), now);
                 }
+                Shell::NextPane => self.cycle_pane(ctx, true),
+                Shell::PrevPane => self.cycle_pane(ctx, false),
                 Shell::ToolSearch => {
                     let at = ctx
                         .pointer_latest_pos()
@@ -511,6 +513,43 @@ impl App {
                     self.search.open(at);
                 }
             }
+        }
+    }
+
+    /// Ctrl+F6: the keyboard focus goes to the next (or previous) docked
+    /// pane, which comes to the front if it is behind another tab (#642).
+    fn cycle_pane(&mut self, ctx: &egui::Context, forward: bool) {
+        let panes: Vec<_> = self.dock.iter_all_tabs().map(|(p, t)| (p, *t)).collect();
+        let n = panes.len();
+        if n == 0 {
+            return;
+        }
+        let here = self
+            .dock
+            .focused_leaf()
+            .and_then(|at| self.dock.leaf(at).ok().map(|leaf| (at, leaf.active)));
+        // From the pane that has the keyboard focus; failing that, the one
+        // the dock last had focused.
+        let at = panes
+            .iter()
+            .position(|(_, t)| ctx.memory(|m| m.has_focus(pane_stop_id(*t))))
+            .or_else(|| {
+                here.and_then(|(node, tab)| {
+                    panes
+                        .iter()
+                        .position(|(p, _)| p.node_path() == node && p.tab == tab)
+                })
+            });
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let (path, tab) = panes[next];
+        if self.dock.set_active_tab(path).is_ok() {
+            self.dock.set_focused_node_and_surface(path.node_path());
+            self.state.view.focus_pane = Some(tab);
         }
     }
 
@@ -1000,6 +1039,40 @@ struct Viewer<'a> {
     plugins: &'a mut crate::web_plugins::WebPlugins,
 }
 
+fn pane_stop_id(tab: Tab) -> egui::Id {
+    egui::Id::unique(("locus-pane-stop", tab))
+}
+
+impl Viewer<'_> {
+    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
+    /// here, a screen reader says which pane it is in, and the pane shows
+    /// an outline while it has the keyboard focus. Tab then enters the pane.
+    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
+        let id = pane_stop_id(tab);
+        let area = ui.max_rect();
+        let r = ui.interact(
+            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
+            id,
+            egui::Sense::focusable_noninteractive(),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
+        });
+        if self.state.view.focus_pane == Some(tab) {
+            r.request_focus();
+            self.state.view.focus_pane = None;
+        }
+        if r.has_focus() {
+            ui.painter().rect_stroke(
+                area.shrink(1.0),
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
 impl TabViewer for Viewer<'_> {
     type Tab = Tab;
 
@@ -1018,6 +1091,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        self.pane_stop(ui, *tab);
         match tab {
             Tab::Canvas => {
                 self.state.canvas_ui(ui, self.settings, self.status);
@@ -2197,6 +2271,33 @@ mod clicks {
             }
             rig
         }
+    }
+
+    /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
+    /// panes, each named, and round again; plain F6 still fits the view.
+    #[test]
+    fn ctrl_f6_walks_the_panes() {
+        let mut rig = Rig::with_a_selected_line();
+        let count = rig.app.dock.iter_all_tabs().count();
+        assert!(count >= 3, "{count} panes");
+        let mut seen = Vec::new();
+        for _ in 0..count {
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+            let name = rig.focused();
+            assert!(name.ends_with(" pane"), "{name:?}");
+            seen.push(name);
+        }
+        let mut each = seen.clone();
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), count, "every pane once: {seen:?}");
+        rig.key(egui::Key::F6, Modifiers::CTRL);
+        assert_eq!(rig.focused(), seen[0], "and round again");
+        rig.key(egui::Key::F6, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(rig.focused(), seen[count - 1], "Shift goes back");
+        // The stop is first: Tab enters the pane.
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
     }
 
     /// A name that says nothing about which control it is: a number field
