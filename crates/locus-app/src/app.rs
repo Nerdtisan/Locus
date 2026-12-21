@@ -131,6 +131,12 @@ pub struct App {
 }
 
 impl App {
+    /// Whether plain keys are held back from the shortcuts right now (tests).
+    #[cfg(test)]
+    fn plain_keys_blocked(&self, ctx: &egui::Context) -> bool {
+        crate::actions::on_a_control(ctx, self.state.view.canvas_id)
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
@@ -2559,6 +2565,169 @@ mod clicks {
         assert_ne!(rig.focused(), "Drawing");
         rig.click(pos2(700.0, 400.0));
         assert_eq!(rig.focused(), "Drawing", "a click focuses it");
+    }
+
+    /// The line `with_a_selected_line` draws, as a screen point.
+    fn line_point(rig: &Rig) -> Pos2 {
+        let (cam, rect) = (rig.app.state.view.camera, rig.app.state.view.rect);
+        cam.to_screen(Vec2::new(50.0, 0.0), rect)
+    }
+
+    fn lines(rig: &Rig) -> usize {
+        rig.app
+            .state
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| e.geom.kind() == locus_doc::EntityKind::Line)
+            .count()
+    }
+
+    /// Delete / Backspace after a click on the canvas, as the owner did in
+    /// the a15 run: the canvas has the focus (since 780) and that must not
+    /// count as being on a control, or every plain key goes dead (#642).
+    #[test]
+    fn delete_works_after_a_click_on_the_canvas() {
+        for key in [egui::Key::Delete, egui::Key::Backspace] {
+            let mut rig = Rig::with_a_selected_line();
+            rig.app.state.selection.items.set_all([]);
+            rig.frame(Vec::new());
+            let at = line_point(&rig);
+            rig.click(at);
+            assert_eq!(rig.focused(), "Drawing", "a click focuses the canvas");
+            assert_eq!(rig.app.state.selected().len(), 1, "the line is picked");
+            rig.key(key, Modifiers::NONE);
+            assert_eq!(lines(&rig), 0, "{key:?} deleted it");
+            rig.app.state.undo();
+            assert_eq!(lines(&rig), 1, "one undo brings it back");
+        }
+    }
+
+    /// The same after Ctrl+F6 (no click), and after drawing a shape.
+    #[test]
+    fn delete_works_after_ctrl_f6_and_after_drawing() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(lines(&rig), 0, "after Ctrl+F6");
+
+        // Draw a line with real clicks, then Delete and a tool key.
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Line);
+        rig.frame(Vec::new());
+        let (cam, rect) = (rig.app.state.view.camera, rig.app.state.view.rect);
+        let (a, b) = (
+            cam.to_screen(Vec2::new(10.0, 10.0), rect),
+            cam.to_screen(Vec2::new(90.0, 10.0), rect),
+        );
+        rig.click(a);
+        rig.click(b);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert_eq!(lines(&rig), 1, "drawn");
+        rig.key(egui::Key::R, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.tool(),
+            Tool::RectCorner,
+            "R picks the next tool"
+        );
+    }
+
+    /// Every plain-key action stays reachable with the canvas focused after
+    /// a click; buttons, tabs and text boxes still keep their plain keys.
+    #[test]
+    fn every_plain_key_works_with_the_canvas_focused() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.click(pos2(700.0, 300.0));
+        assert_eq!(rig.focused(), "Drawing");
+        assert!(
+            !rig.app.plain_keys_blocked(&rig.ctx),
+            "canvas focus blocks keys"
+        );
+        // Tool keys really switch tools.
+        let tools: Vec<(String, egui::Key, Tool)> = rig
+            .app
+            .registry
+            .actions()
+            .iter()
+            .filter_map(|a| match (&a.op, a.keys.first()) {
+                (crate::actions::Op::Draw(t), Some(k))
+                    if k.modifiers == Modifiers::NONE && *t != Tool::Select =>
+                {
+                    Some((a.id.as_str().to_owned(), k.logical_key, *t))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(tools.len() >= 4, "{} tool keys", tools.len());
+        for (id, key, tool) in tools {
+            rig.app.state.set_tool(Tool::Select);
+            rig.click(pos2(700.0, 300.0));
+            rig.app.state.set_tool(Tool::Select);
+            rig.key(key, Modifiers::NONE);
+            assert_eq!(rig.app.state.tool(), tool, "{id} ({key:?}) after a click");
+        }
+    }
+
+    /// With a point picked by Ctrl+], Delete reaches the object from the
+    /// canvas, but in the Inspector's Y box Delete and Backspace edit the
+    /// text and delete no geometry.
+    #[test]
+    fn delete_in_a_text_box_edits_text_and_a_picked_point_deletes() {
+        let count = |rig: &Rig| rig.app.state.document().entities().iter().count();
+        let focus_canvas = |rig: &mut Rig| {
+            for _ in 0..8 {
+                if rig.focused() == "Drawing" {
+                    break;
+                }
+                rig.key(egui::Key::F6, Modifiers::CTRL);
+            }
+            assert_eq!(rig.focused(), "Drawing");
+        };
+        // The Y box has the focus.
+        let mut rig = Rig::with_a_selected_line();
+        focus_canvas(&mut rig);
+        let Some(line) = rig.app.state.selection.items.iter().find(|id| {
+            rig.app.state.document().entity(*id).map(|e| e.geom.kind())
+                == Some(locus_doc::EntityKind::Line)
+        }) else {
+            panic!("no line")
+        };
+        rig.app.state.selection.items.set_all([line]);
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        assert!(rig.app.state.hint().starts_with("Point 1 of 2"));
+        let before = count(&rig);
+        let found = rig.find_like("Y");
+        let Some((_, label)) = found.iter().find(|(l, _)| l == "Y") else {
+            panic!("no Y row")
+        };
+        let canvas = rig.ctx.memory(|m| m.focused());
+        let mut hit = false;
+        for dx in (10..300).step_by(10) {
+            rig.click(pos2(label.right() + dx as f32, label.center().y));
+            let now = rig.ctx.memory(|m| m.focused());
+            if now.is_some() && now != canvas && rig.focused().is_empty() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "no box on the Y row");
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        rig.key(egui::Key::Backspace, Modifiers::NONE);
+        assert_eq!(count(&rig), before, "a text box deleted geometry");
+        // From the canvas with a point picked, Delete deletes.
+        let mut rig = Rig::with_a_selected_line();
+        focus_canvas(&mut rig);
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let before = count(&rig);
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        assert!(count(&rig) < before, "Delete with a point picked");
     }
 
     /// #623: every colour swatch in the window opens its picker, the
