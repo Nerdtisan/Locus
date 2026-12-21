@@ -985,7 +985,9 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
                     out.on = Some(v);
                 }
                 let mut c = colour.flatten().unwrap_or(fallback);
-                if v && crate::theme::swatch(ui, &mut c).changed() {
+                if v && crate::theme::named(crate::theme::swatch(ui, &mut c), "Fill colour")
+                    .changed()
+                {
                     out.colour = Some(c);
                 }
                 if on.is_none() || colour.is_none() {
@@ -996,11 +998,10 @@ fn region_fields(ui: &mut Ui, shown: &[Option<RegionFill>], fallback: [u8; 3]) -
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = opacity.unwrap_or(1.0) * 100.0;
-                if ui
+                let r = ui
                     .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .on_hover_text("The fill's opacity")
-                    .changed()
-                {
+                    .on_hover_text("The fill's opacity");
+                if crate::theme::named(r, "Fill opacity").changed() {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }
                 if opacity.is_none() {
@@ -1102,11 +1103,10 @@ fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
             (Cap::Round, "Round", "A half disc, as a round pen draws"),
             (Cap::Square, "Square", "Flat, half the width past the end"),
         ] {
-            if ui
+            let r = ui
                 .selectable_label(s.cap == Some(c), name)
-                .on_hover_text(tip)
-                .clicked()
-            {
+                .on_hover_text(tip);
+            if crate::theme::named(r, &format!("{name} cap")).clicked() {
                 out.cap = Some(c);
             }
         }
@@ -1120,27 +1120,24 @@ fn caps_joins(ui: &mut Ui, s: &Shared, out: &mut StylePatch, mixed: &dyn Fn(&mut
             Some(Join::Miter { limit }) => Some(limit),
             _ => None,
         };
-        if ui
+        let r = ui
             .selectable_label(miter.is_some(), "Miter")
-            .on_hover_text("Sharp corners, bevelled past the miter limit")
-            .clicked()
-        {
+            .on_hover_text("Sharp corners, bevelled past the miter limit");
+        if crate::theme::named(r, "Miter join").clicked() {
             out.join = Some(Join::Miter {
                 limit: miter.unwrap_or(DEFAULT_MITER),
             });
         }
-        if ui
+        let r = ui
             .selectable_label(s.join == Some(Join::Round), "Round")
-            .on_hover_text("Rounded corners")
-            .clicked()
-        {
+            .on_hover_text("Rounded corners");
+        if crate::theme::named(r, "Round join").clicked() {
             out.join = Some(Join::Round);
         }
-        if ui
+        let r = ui
             .selectable_label(s.join == Some(Join::Bevel), "Bevel")
-            .on_hover_text("Corners cut straight across")
-            .clicked()
-        {
+            .on_hover_text("Corners cut straight across");
+        if crate::theme::named(r, "Bevel join").clicked() {
             out.join = Some(Join::Bevel);
         }
         if let Some(mut limit) = miter
@@ -1708,7 +1705,7 @@ fn strokes_row(
                     )
                     .on_hover_text("Distance from the path: + is left of travel (outside on a clockwise shape)")
                     .changed();
-                changed |= ui
+                let field = ui
                     .add(
                         DragValue::new(&mut r.width)
                             .range(0.001..=locus_stroke::MAX_WIDTH)
@@ -1716,15 +1713,16 @@ fn strokes_row(
                             .prefix("w ")
                             .length(crate::theme::units(ui)),
                     )
-                    .on_hover_text("This stroke's width")
-                    .changed();
+                    .on_hover_text("This stroke's width");
+                changed |= crate::theme::named(field, &format!("Stroke {} width", i + 1)).changed();
                 let mut own = r.colour.is_none();
                 if crate::theme::checkbox(ui, &mut own, "Object colour").changed() {
                     r.colour = if own { None } else { Some([0, 0, 0]) };
                     changed = true;
                 }
                 if let Some(c) = &mut r.colour {
-                    changed |= crate::theme::swatch(ui, c).changed();
+                    let name = format!("Stroke {} colour", i + 1);
+                    changed |= crate::theme::named(crate::theme::swatch(ui, c), &name).changed();
                 }
                 let mut pen = r.pen.unwrap_or(0);
                 if ui
@@ -1743,7 +1741,7 @@ fn strokes_row(
                         .or(built.map(|(n, _)| *n))
                         .unwrap_or("Custom")
                 });
-                egui::ComboBox::from_id_salt(("stroke-dash", i))
+                let combo = egui::ComboBox::from_id_salt(("stroke-dash", i))
                     .selected_text(name)
                     .show_ui(ui, |ui| {
                         if let Some(c) = dash_grid(ui, r.dash.is_none(), r.dash, &lib.dashes) {
@@ -1752,6 +1750,7 @@ fn strokes_row(
                             ui.close();
                         }
                     });
+                crate::theme::named(combo.response, &format!("Stroke {} dashes", i + 1));
                 if ui.small_button("Up").on_hover_text("Paint earlier").clicked() {
                     action = Some((i, -1));
                 }
@@ -1870,7 +1869,7 @@ fn fields(
                         Some(Stroke::Colour(c)) => c,
                         _ => layer_colour,
                     };
-                    if crate::theme::swatch(ui, &mut c).changed() {
+                    if crate::theme::named(crate::theme::swatch(ui, &mut c), "Stroke colour").changed() {
                         out.stroke = Some(Stroke::Colour(c));
                     }
                     mixed(ui, s.stroke.is_none());
@@ -1880,15 +1879,13 @@ fn fields(
                 ui.label("Width");
                 ui.horizontal(|ui| {
                     let mut w = s.width.unwrap_or(locus_doc::style::DEFAULT_WIDTH);
-                    if ui
-                        .add(
-                            DragValue::new(&mut w)
-                                .range(0.001..=1000.0)
-                                .speed(0.01)
-                                .length(crate::theme::units(ui)),
-                        )
-                        .changed()
-                    {
+                    let r = ui.add(
+                        DragValue::new(&mut w)
+                            .range(0.001..=1000.0)
+                            .speed(0.01)
+                            .length(crate::theme::units(ui)),
+                    );
+                    if crate::theme::named(r, "Width").changed() {
                         out.width = Some(w);
                     }
                     mixed(ui, s.width.is_none());
@@ -1898,10 +1895,10 @@ fn fields(
                 ui.label("Pen");
                 ui.horizontal(|ui| {
                     let mut p = s.pen.unwrap_or(1);
-                    if ui
+                    let r = ui
                         .add(DragValue::new(&mut p).range(1..=MAX_PEN))
-                        .on_hover_text("Plotter pen number")
-                        .changed()
+                        .on_hover_text("Plotter pen number");
+                    if crate::theme::named(r, "Pen").changed()
                     {
                         out.pen = Some(p);
                     }
@@ -1918,9 +1915,8 @@ fn fields(
             ui.label("Opacity");
             ui.horizontal(|ui| {
                 let mut o = s.opacity.unwrap_or(1.0) * 100.0;
-                if ui
-                    .add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"))
-                    .changed()
+                let r = ui.add(DragValue::new(&mut o).range(0.0..=100.0).suffix(" %"));
+                if crate::theme::named(r, "Opacity").changed()
                 {
                     out.opacity = Some((o / 100.0).clamp(0.0, 1.0));
                 }

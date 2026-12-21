@@ -577,10 +577,8 @@ fn layer_row(
             _ => l.colour,
         };
         // The mockup's small row swatch (`.sw`).
-        if crate::theme::swatch_sized(ui, &mut c, 12.0)
-            .on_hover_text("Layer colour")
-            .changed()
-        {
+        let swatch = crate::theme::swatch_sized(ui, &mut c, 12.0).on_hover_text("Layer colour");
+        if crate::theme::named(swatch, &format!("{} colour", l.name)).changed() {
             st.colour = Some((id, c));
         }
         if st.colour.is_some_and(|(i, _)| i == id)
