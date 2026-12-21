@@ -129,10 +129,6 @@ pub struct App {
     library_io: crate::views::library_io::LibraryIo,
 }
 
-/// The Sketch palette's body must be at least this tall (points) for its
-/// tool options to count as on show: the Linetype row, then the options.
-const PALETTE_MIN_HEIGHT: f32 = 90.0;
-
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
@@ -327,12 +323,12 @@ impl App {
         self.machine_seen = self.state.machine_preview();
     }
 
-    /// Is the Sketch palette on show with room for the tool options? A
-    /// floating palette is; a docked one only when its tab is the open one
-    /// in its pane, the pane isn't collapsed and it is tall enough for the
-    /// Linetype row and the options below it. Otherwise the options bar
-    /// carries the options, so the active tool's options show somewhere
-    /// whatever the layout is.
+    /// Is the Sketch palette on show? A floating palette is; a docked one
+    /// only when its tab is the open one in its pane and the pane isn't
+    /// collapsed. Otherwise the options bar carries the tool options, so
+    /// they show somewhere whatever the layout is. (A short palette
+    /// scrolls: its body is a scroll area, and the options come right
+    /// after the Linetype row.)
     fn palette_shows_options(&self) -> bool {
         if self.windows.iter().any(|w| w.saved.tab == Tab::Palette) {
             return true;
@@ -343,9 +339,7 @@ impl App {
         let Ok(leaf) = self.dock.leaf(path.node_path()) else {
             return false;
         };
-        // A height of 0 is a pane not laid out yet: take it as on show.
-        let h = leaf.viewport.height();
-        leaf.active == path.tab && !leaf.collapsed && !(h > 0.0 && h < PALETTE_MIN_HEIGHT)
+        leaf.active == path.tab && !leaf.collapsed
     }
 
     fn is_shown(&self, tab: Tab) -> bool {
@@ -2524,9 +2518,9 @@ mod clicks {
 
     /// The active tool's options show somewhere whatever the layout is
     /// (#791 follow-up): with the palette behind another tab in its pane,
-    /// or too short, the options bar carries them.
+    /// or its pane collapsed, the options bar carries them.
     #[test]
-    fn paint_options_show_when_the_palette_is_hidden_or_short() {
+    fn paint_options_show_when_the_palette_is_hidden() {
         use crate::layout::Tab;
         use egui_dock::{TabDestination, TabInsert};
         let shown = |rig: &Rig| !rig.find_like("Speed affects width").is_empty();
@@ -2560,11 +2554,10 @@ mod clicks {
         }
         assert!(rig.app.palette_shows_options());
         assert!(shown(&rig));
-        // A palette too short for the row.
+        // A collapsed pane hides it too.
         let pal = rig.app.dock.find_tab(&Tab::Palette).unwrap();
-        let leaf = rig.app.dock.leaf_mut(pal.node_path()).unwrap();
-        leaf.viewport = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 40.0));
-        assert!(!rig.app.palette_shows_options(), "too short");
+        rig.app.dock.leaf_mut(pal.node_path()).unwrap().collapsed = true;
+        assert!(!rig.app.palette_shows_options(), "collapsed pane");
     }
 
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
