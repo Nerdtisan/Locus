@@ -220,6 +220,12 @@ impl AppState {
     pub fn canvas_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, status: &mut Status) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let resp = crate::theme::named(resp, "Drawing");
+        self.view.canvas_id = Some(resp.id);
+        // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
+        // keyboard focus (#642), so its keys work.
+        if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
         // The user's view settings (design §2.4): the navigation bar, View

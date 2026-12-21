@@ -1,0 +1,359 @@
+(
+  format_version: 53,
+  units: Mm,
+  next_id: 26,
+  parameters: {},
+  layers: {
+    1: (
+      name: "Layer 1",
+      colour: (0, 0, 0),
+      operation: Draw,
+      export_order: 0,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+    ),
+  },
+  entities: {
+    2: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    3: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 20.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    4: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 20.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    5: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    6: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 2,
+        end: 3,
+      ),
+    ),
+    7: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 3,
+        end: 4,
+      ),
+    ),
+    8: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 4,
+        end: 5,
+      ),
+    ),
+    9: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 5,
+        end: 2,
+      ),
+    ),
+    10: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 30.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    11: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 50.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    12: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 50.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    13: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 30.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    14: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 10,
+        end: 11,
+      ),
+    ),
+    15: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 11,
+        end: 12,
+      ),
+    ),
+    16: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 12,
+        end: 13,
+      ),
+    ),
+    17: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 13,
+        end: 10,
+      ),
+    ),
+    18: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    19: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 80.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    20: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 80.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    21: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    22: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 18,
+        end: 19,
+      ),
+    ),
+    23: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 19,
+        end: 20,
+      ),
+    ),
+    24: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 20,
+        end: 21,
+      ),
+    ),
+    25: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 21,
+        end: 18,
+      ),
+    ),
+  },
+  constraints: {},
+  booleans: {},
+  recipes: {},
+  dim_exprs: {},
+  view: None,
+  profile: None,
+  region_fills: [
+    ((
+      bounds: [
+        6,
+        7,
+        8,
+        9,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((0, 0, 0)),
+      opacity: 1.0,
+      gradient: Some((
+        kind: Linear,
+        from: (
+          x: 0.0,
+          y: 0.5,
+        ),
+        to: (
+          x: 1.0,
+          y: 0.5,
+        ),
+        stops: [
+          (
+            pos: 0.0,
+            colour: (0, 0, 0),
+            opacity: 1.0,
+          ),
+          (
+            pos: 1.0,
+            colour: (255, 255, 255),
+            opacity: 1.0,
+          ),
+        ],
+        machine: Hatch(
+          min_spacing: 1.0,
+          max_spacing: 4.0,
+          angle: 45.0,
+        ),
+      )),
+    )),
+    ((
+      bounds: [
+        14,
+        15,
+        16,
+        17,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((0, 0, 0)),
+      opacity: 1.0,
+      gradient: Some((
+        kind: Linear,
+        from: (
+          x: 0.0,
+          y: 0.5,
+        ),
+        to: (
+          x: 1.0,
+          y: 0.5,
+        ),
+        stops: [
+          (
+            pos: 0.0,
+            colour: (0, 0, 0),
+            opacity: 1.0,
+          ),
+          (
+            pos: 1.0,
+            colour: (255, 255, 255),
+            opacity: 1.0,
+          ),
+        ],
+        machine: Hatch(
+          min_spacing: 1.0,
+          max_spacing: 4.0,
+          angle: 45.0,
+        ),
+        hatch_always: true,
+      )),
+    )),
+    ((
+      bounds: [
+        22,
+        23,
+        24,
+        25,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((0, 0, 0)),
+      opacity: 1.0,
+      gradient: Some((
+        kind: Linear,
+        from: (
+          x: 0.0,
+          y: 0.5,
+        ),
+        to: (
+          x: 1.0,
+          y: 0.5,
+        ),
+        stops: [
+          (
+            pos: 0.0,
+            colour: (0, 0, 0),
+            opacity: 1.0,
+          ),
+          (
+            pos: 1.0,
+            colour: (255, 255, 255),
+            opacity: 1.0,
+          ),
+        ],
+      )),
+    )),
+  ],
+)
