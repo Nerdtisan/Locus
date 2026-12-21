@@ -389,6 +389,368 @@ impl Brush {
     }
 }
 
+/// One setting of a brush that a line can have for itself (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrushSetting {
+    Angle,
+    Roundness,
+    Variation,
+    ArtFit,
+    KeptStart,
+    KeptEnd,
+    PatternFit,
+    TileSpacing,
+    CopySize,
+    CopySpacing,
+    Offset,
+    Rotation,
+    RotationFrom,
+    Colours,
+    ColourChanges,
+    MostColours,
+}
+
+impl BrushSetting {
+    /// What the Inspector calls it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Angle => "Angle",
+            Self::Roundness => "Roundness",
+            Self::Variation => "Variation",
+            Self::ArtFit | Self::PatternFit => "Fit",
+            Self::KeptStart => "Kept start",
+            Self::KeptEnd => "Kept end",
+            Self::TileSpacing | Self::CopySpacing => "Spacing",
+            Self::CopySize => "Copy size",
+            Self::Offset => "Offset",
+            Self::Rotation => "Rotation",
+            Self::RotationFrom => "Rotation from",
+            Self::Colours => "Colours",
+            Self::ColourChanges => "Colour changes",
+            Self::MostColours => "Most colours",
+        }
+    }
+}
+
+/// The settings of a brush that one line has for itself (#625). What is
+/// `None` follows the brush. Artwork and a nib's size are never here: a
+/// line's size is its [`BrushUse::scale`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrushTweaks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roundness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variation: Option<Variation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub art_fit: Option<ArtFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_len: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_len: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_fit: Option<PatternFit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_spacing: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub along: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colour: Option<ArtColour>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<ColourJitter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_colours: Option<u32>,
+}
+
+fn differs<T: Clone + PartialEq>(def: &T, now: &T) -> Option<T> {
+    (def != now).then(|| now.clone())
+}
+
+fn take<T: Clone>(into: &mut T, from: Option<&T>) {
+    if let Some(v) = from {
+        *into = v.clone();
+    }
+}
+
+impl BrushTweaks {
+    /// Splits `edited` against the brush `def` it came from: the settings a
+    /// line can keep for itself, and the brush with whatever else was
+    /// changed (its artwork, a nib's size).
+    #[must_use]
+    pub fn between(def: &BrushKind, edited: &BrushKind) -> (Self, BrushKind) {
+        let mut t = Self::default();
+        let mut shared = edited.clone();
+        match (def, &mut shared) {
+            (
+                BrushKind::Calligraphic {
+                    angle: a,
+                    roundness: r,
+                    variation: v,
+                    ..
+                },
+                BrushKind::Calligraphic {
+                    angle,
+                    roundness,
+                    variation,
+                    ..
+                },
+            ) => {
+                t.angle = differs(a, angle);
+                t.roundness = differs(r, roundness);
+                t.variation = differs(v, variation);
+                (*angle, *roundness, *variation) = (*a, *r, *v);
+            }
+            (
+                BrushKind::Art {
+                    fit: f,
+                    start_len: s,
+                    end_len: e,
+                    colour: c,
+                    ..
+                },
+                BrushKind::Art {
+                    fit,
+                    start_len,
+                    end_len,
+                    colour,
+                    ..
+                },
+            ) => {
+                t.art_fit = differs(f, fit);
+                t.start_len = differs(s, start_len);
+                t.end_len = differs(e, end_len);
+                t.colour = differs(c, colour);
+                (*fit, *start_len, *end_len, *colour) = (*f, *s, *e, *c);
+            }
+            (
+                BrushKind::Pattern {
+                    fit: f,
+                    spacing: s,
+                    colour: c,
+                    ..
+                },
+                BrushKind::Pattern {
+                    fit,
+                    spacing,
+                    colour,
+                    ..
+                },
+            ) => {
+                t.pattern_fit = differs(f, fit);
+                t.tile_spacing = differs(s, spacing);
+                t.colour = differs(c, colour);
+                (*fit, *spacing, *colour) = (*f, *s, *c);
+            }
+            (
+                BrushKind::Scatter {
+                    size: sz,
+                    spacing: sp,
+                    offset: of,
+                    rotation: ro,
+                    along: al,
+                    colour: c,
+                    jitter: j,
+                    max_colours: m,
+                    ..
+                },
+                BrushKind::Scatter {
+                    size,
+                    spacing,
+                    offset,
+                    rotation,
+                    along,
+                    colour,
+                    jitter,
+                    max_colours,
+                    ..
+                },
+            ) => {
+                t.size = differs(sz, size);
+                t.spacing = differs(sp, spacing);
+                t.offset = differs(of, offset);
+                t.rotation = differs(ro, rotation);
+                t.along = differs(al, along);
+                t.colour = differs(c, colour);
+                t.jitter = differs(j, jitter);
+                t.max_colours = differs(m, max_colours);
+                (*size, *spacing, *offset, *rotation) = (*sz, *sp, *of, *ro);
+                (*along, *colour, *jitter, *max_colours) = (*al, *c, j.clone(), *m);
+            }
+            _ => {}
+        }
+        (t, shared)
+    }
+
+    /// Puts these settings over a brush's own.
+    pub fn apply(&self, kind: &mut BrushKind) {
+        match kind {
+            BrushKind::Calligraphic {
+                angle,
+                roundness,
+                variation,
+                ..
+            } => {
+                take(angle, self.angle.as_ref());
+                take(roundness, self.roundness.as_ref());
+                take(variation, self.variation.as_ref());
+            }
+            BrushKind::Art {
+                fit,
+                start_len,
+                end_len,
+                colour,
+                ..
+            } => {
+                take(fit, self.art_fit.as_ref());
+                take(start_len, self.start_len.as_ref());
+                take(end_len, self.end_len.as_ref());
+                take(colour, self.colour.as_ref());
+            }
+            BrushKind::Pattern {
+                fit,
+                spacing,
+                colour,
+                ..
+            } => {
+                take(fit, self.pattern_fit.as_ref());
+                take(spacing, self.tile_spacing.as_ref());
+                take(colour, self.colour.as_ref());
+            }
+            BrushKind::Scatter {
+                size,
+                spacing,
+                offset,
+                rotation,
+                along,
+                colour,
+                jitter,
+                max_colours,
+                ..
+            } => {
+                take(size, self.size.as_ref());
+                take(spacing, self.spacing.as_ref());
+                take(offset, self.offset.as_ref());
+                take(rotation, self.rotation.as_ref());
+                take(along, self.along.as_ref());
+                take(colour, self.colour.as_ref());
+                take(jitter, self.jitter.as_ref());
+                take(max_colours, self.max_colours.as_ref());
+            }
+        }
+    }
+
+    /// The settings held here, in the Inspector's order.
+    #[must_use]
+    pub fn settings(&self) -> Vec<BrushSetting> {
+        use BrushSetting as S;
+        [
+            (self.angle.is_some(), S::Angle),
+            (self.roundness.is_some(), S::Roundness),
+            (self.variation.is_some(), S::Variation),
+            (self.art_fit.is_some(), S::ArtFit),
+            (self.start_len.is_some(), S::KeptStart),
+            (self.end_len.is_some(), S::KeptEnd),
+            (self.pattern_fit.is_some(), S::PatternFit),
+            (self.tile_spacing.is_some(), S::TileSpacing),
+            (self.size.is_some(), S::CopySize),
+            (self.spacing.is_some(), S::CopySpacing),
+            (self.offset.is_some(), S::Offset),
+            (self.rotation.is_some(), S::Rotation),
+            (self.along.is_some(), S::RotationFrom),
+            (self.colour.is_some(), S::Colours),
+            (self.jitter.is_some(), S::ColourChanges),
+            (self.max_colours.is_some(), S::MostColours),
+        ]
+        .into_iter()
+        .filter_map(|(on, s)| on.then_some(s))
+        .collect()
+    }
+
+    /// Lets `setting` follow the brush again.
+    pub fn reset(&mut self, setting: BrushSetting) {
+        use BrushSetting as S;
+        match setting {
+            S::Angle => self.angle = None,
+            S::Roundness => self.roundness = None,
+            S::Variation => self.variation = None,
+            S::ArtFit => self.art_fit = None,
+            S::KeptStart => self.start_len = None,
+            S::KeptEnd => self.end_len = None,
+            S::PatternFit => self.pattern_fit = None,
+            S::TileSpacing => self.tile_spacing = None,
+            S::CopySize => self.size = None,
+            S::CopySpacing => self.spacing = None,
+            S::Offset => self.offset = None,
+            S::Rotation => self.rotation = None,
+            S::RotationFrom => self.along = None,
+            S::Colours => self.colour = None,
+            S::ColourChanges => self.jitter = None,
+            S::MostColours => self.max_colours = None,
+        }
+    }
+
+    /// # Errors
+    /// [`StrokeError::BadValue`] for a number outside what a brush may hold.
+    pub fn validate(&self) -> Result<(), StrokeError> {
+        let bad = |what, value| Err(StrokeError::BadValue { what, value });
+        let turn = 4.0 * core::f64::consts::PI;
+        let o = MAX_SCATTER_OFFSET;
+        for (what, v, lo, hi) in [
+            ("nib angle", self.angle, -turn, turn),
+            ("nib roundness", self.roundness, 0.0, 1.0),
+            ("protected length", self.start_len, 0.0, MAX_ART_SIZE),
+            ("protected length", self.end_len, 0.0, MAX_ART_SIZE),
+            ("tile spacing", self.tile_spacing, 0.0, MAX_PATTERN_SPACING),
+        ] {
+            if let Some(v) = v
+                && !(v.is_finite() && (lo..=hi).contains(&v))
+            {
+                return bad(what, v);
+            }
+        }
+        for (what, v, lo, hi) in [
+            (
+                "scatter size",
+                self.size,
+                MIN_SCATTER_SIZE,
+                MAX_SCATTER_SIZE,
+            ),
+            ("scatter spacing", self.spacing, MIN_SCATTER_SPACING, o),
+            ("scatter offset", self.offset, -o, o),
+            ("scatter rotation", self.rotation, -turn, turn),
+        ] {
+            if let Some(v) = v
+                && !v.within(lo, hi)
+            {
+                return bad(what, v.max);
+            }
+        }
+        if let Some(Variation::Random { amount } | Variation::Pressure { amount }) = self.variation
+            && !(amount.is_finite() && (0.0..=1.0).contains(&amount))
+        {
+            return bad("size variation", amount);
+        }
+        if let Some(j) = &self.jitter {
+            j.validate()?;
+        }
+        if let Some(m) = &self.max_colours {
+            crate::jitter::validate_max(*m)?;
+        }
+        Ok(())
+    }
+}
+
 /// A brush applied to a path (ADR 0019 `BrushUse`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrushUse {
@@ -405,6 +767,9 @@ pub struct BrushUse {
     /// Per-use seed (random variation, scatter).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seed: u64,
+    /// The brush's settings this use has for itself (#625).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tweaks: Option<Box<BrushTweaks>>,
     /// The definition, filled in by the document before stroking; never
     /// saved and ignored by `==`.
     #[serde(skip)]
@@ -437,6 +802,7 @@ impl PartialEq for BrushUse {
             && self.flip_along == o.flip_along
             && self.flip_across == o.flip_across
             && self.seed == o.seed
+            && self.tweaks == o.tweaks
             && self.only == o.only
             && self.stroke == o.stroke
     }
@@ -451,6 +817,7 @@ impl BrushUse {
             flip_along: false,
             flip_across: false,
             seed: 0,
+            tweaks: None,
             resolved: None,
             only: None,
             stroke: None,
@@ -465,6 +832,9 @@ impl BrushUse {
                 what: "brush scale",
                 value: self.scale,
             });
+        }
+        if let Some(t) = &self.tweaks {
+            t.validate()?;
         }
         if let Some(b) = &self.resolved {
             b.validate()?;
@@ -602,6 +972,110 @@ mod tests {
             max_colours: crate::jitter::DEFAULT_MAX_COLOURS,
         };
         assert_eq!(scatter.natural_size(None), Some(4.0));
+    }
+
+    /// #625: an edit splits into what the line keeps and what the brush gets.
+    #[test]
+    fn an_edit_splits_into_the_lines_settings_and_the_brushs() {
+        let def = BrushKind::Calligraphic {
+            angle: 0.3,
+            roundness: 0.2,
+            size: 3.0,
+            variation: Variation::Fixed,
+        };
+        let edited = BrushKind::Calligraphic {
+            angle: 1.0,
+            roundness: 0.2,
+            size: 5.0,
+            variation: Variation::Fixed,
+        };
+        let (t, shared) = BrushTweaks::between(&def, &edited);
+        assert_eq!(t.settings(), [BrushSetting::Angle]);
+        assert_eq!(shared.natural_size(None), Some(5.0));
+        let mut back = shared.clone();
+        t.apply(&mut back);
+        assert_eq!(back, edited);
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_its_tweaks() {
+        let def = art(ArtFit::Stretch);
+        let mut edited = def.clone();
+        if let BrushKind::Art {
+            fit,
+            start_len,
+            end_len,
+            colour,
+            ..
+        } = &mut edited
+        {
+            (*fit, *start_len, *end_len, *colour) =
+                (ArtFit::Proportional, 1.0, 2.0, ArtColour::Tint);
+        }
+        let (t, shared) = BrushTweaks::between(&def, &edited);
+        assert_eq!(shared, def);
+        assert_eq!(t.settings().len(), 4);
+
+        let scatter = |n: f64, along| BrushKind::Scatter {
+            art: bar(),
+            size: Span::fixed(n),
+            spacing: Span::fixed(5.0 * n),
+            offset: Span::fixed(n),
+            rotation: Span::fixed(n),
+            along,
+            colour: ArtColour::Keep,
+            jitter: ColourJitter::Off,
+            max_colours: DEFAULT_MAX_COLOURS,
+        };
+        let (t, shared) = BrushTweaks::between(&scatter(1.0, false), &scatter(2.0, true));
+        assert_eq!(shared, scatter(1.0, false));
+        let mut back = shared;
+        t.apply(&mut back);
+        assert_eq!(back, scatter(2.0, true));
+
+        let pattern = |fit, spacing| BrushKind::Pattern {
+            side: bar(),
+            outer: None,
+            inner: None,
+            start: None,
+            end: None,
+            fit,
+            spacing,
+            colour: ArtColour::Keep,
+        };
+        let edited = pattern(PatternFit::AddSpace, 2.0);
+        let (mut t, shared) = BrushTweaks::between(&pattern(PatternFit::Stretch, 0.0), &edited);
+        t.reset(BrushSetting::PatternFit);
+        let mut back = shared;
+        t.apply(&mut back);
+        assert_eq!(back, pattern(PatternFit::Stretch, 2.0));
+    }
+
+    #[test]
+    fn a_lines_settings_are_bounded_like_the_brushs() {
+        let bad = [
+            BrushTweaks {
+                angle: Some(f64::NAN),
+                ..BrushTweaks::default()
+            },
+            BrushTweaks {
+                roundness: Some(2.0),
+                ..BrushTweaks::default()
+            },
+            BrushTweaks {
+                spacing: Some(Span::fixed(0.0)),
+                ..BrushTweaks::default()
+            },
+            BrushTweaks {
+                variation: Some(Variation::Random { amount: 9.0 }),
+                ..BrushTweaks::default()
+            },
+        ];
+        for t in bad {
+            let mut u = BrushUse::new(1);
+            u.tweaks = Some(Box::new(t));
+            assert!(u.validate().is_err(), "{u:?}");
+        }
     }
 
     #[test]
