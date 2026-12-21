@@ -2726,12 +2726,12 @@ mod clicks {
     fn ctrl_brackets_walk_the_points_and_the_inspector_moves_one() {
         let mut rig = Rig::with_a_selected_line();
         for _ in 0..8 {
-            if rig.focused() == "Sketch pane" {
+            if rig.focused() == "Drawing" {
                 break;
             }
             rig.key(egui::Key::F6, Modifiers::CTRL);
         }
-        rig.key(egui::Key::Tab, Modifiers::NONE);
+        assert_eq!(rig.focused(), "Drawing");
         let selected = |rig: &Rig| rig.app.state.selection.items.iter().collect::<Vec<_>>();
         // Select all took the points too: keep just the line.
         let Some(line) = selected(&rig).into_iter().find(|id| {
