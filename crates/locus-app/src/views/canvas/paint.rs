@@ -327,6 +327,18 @@ impl AppState {
         }
     }
 
+    /// The colour the finished stroke will have: the style's own, or the
+    /// active layer's (#791).
+    pub(crate) fn paint_preview_colour(&self) -> [u8; 3] {
+        match self.drawing_style().stroke {
+            locus_doc::Stroke::Colour(c) => c,
+            locus_doc::Stroke::ByLayer => self
+                .document()
+                .layer(self.active_layer())
+                .map_or([0, 0, 0], |l| l.colour),
+        }
+    }
+
     /// The stroke being painted, drawn as the hand goes.
     pub(crate) fn draw_paint_preview(&self, frame: &crate::render::Frame<'_>) {
         let Some(s) = &self.tools.paint_stroke else {
@@ -346,11 +358,8 @@ impl AppState {
             ));
             return;
         }
-        // The stroke as it will be (#791), in the active layer's colour.
-        let [r, g, b] = self
-            .document()
-            .layer(self.active_layer())
-            .map_or([0, 0, 0], |l| l.colour);
+        // The stroke as it will be (#791), in its own colour or its layer's.
+        let [r, g, b] = self.paint_preview_colour();
         frame.draw_triangles(std::iter::once((
             s.preview.as_slice(),
             egui::Color32::from_rgb(r, g, b),
@@ -997,5 +1006,20 @@ mod tests {
         assert_eq!(look(&c), want(!on));
         c.set_stroke_preview(on);
         assert_eq!(look(&c), want(on));
+    }
+
+    /// The live stroke has the colour the finished one will: the style's
+    /// own, else its layer's (#791).
+    #[test]
+    fn the_preview_has_the_strokes_colour() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let by_layer = c.paint_preview_colour();
+        assert_eq!(
+            Some(by_layer),
+            c.document().layer(c.active_layer()).map(|l| l.colour)
+        );
+        c.doc.current_style.stroke = locus_doc::Stroke::Colour([12, 200, 99]);
+        assert_eq!(c.paint_preview_colour(), [12, 200, 99]);
     }
 }
