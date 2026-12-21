@@ -611,11 +611,12 @@ pub(crate) fn row_id(pick: Pick) -> egui::Id {
 impl BrushesView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         ui.horizontal(|ui| {
-            ui.add(
+            let r = ui.add(
                 TextEdit::singleline(&mut self.search)
                     .hint_text("Search")
                     .desired_width(90.0),
             );
+            crate::theme::named(r, "Search brushes");
             if let Some(s) = crate::theme::segmented(
                 ui,
                 self.show,
@@ -884,11 +885,12 @@ impl BrushesView {
                 }
                 ui.horizontal(|ui| {
                     ui.weak("Name");
-                    ui.add(
+                    let r = ui.add(
                         TextEdit::singleline(&mut b.name)
                             .char_limit(locus_stroke::MAX_BRUSH_NAME)
                             .desired_width(160.0),
                     );
+                    crate::theme::named(r, "Brush name");
                 });
                 if let Some(mut new) = brush_ui::fields(ui, b, Some(&make)) {
                     if main_art(&mut new.kind) != main_art(&mut b.kind) {
@@ -1097,6 +1099,7 @@ impl BrushesView {
                 .char_limit(locus_stroke::MAX_BRUSH_NAME)
                 .desired_width(160.0),
         );
+        let r = crate::theme::named(r, "Brush name");
         if r.has_focus() {
             self.name = Some((pick, text));
             return None;

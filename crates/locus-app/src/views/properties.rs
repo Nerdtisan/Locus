@@ -71,7 +71,7 @@ pub(crate) fn solve_pill(ui: &mut egui::Ui, state: &AppState) {
 /// How closely Expand to geometry follows curved strokes.
 fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     use locus_doc::expand::{MAX_EXPAND_TOL, MIN_EXPAND_TOL};
-    ui.add(
+    let r = ui.add(
         egui::DragValue::new(&mut settings.expand_tol)
             .range(MIN_EXPAND_TOL..=MAX_EXPAND_TOL)
             .speed(0.001)
@@ -80,6 +80,7 @@ fn expand_tolerance(ui: &mut egui::Ui, settings: &mut Settings) {
     .on_hover_text(
         "How closely Expand to geometry follows curved strokes. Smaller is more exact, with more nodes to edit. Export always uses 0.001 mm.",
     );
+    crate::theme::named(r, "Expand tolerance");
 }
 
 /// The Filled strokes choices (#578): label and hint, shared by the layer's
@@ -301,7 +302,7 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            egui::ComboBox::from_id_salt(("layer-blend", id))
+            let combo = egui::ComboBox::from_id_salt(("layer-blend", id))
                 .selected_text(blend.name())
                 .show_ui(ui, |ui| {
                     for m in locus_doc::BlendMode::ALL {
@@ -311,7 +312,8 @@ impl AppState {
                 .response
                 .on_hover_text(
                     "How the layer combines with those under it. Visual only: machines ignore it",
-                )
+                );
+            crate::theme::named(combo, "Blending")
         });
         // Held while it is dragged or typed: one undo step.
         let key = egui::Id::unique(("layer-opacity", id));
@@ -808,6 +810,7 @@ impl AppState {
         let manage = row(ui, "Machine", |ui| {
             crate::views::machine_profile::picker_button(
                 ui,
+                "Machine",
                 self,
                 settings,
                 egui::RichText::new(text),
@@ -1156,7 +1159,7 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
-            egui::ComboBox::from_id_salt(id)
+            let combo = egui::ComboBox::from_id_salt(id)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
@@ -1175,8 +1178,8 @@ fn layer_list(
                     ui.set_max_width(260.0);
                     crate::views::canvas::link_view::picture(ui, id.0 != "Cut by");
                     ui.label(tip);
-                })
-                .hovered()
+                });
+            crate::theme::named(combo, id.0).hovered()
         })
         .inner
     })
