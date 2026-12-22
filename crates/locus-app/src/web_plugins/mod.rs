@@ -541,9 +541,7 @@ impl WebPlugins {
         self.manage_window(ctx);
         if let Some(msg) = self.message.clone() {
             crate::dialog::Dialog::new("Plugins")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;

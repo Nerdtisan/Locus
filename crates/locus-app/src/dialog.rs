@@ -6,6 +6,13 @@
 //! to another monitor. The web has one window, so there (and wherever
 //! eframe embeds viewports) it falls back to an in-app [`egui::Window`].
 //!
+//! **Short messages and questions are the exception** (owner, 2026-12-22):
+//! a dialog that is only text and buttons is made with [`Dialog::short`] and
+//! is drawn inside Locus, as a modal on every system. eframe gives only the
+//! main window an accessibility tree, so a screen reader can't read any
+//! secondary window (#642); a message must be heard. Forms keep their own
+//! window. See [`Dialog::short`] for what a short dialog does.
+//!
 //! [`Dialog`] mirrors the `egui::Window` builder calls the app uses, so a
 //! call site changes only its constructor.
 //!
@@ -40,6 +47,7 @@ pub struct Dialog<'open> {
     default_size: Option<Vec2>,
     min_size: Vec2,
     front: bool,
+    short: bool,
 }
 
 impl<'open> Dialog<'open> {
@@ -53,7 +61,31 @@ impl<'open> Dialog<'open> {
             default_size: None,
             min_size: MIN_SIZE,
             front: false,
+            short: false,
         }
+    }
+
+    /// A message or question that is only text and buttons, drawn inside
+    /// Locus as a modal, on every system (owner, 2026-12-22: screen readers
+    /// can't read a second window). Use it for every such dialog, so a new
+    /// one is read aloud by default.
+    ///
+    /// - Really modal: the app behind takes no clicks, shortcuts or key
+    ///   presses, and Tab stays inside it. Esc cancels.
+    /// - It is a dialog to a screen reader, named by its title.
+    /// - The keyboard starts on the safe button (see [`footer`]) and goes
+    ///   back to where it was when the dialog closes.
+    /// - Put the text in [`body`], which scrolls, so the buttons stay in view.
+    /// - It opens over any form window by bringing Locus to the front. When
+    ///   Locus isn't the program in use (minimised, or behind another) it
+    ///   only flashes the taskbar button: the foreground is never taken from
+    ///   the user, which matters for the MCP prompts (SPEC §16.4). The one
+    ///   exception is [`Dialog::front`], for what the user just asked for.
+    pub fn short(mut self) -> Self {
+        self.short = true;
+        self.resizable = false;
+        self.collapsible = false;
+        self
     }
 
     /// A close button that clears `open`; without it the dialog closes only
@@ -120,7 +152,9 @@ impl<'open> Dialog<'open> {
         if self.open.as_deref() == Some(&false) {
             return None;
         }
-        if ctx.embed_viewports() {
+        if self.short {
+            self.show_modal(ctx, add)
+        } else if ctx.embed_viewports() {
             self.show_in_app(ctx, add)
         } else {
             self.show_os(ctx, add)
@@ -167,6 +201,43 @@ impl<'open> Dialog<'open> {
             ctx.move_to_top(s.response.layer_id);
         }
         shown.and_then(|r| r.inner)
+    }
+
+    fn show_modal<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+        let id = Id::unique(("locus-modal", self.title.as_str()));
+        let opening = modal_opening(ctx, id);
+        if opening {
+            modal_opened(ctx, self.front);
+        } else if self.front {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+        }
+        // This frame's keys were held back from the app behind; this window
+        // reads them, then they are held back again.
+        give_keys(ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique(MODAL_OPENING), opening);
+            d.insert_temp(Id::unique(IN_MODAL), true);
+            *d.get_temp_mut_or_insert_with(Id::unique(MODALS), || 0u32) += 1;
+        });
+        let width = MODAL_WIDTH.min((ctx.content_rect().width() - 40.0).max(MIN_SIZE.x));
+        let title = self.title;
+        let out = egui::Modal::new(id).show(ctx, |ui| {
+            ui.set_width(width);
+            let node = ui.unique_id();
+            ui.ctx().accesskit_node_builder(node, |n| {
+                n.set_role(egui::accesskit::Role::Dialog);
+                n.set_label(title.as_str());
+            });
+            ui.label(RichText::new(title.as_str()).strong());
+            ui.add_space(2.0);
+            add(ui)
+        });
+        ctx.data_mut(|d| {
+            d.remove_temp::<bool>(Id::unique(MODAL_OPENING));
+            d.remove_temp::<bool>(Id::unique(IN_MODAL));
+        });
+        keep_keys(ctx);
+        Some(out.inner)
     }
 
     fn show_os<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -217,6 +288,7 @@ impl<'open> Dialog<'open> {
             note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
+                block_behind_modal(ui);
                 let r = add.take().map(|f| f(ui));
                 (r, ui.min_rect())
             });
@@ -269,6 +341,15 @@ pub(crate) enum Confirm {
 /// [`Confirm::Primary`] action that can run and cancels a destructive one,
 /// Esc always cancels. The key is used up.
 pub(crate) fn keys(ui: &Ui, kind: Confirm, can: bool) -> Option<Answer> {
+    // In a modal the keyboard is on one of its buttons from the start, so
+    // Esc can't wait for nothing to be focused. Enter then presses the
+    // focused button itself.
+    let in_modal = ui.data(|d| d.get_temp::<bool>(Id::unique(IN_MODAL))) == Some(true);
+    if in_modal {
+        return ui
+            .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            .then_some(Answer::Cancel);
+    }
     if ui.memory(|m| m.focused()).is_some() {
         return None;
     }
@@ -303,7 +384,7 @@ pub(crate) fn footer(
 ) -> Option<Answer> {
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
-    let opens = opens_now(ui);
+    let opens = opens_here(ui);
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -346,6 +427,33 @@ pub(crate) fn footer(
         }
     });
     answer
+}
+
+/// The frame to give the safe button the keyboard: a modal knows it itself,
+/// an OS window is told by its footer's own history.
+fn opens_here(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(Id::unique(MODAL_OPENING)))
+        .unwrap_or_else(|| opens_now(ui))
+}
+
+/// Gives `r` the keyboard on the frame a dialog opens, if nothing has it:
+/// for a dialog with buttons of its own, where [`footer`] can't (the
+/// Unsaved changes dialog puts it on Cancel).
+pub(crate) fn focus_when_opens(ui: &Ui, r: &egui::Response) {
+    if opens_here(ui) && ui.memory(|m| m.focused()).is_none() {
+        r.request_focus();
+    }
+}
+
+/// A dialog's text, which scrolls when it is long, so the buttons below
+/// stay in view even in a small window (#642). The buttons go outside it.
+pub(crate) fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let most = (ui.ctx().content_rect().height() * 0.6).max(80.0);
+    egui::ScrollArea::vertical()
+        .max_height(most)
+        .auto_shrink([false, true])
+        .show(ui, add)
+        .inner
 }
 
 fn message_key(ui: &Ui) -> Id {
@@ -402,6 +510,111 @@ pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
     }
 }
 
+/// Width of a short dialog, in points.
+const MODAL_WIDTH: f32 = 420.0;
+const MODAL_OPENING: &str = "locus-modal-opening";
+const IN_MODAL: &str = "locus-in-modal";
+const MODALS: &str = "locus-modals-drawn";
+const MODAL_LAST: &str = "locus-modals-last-frame";
+const MODAL_KEYS: &str = "locus-modal-held-keys";
+const BEFORE: &str = "locus-focus-before-modal";
+const APP_WAS_FOCUSED: &str = "locus-app-was-focused";
+
+/// True on the first pass a modal is drawn since it last closed.
+fn modal_opening(ctx: &Context, id: Id) -> bool {
+    let key = id.with("last-pass");
+    let now = ctx.cumulative_pass_nr();
+    let last = ctx.data_mut(|d| {
+        let last = d.get_temp::<u64>(key);
+        d.insert_temp(key, now);
+        last
+    });
+    first_pass(last, now)
+}
+
+/// A modal opens: remember what had the keyboard, and make sure the user
+/// sees it. `front` is the user's own act (closing Locus from the taskbar
+/// while it is minimised): Locus comes up and takes the focus. Otherwise,
+/// when the user is in Locus (maybe in a form's window) the main window
+/// comes up over it, so the modal isn't hidden behind the form; and when
+/// Locus isn't the program in use only its taskbar button flashes.
+fn modal_opened(ctx: &Context, front: bool) {
+    let before = ctx.memory(|m| m.focused());
+    ctx.data_mut(|d| d.insert_temp(Id::unique(BEFORE), before));
+    let in_locus = ctx
+        .data_mut(|d| d.get_temp::<bool>(Id::unique(APP_WAS_FOCUSED)))
+        .unwrap_or(true);
+    if front {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    } else if in_locus {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    } else {
+        ctx.send_viewport_cmd_to(
+            ViewportId::ROOT,
+            ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
+        );
+    }
+}
+
+/// Call first in the content of any other Locus window (a form, a floated
+/// pane): while a short dialog is open in the main window, nothing in this
+/// window can be pressed or typed into, so nobody can press Export again
+/// behind its own error. Closing the window still works.
+pub(crate) fn block_behind_modal(ui: &mut Ui) {
+    if modal_open(ui.ctx()) {
+        ui.disable();
+        keep_keys(ui.ctx());
+    }
+}
+
+/// Is a modal dialog open (as of the last frame)? The app behind it takes
+/// no shortcuts.
+pub(crate) fn modal_open(ctx: &Context) -> bool {
+    ctx.data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
+        .unwrap_or(0)
+        > 0
+}
+
+fn is_key_event(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
+}
+
+/// Call first in the main window's frame: while a modal is open the keys are
+/// held back from everything, to be given to the modal alone ([`give_keys`]).
+pub(crate) fn hold_keys(ctx: &Context) {
+    if modal_open(ctx) {
+        let held = ctx.input_mut(|i| {
+            let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events)
+                .into_iter()
+                .partition(is_key_event);
+            i.events = rest;
+            keys
+        });
+        ctx.data_mut(|d| d.insert_temp(Id::unique(MODAL_KEYS), held));
+    }
+}
+
+fn give_keys(ctx: &Context) {
+    if let Some(held) = ctx.data_mut(|d| d.remove_temp::<Vec<egui::Event>>(Id::unique(MODAL_KEYS)))
+    {
+        ctx.input_mut(|i| i.events.extend(held));
+    }
+}
+
+/// What the modal didn't use isn't for the app behind it.
+fn keep_keys(ctx: &Context) {
+    ctx.input_mut(|i| i.events.retain(|e| !is_key_event(e)));
+}
+
 const FOCUS: &str = "locus-window-focused";
 
 /// Call inside each OS window that isn't the main one: notes that it has the
@@ -428,6 +641,21 @@ fn note_dialog(ctx: &Context) {
 /// (#642). The widget that had the keyboard keeps it: it is the main
 /// window's own state.
 pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(APP_WAS_FOCUSED), was_focused));
+    // A modal that has just closed gives the keyboard back to what had it.
+    let modals = ctx
+        .data_mut(|d| d.remove_temp::<u32>(Id::unique(MODALS)))
+        .unwrap_or(0);
+    let before_modals = ctx
+        .data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
+        .unwrap_or(0);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(MODAL_LAST), modals));
+    if before_modals > 0
+        && modals == 0
+        && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
+    {
+        ctx.memory_mut(|m| m.request_focus(b));
+    }
     let now = ctx
         .data_mut(|d| d.remove_temp::<u32>(Id::unique(DIALOGS)))
         .unwrap_or(0);
@@ -674,5 +902,381 @@ mod tests {
         }
         assert!(seen > 20, "the scan found only {seen} windows");
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// What a screen reader is given by the next frames: the latest version
+    /// of every node, and the focused one's id.
+    struct Tree {
+        nodes: std::collections::HashMap<egui::accesskit::NodeId, egui::accesskit::Node>,
+    }
+
+    impl Tree {
+        fn find(
+            &self,
+            role: egui::accesskit::Role,
+            label: &str,
+        ) -> Option<egui::accesskit::NodeId> {
+            self.nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == role
+                        && (n.label() == Some(label) || n.value().is_some_and(|v| v == label))
+                })
+                .map(|(id, _)| *id)
+        }
+
+        fn under(&self, top: egui::accesskit::NodeId, id: egui::accesskit::NodeId) -> bool {
+            top == id
+                || self
+                    .nodes
+                    .get(&top)
+                    .is_some_and(|n| n.children().iter().any(|c| self.under(*c, id)))
+        }
+    }
+
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1600.0, 1000.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key(k: Key) -> egui::Event {
+        egui::Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// One frame as the app draws it: keys held back for the app, the
+    /// dialog if `open`, then the end-of-frame bookkeeping.
+    fn frame(
+        ctx: &Context,
+        events: Vec<egui::Event>,
+        show: impl FnOnce(&Context),
+        app_saw_key: &mut bool,
+    ) -> egui::FullOutput {
+        let mut input = screen();
+        input.events = events;
+        let mut show = Some(show);
+        ctx.run_ui(input, |ui| {
+            hold_keys(ui.ctx());
+            if let Some(show) = show.take() {
+                show(ui.ctx());
+            }
+            *app_saw_key |= ui.input(|i| i.key_pressed(Key::A) || i.key_pressed(Key::Escape));
+            return_focus(ui.ctx(), true);
+        })
+        .cleared()
+    }
+
+    /// The eleven short dialogs: title, text, the buttons in order, and the
+    /// button the keyboard must start on (never one that approves).
+    const ELEVEN: [(&str, &str, &[&str], &str); 11] = [
+        ("Error", "Could not open the file.", &["OK"], "OK"),
+        ("Restored", "Restored your sketch.", &["OK"], "OK"),
+        (
+            "Reference imported",
+            "Imported as a locked layer.",
+            &["OK"],
+            "OK",
+        ),
+        ("Plugins", "The plugin was installed.", &["OK"], "OK"),
+        (
+            "Unsaved changes",
+            "Save your changes before continuing?",
+            &["Save", "Don't save", "Cancel"],
+            "Cancel",
+        ),
+        (
+            "Large image",
+            "This image is large.",
+            &["Import downsampled", "Cancel"],
+            "Import downsampled",
+        ),
+        (
+            "Allow the AI client?",
+            "Your AI client wants to change the document:",
+            &["Allow", "Deny"],
+            "Deny",
+        ),
+        (
+            "Turn on the MCP server?",
+            "This lets an AI client on this computer read your document.",
+            &["Turn on", "Cancel"],
+            "Cancel",
+        ),
+        (
+            "Delete layer",
+            "Delete \u{201c}Layer 1\u{201d} and its 5 entities?",
+            &["Delete", "Cancel"],
+            "Cancel",
+        ),
+        (
+            "Lock layer",
+            "Locking \u{201c}Layer 1\u{201d} fixes its geometry.",
+            &["Lock anyway", "Cancel"],
+            "Cancel",
+        ),
+        (
+            "Update layers for the machine?",
+            "This machine can't run every layer's operation.",
+            &["Update 2 layers", "Keep as they are"],
+            "Update 2 layers",
+        ),
+    ];
+
+    /// What each of the eleven draws: the text in the scrolling body, then a
+    /// footer. `Primary` only where confirming is harmless.
+    fn draw(ctx: &Context, title: &str, text: &str, buttons: &[&str]) -> Option<Answer> {
+        let mut answer = None;
+        Dialog::new(title).short().show(ctx, |ui| {
+            body(ui, |ui| message(ui, text));
+            let kind =
+                if buttons.len() == 1 || title == "Large image" || title.starts_with("Update") {
+                    Confirm::Primary
+                } else {
+                    Confirm::Destructive
+                };
+            if buttons.len() == 3 {
+                let cancel = ui.button("Cancel");
+                focus_when_opens(ui, &cancel);
+                let _ = ui.button("Save");
+                let _ = ui.button("Don't save");
+                if cancel.clicked() || keys(ui, kind, false).is_some() {
+                    answer = Some(Answer::Cancel);
+                }
+            } else {
+                answer = footer(
+                    ui,
+                    buttons[0],
+                    buttons.get(1).copied().unwrap_or(""),
+                    kind,
+                    Ok(()),
+                );
+            }
+        });
+        answer
+    }
+
+    fn tree_of(ctx: &Context, title: &str, text: &str, buttons: &[&str]) -> Tree {
+        ctx.enable_accesskit();
+        let mut nodes = std::collections::HashMap::new();
+        let mut saw = false;
+        for _ in 0..4 {
+            let out = frame(
+                ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+            if let Some(u) = out.platform_output.accesskit_update {
+                for (id, n) in u.nodes {
+                    nodes.insert(id, n);
+                }
+            }
+        }
+        Tree { nodes }
+    }
+
+    /// #642 (owner, 2026-12-22): each of the eleven is a dialog to a screen
+    /// reader, named by its title, with its text and its buttons inside.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn each_short_dialog_is_a_named_dialog_with_its_text_and_buttons() {
+        use egui::accesskit::Role;
+        for (title, text, buttons, _) in ELEVEN {
+            let ctx = Context::default();
+            let tree = tree_of(&ctx, title, text, buttons);
+            let dialog = tree
+                .find(Role::Dialog, title)
+                .unwrap_or_else(|| panic!("{title}: no dialog node"));
+            let said = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(text))
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("{title}: the text isn't in the tree"));
+            assert!(tree.under(dialog, said), "{title}: text outside the dialog");
+            for b in buttons {
+                let id = tree
+                    .find(Role::Button, b)
+                    .unwrap_or_else(|| panic!("{title}: no {b} button"));
+                assert!(tree.under(dialog, id), "{title}: {b} outside the dialog");
+            }
+        }
+    }
+
+    /// The keyboard starts on the safe button, so a key typed for something
+    /// else can't approve (SPEC §16.4 for the MCP prompts).
+    #[test]
+    fn the_keyboard_starts_on_the_safe_button_and_never_on_an_approval() {
+        for (title, text, buttons, safe) in ELEVEN {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let mut saw = false;
+            let mut nodes = std::collections::HashMap::new();
+            let mut focus = None;
+            for _ in 0..3 {
+                let out = frame(
+                    &ctx,
+                    Vec::new(),
+                    |c| {
+                        draw(c, title, text, buttons);
+                    },
+                    &mut saw,
+                );
+                if let Some(u) = out.platform_output.accesskit_update {
+                    focus = Some(u.focus);
+                    nodes.extend(u.nodes);
+                }
+            }
+            let label = focus
+                .and_then(|f| nodes.get(&f))
+                .and_then(|n| n.label().map(str::to_owned));
+            assert_eq!(label.as_deref(), Some(safe), "{title}");
+        }
+    }
+
+    /// Esc cancels with a button focused, Enter presses the focused (safe)
+    /// button, and neither reaches the app behind.
+    #[test]
+    fn esc_cancels_and_the_app_behind_gets_no_keys() {
+        let (title, text, buttons, _) = ELEVEN[6];
+        let ctx = Context::default();
+        let mut saw = false;
+        for _ in 0..3 {
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+        }
+        let mut answer = None;
+        frame(
+            &ctx,
+            vec![key(Key::Escape), key(Key::A)],
+            |c| answer = draw(c, title, text, buttons),
+            &mut saw,
+        );
+        assert_eq!(answer, Some(Answer::Cancel));
+        assert!(!saw, "the app behind saw a key while the dialog was open");
+        // Enter on the focused Deny is a deny, never an allow.
+        let ctx = Context::default();
+        for _ in 0..3 {
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+        }
+        let mut answer = None;
+        frame(
+            &ctx,
+            vec![key(Key::Enter)],
+            |c| answer = draw(c, title, text, buttons),
+            &mut saw,
+        );
+        assert_ne!(answer, Some(Answer::Confirm));
+    }
+
+    /// Without a dialog the app gets its keys as before.
+    #[test]
+    fn keys_reach_the_app_when_no_dialog_is_open() {
+        let ctx = Context::default();
+        let mut saw = false;
+        frame(&ctx, vec![key(Key::A)], |_| {}, &mut saw);
+        assert!(saw);
+    }
+
+    /// The keyboard goes back to what had it when the dialog closes.
+    #[test]
+    fn the_keyboard_goes_back_when_the_dialog_closes() {
+        let ctx = Context::default();
+        let mut saw = false;
+        let (title, text, buttons, _) = ELEVEN[0];
+        // A field in the app, drawn every frame like the app's own widgets.
+        let field = |c: &Context, take: bool| {
+            egui::Area::new(Id::unique("behind"))
+                .show(c, |ui| {
+                    let mut s = String::new();
+                    let r = ui.text_edit_singleline(&mut s);
+                    if take {
+                        r.request_focus();
+                    }
+                    r.id
+                })
+                .inner
+        };
+        let mut id = Id::NULL;
+        frame(&ctx, Vec::new(), |c| id = field(c, true), &mut saw);
+        frame(&ctx, Vec::new(), |c| _ = field(c, false), &mut saw);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+        for _ in 0..3 {
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    field(c, false);
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+        }
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(id),
+            "the dialog has the keyboard"
+        );
+        for _ in 0..3 {
+            frame(&ctx, Vec::new(), |c| _ = field(c, false), &mut saw);
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+    }
+
+    /// Every short message or question is made with `.short()`: the eleven
+    /// named here, found by their titles, and none is drawn as a window of
+    /// its own again (owner, 2026-12-22).
+    #[test]
+    fn the_eleven_call_sites_are_short_dialogs() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sites = [
+            ("file_io/mod.rs", "Dialog::new(\"Error\")"),
+            ("file_io/mod.rs", "Dialog::new(\"Restored\")"),
+            ("file_io/mod.rs", "Dialog::new(\"Reference imported\")"),
+            ("file_io/mod.rs", "Dialog::new(\"Unsaved changes\")"),
+            ("file_io/mod.rs", "Dialog::new(\"Large image\")"),
+            ("plugins.rs", "Dialog::new(\"Plugins\")"),
+            ("web_plugins/mod.rs", "Dialog::new(\"Plugins\")"),
+            ("mcp.rs", "Dialog::new(\"Allow the AI client?\")"),
+            ("mcp.rs", "Dialog::new(\"Turn on the MCP server?\")"),
+            ("views/layers.rs", "Dialog::new(title)"),
+            (
+                "views/machine_profile.rs",
+                "Dialog::new(\"Update layers for the machine?\")",
+            ),
+        ];
+        for (file, call) in sites {
+            let text = std::fs::read_to_string(src.join(file)).unwrap_or_default();
+            let i = text
+                .find(call)
+                .unwrap_or_else(|| panic!("{file}: {call} not found"));
+            let near = &text[i..(i + call.len() + 140).min(text.len())];
+            assert!(near.contains(".short()"), "{file}: {call} is not .short()");
+        }
     }
 }

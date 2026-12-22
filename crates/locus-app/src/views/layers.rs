@@ -139,10 +139,10 @@ impl LayersView {
                 .collect();
             want.commands.extend(drop_layer(ui, &order, &rects));
         }
-        self.apply_wants(app, want, ui, settings);
+        self.apply_wants(app, want, settings);
     }
 
-    fn apply_wants(&mut self, app: &mut AppState, want: Wants, ui: &Ui, settings: &Settings) {
+    fn apply_wants(&mut self, app: &mut AppState, want: Wants, settings: &Settings) {
         if let Some(id) = want.activate {
             app.doc.active_layer = id;
             // The layer is now what the Inspector shows (design §2.1).
@@ -185,7 +185,6 @@ impl LayersView {
                 Err(e) => app.doc.notice = Some(e.to_string()),
             }
         }
-        self.layer_dialog(app, ui.ctx(), settings);
     }
 
     /// Runs the confirmed command and decides whether the dialog stays. A
@@ -211,7 +210,12 @@ impl LayersView {
     }
 
     /// The lock / delete confirmation (SPEC §4 rules 3 and 4).
-    fn layer_dialog(&mut self, app: &mut AppState, ctx: &egui::Context, settings: &Settings) {
+    pub(crate) fn layer_dialog(
+        &mut self,
+        app: &mut AppState,
+        ctx: &egui::Context,
+        settings: &Settings,
+    ) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -223,13 +227,10 @@ impl LayersView {
             Dialog::Delete { layer, .. } => ("Delete layer", *layer),
         };
         let name = doc.layer(layer).map_or("?", |l| l.name.as_str()).to_owned();
-        crate::dialog::Dialog::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                match &dialog {
-                    Dialog::Lock { report, .. } => {
+        crate::dialog::Dialog::new(title).short().show(ctx, |ui| {
+            match &dialog {
+                Dialog::Lock { report, .. } => {
+                    crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Locking “{name}” fixes its geometry in place for the solver."
                         ));
@@ -248,26 +249,28 @@ impl LayersView {
                                 list_constraints(ui, doc, &g.constraints, settings);
                             }
                         }
-                        // Both change the sketch: Enter and Esc cancel (#517).
-                        let ok = if report.conflicts.is_empty() {
-                            Ok(())
-                        } else {
-                            Err("These constraints would conflict")
-                        };
-                        let kind = crate::dialog::Confirm::Destructive;
-                        match crate::dialog::footer(ui, "Lock anyway", "Cancel", kind, ok) {
-                            Some(crate::dialog::Answer::Confirm) => {
-                                run = Some(Command::SetLayerLocked {
-                                    id: layer,
-                                    locked: true,
-                                });
-                                keep = false;
-                            }
-                            Some(crate::dialog::Answer::Cancel) => keep = false,
-                            None => {}
+                    });
+                    // Both change the sketch: Enter and Esc cancel (#517).
+                    let ok = if report.conflicts.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("These constraints would conflict")
+                    };
+                    let kind = crate::dialog::Confirm::Destructive;
+                    match crate::dialog::footer(ui, "Lock anyway", "Cancel", kind, ok) {
+                        Some(crate::dialog::Answer::Confirm) => {
+                            run = Some(Command::SetLayerLocked {
+                                id: layer,
+                                locked: true,
+                            });
+                            keep = false;
                         }
+                        Some(crate::dialog::Answer::Cancel) => keep = false,
+                        None => {}
                     }
-                    Dialog::Delete { plan, error, .. } => {
+                }
+                Dialog::Delete { plan, error, .. } => {
+                    crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Delete “{name}” and its {} entit{}?",
                             plan.entities.len(),
@@ -332,23 +335,24 @@ impl LayersView {
                         ui.weak(
                             "Undo restores the layer, its geometry and every dropped constraint.",
                         );
-                        let ok = if plan.blocked_by.is_empty() {
-                            Ok(())
-                        } else {
-                            Err("Something still holds this layer")
-                        };
-                        let kind = crate::dialog::Confirm::Destructive;
-                        match crate::dialog::footer(ui, "Delete", "Cancel", kind, ok) {
-                            Some(crate::dialog::Answer::Confirm) => {
-                                run = Some(Command::DeleteLayer { id: layer });
-                                keep = false;
-                            }
-                            Some(crate::dialog::Answer::Cancel) => keep = false,
-                            None => {}
+                    });
+                    let ok = if plan.blocked_by.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("Something still holds this layer")
+                    };
+                    let kind = crate::dialog::Confirm::Destructive;
+                    match crate::dialog::footer(ui, "Delete", "Cancel", kind, ok) {
+                        Some(crate::dialog::Answer::Confirm) => {
+                            run = Some(Command::DeleteLayer { id: layer });
+                            keep = false;
                         }
+                        Some(crate::dialog::Answer::Cancel) => keep = false,
+                        None => {}
                     }
                 }
-            });
+            }
+        });
         self.settle_dialog(app, dialog, run, keep);
     }
 }
@@ -1223,9 +1227,9 @@ mod tests {
         });
         let ctx = egui::Context::default();
         let _ = ctx
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_ui(egui::RawInput::default(), |_ui| {
                 if let Some(w) = want.take() {
-                    lv.apply_wants(&mut app, w, ui, &Settings::default());
+                    lv.apply_wants(&mut app, w, &Settings::default());
                 }
             })
             .cleared();
