@@ -267,6 +267,163 @@ fn stripes(
 /// exact at any zoom without flattening (#333, #338); only the clipped
 /// spans are narrowed to screen points.
 fn spans(view: &View, rect: Rect, loops: &[Loop], out: &mut dyn FnMut(f32, f32, f32)) {
+    spans_counting(view, rect, loops, out, &mut 0);
+}
+
+/// [`spans`], counting the edge-against-row tests it made in `visits` (the
+/// budget a test holds it to). Each row meets only the edges whose y range
+/// reaches it, kept in a short active list, so the work follows rows plus
+/// crossings, not rows times edges (#795). The spans are those of
+/// [`spans_every_edge`], in the same order.
+fn spans_counting(
+    view: &View,
+    rect: Rect,
+    loops: &[Loop],
+    out: &mut dyn FnMut(f32, f32, f32),
+    visits: &mut usize,
+) {
+    if !(view.pt_per_mm.is_finite() && view.pt_per_mm > 0.0) {
+        return spans_every_edge(view, rect, loops, out);
+    }
+    let Some(bb) = loops
+        .iter()
+        .filter_map(Loop::bbox)
+        .reduce(locus_geom::Aabb::union)
+    else {
+        return;
+    };
+    let top = (view.to_screen(Vec2::new(0.0, bb.max.y), rect).y).max(rect.top());
+    let bottom = (view.to_screen(Vec2::new(0.0, bb.min.y), rect).y).min(rect.bottom());
+    if top.is_nan() || bottom.is_nan() || top >= bottom {
+        return;
+    }
+    let cx = f64::from(rect.center().x);
+    let to_x = |wx: f64| (cx + (wx - view.center.x) * view.pt_per_mm) as f32;
+    // Wholly left or right of the view: every span would be clipped away.
+    // (Edges left of the view still count for the winding inside it, so
+    // only the region's whole width may be tested, never single edges.)
+    if to_x(bb.max.x) < rect.left() || to_x(bb.min.x) > rect.right() {
+        return;
+    }
+    // Every edge with its y range (world), top of the screen first: rows
+    // run down the screen, so world y falls.
+    struct Item<'a> {
+        seg: &'a locus_region::Seg,
+        hi: f64,
+        lo: f64,
+    }
+    let items: Vec<Item<'_>> = loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .map(|e| {
+            let (lo, hi) = seg_y_range(&e.seg);
+            Item {
+                seg: &e.seg,
+                hi,
+                lo,
+            }
+        })
+        .collect();
+    // Edges in their original order are what the crossings are gathered in
+    // (equal x keep that order, as before); `by_top` is only to find them.
+    let mut by_top: Vec<usize> = (0..items.len()).collect();
+    by_top.sort_by(|&a, &b| items[b].hi.total_cmp(&items[a].hi));
+    let mut next = 0;
+    let mut active: Vec<usize> = Vec::new();
+    let mut xs: Vec<(f64, i32)> = Vec::new();
+    let mut y = top.floor() + 0.5;
+    while y < bottom {
+        let wy = view.to_world(Pos2::new(rect.center().x, y), rect).y;
+        // Edges whose top is at or above this row come in; those wholly
+        // above it (below on screen) leave.
+        while next < by_top.len() && items[by_top[next]].hi >= wy {
+            active.push(by_top[next]);
+            next += 1;
+        }
+        active.retain(|&i| items[i].lo <= wy);
+        active.sort_unstable();
+        xs.clear();
+        for &i in &active {
+            *visits += 1;
+            crossings(items[i].seg, wy, &mut xs);
+        }
+        xs.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let (mut w, mut start) = (0, 0.0);
+        for &(x, dw) in &xs {
+            if w == 0 {
+                start = x;
+            }
+            w += dw;
+            if w == 0 {
+                let l = to_x(start).max(rect.left());
+                let r = to_x(x).min(rect.right());
+                if r > l {
+                    out(l, r, y);
+                }
+            }
+        }
+        y += 1.0;
+    }
+}
+
+/// The y range an edge can cross: a little wider than exact, so a row on
+/// its end still meets it. Non-finite pieces get an unbounded range.
+fn seg_y_range(seg: &locus_region::Seg) -> (f64, f64) {
+    use locus_region::Seg;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    match *seg {
+        Seg::Line { a, b } => {
+            let (lo, hi) = (a.y.min(b.y), a.y.max(b.y));
+            if a.y.is_finite() && b.y.is_finite() {
+                let pad = 1e-9 * (1.0 + lo.abs().max(hi.abs()));
+                (lo - pad, hi + pad)
+            } else {
+                (f64::NEG_INFINITY, f64::INFINITY)
+            }
+        }
+        Seg::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => {
+            if !(center.y.is_finite()
+                && radius.is_finite()
+                && start.is_finite()
+                && sweep.is_finite())
+            {
+                return (f64::NEG_INFINITY, f64::INFINITY);
+            }
+            let (a0, a1) = if sweep >= 0.0 {
+                (start, start + sweep)
+            } else {
+                (start + sweep, start)
+            };
+            let (mut lo, mut hi) = {
+                let (y0, y1) = (center.y + radius * a0.sin(), center.y + radius * a1.sin());
+                (y0.min(y1), y0.max(y1))
+            };
+            // The top (sin = 1) and bottom (sin = -1) of the circle, where
+            // the sweep passes them.
+            let passes = |at: f64| {
+                let k = ((a0 - at) / TAU).ceil();
+                at + k * TAU <= a1
+            };
+            if passes(FRAC_PI_2) {
+                hi = center.y + radius;
+            }
+            if passes(-FRAC_PI_2) {
+                lo = center.y - radius;
+            }
+            let pad = 1e-9 * (1.0 + radius.abs() + center.y.abs());
+            (lo - pad, hi + pad)
+        }
+    }
+}
+
+/// The plain scanline: every row against every edge. Kept for a view the
+/// sweep can't order, and as the oracle the tests hold [`spans`] to.
+fn spans_every_edge(view: &View, rect: Rect, loops: &[Loop], out: &mut dyn FnMut(f32, f32, f32)) {
     let Some(bb) = loops
         .iter()
         .filter_map(Loop::bbox)
@@ -2738,5 +2895,215 @@ mod tests {
         time("why Apply waits", &|| drop(c.combine_blocker()));
         time("cuts nothing", &|| assert!(!c.combine_cuts_nothing()));
         time("hover", &|| drop(c.combine_pick(&at(&c, 12.0))));
+    }
+}
+
+/// [`spans`] against the plain scanline it replaces (#795).
+#[cfg(test)]
+mod spans_tests {
+    use super::*;
+    use locus_region::{Edge, Seg};
+
+    /// A small deterministic generator (no dependency for a test).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.next()
+        }
+    }
+
+    fn edge(seg: Seg) -> Edge {
+        Edge { seg, source: 0 }
+    }
+
+    /// A closed loop of lines and arcs around a random centre; `arcs` is the
+    /// chance an edge is an arc.
+    fn random_loop(r: &mut Rng, centre: Vec2, size: f64, n: usize, arcs: f64) -> Loop {
+        let pts: Vec<Vec2> = (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / n as f64;
+                let rad = size * r.range(0.4, 1.0);
+                centre + Vec2::new(rad * a.cos(), rad * a.sin())
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for i in 0..n {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            if r.next() < arcs {
+                // A bulge through the chord, either way round: the true
+                // y range of the arc is not its endpoints'.
+                let mid = (a + b) * 0.5;
+                let d = b - a;
+                let len = d.length().max(1e-6);
+                let bulge = r.range(-0.9, 0.9) * len * 0.5;
+                let normal = Vec2::new(-d.y, d.x) / len;
+                let apex = mid + normal * bulge;
+                // Circle through a, apex, b.
+                let (ax, ay, bx, by, cx, cy) = (a.x, a.y, apex.x, apex.y, b.x, b.y);
+                let den = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+                if den.abs() < 1e-9 {
+                    edges.push(edge(Seg::Line { a, b }));
+                    continue;
+                }
+                let ux = ((ax * ax + ay * ay) * (by - cy)
+                    + (bx * bx + by * by) * (cy - ay)
+                    + (cx * cx + cy * cy) * (ay - by))
+                    / den;
+                let uy = ((ax * ax + ay * ay) * (cx - bx)
+                    + (bx * bx + by * by) * (ax - cx)
+                    + (cx * cx + cy * cy) * (bx - ax))
+                    / den;
+                let c = Vec2::new(ux, uy);
+                let radius = (a - c).length();
+                let (sa, sb, sm) = (
+                    (a.y - uy).atan2(a.x - ux),
+                    (b.y - uy).atan2(b.x - ux),
+                    (apex.y - uy).atan2(apex.x - ux),
+                );
+                let tau = std::f64::consts::TAU;
+                let ccw = (sm - sa).rem_euclid(tau) < (sb - sa).rem_euclid(tau);
+                let sweep = if ccw {
+                    (sb - sa).rem_euclid(tau)
+                } else {
+                    -((sa - sb).rem_euclid(tau))
+                };
+                edges.push(edge(Seg::Arc {
+                    center: c,
+                    radius,
+                    start: sa,
+                    sweep,
+                }));
+            } else {
+                edges.push(edge(Seg::Line { a, b }));
+            }
+        }
+        Loop { edges }
+    }
+
+    fn collect(f: impl FnOnce(&mut dyn FnMut(f32, f32, f32))) -> Vec<(u32, u32, u32)> {
+        let mut v = Vec::new();
+        f(&mut |l, r, y| v.push((l.to_bits(), r.to_bits(), y.to_bits())));
+        v
+    }
+
+    fn views(r: &mut Rng) -> (View, Rect) {
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(640.0, 400.0));
+        // Often partly off the region: the centre wanders around it.
+        let view = View {
+            pt_per_mm: 10f64.powf(r.range(-1.0, 2.5)),
+            center: Vec2::new(r.range(-60.0, 60.0), r.range(-60.0, 60.0)),
+        };
+        (view, rect)
+    }
+
+    #[test]
+    fn the_sweep_gives_the_scanline_spans_exactly() {
+        let mut r = Rng(7);
+        let mut seen = 0;
+        for case in 0..400 {
+            let n = 3 + (r.next() * 25.0) as usize;
+            let size = r.range(2.0, 80.0);
+            let centre = Vec2::new(r.range(-30.0, 30.0), r.range(-30.0, 30.0));
+            let outer = random_loop(&mut r, centre, size, n, 0.4);
+            let mut loops = vec![outer];
+            // Holes, clockwise ones as the regions have them, and an extra
+            // overlapping loop to meet the non-zero rule.
+            for _ in 0..(r.next() * 3.0) as usize {
+                let c = Vec2::new(r.range(-20.0, 20.0), r.range(-20.0, 20.0));
+                let hn = 3 + (r.next() * 8.0) as usize;
+                let mut h = random_loop(&mut r, c, size * 0.3, hn, 0.3);
+                if r.next() < 0.7 {
+                    h.edges.reverse();
+                    for e in &mut h.edges {
+                        e.seg = match e.seg {
+                            Seg::Line { a, b } => Seg::Line { a: b, b: a },
+                            Seg::Arc {
+                                center,
+                                radius,
+                                start,
+                                sweep,
+                            } => Seg::Arc {
+                                center,
+                                radius,
+                                start: start + sweep,
+                                sweep: -sweep,
+                            },
+                        };
+                    }
+                }
+                loops.push(h);
+            }
+            for _ in 0..4 {
+                let (view, rect) = views(&mut r);
+                let want = collect(|o| spans_every_edge(&view, rect, &loops, o));
+                let got = collect(|o| spans(&view, rect, &loops, o));
+                assert_eq!(got, want, "case {case}, zoom {}", view.pt_per_mm);
+                seen += want.len();
+            }
+        }
+        assert!(seen > 10_000, "only {seen} spans compared");
+    }
+
+    /// The work follows rows and crossings: a many-edged round region shows
+    /// a few edges a row, not all of them (#795).
+    #[test]
+    fn a_row_meets_only_the_edges_that_reach_it() {
+        let edges = 600;
+        let loops = vec![Loop {
+            edges: (0..edges)
+                .map(|i| {
+                    let t = |k: usize| {
+                        let a = std::f64::consts::TAU * k as f64 / edges as f64;
+                        Vec2::new(50.0 * a.cos(), 50.0 * a.sin())
+                    };
+                    edge(Seg::Line {
+                        a: t(i),
+                        b: t(i + 1),
+                    })
+                })
+                .collect(),
+        }];
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 800.0));
+        let mut view = View {
+            pt_per_mm: 8.0,
+            center: Vec2::ZERO,
+        };
+        let (mut rows, mut visits) = (0usize, 0usize);
+        spans_counting(&view, rect, &loops, &mut |_, _, _| rows += 1, &mut visits);
+        assert!(rows > 700, "{rows} rows");
+        // The plain scanline would be rows x 600 = 420 000.
+        assert!(visits < rows * 8, "{visits} edge tests for {rows} rows");
+        // A region wholly off to the side costs nothing at all.
+        view.center = Vec2::new(500.0, 0.0);
+        let mut visits = 0;
+        spans_counting(&view, rect, &loops, &mut |_, _, _| {}, &mut visits);
+        assert_eq!(visits, 0);
+    }
+
+    /// Stripes and gradients take their rows from the same spans.
+    #[test]
+    fn stripes_and_gradient_pieces_come_from_the_same_spans() {
+        let mut r = Rng(11);
+        let loops = vec![random_loop(&mut r, Vec2::ZERO, 30.0, 9, 0.5)];
+        let (view, rect) = (
+            View {
+                pt_per_mm: 6.0,
+                center: Vec2::ZERO,
+            },
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 500.0)),
+        );
+        let want = collect(|o| spans_every_edge(&view, rect, &loops, o));
+        let got = collect(|o| spans(&view, rect, &loops, o));
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
     }
 }
