@@ -323,6 +323,12 @@ fn group(
                 },
             )
             .inner;
+        // "Create group", not "CREATE" plus the spaces that make room for the
+        // painted triangle (#642).
+        crate::theme::named(
+            m.response.clone(),
+            &format!("{} group", title_case(g.title())),
+        );
         let r = m.response.rect;
         let c = muted;
         let (x, y) = (r.right() - 10.0, r.center().y);
@@ -892,7 +898,10 @@ mod tests {
                     .nodes
                     .iter()
                     .filter(|(_, n)| n.role() == Role::Button)
-                    .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(g.title())))
+                    .find(|(_, n)| {
+                        n.label()
+                            .is_some_and(|l| l == format!("{} group", title_case(g.title())))
+                    })
                     .unwrap_or_else(|| panic!("{} label", g.title()));
                 let b = node.bounds().expect("bounds");
                 heights.push((g.title(), b.height()));
