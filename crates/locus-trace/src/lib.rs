@@ -19,6 +19,7 @@ mod bitmap;
 mod centreline;
 mod curve;
 mod decompose;
+mod doubles;
 
 pub use bitmap::{Bitmap, otsu};
 pub use curve::CurveParams;
@@ -145,6 +146,9 @@ pub struct Params {
     pub curve: CurveParams,
     /// Centreline simplification, pixels.
     pub tolerance: f64,
+    /// A source pixel's width and height in the drawing, mm: lines are
+    /// compared at the size they will have there (#810).
+    pub pixel_mm: Vec2,
 }
 
 impl Default for Params {
@@ -154,6 +158,7 @@ impl Default for Params {
             speckle: 4,
             curve: CurveParams::default(),
             tolerance: 0.5,
+            pixel_mm: Vec2::new(1.0, 1.0),
         }
     }
 }
@@ -199,6 +204,10 @@ pub struct Traced {
     pub groups: Vec<Group>,
     /// Source pixels per traced pixel (1 unless the image was downsampled).
     pub factor: usize,
+    /// Paths still drawing a line twice after every attempt (#810): only a
+    /// pixel too small for the export tolerance can leave one. They are
+    /// kept.
+    pub doubled: usize,
 }
 
 impl Traced {
@@ -231,19 +240,26 @@ pub fn trace(
     let speckle = u64::from(params.speckle);
     let (w, h) = (px.width, px.height);
     let mut groups = Vec::new();
-    let outlines =
+    let mut doubled = 0;
+    let mut outlines =
         |b: &bitmap::Bitmap, budget: &mut Budget| -> Result<Vec<TracedPath>, TraceError> {
-            let mut paths = Vec::new();
-            for p in decompose(b, speckle, budget)? {
-                let segments = curve::outline(&p, &params.curve, factor, budget)?;
-                if !segments.is_empty() {
-                    paths.push(TracedPath {
-                        segments,
-                        closed: true,
-                    });
-                }
+            let lattice = decompose(b, speckle, budget)?;
+            let mut first = Vec::with_capacity(lattice.len());
+            for p in &lattice {
+                first.push(curve::outline(p, &params.curve, factor, 0, budget)?);
             }
-            Ok(paths)
+            let (paths, left) = doubles::settle(first, params.pixel_mm, budget, |i, n, budget| {
+                curve::outline(&lattice[i], &params.curve, factor, n, budget)
+            })?;
+            doubled += left;
+            Ok(paths
+                .into_iter()
+                .filter(|segments| !segments.is_empty())
+                .map(|segments| TracedPath {
+                    segments,
+                    closed: true,
+                })
+                .collect())
         };
     match params.mode {
         Mode::Threshold { level } => {
@@ -286,18 +302,27 @@ pub fn trace(
             let lum = px.luminance();
             let level = level.unwrap_or_else(|| otsu(&lum));
             let b = bitmap::threshold(w, h, &lum, level);
-            let lines = centreline::centrelines(
-                &b,
-                params.tolerance,
-                params.speckle as usize,
-                factor,
-                budget,
-            )?;
+            let skeleton = centreline::centrelines(&b, params.speckle as usize, budget)?;
+            let make = |i: usize, n: u32| {
+                let (line, closed) = &skeleton[i];
+                centreline::lines(line, *closed, params.tolerance, factor, n)
+            };
+            let first = (0..skeleton.len()).map(|i| make(i, 0)).collect();
+            let (lines, left) = doubles::settle(first, params.pixel_mm, budget, |i, n, budget| {
+                budget.spend(skeleton[i].0.len())?;
+                Ok(make(i, n))
+            })?;
+            doubled += left;
             groups.push(Group {
                 colour: [0, 0, 0],
                 paths: lines
                     .into_iter()
-                    .map(|(segments, closed)| TracedPath { segments, closed })
+                    .zip(&skeleton)
+                    .filter(|(segments, _)| !segments.is_empty())
+                    .map(|(segments, (_, closed))| TracedPath {
+                        segments,
+                        closed: *closed,
+                    })
                     .collect(),
             });
         }
@@ -305,6 +330,7 @@ pub fn trace(
     let traced = Traced {
         groups,
         factor: px.factor,
+        doubled,
     };
     let count = traced.segments();
     if count > limits.max_segments {
@@ -319,3 +345,6 @@ pub fn trace(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests_overlap;

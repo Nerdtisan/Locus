@@ -10,6 +10,7 @@
 //! cones keep their orientation; results go back to the image's y-down.
 
 use crate::decompose::LatticePath;
+use crate::doubles::PIXELS;
 use crate::{Budget, Seg, TraceError};
 use locus_geom::Vec2;
 
@@ -286,12 +287,34 @@ fn alpha(p0: Vec2, p1: Vec2, p2: Vec2) -> f64 {
     a / 0.75
 }
 
+/// The lattice path itself as lines, its corners only: the last resort for a
+/// shape whose fitted lines double up (#810). Each edge of the pixel grid is
+/// walked once, so no two of these lie on each other.
+fn pixel_outline(path: &LatticePath, factor: f64) -> Vec<Seg> {
+    let pts = &path.points;
+    let n = pts.len();
+    let step = |i: usize| {
+        let (a, b) = (pts[i % n], pts[(i + 1) % n]);
+        (b.0 - a.0, b.1 - a.1)
+    };
+    let corners: Vec<Vec2> = (0..n)
+        .filter(|&i| step(i + n - 1) != step(i))
+        .map(|i| Vec2::new(pts[i].0 as f64 * factor, pts[i].1 as f64 * factor))
+        .collect();
+    (0..corners.len())
+        .map(|i| Seg::Line(corners[i], corners[(i + 1) % corners.len()]))
+        .collect()
+}
+
 /// One traced outline: lines and cubics in image pixels, y down, scaled by
-/// `factor`, merging collinear runs.
+/// `factor`, merging collinear runs. `attempt` 0 is the trace; each later one
+/// halves how far a polygon edge may run, and [`PIXELS`] is the pixel
+/// outline ([`crate::doubles`]).
 pub fn outline(
     path: &LatticePath,
     params: &CurveParams,
     factor: f64,
+    attempt: u32,
     budget: &mut Budget,
 ) -> Result<Vec<Seg>, TraceError> {
     // y up for the paper's orientation.
@@ -300,7 +323,14 @@ pub fn outline(
     if n < 4 {
         return Ok(Vec::new());
     }
-    let lon = straight_runs(&pts, budget)?;
+    if attempt >= PIXELS {
+        budget.spend(n)?;
+        return Ok(pixel_outline(path, factor));
+    }
+    let mut lon = straight_runs(&pts, budget)?;
+    for run in &mut lon {
+        *run = run.div_ceil(1 << attempt).max(1);
+    }
     let sums = Sums::new(&pts);
     let verts = best_polygon(&pts, &lon, &sums, budget)?;
     if verts.len() < 2 {
@@ -515,7 +545,7 @@ mod tests {
         decompose(b, 0, &mut budget)
             .unwrap()
             .iter()
-            .map(|p| outline(p, &CurveParams::default(), 1.0, &mut budget).unwrap())
+            .map(|p| outline(p, &CurveParams::default(), 1.0, 0, &mut budget).unwrap())
             .collect()
     }
 
@@ -528,7 +558,7 @@ mod tests {
         decompose(b, 0, &mut budget)
             .unwrap()
             .iter()
-            .map(|p| outline(p, &params, 1.0, &mut budget).unwrap())
+            .map(|p| outline(p, &params, 1.0, 0, &mut budget).unwrap())
             .collect()
     }
 

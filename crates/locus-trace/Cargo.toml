@@ -14,3 +14,7 @@ workspace = true
 [dependencies]
 locus-geom.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The export check itself counts the overlaps a trace must not make (#810).
+locus-export.workspace = true
