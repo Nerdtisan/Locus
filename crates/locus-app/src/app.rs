@@ -2804,6 +2804,34 @@ mod clicks {
         assert!(said.ends_with("selected"), "{said}");
     }
 
+    /// A Ctrl or Shift click on a row adds to the selection even when the
+    /// key goes down and up inside the one frame that holds the click, as
+    /// a fast synthetic click does: the frame's own modifiers are clear by
+    /// its end, the pointer events still carry them.
+    #[test]
+    fn a_quick_ctrl_or_shift_click_on_a_row_adds_to_the_selection() {
+        for held in [Modifiers::COMMAND, Modifiers::SHIFT] {
+            let mut rig = rig_with_a_line_and_a_circle();
+            let line = rig.find_like("Line ")[0].1.center();
+            rig.click(line);
+            assert_eq!(rig.app.state.selection.items.len(), 1);
+            let at = rig.find_like("Circle ")[0].1.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: held,
+            };
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(vec![button(true), button(false)]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let said = crate::views::objects::selection_text(&rig.app.state);
+            assert!(said.starts_with("2 selected"), "{held:?}: {said}");
+        }
+    }
+
     /// A selection made on the canvas scrolls the list to its row, once;
     /// a click on a row does not scroll, and the next frames leave it be.
     #[test]

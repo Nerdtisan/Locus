@@ -217,7 +217,8 @@ impl ObjectsView {
                         });
                         let r = crate::theme::named(r, &full);
                         if r.clicked() {
-                            let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                            let m = crate::theme::modifiers_at_click(ui);
+                            let add = m.command || m.shift;
                             clicked = Some((id, add));
                         }
                     }
