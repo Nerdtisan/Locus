@@ -2618,8 +2618,7 @@ mod tests {
     fn a_background_format_can_go_away() {
         let settings = Settings::default();
         let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let mut canvas = open_line_on_a_cut_layer();
+        let canvas = open_line_on_a_cut_layer();
         let mut files = FileIo::new(&ctx, None);
         let taken = DeferredFormat {
             id: "svg".to_owned(),
@@ -2630,13 +2629,10 @@ mod tests {
 
         files.set_deferred_formats(vec![hpgl()]);
         files.export_as("hpgl", &canvas, &settings);
+        assert!(files.export.is_some());
         files.set_deferred_formats(Vec::new());
-        let mut nodes = Vec::new();
-        for _ in 0..3 {
-            nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
-        }
-        let export = named(&nodes, "Export…").expect("the button");
-        assert!(export.1.is_disabled());
+        assert!(files.export.is_none(), "the window closes");
+        assert!(files.error.is_some(), "and says why");
         assert!(files.take_job().is_none());
     }
 

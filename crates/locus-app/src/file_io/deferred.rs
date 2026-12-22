@@ -85,6 +85,18 @@ impl super::FileIo {
             }
         }
         self.exporters = registry;
+        // A window open on a format that went has nothing left to write.
+        if self
+            .export
+            .as_ref()
+            .is_some_and(|p| self.deferred.ids.contains(&p.format) && !ids.contains(&p.format))
+        {
+            self.export = None;
+            self.error = Some(
+                "The export plugin for this format was removed, so the Export window was closed."
+                    .to_owned(),
+            );
+        }
         self.deferred.ids = ids;
         skipped
     }
