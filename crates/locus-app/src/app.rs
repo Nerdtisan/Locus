@@ -1200,6 +1200,10 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        // The dock's `Ui` for a pane doesn't take on the window's (#844).
+        if crate::dialog::question_is_new(ui.ctx()) {
+            ui.disable();
+        }
         self.pane_stop(ui, *tab);
         match tab {
             Tab::Canvas => {
@@ -1330,7 +1334,7 @@ impl eframe::App for App {
         self.registry.sync_plugins(self.plugins.plugin_actions());
         // A short dialog is modal: the app behind it takes no keys (#642).
         crate::dialog::hold_keys(ui.ctx());
-        if !crate::dialog::modal_open(ui.ctx()) {
+        if !crate::dialog::modal_open(ui.ctx()) && self.state.view.profile_offer.is_none() {
             self.shortcuts(ui.ctx());
         }
         self.files
@@ -1346,6 +1350,8 @@ impl eframe::App for App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.update(ui.ctx(), &mut self.state);
+        // A question that opens on this pass: nothing behind it acts (#844).
+        crate::dialog::block_a_new_question(ui, self.state.view.profile_offer.is_some());
         let tk = crate::theme::tokens(ui);
         egui::Panel::top("menu")
             .frame(crate::theme::bar(ui, tk.panel_2))
@@ -2443,6 +2449,241 @@ mod clicks {
                     })
                     .collect()
             })
+        }
+    }
+
+    /// #844: a click that was waiting while Locus was busy reaches nothing
+    /// once a question is asked, however soon after.
+    #[test]
+    fn a_click_that_arrives_as_a_question_opens_selects_nothing() {
+        // `asked`: no question; asked as the click arrives; a frame before.
+        for asked in [None, Some(0), Some(1)] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            for _ in 0..3 {
+                rig.frame(vec![Event::PointerMoved(p)]);
+            }
+            if let Some(before) = asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+                for _ in 0..before {
+                    rig.frame(Vec::new());
+                }
+            }
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![button(true), button(false)]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let selected = rig.app.state.selected().len();
+            assert_eq!(selected, usize::from(asked.is_none()), "{asked:?}");
+        }
+    }
+
+    /// #844: nor does a key that was waiting.
+    #[test]
+    fn a_key_that_arrives_as_a_question_opens_deletes_nothing() {
+        for asked in [false, true] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            rig.click(p);
+            assert_eq!(rig.app.state.selected().len(), 1);
+            if asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+            }
+            rig.frame(vec![Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let left = rig.app.state.document().entities().len();
+            assert_eq!(left, usize::from(asked), "asked: {asked}");
+        }
+    }
+
+    /// #844: a question opened while the user was in a window of its own
+    /// brings that window back however it is answered, and takes nothing
+    /// from another program.
+    #[test]
+    fn a_window_covered_by_a_question_comes_back() {
+        use std::{cell::Cell, rc::Rc};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Update,
+            Keep,
+            Escape,
+            /// Answered after the user left for another program.
+            Away,
+            /// The window was closed while the question was open.
+            Closed,
+            /// The user was in the main window, not the Export one.
+            FromMain,
+        }
+        for then in [
+            Then::Update,
+            Then::Keep,
+            Then::Escape,
+            Then::Away,
+            Then::Closed,
+            Then::FromMain,
+        ] {
+            let mut rig = Rig::new();
+            rig.ctx.set_embed_viewports(false);
+            // The Export window, when it is drawn: its id, and has it focus?
+            let export: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
+            let in_export = Rc::new(Cell::new(false));
+            let (seen, has_focus) = (export.clone(), in_export.clone());
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let title = window.builder.title.clone().unwrap_or_default();
+                let is_export = title.starts_with("Export ");
+                if is_export {
+                    seen.set(Some(id));
+                }
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    focused: is_export && has_focus.get(),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+            });
+            rig.app.state.view.shell.push(crate::app::Shell::Export);
+            for _ in 0..4 {
+                rig.frame(vec![]);
+            }
+            let id = export.get().unwrap();
+            // The user works in it, then a machine is picked there.
+            rig.focused = then == Then::FromMain;
+            in_export.set(then != Then::FromMain);
+            for _ in 0..2 {
+                rig.frame(vec![]);
+            }
+            let settings = &mut rig.app.settings;
+            assert!(
+                rig.app
+                    .state
+                    .choose_profile(Some("lightburn".into()), settings)
+            );
+            rig.frame(vec![]);
+            assert!(rig.app.state.view.profile_offer.is_some());
+            // The question brings the main window to the front.
+            rig.focused = true;
+            in_export.set(false);
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+
+            let mut asked = 0;
+            let mut count = |out: egui::FullOutput| {
+                if let Some(w) = out.viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
+            };
+            let button = |rig: &Rig, label: &str| {
+                rig.find_like(label)
+                    .first()
+                    .unwrap_or_else(|| panic!("no {label} button"))
+                    .1
+                    .center()
+            };
+            let press = |p, pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            match then {
+                Then::Update | Then::Keep | Then::FromMain => {
+                    let label = if then == Then::Update {
+                        "Update 1"
+                    } else {
+                        "Keep as they are"
+                    };
+                    let p = button(&rig, label);
+                    count(rig.frame(vec![Event::PointerMoved(p)]));
+                    count(rig.frame(vec![press(p, true)]));
+                    count(rig.frame(vec![press(p, false)]));
+                }
+                Then::Escape => count(rig.frame(vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }])),
+                Then::Away => {
+                    rig.focused = false;
+                    count(rig.frame(vec![]));
+                    rig.app.state.view.profile_offer = None;
+                }
+                Then::Closed => {
+                    rig.app.files.close_export();
+                    rig.app.state.view.profile_offer = None;
+                }
+            }
+            for _ in 0..4 {
+                count(rig.frame(vec![]));
+            }
+            assert!(
+                rig.app.state.view.profile_offer.is_none(),
+                "{then:?}: answered"
+            );
+            let back = matches!(then, Then::Update | Then::Keep | Then::Escape);
+            assert_eq!(asked, usize::from(back), "{then:?}");
         }
     }
 

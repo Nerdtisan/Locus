@@ -527,6 +527,7 @@ const MODAL_WIDTH: f32 = 420.0;
 const MODAL_OPENING: &str = "locus-modal-opening";
 const IN_MODAL: &str = "locus-in-modal";
 const MODALS: &str = "locus-modals-drawn";
+const WAITING: &str = "locus-question-waiting";
 const MODAL_LAST: &str = "locus-modals-last-frame";
 const MODAL_KEYS: &str = "locus-modal-held-keys";
 const BEFORE: &str = "locus-focus-before-modal";
@@ -554,6 +555,19 @@ fn modal_opening(ctx: &Context, id: Id) -> bool {
 fn modal_opened(ctx: &Context, front: bool) {
     let before = ctx.memory(|m| m.focused());
     ctx.data_mut(|d| d.insert_temp(Id::unique(BEFORE), before));
+    // The window in use: opening this brings the main one over it.
+    if !modal_open(ctx) {
+        let in_use = ctx.data_mut(|d| {
+            d.get_temp::<ViewportId>(Id::unique(FOCUS))
+                .or_else(|| d.get_temp::<ViewportId>(Id::unique(IN_USE)))
+        });
+        ctx.data_mut(|d| match in_use {
+            Some(id) => {
+                d.insert_temp(Id::unique(BACK_TO), id);
+            }
+            None => d.remove::<ViewportId>(Id::unique(BACK_TO)),
+        });
+    }
     let in_locus = ctx
         .data_mut(|d| d.get_temp::<bool>(Id::unique(APP_WAS_FOCUSED)))
         .unwrap_or(true);
@@ -587,7 +601,7 @@ pub(crate) fn block_behind_modal(ui: &mut Ui) {
     let focused = ctx.input(|i| i.focused);
     let had = ctx.data_mut(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     ctx.data_mut(|d| d.insert_temp(key, focused));
-    if modal_open(&ctx) {
+    if modal_open(&ctx) || question_drawn(&ctx) {
         if focused && !had {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
             ctx.data_mut(|d| d.insert_temp(Id::unique(REFOCUS), true));
@@ -604,6 +618,42 @@ pub(crate) fn modal_open(ctx: &Context) -> bool {
     ctx.data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
         .unwrap_or(0)
         > 0
+}
+
+/// A question has been drawn, or is about to be, on this pass.
+fn question_drawn(ctx: &Context) -> bool {
+    ctx.data_mut(|d| {
+        d.get_temp::<u32>(Id::unique(MODALS)).unwrap_or(0) > 0
+            || d.get_temp::<bool>(Id::unique(WAITING)) == Some(true)
+    })
+}
+
+/// Is this the pass a question first appears on? Its input was made before
+/// anyone saw the question, so nothing behind it may act on it (#844).
+pub(crate) fn question_is_new(ctx: &Context) -> bool {
+    !modal_open(ctx) && question_drawn(ctx)
+}
+
+/// Call in the main window once everything that can ask a question from
+/// outside it has run, and before anything it would cover is drawn (#844).
+///
+/// A click or key waiting while Locus was busy arrives on the pass the
+/// question first appears, and widgets drawn ahead of the modal would still
+/// act on it. On that pass the presses are dropped and the window is
+/// disabled; the dock gives each pane a `Ui` of its own, so each asks
+/// [`question_is_new`] too. `waiting` is a question this pass draws later.
+pub(crate) fn block_a_new_question(ui: &mut Ui, waiting: bool) {
+    let ctx = ui.ctx().clone();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(WAITING), waiting));
+    if !question_is_new(&ctx) {
+        return;
+    }
+    ui.disable();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| {
+            !is_key_event(e) && !matches!(e, egui::Event::PointerButton { pressed: true, .. })
+        });
+    });
 }
 
 fn is_key_event(e: &egui::Event) -> bool {
@@ -646,13 +696,24 @@ fn keep_keys(ctx: &Context) {
 }
 
 const FOCUS: &str = "locus-window-focused";
+/// The Locus window, other than the main one, that was last in use.
+const IN_USE: &str = "locus-window-in-use";
+/// The Locus windows drawn on this pass.
+const DRAWN: &str = "locus-windows-drawn";
+/// The window to bring back when the last question closes (#844).
+const BACK_TO: &str = "locus-window-behind-modal";
 
 /// Call inside each OS window that isn't the main one: notes that it has the
 /// focus, for [`app_focused`]. Its own input says so on the frame the focus
 /// arrives; what the main window knows of it is a frame behind.
 pub(crate) fn note_focus(ctx: &Context) {
+    let id = ctx.viewport_id();
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<ViewportId>>(Id::unique(DRAWN))
+            .push(id);
+    });
     if ctx.input(|i| i.focused) {
-        ctx.data_mut(|d| d.insert_temp(Id::unique(FOCUS), true));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(FOCUS), id));
     }
 }
 
@@ -673,6 +734,7 @@ fn note_dialog(ctx: &Context) {
 pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(APP_WAS_FOCUSED), was_focused));
     // A modal that has just closed gives the keyboard back to what had it.
+    ctx.data_mut(|d| d.remove::<bool>(Id::unique(WAITING)));
     let modals = ctx
         .data_mut(|d| d.remove_temp::<u32>(Id::unique(MODALS)))
         .unwrap_or(0);
@@ -680,6 +742,20 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
         .data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
         .unwrap_or(0);
     ctx.data_mut(|d| d.insert_temp(Id::unique(MODAL_LAST), modals));
+    let drawn = ctx
+        .data_mut(|d| d.remove_temp::<Vec<ViewportId>>(Id::unique(DRAWN)))
+        .unwrap_or_default();
+    // The last question closed: the window it covered comes back, if the
+    // user is still in Locus and it is still there. Never taken from
+    // another program (§16.4).
+    if before_modals > 0
+        && modals == 0
+        && let Some(back) = ctx.data_mut(|d| d.remove_temp::<ViewportId>(Id::unique(BACK_TO)))
+        && was_focused
+        && drawn.contains(&back)
+    {
+        ctx.send_viewport_cmd_to(back, ViewportCommand::Focus);
+    }
     if before_modals > 0
         && modals == 0
         && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
@@ -700,8 +776,17 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
 /// Does any of Locus's windows have the focus? Call once a frame, from the
 /// main window, after every window was shown.
 pub(crate) fn app_focused(ctx: &Context) -> bool {
-    let other = ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(FOCUS)));
-    other.unwrap_or(false) || ctx.input(|i| i.focused)
+    let other = ctx.data_mut(|d| d.remove_temp::<ViewportId>(Id::unique(FOCUS)));
+    let main = ctx.input(|i| i.focused);
+    // With the user in another program, what was in use stays as it was.
+    ctx.data_mut(|d| match other {
+        Some(id) => {
+            d.insert_temp(Id::unique(IN_USE), id);
+        }
+        None if main => d.remove::<ViewportId>(Id::unique(IN_USE)),
+        None => {}
+    });
+    other.is_some() || main
 }
 
 /// True on the frame an OS-window viewport opens (it wasn't shown on the

@@ -331,6 +331,12 @@ impl FileIo {
         self.begin_profile_export(canvas, settings);
     }
 
+    /// The Export window, closed as its own button would.
+    #[cfg(test)]
+    pub(crate) fn close_export(&mut self) {
+        self.export = None;
+    }
+
     /// What a save or export just did, once, to be said in the status bar.
     pub fn take_done(&mut self) -> Option<String> {
         self.done.take()
