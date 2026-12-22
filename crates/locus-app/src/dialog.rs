@@ -1240,7 +1240,7 @@ mod tests {
             input.viewports.entry(other).or_default();
             let out = ctx
                 .run_ui(input, |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| block_behind_modal(ui));
+                    egui::CentralPanel::default().show(ui, block_behind_modal);
                 })
                 .cleared();
             out.viewport_output
