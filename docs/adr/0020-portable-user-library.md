@@ -62,7 +62,7 @@ The owner wants all of it portable: export, import, back up, and a plain file th
 
 ### 2. What is in it, and what never is
 
-**In:** gradient presets, brushes, machine profiles, toolbar pins, and since #721 dash presets and extra-stroke presets (`dashes`, `strokes`; an extra-stroke preset keeps the millimetres it was saved with). Later, with their features: width presets, shortcuts, swatches (#561).
+**In:** gradient presets, brushes, machine profiles, toolbar pins, since #721 dash presets and extra-stroke presets (`dashes`, `strokes`; an extra-stroke preset keeps the millimetres it was saved with), and since M7 colour schemes (#623, kind `schemes`, no version change). Later, with their features: width presets, shortcuts, swatches (#561).
 
 **Machine profiles** hold only what a machine is (format, units, bed, colours, offsets), no port, path or token; a test lists their fields, so adding one means checking this again.
 

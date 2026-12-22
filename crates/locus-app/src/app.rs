@@ -50,6 +50,7 @@ struct Panes {
     machine: crate::views::machine_panel::MachinePanel,
     history: crate::views::history::HistoryView,
     brushes: crate::views::brushes::BrushesView,
+    colours: crate::views::colours::ColoursView,
 }
 
 /// A pane in its own OS window (#285, design §2.2). The builder keeps the
@@ -130,6 +131,12 @@ pub struct App {
 }
 
 impl App {
+    /// Whether plain keys are held back from the shortcuts right now (tests).
+    #[cfg(test)]
+    fn plain_keys_blocked(&self, ctx: &egui::Context) -> bool {
+        crate::actions::on_a_control(ctx, self.state.view.canvas_id)
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
@@ -510,6 +517,7 @@ impl App {
                 Shell::ExportPng => self.files.open_export_png(&self.state, &self.settings),
                 Shell::Profiles => self.files.open_profiles(),
                 Shell::ToggleBrushes => self.toggle_tab(Tab::Brushes),
+                Shell::ToggleColours => self.toggle_tab(Tab::Colours),
                 Shell::ImportBrushes => {
                     self.files
                         .begin_import_brushes(&mut self.state, &mut self.settings);
@@ -565,7 +573,13 @@ impl App {
         // the dock last had focused.
         let at = panes
             .iter()
-            .position(|(_, t)| ctx.memory(|m| m.has_focus(pane_stop_id(*t))))
+            .position(|(_, t)| {
+                ctx.memory(|m| {
+                    m.has_focus(pane_stop_id(*t))
+                        || (*t == Tab::Canvas
+                            && self.state.view.canvas_id.is_some_and(|c| m.has_focus(c)))
+                })
+            })
             .or_else(|| {
                 here.and_then(|(node, tab)| {
                     panes
@@ -1027,10 +1041,15 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.state.touch_modifiers_ui(ui);
                     let hint = self.state.hint();
-                    ui.add(
+                    let label = ui.add(
                         egui::Label::new(egui::RichText::new(hint.as_str()).strong()).truncate(),
-                    )
-                    .on_hover_text(hint);
+                    );
+                    // A polite live region: a screen reader says what changed
+                    // ("Point 3 of 8: ...") without moving the focus (#642).
+                    ui.ctx().accesskit_node_builder(label.id, |n| {
+                        n.set_live(egui::accesskit::Live::Polite);
+                    });
+                    label.on_hover_text(hint);
                 });
             });
         });
@@ -1096,16 +1115,33 @@ impl Viewer<'_> {
             egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
         });
         if self.state.view.focus_pane == Some(tab) {
-            r.request_focus();
             self.state.view.focus_pane = None;
+            if tab == Tab::Canvas {
+                // The drawing area takes the focus itself: only a focused
+                // canvas gets the arrow, nudge and zoom keys.
+                self.state.view.focus_canvas = true;
+            } else {
+                r.request_focus();
+            }
         }
-        if r.has_focus() {
-            ui.painter().rect_stroke(
-                area.shrink(1.0),
-                0.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
+        let canvas_has = tab == Tab::Canvas
+            && self
+                .state
+                .view
+                .canvas_id
+                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
+        if r.has_focus() || canvas_has {
+            // On a layer of its own: the canvas paints over its own pane.
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
+            ui.ctx()
+                .layer_painter(layer)
+                .with_clip_rect(area)
+                .rect_stroke(
+                    area.shrink(1.0),
+                    0.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
         }
     }
 }
@@ -1164,6 +1200,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Shortcuts => self.panes.shortcuts.ui(ui, self.registry),
             Tab::History => self.panes.history.ui(ui, self.state),
             Tab::Brushes => self.panes.brushes.ui(ui, self.state, self.settings),
+            Tab::Colours => self.panes.colours.ui(ui, self.state, self.settings),
             Tab::MachinePreview => {
                 let manage = self.panes.machine.ui(ui, self.state, self.settings);
                 if manage {
@@ -1215,6 +1252,7 @@ impl TabViewer for Viewer<'_> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::theme::set_units(ui.ctx(), self.settings.units);
+        crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ctx = ui.ctx().clone();
@@ -1876,6 +1914,11 @@ mod clicks {
         }
 
         fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.raw_frame(events).cleared()
+        }
+
+        /// A frame with its texture changes still in it.
+        fn raw_frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
             self.clock += 1.0 / 60.0;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -1885,9 +1928,7 @@ mod clicks {
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
-            self.ctx
-                .run_ui(input, |ui| eframe::App::ui(app, ui, frame))
-                .cleared()
+            self.ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
         }
 
         /// A press and a release at `p`, a frame apart, then a few frames.
@@ -2460,9 +2501,13 @@ mod clicks {
             }
         }
 
-        /// The focused widget's label, "" when nothing is focused.
+        /// The focused widget's label, "" when nothing is focused; the
+        /// drawing area, whose name is AccessKit-only, reads "Drawing".
         fn focused(&self) -> String {
             let id = self.ctx.memory(|m| m.focused());
+            if id.is_some() && id == self.app.state.view.canvas_id {
+                return "Drawing".to_owned();
+            }
             self.ctx.viewport(|v| {
                 id.and_then(|id| v.prev_pass.widgets.info(id))
                     .and_then(|i| i.label.clone())
@@ -2486,6 +2531,438 @@ mod clicks {
                 rig.frame(Vec::new());
             }
             rig
+        }
+    }
+
+    /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
+    /// panes, each named, and round again; plain F6 still fits the view.
+    #[test]
+    fn ctrl_f6_walks_the_panes() {
+        let mut rig = Rig::with_a_selected_line();
+        let count = rig.app.dock.iter_all_tabs().count();
+        assert!(count >= 3, "{count} panes");
+        let mut seen = Vec::new();
+        for _ in 0..count {
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+            let name = rig.focused();
+            assert!(name.ends_with(" pane") || name == "Drawing", "{name:?}");
+            seen.push(name);
+        }
+        let mut each = seen.clone();
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), count, "every pane once: {seen:?}");
+        rig.key(egui::Key::F6, Modifiers::CTRL);
+        assert_eq!(rig.focused(), seen[0], "and round again");
+        rig.key(egui::Key::F6, Modifiers::CTRL.plus(Modifiers::SHIFT));
+        assert_eq!(rig.focused(), seen[count - 1], "Shift goes back");
+        // The stop is first: Tab enters the pane.
+        if rig.focused().ends_with(" pane") {
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+            assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
+        }
+    }
+
+    /// The a12 run: with the canvas focused through Ctrl+F6 (not by the
+    /// test asking for it), the arrows reach it, and a click on
+    /// the canvas focuses it too.
+    #[test]
+    fn the_canvas_keys_work_after_ctrl_f6_and_after_a_click() {
+        let mut rig = Rig::with_a_selected_line();
+        // Nothing selected: the arrows pan (with a selection they nudge).
+        rig.app.state.selection.items.set_all([]);
+        rig.frame(Vec::new());
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        let home = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.center != home.center,
+            "the view pans"
+        );
+        // Another pane, then a click on the canvas.
+        rig.key(egui::Key::F6, Modifiers::CTRL);
+        assert_ne!(rig.focused(), "Drawing");
+        rig.click(pos2(700.0, 400.0));
+        assert_eq!(rig.focused(), "Drawing", "a click focuses it");
+    }
+
+    /// The line `with_a_selected_line` draws, as a screen point.
+    fn line_point(rig: &Rig) -> Pos2 {
+        let (cam, rect) = (rig.app.state.view.camera, rig.app.state.view.rect);
+        cam.to_screen(Vec2::new(50.0, 0.0), rect)
+    }
+
+    fn lines(rig: &Rig) -> usize {
+        rig.app
+            .state
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| e.geom.kind() == locus_doc::EntityKind::Line)
+            .count()
+    }
+
+    /// Delete / Backspace after a click on the canvas, as the owner did in
+    /// the a15 run: the canvas has the focus (since 780) and that must not
+    /// count as being on a control, or every plain key goes dead (#642).
+    #[test]
+    fn delete_works_after_a_click_on_the_canvas() {
+        for key in [egui::Key::Delete, egui::Key::Backspace] {
+            let mut rig = Rig::with_a_selected_line();
+            rig.app.state.selection.items.set_all([]);
+            rig.frame(Vec::new());
+            let at = line_point(&rig);
+            rig.click(at);
+            assert_eq!(rig.focused(), "Drawing", "a click focuses the canvas");
+            assert_eq!(rig.app.state.selected().len(), 1, "the line is picked");
+            rig.key(key, Modifiers::NONE);
+            assert_eq!(lines(&rig), 0, "{key:?} deleted it");
+            rig.app.state.undo();
+            assert_eq!(lines(&rig), 1, "one undo brings it back");
+        }
+    }
+
+    /// The same after Ctrl+F6 (no click), and after drawing a shape.
+    #[test]
+    fn delete_works_after_ctrl_f6_and_after_drawing() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        assert_eq!(lines(&rig), 0, "after Ctrl+F6");
+
+        // Draw a line with real clicks, then Delete and a tool key.
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::Line);
+        rig.frame(Vec::new());
+        let (cam, rect) = (rig.app.state.view.camera, rig.app.state.view.rect);
+        let (a, b) = (
+            cam.to_screen(Vec2::new(10.0, 10.0), rect),
+            cam.to_screen(Vec2::new(90.0, 10.0), rect),
+        );
+        rig.click(a);
+        rig.click(b);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert_eq!(lines(&rig), 1, "drawn");
+        rig.key(egui::Key::R, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.tool(),
+            Tool::RectCorner,
+            "R picks the next tool"
+        );
+    }
+
+    /// Every plain-key action stays reachable with the canvas focused after
+    /// a click; buttons, tabs and text boxes still keep their plain keys.
+    #[test]
+    fn every_plain_key_works_with_the_canvas_focused() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.click(pos2(700.0, 300.0));
+        assert_eq!(rig.focused(), "Drawing");
+        assert!(
+            !rig.app.plain_keys_blocked(&rig.ctx),
+            "canvas focus blocks keys"
+        );
+        // Tool keys really switch tools.
+        let tools: Vec<(String, egui::Key, Tool)> = rig
+            .app
+            .registry
+            .actions()
+            .iter()
+            .filter_map(|a| match (&a.op, a.keys.first()) {
+                (crate::actions::Op::Draw(t), Some(k))
+                    if k.modifiers == Modifiers::NONE && *t != Tool::Select =>
+                {
+                    Some((a.id.as_str().to_owned(), k.logical_key, *t))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(tools.len() >= 4, "{} tool keys", tools.len());
+        for (id, key, tool) in tools {
+            rig.app.state.set_tool(Tool::Select);
+            rig.click(pos2(700.0, 300.0));
+            rig.app.state.set_tool(Tool::Select);
+            rig.key(key, Modifiers::NONE);
+            assert_eq!(rig.app.state.tool(), tool, "{id} ({key:?}) after a click");
+        }
+    }
+
+    /// With a point picked by Ctrl+], Delete reaches the object from the
+    /// canvas, but in the Inspector's Y box Delete and Backspace edit the
+    /// text and delete no geometry.
+    #[test]
+    fn delete_in_a_text_box_edits_text_and_a_picked_point_deletes() {
+        let count = |rig: &Rig| rig.app.state.document().entities().iter().count();
+        let focus_canvas = |rig: &mut Rig| {
+            for _ in 0..8 {
+                if rig.focused() == "Drawing" {
+                    break;
+                }
+                rig.key(egui::Key::F6, Modifiers::CTRL);
+            }
+            assert_eq!(rig.focused(), "Drawing");
+        };
+        // The Y box has the focus.
+        let mut rig = Rig::with_a_selected_line();
+        focus_canvas(&mut rig);
+        let Some(line) = rig.app.state.selection.items.iter().find(|id| {
+            rig.app.state.document().entity(*id).map(|e| e.geom.kind())
+                == Some(locus_doc::EntityKind::Line)
+        }) else {
+            panic!("no line")
+        };
+        rig.app.state.selection.items.set_all([line]);
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        assert!(rig.app.state.hint().starts_with("Point 1 of 2"));
+        let before = count(&rig);
+        let found = rig.find_like("Y");
+        let Some((_, label)) = found.iter().find(|(l, _)| l == "Y") else {
+            panic!("no Y row")
+        };
+        let canvas = rig.ctx.memory(|m| m.focused());
+        let mut hit = false;
+        for dx in (10..300).step_by(10) {
+            rig.click(pos2(label.right() + dx as f32, label.center().y));
+            let now = rig.ctx.memory(|m| m.focused());
+            if now.is_some() && now != canvas && rig.focused().is_empty() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "no box on the Y row");
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        rig.key(egui::Key::Backspace, Modifiers::NONE);
+        assert_eq!(count(&rig), before, "a text box deleted geometry");
+        // From the canvas with a point picked, Delete deletes.
+        let mut rig = Rig::with_a_selected_line();
+        focus_canvas(&mut rig);
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let before = count(&rig);
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        assert!(count(&rig) < before, "Delete with a point picked");
+    }
+
+    /// #623: every colour swatch in the window opens its picker, the
+    /// Inspector's as well as the Browser's.
+    #[test]
+    fn every_colour_swatch_opens_its_picker() {
+        for selected in [false, true] {
+            let mut rig = Rig::with_a_selected_line();
+            // With a scheme, and the Colours pane showing its swatches too.
+            let colour = locus_export::library::LibColour {
+                name: String::new(),
+                rgb: [183, 65, 14],
+            };
+            rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+                uid: 1,
+                name: "Autumn".to_owned(),
+                colours: vec![colour.clone(), colour],
+            }];
+            rig.app.toggle_tab(crate::layout::Tab::Palette);
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            if !selected {
+                rig.app.state.selection.items.clear();
+            }
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let mut wells = rig.find(egui::Role::ColorWell, "Color");
+            // Not the ones scrolled out of their pane.
+            wells.retain(|r| r.width() > 8.0 && r.height() > 8.0);
+            assert!(wells.len() >= 2, "{wells:?}");
+            for r in wells {
+                rig.click(r.center());
+                assert!(
+                    egui::Popup::is_any_open(&rig.ctx),
+                    "the swatch at {r:?} opened nothing, selected {selected}"
+                );
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                egui::Popup::close_all(&rig.ctx);
+                rig.frame(Vec::new());
+            }
+        }
+    }
+
+    /// Draws one window's frame as eframe's renderer does: take the new
+    /// textures, draw, then drop the freed ones. Returns how many shapes
+    /// asked for a texture the renderer doesn't have.
+    fn render(
+        mut out: egui::FullOutput,
+        textures: &std::cell::RefCell<std::collections::HashSet<egui::TextureId>>,
+    ) -> usize {
+        fn used(shape: &egui::Shape, into: &mut Vec<egui::TextureId>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| used(s, into)),
+                egui::Shape::Rect(r) => into.push(r.fill_texture_id()),
+                egui::Shape::Mesh(m) => into.push(m.texture_id),
+                _ => {}
+            }
+        }
+        let mut live = textures.borrow_mut();
+        live.extend(out.textures_delta.set.keys().copied());
+        let mut ids = Vec::new();
+        for s in &out.shapes {
+            used(&s.shape, &mut ids);
+        }
+        let missing = ids
+            .iter()
+            .filter(|id| **id != egui::TextureId::default() && !live.contains(id))
+            .count();
+        for id in &out.textures_delta.free {
+            live.remove(id);
+        }
+        out.textures_delta.clear();
+        missing
+    }
+
+    /// #623: the picker has all its controls on screen, however many panes
+    /// are in windows of their own. egui's picker draws its gradients from a
+    /// cache that each window's frame empties.
+    #[test]
+    fn a_colour_picker_draws_in_full_beside_pane_windows() {
+        use crate::layout::Tab;
+        use std::{cell::RefCell, rc::Rc};
+        for windows in [vec![], vec![Tab::History], vec![Tab::History, Tab::Colours]] {
+            let mut rig = Rig::with_a_selected_line();
+            rig.ctx.set_embed_viewports(false);
+            let textures: Rc<RefCell<std::collections::HashSet<egui::TextureId>>> = Rc::default();
+            let shared = textures.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 320.0))),
+                    focused: false,
+                    ..Default::default()
+                };
+                render(ctx.run_ui(input, |ui| show(ui)), &shared);
+            });
+            for tab in &windows {
+                rig.app.undock(*tab, Pos2::ZERO, vec2(300.0, 300.0));
+            }
+            for _ in 0..6 {
+                let out = rig.raw_frame(Vec::new());
+                render(out, &textures);
+            }
+            let mut wells = rig.find(egui::Role::ColorWell, "Color");
+            wells.retain(|r| r.width() > 8.0 && r.height() > 8.0);
+            assert!(wells.len() >= 2, "{wells:?}");
+            // Each of them: the Inspector's Stroke and the Browser's.
+            for well in wells {
+                let p = well.center();
+                let button = |pressed| Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut events = vec![
+                    vec![Event::PointerMoved(p)],
+                    vec![button(true)],
+                    vec![button(false)],
+                ];
+                events.resize(10, vec![]);
+                let mut missing = Vec::new();
+                for e in events {
+                    let out = rig.raw_frame(e);
+                    missing.push(render(out, &textures));
+                }
+                assert!(
+                    egui::Popup::is_any_open(&rig.ctx),
+                    "opened with {windows:?}"
+                );
+                assert!(
+                    missing.iter().all(|n| *n == 0),
+                    "shapes without their texture, per frame, with {windows:?}: {missing:?}"
+                );
+                for label in ["Saturation and brightness", "Hue"] {
+                    let found = rig.find(egui::Role::Slider, label);
+                    assert_eq!(found.len(), 1, "{label}, from {well:?}");
+                }
+                egui::Popup::close_all(&rig.ctx);
+                for _ in 0..3 {
+                    let out = rig.raw_frame(Vec::new());
+                    render(out, &textures);
+                }
+            }
+        }
+    }
+
+    /// #623: Shift+click on a scheme colour outlines a rectangle that was
+    /// selected by clicking inside it, which selects its region and none of
+    /// its curves.
+    #[test]
+    fn shift_click_on_a_scheme_colour_outlines_the_selected_region() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.rebuild();
+        let region = rig.app.state.regions()[0].clone();
+        rig.app.state.selection.items.clear();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(region.key.clone());
+        rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+            uid: 1,
+            name: "Autumn".to_owned(),
+            colours: vec![locus_export::library::LibColour {
+                name: String::new(),
+                rgb: [183, 65, 14],
+            }],
+        }];
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let tiles = rig.find(egui::Role::Button, "#b7410e");
+        let Some(tile) = tiles.first() else {
+            panic!("the scheme's colour isn't in the pane");
+        };
+        let at = tile.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::SHIFT,
+        };
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(at),
+        ]);
+        rig.frame(vec![button(true)]);
+        rig.frame(vec![button(false)]);
+        rig.frame(Vec::new());
+        for e in &region.outer.edges {
+            let id = locus_doc::EntityId::new(e.source);
+            let stroke = rig.app.state.document().entity(id).map(|e| e.style.stroke);
+            assert_eq!(stroke, Some(locus_doc::Stroke::Colour([183, 65, 14])));
         }
     }
 
@@ -2516,7 +2993,11 @@ mod clicks {
             rig.frame(vec![tab(false)]);
             rig.frame(vec![Event::PointerMoved(over)]);
         }
-        assert_eq!(rig.focused(), "", "Tab moved the focus onto a widget");
+        assert_eq!(
+            rig.focused().replace("Drawing", ""),
+            "",
+            "Tab moved the focus onto a widget"
+        );
         rig.key(egui::Key::Enter, Modifiers::NONE);
         assert!(!egui::Popup::is_any_open(&rig.ctx), "Enter opened a menu");
     }
@@ -2611,33 +3092,6 @@ mod clicks {
         let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
         rig.app.dock.leaf_mut(insp.node_path()).unwrap().collapsed = true;
         assert!(!rig.app.tab_on_show(Tab::Inspector), "collapsed pane");
-    }
-
-    /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
-    /// panes, each named, and round again; plain F6 still fits the view.
-    #[test]
-    fn ctrl_f6_walks_the_panes() {
-        let mut rig = Rig::with_a_selected_line();
-        let count = rig.app.dock.iter_all_tabs().count();
-        assert!(count >= 3, "{count} panes");
-        let mut seen = Vec::new();
-        for _ in 0..count {
-            rig.key(egui::Key::F6, Modifiers::CTRL);
-            let name = rig.focused();
-            assert!(name.ends_with(" pane"), "{name:?}");
-            seen.push(name);
-        }
-        let mut each = seen.clone();
-        each.sort();
-        each.dedup();
-        assert_eq!(each.len(), count, "every pane once: {seen:?}");
-        rig.key(egui::Key::F6, Modifiers::CTRL);
-        assert_eq!(rig.focused(), seen[0], "and round again");
-        rig.key(egui::Key::F6, Modifiers::CTRL.plus(Modifiers::SHIFT));
-        assert_eq!(rig.focused(), seen[count - 1], "Shift goes back");
-        // The stop is first: Tab enters the pane.
-        rig.key(egui::Key::Tab, Modifiers::NONE);
-        assert!(!rig.focused().ends_with(" pane"), "{:?}", rig.focused());
     }
 
     /// A right button held on the canvas, with frames at chosen times (#754).
@@ -3048,6 +3502,212 @@ mod clicks {
             let after = rig.last_edit();
             assert_eq!(after != before, applied, "{end:?}: {before:?} -> {after:?}");
         }
+    }
+
+    /// #642 slice 2: with the drawing area focused, the arrows pan, + and -
+    /// zoom and ] and [ pick the next and previous object. Tab reaches it
+    /// from its pane's stop.
+    #[test]
+    fn the_focused_canvas_takes_the_arrows_plus_minus_and_brackets() {
+        let mut rig = Rig::with_a_selected_line();
+        // A second line, so there is something to step through.
+        rig.app.state.set_tool(Tool::Line);
+        for p in [Vec2::new(0.0, 20.0), Vec2::new(100.0, 20.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.rebuild();
+        rig.app.state.selection.items.set_all([]);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        // Not focused yet: the arrows do nothing.
+        let home = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(rig.app.state.view.camera, home, "unfocused");
+        // Walk the panes to the canvas, then Tab into it.
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        // The canvas pane's turn puts the focus on the canvas itself, as
+        // the a12 run showed: its keys only reach a focused canvas.
+        assert_eq!(rig.focused(), "Drawing");
+        let mut cam = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowLeft, Modifiers::NONE);
+        assert!(rig.app.state.view.camera.center != cam.center, "pans");
+        cam = rig.app.state.view.camera;
+        rig.key(egui::Key::Plus, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.pt_per_mm > cam.pt_per_mm,
+            "zooms in"
+        );
+        cam = rig.app.state.view.camera;
+        rig.key(egui::Key::Minus, Modifiers::NONE);
+        assert!(
+            rig.app.state.view.camera.pt_per_mm < cam.pt_per_mm,
+            "zooms out"
+        );
+        // ] walks forward and round; [ walks back.
+        let picked = |rig: &Rig| rig.app.state.selection.items.iter().collect::<Vec<_>>();
+        let n = rig.app.state.doc.scene.items.len();
+        assert!(n >= 2, "{n} objects");
+        let mut order = Vec::new();
+        for _ in 0..n {
+            rig.key(egui::Key::CloseBracket, Modifiers::NONE);
+            let now = picked(&rig);
+            assert_eq!(now.len(), 1, "one object");
+            order.push(now[0]);
+        }
+        let mut each = order.clone();
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), n, "each once: {order:?}");
+        rig.key(egui::Key::CloseBracket, Modifiers::NONE);
+        assert_eq!(picked(&rig), vec![order[0]], "and round again");
+        rig.key(egui::Key::OpenBracket, Modifiers::NONE);
+        assert_eq!(picked(&rig), vec![order[n - 1]], "[ goes back");
+    }
+
+    /// #642 slice 3: with the canvas focused and something selected, the
+    /// arrows nudge it (1 mm, Shift 10 mm), one undo step a press; Alt +
+    /// arrows pan instead; Esc clears the selection, so the arrows pan
+    /// again; Enter opens the Move values.
+    #[test]
+    fn arrows_nudge_the_selection_and_alt_arrows_pan() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        let centre = |rig: &Rig| rig.app.state.selection_center().map(|c| (c.x, c.y));
+        let (x0, y0) = centre(&rig).unwrap_or_default();
+        let cam = rig.app.state.view.camera;
+        // Right nudges 1 mm; the view stays.
+        rig.key(egui::Key::ArrowRight, Modifiers::NONE);
+        let (x1, y1) = centre(&rig).unwrap_or_default();
+        assert!(
+            (x1 - x0 - 1.0).abs() < 1e-6 && (y1 - y0).abs() < 1e-6,
+            "{x0} -> {x1}"
+        );
+        assert_eq!(rig.app.state.view.camera, cam, "the view did not pan");
+        assert_eq!(rig.last_edit().as_deref(), Some("Move"));
+        // Shift: 10 mm, up is +y.
+        rig.key(egui::Key::ArrowUp, Modifiers::SHIFT);
+        let (x2, y2) = centre(&rig).unwrap_or_default();
+        assert!(
+            (y2 - y1 - 10.0).abs() < 1e-6 && (x2 - x1).abs() < 1e-6,
+            "{y1} -> {y2}"
+        );
+        // Alt pans and leaves the drawing alone.
+        let before = rig.last_edit();
+        rig.key(egui::Key::ArrowLeft, Modifiers::ALT);
+        assert!(rig.app.state.view.camera.center != cam.center, "Alt pans");
+        assert_eq!(centre(&rig), Some((x2, y2)));
+        assert_eq!(rig.last_edit(), before);
+        // Esc clears the selection; then the arrows pan.
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(rig.app.state.selection.items.iter().next().is_none());
+        let cam = rig.app.state.view.camera;
+        rig.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(rig.app.state.view.camera.center != cam.center, "pans again");
+        assert_eq!(rig.last_edit(), before, "nothing moved");
+        // Enter, with something selected, opens the Move values.
+        rig.app.state.select_all();
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.modify(),
+            Some(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move
+            ))
+        );
+    }
+
+    /// #642 slice 4: Ctrl+] / Ctrl+[ walk the points of the selected object
+    /// and say which ("Point 1 of 2: x, y"); the Inspector's X and Y move
+    /// the selected point, as one undo step.
+    #[test]
+    fn ctrl_brackets_walk_the_points_and_the_inspector_moves_one() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..8 {
+            if rig.focused() == "Drawing" {
+                break;
+            }
+            rig.key(egui::Key::F6, Modifiers::CTRL);
+        }
+        assert_eq!(rig.focused(), "Drawing");
+        let selected = |rig: &Rig| rig.app.state.selection.items.iter().collect::<Vec<_>>();
+        // Select all took the points too: keep just the line.
+        let Some(line) = selected(&rig).into_iter().find(|id| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .entity(*id)
+                .map(|e| e.geom.kind())
+                == Some(locus_doc::EntityKind::Line)
+        }) else {
+            panic!("no line")
+        };
+        rig.app.state.selection.items.set_all([line]);
+        let line = vec![line];
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let first = selected(&rig);
+        assert_eq!(first.len(), 1);
+        assert!(first != line, "a point, not the line");
+        assert!(
+            rig.app.state.hint().starts_with("Point 1 of 2: "),
+            "{}",
+            rig.app.state.hint()
+        );
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        let second = selected(&rig);
+        assert!(second != first && rig.app.state.hint().starts_with("Point 2 of 2"));
+        rig.key(egui::Key::CloseBracket, Modifiers::COMMAND);
+        assert_eq!(selected(&rig), first, "wraps");
+        rig.key(egui::Key::OpenBracket, Modifiers::COMMAND);
+        assert_eq!(selected(&rig), second, "and goes back");
+        // The Inspector's Y box moves it.
+        let id = second[0];
+        let point_y = |rig: &Rig| {
+            let doc = rig.app.state.doc.sketcher.document();
+            doc.point_pos(id).map_or(0.0, |p| p.y)
+        };
+        let y0 = point_y(&rig);
+        // The Y row's label has the box to its right.
+        let found = rig.find_like("Y");
+        let Some((_, label)) = found.iter().find(|(l, _)| l == "Y") else {
+            panic!("no Y row: {found:?}");
+        };
+        // The box is somewhere on the label's row: click along it until
+        // an unnamed field (not the label, not the canvas) has the focus.
+        let canvas = rig.ctx.memory(|m| m.focused());
+        let mut hit = false;
+        for dx in (10..300).step_by(10) {
+            rig.click(pos2(label.right() + dx as f32, label.center().y));
+            let now = rig.ctx.memory(|m| m.focused());
+            if now.is_some() && now != canvas && rig.focused().is_empty() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "no box on the Y row");
+        rig.type_text("5");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        let y1 = point_y(&rig);
+        assert!(
+            (y1 - 5.0).abs() < 1e-6 && y1 != y0,
+            "{y0} -> {y1}: {}",
+            rig.app.state.hint()
+        );
     }
 
     fn keys_open(rig: &Rig) -> bool {
@@ -3748,6 +4408,84 @@ mod clicks {
             "not filled; under the box: {:#?}",
             rig.under(at)
         );
+    }
+
+    /// #642: clicking the word "Fill" ticks it as well as the small box.
+    #[test]
+    fn clicking_the_word_fill_ticks_it() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let key = rig.app.state.regions()[0].key.clone();
+        rig.app.state.selection.regions.selected.insert(key.clone());
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let word = rig.find(egui::Role::Label, "Fill");
+        assert_eq!(word.len(), 1, "one clickable Fill word: {word:?}");
+        rig.click(word[0].center());
+        let filled = |rig: &Rig| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .region_fill(&key)
+                .is_some_and(|f| f.painted().is_some())
+        };
+        assert!(filled(&rig), "the word ticked it");
+        // The pane grew (Type, Angle...): find the word again.
+        let word = rig.find(egui::Role::Label, "Fill");
+        assert_eq!(word.len(), 1, "{word:?}");
+        rig.click(word[0].center());
+        assert!(!filled(&rig), "and unticked it");
+    }
+
+    /// #642: the way to the gradient handle boxes, as a user goes: tick
+    /// Fill, pick Linear, and Start / End show their X and Y; Radial turns
+    /// them into Centre / Edge. (The a13 run could not get past Fill.)
+    #[test]
+    fn fill_then_linear_shows_the_handle_boxes() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let key = rig.app.state.regions()[0].key.clone();
+        rig.app.state.selection.regions.selected.insert(key.clone());
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(pos2(5.0, 5.0))]);
+        }
+        let fill_box = rig.find(egui::Role::CheckBox, "")[0].center();
+        rig.click(fill_box);
+        let gradient = |rig: &Rig| {
+            rig.app
+                .state
+                .doc
+                .sketcher
+                .document()
+                .region_fill(&key)
+                .and_then(|f| f.gradient.clone())
+        };
+        assert!(gradient(&rig).is_none(), "filled, solid");
+        let spins = |rig: &Rig| rig.find(egui::Role::SpinButton, "").len();
+        let before = spins(&rig);
+        let linear = rig.find_like("Linear");
+        assert!(!linear.is_empty(), "no Linear choice after ticking Fill");
+        rig.click(linear[0].1.center());
+        assert!(gradient(&rig).is_some(), "Linear made a gradient");
+        // Angle plus four place boxes.
+        assert!(spins(&rig) >= before + 4, "{before} -> {}", spins(&rig));
     }
 
     /// The 599 note's step 5 (#620): a hatched gradient and a solid

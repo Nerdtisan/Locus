@@ -55,6 +55,9 @@ pub(crate) struct GradientPatch {
     /// The direction, degrees, in the frame.
     angle: Option<f64>,
     ratio: Option<f64>,
+    /// The two handles' places in the frame (#642: typed, as dragged).
+    from: Option<Vec2>,
+    to: Option<Vec2>,
     stops: Option<Vec<Stop>>,
     /// Swap the ends, after the stops.
     reverse: bool,
@@ -146,6 +149,12 @@ impl GradientPatch {
         if let Some(deg) = self.angle {
             set_angle(&mut out, deg);
         }
+        if let Some(p) = self.from {
+            out.from = p;
+        }
+        if let Some(p) = self.to {
+            out.to = p;
+        }
         if let (Some(r), GradientKind::Elliptical { ratio }) = (self.ratio, &mut out.kind) {
             *ratio = r.clamp(0.01, 1.0);
         }
@@ -193,6 +202,8 @@ impl GradientPatch {
         self.rotate = e.rotate.or(self.rotate);
         self.angle = e.angle.or(self.angle);
         self.ratio = e.ratio.or(self.ratio);
+        self.from = e.from.or(self.from);
+        self.to = e.to.or(self.to);
         self.machine = e.machine.or(self.machine);
         self.dark_spacing = e.dark_spacing.or(self.dark_spacing);
         if e.stops.is_some() {
@@ -427,6 +438,53 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
             }
         }
     });
+    // The handles' places, typed: percent of the region's box, as the
+    // handles on the canvas drag them (#642).
+    let round = !matches!(g.kind, GradientKind::Linear);
+    let (from_name, to_name) = if round {
+        ("Centre", "Edge")
+    } else {
+        ("Start", "End")
+    };
+    for (name, which) in [(from_name, 0), (to_name, 1)] {
+        crate::theme::form_row(ui, name, |ui| {
+            let pick = |g: &Gradient| if which == 0 { g.from } else { g.to };
+            let shared = |f: fn(Vec2) -> f64| same(gs.iter().map(|g| f(pick(g)).to_bits()));
+            let mut at = pick(g);
+            let mut edited = false;
+            for (axis, get) in [
+                ("X", (|p: Vec2| p.x) as fn(Vec2) -> f64),
+                ("Y", |p: Vec2| p.y),
+            ] {
+                let mut pct = get(at) * 100.0;
+                let r = ui.add(
+                    DragValue::new(&mut pct)
+                        .update_while_editing(false)
+                        .speed(0.5)
+                        .suffix(" %"),
+                );
+                let r = crate::theme::named(r, &format!("Gradient {} {axis}", name.to_lowercase()));
+                if r.changed() {
+                    if axis == "X" {
+                        at.x = pct / 100.0;
+                    } else {
+                        at.y = pct / 100.0;
+                    }
+                    edited = true;
+                }
+                if shared(get).is_none() {
+                    differ(ui);
+                }
+            }
+            if edited {
+                if which == 0 {
+                    out.from = Some(at);
+                } else {
+                    out.to = Some(at);
+                }
+            }
+        });
+    }
     let shared = same(gs.iter().map(|g| &g.stops)).is_some();
     if !shared {
         ui.horizontal(|ui| {
@@ -1192,6 +1250,35 @@ mod tests {
 
     fn red() -> Gradient {
         Gradient::linear_from([200, 0, 0])
+    }
+
+    /// #642: the two handles' places can be typed, each on its own, and
+    /// the rest of the gradient stays.
+    #[test]
+    fn a_handles_place_can_be_set_by_value() {
+        let g = red();
+        let to = Vec2::new(0.9, 0.2);
+        let moved = GradientPatch {
+            to: Some(to),
+            ..GradientPatch::default()
+        }
+        .apply(Some(&g), [0, 0, 0])
+        .unwrap_or_else(|| panic!("a gradient"));
+        assert_eq!((moved.from, moved.to), (g.from, to), "only the end moved");
+        assert_eq!(moved.stops, g.stops);
+        // Two edits in a frame keep both.
+        let mut both = GradientPatch {
+            from: Some(Vec2::new(0.1, 0.1)),
+            ..GradientPatch::default()
+        };
+        both.merge(GradientPatch {
+            to: Some(to),
+            ..GradientPatch::default()
+        });
+        let g2 = both
+            .apply(Some(&g), [0, 0, 0])
+            .unwrap_or_else(|| panic!("a gradient"));
+        assert_eq!((g2.from, g2.to), (Vec2::new(0.1, 0.1), to));
     }
 
     /// #436: an edit of one part leaves the rest of each region's gradient

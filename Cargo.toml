@@ -39,6 +39,11 @@ eframe = { version = "0.38", default-features = false, features = [
     "persistence",
     "x11",
     "wayland",
+    # The OS clipboard: without it Ctrl+C / Ctrl+V and every copy button stay
+    # inside Locus (egui-winit keeps the text in a string). Owner-approved:
+    # pulls in arboard (and smithay-clipboard on Linux). Guarded by
+    # crates/locus-app/tests/clipboard_feature.rs.
+    "clipboard",
     # Screen readers and speech control (#642). Nothing on Linux yet: see
     # third_party/accesskit_unix/README.md.
     "accesskit",

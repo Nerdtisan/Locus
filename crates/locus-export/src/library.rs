@@ -2,8 +2,9 @@
 
 //! The portable user library (#571, ADR 0020): one `.locuslib` file with
 //! everything the user makes outside a document — gradient, dash and
-//! extra-stroke presets, brushes, machine profiles and toolbar pins — so it
-//! can be backed up, moved to another computer or shared.
+//! extra-stroke presets, brushes, colour schemes, machine profiles and
+//! toolbar pins — so it can be backed up, moved to another computer or
+//! shared.
 //!
 //! ```json
 //! { "locuslib": 1, "kinds": { "brushes": [ … ], "gradients": [ … ], … } }
@@ -46,6 +47,9 @@ pub const MAX_DASHES: usize = 256;
 pub const MAX_STROKE_PRESETS: usize = 256;
 /// Most machine profiles.
 pub const MAX_MACHINES: usize = 64;
+/// Most colour schemes, and colours in one (#623).
+pub const MAX_SCHEMES: usize = 256;
+pub const MAX_SCHEME_COLOURS: usize = 256;
 /// Most toolbar groups, pins in one, and characters in a pin's id.
 pub const MAX_TOOLBAR_GROUPS: usize = 64;
 pub const MAX_PINS: usize = 64;
@@ -64,6 +68,25 @@ pub struct LibGradient {
     #[serde(default)]
     pub with_type: bool,
     pub gradient: Gradient,
+}
+
+/// One colour of a scheme (#623). The name may be empty: it is then shown
+/// by its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibColour {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub rgb: [u8; 3],
+}
+
+/// A named set of colours to pick from (#623). Picking one copies it:
+/// nothing in a document refers to a scheme.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibScheme {
+    pub uid: u64,
+    pub name: String,
+    #[serde(default)]
+    pub colours: Vec<LibColour>,
 }
 
 /// A saved dash pattern (#721).
@@ -103,6 +126,7 @@ pub struct Library {
     pub dashes: Vec<LibDash>,
     pub strokes: Vec<LibStrokes>,
     pub brushes: Vec<Brush>,
+    pub schemes: Vec<LibScheme>,
     pub machines: Vec<MachineProfile>,
     pub toolbar: Vec<ToolbarGroup>,
     pub other: BTreeMap<String, Value>,
@@ -155,6 +179,7 @@ fn noun(kind: &str) -> (&'static str, &'static str) {
         Kind::DASHES => ("dash preset", "dash presets"),
         Kind::STROKES => ("stroke preset", "stroke presets"),
         Kind::BRUSHES => ("brush", "brushes"),
+        Kind::SCHEMES => ("colour scheme", "colour schemes"),
         Kind::MACHINES => ("machine profile", "machine profiles"),
         _ => ("toolbar group", "toolbar groups"),
     }
@@ -167,6 +192,7 @@ impl Kind {
     const DASHES: &'static str = "dashes";
     const STROKES: &'static str = "strokes";
     const BRUSHES: &'static str = "brushes";
+    const SCHEMES: &'static str = "schemes";
     const MACHINES: &'static str = "machines";
     const TOOLBAR: &'static str = "toolbar";
 }
@@ -351,6 +377,43 @@ impl Item for Brush {
     }
 }
 
+impl Item for LibScheme {
+    const KIND: &'static str = Kind::SCHEMES;
+    const MAX: usize = MAX_SCHEMES;
+    fn key(&self) -> String {
+        self.uid.to_string()
+    }
+    fn check(&self) -> bool {
+        self.uid != 0
+            && good_name(&self.name, MAX_NAME)
+            && self.colours.len() <= MAX_SCHEME_COLOURS
+            && self
+                .colours
+                .iter()
+                .all(|c| c.name.is_empty() || good_name(&c.name, MAX_NAME))
+    }
+    fn kept_both(&self, taken: &BTreeSet<String>) -> Option<Self> {
+        Some(Self {
+            uid: next_uid(taken, 1),
+            name: this_computer(&self.name, MAX_NAME),
+            ..self.clone()
+        })
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    const MAX_NAME: usize = MAX_NAME;
+    fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+    fn with_key_of(&self, other: &Self) -> Self {
+        Self {
+            uid: other.uid,
+            ..self.clone()
+        }
+    }
+}
+
 impl Item for MachineProfile {
     const KIND: &'static str = Kind::MACHINES;
     const MAX: usize = MAX_MACHINES;
@@ -492,6 +555,7 @@ pub fn parse(text: &str) -> Result<(Library, Skipped), LibraryError> {
         dashes: read_kind(kinds.remove(Kind::DASHES), &mut skipped),
         strokes: read_kind(kinds.remove(Kind::STROKES), &mut skipped),
         brushes: read_kind(kinds.remove(Kind::BRUSHES), &mut skipped),
+        schemes: read_kind(kinds.remove(Kind::SCHEMES), &mut skipped),
         machines: read_kind(kinds.remove(Kind::MACHINES), &mut skipped),
         toolbar: read_kind(kinds.remove(Kind::TOOLBAR), &mut skipped),
         other: kinds.into_iter().collect(),
@@ -531,6 +595,11 @@ pub fn write(lib: &Library) -> String {
         lib.brushes.is_empty(),
     );
     put(
+        Kind::SCHEMES,
+        serde_json::to_value(&lib.schemes),
+        lib.schemes.is_empty(),
+    );
+    put(
         Kind::MACHINES,
         serde_json::to_value(&lib.machines),
         lib.machines.is_empty(),
@@ -552,16 +621,18 @@ pub enum LibKind {
     Dashes,
     Strokes,
     Brushes,
+    Schemes,
     Machines,
     Toolbar,
 }
 
 impl LibKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Gradients,
         Self::Dashes,
         Self::Strokes,
         Self::Brushes,
+        Self::Schemes,
         Self::Machines,
         Self::Toolbar,
     ];
@@ -574,6 +645,7 @@ impl LibKind {
             Self::Dashes => "Dash presets",
             Self::Strokes => "Stroke presets",
             Self::Brushes => "Brushes",
+            Self::Schemes => "Colour schemes",
             Self::Machines => "Machine profiles",
             Self::Toolbar => "Toolbar pins",
         }
@@ -596,6 +668,7 @@ impl LibKind {
             Self::Dashes => Kind::DASHES,
             Self::Strokes => Kind::STROKES,
             Self::Brushes => Kind::BRUSHES,
+            Self::Schemes => Kind::SCHEMES,
             Self::Machines => Kind::MACHINES,
             Self::Toolbar => Kind::TOOLBAR,
         }
@@ -609,6 +682,7 @@ impl LibKind {
             Self::Dashes => lib.dashes.len(),
             Self::Strokes => lib.strokes.len(),
             Self::Brushes => lib.brushes.len(),
+            Self::Schemes => lib.schemes.len(),
             Self::Machines => lib.machines.len(),
             Self::Toolbar => lib.toolbar.len(),
         }
@@ -646,6 +720,11 @@ pub fn subset(lib: &Library, kinds: &[LibKind]) -> Library {
         },
         brushes: if has(LibKind::Brushes) {
             lib.brushes.clone()
+        } else {
+            Vec::new()
+        },
+        schemes: if has(LibKind::Schemes) {
+            lib.schemes.clone()
         } else {
             Vec::new()
         },
@@ -747,6 +826,7 @@ pub fn plan_import(ours: &Library, theirs: &Library, kinds: &[LibKind]) -> Impor
             LibKind::Dashes => plan_kind(*kind, &ours.dashes, &theirs.dashes, &mut plan),
             LibKind::Strokes => plan_kind(*kind, &ours.strokes, &theirs.strokes, &mut plan),
             LibKind::Brushes => plan_kind(*kind, &ours.brushes, &theirs.brushes, &mut plan),
+            LibKind::Schemes => plan_kind(*kind, &ours.schemes, &theirs.schemes, &mut plan),
             LibKind::Machines => plan_kind(*kind, &ours.machines, &theirs.machines, &mut plan),
             LibKind::Toolbar => plan_kind(*kind, &ours.toolbar, &theirs.toolbar, &mut plan),
         }
@@ -831,6 +911,12 @@ pub fn apply_import(
             &ours.brushes,
             &theirs.brushes,
             &picks(LibKind::Brushes),
+            &mut out,
+        ),
+        schemes: apply_kind(
+            &ours.schemes,
+            &theirs.schemes,
+            &picks(LibKind::Schemes),
             &mut out,
         ),
         machines: apply_kind(
@@ -934,6 +1020,7 @@ pub fn merge(base: &Library, ours: &Library, theirs: &Library) -> Library {
         dashes: merge_kind(&base.dashes, &ours.dashes, &theirs.dashes),
         strokes: merge_kind(&base.strokes, &ours.strokes, &theirs.strokes),
         brushes: merge_kind(&base.brushes, &ours.brushes, &theirs.brushes),
+        schemes: merge_kind(&base.schemes, &ours.schemes, &theirs.schemes),
         machines: merge_kind(&base.machines, &ours.machines, &theirs.machines),
         toolbar: merge_kind(&base.toolbar, &ours.toolbar, &theirs.toolbar),
         other: merge_other(&base.other, &ours.other, &theirs.other),
@@ -1041,6 +1128,55 @@ mod tests {
             name: name.to_owned(),
             ..crate::profile::presets()[0].clone()
         }
+    }
+
+    fn scheme(uid: u64, name: &str) -> LibScheme {
+        LibScheme {
+            uid,
+            name: name.to_owned(),
+            colours: vec![
+                LibColour {
+                    name: "Rust".into(),
+                    rgb: [183, 65, 14],
+                },
+                LibColour {
+                    name: String::new(),
+                    rgb: [255, 191, 0],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn hostile_schemes_are_left_out() {
+        let colour = |name: &str| LibColour {
+            name: name.to_owned(),
+            rgb: [1, 2, 3],
+        };
+        let mut too_many = scheme(3, "Too many");
+        too_many.colours = vec![colour(""); MAX_SCHEME_COLOURS + 1];
+        let mut bell = scheme(4, "Bell");
+        bell.colours.push(colour("a\u{7}b"));
+        let mut long = scheme(5, "Long");
+        long.colours.push(colour(&"n".repeat(MAX_NAME + 1)));
+        let mut v: Value = serde_json::from_str(&write(&sample())).unwrap();
+        v["kinds"]["schemes"].as_array_mut().unwrap().extend([
+            serde_json::to_value(scheme(0, "No uid")).unwrap(),
+            serde_json::to_value(scheme(2, "   ")).unwrap(),
+            serde_json::to_value(too_many).unwrap(),
+            serde_json::to_value(bell).unwrap(),
+            serde_json::to_value(long).unwrap(),
+            serde_json::to_value(scheme(1, "Same uid again")).unwrap(),
+            serde_json::json!({ "uid": 6, "name": "x", "colours": [{ "rgb": [1, 2, 999] }] }),
+            serde_json::json!({ "uid": 7, "name": "x", "colours": [{ "rgb": [1, 2] }] }),
+        ]);
+        let (lib, skipped) = parse(&v.to_string()).unwrap();
+        assert_eq!(lib.schemes, sample().schemes);
+        assert_eq!(skipped.0, BTreeMap::from([("schemes", 8)]));
+        assert_eq!(
+            skipped.sentences(),
+            ["8 colour schemes were not valid and were left out."]
+        );
     }
 
     fn dash(uid: u64, name: &str, on: f64) -> LibDash {
@@ -1199,10 +1335,51 @@ mod tests {
         assert_eq!(names, ["B", "A", "C", "Mine"]);
     }
 
+    #[test]
+    fn schemes_past_the_limit_are_left_out() {
+        let lib = Library {
+            schemes: (1..=MAX_SCHEMES as u64 + 2)
+                .map(|u| scheme(u, "s"))
+                .collect(),
+            ..Library::default()
+        };
+        let (back, skipped) = parse(&write(&lib)).unwrap();
+        assert_eq!(back.schemes.len(), MAX_SCHEMES);
+        assert_eq!(skipped.0["schemes"], 2);
+    }
+
+    #[test]
+    fn schemes_export_import_and_merge_like_the_other_kinds() {
+        let ours = sample();
+        let sub = subset(&ours, &[LibKind::Schemes]);
+        assert_eq!(sub.schemes, ours.schemes);
+        assert!(sub.gradients.is_empty() && sub.brushes.is_empty());
+        // Imported into an empty library, it is the same scheme.
+        let (_, done) = import(&Library::default(), &sub, &[]);
+        assert_eq!(done.library.schemes, ours.schemes);
+        // A changed copy comes in beside ours.
+        let mut theirs = sub.clone();
+        theirs.schemes[0].colours.pop();
+        let (_, done) = import(&ours, &theirs, &[]);
+        assert_eq!(done.library.schemes.len(), 2);
+        assert_eq!(done.library.schemes[0], ours.schemes[0]);
+        assert_eq!(done.library.schemes[1].name, "Autumn (2)");
+        // Changed on both computers: both are kept (ADR 0020 §5).
+        let mut here = ours.clone();
+        here.schemes[0].colours[0].rgb = [9, 9, 9];
+        let mut there = ours.clone();
+        there.schemes[0].colours.pop();
+        let m = merge(&ours, &here, &there);
+        assert_eq!(m.schemes[0], there.schemes[0]);
+        assert_eq!(m.schemes[1].name, "Autumn (this computer)");
+        assert_eq!(m.schemes[1].colours, here.schemes[0].colours);
+    }
+
     fn sample() -> Library {
         Library {
             gradients: vec![gradient(1, "Sunset", 0), gradient(2, "Sea", 200)],
             brushes: vec![brush(1000, "Mine")],
+            schemes: vec![scheme(1, "Autumn")],
             machines: vec![machine("my-laser", "My laser")],
             toolbar: vec![ToolbarGroup {
                 group: "create".into(),
@@ -1351,7 +1528,7 @@ mod tests {
         theirs.gradients.push(gradient(10, "Dawn", 7)); // new
         let plan = plan_import(&ours, &theirs, &LibKind::ALL);
         // Sunset, the brush, the machine and the toolbar group are the same.
-        assert_eq!(plan.already, 4);
+        assert_eq!(plan.already, 5);
         let fates: Vec<_> = plan
             .items
             .iter()

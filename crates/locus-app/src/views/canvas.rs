@@ -220,6 +220,12 @@ impl AppState {
     pub fn canvas_ui(&mut self, ui: &mut egui::Ui, settings: &Settings, status: &mut Status) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let resp = crate::theme::named(resp, "Drawing");
+        self.view.canvas_id = Some(resp.id);
+        // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
+        // keyboard focus (#642), so its keys work.
+        if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
         // The user's view settings (design §2.4): the navigation bar, View
@@ -329,6 +335,8 @@ impl AppState {
         }
         self.view.pointer_over = resp.hovered();
         self.view.rect = rect;
+        self.keep_tab_for_fields(ui, &resp);
+        self.canvas_keys(ui, &resp, settings.units);
         let wanted = self.wanted_handles();
         if wanted != self.selection.handles {
             self.selection.handles = wanted;
@@ -773,7 +781,6 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        self.keep_tab_for_fields(ui, resp);
         if resp.hovered() || !self.tools.typed.is_empty() {
             self.tool_keys(ui, settings.units);
         }
@@ -924,22 +931,153 @@ impl AppState {
     /// holds the focus, and says Tab is its own, for as long as that goes
     /// on. A field or button that has the focus already keeps it.
     fn keep_tab_for_fields(&self, ui: &egui::Ui, resp: &egui::Response) {
-        if !self.is_drawing() {
-            return;
-        }
-        if resp.hovered() && ui.memory(|m| m.focused().is_none()) {
+        let drawing = self.is_drawing();
+        if drawing && resp.hovered() && ui.memory(|m| m.focused().is_none()) {
             resp.request_focus();
         }
         if resp.has_focus() {
+            // The arrows are the canvas's too (pan, #642), or egui would
+            // move the focus away with them.
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     resp.id,
                     egui::EventFilter {
-                        tab: true,
-                        ..Default::default()
+                        tab: drawing,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        // Esc clears the selection first (egui would drop
+                        // the focus instead), and lets go once it is empty.
+                        escape: self.selection.items.iter().next().is_some(),
                     },
                 );
             });
+        }
+    }
+
+    /// The drawing area's own keys, for whoever has it focused (#642):
+    /// with something selected the arrows nudge it (1 mm, Shift 10 mm; one
+    /// undo step per press), otherwise they pan the view; Alt + arrows
+    /// always pan (Shift: further). `+` and `-` zoom, `]` and `[` pick the
+    /// next and previous object, Enter opens the Move values for the
+    /// selection and Esc clears it. Plain keys, so only while the canvas
+    /// itself has the focus, and never while a draw tool is taking typed
+    /// values.
+    fn canvas_keys(&mut self, ui: &egui::Ui, resp: &egui::Response, units: Units) {
+        use egui::{Key, Modifiers};
+        if !resp.has_focus() || self.is_drawing() || !self.tools.typed.is_empty() {
+            return;
+        }
+        // A drag in progress owns Esc (it puts everything back) and the
+        // arrows; a click now focuses the canvas, so this is common.
+        if ui.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if self.view.marking.is_some() {
+            return;
+        }
+        /// Screen points per pan press, and millimetres per nudge.
+        const STEP: f32 = 40.0;
+        const NUDGE_MM: f64 = 1.0;
+        let take = |keys: &[Key]| {
+            ui.input_mut(|i| {
+                keys.iter()
+                    .map(|k| {
+                        i.count_and_consume_key(Modifiers::NONE, *k)
+                            + i.count_and_consume_key(Modifiers::SHIFT, *k)
+                    })
+                    .sum::<usize>()
+            })
+        };
+        // Presses of one arrow as (plain, shift, alt, alt+shift).
+        let arrow = |key: Key| {
+            ui.input_mut(|i| {
+                let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
+                // The most specific first: a pattern without Shift still
+                // matches a press that has it.
+                let (alt_shift_n, shift_n) = (
+                    i.count_and_consume_key(alt_shift, key),
+                    i.count_and_consume_key(Modifiers::SHIFT, key),
+                );
+                let alt_n = i.count_and_consume_key(Modifiers::ALT, key);
+                [
+                    i.count_and_consume_key(Modifiers::NONE, key),
+                    shift_n,
+                    alt_n,
+                    alt_shift_n,
+                ]
+            })
+        };
+        let (left, right) = (arrow(Key::ArrowLeft), arrow(Key::ArrowRight));
+        let (up, down) = (arrow(Key::ArrowUp), arrow(Key::ArrowDown));
+        let sel: Vec<_> = self.selection.items.iter().collect();
+        // Alt always pans; without a selection every arrow does.
+        let pan_of = |c: [usize; 4]| {
+            let (plain, shift) = if sel.is_empty() {
+                (c[0] + c[2], c[1] + c[3])
+            } else {
+                (c[2], c[3])
+            };
+            (plain as f32 + 4.0 * shift as f32) * STEP
+        };
+        let nudge_of = |c: [usize; 4]| {
+            if sel.is_empty() {
+                0.0
+            } else {
+                (c[0] as f64 + 10.0 * c[1] as f64) * NUDGE_MM
+            }
+        };
+        // Pan the view the way the arrow points: the drawing moves the
+        // other way.
+        let dx = pan_of(left) - pan_of(right);
+        let dy = pan_of(up) - pan_of(down);
+        if dx != 0.0 || dy != 0.0 {
+            self.view.camera.pan_points(egui::vec2(dx, dy));
+            self.view.auto_fit = false;
+        }
+        let (nx, ny) = (
+            nudge_of(right) - nudge_of(left),
+            nudge_of(up) - nudge_of(down),
+        );
+        if nx != 0.0 || ny != 0.0 {
+            self.move_entities(&sel, Vec2::new(nx, ny), units);
+        }
+        let esc = ui.input(|i| i.key_pressed(Key::Escape));
+        if esc && !sel.is_empty() {
+            self.clear_selection();
+        }
+        if !sel.is_empty() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.set_modify(Modify::Transform(crate::modify_tool::TransformMode::Move));
+        }
+        for _ in 0..take(&[Key::Plus, Key::Equals]) {
+            self.zoom_by(1.25);
+        }
+        for _ in 0..take(&[Key::Minus]) {
+            self.zoom_by(0.8);
+        }
+        // Ctrl+] / Ctrl+[: the points of the selected object, one by one.
+        let (next_point, prev_point) = ui.input_mut(|i| {
+            (
+                i.count_and_consume_key(Modifiers::COMMAND, Key::CloseBracket),
+                i.count_and_consume_key(Modifiers::COMMAND, Key::OpenBracket),
+            )
+        });
+        for _ in 0..next_point {
+            self.select_point_step(true, units);
+        }
+        for _ in 0..prev_point {
+            self.select_point_step(false, units);
+        }
+        let mut stepped = next_point + prev_point > 0;
+        for _ in 0..take(&[Key::CloseBracket]) {
+            self.select_step(true);
+            stepped = true;
+        }
+        for _ in 0..take(&[Key::OpenBracket]) {
+            self.select_step(false);
+            stepped = true;
+        }
+        if stepped {
+            self.rebuild();
         }
     }
 
