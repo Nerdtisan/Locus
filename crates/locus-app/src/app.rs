@@ -4255,7 +4255,7 @@ mod clicks {
         }
 
         fn go(rig: &mut Rig) {
-            rig.key(Key::O, Modifiers::COMMAND | Modifiers::SHIFT);
+            rig.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
             for _ in 0..30 {
                 rig.frame(Vec::new());
             }
