@@ -453,9 +453,8 @@ fn jitter_rows(ui: &mut Ui, jitter: &mut ColourJitter, max_colours: &mut u32) ->
                 let many = colours.len() > 1;
                 for (i, c) in colours.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        changed |= crate::theme::swatch(ui, &mut c.rgb)
-                            .on_hover_text("This colour")
-                            .changed();
+                        let sw = crate::theme::swatch(ui, &mut c.rgb).on_hover_text("This colour");
+                        changed |= crate::theme::named(sw, &format!("Colour {}", i + 1)).changed();
                         ui.add_enabled_ui(*order == ListOrder::Random, |ui| {
                             changed |= typed_count(
                                 ui,

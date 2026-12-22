@@ -45,6 +45,7 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   never arrived). Objects-list rows are list items that are selected or not (not checkboxes); picking one
   is said by the row, and the status bar stays quiet for that change. **Fixes found by an NVDA run on
   2026-12-22; being re-checked.**
+- Icon-only controls are named: each layer row's lock, eye, export (on or off) and operation chip ("Layer 1: locked"), the ribbon group menus ("Create group"), Search and the shortcut map (no padding spaces, no bare "?"), and the colour swatches in machine profiles, brushes and gradients. **Not yet heard in a screen reader.**
 - The canvas's own colours (hover, selection, constraint badges, box selection, move handles, region
   tints) are at least 3.2:1 against the canvas in Light and Dark, and 4.7:1 in high contrast, where the
   canvas now goes pure white or black too; a test holds them to it. Your layer and object colours are

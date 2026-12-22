@@ -756,7 +756,9 @@ impl App {
         if let Some(k) = self.registry.shortcut(a) {
             tip += &format!(" ({})", actions::key_text(ui.ctx(), &k));
         }
-        if ui.button(text).on_hover_text(tip).clicked() {
+        // Named for what it does, not the glyph on it ("?") (#642).
+        let r = crate::theme::named(ui.button(text).on_hover_text(tip), a.label.as_ref());
+        if r.clicked() {
             self.registry.run(a, &mut cx);
         }
     }
@@ -774,6 +776,9 @@ impl App {
         let r = ui
             .add(egui::Button::new(format!("      Search   {key}")))
             .on_hover_text(a.hint.as_ref());
+        // Without the padding spaces and the key letter that draw its layout
+        // ("      Search   S"), which a screen reader spoke (#642).
+        let r = crate::theme::named(r, a.label.as_ref());
         let icon = egui::Rect::from_center_size(
             egui::pos2(r.rect.left() + 13.0, r.rect.center().y),
             egui::vec2(13.0, 13.0),
@@ -1278,6 +1283,15 @@ impl TabViewer for Viewer<'_> {
 }
 
 impl eframe::App for App {
+    /// Runs before `ui`, and also while the window is minimised or hidden,
+    /// when `ui` doesn't run (#819).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.files.close_requested(ctx, &self.state);
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::owner::remember(frame);
@@ -3384,6 +3398,71 @@ mod clicks {
                 .filter(|n| n.role() == egui::accesskit::Role::ListItem)
                 .all(|r| r.is_selected() == Some(false))
         );
+    }
+
+    /// #642 P6: icon-only controls have names a screen reader can speak: the
+    /// layer row's lock, eye, export and operation, the group menus, the
+    /// search and shortcut buttons (no padding spaces, no bare "?").
+    #[test]
+    fn icon_controls_are_named() {
+        let mut rig = Rig::new();
+        let (nodes, _) = tree_after(&mut rig, 6);
+        let names: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::Button)
+            .filter_map(|n| n.label().map(str::to_owned))
+            .collect();
+        for want in ["Layer 1: locked", "Layer 1: visible", "Layer 1: exported"] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        assert!(
+            nodes.iter().any(|n| n
+                .label()
+                .is_some_and(|l| l.starts_with("Layer 1: operation "))),
+            "the operation chip is named"
+        );
+        assert!(names.iter().any(|n| n == "Create group"), "{names:?}");
+        let toggles = nodes
+            .iter()
+            .filter(|n| {
+                n.label()
+                    .is_some_and(|l| l.starts_with("Layer 1: ") && !l.contains("operation"))
+            })
+            .all(|n| n.toggled().is_some());
+        assert!(toggles, "lock, eye and export report on/off");
+        for n in &names {
+            assert_eq!(n.trim(), n, "padding in a name: {n:?}");
+            assert_ne!(n, "?");
+        }
+    }
+
+    /// #642: a button's description never starts by saying its name again
+    /// ("Parallel Parallel ..."), and never carries the drag-to-reorder line.
+    #[test]
+    fn descriptions_do_not_repeat_names() {
+        let mut rig = Rig::new();
+        let (nodes, _) = tree_after(&mut rig, 6);
+        let find = |name: &str| nodes.iter().find(|n| n.label() == Some(name));
+        let Some(line) = find("Line") else {
+            panic!("no Line button");
+        };
+        assert_eq!(line.description(), Some("Shortcut L"));
+        let Some(parallel) = find("Parallel") else {
+            panic!("no Parallel button");
+        };
+        let d = parallel.description().unwrap_or_default();
+        assert!(
+            d.starts_with("Select two lines") || d.contains("Select two lines"),
+            "{d:?}"
+        );
+        for n in &nodes {
+            let d = n.description().unwrap_or("");
+            assert!(
+                !d.contains("right-click to unpin"),
+                "{:?} / {d:?}",
+                n.label()
+            );
+        }
     }
 
     /// #642: picking a row says "selected" through the row; the status line

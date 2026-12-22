@@ -934,6 +934,43 @@ pub fn named(resp: Response, name: &str) -> Response {
     resp
 }
 
+/// Name a control and describe it from its tooltip without saying the name
+/// twice (#642): a tooltip starts "Parallel (P)\n…", and a screen reader
+/// that read it whole said "Parallel Parallel Select two lines …". The
+/// description keeps the key ("Shortcut P") and the lines after the first,
+/// and leaves out the drag-to-reorder instruction, which is not about what
+/// the button does.
+pub fn named_tip(resp: Response, name: &str, tip: &str) -> Response {
+    let mut lines = tip.lines();
+    let first = lines.next().unwrap_or("");
+    // "Undo Delete (Ctrl+Z)" -> the name "Undo Delete" and the key "Ctrl+Z".
+    let first = first.split("  \u{b7}").next().unwrap_or(first).trim();
+    let (label, key) = match first.strip_suffix(')').and_then(|f| f.rsplit_once(" (")) {
+        Some((label, key)) => (label.trim(), key.trim()),
+        None => (first, ""),
+    };
+    let label = if label.is_empty() { name } else { label };
+    let mut said = Vec::new();
+    if !key.is_empty() {
+        said.push(format!("Shortcut {key}"));
+    }
+    said.extend(
+        lines
+            .filter(|l| !l.starts_with("Drag to reorder"))
+            .map(str::to_owned),
+    );
+    let said = said.join(". ");
+    resp.ctx.accesskit_node_builder(resp.id, |n| {
+        n.set_label(label);
+        if said.is_empty() {
+            n.clear_description();
+        } else {
+            n.set_description(said);
+        }
+    });
+    resp
+}
+
 /// Make a text label a live region that says `said` instead of its visible
 /// text (#642). A text label's spoken name is its *value*, not its label:
 /// AccessKit takes `Role::Label` names from the value, so `set_label` on it

@@ -244,6 +244,29 @@ impl FileIo {
         }
     }
 
+    /// A request to close the window with unsaved work is turned into the
+    /// "Unsaved changes" question (#819). Called from `App::logic`, which
+    /// eframe runs even while the window is minimised or hidden: `App::ui`
+    /// doesn't run then, and eframe closes the window unless a frame sent
+    /// `CancelClose`. The window comes back to the front for the question.
+    /// Reads the raw input (`i.raw`), which the logic-only path updates;
+    /// the processed `i.viewport()` is still the last full pass's there.
+    /// A request eframe keeps for the next pass is seen twice; that is
+    /// harmless, the question is already open and nothing is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close_requested(&mut self, ctx: &egui::Context, canvas: &AppState) {
+        if ctx.input(|i| i.raw.viewport().close_requested())
+            && !self.allow_close
+            && (self.dirty(canvas) || self.profiles.unsaved())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.pending = Some(Action::Quit);
+            self.pending_front = true;
+        }
+    }
+
     fn dirty(&self, canvas: &AppState) -> bool {
         canvas.document() != &self.baseline
     }
@@ -286,16 +309,6 @@ impl FileIo {
             self.save(canvas, true);
         } else if save {
             self.save(canvas, false);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && (self.dirty(canvas) || self.profiles.unsaved())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Action::Quit);
-            self.pending_front = true;
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -1982,36 +1995,78 @@ mod tests {
         ed.into_document()
     }
 
-    /// #712: closing the window with unsaved machine profile edits asks, as
-    /// an unsaved document does, though the document is unchanged.
+    /// One close request through eframe's logic-only path (#819): what runs
+    /// while the window is minimised, when `App::ui` doesn't. Returns the
+    /// viewport commands the check sent.
+    fn logic_close(
+        ctx: &egui::Context,
+        files: &mut FileIo,
+        canvas: &AppState,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run_logic(&input, |c| {
+            files.close_requested(c, canvas);
+        });
+        out.viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// #712, #819: closing the window with unsaved machine profile edits
+    /// asks, as an unsaved document does, though the document is unchanged.
     #[test]
     fn closing_with_unsaved_profile_edits_asks_first() {
         let ctx = egui::Context::default();
         let mut files = FileIo::new(&ctx, None);
-        let mut canvas = AppState::default();
+        let canvas = AppState::default();
         let mut settings = Settings::default();
         let mut p = profiles::all(&settings)[0].clone();
         p.id = "mine".into();
         settings.library.machines.push(p.clone());
-        let frame =
-            |files: &mut FileIo, canvas: &mut AppState, settings: &mut Settings, close: bool| {
-                let mut input = egui::RawInput::default();
-                if close {
-                    input
-                        .viewports
-                        .entry(egui::ViewportId::ROOT)
-                        .or_default()
-                        .events
-                        .push(egui::ViewportEvent::Close);
-                }
-                ctx.run_ui(input, |ui| files.update(ui.ctx(), canvas, settings))
-                    .cleared()
-            };
-        frame(&mut files, &mut canvas, &mut settings, false);
         p.name = "Changed".into();
         files.profiles.edit_for_test(p);
-        frame(&mut files, &mut canvas, &mut settings, true);
+        let cmds = logic_close(&ctx, &mut files, &canvas);
         assert!(matches!(files.pending, Some(Action::Quit)));
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    /// #819: a dirty document cancels the close, brings the window back from
+    /// minimised and asks; a clean one, or one the user already allowed to
+    /// close, is left to close.
+    #[test]
+    fn close_request_in_the_logic_pass_asks_only_when_dirty() {
+        let ctx = egui::Context::default();
+        let canvas = AppState::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.baseline = canvas.document().clone(); // clean
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(files.pending.is_none(), "a clean document closes");
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+
+        files.baseline = sample(); // differs from the canvas: unsaved changes
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(matches!(files.pending, Some(Action::Quit)));
+        for c in [
+            egui::ViewportCommand::CancelClose,
+            egui::ViewportCommand::Minimized(false),
+            egui::ViewportCommand::Focus,
+        ] {
+            assert!(cmds.contains(&c), "missing {c:?}");
+        }
+
+        let mut files = FileIo::new(&ctx, None);
+        files.baseline = sample();
+        files.allow_close = true;
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(files.pending.is_none());
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
     }
 
     #[test]

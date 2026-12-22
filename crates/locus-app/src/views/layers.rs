@@ -494,7 +494,14 @@ struct Row<'a> {
 }
 
 /// A small icon button for a layer row; dim when off or disabled.
-fn icon_toggle(ui: &mut Ui, icon: &str, on: bool, enabled: bool, tip: &str) -> egui::Response {
+fn icon_toggle(
+    ui: &mut Ui,
+    icon: &str,
+    on: bool,
+    enabled: bool,
+    tip: &str,
+    name: &str,
+) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -511,7 +518,18 @@ fn icon_toggle(ui: &mut Ui, icon: &str, on: bool, enabled: bool, tip: &str) -> e
         ui.visuals().weak_text_color()
     };
     icons::paint(ui.painter(), rect.shrink(2.0), icon, "", color);
-    r.on_hover_text(tip)
+    let r = r.on_hover_text(tip);
+    // An icon has no text: name it, and say whether it is on (#642).
+    r.ctx.accesskit_node_builder(r.id, |n| {
+        n.set_role(egui::accesskit::Role::Button);
+        n.set_label(name);
+        n.set_toggled(if on {
+            egui::accesskit::Toggled::True
+        } else {
+            egui::accesskit::Toggled::False
+        });
+    });
+    r
 }
 
 /// The row's note of how a layer looks and what acts on it (#459): its blend
@@ -603,7 +621,16 @@ fn layer_row(
             } else {
                 ("ui.unlock", "Click to lock this layer's geometry")
             };
-            if icon_toggle(ui, icon, l.locked, true, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                l.locked,
+                true,
+                tip,
+                &format!("{}: locked", l.name),
+            )
+            .clicked()
+            {
                 if l.locked {
                     want.commands
                         .push(Command::SetLayerLocked { id, locked: false });
@@ -619,7 +646,16 @@ fn layer_row(
             } else {
                 ("ui.eye_off", "Hidden: click to show")
             };
-            if icon_toggle(ui, icon, l.visible, true, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                l.visible,
+                true,
+                tip,
+                &format!("{}: visible", l.name),
+            )
+            .clicked()
+            {
                 want.commands.push(props(LayerProps {
                     visible: Some(!l.visible),
                     ..LayerProps::default()
@@ -636,7 +672,16 @@ fn layer_row(
                 ),
                 (false, false) => ("ui.export_off", "Not exported: click to include"),
             };
-            if icon_toggle(ui, icon, exported, !reference, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                exported,
+                !reference,
+                tip,
+                &format!("{}: exported", l.name),
+            )
+            .clicked()
+            {
                 want.commands.push(props(LayerProps {
                     export_enabled: Some(!l.export_enabled),
                     ..LayerProps::default()
@@ -748,6 +793,7 @@ fn operation_chip(
         ),
     };
     let r = op_chip::chip(ui, kind, foreign.is_some()).on_hover_text(tip);
+    let r = crate::theme::named(r, &format!("{}: operation {}", l.name, kind.name()));
     egui::Popup::menu(&r)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
