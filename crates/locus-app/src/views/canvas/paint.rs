@@ -378,6 +378,8 @@ impl AppState {
 
     /// The palette in the tool strip (m6-design §5).
     pub(crate) fn paint_options_ui(&mut self, ui: &mut egui::Ui) {
+        // Whose options these are, so the row is easy to find.
+        ui.label(egui::RichText::new("Paint brush").strong());
         let p = &mut self.tools.paint;
         ui.label("Smoothing");
         ui.add(egui::Slider::new(&mut p.smoothing, 0.0..=100.0).integer())
