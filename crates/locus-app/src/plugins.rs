@@ -396,7 +396,7 @@ impl Plugins {
     }
 
     fn install(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus plugin", &["locusplugin"])
             .pick_file()
         else {
@@ -436,7 +436,10 @@ impl Plugins {
             }
         };
         let (name, exts) = exts;
-        let Some(path) = rfd::FileDialog::new().add_filter(&name, &exts).pick_file() else {
+        let Some(path) = crate::owner::file_dialog()
+            .add_filter(&name, &exts)
+            .pick_file()
+        else {
             return;
         };
         // The layer is named after the file (no directory), like a document title.
@@ -610,11 +613,9 @@ impl Plugins {
         self.manage_window(ctx);
         if let Some(msg) = self.message.clone() {
             crate::dialog::Dialog::new("Plugins")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.message = None;

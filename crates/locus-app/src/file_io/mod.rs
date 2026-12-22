@@ -133,6 +133,9 @@ pub struct FileIo {
     recent: Vec<PathBuf>,
     error: Option<String>,
     notice: Option<String>,
+    /// What a save or export just did, for the status bar's live region:
+    /// taken by the app once (#642).
+    done: Option<String>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
     /// Said with the next reference import's result: an animated GIF or
@@ -172,6 +175,11 @@ pub struct FileIo {
 }
 
 impl FileIo {
+    #[cfg(test)]
+    pub(crate) fn set_error_for_test(&mut self, msg: &str) {
+        self.error = Some(msg.to_owned());
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
@@ -186,6 +194,7 @@ impl FileIo {
             recent: recent.into_iter().take(MAX_RECENT).collect(),
             error: None,
             notice: None,
+            done: None,
             reference_notice: None,
             import_note: None,
             reference_kind: Insert::Any,
@@ -235,6 +244,29 @@ impl FileIo {
         }
     }
 
+    /// A request to close the window with unsaved work is turned into the
+    /// "Unsaved changes" question (#819). Called from `App::logic`, which
+    /// eframe runs even while the window is minimised or hidden: `App::ui`
+    /// doesn't run then, and eframe closes the window unless a frame sent
+    /// `CancelClose`. The window comes back to the front for the question.
+    /// Reads the raw input (`i.raw`), which the logic-only path updates;
+    /// the processed `i.viewport()` is still the last full pass's there.
+    /// A request eframe keeps for the next pass is seen twice; that is
+    /// harmless, the question is already open and nothing is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close_requested(&mut self, ctx: &egui::Context, canvas: &AppState) {
+        if ctx.input(|i| i.raw.viewport().close_requested())
+            && !self.allow_close
+            && (self.dirty(canvas) || self.profiles.unsaved())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.pending = Some(Action::Quit);
+            self.pending_front = true;
+        }
+    }
+
     fn dirty(&self, canvas: &AppState) -> bool {
         canvas.document() != &self.baseline
     }
@@ -279,16 +311,6 @@ impl FileIo {
             self.save(canvas, false);
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_close
-            && (self.dirty(canvas) || self.profiles.unsaved())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Action::Quit);
-            self.pending_front = true;
-        }
-
         #[cfg(target_arch = "wasm32")]
         self.web_update(ctx, canvas, settings);
 
@@ -300,6 +322,11 @@ impl FileIo {
     /// machine-profile picker, which validates first (SPEC §8).
     pub fn open_export(&mut self, canvas: &AppState, settings: &Settings) {
         self.begin_profile_export(canvas, settings);
+    }
+
+    /// What a save or export just did, once, to be said in the status bar.
+    pub fn take_done(&mut self) -> Option<String> {
+        self.done.take()
     }
 
     /// The app bar's Save (#324): as File ▸ Save.
@@ -560,7 +587,7 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_import_brushes(&mut self, canvas: &mut AppState, settings: &mut Settings) {
         use std::io::Read;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus brushes", &["locusbrush"])
             .pick_file()
         else {
@@ -603,7 +630,7 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_import_library(&mut self) {
         use std::io::Read;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus library", &["locuslib", "locusbrush"])
             .pick_file()
         else {
@@ -674,7 +701,7 @@ impl FileIo {
     pub fn begin_import_reference(&mut self, canvas: &mut AppState, kind: Insert) {
         use std::io::Read;
         self.reference_kind = kind;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter(kind.label(), kind.extensions())
             .pick_file()
         else {
@@ -746,12 +773,9 @@ impl FileIo {
         let (mut import, mut cancel) = (false, false);
         let text = large_image_text(&img.plan, img.bytes.len());
         crate::dialog::Dialog::new("Large image")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .short()
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(text);
+                crate::dialog::body(ui, |ui| ui.label(text));
                 let kind = crate::dialog::Confirm::Primary;
                 let a = crate::dialog::footer(ui, "Import downsampled", "Cancel", kind, Ok(()));
                 import = a == Some(crate::dialog::Answer::Confirm);
@@ -829,6 +853,7 @@ impl FileIo {
         web::Web::download(&name, text.as_bytes(), "application/octet-stream");
         self.name = Some(name);
         self.baseline = canvas.document().clone();
+        self.done = Some("Saved: the browser is downloading the file".to_owned());
         true
     }
 
@@ -851,6 +876,7 @@ impl FileIo {
                 self.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.path = Some(path.clone());
                 self.remember(path);
+                self.done = Some("Saved".to_owned());
                 true
             }
             Err(msg) => {
@@ -947,6 +973,10 @@ impl FileIo {
             &done.bytes,
             &done.mime,
         );
+        self.done = Some(format!(
+            "Exported {}: the browser is downloading the file",
+            format.to_uppercase()
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -963,8 +993,9 @@ impl FileIo {
         ) else {
             return;
         };
-        if let Err(msg) = write_atomic(&path, &done.bytes) {
-            self.error = Some(msg);
+        match write_atomic(&path, &done.bytes) {
+            Ok(()) => self.done = Some(format!("Exported {}", format.to_uppercase())),
+            Err(msg) => self.error = Some(msg),
         }
     }
 
@@ -1006,6 +1037,10 @@ impl FileIo {
             Ok(bytes) => {
                 let stem = self.name.as_deref().map_or("untitled", strip_ext);
                 web::Web::download(&format!("{stem}.zip"), &bytes, "application/zip");
+                self.done = Some(format!(
+                    "Exported {} files as one zip: the browser is downloading it",
+                    files.len()
+                ));
             }
             Err(e) => self.error = Some(format!("Export failed: {e}.")),
         }
@@ -1018,7 +1053,7 @@ impl FileIo {
         let Some(files) = self.per_layer_files(format, prepared) else {
             return;
         };
-        let Some(dir) = rfd::FileDialog::new()
+        let Some(dir) = crate::owner::file_dialog()
             .set_title("Export each layer to a folder")
             .pick_folder()
         else {
@@ -1030,7 +1065,7 @@ impl FileIo {
             .map(|(n, _)| n.as_str())
             .collect();
         if !existing.is_empty() {
-            let answer = rfd::MessageDialog::new()
+            let answer = crate::owner::message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Replace existing files?")
                 .set_description(format!(
@@ -1050,6 +1085,7 @@ impl FileIo {
                 return;
             }
         }
+        self.done = Some(format!("Exported {} files", files.len()));
     }
 
     /// Run the registered exporter; a failure is shown to the user, never a crash.
@@ -1456,9 +1492,7 @@ impl FileIo {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
                 .front(std::mem::take(&mut self.pending_front))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     ui.label("Save your changes before continuing?");
                     ui.horizontal(|ui| {
@@ -1469,9 +1503,10 @@ impl FileIo {
                             choice = Some(false);
                         }
                         let kind = crate::dialog::Confirm::Destructive;
-                        if ui.button("Cancel").clicked()
-                            || crate::dialog::keys(ui, kind, false).is_some()
-                        {
+                        // Cancel is the safe button: the keyboard starts there.
+                        let cancel = ui.button("Cancel");
+                        crate::dialog::focus_when_opens(ui, &cancel);
+                        if cancel.clicked() || crate::dialog::keys(ui, kind, false).is_some() {
                             self.pending = None;
                         }
                     });
@@ -1490,11 +1525,9 @@ impl FileIo {
         }
         if let Some(msg) = self.notice.clone() {
             crate::dialog::Dialog::new("Restored")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     ui.weak("Autosave is stored in this browser only.");
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
@@ -1505,11 +1538,9 @@ impl FileIo {
         self.large_image_dialog(ctx, canvas);
         if let Some(msg) = self.reference_notice.clone() {
             crate::dialog::Dialog::new("Reference imported")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.reference_notice = None;
@@ -1517,17 +1548,15 @@ impl FileIo {
                 });
         }
         if let Some(msg) = self.error.clone() {
-            crate::dialog::Dialog::new("Error")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(msg);
-                    let kind = crate::dialog::Confirm::Primary;
-                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
-                        self.error = None;
-                    }
-                });
+            crate::dialog::Dialog::new("Error").short().show(ctx, |ui| {
+                // Said at once by a screen reader, and again with the
+                // OK button the dialog opens on (#642).
+                crate::dialog::message(ui, msg);
+                let kind = crate::dialog::Confirm::Primary;
+                if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
+                    self.error = None;
+                }
+            });
         }
     }
 }
@@ -1789,7 +1818,7 @@ fn profile_picker(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn import_profile_dialog(settings: &mut Settings) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::owner::file_dialog()
         .add_filter("Machine profile", &["json"])
         .pick_file()
     else {
@@ -1851,14 +1880,14 @@ fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_open() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+    crate::owner::file_dialog()
         .add_filter("Locus document", &["locus"])
         .pick_file()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_save(name: &str, ext: &str, filter: &str) -> Option<PathBuf> {
-    let path = rfd::FileDialog::new()
+    let path = crate::owner::file_dialog()
         .add_filter(filter, &[ext])
         .set_file_name(name)
         .save_file()?;
@@ -1966,36 +1995,78 @@ mod tests {
         ed.into_document()
     }
 
-    /// #712: closing the window with unsaved machine profile edits asks, as
-    /// an unsaved document does, though the document is unchanged.
+    /// One close request through eframe's logic-only path (#819): what runs
+    /// while the window is minimised, when `App::ui` doesn't. Returns the
+    /// viewport commands the check sent.
+    fn logic_close(
+        ctx: &egui::Context,
+        files: &mut FileIo,
+        canvas: &AppState,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let out = ctx.run_logic(&input, |c| {
+            files.close_requested(c, canvas);
+        });
+        out.viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// #712, #819: closing the window with unsaved machine profile edits
+    /// asks, as an unsaved document does, though the document is unchanged.
     #[test]
     fn closing_with_unsaved_profile_edits_asks_first() {
         let ctx = egui::Context::default();
         let mut files = FileIo::new(&ctx, None);
-        let mut canvas = AppState::default();
+        let canvas = AppState::default();
         let mut settings = Settings::default();
         let mut p = profiles::all(&settings)[0].clone();
         p.id = "mine".into();
         settings.library.machines.push(p.clone());
-        let frame =
-            |files: &mut FileIo, canvas: &mut AppState, settings: &mut Settings, close: bool| {
-                let mut input = egui::RawInput::default();
-                if close {
-                    input
-                        .viewports
-                        .entry(egui::ViewportId::ROOT)
-                        .or_default()
-                        .events
-                        .push(egui::ViewportEvent::Close);
-                }
-                ctx.run_ui(input, |ui| files.update(ui.ctx(), canvas, settings))
-                    .cleared()
-            };
-        frame(&mut files, &mut canvas, &mut settings, false);
         p.name = "Changed".into();
         files.profiles.edit_for_test(p);
-        frame(&mut files, &mut canvas, &mut settings, true);
+        let cmds = logic_close(&ctx, &mut files, &canvas);
         assert!(matches!(files.pending, Some(Action::Quit)));
+        assert!(cmds.contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    /// #819: a dirty document cancels the close, brings the window back from
+    /// minimised and asks; a clean one, or one the user already allowed to
+    /// close, is left to close.
+    #[test]
+    fn close_request_in_the_logic_pass_asks_only_when_dirty() {
+        let ctx = egui::Context::default();
+        let canvas = AppState::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.baseline = canvas.document().clone(); // clean
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(files.pending.is_none(), "a clean document closes");
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
+
+        files.baseline = sample(); // differs from the canvas: unsaved changes
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(matches!(files.pending, Some(Action::Quit)));
+        for c in [
+            egui::ViewportCommand::CancelClose,
+            egui::ViewportCommand::Minimized(false),
+            egui::ViewportCommand::Focus,
+        ] {
+            assert!(cmds.contains(&c), "missing {c:?}");
+        }
+
+        let mut files = FileIo::new(&ctx, None);
+        files.baseline = sample();
+        files.allow_close = true;
+        let cmds = logic_close(&ctx, &mut files, &canvas);
+        assert!(files.pending.is_none());
+        assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
     }
 
     #[test]
@@ -2069,6 +2140,25 @@ mod tests {
         push_recent(&mut r, PathBuf::from("f10"));
         assert_eq!(r[0], PathBuf::from("f10"));
         assert_eq!(r.iter().filter(|p| p.as_os_str() == "f10").count(), 1);
+    }
+
+    /// #642: a finished save is said once; a failed one is an error and
+    /// says nothing was saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_says_so_once_and_a_failed_save_does_not() {
+        let dir = scratch("said");
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        files.path = Some(dir.join("a.locus"));
+        assert!(files.save(&canvas, false));
+        assert_eq!(files.take_done().as_deref(), Some("Saved"));
+        assert_eq!(files.take_done(), None, "said once");
+        files.path = Some(dir.join("missing").join("a.locus"));
+        assert!(!files.save(&canvas, false));
+        assert_eq!(files.take_done(), None);
+        assert!(files.error.is_some());
     }
 
     /// #698: what the Export window writes for an Engrave Fill layer with a
