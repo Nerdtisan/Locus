@@ -288,6 +288,7 @@ impl<'open> Dialog<'open> {
             note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
+                block_behind_modal(ui);
                 let r = add.take().map(|f| f(ui));
                 (r, ui.min_rect())
             });
@@ -556,6 +557,17 @@ fn modal_opened(ctx: &Context, front: bool) {
             ViewportId::ROOT,
             ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical),
         );
+    }
+}
+
+/// Call first in the content of any other Locus window (a form, a floated
+/// pane): while a short dialog is open in the main window, nothing in this
+/// window can be pressed or typed into, so nobody can press Export again
+/// behind its own error. Closing the window still works.
+pub(crate) fn block_behind_modal(ui: &mut Ui) {
+    if modal_open(ui.ctx()) {
+        ui.disable();
+        keep_keys(ui.ctx());
     }
 }
 

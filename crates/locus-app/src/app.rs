@@ -461,6 +461,8 @@ impl App {
                         });
                     });
                     egui::CentralPanel::default_margins().show(ui, |ui| {
+                        // A short dialog open in the main window blocks this one too.
+                        crate::dialog::block_behind_modal(ui);
                         egui::ScrollArea::both().show(ui, |ui| viewer.ui(ui, &mut tab));
                     });
                     // The canvas has drawn already: it takes this next frame.
@@ -1402,6 +1404,12 @@ impl eframe::App for App {
         self.tab_dropped_outside(&ctx, dragged, dock_rect, origin);
         self.promote_floating(&ctx);
         self.pane_windows(&ctx);
+        // Its dialog is drawn here, in the main window, wherever the Browser
+        // is (docked or floated), so a screen reader can read it (#642).
+        self.panes
+            .browser
+            .layers
+            .layer_dialog(&mut self.state, &ctx, &self.settings);
         crate::views::machine_profile::profile_offer_window(&ctx, &mut self.state);
         let mut cx = cx!(self);
         if !marking_keys {
@@ -2993,6 +3001,36 @@ mod clicks {
                 .and_then(|i| i.label.clone())
         });
         assert_eq!(info.as_deref(), Some("OK"));
+    }
+
+    /// #642 (owner, 2026-12-22): Delete layer from a Browser floated into its
+    /// own window is still drawn in the main window, where a screen reader
+    /// can read it, and the floated window behind it takes nothing.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_dialog_from_a_floated_browser_is_drawn_in_the_main_window() {
+        let mut rig = Rig::new();
+        rig.ctx.set_embed_viewports(false);
+        rig.app.undock(
+            Tab::Browser,
+            egui::pos2(160.0, 140.0),
+            egui::vec2(360.0, 480.0),
+        );
+        rig.app.state.apply_reporting(&locus_doc::Command::AddLayer {
+            name: "Second".to_owned(),
+            colour: [1, 2, 3],
+            operation: locus_doc::OperationKind::Draw.default_operation(),
+        });
+        let l2 = *rig.app.state.document().layers().keys().next_back().unwrap();
+        let plan = rig.app.state.document().layer_deletion(l2).unwrap();
+        rig.app.panes.browser.layers.dialog_for_test(l2, plan);
+        let (nodes, _) = tree_after(&mut rig, 6);
+        assert!(
+            nodes.iter().any(|n| n.role() == egui::accesskit::Role::Dialog
+                && n.label() == Some("Delete layer")),
+            "the dialog is not in the main window's tree"
+        );
+        assert!(crate::dialog::modal_open(&rig.ctx));
     }
 
     /// #642: the list is closed by default (it gets long quickly). Picking in

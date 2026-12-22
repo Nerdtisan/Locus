@@ -185,7 +185,6 @@ impl LayersView {
                 Err(e) => app.doc.notice = Some(e.to_string()),
             }
         }
-        self.layer_dialog(app, ui.ctx(), settings);
     }
 
     /// Runs the confirmed command and decides whether the dialog stays. A
@@ -211,7 +210,7 @@ impl LayersView {
     }
 
     /// The lock / delete confirmation (SPEC §4 rules 3 and 4).
-    fn layer_dialog(&mut self, app: &mut AppState, ctx: &egui::Context, settings: &Settings) {
+    pub(crate) fn layer_dialog(&mut self, app: &mut AppState, ctx: &egui::Context, settings: &Settings) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
