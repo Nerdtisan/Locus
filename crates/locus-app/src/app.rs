@@ -3399,6 +3399,145 @@ mod clicks {
         }
     }
 
+    /// The widths of the lines and circles painted in one frame.
+    fn stroke_widths(out: &egui::FullOutput) -> std::collections::BTreeSet<u32> {
+        use egui::epaint::Shape;
+        fn walk(s: &Shape, into: &mut std::collections::BTreeSet<u32>) {
+            let mut add = |w: f32| {
+                into.insert((w * 10.0).round() as u32);
+            };
+            match s {
+                Shape::Path(p) => add(p.stroke.width),
+                Shape::LineSegment { stroke, .. } => add(stroke.width),
+                Shape::Circle(c) => add(c.stroke.width),
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, into)),
+                _ => {}
+            }
+        }
+        let mut widths = std::collections::BTreeSet::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut widths);
+        }
+        widths
+    }
+
+    /// #642 (WCAG 1.4.1): normal, hovered and selected geometry differ in
+    /// how it is drawn, not only in its colour: a hover is a little
+    /// thicker, a selection thicker still, with a casing and a halo.
+    #[test]
+    fn selected_hovered_and_plain_curves_differ_in_width_not_only_colour() {
+        let mut rig = Rig::with_a_selected_line();
+        let Some(line) = rig
+            .app
+            .state
+            .doc
+            .scene
+            .items
+            .iter()
+            .find(|i| matches!(i.shape, crate::scene::Shape::Line(_)))
+            .map(|i| i.id)
+        else {
+            panic!("no line")
+        };
+        let selected = stroke_widths(&rig.frame(Vec::new()));
+        rig.app.state.selection.items.clear();
+        rig.app.state.rebuild();
+        let plain = stroke_widths(&rig.frame(Vec::new()));
+        // Highlighted as a hover is: by the list, the drop path.
+        rig.app.state.selection.highlight = std::iter::once(line).collect();
+        let hovered = stroke_widths(&rig.frame(Vec::new()));
+        assert!(plain.contains(&16), "ordinary curves are 1.6 pt: {plain:?}");
+        assert!(hovered.contains(&24), "hover is 2.4 pt: {hovered:?}");
+        assert!(!plain.contains(&24));
+        // Selected: the 3.2 pt line, its 5.6 pt casing, its 9.2 pt halo.
+        for w in [32, 56, 92] {
+            assert!(selected.contains(&w), "{w} missing from {selected:?}");
+            assert!(!plain.contains(&w) && !hovered.contains(&w));
+        }
+    }
+
+    /// #642: Select all on 3 000 curves draws each three times (halo, casing,
+    /// line) and must stay cheap. Bounds are loose (this also runs in a
+    /// debug build); the figure is printed for release runs.
+    #[test]
+    fn select_all_on_three_thousand_curves_stays_fast() {
+        use locus_doc::{Command, Geom};
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        let layer = rig.app.state.active_layer();
+        let mut commands = Vec::new();
+        let mut next = 2_u64; // ids follow the layer's, one per entity
+        let add = |geom| Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom,
+        };
+        for i in 0..1_500 {
+            let (x, y) = (f64::from(i % 50) * 5.0, f64::from(i / 50) * 5.0);
+            commands.push(add(Geom::Point {
+                pos: Vec2::new(x, y),
+            }));
+            commands.push(add(Geom::Circle {
+                center: locus_doc::EntityId::new(next),
+                radius: 1.5,
+            }));
+            next += 2;
+            let (a, b) = (next, next + 1);
+            commands.push(add(Geom::Point {
+                pos: Vec2::new(x, y + 200.0),
+            }));
+            commands.push(add(Geom::Point {
+                pos: Vec2::new(x + 3.0, y + 202.0),
+            }));
+            commands.push(add(Geom::Line {
+                start: locus_doc::EntityId::new(a),
+                end: locus_doc::EntityId::new(b),
+            }));
+            next += 3;
+        }
+        let cmd = Command::Compound {
+            label: "Many curves".to_owned(),
+            commands,
+        };
+        assert!(rig.app.state.apply(&cmd).is_ok());
+        rig.app.state.rebuild();
+        let time = |rig: &mut Rig| {
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                // The shapes are turned into triangles too, as a real frame's are.
+                let out = rig.frame(Vec::new());
+                let ppp = out.pixels_per_point;
+                std::hint::black_box(rig.ctx.tessellate(out.shapes, ppp));
+            }
+            t.elapsed().as_secs_f64() * 100.0 // ms a frame
+        };
+        let plain = time(&mut rig);
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        let selected = time(&mut rig);
+        println!("SELECT-ALL plain {plain:.2} ms, selected {selected:.2} ms a frame");
+        let curves = rig
+            .app
+            .state
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| !matches!(i.shape, crate::scene::Shape::Point(_)))
+            .count();
+        assert_eq!(curves, 3_000);
+        assert!(selected < 2_000.0, "{selected:.1} ms a frame");
+        // A mass selection is still thicker than the rest, without the
+        // halo and casing that cost the time.
+        let widths = stroke_widths(&rig.frame(Vec::new()));
+        assert!(widths.contains(&32), "{widths:?}");
+        assert!(!widths.contains(&92) && !widths.contains(&56), "{widths:?}");
+    }
+
     /// #744: in a draw tool Tab moves between the on-canvas fields only.
     /// It used to move the keyboard focus too, so Enter after two Tabs
     /// placed the shape and pressed whatever had the focus (a menu).

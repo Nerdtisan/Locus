@@ -18,7 +18,7 @@ impl AppState {
             ui.weak("No constraints yet.");
             return;
         }
-        let red = Palette::new(ui.visuals().dark_mode).conflict;
+        let red = Palette::themed(ui.ctx(), ui.visuals().dark_mode).conflict;
         let mut select: Option<Vec<EntityId>> = None;
         let mut action: Option<Command> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {

@@ -34,6 +34,12 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
   and **export** ("Saved", "Exported SVG"), and problems the app reports. An error dialog's
   message is read at once, though focus has not moved into it. A message said twice in a row (Save, Save) gets a trailing space in its accessible name only, so it is announced again: **unproven; on the NVDA checklist**. **Untested with a screen reader.**
+- The canvas's own colours (hover, selection, constraint badges, box selection, move handles, region
+  tints) are at least 3.2:1 against the canvas in Light and Dark, and 4.7:1 in high contrast, where the
+  canvas now goes pure white or black too; a test holds them to it. Your layer and object colours are
+  yours and are not changed. Selection no longer relies on colour: a hovered curve is slightly thicker
+  (2.4 pt), a selected one is twice as thick as an ordinary one (3.2 pt) with a casing and a halo.
+  With more than 400 items selected the halo and casing are left out for speed; the thicker line stays.
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
   of the shape's box.
 
