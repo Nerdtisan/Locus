@@ -342,9 +342,15 @@ impl ColoursView {
 /// A colour as `#rrggbb` text. It is the colour's own text until it is
 /// being typed in, so a change from the picker shows at once; a half-typed or
 /// wrong value changes nothing and is put back when the box is left.
-fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
+///
+/// Shared by the Colours pane and every colour picker (#808); the box is
+/// named for screen readers. A code that is no colour says so beside the box
+/// once it is left (or Enter is pressed), and changes nothing.
+pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     let id = ui.make_persistent_id("hex");
     let focused = ui.memory(|m| m.has_focus(id));
+    // What was typed, kept to judge when the box is left (it is dropped then).
+    let typed = ui.data(|d| d.get_temp::<String>(id));
     if !focused {
         ui.data_mut(|d| d.remove_temp::<String>(id));
     }
@@ -379,10 +385,23 @@ fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     {
         *rgb = parsed;
     }
+    let left = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+    let bad = id.with("bad");
+    if left {
+        let said = typed.as_deref().unwrap_or(&text);
+        let wrong = parse_hex(said).is_none() && !said.trim().is_empty();
+        ui.data_mut(|d| d.insert_temp(bad, wrong));
+    } else if r.has_focus() {
+        ui.data_mut(|d| d.remove_temp::<bool>(bad));
+    }
+    if ui.data(|d| d.get_temp::<bool>(bad)).unwrap_or(false) {
+        ui.colored_label(ui.visuals().error_fg_color, "Not a colour code")
+            .on_hover_text("Type 3 or 6 digits, such as #1f6fd1 or 1f6");
+    }
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
-    r
+    theme::named(r, "Hex colour code")
 }
 
 /// `#rrggbb`, `rrggbb`, `#rgb` or `rgb`.
@@ -626,6 +645,45 @@ mod tests {
         edit.push(egui::Event::Text("ab".to_owned()));
         run(edit, &mut rgb);
         assert_eq!(rgb, [1, 2, 171], "the box showed #010203, not the old text");
+    }
+
+    /// #808: a code that is no colour changes nothing and says so once the
+    /// box is left; a good one says nothing.
+    #[test]
+    fn a_wrong_code_says_so_and_changes_nothing() {
+        for (pasted, wrong) in [("zzz", true), ("#12345", true), ("#ABC", false)] {
+            let ctx = egui::Context::default();
+            let mut rgb = [183, 65, 14];
+            let run = |events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut id = None;
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        id = Some(hex_box(ui, rgb).id);
+                    })
+                    .cleared();
+                id.unwrap()
+            };
+            let id = run(Vec::new(), &mut rgb);
+            ctx.memory_mut(|m| m.request_focus(id));
+            run(Vec::new(), &mut rgb);
+            run(Vec::new(), &mut rgb);
+            run(vec![egui::Event::Paste(pasted.to_owned())], &mut rgb);
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            run(Vec::new(), &mut rgb);
+            let said = ctx
+                .data(|d| d.get_temp::<bool>(id.with("bad")))
+                .unwrap_or(false);
+            assert_eq!(said, wrong, "{pasted:?}");
+            if wrong {
+                assert_eq!(rgb, [183, 65, 14], "{pasted:?} changes nothing");
+            } else {
+                assert_eq!(rgb, [0xaa, 0xbb, 0xcc]);
+            }
+        }
     }
 
     /// Owner, a5c: pasting a colour into the hex box did nothing. The box
