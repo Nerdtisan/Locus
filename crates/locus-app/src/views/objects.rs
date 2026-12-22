@@ -75,7 +75,7 @@ pub(crate) fn label(state: &AppState, id: EntityId, units: Units) -> String {
 }
 
 fn pick_key() -> egui::Id {
-    egui::Id::new("objects-list-pick")
+    egui::Id::unique("objects-list-pick")
 }
 
 /// The Objects list just changed the selection: the row itself says

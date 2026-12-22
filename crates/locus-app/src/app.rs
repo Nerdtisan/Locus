@@ -1043,7 +1043,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 // says "selected" itself, and saying it twice is noise. The
                 // setting only flips when the words do, so it never says an
                 // old selection again (#642).
-                let key = egui::Id::new("status-selection-live");
+                let key = egui::Id::unique("status-selection-live");
                 let polite = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(key)) {
                     Some((old, live)) if old == said => live,
                     _ => !crate::views::objects::picked_here(ui.ctx()),
@@ -2941,10 +2941,7 @@ mod clicks {
         let (nodes, _) = tree_after(&mut rig, 5);
         assert_eq!(rig.app.state.selection.items.len(), 1);
         let live = selection_live(&nodes);
-        assert!(
-            live.contains(&Some(egui::accesskit::Live::Off)),
-            "{live:?}"
-        );
+        assert!(live.contains(&Some(egui::accesskit::Live::Off)), "{live:?}");
         assert!(
             !live.contains(&Some(egui::accesskit::Live::Polite)),
             "{live:?}"
@@ -2965,12 +2962,16 @@ mod clicks {
             n.value()
                 .is_some_and(|v| v.starts_with("Could not open the file"))
         });
-        let msg = msg.expect("the message is in the tree");
+        let Some(msg) = msg else {
+            panic!("the message is not in the tree");
+        };
         assert_eq!(msg.live(), Some(egui::accesskit::Live::Assertive));
-        let ok = nodes
+        let Some(ok) = nodes
             .iter()
             .find(|n| n.label() == Some("OK") && n.role() == egui::accesskit::Role::Button)
-            .expect("an OK button");
+        else {
+            panic!("no OK button");
+        };
         assert!(
             ok.description()
                 .is_some_and(|d| d.starts_with("Could not open")),
@@ -2978,7 +2979,9 @@ mod clicks {
             ok.description()
         );
         assert!(focus.is_some(), "no focus in the dialog");
-        let focused = rig.ctx.memory(|m| m.focused()).expect("focused");
+        let Some(focused) = rig.ctx.memory(|m| m.focused()) else {
+            panic!("nothing has the focus");
+        };
         let info = rig.ctx.viewport(|v| {
             v.prev_pass
                 .widgets
