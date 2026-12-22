@@ -73,11 +73,23 @@ pub(crate) struct RegionUi {
     /// The shaded look of the selected regions and their total area, each
     /// for what it was worked out on (#817): "Select all regions" on a trace
     /// is thousands, and a frame that changed nothing reuses them.
-    shade: RefCell<Option<(u64, Arc<Mesh>)>>,
+    shade: RefCell<Option<Shade>>,
+    /// The view of the last frame that drew the shade: while it moves, the
+    /// kept shade follows it instead of being worked out again (#822).
+    seen: std::cell::Cell<Option<[u64; 3]>>,
     area: RefCell<Option<(u64, f64)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
     /// Why each boolean that isn't following its shapes can't (#708).
     unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
+}
+
+/// The selected regions' shaded look, in screen points for the view it was
+/// built at.
+#[derive(Debug)]
+struct Shade {
+    sig: u64,
+    view: View,
+    mesh: Arc<Mesh>,
 }
 
 type Unfollowables = std::collections::BTreeMap<BooleanId, locus_doc::follow::Unfollowable>;
@@ -240,6 +252,23 @@ fn fill_with(
 /// [`fill_with`] adding to `mesh`: several regions of one colour can share a
 /// mesh (their quads keep their order, so see-through areas blend as when
 /// drawn one by one).
+/// `mesh`, built for `from`, moved and scaled to `to` (#822): the same
+/// shape a whole-view change would draw, to the point's width.
+fn carried(mesh: &Mesh, from: &View, to: &View, rect: Rect) -> Mesh {
+    let k = to.pt_per_mm / from.pt_per_mm;
+    let c = rect.center();
+    let dx = (from.center.x - to.center.x) * to.pt_per_mm;
+    let dy = -(from.center.y - to.center.y) * to.pt_per_mm;
+    let mut out = mesh.clone();
+    for v in &mut out.vertices {
+        v.pos = Pos2::new(
+            (f64::from(c.x) + (f64::from(v.pos.x - c.x)) * k + dx) as f32,
+            (f64::from(c.y) + (f64::from(v.pos.y - c.y)) * k + dy) as f32,
+        );
+    }
+    out
+}
+
 fn fill_into(
     mesh: &mut Mesh,
     view: &View,
@@ -1640,15 +1669,39 @@ impl AppState {
             // thousand regions would otherwise clone, allocate and grow a
             // mesh each, every frame (#817).
             let shaded = with_alpha(t.selected, 80);
-            let sig = self.shade_signature(view, rect, shaded);
-            let kept = self
+            let sig = self.shade_signature(rect, shaded);
+            let bits = [view.center.x, view.center.y, view.pt_per_mm].map(f64::to_bits);
+            let moving = self
+                .selection
+                .regions
+                .seen
+                .replace(Some(bits))
+                .is_some_and(|b| b != bits);
+            let held = self
                 .selection
                 .regions
                 .shade
                 .borrow()
                 .as_ref()
-                .filter(|(s, _)| *s == sig)
-                .map(|(_, m)| Arc::clone(m));
+                .filter(|h| h.sig == sig)
+                .map(|h| (h.view, Arc::clone(&h.mesh)));
+            // The same shade, at this view: as built, or carried along with
+            // the view while it moves (not far: past 0.6 to 1.7 times the zoom it
+            // was built at its rows would show as blocks) and worked out again
+            // once it rests.
+            let kept = held.and_then(|(at, mesh)| {
+                let same = [at.center.x, at.center.y, at.pt_per_mm].map(f64::to_bits) == bits;
+                if same {
+                    Some(mesh)
+                } else if moving && (0.6..=1.7).contains(&(view.pt_per_mm / at.pt_per_mm)) {
+                    painter
+                        .ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(60));
+                    Some(Arc::new(carried(&mesh, &at, view, rect)))
+                } else {
+                    None
+                }
+            });
             let mut mesh = kept.is_none().then(Mesh::default);
             let mut scratch = Scratch::default();
             let mut loops: Vec<&Loop> = Vec::new();
@@ -1668,7 +1721,11 @@ impl AppState {
                 (Some(m), _) => m,
                 (None, mesh) => {
                     let m = Arc::new(mesh.unwrap_or_default());
-                    *self.selection.regions.shade.borrow_mut() = Some((sig, Arc::clone(&m)));
+                    *self.selection.regions.shade.borrow_mut() = Some(Shade {
+                        sig,
+                        view: *view,
+                        mesh: Arc::clone(&m),
+                    });
                     m
                 }
             };
@@ -1933,14 +1990,11 @@ impl AppState {
 
     /// What the selected regions' shaded look was drawn for: the document,
     /// the selection, the view and the colour (#817).
-    fn shade_signature(&self, view: &View, rect: Rect, colour: Color32) -> u64 {
+    fn shade_signature(&self, rect: Rect, colour: Color32) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.doc.scene_stamp.hash(&mut h);
         self.selection.regions.selected.hash(&mut h);
-        [view.center.x, view.center.y, view.pt_per_mm]
-            .map(f64::to_bits)
-            .hash(&mut h);
         [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
             .map(f32::to_bits)
             .hash(&mut h);
@@ -2108,23 +2162,56 @@ mod tests {
         let (mut c, _, _) = three_squares();
         c.select_regions(false);
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let v = c.view.camera;
         let col = Color32::RED;
-        let sig = c.shade_signature(&v, rect, col);
-        assert_eq!(sig, c.shade_signature(&v, rect, col), "same again");
-        let zoomed = View {
-            pt_per_mm: v.pt_per_mm * 2.0,
-            ..v
-        };
-        assert_ne!(sig, c.shade_signature(&zoomed, rect, col), "zoomed");
-        assert_ne!(sig, c.shade_signature(&v, rect, Color32::BLUE), "colour");
+        let sig = c.shade_signature(rect, col);
+        assert_eq!(sig, c.shade_signature(rect, col), "same again");
+        let rect2 = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 600.0));
+        assert_ne!(sig, c.shade_signature(rect2, col), "resized");
+        assert_ne!(sig, c.shade_signature(rect, Color32::BLUE), "colour");
         let before = c.region_summary().unwrap();
         c.select_regions(true);
-        assert_ne!(sig, c.shade_signature(&v, rect, col), "selection");
+        assert_ne!(sig, c.shade_signature(rect, col), "selection");
         let layer = c.region_summary().unwrap();
         assert_ne!(before, layer, "the area follows the selection");
         c.select_regions(false);
         assert_eq!(before, c.region_summary().unwrap());
+    }
+
+    /// #822: a shade carried to another view is where that view would draw it.
+    #[test]
+    fn a_carried_shade_lands_where_the_new_view_draws_it() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let a = View {
+            center: Vec2::new(3.0, -2.0),
+            pt_per_mm: 4.0,
+        };
+        let world = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 5.0)];
+        let at = |v: &View, w: Vec2| v.to_screen(w, rect);
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(
+            Rect::from_two_pos(at(&a, world[0]), at(&a, world[1])),
+            Color32::RED,
+        );
+        for b in [
+            View {
+                center: Vec2::new(-30.0, 11.0),
+                pt_per_mm: 4.0,
+            },
+            View {
+                center: Vec2::new(3.0, -2.0),
+                pt_per_mm: 9.5,
+            },
+            View {
+                center: Vec2::new(20.0, 40.0),
+                pt_per_mm: 0.7,
+            },
+        ] {
+            let m = carried(&mesh, &a, &b, rect);
+            let want = Rect::from_two_pos(at(&b, world[0]), at(&b, world[1]));
+            let got = m.calc_bounds();
+            assert!((got.min - want.min).length() < 0.01, "{:?} {:?}", got, want);
+            assert!((got.max - want.max).length() < 0.01, "{:?} {:?}", got, want);
+        }
     }
 
     /// #817: a boolean's result is picked once and the areas it replaced
