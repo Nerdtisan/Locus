@@ -177,6 +177,24 @@ impl Sketcher {
     /// says so (§10: files degrade gracefully).
     #[must_use]
     pub fn new(doc: Document) -> Self {
+        let mut s = Self::solved(doc);
+        s.refresh();
+        s
+    }
+
+    /// [`Self::new`] for a scratch copy that is only asked where things end
+    /// up (planning a move, #818): solved, with the solve state, but the
+    /// regions are left until something asks for them. Detecting them first
+    /// cost seconds on a traced drawing (a cold arc cache and a full
+    /// detection) and nothing read them.
+    #[must_use]
+    pub(crate) fn planning(doc: Document) -> Self {
+        let mut s = Self::solved(doc);
+        s.refresh_state();
+        s
+    }
+
+    fn solved(doc: Document) -> Self {
         let mut s = Self {
             editor: Editor::new(doc),
             solver: ls::LmSolver::new(),
@@ -197,7 +215,6 @@ impl Sketcher {
         if let Ok(Some(sol)) = solve_late(&mut s.solver, s.editor.document()) {
             let _ = s.editor.apply_solution_unrecorded(&sol);
         }
-        s.refresh();
         s
     }
 
@@ -1528,6 +1545,26 @@ mod following_708 {
         })
         .unwrap();
         (BUILDS.get(), PLACES.get())
+    }
+
+    /// A sketcher made to plan a move (#818) solves and says where it
+    /// stands, but works no regions out until asked, and then gets the ones
+    /// a full one has.
+    #[test]
+    fn a_planning_sketcher_waits_with_its_regions() {
+        let mut s = Sketcher::new(Document::new());
+        rect(&mut s, 0.0, 0.0);
+        rect(&mut s, 20.0, 10.0);
+        let doc = s.document().clone();
+        let full = Sketcher::new(doc.clone());
+        let plan = Sketcher::planning(doc);
+        assert_eq!(full.region_detections(), 1);
+        assert_eq!(plan.region_detections(), 0);
+        assert!(plan.regions_pending());
+        assert_eq!(plan.state(), full.state());
+        assert_eq!(plan.document(), full.document());
+        assert_eq!(plan.regions(), full.regions());
+        assert_eq!(plan.region_detections(), 1);
     }
 
     /// Following must not rebuild the outlines' curves once per boolean or
