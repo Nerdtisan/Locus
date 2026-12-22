@@ -1960,6 +1960,119 @@ mod tests {
         }
     }
 
+    /// Two squares on the first layer, one on a second, and the area under
+    /// each: what Select all regions works on (#817).
+    #[allow(clippy::unwrap_used)]
+    fn three_squares() -> (AppState, locus_doc::LayerId, locus_doc::LayerId) {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let first = c.active_layer();
+        c.set_tool(Tool::RectCorner);
+        let square = |c: &mut AppState, x: f64| {
+            for p in [(x, 0.0), (x + 30.0, 30.0)] {
+                let p = Vec2::new(p.0, p.1);
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+        };
+        square(&mut c, 0.0);
+        square(&mut c, 100.0);
+        c.apply_reporting(&Command::AddLayer {
+            name: "Second".to_owned(),
+            colour: [1, 2, 3],
+            operation: locus_doc::OperationKind::Draw.default_operation(),
+        });
+        let second = *c.document().layers().keys().next_back().unwrap();
+        c.doc.active_layer = second;
+        square(&mut c, 200.0);
+        c.set_tool(Tool::Select);
+        (c, first, second)
+    }
+
+    /// #817: Select all regions picks every area and lets paths and points
+    /// go; the layer's picks only the active layer's; locked layers' are
+    /// left; setting a fill on all of them is one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn select_all_regions_picks_the_areas_and_nothing_else() {
+        let (mut c, first, second) = three_squares();
+        assert_eq!(c.regions().len(), 3);
+        c.select_all();
+        assert!(!c.selection.items.is_empty());
+        assert_eq!(c.select_regions(false), 3);
+        assert!(c.selection.items.is_empty(), "no paths or points");
+        assert_eq!(c.selection.regions.selected.len(), 3);
+        assert_eq!(
+            crate::views::objects::selection_text(&c),
+            "3 regions selected"
+        );
+        c.doc.active_layer = second;
+        assert_eq!(c.select_regions(true), 1);
+        c.doc.active_layer = first;
+        assert_eq!(c.select_regions(true), 2);
+        c.apply_reporting(&Command::SetLayerLocked {
+            id: first,
+            locked: true,
+        });
+        assert_eq!(c.select_regions(false), 1, "the locked layer's are left");
+        c.apply_reporting(&Command::SetLayerLocked {
+            id: first,
+            locked: false,
+        });
+        // One fill for all of them is one undo step.
+        assert_eq!(c.select_regions(false), 3);
+        let keys: Vec<_> = c.selection.regions.selected.iter().cloned().collect();
+        let before = c.undo_label().map(str::to_owned);
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: keys.clone(),
+            fill: Some(locus_doc::region_fill::RegionFill::colour([200, 30, 30])),
+        });
+        for k in &keys {
+            assert_eq!(c.resolved_fill(k).unwrap().painted(), Some([200, 30, 30]));
+        }
+        c.undo();
+        assert_eq!(c.undo_label().map(str::to_owned), before);
+    }
+
+    /// #817: a boolean's result is picked once and the areas it replaced
+    /// are not, as a click would have it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn select_all_regions_takes_a_boolean_result_once() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(30.0, 20.0)).unwrap();
+        c.set_single_areas(true);
+        c.selection.regions.selected.insert(a);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        let replaced = c.doc.scene.replaced.regions.clone();
+        assert!(!replaced.is_empty());
+        let n = c.select_regions(false);
+        assert_eq!(n, c.selection.regions.selected.len());
+        assert!(n > 0);
+        for k in &c.selection.regions.selected {
+            assert!(!replaced.contains(k), "a replaced area is not picked");
+        }
+        // Every pick is what a click on it would choose.
+        let rs: Vec<_> = c.regions().to_vec();
+        let live = rs.iter().filter(|r| !replaced.contains(&r.key)).count();
+        assert_eq!(n, live, "each once");
+    }
+
     /// Headless frames of the Regions panel.
     fn panel(c: &mut AppState, n: usize) {
         let ctx = egui::Context::default();

@@ -804,6 +804,8 @@ mod tests {
                 "select.chain",
                 "select.layer",
                 "edit.select_all",
+                "select.regions",
+                "select.layer_regions",
                 "edit.deselect",
             ]
         );

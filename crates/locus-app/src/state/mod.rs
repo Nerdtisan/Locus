@@ -1243,6 +1243,31 @@ impl AppState {
         self.selection.items.set_all(on);
     }
 
+    /// SELECT ▸ Select all regions (#817): every area a click can pick, and
+    /// nothing else (paths and points are let go). Those under a boolean's
+    /// result are skipped, as a click skips them, and so are locked layers'.
+    /// With `layer`, only the active layer's. Returns how many.
+    pub fn select_regions(&mut self, layer: bool) -> usize {
+        let active = self.active_layer();
+        let doc = self.doc.sketcher.document();
+        let replaced = &self.doc.scene.replaced.regions;
+        let picked: BTreeSet<locus_region::RegionKey> = self
+            .regions()
+            .iter()
+            .filter(|r| !replaced.contains(&r.key))
+            .filter(|r| {
+                let on = locus_doc::regions::layer_of(doc, r);
+                on.is_some_and(|l| !doc.layer(l).is_some_and(|l| l.locked))
+                    && (!layer || on == Some(active))
+            })
+            .map(|r| r.key.clone())
+            .collect();
+        let n = picked.len();
+        self.selection.items.clear();
+        self.selection.regions.selected = picked;
+        n
+    }
+
     /// The recipes (pattern, mirror, offset, plugin object) that made the
     /// selected geometry, each once (MODIFY ▸ Explode recipe, #386).
     pub fn selected_recipes(&self) -> Vec<locus_doc::RecipeId> {

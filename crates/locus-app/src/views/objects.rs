@@ -76,10 +76,18 @@ pub(crate) fn label(state: &AppState, id: EntityId, units: Units) -> String {
 
 /// What is selected, said in words: "Nothing selected", "Line 6 selected",
 /// "3 selected: Line 6, Circle 7 and 1 more".
+/// "1 region selected", "24 regions selected".
+pub(crate) fn regions_selected_text(n: usize) -> String {
+    format!("{n} {} selected", if n == 1 { "region" } else { "regions" })
+}
+
 pub(crate) fn selection_text(state: &AppState) -> String {
     let doc = state.document();
     let ids: Vec<EntityId> = state.selection.items.iter().collect();
+    let regions = state.selection.regions.selected.len();
     match ids.len() {
+        // "24 regions selected" (#817).
+        0 if regions > 0 => regions_selected_text(regions),
         0 => "Nothing selected".to_owned(),
         1 => format!("{} selected", crate::constrain::entity_name(doc, ids[0])),
         n => {
