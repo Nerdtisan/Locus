@@ -211,11 +211,23 @@ impl<'open> Dialog<'open> {
         } else if self.front {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
         }
+        // A greyed window took the focus: the message takes it back, with the
+        // keyboard on its safe button again (see `block_behind_modal`).
+        let refocus = ctx
+            .data_mut(|d| d.remove_temp::<bool>(Id::unique(REFOCUS)))
+            .unwrap_or(false);
+        if refocus {
+            ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
         // This frame's keys were held back from the app behind; this window
         // reads them, then they are held back again.
         give_keys(ctx);
         ctx.data_mut(|d| {
-            d.insert_temp(Id::unique(MODAL_OPENING), opening);
+            d.insert_temp(Id::unique(MODAL_OPENING), opening || refocus);
             d.insert_temp(Id::unique(IN_MODAL), true);
             *d.get_temp_mut_or_insert_with(Id::unique(MODALS), || 0u32) += 1;
         });
@@ -519,6 +531,7 @@ const MODAL_LAST: &str = "locus-modals-last-frame";
 const MODAL_KEYS: &str = "locus-modal-held-keys";
 const BEFORE: &str = "locus-focus-before-modal";
 const APP_WAS_FOCUSED: &str = "locus-app-was-focused";
+const REFOCUS: &str = "locus-modal-refocus";
 
 /// True on the first pass a modal is drawn since it last closed.
 fn modal_opening(ctx: &Context, id: Id) -> bool {
@@ -561,10 +574,27 @@ fn modal_opened(ctx: &Context, front: bool) {
 /// pane): while a short dialog is open in the main window, nothing in this
 /// window can be pressed or typed into, so nobody can press Export again
 /// behind its own error. Closing the window still works.
+///
+/// When this window *gains* the keyboard focus while the message is open
+/// (the user clicked into it), the focus goes straight back to the main
+/// window and the message's safe button: otherwise Esc and Enter would go
+/// to a window that can't use them, and the message could only be closed
+/// with the mouse. Only on the frame the focus arrives, so it doesn't fight
+/// a user who is in another program (that window isn't focused then).
 pub(crate) fn block_behind_modal(ui: &mut Ui) {
-    if modal_open(ui.ctx()) {
+    let ctx = ui.ctx().clone();
+    let key = Id::unique(ui.ctx().viewport_id()).with("had-focus");
+    let focused = ctx.input(|i| i.focused);
+    let had = ctx.data_mut(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    ctx.data_mut(|d| d.insert_temp(key, focused));
+    if modal_open(&ctx) {
+        if focused && !had {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            ctx.data_mut(|d| d.insert_temp(Id::unique(REFOCUS), true));
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         ui.disable();
-        keep_keys(ui.ctx());
+        keep_keys(&ctx);
     }
 }
 
@@ -1192,6 +1222,75 @@ mod tests {
             &mut saw,
         );
         assert_ne!(answer, Some(Answer::Confirm));
+    }
+
+    /// A greyed window (a form, a floated pane) that gets the focus while a
+    /// short message is open sends it back to the main window, once, on the
+    /// frame it arrives; without a message open it does nothing.
+    #[test]
+    fn a_greyed_window_that_gets_focus_sends_it_back_once() {
+        let (title, text, buttons, _) = ELEVEN[0];
+        let ctx = Context::default();
+        let mut saw = false;
+        let other = ViewportId::from_hash_of("a form");
+        let child = |ctx: &Context, focused: bool| -> bool {
+            let mut input = screen();
+            input.viewport_id = other;
+            input.focused = focused;
+            input.viewports.entry(other).or_default();
+            let out = ctx
+                .run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| block_behind_modal(ui));
+                })
+                .cleared();
+            out.viewport_output
+                .values()
+                .any(|v| v.commands.contains(&ViewportCommand::Focus))
+        };
+        // No message open: nothing is sent.
+        assert!(!child(&ctx, true), "no message, no refocus");
+        let _ = child(&ctx, false);
+        for _ in 0..3 {
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+        }
+        // The focus arrives: sent back once; kept, it isn't sent again.
+        assert!(child(&ctx, true), "the focus goes back to the main window");
+        assert!(!child(&ctx, true), "only on the frame the focus arrives");
+        // The message then puts the keyboard on its safe button again, even
+        // if the keyboard had been taken off it.
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        ctx.enable_accesskit();
+        let mut nodes = std::collections::HashMap::new();
+        let mut focus = None;
+        for _ in 0..3 {
+            let out = frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
+            if let Some(u) = out.platform_output.accesskit_update {
+                focus = Some(u.focus);
+                nodes.extend(u.nodes);
+            }
+        }
+        let label = focus
+            .and_then(|f| nodes.get(&f))
+            .and_then(|n| n.label().map(str::to_owned));
+        assert_eq!(label.as_deref(), Some("OK"));
     }
 
     /// Without a dialog the app gets its keys as before.

@@ -247,6 +247,12 @@ fn crossings(s: &Seg, o: &Seg) -> Vec<Vec2> {
 /// non-finite pieces are dropped. When two pieces coincide, the first one
 /// (lowest index) is kept with its source.
 pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
+    arrange_with(input, true)
+}
+
+/// [`arrange`]; `quick` turns on the box test of the second pass, which
+/// leaves the result as it was (a test holds the two together, #795).
+fn arrange_with(input: &[Edge], quick: bool) -> Arrangement {
     // Arcs longer than a half turn are halved so no piece wraps on itself.
     let (input, dropped) = arrangeable(input);
     let pieces: Vec<Edge> = input
@@ -313,11 +319,25 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
     // without sharing their vertices, coincident edges don't match up, and a
     // loop is lost (#430).
     let found: Vec<usize> = cuts.iter().map(Vec::len).collect();
+    // A point farther than SNAP from a piece's box is farther than SNAP from
+    // the piece: the distance (arc trigonometry) is asked only of the points
+    // near it, and after the cheaper "already there" test (#795: 0.5 s of
+    // detect at 18 000 regions).
+    let reach = SNAP * 1.5;
+    let near = |a: usize, q: Vec2| {
+        !quick || {
+            let b = &bbs[a];
+            q.x >= b.min.x - reach
+                && q.x <= b.max.x + reach
+                && q.y >= b.min.y - reach
+                && q.y <= b.max.y + reach
+        }
+    };
     for &(i, j) in &met {
         for (a, b) in [(i, j), (j, i)] {
             for k in 0..found[b] {
                 let q = cuts[b][k];
-                if pieces[a].seg.distance(q) <= SNAP && !cuts[a].contains(&q) {
+                if near(a, q) && !cuts[a].contains(&q) && pieces[a].seg.distance(q) <= SNAP {
                     cuts[a].push(q);
                 }
             }
@@ -503,6 +523,59 @@ pub(crate) fn merge_carriers(mut edges: Vec<Edge>, same_source: bool) -> Vec<Edg
 #[cfg(test)]
 mod tangency_tests {
     use super::*;
+
+    /// #795: the box test of the second pass changes nothing: the same
+    /// vertices and edges, in the same order, with it and without.
+    #[test]
+    fn the_box_test_leaves_the_arrangement_as_it_was() {
+        let mut input = Vec::new();
+        let mut k = 1;
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / f64::from(1u32 << 31)
+        };
+        for _ in 0..120 {
+            let (x, y) = (rnd() * 40.0, rnd() * 40.0);
+            let seg = if rnd() < 0.5 {
+                Seg::Line {
+                    a: Vec2::new(x, y),
+                    b: Vec2::new(x + rnd() * 12.0 - 6.0, y + rnd() * 12.0 - 6.0),
+                }
+            } else {
+                Seg::Arc {
+                    center: Vec2::new(x, y),
+                    radius: 1.0 + rnd() * 5.0,
+                    start: rnd() * TAU,
+                    sweep: (rnd() - 0.5) * 5.0,
+                }
+            };
+            input.push(Edge { seg, source: k });
+            k += 1;
+        }
+        // Pieces that meet by a vertex lying on another (the case of the
+        // second pass), and ones that touch within SNAP.
+        input.push(Edge {
+            seg: Seg::Line {
+                a: Vec2::new(0.0, 0.0),
+                b: Vec2::new(10.0, 0.0),
+            },
+            source: k,
+        });
+        input.push(Edge {
+            seg: Seg::Line {
+                a: Vec2::new(5.0, SNAP * 0.5),
+                b: Vec2::new(5.0, 9.0),
+            },
+            source: k + 1,
+        });
+        let (quick, slow) = (arrange_with(&input, true), arrange_with(&input, false));
+        assert_eq!(format!("{:?}", quick.verts), format!("{:?}", slow.verts));
+        assert_eq!(format!("{:?}", quick.edges), format!("{:?}", slow.edges));
+        assert!(quick.edges.len() > 100);
+    }
 
     /// #431: a circle of 0.15 mm crossing an arc flat enough that its centre
     /// is 150 m away: both crossings, on both circles.

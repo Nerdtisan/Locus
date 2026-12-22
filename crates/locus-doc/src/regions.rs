@@ -86,7 +86,12 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                 };
                 seen.insert(key);
                 match cache.beziers.get(&key) {
-                    Some((was, shapes)) if *was == c => shapes.clone(),
+                    // A Bézier that has not changed: its arc chain is copied
+                    // straight into the result, with no list made of it first.
+                    Some((was, shapes)) if *was == c => {
+                        out.extend(shapes.iter().map(|&shape| Curve { key, shape }));
+                        continue;
+                    }
                     _ => {
                         let shapes: Vec<Shape> = c
                             .to_pieces(EXPORT_TOL)
