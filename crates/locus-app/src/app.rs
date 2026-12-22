@@ -4330,7 +4330,11 @@ mod clicks {
                 click_empty_canvas(&mut rig);
                 assert_eq!(rig.focused(), "Drawing", "after {tabs} Tabs, on {was:?}");
                 rig.key(Key::L, Modifiers::NONE);
-                assert_eq!(rig.app.state.tool(), Tool::Line, "after {tabs} Tabs, on {was:?}");
+                assert_eq!(
+                    rig.app.state.tool(),
+                    Tool::Line,
+                    "after {tabs} Tabs, on {was:?}"
+                );
             }
         }
 
