@@ -79,7 +79,7 @@ impl AppState {
         if self.tools.dragging {
             return;
         }
-        let pal = Palette::new(dark);
+        let pal = Palette::themed(painter.ctx(), dark);
         let doc = self.doc.sketcher.document();
         let mut hits = Vec::new();
         for (rid, r) in doc.recipes() {
