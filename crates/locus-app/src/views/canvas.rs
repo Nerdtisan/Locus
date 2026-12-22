@@ -243,6 +243,14 @@ impl AppState {
         }
         let rect = resp.rect;
         let dark = ui.visuals().dark_mode;
+        // Only the Select tool follows the pointer over lines and areas. A
+        // change of tool drops what was hovered, or its tint would stay on
+        // while another tool draws.
+        let in_use = (self.tool(), self.modify());
+        if self.tools.hover_for.replace(in_use) != Some(in_use) {
+            self.selection.hover = None;
+            self.selection.regions.hover = None;
+        }
         // The user's view settings (design §2.4): the navigation bar, View
         // menu and palette change them in `Settings`; hiding construction
         // takes it out of the scene, so picking skips it too.
