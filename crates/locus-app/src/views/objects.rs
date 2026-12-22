@@ -26,6 +26,11 @@ pub struct ObjectsView {
     stamp: Option<u64>,
     rows: Vec<Row>,
     objects: usize,
+    /// The selection the list last showed: a change that did not come from
+    /// a click in the list scrolls it to the selected object, once.
+    seen: Vec<EntityId>,
+    /// Where the list was scrolled to and how tall it is, from last frame.
+    view: (f32, f32),
 }
 
 /// The objects as the list and the drawing summary count them: what `]`
@@ -162,50 +167,64 @@ impl ObjectsView {
             ui.weak("Nothing drawn yet.");
             return;
         }
-        let height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        // `show_rows` takes the row without the spacing and adds it itself.
+        let row = ui.text_style_height(&egui::TextStyle::Body);
+        let height = row + ui.spacing().item_spacing.y;
         let mut clicked: Option<(EntityId, bool)> = None;
-        egui::ScrollArea::vertical()
+        // The canvas (or ] / [) changed the selection: show the first
+        // selected object, unless it is already in view (#642 stage 5).
+        let now: Vec<EntityId> = state.selection.items.iter().collect();
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("objects-list")
             .max_height(260.0)
-            .auto_shrink([false, true])
-            .show_rows(ui, height, rows.len(), |ui, range| {
-                for row in &rows[range] {
-                    match *row {
-                        Row::Layer(l) => {
-                            let name = state
-                                .document()
-                                .layer(l)
-                                .map_or_else(|| "Layer".to_owned(), |l| l.name.clone());
-                            ui.weak(name);
-                        }
-                        Row::Object(id) => {
-                            let selected = state.selection.items.contains(id);
-                            let text = label(state, id, units);
-                            let layer = state
-                                .document()
-                                .entity(id)
-                                .and_then(|e| state.document().layer(e.layer))
-                                .map(|l| l.name.clone())
-                                .unwrap_or_default();
-                            let r = ui.selectable_label(selected, &text);
-                            let full = format!("{text}, {layer}");
-                            r.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::Role::ListItem,
-                                    true,
-                                    selected,
-                                    &full,
-                                )
-                            });
-                            let r = crate::theme::named(r, &full);
-                            if r.clicked() {
-                                let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
-                                clicked = Some((id, add));
-                            }
+            .auto_shrink([false, true]);
+        if now != self.seen {
+            if let Some(at) = rows
+                .iter()
+                .position(|r| matches!(r, Row::Object(id) if now.contains(id)))
+            {
+                let (top, tall) = self.view;
+                let y = at as f32 * height;
+                if y < top || y + height > top + tall {
+                    area = area.vertical_scroll_offset((y - (tall - height) / 2.0).max(0.0));
+                }
+            }
+            self.seen = now;
+        }
+        let out = area.show_rows(ui, row, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                match *row {
+                    Row::Layer(l) => {
+                        let name = state
+                            .document()
+                            .layer(l)
+                            .map_or_else(|| "Layer".to_owned(), |l| l.name.clone());
+                        ui.weak(name);
+                    }
+                    Row::Object(id) => {
+                        let selected = state.selection.items.contains(id);
+                        let text = label(state, id, units);
+                        let layer = state
+                            .document()
+                            .entity(id)
+                            .and_then(|e| state.document().layer(e.layer))
+                            .map(|l| l.name.clone())
+                            .unwrap_or_default();
+                        let r = ui.selectable_label(selected, &text);
+                        let full = format!("{text}, {layer}");
+                        r.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &full)
+                        });
+                        let r = crate::theme::named(r, &full);
+                        if r.clicked() {
+                            let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                            clicked = Some((id, add));
                         }
                     }
                 }
-            });
+            }
+        });
+        self.view = (out.state.clamped_offset().y, out.inner_rect.height());
         if let Some((id, add)) = clicked {
             let mut now: Vec<EntityId> = state.selection.items.iter().collect();
             if !add {
@@ -215,6 +234,8 @@ impl ObjectsView {
             } else {
                 now.push(id);
             }
+            // The list made this change: it does not scroll to it.
+            self.seen = now.clone();
             state.selection.items.set_all(now);
             state.selection.regions.selected.clear();
             state.rebuild();

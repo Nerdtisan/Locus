@@ -2804,6 +2804,68 @@ mod clicks {
         assert!(said.ends_with("selected"), "{said}");
     }
 
+    /// A selection made on the canvas scrolls the list to its row, once;
+    /// a click on a row does not scroll, and the next frames leave it be.
+    #[test]
+    fn the_list_scrolls_to_an_object_picked_on_the_canvas() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        let layer = rig.app.state.active_layer();
+        let commands = (0..2_000)
+            .map(|i| locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point {
+                    pos: Vec2::new(f64::from(i % 50), f64::from(i / 50)),
+                },
+            })
+            .collect();
+        let cmd = locus_doc::Command::Compound {
+            label: "Many points".to_owned(),
+            commands,
+        };
+        assert!(rig.app.state.apply(&cmd).is_ok());
+        rig.app.state.rebuild();
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        let last = crate::views::objects::objects(&rig.app.state)
+            .last()
+            .copied();
+        let Some(last) = last else {
+            panic!("no objects")
+        };
+        let name = format!("Point {last},");
+        assert!(
+            rig.find_like(&name).is_empty(),
+            "row in view before scrolling"
+        );
+        rig.app.state.selection.items.set_all([last]);
+        rig.app.state.rebuild();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let rows = rig.find_like(&name);
+        assert_eq!(rows.len(), 1, "scrolled to the selected row: {rows:?}");
+        // Scrolled away by hand, it stays away: no scroll without a change.
+        let at = rows[0].1.center();
+        rig.frame(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 2000.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert!(rig.find_like(&name).is_empty(), "scrolled back on its own");
+    }
+
     #[test]
     fn the_drawing_and_the_selection_are_said_in_words() {
         let mut rig = rig_with_a_line_and_a_circle();
@@ -2864,6 +2926,21 @@ mod clicks {
         assert!(per_frame < 1.0, "{per_frame:.3} s a frame");
         let n = crate::views::objects::objects(&rig.app.state).len();
         assert_eq!(n, 10_000);
+        // A pick on the canvas scrolls to its row without a slow frame.
+        let ids = crate::views::objects::objects(&rig.app.state);
+        let Some(&last) = ids.last() else {
+            panic!("none")
+        };
+        rig.app.state.selection.items.set_all([last]);
+        rig.app.state.rebuild();
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            rig.frame(Vec::new());
+        }
+        let scrolled = t.elapsed().as_secs_f64() / 5.0;
+        println!("OBJECTS after the scroll {scrolled:.4} s a frame");
+        assert_eq!(rig.find_like(&format!("Point {last},")).len(), 1);
+        assert!(scrolled < 1.0, "{scrolled:.3} s a frame");
     }
 
     /// #623: every colour swatch in the window opens its picker, the
