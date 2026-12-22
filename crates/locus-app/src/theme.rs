@@ -303,7 +303,7 @@ fn note_input(ctx: &egui::Context) {
                     | Key::Escape
                     | Key::F6
                     | Key::F10
-            ) || (*key == Key::O && modifiers.command && modifiers.shift))
+            ) || (*key == Key::L && modifiers.command && modifiers.shift))
                 .then_some(true),
             _ => None,
         })
