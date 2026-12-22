@@ -1449,8 +1449,14 @@ impl AppState {
             _ => None,
         };
         // Inside a region but off its curves: shade the region (#122).
+        // (Regions a stroke left to be worked out wait for the pause: hover
+        // doesn't bring the work back, a click does, #795.)
         self.selection.regions.hover = match resp.hover_pos() {
-            Some(p) if !boxing && self.selection.hover.is_none() => {
+            Some(p)
+                if !boxing
+                    && self.selection.hover.is_none()
+                    && !self.doc.sketcher.regions_pending() =>
+            {
                 self.region_at(self.view.camera.to_world(p, rect))
             }
             _ => None,
