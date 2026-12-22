@@ -65,6 +65,41 @@ fn jt_r(m: &System, j: &[f64], r: &[f64], g: &mut [f64]) {
     }
 }
 
+/// The unknowns no step may touch: those of every part of the sketch (blocks
+/// linked through shared unknowns) whose residuals `r` are all converged
+/// already. Such a part needs nothing, but a step for the sketch as a whole
+/// would still shift it by its rounding residuals, so an edit anywhere would
+/// change geometry it can't reach in the last digits (#848). Nothing here can
+/// add up: a held part is inside `TOL` of its own constraints, not of where
+/// it was last solved.
+fn held(m: &System, r: &[f64]) -> Vec<bool> {
+    fn root(up: &mut [usize], mut v: usize) -> usize {
+        while up[v] != v {
+            up[v] = up[up[v]];
+            v = up[v];
+        }
+        v
+    }
+    let mut up: Vec<usize> = (0..m.n).collect();
+    for b in &m.blocks {
+        for w in b.vars.windows(2) {
+            let (a, c) = (root(&mut up, w[0]), root(&mut up, w[1]));
+            up[a] = c;
+        }
+    }
+    let mut open = vec![false; m.n];
+    for b in &m.blocks {
+        // Not `>= TOL`: a NaN residual is not converged.
+        let done = r[b.r0..b.r0 + b.rows].iter().all(|x| x.abs() < TOL);
+        if let Some(&v) = b.vars.first()
+            && !done
+        {
+            open[root(&mut up, v)] = true;
+        }
+    }
+    (0..m.n).map(|v| !open[root(&mut up, v)]).collect()
+}
+
 /// Solve in place from `x`.
 pub(crate) fn solve<L: LinSolve>(
     m: &System,
@@ -83,6 +118,7 @@ pub(crate) fn solve<L: LinSolve>(
     let mut lambda = LAMBDA_START;
     let mut nu = 2.0;
     let mut it = 0;
+    let mut still: Option<Vec<bool>> = None;
     while it < max_iter {
         if max_abs(&r) < TOL {
             return Outcome {
@@ -93,6 +129,16 @@ pub(crate) fn solve<L: LinSolve>(
         }
         it += 1;
         jt_r(m, &j, &r, &mut g);
+        // Parts share no unknowns, so with no gradient a held part's step is
+        // exactly zero and the others' are what they would have been.
+        for (gi, hold) in g
+            .iter_mut()
+            .zip(still.get_or_insert_with(|| held(m, &r)).iter())
+        {
+            if *hold {
+                *gi = 0.0;
+            }
+        }
         // A stationary point with residual left: least-squares minimum of an
         // inconsistent system.
         if max_abs(&g) < 1e-14 {
