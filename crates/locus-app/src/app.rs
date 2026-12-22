@@ -1257,6 +1257,15 @@ impl TabViewer for Viewer<'_> {
 }
 
 impl eframe::App for App {
+    /// Runs before `ui`, and also while the window is minimised or hidden,
+    /// when `ui` doesn't run (#819).
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.files.close_requested(ctx, &self.state);
+        #[cfg(target_arch = "wasm32")]
+        let _ = ctx;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
