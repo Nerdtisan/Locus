@@ -3514,6 +3514,33 @@ mod clicks {
         }
 
         #[test]
+        fn a_short_lists_outline_stays_on_the_list() {
+            let mut rig = drawn();
+            go(&mut rig);
+            assert!(on_list(&rig));
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let tallest = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == colour && r.rect.left() < 300.0 => {
+                        Some(r.rect.height())
+                    }
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            let id = rig.ctx.memory(|m| m.focused());
+            let list = id
+                .and_then(|id| rig.ctx.read_response(id))
+                .map(|r| r.rect.height());
+            assert!(
+                list.is_some_and(|h| tallest <= h + 6.0),
+                "outline {tallest}, list {list:?}"
+            );
+        }
+
+        #[test]
         fn esc_in_the_list_goes_back_to_the_drawing_and_keeps_the_shape() {
             let mut rig = drawn();
             rig.app.state.set_tool(Tool::Line);

@@ -526,12 +526,15 @@ impl ObjectsView {
             ui.scroll_to_rect(shown.response.rect, None);
             ui.ctx().request_repaint();
         }
+        // What the list takes up. The scroll area's inner rect is its full
+        // height even with two rows in it, over the sections below.
+        let box_ = shown.response.rect;
         let out = shown.inner;
         self.view = (out.state.clamped_offset().y, out.inner_rect.height());
         let has_focus = ui.memory(|m| m.has_focus(list));
         // A click on a row does not take the focus (the tool keys must keep
         // working), so remember it for Delete until something else is used.
-        let area = out.inner_rect.intersect(ui.clip_rect());
+        let area = box_.intersect(ui.clip_rect());
         let pressed_outside = ui.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_none_or(|p| !area.contains(p))
         });
@@ -540,7 +543,7 @@ impl ObjectsView {
         state.view.list_delete = (has_focus || self.armed).then_some(pass);
         if has_focus {
             ui.painter().rect_stroke(
-                out.inner_rect,
+                box_,
                 4.0,
                 ui.visuals().selection.stroke,
                 egui::StrokeKind::Outside,
