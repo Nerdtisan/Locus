@@ -85,6 +85,12 @@ impl BedView {
         self.rect
     }
 
+    /// Where the bed was last drawn.
+    #[cfg(test)]
+    pub(crate) fn rect(&self) -> Option<Rect> {
+        self.rect
+    }
+
     /// The bed is drawn in `rect` now: a view zoomed in a rectangle of
     /// another size keeps its zoom percentage, so making the window smaller
     /// doesn't cut the bed off (#559).

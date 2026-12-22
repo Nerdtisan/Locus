@@ -10,6 +10,7 @@
 
 mod deferred;
 mod profiles;
+mod shown;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -392,31 +393,36 @@ impl FileIo {
                         self.profiles.error(e);
                     }
                 }
-                profiles::Request::Changed(id) => {
-                    // An open export panel showing it picks up the edit.
-                    if let Some(panel) = &mut self.export
-                        && panel.profile.as_ref().is_some_and(|p| p.id == id)
-                    {
-                        let p = locus_export::profile::find(&id, &settings.library.machines);
-                        let format = p
-                            .as_ref()
-                            .map_or_else(|| panel.format.clone(), |p| p.format.clone());
-                        panel.prepared = prepare_as(
-                            canvas.document(),
-                            panel.fixed,
-                            p.as_ref(),
-                            &format,
-                            settings.export_gradients,
-                        );
-                        if let Some(p) = &p {
-                            panel.format.clone_from(&p.format);
-                        }
-                        panel.profile = p;
-                        panel.profile_changed = true;
-                    }
-                }
+                profiles::Request::Changed(id) => self.profile_edited(&id, canvas, settings),
             }
         }
+    }
+
+    /// An open export panel showing the profile `id` picks up its edit.
+    fn profile_edited(&mut self, id: &str, canvas: &AppState, settings: &Settings) {
+        let Some(panel) = &mut self.export else {
+            return;
+        };
+        if panel.profile.as_ref().is_none_or(|p| p.id != id) {
+            return;
+        }
+        let p = locus_export::profile::find(id, &settings.library.machines);
+        let format = p
+            .as_ref()
+            .map_or_else(|| panel.format.clone(), |p| p.format.clone());
+        panel.prepared = prepare_as(
+            canvas.document(),
+            panel.fixed,
+            p.as_ref(),
+            &format,
+            settings.export_gradients,
+        )
+        .into();
+        if let Some(p) = &p {
+            panel.format.clone_from(&p.format);
+        }
+        panel.profile = p;
+        panel.profile_changed = true;
     }
 
     /// The File menu entries up to (not including) Samples / Quit.
@@ -925,7 +931,7 @@ impl FileIo {
             self.export = Some(ExportPanel {
                 format: format.to_owned(),
                 fixed: false,
-                prepared,
+                prepared: prepared.into(),
                 profile,
                 picker: false,
                 profile_changed: false,
@@ -961,7 +967,7 @@ impl FileIo {
                 .as_ref()
                 .map_or_else(|| "svg".to_owned(), |p| p.format.clone()),
             fixed: false,
-            prepared,
+            prepared: prepared.into(),
             profile,
             picker: true,
             profile_changed: false,
@@ -1371,8 +1377,7 @@ impl FileIo {
                                 .id_salt("export-placement")
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    let paths =
-                                        crate::views::canvas::machine_paths(&panel.prepared.model);
+                                    let paths = panel.prepared.paths();
                                     let offset = locus_export::prepare::placement(
                                         canvas.document(),
                                         panel.profile.as_ref(),
@@ -1384,7 +1389,7 @@ impl FileIo {
                                         canvas,
                                         settings.units,
                                         &bed,
-                                        &paths,
+                                        paths,
                                         offset,
                                         crate::views::machine_panel::BedLayout::Fill(room),
                                     ) {
@@ -1394,7 +1399,8 @@ impl FileIo {
                                             panel.profile.as_ref(),
                                             &panel.format,
                                             settings.export_gradients,
-                                        );
+                                        )
+                                        .into();
                                         panel.profile_changed = true;
                                     }
                                 });
@@ -1415,7 +1421,8 @@ impl FileIo {
                     panel.profile.as_ref(),
                     &panel.format,
                     settings.export_gradients,
-                );
+                )
+                .into();
                 panel.extra = extra_for(&panel.prepared);
                 panel.fixed = true;
             }
@@ -1426,7 +1433,8 @@ impl FileIo {
                     panel.profile.as_ref(),
                     &panel.format,
                     settings.export_gradients,
-                );
+                )
+                .into();
                 panel.extra = extra_for(&panel.prepared);
             }
             Some(Do::Export) => {
@@ -1455,7 +1463,7 @@ impl FileIo {
                 let agreed =
                     panel.accepted.as_ref() == Some(&Accepted::of(&format, &prepared, &extra));
                 if locus_export::stops_export(blocked(&prepared, &extra), agreed) {
-                    panel.prepared = prepared;
+                    panel.prepared = prepared.into();
                     panel.extra = extra;
                 } else {
                     self.export = None;
@@ -1647,7 +1655,7 @@ struct ExportPanel {
     format: String,
     /// Auto-fixes have been applied to `prepared`.
     fixed: bool,
-    prepared: Prepared,
+    prepared: shown::Shown,
     /// The machine profile in force (colour mapping, bed), if any.
     profile: Option<MachineProfile>,
     /// Show the profile picker (the "For a machine…" entry).
@@ -1931,7 +1939,8 @@ fn profile_picker(
             Some(&p),
             &p.format,
             settings.export_gradients,
-        );
+        )
+        .into();
         panel.profile = Some(p);
         panel.profile_changed = true;
     }
@@ -2407,7 +2416,16 @@ mod tests {
         canvas: &mut AppState,
         events: Vec<egui::Event>,
     ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
-        let mut settings = Settings::default();
+        export_frame_with(ctx, files, canvas, &mut Settings::default(), events)
+    }
+
+    fn export_frame_with(
+        ctx: &egui::Context,
+        files: &mut FileIo,
+        canvas: &mut AppState,
+        settings: &mut Settings,
+        events: Vec<egui::Event>,
+    ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2418,12 +2436,219 @@ mod tests {
         };
         ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
-            files.export_panel(&ctx, canvas, &mut settings);
+            files.export_panel(&ctx, canvas, settings);
         })
         .cleared()
         .platform_output
         .accesskit_update
         .map_or_else(Vec::new, |u| u.nodes)
+    }
+
+    /// An Export window on a bed, driven a frame at a time.
+    struct Preview {
+        ctx: egui::Context,
+        files: FileIo,
+        canvas: AppState,
+        settings: Settings,
+        nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    }
+
+    impl Preview {
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.nodes = export_frame_with(
+                &self.ctx,
+                &mut self.files,
+                &mut self.canvas,
+                &mut self.settings,
+                events,
+            );
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..4 {
+                self.frame(Vec::new());
+            }
+        }
+
+        fn press(&mut self, label: &str) {
+            let id = named(&self.nodes, label).expect(label).0;
+            self.frame(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: id,
+                    data: None,
+                },
+            )]);
+            self.settle();
+        }
+
+        /// The preview's paths were made `made` times in all, and are the
+        /// paths of the model in the window now.
+        #[track_caller]
+        fn check(&self, made: usize, after: &str) {
+            assert_eq!(shown::BUILT.get(), made, "{after}");
+            let panel = self.files.export.as_ref().expect("open");
+            let drawn = |paths: &[crate::views::canvas::MachinePath]| {
+                paths
+                    .iter()
+                    .map(|p| (p.points.clone(), p.kind, p.hatch, p.band.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                drawn(panel.prepared.paths()),
+                drawn(&crate::views::canvas::machine_paths(&panel.prepared.model)),
+                "{after}"
+            );
+            assert_eq!(shown::BUILT.get(), made, "{after}: asking makes none");
+        }
+    }
+
+    /// #837: the bed preview's paths are kept with the prepared model, and
+    /// every change that prepares it again makes them again, once.
+    #[test]
+    fn the_preview_is_made_again_only_when_the_model_changes() {
+        use locus_doc::gradient::Gradient;
+        use locus_doc::region_fill::RegionFill;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = AppState::default();
+        let layer = Document::default_layer();
+        // A line drawn twice, for the auto-fixes; a circle with a gradient,
+        // for the gradient option.
+        let line = |start, end| Geom::Line {
+            start: locus_doc::EntityId::new(start),
+            end: locus_doc::EntityId::new(end),
+        };
+        let point = |x, y| Geom::Point {
+            pos: Vec2::new(x, y),
+        };
+        for geom in [
+            point(10.0, 10.0),
+            point(30.0, 10.0),
+            line(1, 2),
+            point(10.0, 10.0),
+            point(30.0, 10.0),
+            line(4, 5),
+            point(40.0, 40.0),
+        ] {
+            canvas.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            });
+        }
+        let centre = canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center: centre,
+                radius: 5.0,
+            },
+        });
+        let regions: Vec<_> = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        assert!(!regions.is_empty(), "the circle's region");
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                gradient: Some(Box::new(Gradient::linear_from([200, 0, 0]))),
+                ..RegionFill::colour([200, 0, 0])
+            }),
+        });
+        let mut settings = Settings::default();
+        let mut mine = profiles::all(&settings)
+            .into_iter()
+            .find(|p| p.id == "lightburn")
+            .unwrap();
+        mine.id = "mine".into();
+        mine.name = "Mine".into();
+        settings.library.machines.push(mine);
+        assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
+        let mut files = FileIo::new(&ctx, None);
+        files.begin_profile_export(&canvas, &settings);
+        shown::BUILT.set(0);
+        let mut w = Preview {
+            ctx,
+            files,
+            canvas,
+            settings,
+            nodes: Vec::new(),
+        };
+        w.settle();
+        w.settle();
+        w.check(1, "opened, then repainted");
+
+        // Another machine, picked in the window.
+        let combo = w
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::ComboBox)
+            .expect("the Machine list")
+            .0;
+        w.frame(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: combo,
+                data: None,
+            },
+        )]);
+        w.settle();
+        w.press("Mine");
+        assert_eq!(
+            w.files
+                .export
+                .as_ref()
+                .and_then(|p| p.profile.as_ref())
+                .map(|p| p.id.as_str()),
+            Some("mine")
+        );
+        w.check(2, "another machine");
+
+        // The machine's bed, edited.
+        let bed = w.settings.library.machines[0].bed.as_mut().expect("a bed");
+        bed.width_mm += 100.0;
+        w.files.profile_edited("mine", &w.canvas, &w.settings);
+        w.settle();
+        w.check(3, "an edited bed");
+
+        // Options.
+        w.press("Hatch lines");
+        w.check(4, "gradients as hatch lines");
+        w.press("Apply auto-fixes");
+        w.check(5, "auto-fixes");
+
+        // The job, dragged on the bed: it is prepared again where it lands.
+        let rect = w.files.bed_view.rect().expect("the bed is drawn");
+        let at = rect.center();
+        let to = at + egui::vec2(40.0, -30.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(w.canvas.document().placement(), None);
+        w.frame(vec![egui::Event::PointerMoved(at)]);
+        w.frame(vec![button(at, true)]);
+        w.frame(vec![egui::Event::PointerMoved(to)]);
+        w.frame(vec![egui::Event::PointerMoved(to)]);
+        w.frame(vec![button(to, false)]);
+        w.settle();
+        assert!(
+            w.canvas.document().placement().is_some(),
+            "the drag placed the job"
+        );
+        w.check(6, "placement");
     }
 
     fn named<'a>(
