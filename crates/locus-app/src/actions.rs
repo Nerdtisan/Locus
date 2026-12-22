@@ -1279,7 +1279,7 @@ pub static BUILTIN: &[Action] = &[
         Group::View,
         &["objects", "browser", "focus", "keyboard", "select"],
         "Show the Objects list and move the keyboard to it (Esc goes back to the drawing)",
-        &[cmd_shift(Key::O)],
+        &[cmd_shift(Key::L)],
         KeyScope::Global,
         Op::Shell(Shell::GoToObjects),
     ),

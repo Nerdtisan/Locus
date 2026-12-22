@@ -30,11 +30,11 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   what the drawing area selects. The drawing area itself carries a one-sentence
   description ("12 objects, 3 closed regions, fully constrained, 240 mm by 160 mm"), and the
   status bar says what is selected in words. **No screen reader has been tried on any of this.**
-- **Ctrl+Shift+O** (View ▸ Go to Objects list, also in Search) goes straight to the Objects
+- **Ctrl+Shift+L** (View ▸ Go to Objects list, also in Search) goes straight to the Objects
   list from the drawing or any pane, showing the Browser and opening the section if need be. A
   shape half drawn stays as it is, and **Esc** in the list goes back to the drawing without
-  cancelling it. It does nothing while a message is open. In a browser the chord may be taken
-  by the browser itself; use the menu or Search.
+  cancelling it. It does nothing while a message is open. In a browser the chord may be taken by
+  the browser (Edge's paste and go) or by an extension (a password manager's autofill); use the menu or Search.
 - The Objects list is **one Tab stop**. Tab goes to the row you were last on, else the selected one,
   else the first; Tab and Shift+Tab leave it. Inside it, Up and Down, Page Up and Page Down, Home and
   End go through every object, scrolling as they go, and don't move the drawing. Enter or Space selects
