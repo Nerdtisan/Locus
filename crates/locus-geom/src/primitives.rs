@@ -307,13 +307,15 @@ impl Arc {
         let Some(r) = self.radius_checked() else {
             return self.center;
         };
-        let end = self.eval(1.0);
         if let Some(u) = (p - self.center).normalized(f64::MIN_POSITIVE) {
             let q = self.center + u * r;
             if self.contains_point_angle(q) {
                 return q;
             }
         }
+        // (Only here are the ends wanted: working them out first was four
+        // trigonometric calls for every point that falls within the sweep.)
+        let end = self.eval(1.0);
         let start = self.eval(0.0);
         if p.distance(start) <= p.distance(end) {
             start

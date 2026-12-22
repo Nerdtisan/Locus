@@ -1809,6 +1809,7 @@ mod frame_profile {
                 .take(40)
                 .collect();
             for k in 0..3 {
+                let t_plan = Instant::now();
                 let plan = locus_doc::transform::transform(
                     rig.app.state.document(),
                     &ids,
@@ -1819,16 +1820,19 @@ mod frame_profile {
                     false,
                 );
                 let Ok(plan) = plan else { break };
+                let planned = msi(t_plan);
                 let t = Instant::now();
                 rig.app.state.apply(&plan.command).unwrap();
                 let a = msi(t);
                 let t0 = Instant::now();
                 rig.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
-                println!(
-                    "move #{k}: apply (detects) {a:.1} ms, next frame {:.1} ms",
-                    msi(t0)
-                );
+                let frame = msi(t0);
+                let t_undo = Instant::now();
                 rig.app.state.undo();
+                println!(
+                    "move #{k}: plan {planned:.1} ms, apply (detects) {a:.1} ms, next frame {frame:.1} ms, undo {:.1} ms",
+                    msi(t_undo)
+                );
             }
         }
         rig.app.state.request_fit();
