@@ -178,7 +178,7 @@ pub fn reference_command(
 }
 
 /// As [`reference_command`], placing a PNG or JPEG (found by its
-/// signature, #390) centred on `centre`, mm: the middle of the view. Vector
+/// signature, #390) centred on `centre`, mm (the app passes the origin, #838). Vector
 /// files keep their own coordinates.
 pub fn reference_command_at(
     doc: &locus_doc::document::Document,

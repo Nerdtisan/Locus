@@ -914,14 +914,18 @@ impl AppState {
         Ok(())
     }
 
-    /// [`Self::apply`] for an import placed at the middle of the view
-    /// (#390): the view stops following the content, as after a pan or
-    /// zoom. Otherwise a canvas that changed size while the file dialog was
-    /// open (no frame runs then) re-fits to the content in the next frame,
-    /// and the image, put at the view as it was, lands off centre (#838).
+    /// [`Self::apply`] for an import (#838). The view stops following the
+    /// content, so that an image already on show stays where the user sees
+    /// it; one that isn't all on show is brought into view by the next frame.
     pub fn apply_placed(&mut self, cmd: &Command) -> Result<(), DocError> {
         self.apply(cmd)?;
         self.view.auto_fit = false;
+        if let Command::Compound { commands, .. } = cmd {
+            self.view.reveal = commands.iter().find_map(|c| match c {
+                Command::AddImage { image, .. } => Some(image.bounds()),
+                _ => None,
+            });
+        }
         Ok(())
     }
 
@@ -1097,6 +1101,7 @@ impl AppState {
     }
 
     pub fn request_fit(&mut self) {
+        self.view.reveal = None;
         self.view.auto_fit = true;
         self.view.fit_origin = false;
         self.view.fit_size = egui::Vec2::ZERO;
