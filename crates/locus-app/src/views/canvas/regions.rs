@@ -1431,10 +1431,13 @@ impl AppState {
         let knocked = self.knocked_out_regions();
         let mut out = Vec::new();
         for k in keys {
-            let Some(i) = self.regions().iter().position(|r| r.key == *k) else {
+            // Regions are sorted by key: a search per key, not a walk of all
+            // of them (#795: 18 000 regions made this 130 ms per stroke).
+            let regions = self.regions();
+            let Ok(i) = regions.binary_search_by(|r| r.key.cmp(k)) else {
                 continue;
             };
-            let r = &self.regions()[i];
+            let r = &regions[i];
             let layer = locus_doc::regions::layer_of(doc, r)
                 .and_then(|l| doc.layer(l))
                 .filter(|l| {
