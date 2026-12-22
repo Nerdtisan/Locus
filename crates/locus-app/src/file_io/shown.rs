@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the Export window shows of a prepared export, kept with it (#837).
 
 use std::cell::OnceCell;

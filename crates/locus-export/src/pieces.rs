@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A model's Béziers as lines and arcs, made once (#837).
 
 use std::collections::BTreeMap;
