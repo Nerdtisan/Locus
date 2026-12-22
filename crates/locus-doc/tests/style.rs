@@ -93,7 +93,7 @@ fn a_multi_selection_is_one_undo_step_and_keeps_unset_fields() {
     .unwrap();
     assert_eq!((style(&s, a).stroke, style(&s, a).width), (RED, 0.8));
     assert_eq!((style(&s, b).stroke, style(&s, b).width), (BLUE, 0.8));
-    assert_eq!(s.editor().undo_label(), Some("Set style"));
+    assert_eq!(s.editor().undo_label(), Some("Change style"));
     s.undo().unwrap();
     assert_eq!(s.document(), &before, "one undo restores both");
     assert!(s.editor().can_redo());

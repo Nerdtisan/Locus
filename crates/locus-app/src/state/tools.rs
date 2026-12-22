@@ -56,6 +56,9 @@ pub struct ToolState {
     pub(crate) pending_delete: Option<(locus_doc::Command, usize)>,
     /// A point drag is in progress (#71): frames re-solve, release records.
     pub(crate) dragging: bool,
+    /// The tool the canvas last drew its hover for: when it changes, what
+    /// was hovered under the old one is dropped.
+    pub(crate) hover_for: Option<(crate::tools::Tool, Option<crate::modify_tool::Modify>)>,
     /// The offset picked with the Offset tool (#164).
     pub(crate) offset_pick: Option<RecipeId>,
     /// An offset being set up with the Offset tool, before Enter (#218).
@@ -129,6 +132,7 @@ impl Default for ToolState {
     fn default() -> Self {
         Self {
             host: ToolHost::default(),
+            hover_for: None,
             pen: None,
             typed: String::new(),
             cursor: None,

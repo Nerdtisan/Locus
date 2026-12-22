@@ -539,6 +539,13 @@ impl AppState {
         }
     }
 
+    /// Say `text` in the status bar as the news of something just done: a
+    /// repeat of the same words still counts as said again (#642).
+    pub fn say(&mut self, text: String) {
+        self.doc.notice = Some(text);
+        self.doc.said = self.doc.said.wrapping_add(1);
+    }
+
     /// What to tell the user: the last problem, else the tool's next step.
     pub fn hint(&self) -> String {
         match &self.doc.notice {
@@ -922,15 +929,25 @@ impl AppState {
     pub fn undo(&mut self) -> Option<String> {
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.undo().ok()?;
+        let Ok(label) = self.doc.sketcher.undo() else {
+            self.say("Nothing to undo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().undo_len();
+        self.say(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.redo().ok()?;
+        let Ok(label) = self.doc.sketcher.redo() else {
+            self.say("Nothing to redo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().redo_len();
+        self.say(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 
@@ -1698,6 +1715,17 @@ pub(crate) fn parse_number(text: &str) -> Option<f64> {
         .trim()
         .trim_end_matches(|c: char| c.is_alphabetic() || c == '°' || c == '"');
     t.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// What the status bar (a polite live region) says after an undo or redo:
+/// the step and how many are left, so repeated steps read differently and
+/// the user knows where they are in the history (#642).
+fn history_said(did: &str, label: &str, left: usize, what: &str) -> String {
+    match left {
+        0 => format!("{did} {label}. Nothing more to {what}"),
+        1 => format!("{did} {label}. 1 more to {what}"),
+        n => format!("{did} {label}. {n} more to {what}"),
+    }
 }
 
 #[cfg(test)]
@@ -2599,6 +2627,43 @@ mod tests {
         assert!(c.document().entity(p).is_some());
     }
 
+    /// #642: undo and redo say what they did and how many steps are left,
+    /// so a screen reader hears each one even when the step repeats.
+    #[test]
+    fn undo_and_redo_are_said_in_the_status_bar() {
+        let mut c = AppState::default();
+        let add = |x: f64| Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(x, 0.0),
+            },
+        };
+        assert!(c.undo().is_none());
+        assert_eq!(c.hint(), "Nothing to undo");
+        assert!(c.redo().is_none());
+        assert_eq!(c.hint(), "Nothing to redo");
+        for x in [1.0, 2.0, 3.0] {
+            assert!(c.apply(&add(x)).is_ok());
+        }
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            c.undo();
+            said.push(c.hint());
+        }
+        assert_eq!(
+            said,
+            [
+                "Undid Add point. 2 more to undo",
+                "Undid Add point. 1 more to undo",
+                "Undid Add point. Nothing more to undo",
+            ]
+        );
+        c.redo();
+        assert_eq!(c.hint(), "Redid Add point. 2 more to redo");
+    }
+
     #[test]
     fn undo_restores_the_document_exactly_and_redo_reapplies() {
         let mut c = AppState::default();
@@ -2614,14 +2679,14 @@ mod tests {
         assert!(c.apply(&cmd).is_ok());
         let after = c.doc.sketcher.document().clone();
         assert_ne!(after, before);
-        assert_eq!(c.undo_label(), Some("Add entity"));
-        assert_eq!(c.undo().as_deref(), Some("Add entity"));
+        assert_eq!(c.undo_label(), Some("Add point"));
+        assert_eq!(c.undo().as_deref(), Some("Add point"));
         // IDs are never reused, so only the contents are compared.
         let same = |a: &Document, b: &Document| {
             a.entities() == b.entities() && a.constraints() == b.constraints()
         };
         assert!(same(c.doc.sketcher.document(), &before));
-        assert_eq!(c.redo_label(), Some("Add entity"));
+        assert_eq!(c.redo_label(), Some("Add point"));
         c.redo();
         assert!(same(c.doc.sketcher.document(), &after));
         assert_eq!(c.doc.scene.items.len(), after.entities().len());

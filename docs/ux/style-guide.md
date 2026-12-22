@@ -9,10 +9,19 @@ should look; this says what to call.
 | What it is | Use |
 |---|---|
 | A canvas tool's settings (Offset, Move, Pattern…) | `views::canvas::dialog::command_dialog`, with its `footer` or `close_footer` |
-| Anything else that opens (a form, a question, a manager) | `dialog::Dialog`: a real OS window on the desktop, in the page on the web |
+| A message or a question: only text and buttons | `dialog::Dialog::new(title).short()`: drawn **inside Locus**, as a modal, on every system |
+| Anything else that opens (a form, a manager) | `dialog::Dialog`: a real OS window on the desktop, in the page on the web |
 | Something that stays beside the drawing | a pane (`layout::Tab`), which can be undocked |
 
 Don't use `egui::Window`: it can't leave the main window.
+
+**Short messages and questions are drawn inside Locus** (owner's decision, 2026-12-22). Reason: eframe
+gives only the main window an accessibility tree, so a screen reader can't read any second window, and
+a message must be heard. A `.short()` dialog is really modal (the app behind takes no clicks, shortcuts
+or keys; Tab stays inside; Esc cancels), is a named dialog to a screen reader, starts the keyboard on the
+safe button and gives it back when it closes, and scrolls its text (`dialog::body`) so the buttons stay
+in view. It brings Locus to the front over a form window; when Locus isn't the program in use it only
+flashes the taskbar button. Forms keep their own window until secondary windows can be read.
 
 ## Buttons and keys
 

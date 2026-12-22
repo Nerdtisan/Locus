@@ -1077,7 +1077,7 @@ mod system {
     /// The "Load font file…" dialog. `Ok(None)` = cancelled. Messages never
     /// include paths.
     pub fn pick_font_file() -> Result<Option<(String, Vec<u8>)>, String> {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Fonts", &["ttf", "otf", "ttc", "svg"])
             .pick_file()
         else {
