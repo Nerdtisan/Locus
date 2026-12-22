@@ -349,6 +349,9 @@ impl ColoursView {
 pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     let id = ui.make_persistent_id("hex");
     let focused = ui.memory(|m| m.has_focus(id));
+    // egui drops the keyboard on Esc before the frame runs, so "had it a
+    // frame ago" is how the box knows Esc was pressed in it.
+    let had_before = ui.data(|d| d.get_temp::<bool>(id.with("had")).unwrap_or(false));
     // What was typed, kept to judge when the box is left (it is dropped then).
     let typed = ui.data(|d| d.get_temp::<String>(id));
     if !focused {
@@ -357,6 +360,23 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     let mut text = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| theme::hex(*rgb));
+    // Esc in the box puts back the colour from before typing and keeps the
+    // picker open (a second Esc closes it); taken before the box sees it.
+    let orig_id = id.with("orig");
+    let mut reverted = false;
+    if (focused || had_before)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        if let Some(orig) = ui.data(|d| d.get_temp::<[u8; 3]>(orig_id)) {
+            *rgb = orig;
+        }
+        ui.memory_mut(|m| m.surrender_focus(id));
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+        reverted = true;
+        text = theme::hex(*rgb);
+    }
+    // A paste applies a code of any length at once (#808).
+    let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     let r = ui.add(
         TextEdit::singleline(&mut text)
             .id(id)
@@ -369,6 +389,7 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     let has = r.has_focus();
     ui.data_mut(|d| d.insert_temp(id.with("had"), has));
     if has && !had {
+        ui.data_mut(|d| d.insert_temp(orig_id, *rgb));
         // Select it all, so typing or pasting replaces the colour (a full
         // box with the cursor at its end took no paste at all).
         let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -380,12 +401,23 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
             )));
         state.store(ui.ctx(), id);
     }
-    if r.changed()
-        && let Some(parsed) = parse_hex(&text)
+    let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let left = !reverted && (r.lost_focus() || enter);
+    // Six digits apply as they are typed; three only once the box is left,
+    // Enter is pressed or a code is pasted, or "#ff0000" would flash yellow
+    // as it passes "#ff0".
+    let live = pasted || left || is_full_hex(&text);
+    if !reverted
+        && live
+        && (r.changed() || left)
+        && let Some(parsed) = parse_hex(if left {
+            typed.as_deref().unwrap_or(&text)
+        } else {
+            &text
+        })
     {
         *rgb = parsed;
     }
-    let left = r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
     let bad = id.with("bad");
     if left {
         let said = typed.as_deref().unwrap_or(&text);
@@ -402,6 +434,11 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
     theme::named(r, "Hex colour code")
+}
+
+/// Six digits, with or without the `#`.
+fn is_full_hex(text: &str) -> bool {
+    text.trim().trim_start_matches('#').len() == 6
 }
 
 /// `#rrggbb`, `rrggbb`, `#rgb` or `rgb`.
@@ -622,12 +659,16 @@ mod tests {
         let mut erase: Vec<_> = (0..7).map(|_| key(egui::Key::Backspace)).collect();
         erase.push(egui::Event::Text("#00f".to_owned()));
         run(erase, &mut rgb);
+        assert_eq!(rgb, [183, 65, 14], "a short form waits for Enter");
+        run(vec![key(egui::Key::Enter)], &mut rgb);
         assert_eq!(rgb, [0, 0, 255], "a short form is a colour");
-        let type_0 = || vec![egui::Event::Text("0".to_owned())];
-        run(type_0(), &mut rgb);
+        // Enter leaves the box; back in it, typing goes on from all selected.
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(Vec::new(), &mut rgb);
+        run(Vec::new(), &mut rgb);
+        run(vec![egui::Event::Text("#00f0".to_owned())], &mut rgb);
         assert_eq!(rgb, [0, 0, 255], "#00f0 is no colour: unchanged");
-        run(type_0(), &mut rgb);
-        run(type_0(), &mut rgb);
+        run(vec![egui::Event::Text("00".to_owned())], &mut rgb);
         assert_eq!(rgb, [0, 240, 0], "#00f000");
         // The picker changes it; the box is left first.
         ctx.memory_mut(|m| m.surrender_focus(id));
@@ -684,6 +725,101 @@ mod tests {
                 assert_eq!(rgb, [0xaa, 0xbb, 0xcc]);
             }
         }
+    }
+
+    /// #808: a box with the keyboard, driven frame by frame.
+    fn typing_rig() -> (
+        egui::Context,
+        impl Fn(&egui::Context, Vec<egui::Event>, &mut [u8; 3]) -> egui::Id,
+    ) {
+        let run = |ctx: &egui::Context, events: Vec<egui::Event>, rgb: &mut [u8; 3]| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut id = None;
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    id = Some(hex_box(ui, rgb).id);
+                })
+                .cleared();
+            id.unwrap()
+        };
+        (egui::Context::default(), run)
+    }
+
+    fn esc() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// #808: three digits apply only on Enter or leaving the box, so
+    /// "#ff0000" never flashes yellow on its way past "#ff0"; six apply live.
+    #[test]
+    fn three_digits_wait_and_six_apply_as_typed() {
+        let (ctx, run) = typing_rig();
+        let mut rgb = [183, 65, 14];
+        let id = run(&ctx, Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, vec![egui::Event::Text("#ff0".into())], &mut rgb);
+        assert_eq!(rgb, [183, 65, 14], "#ff0 is not yet a colour");
+        run(&ctx, vec![egui::Event::Text("000".into())], &mut rgb);
+        assert_eq!(rgb, [0xff, 0, 0], "#ff0000 applies as it completes");
+        // A 3-digit code applies on Enter.
+        let mut rgb = [183, 65, 14];
+        let id = run(&ctx, Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, vec![egui::Event::Text("fa0".into())], &mut rgb);
+        assert_eq!(rgb, [183, 65, 14]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&ctx, vec![enter], &mut rgb);
+        assert_eq!(rgb, [0xff, 0xaa, 0x00]);
+    }
+
+    /// #808: Esc in the box puts back the colour from before typing and
+    /// takes the keyboard out of the box; the key is not left for the picker
+    /// (so it stays open).
+    #[test]
+    fn esc_in_the_hex_box_puts_the_colour_back() {
+        let (ctx, run) = typing_rig();
+        let mut rgb = [183, 65, 14];
+        let id = run(&ctx, Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, vec![egui::Event::Text("00ff00".into())], &mut rgb);
+        assert_eq!(rgb, [0, 255, 0], "six digits applied while typing");
+        let mut left_for_picker = true;
+        let _ = ctx
+            .run_ui(
+                egui::RawInput {
+                    events: vec![esc()],
+                    ..Default::default()
+                },
+                |ui| {
+                    hex_box(ui, &mut rgb);
+                    left_for_picker = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                },
+            )
+            .cleared();
+        assert_eq!(rgb, [183, 65, 14], "the colour from before typing");
+        assert!(!left_for_picker, "Esc is used up, the picker stays open");
+        assert!(!ctx.memory(|m| m.has_focus(id)));
     }
 
     /// Owner, a5c: pasting a colour into the hex box did nothing. The box
