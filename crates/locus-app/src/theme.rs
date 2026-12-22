@@ -240,6 +240,11 @@ pub fn install(ctx: &egui::Context) {
         });
     }
     // Last in every pass of every window, so it lies on top (#847).
+    // Read before the widgets take the keys out of the input.
+    ctx.on_begin_pass(
+        "focus-input",
+        std::sync::Arc::new(|ui: &mut Ui| note_input(ui.ctx())),
+    );
     ctx.on_end_pass(
         "focus-ring",
         std::sync::Arc::new(|ui: &mut Ui| focus_ring(ui.ctx())),
@@ -249,23 +254,75 @@ pub fn install(ctx: &egui::Context) {
 /// Width of the keyboard focus ring, in every theme (#847).
 pub(crate) const FOCUS_RING: f32 = 2.0;
 
-fn no_ring_key() -> egui::Id {
-    egui::Id::unique("locus-no-focus-ring")
+fn no_ring_key(id: egui::Id) -> egui::Id {
+    id.with("locus-no-focus-ring")
 }
 
-/// This widget shows its focus some other way: the drawing area, whose pane
-/// has an outline, and which takes the focus at every click.
+/// This widget draws its own focus mark: the drawing area (its pane's
+/// outline) and the Objects list. No second one.
 pub(crate) fn no_focus_ring(ctx: &egui::Context, id: egui::Id) {
-    ctx.data_mut(|d| d.insert_temp(no_ring_key(), id));
+    ctx.data_mut(|d| d.insert_temp(no_ring_key(id), true));
+}
+
+fn keyboard_key() -> egui::Id {
+    egui::Id::unique("locus-focus-by-keyboard")
+}
+
+/// Is the person getting about by keyboard? Focus marks show only then
+/// (#847): a click gives a text box or a dialog's button the focus too.
+pub(crate) fn by_keyboard(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(keyboard_key()))
+        .unwrap_or(false)
+}
+
+/// Whichever came last: a key that moves about or presses, or a press of the
+/// mouse or a finger. Typing and other shortcuts change nothing.
+fn note_input(ctx: &egui::Context) {
+    use egui::{Event, Key};
+    let now = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            Event::PointerButton { pressed: true, .. } => Some(false),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => (matches!(
+                key,
+                Key::Tab
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Enter
+                    | Key::Space
+                    | Key::Escape
+                    | Key::F6
+                    | Key::F10
+            ) || (*key == Key::O && modifiers.command && modifiers.shift))
+                .then_some(true),
+            _ => None,
+        })
+    });
+    if let Some(keys) = now {
+        ctx.data_mut(|d| d.insert_temp(keyboard_key(), keys));
+    }
 }
 
 /// One ring round whatever has the keyboard focus (#847). Many of egui's
 /// widgets and of ours paint nothing, or only a faint tint, when focused.
 fn focus_ring(ctx: &egui::Context) {
+    if !by_keyboard(ctx) {
+        return;
+    }
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
-    if ctx.data(|d| d.get_temp::<egui::Id>(no_ring_key())) == Some(id) {
+    if ctx.data(|d| d.get_temp::<bool>(no_ring_key(id))) == Some(true) {
         return;
     }
     let Some(r) = ctx.read_response(id) else {

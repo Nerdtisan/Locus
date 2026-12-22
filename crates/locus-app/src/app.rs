@@ -1238,12 +1238,16 @@ impl Viewer<'_> {
                 .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
         // The outline stays, thinner, while the focus is on something in
         // the pane (#847).
-        let inside = ui.memory(|m| m.focused()).is_some_and(|f| {
-            f != id
-                && ui.ctx().read_response(f).is_some_and(|w| {
-                    w.layer_id == ui.layer_id() && ui.clip_rect().contains(w.rect.center())
-                })
-        });
+        let keys = crate::theme::by_keyboard(ui.ctx());
+        let inside = ui
+            .memory(|m| m.focused())
+            .filter(|_| keys)
+            .is_some_and(|f| {
+                f != id
+                    && ui.ctx().read_response(f).is_some_and(|w| {
+                        w.layer_id == ui.layer_id() && ui.clip_rect().contains(w.rect.center())
+                    })
+            });
         let own = r.has_focus() || canvas_has;
         if own || inside {
             let mut stroke = ui.visuals().selection.stroke;
@@ -3135,6 +3139,18 @@ mod clicks {
             let Some(w) = rig.ctx.read_response(id) else {
                 return Some("no widget".to_owned());
             };
+            if name(rig, id).contains("\"Objects list\"") {
+                // Its own outline, and no second one.
+                for (r, _) in rings.iter() {
+                    println!("R {r:?} list {:?}", w.rect);
+                }
+                let round = rings
+                    .iter()
+                    .filter(|(r, _)| r.expand(6.0).contains_rect(w.rect))
+                    .filter(|(r, _)| w.rect.expand(6.0).contains_rect(*r))
+                    .count();
+                return (round != 1).then(|| format!("{round} outlines round the list"));
+            }
             if !w.interact_rect.is_positive() {
                 return Some("out of view".to_owned());
             }
@@ -3313,6 +3329,137 @@ mod clicks {
             settle(&mut rig);
             assert!(!crate::dialog::modal_open(&rig.ctx));
             check(&mut rig, "after the dialog", 80);
+        }
+
+        #[test]
+        fn every_stop_with_the_objects_list_open() {
+            let mut rig = drawn(2);
+            rig.open_objects();
+            check(&mut rig, "Objects open", 80);
+        }
+
+        /// The rings in the next frame.
+        fn count(rig: &mut Rig) -> usize {
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            rings(&out, colour).len()
+        }
+
+        #[test]
+        fn a_click_draws_no_ring_and_the_next_tab_does() {
+            let mut rig = drawn(2);
+            let before = count(&mut rig);
+            for like in ["Sketch grid", "Merge overlaps"] {
+                let Some((_, r)) = rig.find_like(like).first().cloned() else {
+                    panic!("no {like}")
+                };
+                rig.click(r.center());
+                settle(&mut rig);
+                assert_eq!(count(&mut rig), before, "after clicking {like}");
+            }
+            // A number box keeps the focus after a click.
+            let boxes = rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter(|w| {
+                        v.prev_pass
+                            .widgets
+                            .info(w.id)
+                            .is_some_and(|i| i.role == egui::accesskit::Role::SpinButton)
+                    })
+                    .map(|w| w.rect.center())
+                    .collect::<Vec<_>>()
+            });
+            let Some(at) = boxes.first() else {
+                panic!("no number box")
+            };
+            rig.click(*at);
+            settle(&mut rig);
+            assert!(rig.ctx.memory(|m| m.focused()).is_some());
+            assert_eq!(count(&mut rig), before, "after clicking a number box");
+            rig.key(Key::Tab, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(count(&mut rig) > before, "no ring after Tab");
+        }
+
+        /// Tab about while something is open over the window: every stop on
+        /// a layer above the panels has its ring.
+        fn over_the_window(rig: &mut Rig, what: &str) {
+            let mut above = 0;
+            let mut faults = Vec::new();
+            for _ in 0..200 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(rig);
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                let Some(w) = rig.ctx.read_response(id) else {
+                    continue;
+                };
+                if w.layer_id.order == egui::Order::Foreground {
+                    above += 1;
+                    if let Some(f) = fault(rig, id) {
+                        faults.push(format!("{}: {f}", name(rig, id)));
+                    }
+                }
+            }
+            assert!(above > 0, "{what}: Tab never got into it");
+            assert!(faults.is_empty(), "{what}:\n{}", faults.join("\n"));
+        }
+
+        #[test]
+        fn every_stop_in_a_menu_and_a_drop_down() {
+            for like in ["View", "None"] {
+                let mut rig = drawn(2);
+                let Some((_, r)) = rig.find_like(like).first().cloned() else {
+                    panic!("no {like}")
+                };
+                rig.click(r.center());
+                settle(&mut rig);
+                over_the_window(&mut rig, like);
+            }
+        }
+
+        #[test]
+        fn the_wheel_scrolls_away_from_the_focus_and_stays() {
+            let mut rig = drawn(24);
+            let mut low = None;
+            for _ in 0..500 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(&mut rig);
+                let id = rig.ctx.memory(|m| m.focused());
+                if let Some(id) = id
+                    && name(&rig, id).contains("Layer 24")
+                {
+                    low = Some(id);
+                    break;
+                }
+            }
+            let Some(id) = low else {
+                panic!("never reached Layer 24")
+            };
+            let top = |rig: &Rig| rig.ctx.read_response(id).map(|w| w.rect.top());
+            let was = top(&rig);
+            let Some(r) = rig.ctx.read_response(id).map(|w| w.rect) else {
+                panic!("gone")
+            };
+            rig.frame(vec![Event::PointerMoved(r.center())]);
+            rig.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 300.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            }]);
+            for _ in 0..40 {
+                rig.frame(Vec::new());
+            }
+            let moved = top(&rig);
+            assert!(moved > was, "the wheel did not scroll: {was:?} {moved:?}");
+            settle(&mut rig);
+            assert_eq!(top(&rig), moved, "it scrolled back");
         }
 
         #[test]

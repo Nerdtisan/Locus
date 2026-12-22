@@ -335,6 +335,7 @@ impl ObjectsView {
             ui.memory_mut(|m| m.request_focus(list));
             self.reveal = 30;
         }
+        crate::theme::no_focus_ring(ui.ctx(), list);
         let focused = ui.memory(|m| m.has_focus(list));
         let mut follow = false;
         let mut pick: Option<(EntityId, bool)> = None;
@@ -542,7 +543,10 @@ impl ObjectsView {
             ui.painter().rect_stroke(
                 out.inner_rect,
                 4.0,
-                ui.visuals().selection.stroke,
+                egui::Stroke::new(
+                    crate::theme::FOCUS_RING,
+                    ui.visuals().selection.stroke.color,
+                ),
                 egui::StrokeKind::Outside,
             );
             // Only a row that exists: scrolled away, the list itself has
