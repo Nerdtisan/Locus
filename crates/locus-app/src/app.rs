@@ -1251,6 +1251,8 @@ impl TabViewer for Viewer<'_> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Regions a painted stroke left to be worked out, after the pause (#795).
+        self.state.drive_regions(ui.ctx());
         crate::theme::set_units(ui.ctx(), self.settings.units);
         crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]

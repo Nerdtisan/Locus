@@ -50,6 +50,14 @@ pub struct DocState {
     /// Bumped on every scene rebuild, so caches derived from the scene know
     /// when to rebuild.
     pub(crate) scene_stamp: u64,
+    /// A stroke was added without working the regions out (#795): the
+    /// rest of the rebuild waits for them.
+    pub(crate) regions_followup: bool,
+    /// When the pointer last moved or was down since that stroke, for the
+    /// pause the regions wait for.
+    pub(crate) defer_since: Option<f64>,
+    /// Painting may use the regions as they were before the latest strokes.
+    pub(crate) paint_accepts_stale_regions: std::cell::Cell<bool>,
     /// The Stroke width view's triangles (#428), built on demand per scene.
     pub(crate) stroke_mesh: std::cell::RefCell<crate::views::canvas::StrokeMesh>,
 }
@@ -67,6 +75,9 @@ impl Default for DocState {
             refusal: None,
             generation: 0,
             scene_stamp: 0,
+            regions_followup: false,
+            defer_since: None,
+            paint_accepts_stale_regions: std::cell::Cell::new(false),
             stroke_mesh: Default::default(),
         }
     }

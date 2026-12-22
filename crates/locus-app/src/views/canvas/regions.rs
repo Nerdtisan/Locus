@@ -671,6 +671,24 @@ pub(crate) fn outline(painter: &Painter, view: &View, rect: Rect, loops: &[Loop]
     }
 }
 
+/// While drawing, the regions may be those from before the latest strokes
+/// ([`locus_doc::Sketcher::regions_maybe_stale`]); every other reader gets
+/// them as they are, worked out first if need be (#795).
+struct PaintsStaleRegions<'a>(&'a std::cell::Cell<bool>);
+
+impl<'a> PaintsStaleRegions<'a> {
+    fn start(flag: &'a std::cell::Cell<bool>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for PaintsStaleRegions<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 fn region_loops(r: &Region) -> Vec<Loop> {
     let mut v = vec![r.outer.clone()];
     v.extend(r.holes.iter().cloned());
@@ -679,7 +697,29 @@ fn region_loops(r: &Region) -> Vec<Loop> {
 
 impl AppState {
     pub(crate) fn regions(&self) -> &[Region] {
-        self.doc.sketcher.regions()
+        if self.doc.paint_accepts_stale_regions.get() {
+            self.doc.sketcher.regions_maybe_stale().regions()
+        } else {
+            self.doc.sketcher.regions()
+        }
+    }
+
+    /// The knockouts, as for [`Self::regions`].
+    fn knocked_out_regions(&self) -> &[Option<locus_region::Area>] {
+        if self.doc.paint_accepts_stale_regions.get() {
+            self.doc.sketcher.regions_maybe_stale().knocked_out()
+        } else {
+            self.doc.sketcher.knocked_out()
+        }
+    }
+
+    /// The regions' fills, as for [`Self::regions`].
+    fn region_fills_of_regions(&self) -> &[Option<locus_doc::region_fill::RegionFill>] {
+        if self.doc.paint_accepts_stale_regions.get() {
+            self.doc.sketcher.regions_maybe_stale().region_fills()
+        } else {
+            self.doc.sketcher.region_fills()
+        }
     }
 
     /// The region under a world point. Regions are per layer (#457), so
@@ -715,7 +755,7 @@ impl AppState {
     ) -> Option<locus_doc::region_fill::RegionFill> {
         let rs = self.regions();
         let i = rs.binary_search_by(|r| r.key.cmp(k)).ok()?;
-        self.doc.sketcher.region_fills().get(i).cloned().flatten()
+        self.region_fills_of_regions().get(i).cloned().flatten()
     }
 
     /// A region's gradient (#436), its frame on the page and the fill's
@@ -1361,7 +1401,7 @@ impl AppState {
     /// asks for one; nothing on layers that leave it out.
     pub(crate) fn hatch_lines(&self, keys: &[RegionKey]) -> Vec<HatchShown> {
         let doc = self.doc.sketcher.document();
-        let knocked = self.doc.sketcher.knocked_out();
+        let knocked = self.knocked_out_regions();
         let mut out = Vec::new();
         for k in keys {
             let Some(i) = self.regions().iter().position(|r| r.key == *k) else {
@@ -1420,6 +1460,10 @@ impl AppState {
         if self.tools.dragging {
             return;
         }
+        // A picture a stroke off beats a pause: the regions as they were
+        // before the latest strokes will do for painting (#795).
+        let _paints_stale_regions =
+            PaintsStaleRegions::start(&self.doc.paint_accepts_stale_regions);
         let t = Tints::new(dark);
         let view = &self.view.camera;
         let shade = |k: &RegionKey, c: Color32| {
@@ -1436,7 +1480,7 @@ impl AppState {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
             let filled = locus_doc::regions::paint_order(doc, self.regions());
-            let knocked = self.doc.sketcher.knocked_out();
+            let knocked = self.knocked_out_regions();
             for i in filled {
                 let r = &self.regions()[i];
                 // A boolean's sources aren't painted (#602): its result is.
@@ -1500,7 +1544,12 @@ impl AppState {
             painter.add(mesh);
         }
         let doc = self.doc.sketcher.document();
-        for (id, res) in self.doc.sketcher.boolean_results() {
+        let results = if self.doc.paint_accepts_stale_regions.get() {
+            self.doc.sketcher.regions_maybe_stale().boolean_results()
+        } else {
+            self.doc.sketcher.boolean_results()
+        };
+        for (id, res) in results {
             let shape = doc.boolean(*id).is_some_and(|b| b.result.is_some());
             if let Ok(area) = res {
                 let focused = self.selection.regions.focus == Some(*id);
