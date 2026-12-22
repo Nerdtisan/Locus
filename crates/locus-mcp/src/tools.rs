@@ -1329,8 +1329,7 @@ fn export(
             ws.exporters().ids().join(", ")
         ))
     })?;
-    let prepared =
-        ready.unwrap_or_else(|| locus_export::prepare(ws.sketcher().document(), a.fix));
+    let prepared = ready.unwrap_or_else(|| locus_export::prepare(ws.sketcher().document(), a.fix));
     let report = report_json(&prepared);
     if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(

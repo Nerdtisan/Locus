@@ -216,7 +216,8 @@ impl LocusServer {
                 let errors = ready.as_ref().map_or(0, |p| p.report.counts().errors);
                 if errors > 0 {
                     let s = if errors == 1 { "" } else { "s" };
-                    summary = format!("{summary}. It has {errors} error{s}, which will be ignored.");
+                    summary =
+                        format!("{summary}. It has {errors} error{s}, which will be ignored.");
                 }
             }
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -239,8 +240,7 @@ impl LocusServer {
                 p.approved(scope);
             }
         }
-        self.on_doc(move |ws| call.run_prepared(ws, ready))
-            .await?
+        self.on_doc(move |ws| call.run_prepared(ws, ready)).await?
     }
 
     /// Every tool, with schemas and annotations.
