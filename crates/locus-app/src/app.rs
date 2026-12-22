@@ -547,6 +547,7 @@ impl App {
                     self.state
                         .open_marking_by_keys(ctx.pointer_latest_pos(), now);
                 }
+                Shell::GoToObjects => self.go_to_objects(ctx),
                 Shell::NextPane => self.cycle_pane(ctx, true),
                 Shell::PrevPane => self.cycle_pane(ctx, false),
                 Shell::ToolSearch => {
@@ -557,6 +558,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// "Go to Objects list" (#842): the Browser comes to view wherever it
+    /// is (closed, behind another tab, or in its own window). Nothing about
+    /// the drawing or the tool changes.
+    fn go_to_objects(&mut self, ctx: &egui::Context) {
+        if !self.is_shown(Tab::Browser) {
+            self.toggle_tab(Tab::Browser);
+        }
+        if self.windows.iter().any(|w| w.saved.tab == Tab::Browser) {
+            crate::dialog::ask_front(ctx, pane_window(Tab::Browser));
+        } else if let Some(path) = self.dock.find_tab(&Tab::Browser)
+            && self.dock.set_active_tab(path).is_ok()
+        {
+            self.dock.set_focused_node_and_surface(path.node_path());
+        }
+        self.state.view.go_to_objects = true;
     }
 
     /// Ctrl+F6: the keyboard focus goes to the next (or previous) docked
@@ -3618,12 +3636,543 @@ mod clicks {
         rig
     }
 
+    /// #842: the Objects list from the keyboard, where only the rows in view
+    /// exist.
+    mod objects_list_keys {
+        use super::*;
+        use crate::layout::Tab;
+        use egui::{Key, accesskit};
+        use locus_doc::EntityId;
+
+        const LIST: &str = "Objects list";
+
+        /// `n` points, the Objects list open and nothing selected.
+        fn rig_with_points(n: i32) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            let layer = rig.app.state.active_layer();
+            let commands = (0..n)
+                .map(|i| locus_doc::Command::AddEntity {
+                    layer,
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(f64::from(i % 100), f64::from(i / 100)),
+                    },
+                })
+                .collect();
+            let cmd = locus_doc::Command::Compound {
+                label: "Many points".to_owned(),
+                commands,
+            };
+            assert!(rig.app.state.apply(&cmd).is_ok());
+            rig.app.state.rebuild();
+            rig.open_objects();
+            rig.ctx.enable_accesskit();
+            rig
+        }
+
+        /// Two lines, the Objects list closed, as a file just opened.
+        fn drawn() -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            rig
+        }
+
+        fn click_empty_canvas(rig: &mut Rig) {
+            let r = rig.app.state.view.rect;
+            rig.click(pos2(r.center().x, r.bottom() - 80.0));
+        }
+
+        fn go(rig: &mut Rig) {
+            rig.key(Key::O, Modifiers::COMMAND | Modifiers::SHIFT);
+            for _ in 0..30 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn on_list(rig: &Rig) -> bool {
+            let focused = rig.ctx.memory(|m| m.focused());
+            focused.is_some_and(|f| {
+                rig.ctx
+                    .viewport(|v| v.prev_pass.widgets.info(f).and_then(|i| i.label.clone()))
+                    .as_deref()
+                    == Some("Objects list")
+            })
+        }
+
+        #[test]
+        fn go_to_objects_works_from_the_drawing_and_from_a_control() {
+            let mut rig = drawn();
+            click_empty_canvas(&mut rig);
+            go(&mut rig);
+            assert!(on_list(&rig));
+            rig.key(Key::Tab, Modifiers::NONE);
+            assert!(!on_list(&rig));
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_shows_a_browser_that_is_closed_or_behind() {
+            for behind in [false, true] {
+                let mut rig = drawn();
+                let Some(at) = rig.app.dock.find_tab(&Tab::Browser) else {
+                    panic!("no a Browser")
+                };
+                rig.app.dock.remove_tab(at);
+                if behind {
+                    let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                        panic!("no an Inspector")
+                    };
+                    let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                        panic!("no a leaf")
+                    };
+                    leaf.append_tab(Tab::Browser);
+                    leaf.active = egui_dock::TabIndex(0);
+                }
+                for _ in 0..6 {
+                    rig.frame(Vec::new());
+                }
+                go(&mut rig);
+                assert!(on_list(&rig), "behind: {behind}");
+            }
+        }
+
+        #[test]
+        fn go_to_objects_reaches_a_floated_browser() {
+            let mut rig = drawn();
+            rig.app
+                .undock(Tab::Browser, pos2(100.0, 100.0), vec2(300.0, 500.0));
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_opens_the_sections_and_scrolls_to_the_list() {
+            let mut rig = drawn();
+            for i in 0..24 {
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: format!("More {i}"),
+                    colour: [0, 0, 0],
+                    operation: locus_doc::Operation::Draw,
+                });
+            }
+            rig.app.state.rebuild();
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+            let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                panic!("no focus")
+            };
+            let seen = rig
+                .ctx
+                .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.interact_rect));
+            assert!(seen.is_some_and(|r| r.height() > 40.0), "{seen:?}");
+        }
+
+        #[test]
+        fn esc_in_the_list_goes_back_to_the_drawing_and_keeps_the_shape() {
+            let mut rig = drawn();
+            rig.app.state.set_tool(Tool::Line);
+            rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(Vec2::new(5.0, 5.0))),
+                None,
+                Units::Mm,
+            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.app.state.is_drawing());
+            go(&mut rig);
+            assert!(on_list(&rig) && rig.app.state.is_drawing());
+            rig.key(Key::Escape, Modifiers::NONE);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(
+                rig.ctx.memory(|m| m.focused()),
+                rig.app.state.view.canvas_id
+            );
+            assert!(rig.app.state.is_drawing(), "the shape is still being drawn");
+        }
+
+        #[test]
+        fn go_to_objects_waits_while_a_message_is_open() {
+            let mut rig = drawn();
+            let layer = rig.app.state.active_layer();
+            let Ok(plan) = rig.app.state.document().layer_deletion(layer) else {
+                panic!("no plan")
+            };
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            assert!(crate::dialog::modal_open(&rig.ctx));
+            go(&mut rig);
+            assert!(!on_list(&rig));
+        }
+
+        fn ids(rig: &Rig) -> Vec<EntityId> {
+            crate::views::objects::objects(&rig.app.state)
+        }
+
+        fn selected(rig: &Rig) -> Vec<EntityId> {
+            rig.app.state.selection.items.iter().collect()
+        }
+
+        /// What a screen reader is told about the list: its size, and the
+        /// place, selection and name of the row it is pointed at.
+        type Cursor = (usize, Option<(usize, bool, String)>);
+
+        fn cursor(rig: &mut Rig) -> Cursor {
+            let out = rig.frame(Vec::new());
+            let Some(update) = out.platform_output.accesskit_update else {
+                panic!("no tree")
+            };
+            let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+            let Some(list) = nodes.values().find(|n| n.label() == Some(LIST)) else {
+                panic!("no list node")
+            };
+            assert_eq!(list.role(), accesskit::Role::ListBox);
+            let row = list.active_descendant().map(|id| {
+                let row = &nodes[&id];
+                assert_eq!(row.role(), accesskit::Role::ListBoxOption);
+                let mut inside = list.children().to_vec();
+                let mut i = 0;
+                while let Some(child) = inside.get(i) {
+                    let more = nodes.get(child).map(|n| n.children().to_vec());
+                    inside.extend(more.unwrap_or_default());
+                    i += 1;
+                }
+                assert!(inside.contains(&id), "the row is in the list");
+                (
+                    row.position_in_set().unwrap_or(usize::MAX),
+                    row.is_selected() == Some(true),
+                    row.label().unwrap_or_default().to_owned(),
+                )
+            });
+            (list.size_of_set().unwrap_or(0), row)
+        }
+
+        fn at(rig: &mut Rig) -> Option<usize> {
+            cursor(rig).1.map(|r| r.0)
+        }
+
+        fn press(rig: &mut Rig, key: Key) {
+            rig.key(key, Modifiers::NONE);
+        }
+
+        /// Tab from wherever the focus is until it is on the list.
+        fn tab_to_list(rig: &mut Rig) {
+            for _ in 0..200 {
+                press(rig, Key::Tab);
+                if rig.focused() == LIST {
+                    return;
+                }
+            }
+            panic!("Tab never reached the list");
+        }
+
+        #[test]
+        fn the_arrows_walk_all_two_thousand_rows() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            let (size, row) = cursor(&mut rig);
+            assert_eq!(size, 2000);
+            let Some((0, false, name)) = row else {
+                panic!("not on the first row: {row:?}")
+            };
+            assert!(name.starts_with("Point "), "{name}");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1));
+            press(&mut rig, Key::PageDown);
+            let page = at(&mut rig).unwrap_or(0) - 1;
+            assert!((5..20).contains(&page), "a page of {page}");
+            press(&mut rig, Key::PageUp);
+            assert_eq!(at(&mut rig), Some(1));
+            press(&mut rig, Key::End);
+            assert_eq!(at(&mut rig), Some(1999));
+            let last = format!("Point {},", ids(&rig)[1999]);
+            assert_eq!(rig.find_like(&last).len(), 1, "scrolled to the last row");
+            let built = rig.find_like("Point ").len();
+            assert!(built < 40, "{built} rows built");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1999), "stops at the end");
+            press(&mut rig, Key::Home);
+            assert_eq!(at(&mut rig), Some(0));
+            press(&mut rig, Key::ArrowUp);
+            assert_eq!(at(&mut rig), Some(0), "stops at the start");
+            for i in 1..60 {
+                press(&mut rig, Key::ArrowDown);
+                assert_eq!(at(&mut rig), Some(i), "row by row past the view");
+            }
+            assert!(selected(&rig).is_empty(), "moving selects nothing");
+        }
+
+        #[test]
+        fn enter_and_space_select_as_the_mouse_does() {
+            let mut rig = rig_with_points(30);
+            let ids = ids(&rig);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Enter);
+            assert_eq!(selected(&rig), [ids[1]]);
+            assert!(cursor(&mut rig).1.is_some_and(|r| r.1), "said selected");
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Space);
+            assert_eq!(selected(&rig), [ids[2]], "plain picks the one");
+            press(&mut rig, Key::ArrowDown);
+            rig.key(Key::Enter, Modifiers::SHIFT);
+            assert_eq!(selected(&rig).len(), 2, "Shift adds");
+            press(&mut rig, Key::ArrowDown);
+            rig.key(Key::Space, Modifiers::COMMAND);
+            assert_eq!(selected(&rig).len(), 3, "Ctrl adds");
+            rig.key(Key::Space, Modifiers::COMMAND);
+            assert_eq!(selected(&rig).len(), 2, "and takes away");
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(4));
+        }
+
+        #[test]
+        fn tab_treats_the_list_as_one_stop_and_does_not_trap() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::End);
+            press(&mut rig, Key::Tab);
+            let after = rig.focused();
+            assert_ne!(after, LIST, "Tab leaves");
+            assert!(!after.starts_with("Point "), "past the rows: {after}");
+            rig.key(Key::Tab, Modifiers::SHIFT);
+            assert_eq!(rig.focused(), LIST, "Shift+Tab comes back");
+            assert_eq!(at(&mut rig), Some(1999), "to the row left");
+            rig.key(Key::Tab, Modifiers::SHIFT);
+            let before = rig.focused();
+            assert_ne!(before, LIST, "Shift+Tab leaves the other way");
+            assert_ne!(before, after);
+            assert!(!before.starts_with("Point "), "{before}");
+            press(&mut rig, Key::Tab);
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(1999));
+        }
+
+        fn click_row(rig: &mut Rig, id: EntityId) {
+            let rect = rig.find_like(&format!("Point {id},"))[0].1;
+            rig.click(rect.center());
+        }
+
+        /// Delete acts on the selection from the list as on the canvas,
+        /// after Enter or a mouse click on a row, as one undo step.
+        #[test]
+        fn delete_from_the_list_deletes_the_selection() {
+            for key in [Key::Delete, Key::Backspace] {
+                let mut rig = rig_with_points(30);
+                let all = ids(&rig);
+                tab_to_list(&mut rig);
+                press(&mut rig, Key::ArrowDown);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig), all, "a row that is only current stays");
+                press(&mut rig, Key::Enter);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig).len(), 29, "{key:?} after Enter");
+                assert!(!ids(&rig).contains(&all[1]));
+                assert_eq!(rig.focused(), LIST);
+                rig.app.state.undo();
+                rig.app.state.rebuild();
+                assert_eq!(ids(&rig), all, "one undo step");
+            }
+        }
+
+        #[test]
+        fn delete_after_a_click_on_a_row_deletes_it() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            assert_eq!(selected(&rig), [all[2]]);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig).len(), 29);
+            assert!(!ids(&rig).contains(&all[2]));
+        }
+
+        /// A click somewhere else ends the list's claim on Delete.
+        #[test]
+        fn delete_after_leaving_the_list_is_as_before() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            let heading = rig.find_like("Objects, ")[0].1;
+            rig.click(pos2(heading.center().x, 5.0));
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
+        #[test]
+        fn delete_from_the_list_leaves_a_locked_layer_alone() {
+            let mut rig = rig_with_points(5);
+            let all = ids(&rig);
+            let layer = rig.app.state.active_layer();
+            let lock = locus_doc::Command::SetLayerLocked {
+                id: layer,
+                locked: true,
+            };
+            assert!(rig.app.state.apply(&lock).is_ok());
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::Enter);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
+        #[test]
+        fn tabbing_in_starts_at_the_first_selected_row() {
+            let mut rig = rig_with_points(2000);
+            let id = ids(&rig)[1200];
+            rig.app.state.selection.items.set_all([id]);
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            assert_eq!(at(&mut rig), Some(1200));
+        }
+
+        /// The arrows are the list's while it has the focus: they neither
+        /// move the selection nor pan the drawing.
+        #[test]
+        fn the_list_keys_do_not_move_the_drawing() {
+            let mut rig = rig_with_points(30);
+            let id = ids(&rig)[0];
+            rig.app.state.selection.items.set_all([id]);
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            let view = format!("{:?}", rig.app.state.view.camera);
+            let undo = rig.app.state.undo_label().map(str::to_owned);
+            for key in [
+                Key::ArrowDown,
+                Key::ArrowUp,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Key::Home,
+                Key::End,
+                Key::PageUp,
+                Key::PageDown,
+            ] {
+                press(&mut rig, key);
+                assert_eq!(rig.focused(), LIST, "{key:?} kept the focus");
+            }
+            assert_eq!(format!("{:?}", rig.app.state.view.camera), view);
+            assert_eq!(rig.app.state.undo_label().map(str::to_owned), undo);
+            assert_eq!(selected(&rig), [id]);
+        }
+
+        #[test]
+        fn a_deleted_row_leaves_the_cursor_on_nothing() {
+            let mut rig = rig_with_points(30);
+            let before = ids(&rig);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Enter);
+            rig.app.state.delete_selection();
+            rig.app.state.rebuild();
+            press(&mut rig, Key::F24);
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(cursor(&mut rig), (29, None), "not on another object");
+            press(&mut rig, Key::Enter);
+            assert!(selected(&rig).is_empty(), "Enter picks nothing");
+            press(&mut rig, Key::ArrowDown);
+            let name = cursor(&mut rig).1.map(|r| r.2).unwrap_or_default();
+            assert!(
+                name.starts_with(&format!("Point {},", before[3])),
+                "carries on from the same place: {name}"
+            );
+            // Undo brings the object back without moving the cursor to it.
+            rig.app.state.undo();
+            rig.app.state.rebuild();
+            press(&mut rig, Key::F24);
+            let name = cursor(&mut rig).1.map(|r| r.2).unwrap_or_default();
+            assert!(name.starts_with(&format!("Point {},", before[3])), "{name}");
+        }
+
+        #[test]
+        fn a_row_scrolled_away_by_the_wheel_keeps_the_focus_in_the_list() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            let first = format!("Point {},", ids(&rig)[0]);
+            let over = rig.find_like(&first)[0].1.center();
+            rig.frame(vec![
+                Event::PointerMoved(over),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -3000.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ]);
+            for _ in 0..60 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.find_like(&first).is_empty(), "scrolled away");
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(cursor(&mut rig), (2000, None), "no other row instead");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1), "and the arrows bring it back");
+        }
+
+        #[test]
+        fn a_screen_reader_focus_on_a_row_moves_the_cursor_there() {
+            let mut rig = rig_with_points(30);
+            let name = format!("Point {},", ids(&rig)[4]);
+            let out = rig.frame(Vec::new());
+            let Some(update) = out.platform_output.accesskit_update else {
+                panic!("no tree")
+            };
+            let Some((row, _)) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(&name)))
+            else {
+                panic!("no row")
+            };
+            rig.frame(vec![Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: *row,
+                    data: None,
+                },
+            )]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(4));
+        }
+    }
+
     /// #642 stage 5: the Browser's Objects list names every object once
     /// (not the end points that belong to them), grouped under the layer.
     #[test]
     fn the_objects_list_names_each_object() {
         let rig = rig_with_a_line_and_a_circle();
-        let rows = rig.find(egui::Role::ListItem, "");
+        let rows = rig.find(egui::Role::ListBoxOption, "");
         assert!(rows.is_empty(), "unlabelled rows: {rows:?}");
         let lines = rig.find_like("Line ");
         let circles = rig.find_like("Circle ");
@@ -3701,7 +4250,7 @@ mod clicks {
         let (nodes, _) = tree_after(&mut rig, 4);
         let rows: Vec<_> = nodes
             .iter()
-            .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+            .filter(|n| n.role() == egui::accesskit::Role::ListBoxOption)
             .collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
         for r in &rows {
@@ -3715,7 +4264,7 @@ mod clicks {
         assert!(
             nodes
                 .iter()
-                .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+                .filter(|n| n.role() == egui::accesskit::Role::ListBoxOption)
                 .all(|r| r.is_selected() == Some(false))
         );
     }

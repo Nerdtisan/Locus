@@ -55,6 +55,7 @@ fn section(
     title: &str,
     badge: Badge,
     open: bool,
+    take_focus: bool,
     body: impl FnOnce(&mut Ui),
 ) -> bool {
     let id = ui.make_persistent_id(("browser", key));
@@ -95,6 +96,10 @@ fn section(
     // Its name, and whether it is open or closed, for a screen reader (#642).
     toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
     let named = crate::theme::named(toggle, &spoken);
+    if take_focus {
+        named.request_focus();
+        named.scroll_to_me(None);
+    }
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
     ui.ctx()
@@ -106,6 +111,11 @@ impl BrowserView {
     /// Draw the tree. `doc_name` is the open file's name, or "Untitled".
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState, settings: &Settings, doc_name: &str) {
         let root = ui.make_persistent_id("browser-root");
+        // "Go to Objects list" (#842): open the way to it first.
+        let go = state.view.go_to_objects;
+        if go {
+            open_now(ui.ctx(), root);
+        }
         let (toggle, ..) =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
                 .show_header(ui, |ui| {
@@ -118,6 +128,7 @@ impl BrowserView {
                         "Layers",
                         Badge::Add("Add a layer"),
                         true,
+                        false,
                         |ui| self.layers.ui(ui, state, settings),
                     );
                     if add {
@@ -128,7 +139,17 @@ impl BrowserView {
                     // opens or closes it. Picking in the drawing never opens
                     // it; opened, it shows the selected row.
                     let n = self.objects.count(state);
-                    section(ui, OBJECTS_KEY, "Objects", Badge::Count(n), false, |ui| {
+                    if go {
+                        open_now(ui.ctx(), ui.make_persistent_id(("browser", OBJECTS_KEY)));
+                    }
+                    // With nothing drawn there is no list: its heading is
+                    // where the keyboard lands.
+                    let empty = go && n == 0;
+                    if empty {
+                        state.view.go_to_objects = false;
+                    }
+                    let count = Badge::Count(n);
+                    section(ui, OBJECTS_KEY, "Objects", count, false, empty, |ui| {
                         self.objects.ui(ui, state, settings.units);
                     });
                     let n = state.document().parameters().len();
@@ -138,22 +159,40 @@ impl BrowserView {
                         "Parameters",
                         Badge::Count(n),
                         true,
+                        false,
                         |ui| parameter_rows(ui, state),
                     );
                     let n = state.document().recipes().len();
-                    section(ui, "recipes", "Recipes", Badge::Count(n), true, |ui| {
-                        self.recipes.ui(ui, state, settings.units);
-                    });
+                    section(
+                        ui,
+                        "recipes",
+                        "Recipes",
+                        Badge::Count(n),
+                        true,
+                        false,
+                        |ui| {
+                            self.recipes.ui(ui, state, settings.units);
+                        },
+                    );
                     let n = state.region_count();
-                    section(ui, "regions", "Regions", Badge::Count(n), false, |ui| {
-                        state.regions_ui(ui);
-                    });
+                    section(
+                        ui,
+                        "regions",
+                        "Regions",
+                        Badge::Count(n),
+                        false,
+                        false,
+                        |ui| {
+                            state.regions_ui(ui);
+                        },
+                    );
                     let n = state.document().constraints().len();
                     section(
                         ui,
                         "constraints",
                         "Constraints",
                         Badge::Count(n),
+                        false,
                         false,
                         |ui| state.constraints_ui(ui, settings),
                     );
@@ -165,6 +204,13 @@ impl BrowserView {
             "Layers hold operation settings only. Style (colour, pen, fill) lives on each object.",
         );
     }
+}
+
+/// Open a collapsing section at once.
+fn open_now(ctx: &egui::Context, id: egui::Id) {
+    let mut s = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+    s.set_open(true);
+    s.store(ctx);
 }
 
 /// The parameters as `name = expression` rows (mockup); double-click or
