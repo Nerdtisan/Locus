@@ -3941,22 +3941,26 @@ mod clicks {
             assert!(on_list(&rig));
             let out = rig.frame(Vec::new());
             let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let id = rig.ctx.memory(|m| m.focused());
+            let Some(list) = id.and_then(|id| rig.ctx.read_response(id)).map(|r| r.rect) else {
+                panic!("no list")
+            };
+            // Outlines that start where the list does; the pane has its own.
             let tallest = out
                 .shapes
                 .iter()
                 .filter_map(|c| match &c.shape {
-                    egui::Shape::Rect(r) if r.stroke.color == colour && r.rect.left() < 300.0 => {
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == colour && (r.rect.top() - list.top()).abs() < 6.0 =>
+                    {
                         Some(r.rect.height())
                     }
                     _ => None,
                 })
                 .fold(0.0_f32, f32::max);
-            let id = rig.ctx.memory(|m| m.focused());
-            let list = id
-                .and_then(|id| rig.ctx.read_response(id))
-                .map(|r| r.rect.height());
+            assert!(tallest > 0.0, "no outline");
             assert!(
-                list.is_some_and(|h| tallest <= h + 6.0),
+                tallest <= list.height() + 6.0,
                 "outline {tallest}, list {list:?}"
             );
         }
