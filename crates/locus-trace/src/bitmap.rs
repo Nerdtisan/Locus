@@ -210,6 +210,11 @@ pub(crate) fn sobel(
 
 /// `k` colours by k-means (deterministic: the first centres are spread
 /// along the luminance order), and each pixel's colour index.
+///
+/// Spread along brightness, a colour that covers little of the picture
+/// never gets a centre of its own (#830), so a colour the result misses is
+/// then moved in: see [`repair`]. A picture that misses none comes out as
+/// plain k-means does.
 pub(crate) fn quantise(
     px: &Pixels,
     k: usize,
@@ -217,16 +222,48 @@ pub(crate) fn quantise(
 ) -> Result<(Vec<[u8; 3]>, Vec<u8>), TraceError> {
     let k = k.clamp(2, crate::MAX_COLOURS);
     let n = px.rgb.len();
+    let mut centres = seeds(px, k);
+    let mut labels = vec![0u8; n];
+    let mut sizes = kmeans(px, &mut centres, &mut labels, budget)?;
+    // Each repair puts one missed colour in, so k bound them.
+    budget.spend(n)?;
+    let bins = Bins::of(px);
+    for _ in 0..k {
+        if !repair(&bins, &mut centres, &sizes, n) {
+            break;
+        }
+        sizes = kmeans(px, &mut centres, &mut labels, budget)?;
+    }
+    let colours = centres
+        .iter()
+        .map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8))
+        .collect();
+    Ok((colours, labels))
+}
+
+/// `k` starting centres spread along the luminance order.
+fn seeds(px: &Pixels, k: usize) -> Vec<[f64; 3]> {
+    let n = px.rgb.len();
     let mut order: Vec<usize> = (0..n).collect();
     let lum = px.luminance();
     order.sort_by_key(|i| lum[*i]);
-    let mut centres: Vec<[f64; 3]> = (0..k)
+    (0..k)
         .map(|c| {
             let i = order[((2 * c + 1) * n / (2 * k)).min(n - 1)];
             px.rgb[i].map(f64::from)
         })
-        .collect();
-    let mut labels = vec![0u8; n];
+        .collect()
+}
+
+/// Lloyd's rounds from `centres` (at most 16); the size of each cluster.
+fn kmeans(
+    px: &Pixels,
+    centres: &mut [[f64; 3]],
+    labels: &mut [u8],
+    budget: &mut Budget,
+) -> Result<Vec<usize>, TraceError> {
+    let (n, k) = (px.rgb.len(), centres.len());
+    let mut counts = vec![0usize; k];
     for _ in 0..16 {
         budget.spend(n * k)?;
         let mut sums = vec![[0.0f64; 4]; k];
@@ -251,15 +288,102 @@ pub(crate) fn quantise(
                 *c = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
             }
         }
+        counts = sums.iter().map(|s| s[3] as usize).collect();
         if !changed {
             break;
         }
     }
-    let colours = centres
-        .iter()
-        .map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8))
-        .collect();
-    Ok((colours, labels))
+    Ok(counts)
+}
+
+/// The picture's colours in 32 steps a channel: how many pixels, and their
+/// mean.
+struct Bins {
+    count: Vec<usize>,
+    mean: Vec<[f64; 3]>,
+}
+
+impl Bins {
+    fn of(px: &Pixels) -> Self {
+        let mut count = vec![0usize; 1 << 15];
+        let mut sum = vec![[0.0f64; 3]; 1 << 15];
+        for p in &px.rgb {
+            let b = (usize::from(p[0] >> 3) << 10)
+                | (usize::from(p[1] >> 3) << 5)
+                | usize::from(p[2] >> 3);
+            count[b] += 1;
+            for (s, v) in sum[b].iter_mut().zip(p) {
+                *s += f64::from(*v);
+            }
+        }
+        let mean = sum
+            .iter()
+            .zip(&count)
+            .map(|(s, c)| s.map(|v| v / (*c).max(1) as f64))
+            .collect();
+        Self { count, mean }
+    }
+}
+
+/// Fewest pixels (of `n`) a colour needs to count as one: specks and the
+/// thin soft edge between two colours are spread over many steps and stay
+/// under it.
+fn colour_floor(n: usize) -> usize {
+    (n / 100).max(16)
+}
+
+/// How far (in 0 to 255 steps a channel, as a straight line) a colour must
+/// be from every centre to be missed.
+const MISSED_DIST: f64 = 64.0;
+
+/// Moves one centre onto a colour the result misses, when that is worth
+/// more than the centre it takes from: the missed colour's pixels times
+/// their squared distance to the nearest centre against the same for the
+/// centre that is missed least (the pixels it holds times the squared
+/// distance to the centre nearest it), so a bigger distinct colour is never
+/// given up for a smaller one. Ties go to the lower index. Returns whether
+/// a centre moved.
+fn repair(bins: &Bins, centres: &mut [[f64; 3]], sizes: &[usize], n: usize) -> bool {
+    let floor = colour_floor(n);
+    let mut want: Option<(f64, usize)> = None;
+    for (b, c) in bins.count.iter().enumerate() {
+        if *c < floor {
+            continue;
+        }
+        let m = &bins.mean[b];
+        let d = centres
+            .iter()
+            .map(|ce| dist2(m, ce))
+            .fold(f64::MAX, f64::min);
+        if d.sqrt() < MISSED_DIST {
+            continue;
+        }
+        let gain = *c as f64 * d;
+        if want.is_none_or(|(g, _)| gain > g) {
+            want = Some((gain, b));
+        }
+    }
+    let Some((gain, b)) = want else {
+        return false;
+    };
+    let mut drop: Option<(f64, usize)> = None;
+    for i in 0..centres.len() {
+        let near = (0..centres.len())
+            .filter(|j| *j != i)
+            .map(|j| dist2(&centres[i], &centres[j]))
+            .fold(f64::MAX, f64::min);
+        let loss = sizes[i] as f64 * near;
+        if drop.is_none_or(|(l, _)| loss < l) {
+            drop = Some((loss, i));
+        }
+    }
+    match drop {
+        Some((loss, i)) if loss < gain => {
+            centres[i] = bins.mean[b];
+            true
+        }
+        _ => false,
+    }
 }
 
 fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
@@ -269,6 +393,179 @@ fn dist2(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture of `w` x `h`, each pixel's colour from `f(x, y)`.
+    fn picture(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Pixels {
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let c = f(x, y);
+                rgba.extend([c[0], c[1], c[2], 255]);
+            }
+        }
+        let mut budget = Budget::new(u64::MAX);
+        Pixels::from_rgba(w, h, &rgba, 1_000_000, &mut budget).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn quantised(px: &Pixels, k: usize) -> (Vec<[u8; 3]>, Vec<u8>) {
+        let mut budget = Budget::new(u64::MAX);
+        quantise(px, k, &mut budget).unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Plain k-means from the brightness seeds, as before #830.
+    fn plain(px: &Pixels, k: usize) -> (Vec<[u8; 3]>, Vec<u8>) {
+        let mut budget = Budget::new(u64::MAX);
+        let mut centres = seeds(px, k);
+        let mut labels = vec![0u8; px.rgb.len()];
+        kmeans(px, &mut centres, &mut labels, &mut budget).unwrap_or_else(|_| unreachable!());
+        let colours = centres
+            .iter()
+            .map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8))
+            .collect();
+        (colours, labels)
+    }
+
+    fn near(colours: &[[u8; 3]], want: [u8; 3]) -> bool {
+        colours.iter().any(|c| {
+            let d: i32 = (0..3)
+                .map(|i| (i32::from(c[i]) - i32::from(want[i])).pow(2))
+                .sum();
+            d < 30 * 30
+        })
+    }
+
+    #[test]
+    fn a_small_dark_area_on_light_keeps_its_colour() {
+        // About 12% black on white (#830).
+        let px = picture(100, 100, |x, y| {
+            if x < 35 && y < 35 {
+                [0, 0, 0]
+            } else {
+                [255; 3]
+            }
+        });
+        // Plain k-means missed it: that is the bug.
+        assert!(!near(&plain(&px, 2).0, [0, 0, 0]));
+        for k in 2..=4 {
+            let (colours, labels) = quantised(&px, k);
+            assert!(near(&colours, [0, 0, 0]), "k {k}: {colours:?}");
+            assert!(near(&colours, [255; 3]), "k {k}: {colours:?}");
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|l| colours[usize::from(**l)][0] < 60)
+                    .count(),
+                35 * 35,
+                "k {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_light_area_on_dark_and_a_small_accent_keep_theirs() {
+        let px = picture(100, 100, |x, y| {
+            if x < 20 && y < 20 {
+                [250, 250, 250]
+            } else {
+                [10, 10, 10]
+            }
+        });
+        for k in 2..=4 {
+            assert!(near(&quantised(&px, k).0, [250; 3]), "light, k {k}");
+        }
+        // Grey with a 3% red accent.
+        let px = picture(100, 100, |x, y| {
+            if x < 10 && y < 30 {
+                [220, 30, 30]
+            } else {
+                [128; 3]
+            }
+        });
+        for k in 2..=4 {
+            assert!(near(&quantised(&px, k).0, [220, 30, 30]), "accent, k {k}");
+        }
+    }
+
+    #[test]
+    fn specks_and_soft_edges_are_not_colours_of_their_own() {
+        // Black on white with a few stray dots and a three-step soft edge.
+        let px = picture(200, 200, |x, y| {
+            if (x == 7 && y == 9) || (x == 150 && y == 3) || (x == 90 && y == 170) {
+                [255, 0, 0]
+            } else if x < 97 {
+                [0; 3]
+            } else if x < 100 {
+                [[64; 3], [128; 3], [192; 3]][(x - 97) as usize]
+            } else {
+                [255; 3]
+            }
+        });
+        for k in 2..=3 {
+            let (colours, _) = quantised(&px, k);
+            assert!(!near(&colours, [255, 0, 0]), "k {k}: {colours:?}");
+            assert_eq!(quantised(&px, k), plain(&px, k), "k {k}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_misses_nothing_comes_out_as_plain_k_means_does() {
+        let pics = [
+            picture(90, 90, |x, _| {
+                [[200, 30, 30], [30, 200, 30], [30, 30, 200]][(x / 30) as usize]
+            }),
+            picture(80, 80, |x, y| {
+                [(x * 3) as u8, (y * 3) as u8, ((x + y) * 2) as u8]
+            }),
+            picture(64, 64, |x, y| {
+                if (x / 8 + y / 8) % 2 == 0 {
+                    [20; 3]
+                } else {
+                    [230; 3]
+                }
+            }),
+            picture(60, 60, |x, y| {
+                let v = (x * 31 + y * 17) % 256;
+                [v as u8; 3]
+            }),
+        ];
+        for (i, px) in pics.iter().enumerate() {
+            for k in 2..=5 {
+                assert_eq!(quantised(px, k), plain(px, k), "picture {i}, k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_picture_gives_the_same_colours_every_time() {
+        let px = picture(
+            100,
+            100,
+            |x, y| if x < 35 && y < 35 { [0; 3] } else { [255; 3] },
+        );
+        assert_eq!(quantised(&px, 3), quantised(&px, 3));
+    }
+
+    #[test]
+    fn a_repair_does_not_drop_a_bigger_colour_for_a_smaller_one() {
+        // Four colours in k = 3: the two big ones and the mid-size one stay.
+        let px = picture(100, 100, |x, y| {
+            if x < 45 {
+                [0; 3]
+            } else if x < 90 {
+                [255; 3]
+            } else if y < 6 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            }
+        });
+        let (colours, _) = quantised(&px, 3);
+        assert!(
+            near(&colours, [0; 3]) && near(&colours, [255; 3]),
+            "{colours:?}"
+        );
+        assert!(near(&colours, [0, 0, 255]), "{colours:?}");
+    }
 
     #[test]
     fn otsu_splits_two_clusters() {
