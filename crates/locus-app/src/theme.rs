@@ -1039,6 +1039,11 @@ fn picker(ui: &mut Ui, key: egui::Id, srgb: &mut [u8; 3]) -> bool {
             ui.add(egui::DragValue::new(value).speed(0.5).prefix(name));
         }
     });
+    // The same box as the Colours pane: any hex form, typed or pasted (#808).
+    ui.horizontal(|ui| {
+        ui.label("Hex");
+        crate::views::colours::hex_box(ui, srgb);
+    });
     if *srgb != before {
         hsv = from(*srgb);
     }
@@ -1177,6 +1182,55 @@ pub fn bar(ui: &egui::Ui, fill: Color32) -> egui::Frame {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    /// #808: the picker has the hex box every colour picker shares. A code
+    /// pasted in, in any of its forms, sets the colour; one that is no colour
+    /// changes nothing.
+    #[test]
+    fn the_picker_takes_a_pasted_hex_code() {
+        let tab = || egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (pasted, want) in [
+            ("#1F6FD1", [0x1f, 0x6f, 0xd1]),
+            ("1f6fd1", [0x1f, 0x6f, 0xd1]),
+            ("#fa0", [0xff, 0xaa, 0x00]),
+            ("ABC", [0xaa, 0xbb, 0xcc]),
+            ("zzz", [10, 20, 30]),
+            ("#12345", [10, 20, 30]),
+        ] {
+            let ctx = egui::Context::default();
+            let mut srgb = [10, 20, 30];
+            let frame = |events: Vec<egui::Event>, srgb: &mut [u8; 3]| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(800.0, 800.0),
+                    )),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        ui.spacing_mut().slider_width = 200.0;
+                        picker(ui, egui::Id::unique("test"), srgb);
+                    })
+                    .cleared();
+            };
+            frame(Vec::new(), &mut srgb);
+            // R, G, B, then the hex box.
+            for _ in 0..4 {
+                frame(vec![tab()], &mut srgb);
+            }
+            frame(Vec::new(), &mut srgb);
+            frame(vec![egui::Event::Paste(pasted.to_owned())], &mut srgb);
+            assert_eq!(srgb, want, "{pasted:?}");
+        }
+    }
 
     /// #623: the picker's square and hue bar set the colour.
     #[cfg(debug_assertions)] // finds the widgets by label, a debug-build facility
