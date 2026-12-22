@@ -410,14 +410,13 @@ impl FileIo {
         let format = p
             .as_ref()
             .map_or_else(|| panel.format.clone(), |p| p.format.clone());
-        panel.prepared = prepare_as(
+        panel.prepared = shown::Shown::prepare(
             canvas.document(),
             panel.fixed,
             p.as_ref(),
             &format,
             settings.export_gradients,
-        )
-        .into();
+        );
         if let Some(p) = &p {
             panel.format.clone_from(&p.format);
         }
@@ -905,7 +904,7 @@ impl FileIo {
     /// hairlines and bed check whatever the format (SPEC §7, #419).
     fn begin_export(&mut self, format: &str, canvas: &AppState, settings: &Settings) {
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
-        let prepared = prepare_as(
+        let prepared = shown::Shown::prepare(
             canvas.document(),
             false,
             profile.as_ref(),
@@ -931,7 +930,7 @@ impl FileIo {
             self.export = Some(ExportPanel {
                 format: format.to_owned(),
                 fixed: false,
-                prepared: prepared.into(),
+                prepared,
                 profile,
                 picker: false,
                 profile_changed: false,
@@ -953,7 +952,7 @@ impl FileIo {
         let format = profile
             .as_ref()
             .map_or_else(|| "svg".to_owned(), |p| p.format.clone());
-        let prepared = prepare_as(
+        let prepared = shown::Shown::prepare(
             canvas.document(),
             false,
             profile.as_ref(),
@@ -967,7 +966,7 @@ impl FileIo {
                 .as_ref()
                 .map_or_else(|| "svg".to_owned(), |p| p.format.clone()),
             fixed: false,
-            prepared: prepared.into(),
+            prepared,
             profile,
             picker: true,
             profile_changed: false,
@@ -1393,14 +1392,13 @@ impl FileIo {
                                         offset,
                                         crate::views::machine_panel::BedLayout::Fill(room),
                                     ) {
-                                        panel.prepared = prepare_as(
+                                        panel.prepared = shown::Shown::prepare(
                                             canvas.document(),
                                             panel.fixed,
                                             panel.profile.as_ref(),
                                             &panel.format,
                                             settings.export_gradients,
-                                        )
-                                        .into();
+                                        );
                                         panel.profile_changed = true;
                                     }
                                 });
@@ -1415,37 +1413,28 @@ impl FileIo {
         }
         match act {
             Some(Do::Fix) => {
-                panel.prepared = prepare_as(
+                panel.prepared = shown::Shown::prepare(
                     canvas.document(),
                     true,
                     panel.profile.as_ref(),
                     &panel.format,
                     settings.export_gradients,
-                )
-                .into();
+                );
                 panel.extra = extra_for(&panel.prepared);
                 panel.fixed = true;
             }
             Some(Do::Regrade) => {
-                panel.prepared = prepare_as(
-                    canvas.document(),
-                    panel.fixed,
-                    panel.profile.as_ref(),
-                    &panel.format,
-                    settings.export_gradients,
-                )
-                .into();
-                panel.extra = extra_for(&panel.prepared);
-            }
-            Some(Do::Export) => {
-                // Re-prepare: the sketch may have changed while the panel was open.
-                let prepared = prepare_as(
+                panel.prepared = shown::Shown::prepare(
                     canvas.document(),
                     panel.fixed,
                     panel.profile.as_ref(),
                     &panel.format,
                     settings.export_gradients,
                 );
+                panel.extra = extra_for(&panel.prepared);
+            }
+            Some(Do::Export) => {
+                let prepared = for_export(panel, canvas.document(), settings.export_gradients);
                 let extra = extra_for(&prepared);
                 let format = panel.format.clone();
                 let per_layer = panel.per_layer && !self.deferred.is(&format);
@@ -1735,6 +1724,12 @@ fn override_warnings(format: &str, prepared: &Prepared) -> Vec<&'static str> {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has prepared an export.
+    static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`locus_export::prepare_with`] with the "Gradients as" choice for the
 /// formats that take it, SVG, PDF and PNG (#649); the rest write gradients
 /// as they always did.
@@ -1750,7 +1745,26 @@ fn prepare_as(
     } else {
         locus_export::GradientsAs::Gradient
     };
+    #[cfg(test)]
+    PREPARED.set(PREPARED.get() + 1);
     locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// What Export… writes. The model on show is used when nothing it was made
+/// from has changed; on any difference the sketch is prepared again, as the
+/// window may have stayed open over edits (#837).
+fn for_export(
+    panel: &ExportPanel,
+    doc: &locus_doc::Document,
+    gradients: locus_export::GradientsAs,
+) -> Prepared {
+    let profile = panel.profile.as_ref();
+    let shown = &panel.prepared;
+    if shown.made_from(doc, panel.fixed, profile, &panel.format, gradients) {
+        (**shown).clone()
+    } else {
+        prepare_as(doc, panel.fixed, profile, &panel.format, gradients)
+    }
 }
 
 /// "Gradients as" in the export dialog (#649): true when the choice changed.
@@ -1933,14 +1947,13 @@ fn profile_picker(
             ));
         }
         panel.format.clone_from(&p.format);
-        panel.prepared = prepare_as(
+        panel.prepared = shown::Shown::prepare(
             canvas.document(),
             panel.fixed,
             Some(&p),
             &p.format,
             settings.export_gradients,
-        )
-        .into();
+        );
         panel.profile = Some(p);
         panel.profile_changed = true;
     }
@@ -2502,6 +2515,80 @@ mod tests {
             );
             assert_eq!(shown::BUILT.get(), made, "{after}: asking makes none");
         }
+    }
+
+    /// #837: Export… uses what the window shows only while everything that
+    /// was made from compares equal, and either way writes what preparing
+    /// afresh would.
+    #[test]
+    fn export_prepares_again_after_any_change() {
+        let mut settings = Settings::default();
+        let mut canvas = open_line_on_a_cut_layer();
+        assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
+        canvas.view.profile_offer = None;
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        files.begin_profile_export(&canvas, &settings);
+        // How many times Export… prepared, after checking what it would write.
+        #[track_caller]
+        fn export(files: &FileIo, canvas: &AppState, settings: &Settings) -> usize {
+            let panel = files.export.as_ref().expect("open");
+            let before = PREPARED.get();
+            let written = for_export(panel, canvas.document(), settings.export_gradients);
+            let made = PREPARED.get() - before;
+            let fresh = prepare_as(
+                canvas.document(),
+                panel.fixed,
+                panel.profile.as_ref(),
+                &panel.format,
+                settings.export_gradients,
+            );
+            assert_eq!(written, fresh);
+            made
+        }
+        assert_eq!(export(&files, &canvas, &settings), 0, "nothing changed");
+
+        let add = Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(70.0, 70.0),
+            },
+        };
+        canvas.apply_reporting(&add);
+        assert_eq!(export(&files, &canvas, &settings), 1, "an edit");
+        canvas.undo();
+        // Undone to the same document or not, what is written must match.
+        export(&files, &canvas, &settings);
+        files.begin_profile_export(&canvas, &settings);
+        canvas.redo();
+        assert_eq!(export(&files, &canvas, &settings), 1, "a redo");
+
+        // An AI client's edit is a command like any other.
+        files.begin_profile_export(&canvas, &settings);
+        canvas.apply(&add).expect("applied");
+        assert_eq!(export(&files, &canvas, &settings), 1, "an AI edit");
+
+        files.begin_profile_export(&canvas, &settings);
+        canvas.load(Document::new());
+        assert_eq!(export(&files, &canvas, &settings), 1, "another file");
+
+        files.begin_profile_export(&canvas, &settings);
+        let profile = files.export.as_mut().and_then(|p| p.profile.as_mut());
+        profile.expect("a machine").name.push('!');
+        assert_eq!(export(&files, &canvas, &settings), 1, "an edited machine");
+
+        files.begin_profile_export(&canvas, &settings);
+        files.export.as_mut().expect("open").fixed = true;
+        assert_eq!(export(&files, &canvas, &settings), 1, "auto-fixes");
+
+        files.begin_profile_export(&canvas, &settings);
+        settings.export_gradients = locus_export::GradientsAs::Lines;
+        assert_eq!(export(&files, &canvas, &settings), 1, "gradients");
+
+        files.begin_profile_export(&canvas, &settings);
+        files.export.as_mut().expect("open").format = "dxf".to_owned();
+        assert_eq!(export(&files, &canvas, &settings), 1, "another format");
     }
 
     /// #837: the bed preview's paths are kept with the prepared model, and
