@@ -78,6 +78,8 @@ impl Settings {
                 simplify: self.simplify.clamp(0.0, 5.0),
             },
             tolerance: self.tolerance.clamp(0.1, 10.0),
+            // The image's own pixel size is set where the trace starts.
+            ..Params::default()
         }
     }
 }
@@ -110,7 +112,7 @@ pub struct TraceUi {
     pub(crate) settings: Settings,
     pub(crate) output: Option<Output>,
     /// What the current job was started for.
-    started: Option<(LayerId, Settings)>,
+    started: Option<(LayerId, Settings, Vec2)>,
     job: Option<Job>,
 }
 
@@ -239,14 +241,23 @@ impl AppState {
         let Some(source) = self.tools.trace.source else {
             return;
         };
-        let want = (source, self.tools.trace.settings);
+        // The pixel size decides which lines would double up in the drawing
+        // (#810), so recalibrating the image traces it again.
+        let pixel = self
+            .doc
+            .sketcher
+            .document()
+            .image(source)
+            .map_or(Vec2::new(1.0, 1.0), |img| img.placement.pixel());
+        let want = (source, self.tools.trace.settings, pixel);
         if self.tools.trace.started != Some(want) {
             self.tools.trace.cancel();
             let Some(img) = self.doc.sketcher.document().image(source).cloned() else {
                 self.tools.trace.source = None;
                 return;
             };
-            let params = want.1.params();
+            let mut params = want.1.params();
+            params.pixel_mm = want.2;
             self.tools.trace.started = Some(want);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -447,12 +458,20 @@ impl AppState {
                     Some(Job::Failed(e)) => e.clone(),
                     Some(Job::Done(tr)) => {
                         let layers = tr.groups.len();
-                        format!(
+                        let mut text = format!(
                             "{} curves · {} layer{}",
                             group_digits(tr.segments()),
                             layers,
                             if layers == 1 { "" } else { "s" }
-                        )
+                        );
+                        if tr.doubled > 0 {
+                            // Only an image scaled to almost nothing (#810).
+                            text.push_str(&format!(
+                                "\n{} path(s) draw a line twice at this image size",
+                                group_digits(tr.doubled)
+                            ));
+                        }
+                        text
                     }
                 };
                 ui.label(status);
@@ -704,6 +723,7 @@ mod tests {
                 },
             ],
             factor: 1,
+            doubled: 0,
         };
         let img = RefImage {
             format: locus_doc::ImageFormat::Png,

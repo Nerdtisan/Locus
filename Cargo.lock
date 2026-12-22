@@ -2376,6 +2376,7 @@ dependencies = [
 name = "locus-trace"
 version = "0.0.0"
 dependencies = [
+ "locus-export",
  "locus-geom",
  "thiserror 2.0.21",
 ]

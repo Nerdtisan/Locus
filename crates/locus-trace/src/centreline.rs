@@ -6,6 +6,7 @@
 //! polyline is simplified to `tolerance` pixels (Ramer–Douglas–Peucker).
 
 use crate::bitmap::Bitmap;
+use crate::doubles::PIXELS;
 use crate::{Budget, Seg, TraceError};
 use locus_geom::Vec2;
 
@@ -218,42 +219,56 @@ pub(crate) fn simplify(pts: &[Vec2], tol: f64) -> Vec<Vec2> {
         .collect()
 }
 
-/// Centrelines of `b` as line segments, scaled by `factor`.
+/// One skeleton line as segments: `attempt` 0 is the trace; each later one
+/// halves the tolerance, and [`PIXELS`] keeps every skeleton pixel.
+pub(crate) fn lines(
+    line: &[Vec2],
+    closed: bool,
+    tolerance: f64,
+    factor: f64,
+    attempt: u32,
+) -> Vec<Seg> {
+    let mut pts = line.to_vec();
+    if closed && let Some(&first) = pts.first() {
+        pts.push(first);
+    }
+    let tolerance = if attempt >= PIXELS {
+        0.0
+    } else {
+        tolerance.max(0.1) / f64::from(1u32 << attempt)
+    };
+    simplify(&pts, tolerance)
+        .windows(2)
+        .map(|w| Seg::Line(w[0] * factor, w[1] * factor))
+        .collect()
+}
+
+/// The skeleton's lines in `b`, in pixel centres, and whether each closes.
 pub(crate) fn centrelines(
     b: &Bitmap,
-    tolerance: f64,
     speckle: usize,
-    factor: f64,
     budget: &mut Budget,
-) -> Result<Vec<(Vec<Seg>, bool)>, TraceError> {
+) -> Result<Vec<(Vec<Vec2>, bool)>, TraceError> {
     let mut sk = b.clone();
     thin(&mut sk, budget)?;
     prune_simple(&mut sk, budget)?;
-    let mut out = Vec::new();
-    for (line, closed) in walk(&sk, budget)? {
-        // Short stubs are speckles.
-        if line.len() <= speckle.max(1) {
-            continue;
-        }
-        let mut pts = line;
-        if closed {
-            pts.push(pts[0]);
-        }
-        let pts = simplify(&pts, tolerance.max(0.1));
-        let segs: Vec<Seg> = pts
-            .windows(2)
-            .map(|w| Seg::Line(w[0] * factor, w[1] * factor))
-            .collect();
-        if !segs.is_empty() {
-            out.push((segs, closed));
-        }
-    }
+    let mut out = walk(&sk, budget)?;
+    // Short stubs are speckles.
+    out.retain(|(line, _)| line.len() > speckle.max(1));
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn traced(b: &Bitmap, tolerance: f64) -> Vec<(Vec<Seg>, bool)> {
+        centrelines(b, 2, &mut Budget::new(u64::MAX))
+            .unwrap_or_default()
+            .iter()
+            .map(|(line, closed)| (lines(line, *closed, tolerance, 1.0, 0), *closed))
+            .collect()
+    }
 
     #[test]
     fn a_thick_bar_thins_to_one_line() {
@@ -263,7 +278,7 @@ mod tests {
                 b.set(x, y, true);
             }
         }
-        let lines = centrelines(&b, 1.0, 2, 1.0, &mut Budget::new(u64::MAX)).unwrap_or_default();
+        let lines = traced(&b, 1.0);
         assert_eq!(lines.len(), 1, "{lines:?}");
         let (segs, closed) = &lines[0];
         assert!(!closed);
@@ -283,7 +298,7 @@ mod tests {
                 b.set(x, y, (12.0..15.0).contains(&r));
             }
         }
-        let lines = centrelines(&b, 0.5, 2, 1.0, &mut Budget::new(u64::MAX)).unwrap_or_default();
+        let lines = traced(&b, 0.5);
         assert_eq!(lines.len(), 1, "{}", lines.len());
         assert!(lines[0].1, "closed");
     }
