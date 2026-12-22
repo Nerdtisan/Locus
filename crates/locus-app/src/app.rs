@@ -1645,6 +1645,129 @@ mod frame_profile {
         if let Ok(f) = std::env::var("LOCUS_PERF_FILE") {
             let doc = locus_doc::file::load(&std::fs::read_to_string(f).unwrap()).unwrap();
             rig.app.state.load(doc);
+        } else if let Some(target) = std::env::var("LOCUS_PERF_TRACE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            // Line art, thresholded and traced as the Trace dialog does:
+            // thick wandering strokes on white, merged where they meet.
+            let side = 2400usize;
+            let picture = |strokes: usize, rnd: &mut dyn FnMut() -> f64| {
+                let mut lum = vec![255u8; side * side];
+                for _ in 0..strokes {
+                    let (mut x, mut y) = (rnd() * side as f64, rnd() * side as f64);
+                    let mut a = rnd() * std::f64::consts::TAU;
+                    for _ in 0..40 {
+                        a += (rnd() - 0.5) * 0.9;
+                        let (nx, ny) = (x + a.cos() * 14.0, y + a.sin() * 14.0);
+                        let (x0, x1) = (
+                            (x.min(nx) - 3.0).max(0.0) as usize,
+                            (x.max(nx) + 3.0).min(side as f64 - 1.0) as usize,
+                        );
+                        let (y0, y1) = (
+                            (y.min(ny) - 3.0).max(0.0) as usize,
+                            (y.max(ny) + 3.0).min(side as f64 - 1.0) as usize,
+                        );
+                        let (dx, dy) = (nx - x, ny - y);
+                        let l2 = dx * dx + dy * dy;
+                        for py in y0..=y1 {
+                            for px in x0..=x1 {
+                                let (qx, qy) = (px as f64 - x, py as f64 - y);
+                                let t = ((qx * dx + qy * dy) / l2).clamp(0.0, 1.0);
+                                let (ex, ey) = (qx - t * dx, qy - t * dy);
+                                if ex * ex + ey * ey <= 6.25 {
+                                    lum[py * side + px] = 0;
+                                }
+                            }
+                        }
+                        (x, y) = (nx, ny);
+                    }
+                }
+                lum
+            };
+            let trace_it = |lum: &[u8]| {
+                let rgba: Vec<u8> = lum.iter().flat_map(|&v| [v, v, v, 255]).collect();
+                let mut budget = locus_trace::Budget::new(locus_trace::DEFAULT_STEPS);
+                locus_trace::trace(
+                    side as u32,
+                    side as u32,
+                    &rgba,
+                    &locus_trace::Params::default(),
+                    &locus_trace::Limits::default(),
+                    &mut budget,
+                )
+                .unwrap()
+            };
+            let mut strokes = 400usize;
+            let mut traced;
+            loop {
+                let lum = picture(strokes, &mut rnd);
+                let t = Instant::now();
+                traced = trace_it(&lum);
+                println!(
+                    "traced {strokes} strokes: {} pieces in {:.0} ms",
+                    traced.segments(),
+                    msi(t)
+                );
+                let got = traced.segments();
+                if got + got / 20 >= target && got <= target + target / 10 {
+                    break;
+                }
+                strokes = (strokes as f64 * target as f64 / got.max(1) as f64).max(10.0) as usize;
+            }
+            let paths = traced.groups.iter().map(|g| g.paths.len()).sum::<usize>();
+            let w = |p: locus_geom::Vec2| locus_geom::Vec2::new(p.x * 0.25, -p.y * 0.25);
+            let shapes: Vec<locus_doc::reference::ImportShape> = traced
+                .groups
+                .iter()
+                .flat_map(|g| &g.paths)
+                .flat_map(|p| &p.segments)
+                .map(|s| match *s {
+                    locus_trace::Seg::Line(a, b) => {
+                        locus_doc::reference::ImportShape::Line { a: w(a), b: w(b) }
+                    }
+                    locus_trace::Seg::Cubic(a, b, c, d) => {
+                        locus_doc::reference::ImportShape::Cubic {
+                            a: w(a),
+                            c1: w(b),
+                            c2: w(c),
+                            b: w(d),
+                        }
+                    }
+                })
+                .collect();
+            rig.app.state.load(locus_doc::Document::new());
+            let cmd = locus_doc::reference::shapes_command(
+                rig.app.state.document(),
+                "Trace",
+                &[locus_doc::reference::ShapeGroup {
+                    target: locus_doc::reference::ShapeTarget::NewLayer {
+                        name: "Trace".to_owned(),
+                        colour: [0, 0, 0],
+                        operation: locus_doc::Operation::Draw,
+                    },
+                    shapes,
+                }],
+            )
+            .unwrap();
+            let t = Instant::now();
+            rig.app.state.apply(&cmd).unwrap();
+            println!("applied the trace (with detection) in {:.0} ms", msi(t));
+            println!("traced paths {paths}");
+            if std::env::var("LOCUS_PERF_SAMELAYER").is_ok() {
+                let first = rig
+                    .app
+                    .state
+                    .document()
+                    .entities()
+                    .iter()
+                    .next()
+                    .map(|(_, e)| e.layer);
+                if let Some(l) = first {
+                    rig.app.state.doc.active_layer = l;
+                    println!("strokes go on the trace's own layer");
+                }
+            }
         } else if let Some(curves) = std::env::var("LOCUS_PERF_CURVES")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -1674,6 +1797,40 @@ mod frame_profile {
             st.document().entities().len(),
             st.regions().len()
         );
+        {
+            // A move of a small piece of the drawing: it re-detects at once.
+            let ids: Vec<_> = rig
+                .app
+                .state
+                .document()
+                .entities()
+                .iter()
+                .map(|(id, _)| id)
+                .take(40)
+                .collect();
+            for k in 0..3 {
+                let plan = locus_doc::transform::transform(
+                    rig.app.state.document(),
+                    &ids,
+                    locus_doc::transform::Transform::Move(locus_geom::Vec2::new(
+                        2.0 + f64::from(k),
+                        1.0,
+                    )),
+                    false,
+                );
+                let Ok(plan) = plan else { break };
+                let t = Instant::now();
+                rig.app.state.apply(&plan.command).unwrap();
+                let a = msi(t);
+                let t0 = Instant::now();
+                rig.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
+                println!(
+                    "move #{k}: apply (detects) {a:.1} ms, next frame {:.1} ms",
+                    msi(t0)
+                );
+                rig.app.state.undo();
+            }
+        }
         rig.app.state.request_fit();
         for _ in 0..30 {
             rig.frame(Vec::new());
@@ -1683,8 +1840,16 @@ mod frame_profile {
         let span = (hi - lo) * 0.3;
         rig.app.state.set_tool(crate::tools::Tool::Paint);
         let canvas = pos2(700.0, 400.0);
-        for mode in ["deferred", "at once"] {
-            for trial in 0..5 {
+        for mode in if std::env::var("LOCUS_PERF_NOONCE").is_ok() {
+            vec!["deferred"]
+        } else {
+            vec!["deferred", "at once"]
+        } {
+            let trials: usize = std::env::var("LOCUS_PERF_TRIALS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            for trial in 0..trials {
                 let mut s = crate::views::canvas::paint::PaintStroke::default();
                 s.mm_per_px = 0.1;
                 for i in 0..80 {
