@@ -1999,6 +1999,22 @@ mod clicks {
             })
         }
 
+        /// Open the Browser's Objects list, closed by default: a click on its
+        /// heading, which is named with its count ("Objects, 2").
+        fn open_objects(&mut self) {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            let heading = self.find_like("Objects, ");
+            let Some((_, r)) = heading.first() else {
+                panic!("no Objects heading");
+            };
+            self.click(r.center());
+            for _ in 0..4 {
+                self.frame(Vec::new());
+            }
+        }
+
         /// Every interactive widget under `p`.
         fn under(&self, p: Pos2) -> Vec<String> {
             self.ctx.viewport(|v| {
@@ -2790,6 +2806,7 @@ mod clicks {
         for _ in 0..6 {
             rig.frame(Vec::new());
         }
+        rig.open_objects();
         rig
     }
 
@@ -2812,6 +2829,50 @@ mod clicks {
             circles[0].0
         );
         assert!(rig.find_like("Point ").is_empty(), "owned points listed");
+    }
+
+    /// #642: the list is closed by default (it gets long quickly). Picking in
+    /// the drawing does not open it; opened, it shows the selected row, and
+    /// its heading carries the count and the open or closed state for a
+    /// screen reader.
+    #[test]
+    fn the_objects_list_is_closed_until_opened_and_then_shows_the_selection() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        rig.ctx.enable_accesskit();
+        let expanded = |out: egui::FullOutput| {
+            let Some(tree) = out.platform_output.accesskit_update else {
+                panic!("no AccessKit tree");
+            };
+            tree.nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some("Objects, 1"))
+                .map(|(_, n)| n.is_expanded())
+        };
+        let mut out = rig.frame(Vec::new());
+        for _ in 0..4 {
+            out = rig.frame(Vec::new());
+        }
+        assert_eq!(
+            expanded(out),
+            Some(Some(false)),
+            "named, with its count, closed"
+        );
+        assert!(rig.find_like("Line ").is_empty(), "no rows while closed");
+        // Picking in the drawing leaves it closed.
+        rig.click(line_point(&rig));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        assert!(rig.find_like("Line ").is_empty(), "a pick must not open it");
+        // Opened, the selected object's row is there.
+        rig.open_objects();
+        let rows = rig.find_like("Line ");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let out = rig.frame(Vec::new());
+        assert_eq!(expanded(out), Some(Some(true)), "open");
     }
 
     /// Clicking a row selects that object, and the list shows what the
@@ -2893,6 +2954,7 @@ mod clicks {
         };
         assert!(rig.app.state.apply(&cmd).is_ok());
         rig.app.state.rebuild();
+        rig.open_objects();
         for _ in 0..3 {
             rig.frame(Vec::new());
         }
@@ -3025,6 +3087,7 @@ mod clicks {
         };
         assert!(rig.app.state.apply(&cmd).is_ok());
         rig.app.state.rebuild();
+        rig.open_objects();
         rig.frame(Vec::new());
         let t = std::time::Instant::now();
         for _ in 0..5 {

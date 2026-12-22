@@ -42,6 +42,11 @@ enum Badge {
     Add(&'static str),
 }
 
+/// The Objects section's state id. A new one when the default went from open
+/// to closed ("objects"), so a copy that remembered the old default (every
+/// build that had the list) starts closed too.
+const OBJECTS_KEY: &str = "objects-list";
+
 /// A collapsible section: title, then its badge right-aligned. Returns true
 /// when the badge's + was clicked.
 fn section(
@@ -54,6 +59,11 @@ fn section(
 ) -> bool {
     let id = ui.make_persistent_id(("browser", key));
     let mut add = false;
+    // The Objects heading is read with its count, as it is seen.
+    let spoken = match &badge {
+        Badge::Count(n) if key == OBJECTS_KEY => format!("{title}, {n}"),
+        _ => title.to_owned(),
+    };
     let (toggle, ..) =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
             .show_header(ui, |ui| {
@@ -82,8 +92,13 @@ fn section(
                 );
             })
             .body(body);
-    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
-    crate::theme::named(toggle, title);
+    // Its name, and whether it is open or closed, for a screen reader (#642).
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+    let named = crate::theme::named(toggle, &spoken);
+    let state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    ui.ctx()
+        .accesskit_node_builder(named.id, |n| n.set_expanded(state.is_open()));
     add
 }
 
@@ -108,10 +123,12 @@ impl BrowserView {
                     if add {
                         self.layers.request_add();
                     }
-                    // The drawing as text (#642 stage 5): open by default, and
-                    // egui remembers it if the user collapses it.
+                    // The drawing as text (#642 stage 5): closed by default (it
+                    // gets long quickly), and egui remembers it once the user
+                    // opens or closes it. Picking in the drawing never opens
+                    // it; opened, it shows the selected row.
                     let n = self.objects.count(state);
-                    section(ui, "objects", "Objects", Badge::Count(n), true, |ui| {
+                    section(ui, OBJECTS_KEY, "Objects", Badge::Count(n), false, |ui| {
                         self.objects.ui(ui, state, settings.units);
                     });
                     let n = state.document().parameters().len();
