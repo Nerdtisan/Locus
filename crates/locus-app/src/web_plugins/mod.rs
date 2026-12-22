@@ -545,7 +545,7 @@ impl WebPlugins {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.message = None;

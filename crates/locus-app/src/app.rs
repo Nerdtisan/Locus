@@ -1039,10 +1039,23 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 // Said in words ("2 selected: Line 6, Circle 7") by a polite
                 // live region when the selection changes (#642).
                 let said = crate::views::objects::selection_text(&self.state);
-                ui.ctx().accesskit_node_builder(shown.id, |node| {
-                    node.set_label(said);
-                    node.set_live(egui::accesskit::Live::Polite);
-                });
+                // Polite, except when the Objects list made the change: its row
+                // says "selected" itself, and saying it twice is noise. The
+                // setting only flips when the words do, so it never says an
+                // old selection again (#642).
+                let key = egui::Id::new("status-selection-live");
+                let polite = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(key)) {
+                    Some((old, live)) if old == said => live,
+                    _ => !crate::views::objects::picked_here(ui.ctx()),
+                };
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(key, (said.clone(), polite)));
+                let live = if polite {
+                    egui::accesskit::Live::Polite
+                } else {
+                    egui::accesskit::Live::Off
+                };
+                crate::theme::say_live(ui.ctx(), shown.id, said, live);
                 crate::views::properties::solve_pill(ui, &self.state);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1061,10 +1074,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     } else {
                         self.state.hint()
                     };
-                    ui.ctx().accesskit_node_builder(label.id, |n| {
-                        n.set_label(name);
-                        n.set_live(egui::accesskit::Live::Polite);
-                    });
+                    crate::theme::say_live(ui.ctx(), label.id, name, egui::accesskit::Live::Polite);
                     label.on_hover_text(hint);
                 });
             });
@@ -1420,6 +1430,7 @@ impl eframe::App for App {
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
+        crate::dialog::return_focus(&ctx, self.focused);
         if focused && !self.focused {
             self.recheck = true;
             ctx.request_repaint();
@@ -2831,6 +2842,152 @@ mod clicks {
         assert!(rig.find_like("Point ").is_empty(), "owned points listed");
     }
 
+    /// The AccessKit nodes of the next few frames, latest version of each,
+    /// with the id that has the focus: what a screen reader is given.
+    fn tree_after(rig: &mut Rig, frames: usize) -> (Vec<egui::accesskit::Node>, Option<egui::Id>) {
+        rig.ctx.enable_accesskit();
+        let mut nodes = std::collections::HashMap::new();
+        let mut focus = None;
+        for _ in 0..frames {
+            let out = rig.frame(Vec::new());
+            if let Some(update) = out.platform_output.accesskit_update {
+                focus = Some(update.focus);
+                for (id, n) in update.nodes {
+                    nodes.insert(id, n);
+                }
+            }
+        }
+        let focus = focus.and_then(|f| nodes.get(&f).map(|_| f)).and_then(|f| {
+            rig.ctx
+                .memory(|m| m.focused())
+                .filter(|id| id.accesskit_id() == f)
+        });
+        (nodes.into_values().collect(), focus)
+    }
+
+    /// #642: a text label's spoken name is its value (that is how AccessKit
+    /// names a `Role::Label`), so the status text and the selection words go
+    /// in the value, in a polite live region. NVDA heard only the visible
+    /// "1 selected" while they were set as the label.
+    #[test]
+    fn the_status_line_speaks_through_the_value_of_a_live_label() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        rig.app.state.say("Saved".to_owned());
+        let (nodes, _) = tree_after(&mut rig, 4);
+        let live: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.live() == Some(egui::accesskit::Live::Polite))
+            .collect();
+        assert!(!live.is_empty(), "no polite live region");
+        for n in &live {
+            assert_eq!(n.role(), egui::accesskit::Role::Label);
+            assert!(n.value().is_some(), "a live label speaks its value");
+            assert!(n.label().is_none(), "a label on a Label is never spoken");
+        }
+        let values: Vec<_> = live.iter().filter_map(|n| n.value()).collect();
+        assert!(values.iter().any(|v| v.starts_with("Saved")), "{values:?}");
+        assert!(
+            values.iter().any(|v| v.contains("selected:")),
+            "the selection is said with names: {values:?}"
+        );
+    }
+
+    /// #642: the Objects list's rows are list items that are selected or
+    /// not, never checkboxes ("checked") and never toggles.
+    #[test]
+    fn objects_rows_are_selected_list_items_not_checkboxes() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        let (nodes, _) = tree_after(&mut rig, 4);
+        let rows: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for r in &rows {
+            assert!(r.toggled().is_none(), "a row is not a checkbox: {r:?}");
+            assert!(r.is_selected().is_some(), "selected or not: {r:?}");
+        }
+        assert!(rows.iter().all(|r| r.is_selected() == Some(true)));
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        let (nodes, _) = tree_after(&mut rig, 4);
+        assert!(
+            nodes
+                .iter()
+                .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+                .all(|r| r.is_selected() == Some(false))
+        );
+    }
+
+    /// #642: picking a row says "selected" through the row; the status line
+    /// stays quiet for that change, and speaks for a pick in the drawing.
+    #[test]
+    fn a_row_pick_is_said_once() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let selection_live = |nodes: &[egui::accesskit::Node]| {
+            nodes
+                .iter()
+                .filter(|n| n.value().is_some_and(|v| v.ends_with(" selected")))
+                .map(|n| n.live())
+                .collect::<Vec<_>>()
+        };
+        let rows = rig.find_like("Circle ");
+        let at = rows[0].1.center();
+        rig.click(at);
+        let (nodes, _) = tree_after(&mut rig, 5);
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let live = selection_live(&nodes);
+        assert!(
+            live.contains(&Some(egui::accesskit::Live::Off)),
+            "{live:?}"
+        );
+        assert!(
+            !live.contains(&Some(egui::accesskit::Live::Polite)),
+            "{live:?}"
+        );
+    }
+
+    /// #642: an error dialog tells a screen-reader user what went wrong: the
+    /// message is an assertive live region, it is the OK button's
+    /// description, and OK has the keyboard when the dialog opens.
+    #[test]
+    fn the_error_dialog_is_read_and_opens_on_ok() {
+        let mut rig = Rig::new();
+        rig.app
+            .files
+            .set_error_for_test("Could not open the file: not a Locus file.");
+        let (nodes, focus) = tree_after(&mut rig, 6);
+        let msg = nodes.iter().find(|n| {
+            n.value()
+                .is_some_and(|v| v.starts_with("Could not open the file"))
+        });
+        let msg = msg.expect("the message is in the tree");
+        assert_eq!(msg.live(), Some(egui::accesskit::Live::Assertive));
+        let ok = nodes
+            .iter()
+            .find(|n| n.label() == Some("OK") && n.role() == egui::accesskit::Role::Button)
+            .expect("an OK button");
+        assert!(
+            ok.description()
+                .is_some_and(|d| d.starts_with("Could not open")),
+            "{:?}",
+            ok.description()
+        );
+        assert!(focus.is_some(), "no focus in the dialog");
+        let focused = rig.ctx.memory(|m| m.focused()).expect("focused");
+        let info = rig.ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .info(focused)
+                .and_then(|i| i.label.clone())
+        });
+        assert_eq!(info.as_deref(), Some("OK"));
+    }
+
     /// #642: the list is closed by default (it gets long quickly). Picking in
     /// the drawing does not open it; opened, it shows the selected row, and
     /// its heading carries the count and the open or closed state for a
@@ -3013,7 +3170,8 @@ mod clicks {
                 let out = rig.frame(Vec::new());
                 if let Some(tree) = out.platform_output.accesskit_update {
                     for (_, node) in &tree.nodes {
-                        if let Some(l) = node.label().filter(|l| l.starts_with("Saved")) {
+                        let live = node.live() == Some(egui::accesskit::Live::Polite);
+                        if let Some(l) = node.value().filter(|l| live && l.starts_with("Saved")) {
                             name = Some(l.to_owned());
                         }
                     }

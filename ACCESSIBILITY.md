@@ -32,8 +32,15 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   status bar says what is selected in words. **No screen reader has been tried on any of this.**
 - The status bar's message line is a polite live region, and the things you do through the
   keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
-  and **export** ("Saved", "Exported SVG"), and problems the app reports. An error dialog's
-  message is read at once, though focus has not moved into it. A message said twice in a row (Save, Save) gets a trailing space in its accessible name only, so it is announced again: **unproven; on the NVDA checklist**. **Untested with a screen reader.**
+  and **export** ("Saved", "Exported SVG"), and problems the app reports. A dialog that
+  tells you something (an error, a plugin message) opens with focus on its OK button, its message is an
+  assertive live region and is also the OK button's description, and closing a dialog window returns the
+  focus to the main window. A message said twice in a row (Save, Save) gets a trailing space in its
+  accessible name only. A text label's spoken name is its *value* (not its label), so these live
+  regions set the value; NVDA first heard only the visible words (selection names, repeats and the error text
+  never arrived). Objects-list rows are list items that are selected or not (not checkboxes); picking one
+  is said by the row, and the status bar stays quiet for that change. **Fixes found by an NVDA run on
+  2026-12-22; being re-checked.**
 - The canvas's own colours (hover, selection, constraint badges, box selection, move handles, region
   tints) are at least 3.2:1 against the canvas in Light and Dark, and 4.7:1 in high contrast, where the
   canvas now goes pure white or black too; a test holds them to it. Your layer and object colours are

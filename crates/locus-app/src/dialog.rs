@@ -214,6 +214,7 @@ impl<'open> Dialog<'open> {
         let mut add = Some(add);
         let (out, closed) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
             note_focus(ui.ctx());
+            note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 let r = add.take().map(|f| f(ui));
@@ -301,6 +302,8 @@ pub(crate) fn footer(
     ok: Result<(), &str>,
 ) -> Option<Answer> {
     let mut answer = keys(ui, kind, ok.is_ok());
+    let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
+    let opens = opens_now(ui);
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -313,6 +316,18 @@ pub(crate) fn footer(
             Confirm::Destructive => egui::Button::new(confirm),
         };
         let r = ui.add_enabled(ok.is_ok(), button);
+        // A screen reader reads a focused button with its description, so the
+        // message is heard with the button the dialog opens on (#642).
+        if let Some(said) = &said {
+            ui.ctx()
+                .accesskit_node_builder(r.id, |n| n.set_description(said.as_str()));
+        }
+        // The safe button has the keyboard when the dialog opens, unless a
+        // field already took it (#642). A destructive confirm is not it.
+        let safe_confirm = kind == Confirm::Primary && ok.is_ok();
+        if opens && safe_confirm && ui.memory(|m| m.focused()).is_none() {
+            r.request_focus();
+        }
         match ok {
             Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
             Ok(()) => {}
@@ -320,11 +335,55 @@ pub(crate) fn footer(
                 r.on_disabled_hover_text(why);
             }
         }
-        if !cancel.is_empty() && ui.button(cancel).clicked() {
-            answer = Some(Answer::Cancel);
+        if !cancel.is_empty() {
+            let c = ui.button(cancel);
+            if opens && !safe_confirm && ui.memory(|m| m.focused()).is_none() {
+                c.request_focus();
+            }
+            if c.clicked() {
+                answer = Some(Answer::Cancel);
+            }
         }
     });
     answer
+}
+
+fn message_key(ui: &Ui) -> Id {
+    ui.scope_id().with("locus-dialog-message")
+}
+
+fn opened_key(ui: &Ui) -> Id {
+    ui.scope_id().with("locus-dialog-seen")
+}
+
+/// True on the first frame this dialog's footer is drawn since it last was
+/// closed: the frame to give its safe button the keyboard. Keyed by the
+/// dialog's own id and the pass counter, so reopening counts as opening.
+fn opens_now(ui: &Ui) -> bool {
+    let now = ui.ctx().cumulative_pass_nr();
+    let last = ui.ctx().data_mut(|d| {
+        let last = d.get_temp::<u64>(opened_key(ui));
+        d.insert_temp(opened_key(ui), now);
+        last
+    });
+    first_pass(last, now)
+}
+
+/// A dialog's message: shown as a label, and said at once by a screen
+/// reader when the dialog opens (an assertive live region), then again with
+/// the focused button's description (#642). Use it for a dialog that only
+/// tells the user something; the footer reads it back.
+pub(crate) fn message(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
+    let text = text.into();
+    let r = ui.label(text.as_str());
+    crate::theme::say_live(
+        ui.ctx(),
+        r.id,
+        text.clone(),
+        egui::accesskit::Live::Assertive,
+    );
+    ui.data_mut(|d| d.insert_temp(message_key(ui), text));
+    r
 }
 
 /// The user asked for the OS window `id`: [`come_to_front`] brings it to the
@@ -351,6 +410,32 @@ const FOCUS: &str = "locus-window-focused";
 pub(crate) fn note_focus(ctx: &Context) {
     if ctx.input(|i| i.focused) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(FOCUS), true));
+    }
+}
+
+const DIALOGS: &str = "locus-dialog-windows";
+
+/// Call inside each dialog's OS window: counts it for [`return_focus`].
+fn note_dialog(ctx: &Context) {
+    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(Id::unique(DIALOGS), || 0u32) += 1);
+}
+
+/// Call once a frame from the main window, after every window was shown,
+/// with [`app_focused`]'s answer for the frame before: when the last dialog
+/// window has just closed while the user was in Locus, the focus goes back
+/// to the main window. Windows would otherwise hand it to whatever program
+/// was behind, and someone who can't see the screen would lose their place
+/// (#642). The widget that had the keyboard keeps it: it is the main
+/// window's own state.
+pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
+    let now = ctx
+        .data_mut(|d| d.remove_temp::<u32>(Id::unique(DIALOGS)))
+        .unwrap_or(0);
+    let last_key = Id::unique(DIALOGS).with("last");
+    let last = ctx.data_mut(|d| d.get_temp::<u32>(last_key)).unwrap_or(0);
+    ctx.data_mut(|d| d.insert_temp(last_key, now));
+    if last > 0 && now == 0 && was_focused {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }
 }
 

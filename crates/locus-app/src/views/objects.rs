@@ -74,6 +74,24 @@ pub(crate) fn label(state: &AppState, id: EntityId, units: Units) -> String {
     }
 }
 
+fn pick_key() -> egui::Id {
+    egui::Id::new("objects-list-pick")
+}
+
+/// The Objects list just changed the selection: the row itself says
+/// "selected", so [`picked_here`] lets the status line skip saying it too.
+fn note_pick(ctx: &egui::Context) {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(pick_key(), now));
+}
+
+/// Was the selection changed by the Objects list in the last few frames?
+pub(crate) fn picked_here(ctx: &egui::Context) -> bool {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<u64>(pick_key()))
+        .is_some_and(|at| now.saturating_sub(at) <= 3)
+}
+
 /// What is selected, said in words: "Nothing selected", "Line 6 selected",
 /// "3 selected: Line 6, Circle 7 and 1 more".
 pub(crate) fn selection_text(state: &AppState) -> String {
@@ -216,6 +234,13 @@ impl ObjectsView {
                             egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &full)
                         });
                         let r = crate::theme::named(r, &full);
+                        // egui reports `selected` as a toggle, which a screen
+                        // reader reads as "checked"; a list item is selected
+                        // or not (#642).
+                        r.ctx.accesskit_node_builder(r.id, |n| {
+                            n.clear_toggled();
+                            n.set_selected(selected);
+                        });
                         if r.clicked() {
                             let m = crate::theme::modifiers_at_click(ui);
                             let add = m.command || m.shift;
@@ -235,7 +260,9 @@ impl ObjectsView {
             } else {
                 now.push(id);
             }
-            // The list made this change: it does not scroll to it.
+            // The list made this change: it does not scroll to it, and the
+            // row says it is selected, so the status bar stays quiet (#642).
+            note_pick(ui.ctx());
             self.seen = now.clone();
             state.selection.items.set_all(now);
             state.selection.regions.selected.clear();

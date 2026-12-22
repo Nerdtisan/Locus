@@ -175,6 +175,11 @@ pub struct FileIo {
 }
 
 impl FileIo {
+    #[cfg(test)]
+    pub(crate) fn set_error_for_test(&mut self, msg: &str) {
+        self.error = Some(msg.to_owned());
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
@@ -1515,7 +1520,7 @@ impl FileIo {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     ui.weak("Autosave is stored in this browser only.");
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
@@ -1530,7 +1535,7 @@ impl FileIo {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.reference_notice = None;
@@ -1543,12 +1548,9 @@ impl FileIo {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
-                    // Said at once by a screen reader, even though the
-                    // focus has not moved into the dialog (#642).
-                    let said = ui.label(msg);
-                    ui.ctx().accesskit_node_builder(said.id, |node| {
-                        node.set_live(egui::accesskit::Live::Assertive);
-                    });
+                    // Said at once by a screen reader, and again with the
+                    // OK button the dialog opens on (#642).
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.error = None;
