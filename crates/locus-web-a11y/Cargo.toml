@@ -1,0 +1,40 @@
+[package]
+name = "locus-web-a11y"
+description = "A hidden HTML copy of egui's accessibility tree for the web build (ADR 0024)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Built by trunk onto the browser test page
+# (crates/locus-plugin-worker/web-tests). On desktop it is an empty program.
+[[bin]]
+name = "locus-web-a11y-page"
+path = "src/bin/locus-web-a11y-page/main.rs"
+
+[dependencies]
+egui.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "Node",
+    "NodeList",
+    "Event",
+    "EventTarget",
+    "FocusOptions",
+    "Storage",
+    "console",
+    # The test page only.
+    "Performance",
+] }
