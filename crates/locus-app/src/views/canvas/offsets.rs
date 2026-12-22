@@ -130,7 +130,7 @@ impl AppState {
         if self.tools.dragging {
             return;
         }
-        let pal = Palette::new(dark);
+        let pal = Palette::themed(painter.ctx(), dark);
         let doc = self.doc.sketcher.document();
         for (rid, r) in doc.recipes() {
             if !matches!(r.kind, RecipeKind::Offset { .. }) {

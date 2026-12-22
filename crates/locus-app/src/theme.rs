@@ -130,6 +130,12 @@ fn contrast_id() -> egui::Id {
     egui::Id::unique("locus_high_contrast")
 }
 
+/// Is high contrast on in this window (#642)?
+pub fn high_contrast(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(contrast_id()))
+        .unwrap_or(false)
+}
+
 /// The tokens of the theme `ui` is drawn in.
 pub fn tokens(ui: &egui::Ui) -> Tokens {
     let high = ui
@@ -896,6 +902,27 @@ impl FitsWindow for egui::ComboBox<'_> {
         let room = menu_room(ui.ctx(), Some(anchor));
         self.height(room.min(ui.spacing().combo_height))
     }
+}
+
+/// The modifier keys held when the pointer was released this frame, else
+/// the ones held now. `i.modifiers` is the state at the END of the frame, so
+/// a quick click (key down, press, release and key up in one frame) reads as
+/// unmodified; the release event itself carries what was held (#642).
+pub fn modifiers_at_click(ui: &Ui) -> egui::Modifiers {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
 }
 
 /// Give a control the name a screen reader or voice control uses for it

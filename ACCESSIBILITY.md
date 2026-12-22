@@ -23,6 +23,19 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   says which ("Point 3 of 8: x, y"); it is marked as a polite live region, but **no screen
   reader has been tried on it yet**. With a point selected,
   the Inspector's X and Y boxes move it, as dragging would.
+- The Browser has an **Objects** list, closed by default because it gets long quickly (the heading
+  reads "Objects, 12", with whether it is open or closed, and egui remembers the choice): every
+  object in the drawing as a named row ("Line 6, 100.000 mm, Layer 1"), grouped by layer. Pressing
+  a row selects that object. Picking in the drawing area never opens the list; once open it shows
+  what the drawing area selects. The drawing area itself carries a one-sentence
+  description ("12 objects, 3 closed regions, fully constrained, 240 mm by 160 mm"), and the
+  status bar says what is selected in words. **No screen reader has been tried on any of this.**
+- The canvas's own colours (hover, selection, constraint badges, box selection, move handles, region
+  tints) are at least 3.2:1 against the canvas in Light and Dark, and 4.7:1 in high contrast, where the
+  canvas now goes pure white or black too; a test holds them to it. Your layer and object colours are
+  yours and are not changed. Selection no longer relies on colour: a hovered curve is slightly thicker
+  (2.4 pt), a selected one is twice as thick as an ordinary one (3.2 pt) with a casing and a halo.
+  With more than 400 items selected the halo and casing are left out for speed; the thicker line stays.
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
   of the shape's box.
 
@@ -31,8 +44,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - **Linux has no screen reader support yet.** AccessKit's Linux adapter is switched off
   until its dependencies are maintained again ([#761](https://github.com/Nerdtisan/Locus/issues/761)).
 - **The web version has no screen reader support.**
-- **The drawing area is not described.** A screen reader can't tell you what is drawn, and
-  you can't draw or select shapes on it from the keyboard alone.
+- **You can't start a shape from the keyboard alone.** Selecting and editing work without the
+  mouse; the first point of a new shape still needs a click ([#798](https://github.com/Nerdtisan/Locus/issues/798)).
+  The drawing area is described and the Objects list names what is drawn, but both are untested
+  with a screen reader.
 - **Some controls have no name yet**, especially icon-only buttons and colour swatches.
 - Panes in their own windows are not part of the Ctrl+F6 cycle.
 - The light and dark themes have automated contrast tests against WCAG 2.2 AA (4.5:1 for

@@ -13,7 +13,7 @@ use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::tool::ToolEvent;
 use crate::tools::{Pick, Tool};
-use egui::{Color32, PointerButton, Pos2, Sense, Stroke};
+use egui::{PointerButton, Pos2, Sense, Stroke};
 use locus_geom::{Aabb, Vec2};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,6 +24,8 @@ mod blend_gpu;
 mod blend_raster;
 mod brush_size;
 pub(crate) mod calibrate_tool;
+#[cfg(test)]
+mod contrast;
 mod corner_dialog;
 mod corner_handle;
 pub(crate) mod dialog;
@@ -116,7 +118,7 @@ impl AppState {
                     // Wrap clear of the command dialog in the top-right corner.
                     ui.set_max_width((rect.width() - 280.0).max(180.0));
                     ui.colored_label(
-                        Palette::new(ui.visuals().dark_mode).conflict,
+                        Palette::themed(ui.ctx(), ui.visuals().dark_mode).conflict,
                         r.message
                             .clone()
                             .unwrap_or_else(|| format!("This {what} {why}, so it was not added.")),
@@ -221,6 +223,19 @@ impl AppState {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let resp = crate::theme::named(resp, "Drawing");
         self.view.canvas_id = Some(resp.id);
+        // What is drawn, in one sentence, for a screen reader (#642).
+        if self.view.summary.0 != self.doc.scene_stamp
+            || self.view.summary.1 != Some(settings.units)
+        {
+            self.view.summary = (
+                self.doc.scene_stamp,
+                Some(settings.units),
+                crate::views::objects::drawing_summary(self, settings.units),
+            );
+        }
+        let summary = self.view.summary.2.clone();
+        ui.ctx()
+            .accesskit_node_builder(resp.id, |n| n.set_description(summary));
         // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
         // keyboard focus (#642), so its keys work.
         if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {
@@ -239,7 +254,7 @@ impl AppState {
             }
         }
         let display = self.view.display;
-        let pal = Palette::new(dark);
+        let pal = Palette::themed(ui.ctx(), dark);
         painter.rect_filled(rect, 0.0, pal.background);
 
         if self.view.auto_fit && rect.size() != self.view.fit_size && rect.width() > 10.0 {
@@ -520,7 +535,7 @@ impl AppState {
         self.draw_gradient_handles(&frame);
         self.draw_brush_size_handle(&frame);
         if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {
-            draw_rubber_band(&painter, start, now);
+            draw_rubber_band(&painter, &pal, start, now);
         }
         if display.rulers {
             grid::rulers(&painter, &self.view.camera, rect);
@@ -1562,14 +1577,10 @@ pub(crate) fn press_pos(ui: &egui::Ui, resp: &egui::Response) -> Option<Pos2> {
 }
 
 /// Window boxes are solid blue, crossing boxes dashed green (Fusion style).
-fn draw_rubber_band(painter: &egui::Painter, start: Pos2, now: Pos2) {
+fn draw_rubber_band(painter: &egui::Painter, pal: &Palette, start: Pos2, now: Pos2) {
     let r = egui::Rect::from_two_pos(start, now);
     let window = BoxMode::from_drag(start.x, now.x) == BoxMode::Window;
-    let c = if window {
-        Color32::from_rgb(70, 140, 240)
-    } else {
-        Color32::from_rgb(70, 190, 110)
-    };
+    let c = if window { pal.window } else { pal.crossing };
     painter.rect_filled(r, 0.0, c.gamma_multiply(0.15));
     let stroke = Stroke::new(1.0, c);
     if window {

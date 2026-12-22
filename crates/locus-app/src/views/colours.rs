@@ -276,7 +276,7 @@ impl ColoursView {
                     let tile =
                         theme::named(tile, &format!("Colour {}, {}", i + 1, theme::hex(c.rgb)));
                     if tile.clicked() {
-                        app.apply_scheme_colour(c.rgb, ui.input(|i| i.modifiers.shift));
+                        app.apply_scheme_colour(c.rgb, theme::modifiers_at_click(ui).shift);
                     }
                 }
             });

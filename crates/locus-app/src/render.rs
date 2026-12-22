@@ -140,6 +140,10 @@ pub struct AnnotRects {
 
 /// Colours for one theme. Fusion convention: under-constrained geometry in
 /// blue, fully constrained in the text colour, construction dashed.
+///
+/// Every colour drawn on the canvas is at least 3.2:1 against `background`
+/// (WCAG 1.4.11; 4.7:1 in high contrast), and a test holds them to it
+/// (#642). Layer and object colours are the user's own and are not touched.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub background: Color32,
@@ -156,41 +160,88 @@ pub struct Palette {
     pub glyph_text: Color32,
     /// Constraints and geometry the solver reports as conflicting (#72).
     pub conflict: Color32,
+    /// A box drag that selects what it wholly encloses, and one that
+    /// selects what it touches.
+    pub window: Color32,
+    pub crossing: Color32,
+    /// The move handle's two axes.
+    pub axis_x: Color32,
+    pub axis_y: Color32,
 }
 
 impl Palette {
-    pub fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                background: Color32::from_gray(24),
-                free: Color32::from_rgb(96, 165, 250),
+    /// The colours of the theme the canvas is drawn in, high contrast
+    /// included.
+    pub fn themed(ctx: &egui::Context, dark: bool) -> Self {
+        Self::with(dark, crate::theme::high_contrast(ctx))
+    }
+
+    pub fn with(dark: bool, high: bool) -> Self {
+        let rgb = Color32::from_rgb;
+        match (dark, high) {
+            (true, _) => Self {
+                background: if high {
+                    Color32::BLACK
+                } else {
+                    Color32::from_gray(24)
+                },
+                free: rgb(96, 165, 250),
                 constrained: Color32::from_gray(235),
-                construction: Color32::from_rgb(200, 120, 230),
-                hover: Color32::from_rgb(255, 210, 90),
-                selected: Color32::from_rgb(255, 150, 40),
-                dim: Color32::from_rgb(120, 200, 140),
+                construction: rgb(200, 120, 230),
+                hover: rgb(255, 210, 90),
+                selected: rgb(255, 150, 40),
+                dim: rgb(120, 200, 140),
                 dim_driven: Color32::from_gray(140),
                 // The mockup's panel, line and muted ink (M5 design §2, #329).
-                glyph_fill: Color32::from_rgb(42, 47, 56),
-                glyph_line: Color32::from_rgb(62, 69, 82),
-                glyph_text: Color32::from_rgb(154, 163, 179),
-                conflict: Color32::from_rgb(255, 85, 85),
-            }
-        } else {
-            Self {
+                glyph_fill: rgb(42, 47, 56),
+                glyph_line: if high {
+                    rgb(117, 122, 132)
+                } else {
+                    rgb(102, 108, 118)
+                },
+                glyph_text: rgb(154, 163, 179),
+                conflict: rgb(255, 85, 85),
+                window: rgb(70, 140, 240),
+                crossing: rgb(70, 190, 110),
+                axis_x: rgb(230, 80, 80),
+                axis_y: rgb(80, 190, 90),
+            },
+            (false, false) => Self {
                 background: Color32::from_gray(250),
-                free: Color32::from_rgb(25, 100, 200),
+                free: rgb(25, 100, 200),
                 constrained: Color32::from_gray(20),
-                construction: Color32::from_rgb(150, 60, 190),
-                hover: Color32::from_rgb(230, 160, 0),
-                selected: Color32::from_rgb(230, 100, 0),
-                dim: Color32::from_rgb(20, 130, 60),
+                construction: rgb(150, 60, 190),
+                hover: rgb(181, 126, 0),
+                selected: rgb(227, 99, 0),
+                dim: rgb(20, 130, 60),
                 dim_driven: Color32::from_gray(120),
-                glyph_fill: Color32::from_rgb(246, 247, 249),
-                glyph_line: Color32::from_rgb(201, 207, 216),
-                glyph_text: Color32::from_rgb(95, 104, 120),
-                conflict: Color32::from_rgb(210, 30, 30),
-            }
+                glyph_fill: rgb(246, 247, 249),
+                glyph_line: rgb(134, 138, 144),
+                glyph_text: rgb(95, 104, 120),
+                conflict: rgb(210, 30, 30),
+                window: rgb(68, 137, 235),
+                crossing: rgb(57, 155, 90),
+                axis_x: rgb(230, 80, 80),
+                axis_y: rgb(65, 155, 73),
+            },
+            (false, true) => Self {
+                background: Color32::WHITE,
+                free: rgb(25, 100, 200),
+                constrained: Color32::BLACK,
+                construction: rgb(150, 60, 190),
+                hover: rgb(151, 105, 0),
+                selected: rgb(188, 82, 0),
+                dim: rgb(20, 130, 60),
+                dim_driven: Color32::from_gray(114),
+                glyph_fill: rgb(246, 247, 249),
+                glyph_line: rgb(110, 113, 118),
+                glyph_text: rgb(95, 104, 120),
+                conflict: rgb(210, 30, 30),
+                window: rgb(56, 113, 194),
+                crossing: rgb(47, 129, 74),
+                axis_x: rgb(197, 68, 68),
+                axis_y: rgb(54, 129, 61),
+            },
         }
     }
 }
@@ -222,6 +273,19 @@ pub struct Frame<'a> {
 }
 
 const STROKE_W: f32 = 1.6;
+/// How the three states differ without relying on colour (#642, WCAG
+/// 1.4.1): a hovered curve is a little thicker, a selected one is twice as
+/// thick as an ordinary one, with a casing in the canvas colour (so it
+/// shows over a wide stroke or a fill of a similar colour) and a halo.
+const HOVER_W: f32 = STROKE_W + 0.8;
+const SELECTED_W: f32 = 3.2;
+const CASING_PT: f32 = 1.2;
+const HALO_PT: f32 = 6.0;
+/// Past this many selected items (Select all on a big drawing) the halo,
+/// the casing and the rings round points are left out: they are the extra
+/// cost of a selection, and in a mass of selected lines they only blur. The
+/// thicker line stays, so selected still differs from the rest.
+const FULL_LOOK_MAX: usize = 400;
 
 /// One canvas handle (#470, M6 design §12): `HANDLE_PX` across, filled
 /// with `fill` and outlined in `outline` (the canvas colour) so it reads
@@ -337,22 +401,49 @@ impl Frame<'_> {
     pub fn draw_items(&self, scene: &Scene, emphasis: impl Fn(&Item) -> Emphasis) -> usize {
         let (lo, hi) = self.visible(4.0);
         let mut drawn = 0;
-        for item in &scene.items {
+        let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
+        let full_look = emphases
+            .iter()
+            .filter(|e| **e == Emphasis::Selected)
+            .take(FULL_LOOK_MAX + 1)
+            .count()
+            <= FULL_LOOK_MAX;
+        for (item, e) in scene.items.iter().zip(emphases) {
             if item.handle.is_some() || !intersects(&item.bbox, lo, hi) {
                 continue;
             }
-            let e = emphasis(item);
             if e == Emphasis::Hidden {
                 continue;
             }
             drawn += 1;
             let colour = self.colour(item, e);
-            let width = if matches!(e, Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked) {
-                STROKE_W
-            } else {
-                STROKE_W + 1.2
+            let selected = e == Emphasis::Selected;
+            let width = match e {
+                Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked => STROKE_W,
+                Emphasis::Hover => HOVER_W,
+                Emphasis::Selected => SELECTED_W,
+                _ => STROKE_W + 1.2,
             };
             let dashed = item.construction || e == Emphasis::Replaced;
+            let draw = |stroke: Stroke, dashed: bool| match item.shape {
+                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+                Shape::Circle(c) => self.circle(c, stroke, dashed),
+                Shape::Arc(a) => self.arc(a, stroke, dashed),
+                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
+                Shape::Point(_) => {}
+            };
+            if selected && full_look {
+                // Under the line: a halo, then a casing in the canvas
+                // colour that keeps it apart from a wide stroke or a fill
+                // of a similar colour. Both solid, even for construction.
+                let c = self.pal.selected;
+                let halo = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 80);
+                draw(Stroke::new(width + HALO_PT, halo), false);
+                draw(
+                    Stroke::new(width + 2.0 * CASING_PT, self.pal.background),
+                    false,
+                );
+            }
             let stroke = Stroke::new(width, colour);
             match item.shape {
                 Shape::Point(p) if item.owned_point && e == Emphasis::None => {
@@ -362,12 +453,15 @@ impl Frame<'_> {
                     self.painter.rect_filled(r, 0.0, colour);
                 }
                 Shape::Point(p) => {
-                    self.painter.circle_filled(self.s(p), 3.4, colour);
+                    let ring = selected && full_look;
+                    let (r, at) = (if ring { 4.4 } else { 3.4 }, self.s(p));
+                    if ring {
+                        self.painter
+                            .circle_filled(at, r + CASING_PT, self.pal.background);
+                    }
+                    self.painter.circle_filled(at, r, colour);
                 }
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
-                Shape::Circle(c) => self.circle(c, stroke, dashed),
-                Shape::Arc(a) => self.arc(a, stroke, dashed),
-                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
+                _ => draw(stroke, dashed),
             }
         }
         drawn
