@@ -2093,6 +2093,73 @@ mod tests {
         (colours, lines)
     }
 
+    /// #806: the area the pointer was over under Select keeps its hover tint
+    /// when another tool is picked, so it painted wrong while the brush was on.
+    /// A tool change drops the hover; so does the pointer leaving the canvas;
+    /// a hovered line goes with the tool change too.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_tool_change_drops_what_was_hovered() {
+        use crate::settings::Settings;
+        use crate::testutil::Cleared as _;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(20.0, 10.0)] {
+            c.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+        c.set_tool(Tool::Select);
+        c.view.auto_fit = false;
+        c.view.display.fills = true;
+        c.view.camera.center = Vec2::new(10.0, 5.0);
+        c.view.camera.pt_per_mm = 4.0;
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState, events: Vec<egui::Event>| {
+            t += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(t),
+                events,
+                ..egui::RawInput::default()
+            };
+            let settings = Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        let over = |p: Pos2| vec![egui::Event::PointerMoved(p)];
+        let middle = Pos2::new(200.0, 200.0);
+        frame(&mut c, over(middle));
+        frame(&mut c, over(middle));
+        assert!(c.selection.regions.hover.is_some(), "Select hovers the area");
+        // The pointer leaves the canvas.
+        frame(&mut c, vec![egui::Event::PointerGone]);
+        assert!(c.selection.regions.hover.is_none(), "pointer left");
+        // Back over it, then the brush is picked with the pointer still there.
+        frame(&mut c, over(middle));
+        frame(&mut c, over(middle));
+        assert!(c.selection.regions.hover.is_some());
+        let line = c.doc.scene.items.first().map(|i| i.id);
+        c.selection.hover = line;
+        c.set_tool(Tool::Paint);
+        frame(&mut c, vec![]);
+        assert!(c.selection.regions.hover.is_none(), "area hover dropped");
+        assert!(c.selection.hover.is_none(), "line hover dropped");
+        let (hovered, _) = painted(&c, false);
+        c.selection.regions.hover = None;
+        let (plain, _) = painted(&c, false);
+        assert_eq!(hovered, plain, "no tint left on the area");
+    }
+
     /// #582: selecting or hovering a filled region paints it as unselected
     /// does, solid or gradient, in both themes; without a fill it is still
     /// shaded. #572, #620: a hatched gradient shows its hatch.
