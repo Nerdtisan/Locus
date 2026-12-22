@@ -2985,7 +2985,11 @@ mod clicks {
         );
         for n in &nodes {
             let d = n.description().unwrap_or("");
-            assert!(!d.contains("right-click to unpin"), "{:?} / {d:?}", n.label());
+            assert!(
+                !d.contains("right-click to unpin"),
+                "{:?} / {d:?}",
+                n.label()
+            );
         }
     }
 
