@@ -700,6 +700,8 @@ fn keep_keys(ctx: &Context) {
 }
 
 const FOCUS: &str = "locus-window-focused";
+#[cfg(not(target_arch = "wasm32"))]
+const SYSTEM_DIALOGS: &str = "locus-system-dialogs-seen";
 /// The Locus window, other than the main one, that was last in use.
 const IN_USE: &str = "locus-window-in-use";
 /// The Locus windows drawn on this pass.
@@ -855,6 +857,25 @@ pub(crate) fn app_focused(ctx: &Context) -> bool {
         None => {}
     });
     other.is_some() || main
+}
+
+/// A system dialog is owned by the main window, so closing it gives the main
+/// window the focus, and hides the Locus window it was opened from behind it.
+/// Give that window the focus back (#844). Call once a frame, after
+/// [`app_focused`], with [`crate::owner::opened`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn return_from_system_dialog(ctx: &Context, opened: u64) {
+    let seen = ctx.data_mut(|d| {
+        let key = Id::unique(SYSTEM_DIALOGS);
+        let seen = d.get_temp::<u64>(key);
+        d.insert_temp(key, opened);
+        seen
+    });
+    if seen.is_some_and(|s| s != opened)
+        && let Some(id) = ctx.data_mut(|d| d.get_temp::<ViewportId>(Id::unique(IN_USE)))
+    {
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
 }
 
 /// True on the frame an OS-window viewport opens (it wasn't shown on the

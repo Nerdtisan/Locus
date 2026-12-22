@@ -1512,6 +1512,8 @@ impl eframe::App for App {
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dialog::return_from_system_dialog(&ctx, crate::owner::opened());
         crate::dialog::return_focus(&ctx, self.focused);
         if focused && !self.focused {
             self.recheck = true;
@@ -3791,6 +3793,49 @@ mod clicks {
             assert!(moved > was, "the wheel did not scroll: {was:?} {moved:?}");
             settle(&mut rig);
             assert_eq!(top(&rig), moved, "it scrolled back");
+        }
+
+        /// A system dialog is the main window's: the window it was opened
+        /// from takes the focus back when it closes (#844).
+        #[test]
+        fn a_window_takes_the_focus_back_after_its_file_dialog() {
+            use std::{cell::Cell, rc::Rc};
+            let mut rig = drawn(1);
+            rig.ctx.set_embed_viewports(false);
+            let pick = Rc::new(Cell::new(false));
+            let now = pick.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    // The window the person is in.
+                    focused: true,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+                // As a button in this window would.
+                if now.take() {
+                    crate::owner::count();
+                }
+            });
+            rig.key(Key::Comma, Modifiers::COMMAND);
+            rig.focused = false;
+            let asked = |out: &egui::FullOutput| {
+                out.viewport_output.iter().any(|(id, v)| {
+                    *id != egui::ViewportId::ROOT
+                        && v.commands.contains(&egui::ViewportCommand::Focus)
+                })
+            };
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(!asked(&rig.frame(Vec::new())), "nothing asks while idle");
+            pick.set(true);
+            assert!(asked(&rig.frame(Vec::new())), "its window is brought back");
+            assert!(!asked(&rig.frame(Vec::new())), "once");
         }
 
         /// Each window keeps its own focused widget: only the one in use
