@@ -4271,6 +4271,24 @@ mod clicks {
             })
         }
 
+        /// A click on the drawing gives it the keyboard back after Tab, so
+        /// its letter keys work (#847).
+        #[test]
+        fn a_click_on_the_drawing_takes_the_keyboard_back() {
+            for tabs in 1..60 {
+                let mut rig = drawn();
+                click_empty_canvas(&mut rig);
+                for _ in 0..tabs {
+                    rig.key(Key::Tab, Modifiers::NONE);
+                }
+                let was = rig.focused();
+                click_empty_canvas(&mut rig);
+                assert_eq!(rig.focused(), "Drawing", "after {tabs} Tabs, on {was:?}");
+                rig.key(Key::L, Modifiers::NONE);
+                assert_eq!(rig.app.state.tool(), Tool::Line, "after {tabs} Tabs, on {was:?}");
+            }
+        }
+
         #[test]
         fn go_to_objects_works_from_the_drawing_and_from_a_control() {
             let mut rig = drawn();
