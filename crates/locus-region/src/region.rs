@@ -186,16 +186,23 @@ fn assign_indices(regions: &mut [Region]) {
     for (i, r) in regions.iter().enumerate() {
         groups.entry(r.key.bounds.clone()).or_default().push(i);
     }
+    // A centroid is flattened from the whole outline: only the regions that
+    // share their bounds with another need one, and each only once (it was
+    // every region's, once per group: 3.6 s of 4.5 s at 18 000 regions, #795).
+    let mut cent: Vec<Option<Vec2>> = vec![None; regions.len()];
     for ids in groups.values_mut() {
         if ids.len() < 2 {
             continue;
         }
-        let cent: Vec<Vec2> = regions.iter().map(|r| centroid(&r.outer)).collect();
+        for &i in ids.iter() {
+            cent[i].get_or_insert_with(|| centroid(&regions[i].outer));
+        }
+        let at = |i: usize| cent[i].unwrap_or(Vec2::ZERO);
         ids.sort_by(|&a, &b| {
-            cent[a]
+            at(a)
                 .x
-                .total_cmp(&cent[b].x)
-                .then(cent[a].y.total_cmp(&cent[b].y))
+                .total_cmp(&at(b).x)
+                .then(at(a).y.total_cmp(&at(b).y))
         });
         for (k, &i) in ids.iter().enumerate() {
             regions[i].key.index = u32::try_from(k).unwrap_or(u32::MAX);
@@ -519,6 +526,71 @@ mod tests {
             .is_empty()
         );
         assert!(detect(&[]).is_empty());
+    }
+
+    /// The indices as they were worked out before #795: a centroid for every
+    /// region, again for each group. The faster one must give the same keys.
+    fn assign_indices_old(regions: &mut [Region]) {
+        let mut groups: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
+        for (i, r) in regions.iter().enumerate() {
+            groups.entry(r.key.bounds.clone()).or_default().push(i);
+        }
+        for ids in groups.values_mut() {
+            if ids.len() < 2 {
+                continue;
+            }
+            let cent: Vec<Vec2> = regions.iter().map(|r| centroid(&r.outer)).collect();
+            ids.sort_by(|&a, &b| {
+                cent[a]
+                    .x
+                    .total_cmp(&cent[b].x)
+                    .then(cent[a].y.total_cmp(&cent[b].y))
+            });
+            for (k, &i) in ids.iter().enumerate() {
+                regions[i].key.index = u32::try_from(k).unwrap_or(u32::MAX);
+            }
+        }
+    }
+
+    #[test]
+    fn indices_are_what_they_were_before_the_speed_up() {
+        // Circles cut by several lines (many regions share their bounds),
+        // beside plain rectangles (alone in theirs), in a grid.
+        let mut cs: Vec<Curve> = Vec::new();
+        let mut k = 1;
+        for gx in 0..6 {
+            for gy in 0..5 {
+                let (x, y) = (f64::from(gx) * 12.0, f64::from(gy) * 12.0);
+                if (gx + gy) % 2 == 0 {
+                    cs.push(circle(k, v(x, y), 4.0));
+                    cs.push(line(k + 1, v(x - 5.0, y), v(x + 5.0, y)));
+                    cs.push(line(k + 2, v(x, y - 5.0), v(x, y + 5.0)));
+                    cs.push(line(k + 3, v(x - 5.0, y - 1.5), v(x + 5.0, y + 2.0)));
+                    k += 4;
+                } else {
+                    cs.extend(rect(k, x - 3.0, y - 3.0, x + 3.0, y + 3.0));
+                    k += 4;
+                }
+            }
+        }
+        let new = detect(&cs);
+        assert!(new.iter().any(|r| r.key.index > 0), "needs shared bounds");
+        let mut old = new.clone();
+        for r in &mut old {
+            r.key.index = 0;
+        }
+        assign_indices_old(&mut old);
+        old.sort_by(|a, b| a.key.cmp(&b.key));
+        let keys = |rs: &[Region]| rs.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&new), keys(&old));
+        // And once more through the new function from zero.
+        let mut again = new.clone();
+        for r in &mut again {
+            r.key.index = 0;
+        }
+        assign_indices(&mut again);
+        again.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(keys(&new), keys(&again));
     }
 
     #[test]
