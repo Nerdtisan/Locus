@@ -1249,7 +1249,7 @@ impl Viewer<'_> {
                     })
             });
         let own = r.has_focus() || canvas_has;
-        if own || inside {
+        if (own || inside) && crate::theme::window_in_use(ui.ctx()) {
             let mut stroke = ui.visuals().selection.stroke;
             stroke.width = if own { crate::theme::FOCUS_RING } else { 1.0 };
             let shown = ui.clip_rect();
@@ -1281,6 +1281,10 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        // The dock's `Ui` for a pane doesn't take on the window's (#844).
+        if crate::dialog::question_is_new(ui.ctx()) {
+            ui.disable();
+        }
         self.pane_stop(ui, *tab);
         crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
     }
@@ -1369,7 +1373,7 @@ impl eframe::App for App {
         self.registry.sync_plugins(self.plugins.plugin_actions());
         // A short dialog is modal: the app behind it takes no keys (#642).
         crate::dialog::hold_keys(ui.ctx());
-        if !crate::dialog::modal_open(ui.ctx()) {
+        if !crate::dialog::modal_open(ui.ctx()) && self.state.view.profile_offer.is_none() {
             self.shortcuts(ui.ctx());
         }
         self.files
@@ -1385,6 +1389,8 @@ impl eframe::App for App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.update(ui.ctx(), &mut self.state);
+        // A question that opens on this pass: nothing behind it acts (#844).
+        crate::dialog::block_a_new_question(ui, self.state.view.profile_offer.is_some());
         let tk = crate::theme::tokens(ui);
         egui::Panel::top("menu")
             .frame(crate::theme::bar(ui, tk.panel_2))
@@ -2485,6 +2491,329 @@ mod clicks {
         }
     }
 
+    /// #844: a click that was waiting while Locus was busy reaches nothing
+    /// once a question is asked, however soon after.
+    #[test]
+    fn a_click_that_arrives_as_a_question_opens_selects_nothing() {
+        // `asked`: no question; asked as the click arrives; a frame before.
+        for asked in [None, Some(0), Some(1)] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            for _ in 0..3 {
+                rig.frame(vec![Event::PointerMoved(p)]);
+            }
+            if let Some(before) = asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+                for _ in 0..before {
+                    rig.frame(Vec::new());
+                }
+            }
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![button(true), button(false)]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let selected = rig.app.state.selected().len();
+            assert_eq!(selected, usize::from(asked.is_none()), "{asked:?}");
+        }
+    }
+
+    /// #844: nor does a key that was waiting.
+    #[test]
+    fn a_key_that_arrives_as_a_question_opens_deletes_nothing() {
+        for asked in [false, true] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            rig.click(p);
+            assert_eq!(rig.app.state.selected().len(), 1);
+            if asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+            }
+            rig.frame(vec![Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let left = rig.app.state.document().entities().len();
+            assert_eq!(left, usize::from(asked), "asked: {asked}");
+        }
+    }
+
+    /// #844: a question opened while the user was in a window of its own
+    /// brings that window back however it is answered, and takes nothing
+    /// from another program.
+    #[test]
+    fn a_window_covered_by_a_question_comes_back() {
+        use std::{cell::Cell, rc::Rc};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Update,
+            Keep,
+            Escape,
+            Enter,
+            /// The greyed window was clicked while the question was open.
+            Greyed,
+            /// The answer opens a window of its own.
+            Opens,
+            /// A second question follows the first.
+            Chain,
+            /// Answered after the user left for another program.
+            Away,
+            /// The window was closed while the question was open.
+            Closed,
+            /// The user was in the main window, not the Export one.
+            FromMain,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Window {
+            Export,
+            Preferences,
+            Pane,
+        }
+        let all = [
+            Then::Update,
+            Then::Keep,
+            Then::Escape,
+            Then::Enter,
+            Then::Greyed,
+            Then::Opens,
+            Then::Chain,
+            Then::Away,
+            Then::Closed,
+            Then::FromMain,
+        ];
+        let windows = [Window::Export, Window::Preferences, Window::Pane];
+        for (window, then) in windows.into_iter().flat_map(|w| all.map(|t| (w, t))) {
+            let mut rig = Rig::new();
+            rig.ctx.set_embed_viewports(false);
+            let start = match window {
+                Window::Export => "Export ",
+                Window::Preferences => "Preferences",
+                Window::Pane => "Inspector",
+            };
+            // The window under test, when drawn: its id, and has it focus?
+            let export: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
+            let in_export = Rc::new(Cell::new(false));
+            let (seen, has_focus) = (export.clone(), in_export.clone());
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let title = window.builder.title.clone().unwrap_or_default();
+                let is_export = title.starts_with(start);
+                if is_export {
+                    seen.set(Some(id));
+                }
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    focused: is_export && has_focus.get(),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+            });
+            match window {
+                Window::Export => rig.app.state.view.shell.push(crate::app::Shell::Export),
+                Window::Preferences => rig.app.preferences.open(),
+                Window::Pane => rig.app.undock(
+                    crate::layout::Tab::Inspector,
+                    Pos2::ZERO,
+                    vec2(300.0, 300.0),
+                ),
+            }
+            for _ in 0..4 {
+                rig.frame(vec![]);
+            }
+            let id = export.get().unwrap_or_else(|| panic!("{window:?}"));
+            // The user works in it, then a machine is picked there.
+            rig.focused = then == Then::FromMain;
+            in_export.set(then != Then::FromMain);
+            for _ in 0..2 {
+                rig.frame(vec![]);
+            }
+            let settings = &mut rig.app.settings;
+            assert!(
+                rig.app
+                    .state
+                    .choose_profile(Some("lightburn".into()), settings)
+            );
+            rig.frame(vec![]);
+            assert!(rig.app.state.view.profile_offer.is_some());
+            // The question brings the main window to the front.
+            rig.focused = true;
+            in_export.set(false);
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+
+            let mut second = rig.app.state.view.profile_offer.clone();
+            let mut asked = 0;
+            let mut count = |out: egui::FullOutput| {
+                if let Some(w) = out.viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
+            };
+            let button = |rig: &Rig, label: &str| {
+                rig.find_like(label)
+                    .first()
+                    .unwrap_or_else(|| panic!("no {label} button"))
+                    .1
+                    .center()
+            };
+            let press = |p, pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            if then == Then::Greyed {
+                in_export.set(true);
+                rig.focused = false;
+                count(rig.frame(vec![]));
+                in_export.set(false);
+                rig.focused = true;
+                for _ in 0..3 {
+                    count(rig.frame(vec![]));
+                }
+            }
+            let key = |key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            match then {
+                Then::Update
+                | Then::Keep
+                | Then::FromMain
+                | Then::Greyed
+                | Then::Opens
+                | Then::Chain => {
+                    let label = if then == Then::Update {
+                        "Update 1"
+                    } else {
+                        "Keep as they are"
+                    };
+                    let p = button(&rig, label);
+                    count(rig.frame(vec![Event::PointerMoved(p)]));
+                    count(rig.frame(vec![press(p, true)]));
+                    count(rig.frame(vec![press(p, false)]));
+                    if then == Then::Opens {
+                        rig.app.state.view.shell.push(crate::app::Shell::Profiles);
+                    }
+                    if then == Then::Chain {
+                        // The second question opens as the first closes.
+                        assert!(rig.app.state.view.profile_offer.is_none());
+                        rig.app.state.view.profile_offer = second.take();
+                        for _ in 0..3 {
+                            count(rig.frame(vec![]));
+                        }
+                        assert_eq!(asked, 0, "{window:?}: not between the two");
+                        let p = button(&rig, "Keep as they are");
+                        let mut after = |out: egui::FullOutput| {
+                            if let Some(w) = out.viewport_output.get(&id) {
+                                asked += w
+                                    .commands
+                                    .iter()
+                                    .filter(|c| **c == egui::ViewportCommand::Focus)
+                                    .count();
+                            }
+                        };
+                        after(rig.frame(vec![Event::PointerMoved(p)]));
+                        after(rig.frame(vec![press(p, true)]));
+                        after(rig.frame(vec![press(p, false)]));
+                    }
+                }
+                Then::Escape => count(rig.frame(vec![key(egui::Key::Escape)])),
+                Then::Enter => count(rig.frame(vec![key(egui::Key::Enter)])),
+                Then::Away => {
+                    rig.focused = false;
+                    count(rig.frame(vec![]));
+                    rig.app.state.view.profile_offer = None;
+                }
+                Then::Closed => {
+                    match window {
+                        Window::Export => rig.app.files.close_export(),
+                        Window::Preferences => rig.app.preferences.close_window(),
+                        Window::Pane => rig.app.windows.clear(),
+                    }
+                    rig.app.state.view.profile_offer = None;
+                }
+            }
+            for _ in 0..4 {
+                if let Some(w) = rig.frame(vec![]).viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
+            }
+            assert!(
+                rig.app.state.view.profile_offer.is_none(),
+                "{window:?} {then:?}: answered"
+            );
+            let back = !matches!(
+                then,
+                Then::Opens | Then::Away | Then::Closed | Then::FromMain
+            );
+            assert_eq!(asked, usize::from(back), "{window:?} {then:?}");
+        }
+    }
+
     /// #767: dropdowns on a small screen.
     mod small_windows {
         use super::*;
@@ -3141,9 +3470,6 @@ mod clicks {
             };
             if name(rig, id).contains("\"Objects list\"") {
                 // Its own outline, and no second one.
-                for (r, _) in rings.iter() {
-                    println!("R {r:?} list {:?}", w.rect);
-                }
                 let round = rings
                     .iter()
                     .filter(|(r, _)| r.expand(6.0).contains_rect(w.rect))
@@ -3465,6 +3791,87 @@ mod clicks {
             assert!(moved > was, "the wheel did not scroll: {was:?} {moved:?}");
             settle(&mut rig);
             assert_eq!(top(&rig), moved, "it scrolled back");
+        }
+
+        /// Each window keeps its own focused widget: only the one in use
+        /// shows a ring, and it is back after a question (#844).
+        #[test]
+        fn a_ring_in_the_window_in_use_only_and_back_after_a_message() {
+            use std::{cell::Cell, rc::Rc};
+            let mut rig = drawn(1);
+            rig.ctx.set_embed_viewports(false);
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let has_focus = Rc::new(Cell::new(false));
+            let in_window = Rc::new(Cell::new(0_usize));
+            let keys: Rc<std::cell::RefCell<Vec<Event>>> = Rc::default();
+            let (focus, count, sent) = (has_focus.clone(), in_window.clone(), keys.clone());
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    focused: focus.get(),
+                    events: sent.borrow_mut().drain(..).collect(),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+                count.set(rings(&out, colour).len());
+            });
+            let key = |key, pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            // Something in the main window has the focus, then Preferences.
+            for _ in 0..3 {
+                rig.key(Key::Tab, Modifiers::NONE);
+            }
+            settle(&mut rig);
+            let main_rings = |rig: &mut Rig| rings(&rig.frame(Vec::new()), colour).len();
+            assert_eq!(main_rings(&mut rig), 1, "the main window's ring");
+            rig.app.preferences.open();
+            rig.focused = false;
+            has_focus.set(true);
+            settle(&mut rig);
+            for _ in 0..3 {
+                keys.borrow_mut()
+                    .extend([key(Key::Tab, true), key(Key::Tab, false)]);
+                settle(&mut rig);
+            }
+            assert_eq!(in_window.get(), 1, "Preferences has the ring");
+            assert_eq!(main_rings(&mut rig), 0, "and the main window none");
+
+            let settings = &mut rig.app.settings;
+            assert!(
+                rig.app
+                    .state
+                    .choose_profile(Some("lightburn".into()), settings)
+            );
+            // The question brings the main window forward; a click that was
+            // waiting is dropped and doesn't turn the ring off.
+            rig.focused = true;
+            has_focus.set(false);
+            rig.frame(vec![Event::PointerButton {
+                pos: Pos2::new(5.0, 500.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            settle(&mut rig);
+            assert_eq!(in_window.get(), 0, "no ring behind the question");
+            assert_eq!(main_rings(&mut rig), 1, "one ring, on the question");
+            rig.key(Key::Enter, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(rig.app.state.view.profile_offer.is_none(), "answered");
+            rig.focused = false;
+            has_focus.set(true);
+            settle(&mut rig);
+            assert_eq!(in_window.get(), 1, "the ring is back in Preferences");
+            assert_eq!(main_rings(&mut rig), 0);
         }
 
         #[test]

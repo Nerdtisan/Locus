@@ -308,15 +308,41 @@ fn note_input(ctx: &egui::Context) {
             _ => None,
         })
     });
-    if let Some(keys) = now {
-        ctx.data_mut(|d| d.insert_temp(keyboard_key(), keys));
-    }
+    let before = previous_key(ctx);
+    ctx.data_mut(|d| {
+        let was = d.get_temp::<bool>(keyboard_key()).unwrap_or(false);
+        d.insert_temp(before, was);
+        if let Some(keys) = now {
+            d.insert_temp(keyboard_key(), keys);
+        }
+    });
+}
+
+fn previous_key(ctx: &egui::Context) -> egui::Id {
+    keyboard_key().with(ctx.viewport_id())
+}
+
+/// This pass's presses reached nothing (a question opened over them, #844):
+/// they don't count as the last thing used either.
+pub(crate) fn input_dropped(ctx: &egui::Context) {
+    let before = previous_key(ctx);
+    ctx.data_mut(|d| {
+        if let Some(was) = d.get_temp::<bool>(before) {
+            d.insert_temp(keyboard_key(), was);
+        }
+    });
+}
+
+/// Is this the window in use? A window keeps its own focused widget while
+/// another has the keyboard; only one of them may show a mark.
+pub(crate) fn window_in_use(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused)
 }
 
 /// One ring round whatever has the keyboard focus (#847). Many of egui's
 /// widgets and of ours paint nothing, or only a faint tint, when focused.
 fn focus_ring(ctx: &egui::Context) {
-    if !by_keyboard(ctx) {
+    if !by_keyboard(ctx) || !window_in_use(ctx) {
         return;
     }
     let Some(id) = ctx.memory(|m| m.focused()) else {

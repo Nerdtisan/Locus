@@ -497,7 +497,7 @@ impl ObjectsView {
                                 }
                                 if self.cursor == Some(id) {
                                     cursor_row = Some(r.id);
-                                    if focused {
+                                    if focused && crate::theme::window_in_use(ui.ctx()) {
                                         ui.painter().rect_stroke(
                                             r.rect,
                                             3.0,
@@ -542,7 +542,7 @@ impl ObjectsView {
         let elsewhere = ui.memory(|m| m.focused().is_some_and(|f| f != list));
         self.armed &= !pressed_outside && !elsewhere;
         state.view.list_delete = (has_focus || self.armed).then_some(pass);
-        if has_focus {
+        if has_focus && crate::theme::window_in_use(ui.ctx()) {
             ui.painter().rect_stroke(
                 box_,
                 4.0,
