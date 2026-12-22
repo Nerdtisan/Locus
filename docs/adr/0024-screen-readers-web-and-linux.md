@@ -138,7 +138,7 @@ Decided by the owner on 2026-12-23.
 ## Consequences
 
 - `deny.toml`, `Cargo.lock` and the shim are unchanged. No new dependency.
-- The web work is its own ticket under M7, in stages: role mapping (including the Objects list),
+- The web work is its own ticket under M7, #843, in stages: role mapping (including the Objects list),
   actions, and a first pass with a real screen reader.
 - We maintain the mirror ourselves, and must follow egui's AccessKit tree when egui is upgraded.
 - Revisit Linux when AccessKit/accesskit#881 closes (#761 lists the steps).
