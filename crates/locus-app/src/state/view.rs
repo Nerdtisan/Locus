@@ -25,6 +25,9 @@ pub struct ViewState {
     /// units it was made for (#642 stage 5): rebuilt only when they change.
     pub(crate) summary: (u64, Option<crate::settings::Units>, String),
     pub(crate) focus_canvas: bool,
+    /// "Go to Objects list" was asked for (#842): the Browser opens the
+    /// section and the list takes the focus when drawn.
+    pub(crate) go_to_objects: bool,
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
     pub(crate) dropped_brush: Option<crate::views::brushes::Pick>,
@@ -137,6 +140,7 @@ impl Default for ViewState {
             list_delete: None,
             summary: (0, None, String::new()),
             focus_canvas: false,
+            go_to_objects: false,
             dropped_brush: None,
             far_brush: None,
             camera: View::default(),

@@ -258,6 +258,8 @@ pub enum Shell {
     ToolSearch,
     /// Open the marking menu from the keyboard (#722).
     MarkingMenu,
+    /// Show the Browser, open Objects and give its list the keys (#842).
+    GoToObjects,
     /// Move the keyboard focus to the next or previous pane (#642).
     NextPane,
     PrevPane,
@@ -1270,6 +1272,17 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Global,
         Op::Shell(Shell::PrevPane),
     ),
+    // #842: straight to the list, however the panes are arranged.
+    a(
+        "view.go_to_objects",
+        "Go to Objects list",
+        Group::View,
+        &["objects", "browser", "focus", "keyboard", "select"],
+        "Show the Objects list and move the keyboard to it (Esc goes back to the drawing)",
+        &[cmd_shift(Key::O)],
+        KeyScope::Global,
+        Op::Shell(Shell::GoToObjects),
+    ),
     // #722: what a right-click opens, for the keyboard.
     a(
         "view.marking_menu",
@@ -1823,9 +1836,13 @@ impl Registry {
     /// and for the canvas to have no typed value or dimension editor open.
     pub fn dispatch_keys(&self, ctx: &egui::Context, cx: &mut Cx<'_>, over_canvas: bool) {
         // A marking menu opened from the keyboard has the keys (#722).
-        if ctx.text_edit_focused() || cx.state.marking().is_some_and(|(m, _)| m.keys) {
+        if cx.state.marking().is_some_and(|(m, _)| m.keys) {
             return;
         }
+        // A text box keeps the keys, except the way to the Objects list
+        // (#842), which no text box uses: a number box that Tab landed on
+        // is one too.
+        let typing = ctx.text_edit_focused();
         // A button, tab or pane that has the focus leaves the chords and the
         // function keys to us (Ctrl+F6 moves on from it, #642), but keeps the
         // plain keys: Space and Enter press it, the arrows move in it.
@@ -1866,7 +1883,8 @@ impl Registry {
                         | Key::F12
                 );
             let listed = from_list && matches!(a.op, Op::Delete);
-            if (live && reaches || listed) && pressed(ctx, sc) {
+            let wanted = !typing || matches!(a.op, Op::Shell(Shell::GoToObjects));
+            if wanted && (live && reaches || listed) && pressed(ctx, sc) {
                 self.run(a, cx);
                 return;
             }

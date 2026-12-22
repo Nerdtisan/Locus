@@ -47,6 +47,9 @@ pub struct ObjectsView {
     had_focus: Option<u64>,
     /// A row was clicked and nothing outside the list since.
     armed: bool,
+    /// Passes left in which to keep the list scrolled into the pane, after
+    /// "Go to Objects list": its section may still be opening.
+    reveal: u8,
     /// The selection the list last showed: a change that did not come from
     /// a click in the list scrolls it to the selected object, once.
     seen: Vec<EntityId>,
@@ -312,6 +315,7 @@ impl ObjectsView {
             self.had_focus = None;
             self.armed = false;
             state.view.list_delete = None;
+            state.view.go_to_objects = false;
             return;
         }
         // Every line is this tall, headings too, or `show_rows` cannot say
@@ -327,6 +331,10 @@ impl ObjectsView {
         };
 
         let list = ui.make_persistent_id("objects-listbox");
+        if std::mem::take(&mut state.view.go_to_objects) {
+            ui.memory_mut(|m| m.request_focus(list));
+            self.reveal = 30;
+        }
         let focused = ui.memory(|m| m.has_focus(list));
         let mut follow = false;
         let mut pick: Option<(EntityId, bool)> = None;
@@ -344,6 +352,7 @@ impl ObjectsView {
                     egui::EventFilter {
                         vertical_arrows: true,
                         horizontal_arrows: true,
+                        escape: true,
                         ..Default::default()
                     },
                 );
@@ -351,6 +360,15 @@ impl ObjectsView {
             let (moved, chosen) = self.keys(ui, ((tall / pitch) as usize).max(1));
             follow |= moved;
             pick = chosen;
+            // Esc goes back to the drawing, and only that: a shape half
+            // drawn and the selection stay as they are (#842).
+            if state.marking().is_none()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                state.view.focus_canvas = true;
+                ui.memory_mut(|m| m.surrender_focus(list));
+                ui.ctx().request_repaint();
+            }
         }
         self.had_focus = focused.then_some(pass);
 
@@ -503,6 +521,11 @@ impl ObjectsView {
         shown
             .response
             .widget_info(|| egui::WidgetInfo::labeled(Role::ListBox, true, "Objects list"));
+        if self.reveal > 0 {
+            self.reveal -= 1;
+            ui.scroll_to_rect(shown.response.rect, None);
+            ui.ctx().request_repaint();
+        }
         let out = shown.inner;
         self.view = (out.state.clamped_offset().y, out.inner_rect.height());
         let has_focus = ui.memory(|m| m.has_focus(list));

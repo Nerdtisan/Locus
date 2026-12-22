@@ -547,6 +547,7 @@ impl App {
                     self.state
                         .open_marking_by_keys(ctx.pointer_latest_pos(), now);
                 }
+                Shell::GoToObjects => self.go_to_objects(ctx),
                 Shell::NextPane => self.cycle_pane(ctx, true),
                 Shell::PrevPane => self.cycle_pane(ctx, false),
                 Shell::ToolSearch => {
@@ -557,6 +558,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// "Go to Objects list" (#842): the Browser comes to view wherever it
+    /// is (closed, behind another tab, or in its own window). Nothing about
+    /// the drawing or the tool changes.
+    fn go_to_objects(&mut self, ctx: &egui::Context) {
+        if !self.is_shown(Tab::Browser) {
+            self.toggle_tab(Tab::Browser);
+        }
+        if self.windows.iter().any(|w| w.saved.tab == Tab::Browser) {
+            crate::dialog::ask_front(ctx, pane_window(Tab::Browser));
+        } else if let Some(path) = self.dock.find_tab(&Tab::Browser)
+            && self.dock.set_active_tab(path).is_ok()
+        {
+            self.dock.set_focused_node_and_surface(path.node_path());
+        }
+        self.state.view.go_to_objects = true;
     }
 
     /// Ctrl+F6: the keyboard focus goes to the next (or previous) docked
@@ -3348,6 +3366,7 @@ mod clicks {
     /// exist.
     mod objects_list_keys {
         use super::*;
+        use crate::layout::Tab;
         use egui::{Key, accesskit};
         use locus_doc::EntityId;
 
@@ -3377,6 +3396,166 @@ mod clicks {
             rig.open_objects();
             rig.ctx.enable_accesskit();
             rig
+        }
+
+        /// Two lines, the Objects list closed, as a file just opened.
+        fn drawn() -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            rig
+        }
+
+        fn click_empty_canvas(rig: &mut Rig) {
+            let r = rig.app.state.view.rect;
+            rig.click(pos2(r.center().x, r.bottom() - 80.0));
+        }
+
+        fn go(rig: &mut Rig) {
+            rig.key(Key::O, Modifiers::COMMAND | Modifiers::SHIFT);
+            for _ in 0..30 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn on_list(rig: &Rig) -> bool {
+            let focused = rig.ctx.memory(|m| m.focused());
+            focused.is_some_and(|f| {
+                rig.ctx
+                    .viewport(|v| v.prev_pass.widgets.info(f).and_then(|i| i.label.clone()))
+                    .as_deref()
+                    == Some("Objects list")
+            })
+        }
+
+        #[test]
+        fn go_to_objects_works_from_the_drawing_and_from_a_control() {
+            let mut rig = drawn();
+            click_empty_canvas(&mut rig);
+            go(&mut rig);
+            assert!(on_list(&rig));
+            rig.key(Key::Tab, Modifiers::NONE);
+            assert!(!on_list(&rig));
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_shows_a_browser_that_is_closed_or_behind() {
+            for behind in [false, true] {
+                let mut rig = drawn();
+                let Some(at) = rig.app.dock.find_tab(&Tab::Browser) else {
+                    panic!("no a Browser")
+                };
+                rig.app.dock.remove_tab(at);
+                if behind {
+                    let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                        panic!("no an Inspector")
+                    };
+                    let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                        panic!("no a leaf")
+                    };
+                    leaf.append_tab(Tab::Browser);
+                    leaf.active = egui_dock::TabIndex(0);
+                }
+                for _ in 0..6 {
+                    rig.frame(Vec::new());
+                }
+                go(&mut rig);
+                assert!(on_list(&rig), "behind: {behind}");
+            }
+        }
+
+        #[test]
+        fn go_to_objects_reaches_a_floated_browser() {
+            let mut rig = drawn();
+            rig.app
+                .undock(Tab::Browser, pos2(100.0, 100.0), vec2(300.0, 500.0));
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_opens_the_sections_and_scrolls_to_the_list() {
+            let mut rig = drawn();
+            for i in 0..24 {
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: format!("More {i}"),
+                    colour: [0, 0, 0],
+                    operation: locus_doc::Operation::Draw,
+                });
+            }
+            rig.app.state.rebuild();
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+            let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                panic!("no focus")
+            };
+            let seen = rig
+                .ctx
+                .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.interact_rect));
+            assert!(seen.is_some_and(|r| r.height() > 40.0), "{seen:?}");
+        }
+
+        #[test]
+        fn esc_in_the_list_goes_back_to_the_drawing_and_keeps_the_shape() {
+            let mut rig = drawn();
+            rig.app.state.set_tool(Tool::Line);
+            rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(Vec2::new(5.0, 5.0))),
+                None,
+                Units::Mm,
+            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.app.state.is_drawing());
+            go(&mut rig);
+            assert!(on_list(&rig) && rig.app.state.is_drawing());
+            rig.key(Key::Escape, Modifiers::NONE);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(
+                rig.ctx.memory(|m| m.focused()),
+                rig.app.state.view.canvas_id
+            );
+            assert!(rig.app.state.is_drawing(), "the shape is still being drawn");
+        }
+
+        #[test]
+        fn go_to_objects_waits_while_a_message_is_open() {
+            let mut rig = drawn();
+            let layer = rig.app.state.active_layer();
+            let Ok(plan) = rig.app.state.document().layer_deletion(layer) else {
+                panic!("no plan")
+            };
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            assert!(crate::dialog::modal_open(&rig.ctx));
+            go(&mut rig);
+            assert!(!on_list(&rig));
         }
 
         fn ids(rig: &Rig) -> Vec<EntityId> {
