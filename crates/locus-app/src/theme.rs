@@ -130,6 +130,12 @@ fn contrast_id() -> egui::Id {
     egui::Id::unique("locus_high_contrast")
 }
 
+/// Is high contrast on in this window (#642)?
+pub fn high_contrast(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(contrast_id()))
+        .unwrap_or(false)
+}
+
 /// The tokens of the theme `ui` is drawn in.
 pub fn tokens(ui: &egui::Ui) -> Tokens {
     let high = ui
