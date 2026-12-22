@@ -299,7 +299,7 @@ impl App {
                 }
             }
             Ask::ChangeLibraryFolder => {
-                if let Some(dir) = rfd::FileDialog::new()
+                if let Some(dir) = crate::owner::file_dialog()
                     .set_title("A folder for the library")
                     .pick_folder()
                 {
@@ -1258,6 +1258,8 @@ impl TabViewer for Viewer<'_> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::owner::remember(frame);
         crate::theme::set_units(ui.ctx(), self.settings.units);
         crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]

@@ -396,7 +396,7 @@ impl Plugins {
     }
 
     fn install(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus plugin", &["locusplugin"])
             .pick_file()
         else {
@@ -436,7 +436,10 @@ impl Plugins {
             }
         };
         let (name, exts) = exts;
-        let Some(path) = rfd::FileDialog::new().add_filter(&name, &exts).pick_file() else {
+        let Some(path) = crate::owner::file_dialog()
+            .add_filter(&name, &exts)
+            .pick_file()
+        else {
             return;
         };
         // The layer is named after the file (no directory), like a document title.

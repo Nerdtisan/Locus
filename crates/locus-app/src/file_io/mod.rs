@@ -560,7 +560,7 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_import_brushes(&mut self, canvas: &mut AppState, settings: &mut Settings) {
         use std::io::Read;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus brushes", &["locusbrush"])
             .pick_file()
         else {
@@ -603,7 +603,7 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_import_library(&mut self) {
         use std::io::Read;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter("Locus library", &["locuslib", "locusbrush"])
             .pick_file()
         else {
@@ -674,7 +674,7 @@ impl FileIo {
     pub fn begin_import_reference(&mut self, canvas: &mut AppState, kind: Insert) {
         use std::io::Read;
         self.reference_kind = kind;
-        let Some(path) = rfd::FileDialog::new()
+        let Some(path) = crate::owner::file_dialog()
             .add_filter(kind.label(), kind.extensions())
             .pick_file()
         else {
@@ -1018,7 +1018,7 @@ impl FileIo {
         let Some(files) = self.per_layer_files(format, prepared) else {
             return;
         };
-        let Some(dir) = rfd::FileDialog::new()
+        let Some(dir) = crate::owner::file_dialog()
             .set_title("Export each layer to a folder")
             .pick_folder()
         else {
@@ -1030,7 +1030,7 @@ impl FileIo {
             .map(|(n, _)| n.as_str())
             .collect();
         if !existing.is_empty() {
-            let answer = rfd::MessageDialog::new()
+            let answer = crate::owner::message_dialog()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Replace existing files?")
                 .set_description(format!(
@@ -1789,7 +1789,7 @@ fn profile_picker(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn import_profile_dialog(settings: &mut Settings) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
+    let Some(path) = crate::owner::file_dialog()
         .add_filter("Machine profile", &["json"])
         .pick_file()
     else {
@@ -1851,14 +1851,14 @@ fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_open() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+    crate::owner::file_dialog()
         .add_filter("Locus document", &["locus"])
         .pick_file()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_save(name: &str, ext: &str, filter: &str) -> Option<PathBuf> {
-    let path = rfd::FileDialog::new()
+    let path = crate::owner::file_dialog()
         .add_filter(filter, &[ext])
         .set_file_name(name)
         .save_file()?;
