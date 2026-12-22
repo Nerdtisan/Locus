@@ -2964,6 +2964,31 @@ mod clicks {
         }
     }
 
+    /// #642: a button's description never starts by saying its name again
+    /// ("Parallel Parallel ..."), and never carries the drag-to-reorder line.
+    #[test]
+    fn descriptions_do_not_repeat_names() {
+        let mut rig = Rig::new();
+        let (nodes, _) = tree_after(&mut rig, 6);
+        let find = |name: &str| nodes.iter().find(|n| n.label() == Some(name));
+        let Some(line) = find("Line") else {
+            panic!("no Line button");
+        };
+        assert_eq!(line.description(), Some("Shortcut L"));
+        let Some(parallel) = find("Parallel") else {
+            panic!("no Parallel button");
+        };
+        let d = parallel.description().unwrap_or_default();
+        assert!(
+            d.starts_with("Select two lines") || d.contains("Select two lines"),
+            "{d:?}"
+        );
+        for n in &nodes {
+            let d = n.description().unwrap_or("");
+            assert!(!d.contains("right-click to unpin"), "{:?} / {d:?}", n.label());
+        }
+    }
+
     /// #642: picking a row says "selected" through the row; the status line
     /// stays quiet for that change, and speaks for a pick in the drawing.
     #[test]

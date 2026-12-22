@@ -429,7 +429,8 @@ fn pin_button(
         &a.label,
         color,
     );
-    crate::theme::named(r.on_hover_text(tooltip(ui, reg, cx, a, &enabled)), &a.label)
+    let tip = tooltip(ui, reg, cx, a, &enabled);
+    crate::theme::named_tip(r.on_hover_text(tip.as_str()), &a.label, &tip)
 }
 
 fn tooltip(ui: &egui::Ui, reg: &Registry, cx: &Cx<'_>, a: &Action, enabled: &Enabled) -> String {
