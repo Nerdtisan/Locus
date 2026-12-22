@@ -70,6 +70,11 @@ pub(crate) struct RegionUi {
     /// The document's shapes, and the booleans that cut nothing away, each
     /// for the scene it was worked out on.
     shapes: RefCell<Option<(u64, Arc<Shapes>)>>,
+    /// The shaded look of the selected regions and their total area, each
+    /// for what it was worked out on (#817): "Select all regions" on a trace
+    /// is thousands, and a frame that changed nothing reuses them.
+    shade: RefCell<Option<(u64, Arc<Mesh>)>>,
+    area: RefCell<Option<(u64, f64)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
     /// Why each boolean that isn't following its shapes can't (#708).
     unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
@@ -1630,16 +1635,44 @@ impl AppState {
         } else {
             // A filled region keeps its true colours while it is edited
             // (#582): selected, it is outlined instead of shaded.
+            // The shaded ones are one mesh with the buffers shared, as the
+            // Profiles pass does: "Select all regions" on a trace's
+            // thousand regions would otherwise clone, allocate and grow a
+            // mesh each, every frame (#817).
+            let shaded = with_alpha(t.selected, 80);
+            let sig = self.shade_signature(view, rect, shaded);
+            let kept = self
+                .selection
+                .regions
+                .shade
+                .borrow()
+                .as_ref()
+                .filter(|(s, _)| *s == sig)
+                .map(|(_, m)| Arc::clone(m));
+            let mut mesh = kept.is_none().then(Mesh::default);
+            let mut scratch = Scratch::default();
+            let mut loops: Vec<&Loop> = Vec::new();
             for k in &self.selection.regions.selected {
+                let Some(r) = self.region(k) else { continue };
                 if self.fill_shown(k) {
-                    if let Some(r) = self.region(k) {
-                        let s = Stroke::new(3.0, t.selected);
-                        outline(painter, view, rect, &region_loops(r), s);
-                    }
-                } else {
-                    shade(k, with_alpha(t.selected, 80));
+                    let s = Stroke::new(3.0, t.selected);
+                    outline(painter, view, rect, &region_loops(r), s);
+                } else if let Some(mesh) = &mut mesh {
+                    loops.clear();
+                    loops.push(&r.outer);
+                    loops.extend(r.holes.iter());
+                    fill_into(mesh, view, rect, &loops, &mut scratch, &|_| shaded, false);
                 }
             }
+            let shade = match (kept, mesh) {
+                (Some(m), _) => m,
+                (None, mesh) => {
+                    let m = Arc::new(mesh.unwrap_or_default());
+                    *self.selection.regions.shade.borrow_mut() = Some((sig, Arc::clone(&m)));
+                    m
+                }
+            };
+            painter.add(egui::Shape::mesh(shade));
             self.draw_hatch(painter, rect);
         }
         self.draw_links(painter, rect, dark);
@@ -1898,19 +1931,49 @@ impl AppState {
         }
     }
 
+    /// What the selected regions' shaded look was drawn for: the document,
+    /// the selection, the view and the colour (#817).
+    fn shade_signature(&self, view: &View, rect: Rect, colour: Color32) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.doc.scene_stamp.hash(&mut h);
+        self.selection.regions.selected.hash(&mut h);
+        [view.center.x, view.center.y, view.pt_per_mm]
+            .map(f64::to_bits)
+            .hash(&mut h);
+        [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
+            .map(f32::to_bits)
+            .hash(&mut h);
+        colour.to_array().hash(&mut h);
+        self.view.display.fills.hash(&mut h);
+        h.finish()
+    }
+
     /// Lines for the Properties panel when regions are selected.
     pub(crate) fn region_summary(&self) -> Option<String> {
         if self.selection.regions.selected.is_empty() {
             return None;
         }
-        let area: f64 = self
-            .selection
-            .regions
-            .selected
-            .iter()
-            .filter_map(|k| self.region(k))
-            .map(Region::area)
-            .sum();
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.doc.scene_stamp.hash(&mut h);
+        self.selection.regions.selected.hash(&mut h);
+        let sig = h.finish();
+        let kept = (*self.selection.regions.area.borrow())
+            .filter(|(s, _)| *s == sig)
+            .map(|(_, a)| a);
+        let area = kept.unwrap_or_else(|| {
+            let a: f64 = self
+                .selection
+                .regions
+                .selected
+                .iter()
+                .filter_map(|k| self.region(k))
+                .map(Region::area)
+                .sum();
+            *self.selection.regions.area.borrow_mut() = Some((sig, a));
+            a
+        });
         Some(format!(
             "{} region(s) · area {area:.3} mm²",
             self.selection.regions.selected.len()
@@ -2034,6 +2097,34 @@ mod tests {
         }
         c.undo();
         assert_eq!(c.undo_label().map(str::to_owned), before);
+    }
+
+    /// #817: the shaded look of the selection is kept while nothing it was
+    /// drawn for changes, and made again when the selection, the view or the
+    /// drawing does; the total area likewise follows the selection.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_selected_look_is_kept_until_something_changes() {
+        let (mut c, _, _) = three_squares();
+        c.select_regions(false);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let v = c.view.camera;
+        let col = Color32::RED;
+        let sig = c.shade_signature(&v, rect, col);
+        assert_eq!(sig, c.shade_signature(&v, rect, col), "same again");
+        let zoomed = View {
+            pt_per_mm: v.pt_per_mm * 2.0,
+            ..v
+        };
+        assert_ne!(sig, c.shade_signature(&zoomed, rect, col), "zoomed");
+        assert_ne!(sig, c.shade_signature(&v, rect, Color32::BLUE), "colour");
+        let before = c.region_summary().unwrap();
+        c.select_regions(true);
+        assert_ne!(sig, c.shade_signature(&v, rect, col), "selection");
+        let layer = c.region_summary().unwrap();
+        assert_ne!(before, layer, "the area follows the selection");
+        c.select_regions(false);
+        assert_eq!(before, c.region_summary().unwrap());
     }
 
     /// #817: a boolean's result is picked once and the areas it replaced

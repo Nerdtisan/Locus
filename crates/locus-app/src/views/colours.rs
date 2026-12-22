@@ -773,6 +773,8 @@ mod tests {
         run(&ctx, vec![egui::Event::Text("000".into())], &mut rgb);
         assert_eq!(rgb, [0xff, 0, 0], "#ff0000 applies as it completes");
         // A 3-digit code applies on Enter.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
         let mut rgb = [183, 65, 14];
         let id = run(&ctx, Vec::new(), &mut rgb);
         ctx.memory_mut(|m| m.request_focus(id));

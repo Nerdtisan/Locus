@@ -1857,7 +1857,17 @@ mod frame_profile {
             let t = Instant::now();
             let n = rig.app.state.select_regions(false);
             println!("select all regions: {n} in {:.1} ms", msi(t));
+            for k in 0..3 {
+                let t = Instant::now();
+                rig.frame(vec![Event::PointerMoved(pos2(700.0 + k as f32, 400.0))]);
+                println!("  frame with every region selected: {:.1} ms", msi(t));
+            }
             rig.app.state.clear_selection();
+            for k in 0..3 {
+                let t = Instant::now();
+                rig.frame(vec![Event::PointerMoved(pos2(700.0 + k as f32, 401.0))]);
+                println!("  frame with nothing selected: {:.1} ms", msi(t));
+            }
         }
         {
             // A move of a small piece of the drawing: it re-detects at once.
