@@ -175,10 +175,10 @@ BRUSHES                                   [list|grid] [⋯]
   - **Scatter (#432):** size, spacing, offset from the path and rotation. Each is Fixed or Random (min–max), and rotation is relative to the path or to the page. The seed is per use.
   - **Pattern (#433):** fit (Stretch, Add space, Approximate), spacing, and the five tiles.
 - **Paint brush tool (#434, Shift+B):**
-  - Draw freehand with the mouse, pen or touch (#250, #251). Smoothing is set in the palette (0–100).
+  - Draw freehand with the mouse, pen or touch (#250, #251). Its options sit in the Inspector's Style section under a **Paint brush** heading, only while the tool is active: Smoothing (0–100), Contour and Speed affects width. They are tool state for the next stroke, not the selection's style (no command, no undo step). With the Inspector closed or behind another tab they show in the options bar instead.
   - Width comes from pressure with a pen, or simulated (speed) with a mouse.
   - Release commits **one path plus a width profile**: a Bézier chain fitted within the smoothing tolerance, never raster.
-  - **Contour mode** (a palette toggle) commits the expanded outline as a closed path instead.
+  - **Contour mode** (an Inspector toggle) commits the expanded outline as a closed path instead.
   - Edit it afterwards like any profile (§4).
 
 ## 6. Gradient fill editor (#436)
