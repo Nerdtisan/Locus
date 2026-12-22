@@ -3170,7 +3170,7 @@ mod clicks {
         }
 
         /// Tab round the whole window; every stop that shows nothing.
-        fn walk(rig: &mut Rig) -> (usize, Vec<String>) {
+        fn walk(rig: &mut Rig) -> (std::collections::HashSet<egui::Id>, Vec<String>) {
             let mut seen = std::collections::HashSet::new();
             let mut faults = Vec::new();
             for _ in 0..800 {
@@ -3188,7 +3188,7 @@ mod clicks {
                     faults.push(format!("{}: {f}", name(rig, id)));
                 }
             }
-            (seen.len(), faults)
+            (seen, faults)
         }
 
         fn settle(rig: &mut Rig) {
@@ -3220,7 +3220,8 @@ mod clicks {
         }
 
         fn check(rig: &mut Rig, what: &str, at_least: usize) {
-            let (stops, faults) = walk(rig);
+            let (seen, faults) = walk(rig);
+            let stops = seen.len();
             assert!(stops >= at_least, "{what}: only {stops} stops");
             assert!(
                 faults.is_empty(),
@@ -3300,6 +3301,7 @@ mod clicks {
         #[test]
         fn every_stop_of_the_form_windows() {
             use crate::actions::Shell;
+            let (without, _) = walk(&mut drawn(2));
             for what in [
                 Shell::Preferences,
                 Shell::Export,
@@ -3310,7 +3312,10 @@ mod clicks {
                 let mut rig = drawn(2);
                 rig.app.state.view.shell.push(what);
                 settle(&mut rig);
-                check(&mut rig, &format!("{what:?}"), 1);
+                let (seen, faults) = walk(&mut rig);
+                let own = seen.difference(&without).count();
+                assert!(own > 0, "{what:?}: Tab never got into the window");
+                assert!(faults.is_empty(), "{what:?}:\n{}", faults.join("\n"));
             }
         }
 
