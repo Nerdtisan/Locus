@@ -102,7 +102,7 @@ pub(crate) fn selection_text(state: &AppState) -> String {
 /// "12 objects, 3 closed regions, fully constrained, 240 by 160 mm".
 pub(crate) fn drawing_summary(state: &AppState, units: Units) -> String {
     let n = objects(state).len();
-    let regions = state.regions().len();
+    let regions = state.region_count();
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = vec![plural(n, "object", "objects")];
