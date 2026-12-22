@@ -273,6 +273,19 @@ pub struct Frame<'a> {
 }
 
 const STROKE_W: f32 = 1.6;
+/// How the three states differ without relying on colour (#642, WCAG
+/// 1.4.1): a hovered curve is a little thicker, a selected one is twice as
+/// thick as an ordinary one, with a casing in the canvas colour (so it
+/// shows over a wide stroke or a fill of a similar colour) and a halo.
+const HOVER_W: f32 = STROKE_W + 0.8;
+const SELECTED_W: f32 = 3.2;
+const CASING_PT: f32 = 1.2;
+const HALO_PT: f32 = 6.0;
+/// Past this many selected items (Select all on a big drawing) the halo,
+/// the casing and the rings round points are left out: they are the extra
+/// cost of a selection, and in a mass of selected lines they only blur. The
+/// thicker line stays, so selected still differs from the rest.
+const FULL_LOOK_MAX: usize = 400;
 
 /// One canvas handle (#470, M6 design §12): `HANDLE_PX` across, filled
 /// with `fill` and outlined in `outline` (the canvas colour) so it reads
@@ -388,22 +401,49 @@ impl Frame<'_> {
     pub fn draw_items(&self, scene: &Scene, emphasis: impl Fn(&Item) -> Emphasis) -> usize {
         let (lo, hi) = self.visible(4.0);
         let mut drawn = 0;
-        for item in &scene.items {
+        let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
+        let full_look = emphases
+            .iter()
+            .filter(|e| **e == Emphasis::Selected)
+            .take(FULL_LOOK_MAX + 1)
+            .count()
+            <= FULL_LOOK_MAX;
+        for (item, e) in scene.items.iter().zip(emphases) {
             if item.handle.is_some() || !intersects(&item.bbox, lo, hi) {
                 continue;
             }
-            let e = emphasis(item);
             if e == Emphasis::Hidden {
                 continue;
             }
             drawn += 1;
             let colour = self.colour(item, e);
-            let width = if matches!(e, Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked) {
-                STROKE_W
-            } else {
-                STROKE_W + 1.2
+            let selected = e == Emphasis::Selected;
+            let width = match e {
+                Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked => STROKE_W,
+                Emphasis::Hover => HOVER_W,
+                Emphasis::Selected => SELECTED_W,
+                _ => STROKE_W + 1.2,
             };
             let dashed = item.construction || e == Emphasis::Replaced;
+            let draw = |stroke: Stroke, dashed: bool| match item.shape {
+                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+                Shape::Circle(c) => self.circle(c, stroke, dashed),
+                Shape::Arc(a) => self.arc(a, stroke, dashed),
+                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
+                Shape::Point(_) => {}
+            };
+            if selected && full_look {
+                // Under the line: a halo, then a casing in the canvas
+                // colour that keeps it apart from a wide stroke or a fill
+                // of a similar colour. Both solid, even for construction.
+                let c = self.pal.selected;
+                let halo = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 80);
+                draw(Stroke::new(width + HALO_PT, halo), false);
+                draw(
+                    Stroke::new(width + 2.0 * CASING_PT, self.pal.background),
+                    false,
+                );
+            }
             let stroke = Stroke::new(width, colour);
             match item.shape {
                 Shape::Point(p) if item.owned_point && e == Emphasis::None => {
@@ -413,12 +453,15 @@ impl Frame<'_> {
                     self.painter.rect_filled(r, 0.0, colour);
                 }
                 Shape::Point(p) => {
-                    self.painter.circle_filled(self.s(p), 3.4, colour);
+                    let ring = selected && full_look;
+                    let (r, at) = (if ring { 4.4 } else { 3.4 }, self.s(p));
+                    if ring {
+                        self.painter
+                            .circle_filled(at, r + CASING_PT, self.pal.background);
+                    }
+                    self.painter.circle_filled(at, r, colour);
                 }
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
-                Shape::Circle(c) => self.circle(c, stroke, dashed),
-                Shape::Arc(a) => self.arc(a, stroke, dashed),
-                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
+                _ => draw(stroke, dashed),
             }
         }
         drawn
