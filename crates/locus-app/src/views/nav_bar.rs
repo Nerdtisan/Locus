@@ -149,8 +149,8 @@ fn action(ui: &mut Ui, reg: &Registry, cx: &mut Cx<'_>, id: &str) {
     };
     let on = a.op.kind() == actions::ActionKind::Toggle && reg.is_on(a, cx.state, cx.settings);
     let tip = tooltip(ui.ctx(), a);
-    let r = icon_button(ui, id, &a.label, on).on_hover_text(tip);
-    if crate::theme::named(r, &a.label).clicked() {
+    let r = icon_button(ui, id, &a.label, on).on_hover_text(tip.as_str());
+    if crate::theme::named_tip(r, &a.label, &tip).clicked() {
         reg.run(a, cx);
     }
 }

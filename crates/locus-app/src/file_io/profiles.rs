@@ -698,7 +698,8 @@ fn fields(ui: &mut egui::Ui, p: &mut MachineProfile, exporters: &locus_export::R
                         }
                     }
                     if let Some(c) = p.colours.get_mut(&op) {
-                        crate::theme::swatch(ui, c);
+                        let sw = crate::theme::swatch(ui, c);
+                        crate::theme::named(sw, &format!("{} colour", op.name()));
                     }
                 });
                 if op == OperationKind::Draw {

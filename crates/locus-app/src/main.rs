@@ -30,6 +30,8 @@ mod modify_tool;
 mod os_fonts;
 mod oval;
 #[cfg(not(target_arch = "wasm32"))]
+mod owner;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin_job;
 mod plugin_ui;
 #[cfg(not(target_arch = "wasm32"))]

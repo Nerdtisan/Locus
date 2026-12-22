@@ -323,6 +323,12 @@ fn group(
                 },
             )
             .inner;
+        // "Create group", not "CREATE" plus the spaces that make room for the
+        // painted triangle (#642).
+        crate::theme::named(
+            m.response.clone(),
+            &format!("{} group", title_case(g.title())),
+        );
         let r = m.response.rect;
         let c = muted;
         let (x, y) = (r.right() - 10.0, r.center().y);
@@ -423,7 +429,8 @@ fn pin_button(
         &a.label,
         color,
     );
-    crate::theme::named(r.on_hover_text(tooltip(ui, reg, cx, a, &enabled)), &a.label)
+    let tip = tooltip(ui, reg, cx, a, &enabled);
+    crate::theme::named_tip(r.on_hover_text(tip.as_str()), &a.label, &tip)
 }
 
 fn tooltip(ui: &egui::Ui, reg: &Registry, cx: &Cx<'_>, a: &Action, enabled: &Enabled) -> String {
@@ -892,7 +899,10 @@ mod tests {
                     .nodes
                     .iter()
                     .filter(|(_, n)| n.role() == Role::Button)
-                    .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(g.title())))
+                    .find(|(_, n)| {
+                        n.label()
+                            .is_some_and(|l| l == format!("{} group", title_case(g.title())))
+                    })
                     .unwrap_or_else(|| panic!("{} label", g.title()));
                 let b = node.bounds().expect("bounds");
                 heights.push((g.title(), b.height()));
