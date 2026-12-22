@@ -1608,7 +1608,7 @@ mod frame_profile {
     #[ignore = "a measurement"]
     #[allow(clippy::unwrap_used, clippy::print_stdout)]
     fn release_frame_795() {
-                let msi = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let msi = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
         let ctx = egui::Context::default();
         let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
         let mut rig = Rig {
@@ -1620,11 +1620,13 @@ mod frame_profile {
         rig.app.settings.display.profiles = std::env::var("LOCUS_PERF_PROFILES").is_ok();
         let mut seed = 12345u64;
         let mut rnd = move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 33) as f64) / f64::from(1u32 << 31)
         };
         let walk = |rnd: &mut dyn FnMut() -> f64, n: usize, cx: f64, cy: f64, r: f64| {
-            let mut a = rnd() * 6.28;
+            let mut a = rnd() * std::f64::consts::TAU;
             let (mut x, mut y) = (cx + (rnd() - 0.5) * r, cy + (rnd() - 0.5) * r);
             let mut s = crate::views::canvas::paint::PaintStroke::default();
             s.mm_per_px = 0.1;
@@ -1725,7 +1727,10 @@ mod frame_profile {
                 };
                 println!(
                     "{mode:9} #{trial}: commit {commit:6.1} settle {settle:6.1} | frame1 {:6.1} frame2 {:6.1} | slowest {f_max:6.1} (frame {}) median {med:5.1} | detections {}",
-                    frames[0], frames[1], i_max + 1, d1 - d0
+                    frames[0],
+                    frames[1],
+                    i_max + 1,
+                    d1 - d0
                 );
                 if trial == 0 && mode == "deferred" {
                     let t = Instant::now();
@@ -2983,7 +2988,11 @@ mod clicks {
                 rig.app.state.doc.sketcher.regions_pending(),
                 "frame {i}: the regions were worked out inside the pause"
             );
-            assert_eq!(ds(&rig), before, "frame {i}: detection ran inside the pause");
+            assert_eq!(
+                ds(&rig),
+                before,
+                "frame {i}: detection ran inside the pause"
+            );
         }
         // After it: once.
         for _ in 0..40 {
@@ -3037,7 +3046,10 @@ mod clicks {
         // Back to Select with the pointer moving over the drawing.
         rig.app.state.set_tool(Tool::Select);
         for i in 0..8 {
-            rig.frame(vec![Event::PointerMoved(pos2(600.0 + 5.0 * i as f32, 400.0))]);
+            rig.frame(vec![Event::PointerMoved(pos2(
+                600.0 + 5.0 * i as f32,
+                400.0,
+            ))]);
             assert_eq!(
                 rig.app.state.doc.sketcher.region_detections(),
                 before,
