@@ -611,6 +611,53 @@ async fn export_returns_bytes_and_respects_validation() {
     assert!(matches!(err, ToolError::BadArguments(_)));
 }
 
+/// #826: the question says that errors will be ignored, with their number,
+/// only when `force` is set and there are some.
+#[tokio::test]
+async fn the_export_question_says_when_errors_will_be_ignored() {
+    let asking = Grants {
+        export: true,
+        ..Grants::default()
+    };
+    let questions = |t: &T| -> Vec<String> {
+        let asked = t.approver.asked.lock().unwrap();
+        asked.iter().map(|r| r.summary.clone()).collect()
+    };
+    let force = json!({"format": "svg", "force": true});
+
+    let t = setup("open.locus", asking, true);
+    let Ok(Output::File { info, .. }) = t.call("export", force.clone()).await else {
+        panic!("expected a file")
+    };
+    let errors = info["validation"]["errors"].as_u64().unwrap();
+    assert!(errors > 0);
+    let s = if errors == 1 { "" } else { "s" };
+    assert_eq!(
+        questions(&t),
+        [format!(
+            "export the document as svg. It has {errors} error{s}, which will be ignored."
+        )]
+    );
+    // Without `force` nothing is ignored, and nothing is said.
+    assert!(t.call("export", json!({"format": "svg"})).await.is_err());
+    assert_eq!(questions(&t)[1], "export the document as svg");
+
+    // `force` on a drawing with no errors says nothing either.
+    let t = setup("plate.locus", asking, true);
+    assert!(t.call("export", force.clone()).await.is_ok());
+    assert_eq!(questions(&t), ["export the document as svg"]);
+
+    // Denied: nothing comes back.
+    let t = setup("open.locus", asking, false);
+    let err = t.call("export", force.clone()).await.unwrap_err();
+    assert!(matches!(err, ToolError::Declined));
+
+    // Already allowed: no question, and the export runs as before.
+    let t = setup("open.locus", all(), false);
+    assert!(t.call("export", force).await.is_ok());
+    assert!(questions(&t).is_empty());
+}
+
 // ── Caps and rate limits (§16.4) ───────────────────────────────────────────
 
 #[tokio::test]

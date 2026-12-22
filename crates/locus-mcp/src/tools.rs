@@ -14,6 +14,7 @@ use locus_doc::{
     Command, Constraint, ConstraintId, Dimension, Document, Entity, EntityId, EntityKind, Geom,
     LayerId, LayerProps, Sketcher, Status,
 };
+use locus_export::Prepared;
 use locus_geom::Vec2;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -284,7 +285,31 @@ impl Call {
                     "this host saves through its own UI".into(),
                 )),
             },
-            Call::Export(a) => export(ws, a),
+            Call::Export(a) => export(ws, a, None),
+        }
+    }
+
+    /// A forced export, prepared before the user is asked about it, so the
+    /// question and the file come from the same drawing (#826). `None` for
+    /// every other call.
+    pub(crate) fn prepare_forced(&self, ws: &mut dyn Workspace) -> Option<Prepared> {
+        match self {
+            Call::Export(a) if a.force => {
+                Some(locus_export::prepare(ws.sketcher().document(), a.fix))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Call::run`], writing what [`Call::prepare_forced`] prepared.
+    pub(crate) fn run_prepared(
+        &self,
+        ws: &mut dyn Workspace,
+        ready: Option<Prepared>,
+    ) -> Result<Output, ToolError> {
+        match (self, ready) {
+            (Call::Export(a), Some(ready)) => export(ws, a, Some(ready)),
+            _ => self.run(ws),
         }
     }
 }
@@ -1292,7 +1317,11 @@ fn apply_modifier(
 // ── Export ──────────────────────────────────────────────────────────────────
 
 /// `export`: the bytes, never a file (§16.4: no arbitrary path writes).
-fn export(ws: &mut dyn Workspace, a: &ExportArgs) -> Result<Output, ToolError> {
+fn export(
+    ws: &mut dyn Workspace,
+    a: &ExportArgs,
+    ready: Option<Prepared>,
+) -> Result<Output, ToolError> {
     let exporter = ws.exporters().get(&a.format).ok_or_else(|| {
         ToolError::BadArguments(format!(
             "unknown format `{}` (one of: {})",
@@ -1300,7 +1329,8 @@ fn export(ws: &mut dyn Workspace, a: &ExportArgs) -> Result<Output, ToolError> {
             ws.exporters().ids().join(", ")
         ))
     })?;
-    let prepared = locus_export::prepare(ws.sketcher().document(), a.fix);
+    let prepared =
+        ready.unwrap_or_else(|| locus_export::prepare(ws.sketcher().document(), a.fix));
     let report = report_json(&prepared);
     if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(

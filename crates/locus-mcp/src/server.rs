@@ -201,13 +201,30 @@ impl LocusServer {
                 .map_err(|_| ToolError::Unavailable("limiter lock poisoned".into()))?
                 .hit(Instant::now())?;
         }
+        let mut ready = None;
+        let mut call = call;
         if gate == Gate::Ask {
+            let mut summary = call.describe();
+            if scope == Scope::Export {
+                (call, ready) = self
+                    .on_doc(move |ws| {
+                        let ready = call.prepare_forced(ws);
+                        (call, ready)
+                    })
+                    .await?;
+                // §16.4: the user must know what they are allowing (#826).
+                let errors = ready.as_ref().map_or(0, |p| p.report.counts().errors);
+                if errors > 0 {
+                    let s = if errors == 1 { "" } else { "s" };
+                    summary = format!("{summary}. It has {errors} error{s}, which will be ignored.");
+                }
+            }
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.s.approver.ask(
                 ApprovalRequest {
                     tool: name.to_owned(),
                     scope,
-                    summary: call.describe(),
+                    summary,
                 },
                 tx,
             );
@@ -222,7 +239,8 @@ impl LocusServer {
                 p.approved(scope);
             }
         }
-        self.on_doc(move |ws| call.run(ws)).await?
+        self.on_doc(move |ws| call.run_prepared(ws, ready))
+            .await?
     }
 
     /// Every tool, with schemas and annotations.
