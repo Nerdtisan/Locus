@@ -1038,7 +1038,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     self.status.frame_ms
                 ));
                 let n = self.state.selection.items.len();
-                let shown = ui.label(if n == 0 {
+                let regions = self.state.selection.regions.selected.len();
+                let shown = ui.label(if n == 0 && regions > 0 {
+                    crate::views::objects::regions_selected_text(regions)
+                } else if n == 0 {
                     "Nothing selected".to_owned()
                 } else {
                     format!("{n} selected")
@@ -1849,6 +1852,13 @@ mod frame_profile {
             st.document().entities().len(),
             st.regions().len()
         );
+        {
+            // Select all regions on the whole drawing (#817).
+            let t = Instant::now();
+            let n = rig.app.state.select_regions(false);
+            println!("select all regions: {n} in {:.1} ms", msi(t));
+            rig.app.state.clear_selection();
+        }
         {
             // A move of a small piece of the drawing: it re-detects at once.
             let ids: Vec<_> = rig

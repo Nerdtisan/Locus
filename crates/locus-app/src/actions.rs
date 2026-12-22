@@ -192,6 +192,11 @@ pub enum Op {
     SelectChain,
     /// Select everything on the active layer (#386).
     SelectLayer,
+    /// Select every region that can be clicked, and nothing else (#817);
+    /// with `layer`, only those of the active layer.
+    SelectRegions {
+        layer: bool,
+    },
     /// Explode the recipes that made the selection (#386).
     ExplodeRecipe,
     /// Expand the selection's strokes to geometry (#428): their outlines,
@@ -290,6 +295,7 @@ impl Action {
             | Op::SelectAll
             | Op::SelectChain
             | Op::SelectLayer
+            | Op::SelectRegions { .. }
             | Op::Deselect
             | Op::Fit
             | Op::Zoom(_)
@@ -970,10 +976,30 @@ pub static BUILTIN: &[Action] = &[
         "Select all",
         Group::Select,
         &[],
-        "",
+        "Select all paths and points (Select all regions picks the areas)",
         &[cmd(Key::A)],
         KeyScope::Global,
         Op::SelectAll,
+    ),
+    a(
+        "select.regions",
+        "Select all regions",
+        Group::Select,
+        &["areas", "fills", "every region"],
+        "Select every area that can be clicked (not the paths or points)",
+        &[cmd_shift(Key::A)],
+        KeyScope::Global,
+        Op::SelectRegions { layer: false },
+    ),
+    a(
+        "select.layer_regions",
+        "Select layer's regions",
+        Group::Select,
+        &["areas", "fills", "layer"],
+        "Select the areas of the active layer (not the paths or points)",
+        &[],
+        KeyScope::Global,
+        Op::SelectRegions { layer: true },
     ),
     a(
         "edit.deselect",
@@ -1413,7 +1439,13 @@ pub fn marking_list(selected: bool) -> &'static [Item] {
             A("edit.select_all"),
         ]
     } else {
-        &[A("edit.select_all"), A("view.fit"), Sep, A("edit.redo")]
+        &[
+            A("edit.select_all"),
+            A("select.regions"),
+            A("view.fit"),
+            Sep,
+            A("edit.redo"),
+        ]
     }
 }
 
@@ -1435,6 +1467,7 @@ pub const EDIT_MENU: &[Item] = &[
     A("edit.redo"),
     Sep,
     A("edit.select_all"),
+    A("select.regions"),
     A("edit.deselect"),
     Sep,
     A("modify.construction"),
@@ -1733,6 +1766,9 @@ impl Registry {
             Op::SelectAll => canvas.select_all(),
             Op::SelectChain => canvas.select_chains(),
             Op::SelectLayer => canvas.select_layer(),
+            Op::SelectRegions { layer } => {
+                canvas.select_regions(*layer);
+            }
             Op::ExplodeRecipe => canvas.explode_selected_recipes(),
             Op::ExpandStyle { centrelines } => {
                 canvas.expand_selection(cx.settings.expand_tol, *centrelines);
