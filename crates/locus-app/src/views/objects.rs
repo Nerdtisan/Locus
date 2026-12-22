@@ -295,7 +295,7 @@ impl ObjectsView {
             self.at = to.min(last);
             self.cursor = self.object(self.at);
         }
-        let pick = pick.and_then(|add| self.cursor.map(|id| (id, add)));
+        let pick = self.cursor.zip(pick);
         (to.is_some() || pick.is_some(), pick)
     }
 
