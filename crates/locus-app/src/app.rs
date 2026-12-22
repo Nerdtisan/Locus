@@ -1683,12 +1683,16 @@ mod frame_profile {
         let span = (hi - lo) * 0.3;
         rig.app.state.set_tool(crate::tools::Tool::Paint);
         let canvas = pos2(700.0, 400.0);
-        for mode in ["deferred", "at once"] {
+        for mode in if std::env::var("LOCUS_PERF_NOONCE").is_ok() {
+            vec!["deferred"]
+        } else {
+            vec!["deferred", "at once"]
+        } {
             let trials: usize = std::env::var("LOCUS_PERF_TRIALS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(5);
-        for trial in 0..trials {
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            for trial in 0..trials {
                 let mut s = crate::views::canvas::paint::PaintStroke::default();
                 s.mm_per_px = 0.1;
                 for i in 0..80 {
