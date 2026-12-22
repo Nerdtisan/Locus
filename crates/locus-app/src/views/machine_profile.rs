@@ -252,23 +252,23 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
         .short()
         .show(ctx, |ui| {
             crate::dialog::body(ui, |ui| {
-            ui.label(format!(
+                ui.label(format!(
                 "{} can't run every layer's operation. Layers are never changed without asking:",
                 o.profile
             ));
-            ui.add_space(4.0);
-            egui::Grid::new("profile-offer")
-                .striped(true)
-                .show(ui, |ui| {
-                    for (_, name, from, to) in &o.layers {
-                        ui.label(name);
-                        ui.weak(from.name());
-                        ui.label("→");
-                        ui.strong(to.name());
-                        ui.end_row();
-                    }
-                });
-            ui.weak("It is one undo step.");
+                ui.add_space(4.0);
+                egui::Grid::new("profile-offer")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (_, name, from, to) in &o.layers {
+                            ui.label(name);
+                            ui.weak(from.name());
+                            ui.label("→");
+                            ui.strong(to.name());
+                            ui.end_row();
+                        }
+                    });
+                ui.weak("It is one undo step.");
             });
             let n = o.layers.len();
             let text = if n == 1 {

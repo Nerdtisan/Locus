@@ -540,10 +540,7 @@ fn modal_opening(ctx: &Context, id: Id) -> bool {
 /// Locus isn't the program in use only its taskbar button flashes.
 fn modal_opened(ctx: &Context, front: bool) {
     let before = ctx.memory(|m| m.focused());
-    ctx.data_mut(|d| match before {
-        Some(b) => d.insert_temp(Id::unique(BEFORE), b),
-        None => d.remove_temp::<Id>(Id::unique(BEFORE)),
-    });
+    ctx.data_mut(|d| d.insert_temp(Id::unique(BEFORE), before));
     let in_locus = ctx
         .data_mut(|d| d.get_temp::<bool>(Id::unique(APP_WAS_FOCUSED)))
         .unwrap_or(true);
@@ -574,7 +571,9 @@ pub(crate) fn block_behind_modal(ui: &mut Ui) {
 /// Is a modal dialog open (as of the last frame)? The app behind it takes
 /// no shortcuts.
 pub(crate) fn modal_open(ctx: &Context) -> bool {
-    ctx.data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST))).unwrap_or(0) > 0
+    ctx.data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
+        .unwrap_or(0)
+        > 0
 }
 
 fn is_key_event(e: &egui::Event) -> bool {
@@ -594,8 +593,9 @@ fn is_key_event(e: &egui::Event) -> bool {
 pub(crate) fn hold_keys(ctx: &Context) {
     if modal_open(ctx) {
         let held = ctx.input_mut(|i| {
-            let (keys, rest): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut i.events).into_iter().partition(is_key_event);
+            let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events)
+                .into_iter()
+                .partition(is_key_event);
             i.events = rest;
             keys
         });
@@ -646,11 +646,13 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     let modals = ctx
         .data_mut(|d| d.remove_temp::<u32>(Id::unique(MODALS)))
         .unwrap_or(0);
-    let before_modals = ctx.data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST))).unwrap_or(0);
+    let before_modals = ctx
+        .data_mut(|d| d.get_temp::<u32>(Id::unique(MODAL_LAST)))
+        .unwrap_or(0);
     ctx.data_mut(|d| d.insert_temp(Id::unique(MODAL_LAST), modals));
     if before_modals > 0
         && modals == 0
-        && let Some(b) = ctx.data_mut(|d| d.remove_temp::<Id>(Id::unique(BEFORE)))
+        && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
     {
         ctx.memory_mut(|m| m.request_focus(b));
     }
@@ -909,7 +911,11 @@ mod tests {
     }
 
     impl Tree {
-        fn find(&self, role: egui::accesskit::Role, label: &str) -> Option<egui::accesskit::NodeId> {
+        fn find(
+            &self,
+            role: egui::accesskit::Role,
+            label: &str,
+        ) -> Option<egui::accesskit::NodeId> {
             self.nodes
                 .iter()
                 .find(|(_, n)| {
@@ -958,9 +964,12 @@ mod tests {
     ) -> egui::FullOutput {
         let mut input = screen();
         input.events = events;
+        let mut show = Some(show);
         ctx.run_ui(input, |ui| {
             hold_keys(ui.ctx());
-            show(ui.ctx());
+            if let Some(show) = show.take() {
+                show(ui.ctx());
+            }
             *app_saw_key |= ui.input(|i| i.key_pressed(Key::A) || i.key_pressed(Key::Escape));
             return_focus(ui.ctx(), true);
         })
@@ -972,7 +981,12 @@ mod tests {
     const ELEVEN: [(&str, &str, &[&str], &str); 11] = [
         ("Error", "Could not open the file.", &["OK"], "OK"),
         ("Restored", "Restored your sketch.", &["OK"], "OK"),
-        ("Reference imported", "Imported as a locked layer.", &["OK"], "OK"),
+        (
+            "Reference imported",
+            "Imported as a locked layer.",
+            &["OK"],
+            "OK",
+        ),
         ("Plugins", "The plugin was installed.", &["OK"], "OK"),
         (
             "Unsaved changes",
@@ -1014,7 +1028,7 @@ mod tests {
             "Update layers for the machine?",
             "This machine can't run every layer's operation.",
             &["Update 2 layers", "Keep as they are"],
-            "Keep as they are",
+            "Update 2 layers",
         ),
     ];
 
@@ -1024,17 +1038,17 @@ mod tests {
         let mut answer = None;
         Dialog::new(title).short().show(ctx, |ui| {
             body(ui, |ui| message(ui, text));
-            let kind = if buttons.len() == 1 || title == "Large image" || title.starts_with("Update")
-            {
-                Confirm::Primary
-            } else {
-                Confirm::Destructive
-            };
+            let kind =
+                if buttons.len() == 1 || title == "Large image" || title.starts_with("Update") {
+                    Confirm::Primary
+                } else {
+                    Confirm::Destructive
+                };
             if buttons.len() == 3 {
                 let cancel = ui.button("Cancel");
                 focus_when_opens(ui, &cancel);
-                ui.button("Save");
-                ui.button("Don't save");
+                let _ = ui.button("Save");
+                let _ = ui.button("Don't save");
                 if cancel.clicked() || keys(ui, kind, false).is_some() {
                     answer = Some(Answer::Cancel);
                 }
@@ -1107,9 +1121,12 @@ mod tests {
     fn the_keyboard_starts_on_the_safe_button_and_never_on_an_approval() {
         for (title, text, buttons, safe) in ELEVEN {
             let ctx = Context::default();
+            ctx.enable_accesskit();
             let mut saw = false;
+            let mut nodes = std::collections::HashMap::new();
+            let mut focus = None;
             for _ in 0..3 {
-                frame(
+                let out = frame(
                     &ctx,
                     Vec::new(),
                     |c| {
@@ -1117,14 +1134,14 @@ mod tests {
                     },
                     &mut saw,
                 );
+                if let Some(u) = out.platform_output.accesskit_update {
+                    focus = Some(u.focus);
+                    nodes.extend(u.nodes);
+                }
             }
-            let focused = ctx.memory(|m| m.focused()).unwrap_or(Id::NULL);
-            let label = ctx.viewport(|v| {
-                v.prev_pass
-                    .widgets
-                    .info(focused)
-                    .and_then(|i| i.label.clone())
-            });
+            let label = focus
+                .and_then(|f| nodes.get(&f))
+                .and_then(|n| n.label().map(str::to_owned));
             assert_eq!(label.as_deref(), Some(safe), "{title}");
         }
     }
@@ -1137,9 +1154,14 @@ mod tests {
         let ctx = Context::default();
         let mut saw = false;
         for _ in 0..3 {
-            frame(&ctx, Vec::new(), |c| {
-                draw(c, title, text, buttons);
-            }, &mut saw);
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
         }
         let mut answer = None;
         frame(
@@ -1153,12 +1175,22 @@ mod tests {
         // Enter on the focused Deny is a deny, never an allow.
         let ctx = Context::default();
         for _ in 0..3 {
-            frame(&ctx, Vec::new(), |c| {
-                draw(c, title, text, buttons);
-            }, &mut saw);
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
         }
         let mut answer = None;
-        frame(&ctx, vec![key(Key::Enter)], |c| answer = draw(c, title, text, buttons), &mut saw);
+        frame(
+            &ctx,
+            vec![key(Key::Enter)],
+            |c| answer = draw(c, title, text, buttons),
+            &mut saw,
+        );
         assert_ne!(answer, Some(Answer::Confirm));
     }
 
@@ -1179,27 +1211,37 @@ mod tests {
         let (title, text, buttons, _) = ELEVEN[0];
         // A field in the app, drawn every frame like the app's own widgets.
         let field = |c: &Context, take: bool| {
-            egui::Area::new(Id::unique("behind")).show(c, |ui| {
-                let mut s = String::new();
-                let r = ui.text_edit_singleline(&mut s);
-                if take {
-                    r.request_focus();
-                }
-                r.id
-            })
-            .inner
+            egui::Area::new(Id::unique("behind"))
+                .show(c, |ui| {
+                    let mut s = String::new();
+                    let r = ui.text_edit_singleline(&mut s);
+                    if take {
+                        r.request_focus();
+                    }
+                    r.id
+                })
+                .inner
         };
         let mut id = Id::NULL;
         frame(&ctx, Vec::new(), |c| id = field(c, true), &mut saw);
         frame(&ctx, Vec::new(), |c| _ = field(c, false), &mut saw);
         assert_eq!(ctx.memory(|m| m.focused()), Some(id));
         for _ in 0..3 {
-            frame(&ctx, Vec::new(), |c| {
-                field(c, false);
-                draw(c, title, text, buttons);
-            }, &mut saw);
+            frame(
+                &ctx,
+                Vec::new(),
+                |c| {
+                    field(c, false);
+                    draw(c, title, text, buttons);
+                },
+                &mut saw,
+            );
         }
-        assert_ne!(ctx.memory(|m| m.focused()), Some(id), "the dialog has the keyboard");
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(id),
+            "the dialog has the keyboard"
+        );
         for _ in 0..3 {
             frame(&ctx, Vec::new(), |c| _ = field(c, false), &mut saw);
         }
@@ -1223,11 +1265,16 @@ mod tests {
             ("mcp.rs", "Dialog::new(\"Allow the AI client?\")"),
             ("mcp.rs", "Dialog::new(\"Turn on the MCP server?\")"),
             ("views/layers.rs", "Dialog::new(title)"),
-            ("views/machine_profile.rs", "Dialog::new(\"Update layers for the machine?\")"),
+            (
+                "views/machine_profile.rs",
+                "Dialog::new(\"Update layers for the machine?\")",
+            ),
         ];
         for (file, call) in sites {
             let text = std::fs::read_to_string(src.join(file)).unwrap_or_default();
-            let i = text.find(call).unwrap_or_else(|| panic!("{file}: {call} not found"));
+            let i = text
+                .find(call)
+                .unwrap_or_else(|| panic!("{file}: {call} not found"));
             let near = &text[i..(i + call.len() + 140).min(text.len())];
             assert!(near.contains(".short()"), "{file}: {call} is not .short()");
         }

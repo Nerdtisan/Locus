@@ -3012,22 +3012,37 @@ mod clicks {
         let mut rig = Rig::new();
         rig.ctx.set_embed_viewports(false);
         rig.app.undock(
-            Tab::Browser,
+            crate::layout::Tab::Browser,
             egui::pos2(160.0, 140.0),
             egui::vec2(360.0, 480.0),
         );
-        rig.app.state.apply_reporting(&locus_doc::Command::AddLayer {
-            name: "Second".to_owned(),
-            colour: [1, 2, 3],
-            operation: locus_doc::OperationKind::Draw.default_operation(),
-        });
-        let l2 = *rig.app.state.document().layers().keys().next_back().unwrap();
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::AddLayer {
+                name: "Second".to_owned(),
+                colour: [1, 2, 3],
+                operation: locus_doc::OperationKind::Draw.default_operation(),
+            });
+        let l2 = *rig
+            .app
+            .state
+            .document()
+            .layers()
+            .keys()
+            .next_back()
+            .unwrap();
         let plan = rig.app.state.document().layer_deletion(l2).unwrap();
+        // The Layers view syncs itself to the document on its first frames.
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
         rig.app.panes.browser.layers.dialog_for_test(l2, plan);
         let (nodes, _) = tree_after(&mut rig, 6);
         assert!(
-            nodes.iter().any(|n| n.role() == egui::accesskit::Role::Dialog
-                && n.label() == Some("Delete layer")),
+            nodes
+                .iter()
+                .any(|n| n.role() == egui::accesskit::Role::Dialog
+                    && n.label() == Some("Delete layer")),
             "the dialog is not in the main window's tree"
         );
         assert!(crate::dialog::modal_open(&rig.ctx));

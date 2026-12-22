@@ -1535,17 +1535,15 @@ impl FileIo {
                 });
         }
         if let Some(msg) = self.error.clone() {
-            crate::dialog::Dialog::new("Error")
-                .short()
-                .show(ctx, |ui| {
-                    // Said at once by a screen reader, and again with the
-                    // OK button the dialog opens on (#642).
-                    crate::dialog::message(ui, msg);
-                    let kind = crate::dialog::Confirm::Primary;
-                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
-                        self.error = None;
-                    }
-                });
+            crate::dialog::Dialog::new("Error").short().show(ctx, |ui| {
+                // Said at once by a screen reader, and again with the
+                // OK button the dialog opens on (#642).
+                crate::dialog::message(ui, msg);
+                let kind = crate::dialog::Confirm::Primary;
+                if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
+                    self.error = None;
+                }
+            });
         }
     }
 }
