@@ -723,6 +723,14 @@ impl AppState {
         }
     }
 
+    /// How many regions there are, as the last picture has them: for the
+    /// Browser's heading and the canvas description, which must not make a
+    /// stroke's regions be worked out in the frame it is released in (#795).
+    /// They follow when the regions are worked out ([`Self::finish_regions`]).
+    pub(crate) fn region_count(&self) -> usize {
+        self.doc.sketcher.regions_maybe_stale().regions().len()
+    }
+
     /// The knockouts, as for [`Self::regions`].
     fn knocked_out_regions(&self) -> &[Option<locus_region::Area>] {
         if self.doc.paint_accepts_stale_regions.get() {
@@ -1645,7 +1653,10 @@ impl AppState {
     /// The Regions panel: boolean buttons, the combine in progress, and the
     /// recipe list with edit and delete.
     pub fn regions_ui(&mut self, ui: &mut Ui) {
-        let n = self.regions().len();
+        // Regions a stroke left to be worked out show as they were: the
+        // count of the last picture, and no booleans (a document with one
+        // never waits), until the pause is over (#795).
+        let n = self.region_count();
         let selected = self.selection.regions.selected.len();
         ui.label(format!("{n} regions · {selected} selected"));
         ui.horizontal_wrapped(|ui| {
@@ -1661,6 +1672,12 @@ impl AppState {
             "Whole shapes: a click takes the whole outline you drew, overlaps included. \
              Single areas: a click takes only the area between the lines around it.",
         );
+        if self.doc.sketcher.regions_pending() {
+            ui.separator();
+            ui.strong("Booleans");
+            ui.weak("None yet. Select regions, then Union, Subtract or Intersect.");
+            return;
+        }
         if let Some(c) = &self.selection.regions.combine {
             let shapes = self.shapes();
             let (op, picked) = (c.op, shapes.count(&c.tools));

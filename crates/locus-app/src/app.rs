@@ -2781,6 +2781,122 @@ mod clicks {
     }
 
     /// A line and a circle, drawn the way the tools do.
+    /// #795: a painted stroke's regions wait for the pause in the whole
+    /// app's frames, not only in the parts the unit tests drive: the Browser
+    /// heading, the canvas description and the rest must show the old count
+    /// until they are worked out, once.
+    fn a_painted_stroke_defers_regions_through_whole_frames(
+        profiles: bool,
+        regions_open: bool,
+        objects_open: bool,
+    ) {
+        let mut rig = Rig::new();
+        rig.app.settings.display.profiles = profiles;
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        if regions_open {
+            let r = rig.find(egui::Role::Label, "Regions");
+            assert!(!r.is_empty(), "no Regions section");
+            rig.click(pos2(r[0].min.x - 10.0, r[0].center().y));
+        }
+        if objects_open {
+            rig.open_objects();
+        }
+        let canvas = pos2(700.0, 400.0);
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(canvas)]);
+        }
+        let ds = |rig: &Rig| rig.app.state.doc.sketcher.region_detections();
+        assert!(!rig.app.state.doc.sketcher.regions_pending());
+        let mut stroke = crate::views::canvas::paint::PaintStroke::default();
+        stroke.mm_per_px = 0.1;
+        stroke.samples = (0..60)
+            .map(|i| locus_stroke::Sample {
+                pos: Vec2::new(i as f64 * 0.5, 4.0 * (i as f64 / 8.0).sin()),
+                time: i as f64 * 0.01,
+                pressure: None,
+            })
+            .collect();
+        rig.app.state.set_tool(Tool::Paint);
+        rig.app.state.paint_commit(&stroke, 0.01);
+        let before = ds(&rig);
+        assert!(rig.app.state.doc.sketcher.regions_pending());
+        // Frames inside the pause (a quarter of a second is 15 frames).
+        for i in 0..8 {
+            rig.frame(Vec::new());
+            assert!(
+                rig.app.state.doc.sketcher.regions_pending(),
+                "frame {i}: the regions were worked out inside the pause"
+            );
+            assert_eq!(ds(&rig), before, "frame {i}: detection ran inside the pause");
+        }
+        // After it: once.
+        for _ in 0..40 {
+            rig.frame(Vec::new());
+        }
+        assert!(!rig.app.state.doc.sketcher.regions_pending());
+        assert_eq!(ds(&rig), before + 1, "worked out exactly once after");
+    }
+
+    #[test]
+    fn deferred_regions_hold_in_default_frames() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, false, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_profiles_and_the_lists_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(true, true, true);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_profiles_on() {
+        a_painted_stroke_defers_regions_through_whole_frames(true, false, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_the_regions_list_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, true, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_stroke_width_machine_and_hover_on() {
+        let mut rig = Rig::new();
+        rig.app.state.view.stroke_on = true;
+        rig.app.state.view.machine_on = true;
+        rig.app.state.refresh_machine();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let mut stroke = crate::views::canvas::paint::PaintStroke::default();
+        stroke.mm_per_px = 0.1;
+        stroke.samples = (0..60)
+            .map(|i| locus_stroke::Sample {
+                pos: Vec2::new(i as f64 * 0.5, 4.0 * (i as f64 / 8.0).sin()),
+                time: i as f64 * 0.01,
+                pressure: None,
+            })
+            .collect();
+        rig.app.state.set_tool(Tool::Paint);
+        rig.app.state.paint_commit(&stroke, 0.01);
+        let before = rig.app.state.doc.sketcher.region_detections();
+        // Back to Select with the pointer moving over the drawing.
+        rig.app.state.set_tool(Tool::Select);
+        for i in 0..8 {
+            rig.frame(vec![Event::PointerMoved(pos2(600.0 + 5.0 * i as f32, 400.0))]);
+            assert_eq!(
+                rig.app.state.doc.sketcher.region_detections(),
+                before,
+                "frame {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_the_objects_list_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, false, true);
+    }
+
     fn rig_with_a_line_and_a_circle() -> Rig {
         let mut rig = Rig::with_a_selected_line();
         rig.app.state.set_tool(Tool::Circle);

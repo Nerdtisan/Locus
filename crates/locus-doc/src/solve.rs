@@ -117,6 +117,9 @@ pub struct Sketcher {
     /// What [`Self::derived`] was before a deferred edit: a picture that
     /// is nearly right, for painting only ([`Self::regions_maybe_stale`]).
     old: Option<Derived>,
+    /// How many times the regions were worked out: a test of what is
+    /// deferred counts it ([`Self::region_detections`]).
+    detections: std::sync::atomic::AtomicU64,
     /// Where the outlines that booleans follow are (#708).
     places: crate::follow::Places,
     /// The followed outlines as of the last refresh.
@@ -181,6 +184,7 @@ impl Sketcher {
             drag: None,
             derived: std::sync::OnceLock::new(),
             old: None,
+            detections: std::sync::atomic::AtomicU64::new(0),
             places: crate::follow::Places::new(),
             outlines: crate::follow::Outlines::default(),
             pieces: std::sync::Mutex::new(crate::regions::RegionCache::default()),
@@ -703,6 +707,8 @@ impl Sketcher {
     /// Work out the regions and what hangs on them from the document as it
     /// is now.
     fn compute(&self) -> Derived {
+        self.detections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let doc = self.editor.document();
         let regions = {
             let mut pieces = self
@@ -741,6 +747,13 @@ impl Sketcher {
     /// never wrong (#795).
     fn fresh(&self) -> &Derived {
         self.derived.get_or_init(|| self.compute())
+    }
+
+    /// How many times the regions have been worked out since this was
+    /// made, for tests of what waits (#795).
+    #[must_use]
+    pub fn region_detections(&self) -> u64 {
+        self.detections.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Are the regions waiting to be worked out ([`Self::apply_deferred`])?
