@@ -325,8 +325,7 @@ const RESULT_PENDING: &str = "locus.result_style.pending";
 impl AppState {
     /// The Style section: the selection's style, or the current style.
     pub(crate) fn style_ui(&mut self, ui: &mut Ui, edit_all: &mut bool, lib: &mut Library) {
-        let doc = self.doc.sketcher.document();
-        let ids = styled(doc, &self.selected());
+        let ids = styled(self.doc.sketcher.document(), &self.selected());
         let nothing = self.selection.items.is_empty();
         let picking = self.tools.eyedropper;
         let mut toggle = false;
@@ -343,6 +342,13 @@ impl AppState {
         if toggle {
             self.tools.eyedropper = !picking;
         }
+        // The Paint brush's options for the next stroke (m6-design §5): tool
+        // state, not the selection's style, so no command and no undo step.
+        if self.tool() == crate::tools::Tool::Paint {
+            ui.horizontal_wrapped(|ui| self.paint_options_ui(ui));
+            ui.separator();
+        }
+        let doc = self.doc.sketcher.document();
         if nothing {
             // Shown as drawing uses it, without a brush the document no
             // longer has (#678). Written back only on an edit, so an undone
