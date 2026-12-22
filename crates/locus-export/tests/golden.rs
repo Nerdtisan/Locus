@@ -71,3 +71,22 @@ goldens! {
     // Copies of a circle along a line, offset to one side (#629).
     path_pattern_matches_golden: "path-pattern",
 }
+
+/// #837: the export window writes what `prepare_with` makes, checks included.
+/// The checks only report, so the bytes must still be the committed goldens.
+#[test]
+fn a_prepared_drawing_writes_the_goldens() {
+    for name in ["plate", "arcs", "mixed", "beziers", "path-pattern"] {
+        let src = std::fs::read_to_string(fixture(&format!("{name}.locus"))).unwrap();
+        let doc = locus_doc::file::load(&src).unwrap();
+        let p = locus_export::prepare_with(&doc, false, None, locus_export::GradientsAs::Gradient);
+        for (ext, got) in [
+            ("svg", locus_export::to_svg_model(&p.model)),
+            ("dxf", locus_export::to_dxf_model(&p.model)),
+            ("pdf", locus_export::to_pdf_model(&p.model)),
+        ] {
+            let want = std::fs::read(fixture(&format!("{name}.{ext}"))).unwrap();
+            assert_eq!(text(&got), text(&want), "{name}.{ext} after prepare_with");
+        }
+    }
+}

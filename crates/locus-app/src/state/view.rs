@@ -38,6 +38,8 @@ pub struct ViewState {
     /// File ▸ New. Fit (F6) and opening a file fit the content instead.
     pub(crate) fit_origin: bool,
     pub(crate) fit_size: egui::Vec2,
+    /// A box the next frame brings into view if it isn't all on show (#838).
+    pub(crate) reveal: Option<locus_geom::Aabb>,
     /// Items drawn last frame (status bar).
     pub(crate) drawn: usize,
     /// Pick radius in points for this frame: coarse only for finger input.
@@ -139,6 +141,7 @@ impl Default for ViewState {
             auto_fit: true,
             fit_origin: true,
             fit_size: egui::Vec2::ZERO,
+            reveal: None,
             drawn: 0,
             tol_pt: super::HIT_TOL_PT,
             close_pt: None,

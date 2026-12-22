@@ -101,6 +101,14 @@ impl View {
         );
     }
 
+    /// [`Self::fit`], only if part of the box is off the canvas.
+    pub fn reveal(&mut self, min: Vec2, max: Vec2, rect: egui::Rect) {
+        let (a, b) = (self.to_screen(min, rect), self.to_screen(max, rect));
+        if !rect.contains_rect(egui::Rect::from_two_pos(a, b)) {
+            self.fit(min, max, rect);
+        }
+    }
+
     /// Fit a world bounding box into the canvas with a small margin.
     pub fn fit(&mut self, min: Vec2, max: Vec2, rect: egui::Rect) {
         let size = max - min;

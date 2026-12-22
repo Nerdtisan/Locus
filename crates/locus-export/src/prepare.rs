@@ -114,6 +114,9 @@ pub fn prepare_with(
         model.translate(offset);
         model.frame = Some(bed.rect());
     }
+    // Once for the check and the bed preview, after everything that moves
+    // or reshapes a curve.
+    model.make_pieces();
     // Validate before ordering: the order stage only permutes and re-starts paths.
     let mut report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
     // Never silent (#620): a gradient too dense to hatch says so.
