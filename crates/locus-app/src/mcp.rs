@@ -428,19 +428,19 @@ impl Mcp {
         };
         let mut answer = None;
         crate::dialog::Dialog::new("Allow the AI client?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+            .short()
             .show(ctx, |ui| {
                 let what = match req.scope {
                     Scope::Export => "export the document and receive the file",
                     _ => "change the document",
                 };
-                ui.label(format!("Your AI client wants to {what}:"));
-                ui.strong(&req.summary);
-                if req.scope == Scope::Write {
-                    ui.weak("It will be one step you can undo.");
-                }
+                crate::dialog::body(ui, |ui| {
+                    ui.label(format!("Your AI client wants to {what}:"));
+                    ui.strong(&req.summary);
+                    if req.scope == Scope::Write {
+                        ui.weak("It will be one step you can undo.");
+                    }
+                });
                 // Allowing takes a click: Enter and Esc deny.
                 let kind = crate::dialog::Confirm::Destructive;
                 answer = crate::dialog::footer(ui, "Allow", "Deny", kind, Ok(()))
@@ -457,11 +457,9 @@ impl Mcp {
         }
         let (mut yes, mut no) = (false, false);
         crate::dialog::Dialog::new("Turn on the MCP server?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .short()
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
+                crate::dialog::body(ui, |ui| {
                 ui.label(
                     "This lets an AI client on this computer (Claude Desktop, Claude Code, a local LLM app…) \
                      read your open document and, if you allow it, change or export it.",
@@ -499,6 +497,7 @@ impl Mcp {
                 }
                 ui.add_space(4.0);
                 ui.weak("You can turn it off at any time. It starts with read access only.");
+                });
                 // Turning it on takes a click: Enter and Esc cancel.
                 let kind = crate::dialog::Confirm::Destructive;
                 let answer = crate::dialog::footer(ui, "Turn on", "Cancel", kind, Ok(()));

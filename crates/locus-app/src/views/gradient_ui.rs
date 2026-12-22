@@ -496,7 +496,8 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
     let mut remove = None;
     for (i, s) in next.stops.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            crate::theme::swatch(ui, &mut s.colour);
+            let sw = crate::theme::swatch(ui, &mut s.colour);
+            crate::theme::named(sw, &format!("Stop {} colour", i + 1));
             let mut pos = s.pos * 100.0;
             if ui
                 .add(

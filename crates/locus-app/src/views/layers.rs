@@ -139,10 +139,10 @@ impl LayersView {
                 .collect();
             want.commands.extend(drop_layer(ui, &order, &rects));
         }
-        self.apply_wants(app, want, ui, settings);
+        self.apply_wants(app, want, settings);
     }
 
-    fn apply_wants(&mut self, app: &mut AppState, want: Wants, ui: &Ui, settings: &Settings) {
+    fn apply_wants(&mut self, app: &mut AppState, want: Wants, settings: &Settings) {
         if let Some(id) = want.activate {
             app.doc.active_layer = id;
             // The layer is now what the Inspector shows (design §2.1).
@@ -185,7 +185,6 @@ impl LayersView {
                 Err(e) => app.doc.notice = Some(e.to_string()),
             }
         }
-        self.layer_dialog(app, ui.ctx(), settings);
     }
 
     /// Runs the confirmed command and decides whether the dialog stays. A
@@ -211,7 +210,12 @@ impl LayersView {
     }
 
     /// The lock / delete confirmation (SPEC §4 rules 3 and 4).
-    fn layer_dialog(&mut self, app: &mut AppState, ctx: &egui::Context, settings: &Settings) {
+    pub(crate) fn layer_dialog(
+        &mut self,
+        app: &mut AppState,
+        ctx: &egui::Context,
+        settings: &Settings,
+    ) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -223,13 +227,10 @@ impl LayersView {
             Dialog::Delete { layer, .. } => ("Delete layer", *layer),
         };
         let name = doc.layer(layer).map_or("?", |l| l.name.as_str()).to_owned();
-        crate::dialog::Dialog::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                match &dialog {
-                    Dialog::Lock { report, .. } => {
+        crate::dialog::Dialog::new(title).short().show(ctx, |ui| {
+            match &dialog {
+                Dialog::Lock { report, .. } => {
+                    crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Locking “{name}” fixes its geometry in place for the solver."
                         ));
@@ -248,26 +249,28 @@ impl LayersView {
                                 list_constraints(ui, doc, &g.constraints, settings);
                             }
                         }
-                        // Both change the sketch: Enter and Esc cancel (#517).
-                        let ok = if report.conflicts.is_empty() {
-                            Ok(())
-                        } else {
-                            Err("These constraints would conflict")
-                        };
-                        let kind = crate::dialog::Confirm::Destructive;
-                        match crate::dialog::footer(ui, "Lock anyway", "Cancel", kind, ok) {
-                            Some(crate::dialog::Answer::Confirm) => {
-                                run = Some(Command::SetLayerLocked {
-                                    id: layer,
-                                    locked: true,
-                                });
-                                keep = false;
-                            }
-                            Some(crate::dialog::Answer::Cancel) => keep = false,
-                            None => {}
+                    });
+                    // Both change the sketch: Enter and Esc cancel (#517).
+                    let ok = if report.conflicts.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("These constraints would conflict")
+                    };
+                    let kind = crate::dialog::Confirm::Destructive;
+                    match crate::dialog::footer(ui, "Lock anyway", "Cancel", kind, ok) {
+                        Some(crate::dialog::Answer::Confirm) => {
+                            run = Some(Command::SetLayerLocked {
+                                id: layer,
+                                locked: true,
+                            });
+                            keep = false;
                         }
+                        Some(crate::dialog::Answer::Cancel) => keep = false,
+                        None => {}
                     }
-                    Dialog::Delete { plan, error, .. } => {
+                }
+                Dialog::Delete { plan, error, .. } => {
+                    crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Delete “{name}” and its {} entit{}?",
                             plan.entities.len(),
@@ -332,23 +335,24 @@ impl LayersView {
                         ui.weak(
                             "Undo restores the layer, its geometry and every dropped constraint.",
                         );
-                        let ok = if plan.blocked_by.is_empty() {
-                            Ok(())
-                        } else {
-                            Err("Something still holds this layer")
-                        };
-                        let kind = crate::dialog::Confirm::Destructive;
-                        match crate::dialog::footer(ui, "Delete", "Cancel", kind, ok) {
-                            Some(crate::dialog::Answer::Confirm) => {
-                                run = Some(Command::DeleteLayer { id: layer });
-                                keep = false;
-                            }
-                            Some(crate::dialog::Answer::Cancel) => keep = false,
-                            None => {}
+                    });
+                    let ok = if plan.blocked_by.is_empty() {
+                        Ok(())
+                    } else {
+                        Err("Something still holds this layer")
+                    };
+                    let kind = crate::dialog::Confirm::Destructive;
+                    match crate::dialog::footer(ui, "Delete", "Cancel", kind, ok) {
+                        Some(crate::dialog::Answer::Confirm) => {
+                            run = Some(Command::DeleteLayer { id: layer });
+                            keep = false;
                         }
+                        Some(crate::dialog::Answer::Cancel) => keep = false,
+                        None => {}
                     }
                 }
-            });
+            }
+        });
         self.settle_dialog(app, dialog, run, keep);
     }
 }
@@ -490,7 +494,14 @@ struct Row<'a> {
 }
 
 /// A small icon button for a layer row; dim when off or disabled.
-fn icon_toggle(ui: &mut Ui, icon: &str, on: bool, enabled: bool, tip: &str) -> egui::Response {
+fn icon_toggle(
+    ui: &mut Ui,
+    icon: &str,
+    on: bool,
+    enabled: bool,
+    tip: &str,
+    name: &str,
+) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -507,7 +518,18 @@ fn icon_toggle(ui: &mut Ui, icon: &str, on: bool, enabled: bool, tip: &str) -> e
         ui.visuals().weak_text_color()
     };
     icons::paint(ui.painter(), rect.shrink(2.0), icon, "", color);
-    r.on_hover_text(tip)
+    let r = r.on_hover_text(tip);
+    // An icon has no text: name it, and say whether it is on (#642).
+    r.ctx.accesskit_node_builder(r.id, |n| {
+        n.set_role(egui::accesskit::Role::Button);
+        n.set_label(name);
+        n.set_toggled(if on {
+            egui::accesskit::Toggled::True
+        } else {
+            egui::accesskit::Toggled::False
+        });
+    });
+    r
 }
 
 /// The row's note of how a layer looks and what acts on it (#459): its blend
@@ -599,7 +621,16 @@ fn layer_row(
             } else {
                 ("ui.unlock", "Click to lock this layer's geometry")
             };
-            if icon_toggle(ui, icon, l.locked, true, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                l.locked,
+                true,
+                tip,
+                &format!("{}: locked", l.name),
+            )
+            .clicked()
+            {
                 if l.locked {
                     want.commands
                         .push(Command::SetLayerLocked { id, locked: false });
@@ -615,7 +646,16 @@ fn layer_row(
             } else {
                 ("ui.eye_off", "Hidden: click to show")
             };
-            if icon_toggle(ui, icon, l.visible, true, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                l.visible,
+                true,
+                tip,
+                &format!("{}: visible", l.name),
+            )
+            .clicked()
+            {
                 want.commands.push(props(LayerProps {
                     visible: Some(!l.visible),
                     ..LayerProps::default()
@@ -632,7 +672,16 @@ fn layer_row(
                 ),
                 (false, false) => ("ui.export_off", "Not exported: click to include"),
             };
-            if icon_toggle(ui, icon, exported, !reference, tip).clicked() {
+            if icon_toggle(
+                ui,
+                icon,
+                exported,
+                !reference,
+                tip,
+                &format!("{}: exported", l.name),
+            )
+            .clicked()
+            {
                 want.commands.push(props(LayerProps {
                     export_enabled: Some(!l.export_enabled),
                     ..LayerProps::default()
@@ -744,6 +793,7 @@ fn operation_chip(
         ),
     };
     let r = op_chip::chip(ui, kind, foreign.is_some()).on_hover_text(tip);
+    let r = crate::theme::named(r, &format!("{}: operation {}", l.name, kind.name()));
     egui::Popup::menu(&r)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -1177,9 +1227,9 @@ mod tests {
         });
         let ctx = egui::Context::default();
         let _ = ctx
-            .run_ui(egui::RawInput::default(), |ui| {
+            .run_ui(egui::RawInput::default(), |_ui| {
                 if let Some(w) = want.take() {
-                    lv.apply_wants(&mut app, w, ui, &Settings::default());
+                    lv.apply_wants(&mut app, w, &Settings::default());
                 }
             })
             .cleared();
