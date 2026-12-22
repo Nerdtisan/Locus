@@ -464,7 +464,7 @@ pub(crate) fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::ScrollArea::vertical()
         .max_height(most)
         .auto_shrink([false, true])
-        .show(ui, add)
+        .show(ui, |ui| crate::theme::follow_focus_in(ui, add))
         .inner
 }
 

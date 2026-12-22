@@ -239,6 +239,79 @@ pub fn install(ctx: &egui::Context) {
             spacing(&mut s.spacing);
         });
     }
+    // Last in every pass of every window, so it lies on top (#847).
+    ctx.on_end_pass(
+        "focus-ring",
+        std::sync::Arc::new(|ui: &mut Ui| focus_ring(ui.ctx())),
+    );
+}
+
+/// Width of the keyboard focus ring, in every theme (#847).
+pub(crate) const FOCUS_RING: f32 = 2.0;
+
+fn no_ring_key() -> egui::Id {
+    egui::Id::unique("locus-no-focus-ring")
+}
+
+/// This widget shows its focus some other way: the drawing area, whose pane
+/// has an outline, and which takes the focus at every click.
+pub(crate) fn no_focus_ring(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(no_ring_key(), id));
+}
+
+/// One ring round whatever has the keyboard focus (#847). Many of egui's
+/// widgets and of ours paint nothing, or only a faint tint, when focused.
+fn focus_ring(ctx: &egui::Context) {
+    let Some(id) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    if ctx.data(|d| d.get_temp::<egui::Id>(no_ring_key())) == Some(id) {
+        return;
+    }
+    let Some(r) = ctx.read_response(id) else {
+        return;
+    };
+    // A pane's own stop is a dot: the pane draws its outline. Nothing is
+    // drawn for a widget that is scrolled out of sight.
+    if r.rect.width() <= 2.0 || !r.interact_rect.is_positive() {
+        return;
+    }
+    let colour = ctx.global_style().visuals.selection.stroke.color;
+    ctx.layer_painter(r.layer_id)
+        .with_clip_rect(r.interact_rect.expand(FOCUS_RING + 1.0))
+        .rect_stroke(
+            r.rect,
+            FIELD_RADIUS,
+            Stroke::new(FOCUS_RING, colour),
+            StrokeKind::Outside,
+        );
+}
+
+/// The contents of a scroll area, which scrolls to the widget that the
+/// keyboard has just moved to (#847).
+pub(crate) fn follow_focus_in<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let drawn = |ui: &Ui, id: egui::Id| ui.ctx().viewport(|v| v.this_pass.widgets.contains(id));
+    let focused = ui.memory(|m| m.focused());
+    let before = focused.is_some_and(|id| drawn(ui, id));
+    let out = add(ui);
+    let key = ui.scope_id().with("follow-focus");
+    let seen = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
+    if seen == focused {
+        return out;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    // Not a click: what was clicked is already where the pointer is.
+    if before || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        return out;
+    }
+    if let Some(id) = focused.filter(|id| drawn(ui, *id))
+        && let Some(r) = ui.ctx().read_response(id)
+        && r.rect.width() > 2.0
+    {
+        ui.scroll_to_rect(r.rect.expand(FOCUS_RING + 2.0), None);
+        ui.ctx().request_repaint();
+    }
+    out
 }
 
 /// Switch between the normal and the high-contrast token sets (#642 stage 4):

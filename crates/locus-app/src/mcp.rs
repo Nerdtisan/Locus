@@ -648,12 +648,12 @@ impl Mcp {
                     if !log.is_empty() {
                         ui.separator();
                         ui.strong("Recent AI calls");
-                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
                             for a in log.iter().rev() {
                                 let mark = if a.ok { "✓" } else { "✗" };
                                 ui.label(format!("{mark} {}", a.summary));
                             }
-                        });
+                        }));
                     }
                 }
             });

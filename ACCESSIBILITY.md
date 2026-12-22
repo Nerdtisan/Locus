@@ -11,6 +11,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The same support is built into the macOS app. It has not been tried with VoiceOver.
 - The right-click menu opens from the keyboard (Shift+F10 or the Menu key).
 - The font list in the Text dialog works from the keyboard, including resizing it.
+- Whatever has the keyboard focus has a **2 px ring** in the focus colour, the same in every
+  pane, the toolbar, the view bar and the windows. The pane it is in keeps a thin outline, and
+  Tab **scrolls** to a control that is out of sight. The drawing area shows the pane outline
+  instead of a ring. With nothing focused, the pane keys start from the drawing.
 - Ctrl+F6 and Ctrl+Shift+F6 move the keyboard focus to the next and previous pane. Each pane
   is named, and Tab goes on into it.
   While a pane has the focus, plain letter keys (such as tool shortcuts) go to the pane;

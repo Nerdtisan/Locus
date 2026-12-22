@@ -114,29 +114,37 @@ impl ShortcutsView {
         let ctx = ui.ctx().clone();
         let rows = rows(reg, |k| crate::actions::key_text(&ctx, k));
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("shortcut-map")
-                .striped(true)
-                .num_columns(3)
-                .show(ui, |ui| {
-                    for r in rows.iter().filter(|r| matches(r, &self.filter)) {
-                        match &r.symbol {
-                            Some(id) => {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(16.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                let c = ui.visuals().text_color();
-                                crate::views::icons::paint(ui.painter(), rect, id, &r.action, c);
+            crate::theme::follow_focus_in(ui, |ui| {
+                egui::Grid::new("shortcut-map")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for r in rows.iter().filter(|r| matches(r, &self.filter)) {
+                            match &r.symbol {
+                                Some(id) => {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let c = ui.visuals().text_color();
+                                    crate::views::icons::paint(
+                                        ui.painter(),
+                                        rect,
+                                        id,
+                                        &r.action,
+                                        c,
+                                    );
+                                }
+                                None => {
+                                    ui.monospace(&r.key);
+                                }
                             }
-                            None => {
-                                ui.monospace(&r.key);
-                            }
+                            ui.label(&r.action);
+                            ui.weak(r.note);
+                            ui.end_row();
                         }
-                        ui.label(&r.action);
-                        ui.weak(r.note);
-                        ui.end_row();
-                    }
-                });
+                    });
+            })
         });
     }
 }

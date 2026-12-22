@@ -1225,7 +1225,7 @@ impl FileIo {
                         (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
                             .clamp(40.0, 180.0),
                     )
-                    .show(ui, |ui| {
+                    .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
                         for issue in &panel.prepared.report.issues {
                             let colour = match issue.severity {
                                 Severity::Error => ui.visuals().error_fg_color,
@@ -1258,7 +1258,7 @@ impl FileIo {
                                 select = Some(f.entities.clone());
                             }
                         }
-                    });
+                    }));
                 if blocked(&panel.prepared, &panel.extra) {
                     let mut anyway = panel.accepted.is_some();
                     let text = format!(
@@ -1370,7 +1370,7 @@ impl FileIo {
                             egui::ScrollArea::vertical()
                                 .id_salt("export-placement")
                                 .auto_shrink([false, true])
-                                .show(ui, |ui| {
+                                .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
                                     let paths =
                                         crate::views::canvas::machine_paths(&panel.prepared.model);
                                     let offset = locus_export::prepare::placement(
@@ -1397,7 +1397,7 @@ impl FileIo {
                                         );
                                         panel.profile_changed = true;
                                     }
-                                });
+                                }));
                         });
                 }
             });

@@ -77,7 +77,11 @@ impl Preferences {
                 esc = crate::dialog::keys(ui, kind, false).is_some();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| ask = contents(ui, settings, library));
+                    .show(ui, |ui| {
+                        crate::theme::follow_focus_in(ui, |ui| {
+                            ask = contents(ui, settings, library)
+                        })
+                    });
             });
         self.open = open && !esc;
         ask

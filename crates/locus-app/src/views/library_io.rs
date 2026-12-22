@@ -333,21 +333,23 @@ fn import_ui(ui: &mut Ui, i: &mut Import, ours: &Library) -> Option<Step> {
         .max_height((ui.available_height() - bottom).max(80.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            for kind in KINDS {
-                let rows: Vec<usize> = (0..i.plan.items.len())
-                    .filter(|n| i.plan.items[*n].kind == kind)
-                    .collect();
-                if rows.is_empty() {
-                    continue;
+            crate::theme::follow_focus_in(ui, |ui| {
+                for kind in KINDS {
+                    let rows: Vec<usize> = (0..i.plan.items.len())
+                        .filter(|n| i.plan.items[*n].kind == kind)
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    ui.label(RichText::new(kind.label()).strong());
+                    for n in rows {
+                        let item = i.plan.items[n].clone();
+                        ui.push_id(("import", n), |ui| {
+                            item_row(ui, &item, &i.theirs, ours, &mut i.choices[n]);
+                        });
+                    }
                 }
-                ui.label(RichText::new(kind.label()).strong());
-                for n in rows {
-                    let item = i.plan.items[n].clone();
-                    ui.push_id(("import", n), |ui| {
-                        item_row(ui, &item, &i.theirs, ours, &mut i.choices[n]);
-                    });
-                }
-            }
+            })
         });
     ui.separator();
     let (added, replaced) =

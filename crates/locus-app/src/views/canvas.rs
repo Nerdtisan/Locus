@@ -238,6 +238,7 @@ impl AppState {
             .accesskit_node_builder(resp.id, |n| n.set_description(summary));
         // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
         // keyboard focus (#642), so its keys work.
+        crate::theme::no_focus_ring(ui.ctx(), resp.id);
         if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }

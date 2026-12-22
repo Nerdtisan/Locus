@@ -677,51 +677,55 @@ impl Plugins {
                 egui::ScrollArea::vertical()
                     .max_height(420.0)
                     .show(ui, |ui| {
-                        for i in &self.installed {
-                            let m = &i.manifest;
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    let mut on = i.enabled;
-                                    if crate::theme::checkbox(ui, &mut on, "Enabled")
-                                        .on_hover_text(
-                                            "A disabled plugin stays installed; \
+                        crate::theme::follow_focus_in(ui, |ui| {
+                            for i in &self.installed {
+                                let m = &i.manifest;
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let mut on = i.enabled;
+                                        if crate::theme::checkbox(ui, &mut on, "Enabled")
+                                            .on_hover_text(
+                                                "A disabled plugin stays installed; \
                                              documents that use it open from their saved \
                                              geometry.",
+                                            )
+                                            .changed()
+                                        {
+                                            toggle = Some((m.id.clone(), on));
+                                        }
+                                        ui.label(RichText::new(&m.name).strong());
+                                        ui.label(&m.version);
+                                        ui.colored_label(
+                                            ui.visuals().warn_fg_color,
+                                            i.trust_label(),
                                         )
-                                        .changed()
-                                    {
-                                        toggle = Some((m.id.clone(), on));
-                                    }
-                                    ui.label(RichText::new(&m.name).strong());
-                                    ui.label(&m.version);
-                                    ui.colored_label(ui.visuals().warn_fg_color, i.trust_label())
                                         .on_hover_text(
                                             "Plugin signing isn't available yet, so every \
                                              plugin is unsigned.",
                                         );
-                                    if !i.enabled {
-                                        ui.weak("(disabled)");
-                                    }
-                                });
-                                egui::Grid::new(("plugin-details", &m.id))
-                                    .num_columns(2)
-                                    .show(ui, |ui| {
-                                        let kinds: Vec<&str> =
-                                            m.kinds.iter().map(|k| k.name()).collect();
-                                        let kinds = kinds.join(", ");
-                                        for (k, v) in [
-                                            ("Id", m.id.as_str()),
-                                            ("Kinds", kinds.as_str()),
-                                            ("Author", m.author.as_str()),
-                                            ("Licence", m.licence.as_str()),
-                                        ] {
-                                            ui.weak(k);
-                                            ui.label(v);
-                                            ui.end_row();
+                                        if !i.enabled {
+                                            ui.weak("(disabled)");
                                         }
-                                        ui.weak("Capabilities");
-                                        if i.capabilities().is_empty() {
-                                            ui.label(
+                                    });
+                                    egui::Grid::new(("plugin-details", &m.id))
+                                        .num_columns(2)
+                                        .show(ui, |ui| {
+                                            let kinds: Vec<&str> =
+                                                m.kinds.iter().map(|k| k.name()).collect();
+                                            let kinds = kinds.join(", ");
+                                            for (k, v) in [
+                                                ("Id", m.id.as_str()),
+                                                ("Kinds", kinds.as_str()),
+                                                ("Author", m.author.as_str()),
+                                                ("Licence", m.licence.as_str()),
+                                            ] {
+                                                ui.weak(k);
+                                                ui.label(v);
+                                                ui.end_row();
+                                            }
+                                            ui.weak("Capabilities");
+                                            if i.capabilities().is_empty() {
+                                                ui.label(
                                                 "None: no files, network, clock or system access",
                                             )
                                             .on_hover_text(
@@ -729,31 +733,32 @@ impl Plugins {
                                                      does every file dialog, read and write \
                                                      itself (SPEC §15.4).",
                                             );
-                                        } else {
-                                            ui.label(i.capabilities().join(", "));
+                                            } else {
+                                                ui.label(i.capabilities().join(", "));
+                                            }
+                                            ui.end_row();
+                                        });
+                                    if !m.description.is_empty() {
+                                        ui.label(&m.description);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.button("README…").clicked() {
+                                            readme = Some(m.id.clone());
                                         }
-                                        ui.end_row();
+                                        if self.confirm.as_deref() == Some(m.id.as_str()) {
+                                            if ui.button("Really uninstall").clicked() {
+                                                uninstall = Some(m.id.clone());
+                                            }
+                                            if ui.button("Keep").clicked() {
+                                                self.confirm = None;
+                                            }
+                                        } else if ui.button("Uninstall…").clicked() {
+                                            self.confirm = Some(m.id.clone());
+                                        }
                                     });
-                                if !m.description.is_empty() {
-                                    ui.label(&m.description);
-                                }
-                                ui.horizontal(|ui| {
-                                    if ui.button("README…").clicked() {
-                                        readme = Some(m.id.clone());
-                                    }
-                                    if self.confirm.as_deref() == Some(m.id.as_str()) {
-                                        if ui.button("Really uninstall").clicked() {
-                                            uninstall = Some(m.id.clone());
-                                        }
-                                        if ui.button("Keep").clicked() {
-                                            self.confirm = None;
-                                        }
-                                    } else if ui.button("Uninstall…").clicked() {
-                                        self.confirm = Some(m.id.clone());
-                                    }
                                 });
-                            });
-                        }
+                            }
+                        })
                     });
                 ui.weak(
                     "Plugins run sandboxed, with a time and memory limit on every call. \
@@ -815,7 +820,9 @@ impl Plugins {
                 esc = crate::dialog::closes(ui);
                 egui::ScrollArea::vertical()
                     .max_height(480.0)
-                    .show(ui, |ui| ui.label(text.as_str()));
+                    .show(ui, |ui| {
+                        crate::theme::follow_focus_in(ui, |ui| ui.label(text.as_str()))
+                    });
             });
         if !open || esc {
             self.readme = None;

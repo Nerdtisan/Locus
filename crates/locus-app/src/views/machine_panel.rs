@@ -736,7 +736,7 @@ impl MachinePanel {
                 &tip,
             );
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {
                     ui.weak("No machine profile set: choose the machine above to see its bed and place the job on it.");
@@ -770,7 +770,7 @@ impl MachinePanel {
             }
             ui.separator();
             legend_ui(ui, app, profile.as_ref());
-        });
+        }));
         manage
     }
 }

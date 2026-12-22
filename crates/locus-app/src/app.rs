@@ -589,7 +589,13 @@ impl App {
                         .position(|(p, _)| p.node_path() == node && p.tab == tab)
                 })
             });
-        let next = match (at, forward) {
+        // With nothing focused the person is at the drawing (#847).
+        let drawing = ctx
+            .memory(|m| m.focused())
+            .is_none()
+            .then(|| panes.iter().position(|(_, t)| *t == Tab::Canvas))
+            .flatten();
+        let next = match (drawing.or(at), forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
             (None, true) => 0,
@@ -1136,71 +1142,7 @@ fn pane_stop_id(tab: Tab) -> egui::Id {
 }
 
 impl Viewer<'_> {
-    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
-    /// here, a screen reader says which pane it is in, and the pane shows
-    /// an outline while it has the keyboard focus. Tab then enters the pane.
-    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
-        let id = pane_stop_id(tab);
-        let area = ui.max_rect();
-        let r = ui.interact(
-            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
-            id,
-            egui::Sense::focusable_noninteractive(),
-        );
-        r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
-        });
-        if self.state.view.focus_pane == Some(tab) {
-            self.state.view.focus_pane = None;
-            if tab == Tab::Canvas {
-                // The drawing area takes the focus itself: only a focused
-                // canvas gets the arrow, nudge and zoom keys.
-                self.state.view.focus_canvas = true;
-            } else {
-                r.request_focus();
-            }
-        }
-        let canvas_has = tab == Tab::Canvas
-            && self
-                .state
-                .view
-                .canvas_id
-                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
-        if r.has_focus() || canvas_has {
-            // On a layer of its own: the canvas paints over its own pane.
-            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
-            ui.ctx()
-                .layer_painter(layer)
-                .with_clip_rect(area)
-                .rect_stroke(
-                    area.shrink(1.0),
-                    0.0,
-                    ui.visuals().selection.stroke,
-                    egui::StrokeKind::Inside,
-                );
-        }
-    }
-}
-
-impl TabViewer for Viewer<'_> {
-    type Tab = Tab;
-
-    /// One stable id per pane, from which egui_dock keeps each tab's state
-    /// (mandatory since egui_dock 0.21).
-    fn id(&mut self, tab: &mut Tab) -> egui::Id {
-        egui::Id::unique(("locus-tab", *tab))
-    }
-
-    /// The mockup's pane headers (#360): small, spaced, muted capitals.
-    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
-        egui::RichText::new(tab.title().to_uppercase())
-            .size(10.5)
-            .strong()
-            .into()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        self.pane_stop(ui, *tab);
+    fn pane_body(&mut self, ui: &mut egui::Ui, tab: Tab) {
         match tab {
             Tab::Canvas => {
                 self.state.canvas_ui(ui, self.settings, self.status);
@@ -1244,6 +1186,81 @@ impl TabViewer for Viewer<'_> {
                 }
             }
         }
+    }
+
+    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
+    /// here, a screen reader says which pane it is in, and the pane shows
+    /// an outline while it has the keyboard focus. Tab then enters the pane.
+    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
+        let id = pane_stop_id(tab);
+        let area = ui.max_rect();
+        let r = ui.interact(
+            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
+            id,
+            egui::Sense::focusable_noninteractive(),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
+        });
+        if self.state.view.focus_pane == Some(tab) {
+            self.state.view.focus_pane = None;
+            if tab == Tab::Canvas {
+                // The drawing area takes the focus itself: only a focused
+                // canvas gets the arrow, nudge and zoom keys.
+                self.state.view.focus_canvas = true;
+            } else {
+                r.request_focus();
+            }
+        }
+        let canvas_has = tab == Tab::Canvas
+            && self
+                .state
+                .view
+                .canvas_id
+                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
+        // The outline stays, thinner, while the focus is on something in
+        // the pane (#847).
+        let inside = ui.memory(|m| m.focused()).is_some_and(|f| {
+            f != id
+                && ui.ctx().read_response(f).is_some_and(|w| {
+                    w.layer_id == ui.layer_id() && ui.clip_rect().contains(w.rect.center())
+                })
+        });
+        let own = r.has_focus() || canvas_has;
+        if own || inside {
+            let mut stroke = ui.visuals().selection.stroke;
+            stroke.width = if own { crate::theme::FOCUS_RING } else { 1.0 };
+            let shown = ui.clip_rect();
+            // On a layer of its own: the canvas paints over its own pane.
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
+            ui.ctx()
+                .layer_painter(layer)
+                .with_clip_rect(shown)
+                .rect_stroke(shown.shrink(1.0), 0.0, stroke, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = Tab;
+
+    /// One stable id per pane, from which egui_dock keeps each tab's state
+    /// (mandatory since egui_dock 0.21).
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(("locus-tab", *tab))
+    }
+
+    /// The mockup's pane headers (#360): small, spaced, muted capitals.
+    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        egui::RichText::new(tab.title().to_uppercase())
+            .size(10.5)
+            .strong()
+            .into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        self.pane_stop(ui, *tab);
+        crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -3043,6 +3060,263 @@ mod clicks {
     fn line_point(rig: &Rig) -> Pos2 {
         let (cam, rect) = (rig.app.state.view.camera, rig.app.state.view.rect);
         cam.to_screen(Vec2::new(50.0, 0.0), rect)
+    }
+
+    /// #847: every Tab stop, in every pane, shows where the keyboard is.
+    mod focus_is_seen {
+        use super::*;
+        use crate::layout::Tab;
+        use egui::Key;
+
+        /// The shapes the last frame drew in the focus colour, with the part
+        /// of the window each was allowed to paint.
+        fn rings(out: &egui::FullOutput, colour: egui::Color32) -> Vec<(Rect, Rect)> {
+            fn walk(
+                s: &egui::Shape,
+                clip: Rect,
+                colour: egui::Color32,
+                to: &mut Vec<(Rect, Rect)>,
+            ) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, colour, to)),
+                    egui::Shape::Rect(r) if r.stroke.color == colour && r.stroke.width >= 2.0 => {
+                        to.push((r.rect, clip));
+                    }
+                    _ => {}
+                }
+            }
+            let mut to = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, c.clip_rect, colour, &mut to);
+            }
+            to
+        }
+
+        fn name(rig: &Rig, id: egui::Id) -> String {
+            rig.ctx.viewport(|v| {
+                let at = v.prev_pass.widgets.get(id).map(|w| w.rect);
+                let what = v
+                    .prev_pass
+                    .widgets
+                    .info(id)
+                    .map(|i| format!("{:?} {:?}", i.role, i.label.clone().unwrap_or_default()));
+                format!("{} at {at:?}", what.unwrap_or_else(|| "unnamed".to_owned()))
+            })
+        }
+
+        /// What is wrong with the stop the keyboard is on, if anything.
+        fn fault(rig: &mut Rig, id: egui::Id) -> Option<String> {
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let rings = rings(&out, colour);
+            if Some(id) == rig.app.state.view.canvas_id {
+                let pane = rig.app.state.view.rect;
+                let outlined = rings.iter().any(|(r, _)| r.expand(4.0).contains_rect(pane));
+                return (!outlined).then(|| "the drawing has no outline".to_owned());
+            }
+            let Some(w) = rig.ctx.read_response(id) else {
+                return Some("no widget".to_owned());
+            };
+            if !w.interact_rect.is_positive() {
+                return Some("out of view".to_owned());
+            }
+            if w.rect.width() <= 2.0 {
+                // A pane's own stop: the outline round the pane.
+                let outlined = rings
+                    .iter()
+                    .any(|(r, _)| r.expand(4.0).contains(w.rect.min) && r.width() > 50.0);
+                return (!outlined).then(|| "the pane has no outline".to_owned());
+            }
+            let ringed = rings.iter().any(|(r, clip)| {
+                (r.min - w.rect.min).length() < 1.0
+                    && (r.max - w.rect.max).length() < 1.0
+                    && clip.intersect(*r).is_positive()
+            });
+            (!ringed).then(|| "nothing drawn".to_owned())
+        }
+
+        /// Tab round the whole window; every stop that shows nothing.
+        fn walk(rig: &mut Rig) -> (usize, Vec<String>) {
+            let mut seen = std::collections::HashSet::new();
+            let mut faults = Vec::new();
+            for _ in 0..800 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                for _ in 0..20 {
+                    rig.frame(Vec::new());
+                }
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if !seen.insert(id) {
+                    break;
+                }
+                if let Some(f) = fault(rig, id) {
+                    faults.push(format!("{}: {f}", name(rig, id)));
+                }
+            }
+            (seen.len(), faults)
+        }
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..10 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn drawn(layers: usize) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            for i in 1..layers {
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: format!("Layer {}", i + 1),
+                    colour: [200, 60, 40],
+                    operation: locus_doc::Operation::Draw,
+                });
+            }
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            settle(&mut rig);
+            rig
+        }
+
+        fn check(rig: &mut Rig, what: &str, at_least: usize) {
+            let (stops, faults) = walk(rig);
+            assert!(stops >= at_least, "{what}: only {stops} stops");
+            assert!(
+                faults.is_empty(),
+                "{what}: {} of {stops} stops show nothing:\n{}",
+                faults.len(),
+                faults.join("\n")
+            );
+        }
+
+        #[test]
+        fn every_stop_of_the_standard_window_in_both_themes() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    settle(&mut rig);
+                    check(&mut rig, &format!("{theme:?} high {high}"), 80);
+                }
+            }
+        }
+
+        #[test]
+        fn every_stop_with_many_layers_is_scrolled_into_view() {
+            check(&mut drawn(24), "24 layers", 200);
+        }
+
+        #[test]
+        fn every_stop_of_every_pane() {
+            for tab in [
+                Tab::Constraints,
+                Tab::Parameters,
+                Tab::Shortcuts,
+                Tab::History,
+                Tab::Brushes,
+                Tab::Colours,
+                Tab::MachinePreview,
+            ] {
+                let mut rig = drawn(2);
+                rig.app.toggle_tab(tab);
+                settle(&mut rig);
+                check(&mut rig, tab.title(), 40);
+            }
+        }
+
+        #[test]
+        fn every_stop_with_the_panes_moved() {
+            let mut rig = drawn(2);
+            let Some(at) = rig.app.dock.find_tab(&Tab::Browser) else {
+                panic!("no Browser")
+            };
+            rig.app.dock.remove_tab(at);
+            let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                panic!("no Inspector")
+            };
+            let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                panic!("no leaf")
+            };
+            leaf.append_tab(Tab::Browser);
+            settle(&mut rig);
+            check(&mut rig, "Browser over the Inspector", 60);
+        }
+
+        #[test]
+        fn every_stop_with_drawing_tools_and_a_selection() {
+            for tool in [Tool::Line, Tool::Paint] {
+                let mut rig = drawn(2);
+                rig.app.state.set_tool(tool);
+                settle(&mut rig);
+                check(&mut rig, &format!("{tool:?}"), 40);
+            }
+            let mut rig = Rig::with_a_selected_line();
+            settle(&mut rig);
+            check(&mut rig, "a selected line", 60);
+        }
+
+        #[test]
+        fn every_stop_of_the_form_windows() {
+            use crate::actions::Shell;
+            for what in [
+                Shell::Preferences,
+                Shell::Export,
+                Shell::Profiles,
+                Shell::PluginManager,
+                Shell::Mcp,
+            ] {
+                let mut rig = drawn(2);
+                rig.app.state.view.shell.push(what);
+                settle(&mut rig);
+                check(&mut rig, &format!("{what:?}"), 1);
+            }
+        }
+
+        #[test]
+        fn a_dialog_and_after_it() {
+            let mut rig = drawn(2);
+            let layer = rig.app.state.active_layer();
+            let Ok(plan) = rig.app.state.document().layer_deletion(layer) else {
+                panic!("no plan")
+            };
+            rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+            settle(&mut rig);
+            assert!(crate::dialog::modal_open(&rig.ctx));
+            check(&mut rig, "Delete layer", 1);
+            rig.key(Key::Escape, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(!crate::dialog::modal_open(&rig.ctx));
+            check(&mut rig, "after the dialog", 80);
+        }
+
+        #[test]
+        fn the_pane_cycle_starts_at_the_drawing_when_nothing_has_the_focus() {
+            let mut rig = drawn(2);
+            rig.ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+            settle(&mut rig);
+            rig.key(Key::F6, Modifiers::CTRL | Modifiers::SHIFT);
+            settle(&mut rig);
+            let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                panic!("nothing focused")
+            };
+            assert!(
+                name(&rig, id).contains("Browser pane"),
+                "{}",
+                name(&rig, id)
+            );
+        }
     }
 
     fn lines(rig: &Rig) -> usize {
