@@ -6,10 +6,11 @@
 //! Each issue carries the entity IDs a UI should highlight.
 
 use crate::overlap::{Overlap, overlap};
-use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach};
+use crate::pieces::Pieces;
+use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach, Shape};
 use crate::profile::Bed;
 use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
-use locus_geom::{EXPORT_TOL, Vec2};
+use locus_geom::{Aabb, EXPORT_TOL, Vec2};
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -134,7 +135,7 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
         }
         open_paths(layer, &mut issues);
         duplicates(layer, &mut issues);
-        self_intersections(layer, &mut issues);
+        self_intersections(layer, &model.pieces, &mut issues);
         if let Some(bed) = bed {
             outside_bed(layer, bed, &mut issues);
         }
@@ -305,27 +306,92 @@ fn flat(layer: &ExportLayer) -> Vec<&PathSeg> {
     layer.paths.iter().flat_map(|p| &p.segs).collect()
 }
 
-fn duplicates(layer: &ExportLayer, out: &mut Vec<Issue>) {
-    let segs = flat(layer);
-    for (i, a) in segs.iter().enumerate() {
-        for b in &segs[i + 1..] {
-            if overlap(&a.shape, &b.shape) != Overlap::None {
-                out.push(Issue {
-                    severity: Severity::Error,
-                    kind: IssueKind::DuplicateSegment,
-                    layer: layer.id,
-                    entities: vec![a.entity, b.entity],
-                    message: format!(
-                        "layer \"{}\": duplicate or overlapping segments (double cut)",
-                        layer.name
-                    ),
-                });
+/// How far apart two segments' boxes can be and still overlap, for the
+/// duplicate check (#837): two lines on one line, or two arcs on one circle,
+/// are within [`EXPORT_TOL`] of each other all along, and an arc's box is
+/// worked out from its ends and the axes it crosses. Four times that is far
+/// more than the check can need; more only costs a few more pairs.
+const DUPLICATE_MARGIN: f64 = 4.0 * EXPORT_TOL;
+
+/// Most candidate pairs kept at once; past it every pair is looked at, as
+/// it was before the sweep (#837).
+const MAX_CANDIDATE_PAIRS: usize = 8_000_000;
+
+/// Calls `f(i, j)` with `i < j` in ascending (i, j) order for every pair of
+/// `boxes` that [`apart`] doesn't rule out, and possibly for more. Boxes
+/// sorted by their left edge are swept, so a pair far apart in x is never
+/// looked at; a box that isn't a proper finite one is paired with all.
+fn for_each_near_pair(boxes: &[Aabb], margin: f64, mut f: impl FnMut(usize, usize)) {
+    let n = boxes.len();
+    let proper = |b: &Aabb| {
+        [b.min.x, b.min.y, b.max.x, b.max.y]
+            .iter()
+            .all(|v| v.is_finite())
+            && b.min.x <= b.max.x
+            && b.min.y <= b.max.y
+    };
+    let (mut fine, wild): (Vec<usize>, Vec<usize>) = (0..n).partition(|i| proper(&boxes[*i]));
+    fine.sort_by(|a, b| boxes[*a].min.x.total_cmp(&boxes[*b].min.x).then(a.cmp(b)));
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let push = |a: usize, b: usize| (a.min(b) as u32, a.max(b) as u32);
+    for (k, &a) in fine.iter().enumerate() {
+        for &b in &fine[k + 1..] {
+            if boxes[a].max.x + margin < boxes[b].min.x {
+                break;
+            }
+            if !apart(&boxes[a], &boxes[b], margin) {
+                pairs.push(push(a, b));
+                if pairs.len() > MAX_CANDIDATE_PAIRS {
+                    for i in 0..n {
+                        for j in i + 1..n {
+                            f(i, j);
+                        }
+                    }
+                    return;
+                }
             }
         }
     }
+    for &w in &wild {
+        for o in (0..n).filter(|o| *o != w && !(wild.contains(o) && *o < w)) {
+            pairs.push(push(w, o));
+        }
+    }
+    pairs.sort_unstable();
+    for (i, j) in pairs {
+        f(i as usize, j as usize);
+    }
 }
 
-fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
+/// Whether two boxes are further apart than `margin` in x or y.
+fn apart(a: &Aabb, b: &Aabb, margin: f64) -> bool {
+    a.max.x + margin < b.min.x
+        || b.max.x + margin < a.min.x
+        || a.max.y + margin < b.min.y
+        || b.max.y + margin < a.min.y
+}
+
+fn duplicates(layer: &ExportLayer, out: &mut Vec<Issue>) {
+    let segs = flat(layer);
+    let boxes: Vec<Aabb> = segs.iter().map(|s| s.shape.bbox()).collect();
+    for_each_near_pair(&boxes, DUPLICATE_MARGIN, |i, j| {
+        let (a, b) = (segs[i], segs[j]);
+        if overlap(&a.shape, &b.shape) != Overlap::None {
+            out.push(Issue {
+                severity: Severity::Error,
+                kind: IssueKind::DuplicateSegment,
+                layer: layer.id,
+                entities: vec![a.entity, b.entity],
+                message: format!(
+                    "layer \"{}\": duplicate or overlapping segments (double cut)",
+                    layer.name
+                ),
+            });
+        }
+    });
+}
+
+fn self_intersections(layer: &ExportLayer, made: &Pieces, out: &mut Vec<Issue>) {
     // A gradient's hatch lines (#436) are the fill's texture, not the user's
     // paths: they run edge to edge and end on the outline, so every one
     // "crosses" it. Only the user's own paths can cross themselves (#777).
@@ -341,35 +407,41 @@ fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
             .ends()
             .is_some_and(|(a, b)| a.distance(p) <= EXPORT_TOL || b.distance(p) <= EXPORT_TOL)
     };
-    for i in 0..segs.len() {
-        for j in i + 1..segs.len() {
-            let (a, b) = (segs[i], segs[j]);
-            let (ba, bb) = (boxes[i], boxes[j]);
-            if ba.max.x + EXPORT_TOL < bb.min.x
-                || bb.max.x + EXPORT_TOL < ba.min.x
-                || ba.max.y + EXPORT_TOL < bb.min.y
-                || bb.max.y + EXPORT_TOL < ba.min.y
-                || overlap(&a.shape, &b.shape) != Overlap::None
-            {
-                continue;
-            }
-            // Meeting at a shared endpoint is a join, not a crossing.
-            let crossing = a
-                .shape
-                .intersections(&b.shape)
-                .into_iter()
-                .any(|p| !(touches_end(a, p) && touches_end(b, p)));
-            if crossing {
-                out.push(Issue {
-                    severity: Severity::Warning,
-                    kind: IssueKind::SelfIntersection,
-                    layer: layer.id,
-                    entities: vec![a.entity, b.entity],
-                    message: format!("layer \"{}\": segments intersect", layer.name),
-                });
-            }
+    // A Bézier is compared through its arc pieces, which take a while to
+    // make: once each, not once per pair it is in (#837).
+    let pieces: Vec<Option<Vec<Shape>>> = segs
+        .iter()
+        .map(|s| matches!(s.shape, Shape::Cubic(_)).then(|| made.shapes(&s.shape)))
+        .collect();
+    let points = |i: usize, j: usize| -> Vec<Vec2> {
+        if pieces[i].is_none() && pieces[j].is_none() {
+            return segs[i].shape.intersections(&segs[j].shape);
         }
-    }
+        let one = |k: usize| pieces[k].clone().unwrap_or_else(|| vec![segs[k].shape]);
+        let (pa, pb) = (one(i), one(j));
+        pa.iter()
+            .flat_map(|x| pb.iter().flat_map(move |y| x.intersections(y)))
+            .collect()
+    };
+    for_each_near_pair(&boxes, EXPORT_TOL, |i, j| {
+        let (a, b) = (segs[i], segs[j]);
+        if apart(&boxes[i], &boxes[j], EXPORT_TOL) || overlap(&a.shape, &b.shape) != Overlap::None {
+            return;
+        }
+        // Meeting at a shared endpoint is a join, not a crossing.
+        let crossing = points(i, j)
+            .into_iter()
+            .any(|p| !(touches_end(a, p) && touches_end(b, p)));
+        if crossing {
+            out.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::SelfIntersection,
+                layer: layer.id,
+                entities: vec![a.entity, b.entity],
+                message: format!("layer \"{}\": segments intersect", layer.name),
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -548,5 +620,246 @@ mod tests {
         let r = validate(&m);
         let d = r.of_kind(IssueKind::Degenerate).next().unwrap();
         assert_eq!(d.entities, vec![EntityId::new(42)]);
+    }
+
+    /// The checks as they were before the sweep (#837): every pair.
+    fn duplicates_all_pairs(layer: &ExportLayer, out: &mut Vec<Issue>) {
+        let segs = flat(layer);
+        for (i, a) in segs.iter().enumerate() {
+            for b in &segs[i + 1..] {
+                if overlap(&a.shape, &b.shape) != Overlap::None {
+                    out.push(Issue {
+                        severity: Severity::Error,
+                        kind: IssueKind::DuplicateSegment,
+                        layer: layer.id,
+                        entities: vec![a.entity, b.entity],
+                        message: "dup".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn self_intersections_all_pairs(layer: &ExportLayer, out: &mut Vec<Issue>) {
+        let segs: Vec<&PathSeg> = layer
+            .paths
+            .iter()
+            .filter(|p| !p.paint.as_ref().is_some_and(|q| q.hatch))
+            .flat_map(|p| &p.segs)
+            .collect();
+        let boxes: Vec<_> = segs.iter().map(|s| s.shape.bbox()).collect();
+        let touches_end = |s: &PathSeg, p: Vec2| {
+            s.shape
+                .ends()
+                .is_some_and(|(a, b)| a.distance(p) <= EXPORT_TOL || b.distance(p) <= EXPORT_TOL)
+        };
+        for i in 0..segs.len() {
+            for j in i + 1..segs.len() {
+                let (a, b) = (segs[i], segs[j]);
+                let (ba, bb) = (boxes[i], boxes[j]);
+                if ba.max.x + EXPORT_TOL < bb.min.x
+                    || bb.max.x + EXPORT_TOL < ba.min.x
+                    || ba.max.y + EXPORT_TOL < bb.min.y
+                    || bb.max.y + EXPORT_TOL < ba.min.y
+                    || overlap(&a.shape, &b.shape) != Overlap::None
+                {
+                    continue;
+                }
+                let crossing = a
+                    .shape
+                    .intersections(&b.shape)
+                    .into_iter()
+                    .any(|p| !(touches_end(a, p) && touches_end(b, p)));
+                if crossing {
+                    out.push(Issue {
+                        severity: Severity::Warning,
+                        kind: IssueKind::SelfIntersection,
+                        layer: layer.id,
+                        entities: vec![a.entity, b.entity],
+                        message: "x".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// A small deterministic generator, so a failing model can be rerun.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            ((self.next() * n as f64) as usize).min(n - 1)
+        }
+    }
+
+    /// Random pieces of every kind, many on the same lines and circles and
+    /// within and just outside the tolerance of each other, some not finite.
+    fn random_layer(r: &mut Lcg, n: usize) -> ExportLayer {
+        use locus_geom::{Arc, Circle, Cubic, Line};
+        let tol = EXPORT_TOL;
+        let grid = |r: &mut Lcg| f64::from(r.pick(6) as u32) * 10.0;
+        let jitter = |r: &mut Lcg| match r.pick(5) {
+            0 => 0.0,
+            1 => tol * 0.9,
+            2 => tol * 1.1,
+            3 => -tol * 0.99,
+            _ => tol * 3.0,
+        };
+        let mut segs = Vec::new();
+        for id in 0..n {
+            let (x, y) = (grid(r), grid(r));
+            let shape = match r.pick(7) {
+                0 | 1 => Shape::Line(Line::new(
+                    Vec2::new(x + jitter(r), y + jitter(r)),
+                    Vec2::new(grid(r) + jitter(r), y + jitter(r)),
+                )),
+                2 => Shape::Line(Line::new(
+                    Vec2::new(x, y),
+                    Vec2::new(x + 20.0 * r.next(), y + 20.0 * r.next()),
+                )),
+                3 => {
+                    let c = Vec2::new(x + jitter(r), y + jitter(r));
+                    let rad = 5.0 + 5.0 * f64::from(r.pick(2) as u32) + jitter(r);
+                    Shape::Circle(Circle {
+                        center: c,
+                        radius: rad,
+                    })
+                }
+                4 => {
+                    let c = Vec2::new(x + jitter(r), y + jitter(r));
+                    let rad = 5.0 + 5.0 * f64::from(r.pick(2) as u32);
+                    let a0 = r.next() * std::f64::consts::TAU;
+                    let a1 = a0 + 0.3 + r.next() * 5.0;
+                    Shape::Arc(Arc {
+                        center: c,
+                        start: c + Vec2::from_angle(a0) * (rad + jitter(r)),
+                        end: c + Vec2::from_angle(a1) * (rad + jitter(r)),
+                    })
+                }
+                5 => Shape::Cubic(Cubic {
+                    p0: Vec2::new(x, y),
+                    c0: Vec2::new(x + 7.0, y + 9.0 * r.next()),
+                    c1: Vec2::new(x + 12.0, y - 9.0 * r.next()),
+                    p1: Vec2::new(x + 20.0, y + 3.0),
+                }),
+                _ => match r.pick(4) {
+                    0 => Shape::Line(Line::new(Vec2::new(f64::NAN, y), Vec2::new(x, y))),
+                    1 => Shape::Line(Line::new(Vec2::new(x, y), Vec2::new(f64::INFINITY, y))),
+                    2 => Shape::Line(Line::new(Vec2::new(x, y), Vec2::new(x, y))),
+                    _ => Shape::Line(Line::new(Vec2::new(x, y), Vec2::new(x, y + 20.0))),
+                },
+            };
+            segs.push(PathSeg {
+                entity: EntityId::new(id as u64 + 1),
+                shape,
+                reversed: false,
+            });
+        }
+        layer(OperationKind::Cut, segs)
+    }
+
+    /// #837: the sweep finds the same issues in the same order as every
+    /// pair did, on random models and a few edge ones.
+    #[test]
+    fn the_sweep_finds_what_every_pair_found() {
+        let mut found = 0;
+        for seed in 0..300u64 {
+            let mut r = Lcg(seed + 1);
+            let n = 2 + r.pick(60);
+            let l = random_layer(&mut r, n);
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            duplicates(&l, &mut new);
+            self_intersections(&l, &Pieces::default(), &mut new);
+            duplicates_all_pairs(&l, &mut old);
+            self_intersections_all_pairs(&l, &mut old);
+            let key = |v: &[Issue]| -> Vec<(IssueKind, Vec<EntityId>)> {
+                v.iter().map(|i| (i.kind, i.entities.clone())).collect()
+            };
+            assert_eq!(key(&new), key(&old), "seed {seed}");
+            found += new.len();
+        }
+        assert!(
+            found > 500,
+            "the models must have issues to compare: {found}"
+        );
+    }
+
+    /// Pairs just inside and just outside the tolerance, zero-width and
+    /// zero-height boxes, and a box that isn't a number.
+    #[test]
+    fn the_sweep_keeps_pairs_at_the_edge_of_the_tolerance() {
+        let t = EXPORT_TOL;
+        let mut cases: Vec<Vec<PathSeg>> = Vec::new();
+        for gap in [0.0, t * 0.5, t * 0.99, t, t * 1.01, t * 2.0, t * 5.0] {
+            cases.push(vec![
+                seg(1, (0.0, 0.0), (10.0, 0.0)),
+                seg(2, (5.0, gap), (15.0, gap)),
+            ]);
+            cases.push(vec![
+                seg(1, (0.0, 0.0), (0.0, 10.0)),
+                seg(2, (gap, 5.0), (gap, 15.0)),
+            ]);
+            cases.push(vec![
+                seg(1, (0.0, 0.0), (10.0, 0.0)),
+                seg(2, (10.0 + gap, 0.0), (20.0, 0.0)),
+            ]);
+            cases.push(vec![
+                seg(1, (0.0, 0.0), (10.0, 10.0)),
+                seg(2, (5.0 + gap, 5.0), (15.0, 15.0)),
+            ]);
+        }
+        cases.push(vec![
+            seg(1, (0.0, 0.0), (0.0, 0.0)),
+            seg(2, (0.0, 0.0), (10.0, 0.0)),
+        ]);
+        cases.push(vec![
+            seg(1, (f64::NAN, 0.0), (10.0, 0.0)),
+            seg(2, (0.0, 0.0), (10.0, 0.0)),
+            seg(3, (f64::INFINITY, 0.0), (f64::NEG_INFINITY, 0.0)),
+        ]);
+        for (k, segs) in cases.into_iter().enumerate() {
+            let l = layer(OperationKind::Cut, segs);
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            duplicates(&l, &mut new);
+            self_intersections(&l, &Pieces::default(), &mut new);
+            duplicates_all_pairs(&l, &mut old);
+            self_intersections_all_pairs(&l, &mut old);
+            let key = |v: &[Issue]| -> Vec<(IssueKind, Vec<EntityId>)> {
+                v.iter().map(|i| (i.kind, i.entities.clone())).collect()
+            };
+            assert_eq!(key(&new), key(&old), "case {k}");
+        }
+    }
+
+    /// #837, the worst case for the sweep: thousands of long parallel lines
+    /// whose boxes all overlap in x, so nothing is skipped by x. It must not
+    /// be slower than every pair was (measured with `--nocapture`).
+    #[test]
+    fn the_worst_case_for_the_sweep_is_not_slower() {
+        let segs: Vec<PathSeg> = (0..4000u64)
+            .map(|i| seg(i + 1, (0.0, i as f64 * 0.5), (1000.0, i as f64 * 0.5 + 0.2)))
+            .collect();
+        let l = layer(OperationKind::Cut, segs);
+        let time = |f: &dyn Fn(&ExportLayer, &mut Vec<Issue>)| {
+            let mut out = Vec::new();
+            let t = std::time::Instant::now();
+            f(&l, &mut out);
+            (t.elapsed().as_secs_f64() * 1e3, out.len())
+        };
+        let (new_d, n1) = time(&duplicates);
+        let (old_d, o1) = time(&duplicates_all_pairs);
+        let (new_s, n2) = time(&|l, out| self_intersections(l, &Pieces::default(), out));
+        let (old_s, o2) = time(&self_intersections_all_pairs);
+        println!(
+            "#837 worst case: duplicates new {new_d:.0} ms, old {old_d:.0} ms; self-intersections new {new_s:.0} ms, old {old_s:.0} ms"
+        );
+        assert_eq!((n1, n2), (o1, o2));
+        assert!(new_d <= old_d * 1.5 + 50.0 && new_s <= old_s * 1.5 + 50.0);
     }
 }
