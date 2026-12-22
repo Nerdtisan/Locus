@@ -14,7 +14,7 @@ mod web;
 
 use crate::settings::Settings;
 use crate::state::AppState;
-use locus_doc::{Document, EntityId};
+use locus_doc::{Document, EntityId, OperationKind};
 use locus_export::MachineProfile;
 use locus_export::{Prepared, Severity};
 #[cfg(not(target_arch = "wasm32"))]
@@ -924,6 +924,7 @@ impl FileIo {
                 profile_changed: false,
                 extra,
                 per_layer: self.export_each_layer,
+                accepted: None,
             });
         }
     }
@@ -959,6 +960,7 @@ impl FileIo {
             profile_changed: false,
             extra,
             per_layer: self.export_each_layer,
+            accepted: None,
         });
     }
 
@@ -1186,6 +1188,13 @@ impl FileIo {
                 }
                 let counts = panel.prepared.report.counts();
                 let extra_errors = panel.extra.iter().filter(|f| f.error).count();
+                let errors = counts.errors + extra_errors;
+                // The tick holds only for the errors and format it was given for.
+                if panel.accepted.as_ref().is_some_and(|a| {
+                    *a != Accepted::of(&panel.format, &panel.prepared, &panel.extra)
+                }) {
+                    panel.accepted = None;
+                }
                 ui.label(format!(
                     "{} error(s), {} warning(s)",
                     counts.errors + extra_errors,
@@ -1197,7 +1206,10 @@ impl FileIo {
                 // The findings scroll, leaving room for the buttons (#559).
                 egui::ScrollArea::vertical()
                     .id_salt("export-findings")
-                    .max_height((ui.available_height() - 150.0).clamp(40.0, 180.0))
+                    .max_height(
+                        (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
+                            .clamp(40.0, 180.0),
+                    )
                     .show(ui, |ui| {
                         for issue in &panel.prepared.report.issues {
                             let colour = match issue.severity {
@@ -1233,9 +1245,24 @@ impl FileIo {
                         }
                     });
                 if blocked(&panel.prepared, &panel.extra) {
-                    ui.label(
-                        "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                    let mut anyway = panel.accepted.is_some();
+                    let text = format!(
+                        "Export anyway ({errors} error{})",
+                        if errors == 1 { "" } else { "s" }
                     );
+                    if crate::theme::checkbox(ui, &mut anyway, text).changed() {
+                        panel.accepted = anyway.then(|| {
+                            Accepted::of(&panel.format, &panel.prepared, &panel.extra)
+                        });
+                    }
+                    for warning in override_warnings(&panel.format, &panel.prepared) {
+                        ui.colored_label(ui.visuals().warn_fg_color, warning);
+                    }
+                    if panel.accepted.is_none() {
+                        ui.label(
+                            "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                        );
+                    }
                 }
                 if panel.format == "png" {
                     png_options(
@@ -1290,7 +1317,10 @@ impl FileIo {
                 });
                 let ready = if !available {
                     Err("This format's exporter is not installed")
-                } else if blocked(&panel.prepared, &panel.extra) {
+                } else if locus_export::stops_export(
+                    blocked(&panel.prepared, &panel.extra),
+                    panel.accepted.is_some(),
+                ) {
                     Err("Errors block export")
                 } else {
                     Ok(())
@@ -1400,7 +1430,10 @@ impl FileIo {
                         prepared.model = prepared.model.only(&keep);
                     }
                 }
-                if blocked(&prepared, &extra) {
+                // A tick given for other errors doesn't carry over.
+                let agreed =
+                    panel.accepted.as_ref() == Some(&Accepted::of(&format, &prepared, &extra));
+                if locus_export::stops_export(blocked(&prepared, &extra), agreed) {
                     panel.prepared = prepared;
                     panel.extra = extra;
                 } else {
@@ -1604,6 +1637,73 @@ struct ExportPanel {
     extra: Vec<ExtraFinding>,
     /// Write one file per layer instead of one file (#291).
     per_layer: bool,
+    /// The errors the user ticked "Export anyway" for (#809). `None` while
+    /// unticked: every new window starts so, and it goes back to `None` when
+    /// the format or the errors change, since the user agreed to those only.
+    accepted: Option<Accepted>,
+}
+
+/// What an "Export anyway" tick agreed to: the format and the errors.
+#[derive(Debug, Clone, PartialEq)]
+struct Accepted {
+    format: String,
+    errors: Vec<(String, Vec<EntityId>)>,
+}
+
+impl Accepted {
+    fn of(format: &str, prepared: &Prepared, extra: &[ExtraFinding]) -> Self {
+        let built_in = prepared
+            .report
+            .issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .map(|i| (i.message.clone(), i.entities.clone()));
+        let plugins = extra
+            .iter()
+            .filter(|f| f.error)
+            .map(|f| (f.message.clone(), f.entities.clone()));
+        Self {
+            format: format.to_owned(),
+            errors: built_in.chain(plugins).collect(),
+        }
+    }
+}
+
+/// What can go wrong with the machine if these errors are ignored (#809), in
+/// the words shown under the "Export anyway" tickbox. Only errors on Cut
+/// layers say what goes wrong; a cutter or plotter file without a Cut layer
+/// asks the user to look first.
+fn override_warnings(format: &str, prepared: &Prepared) -> Vec<&'static str> {
+    let cuts = |layer| {
+        prepared
+            .model
+            .layers
+            .iter()
+            .any(|l| l.id == layer && l.operation.kind() == OperationKind::Cut)
+    };
+    let on_cut = |kind| {
+        prepared
+            .report
+            .issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.kind == kind && cuts(i.layer))
+    };
+    let mut out = Vec::new();
+    if on_cut(locus_export::IssueKind::DuplicateSegment) {
+        out.push("Some lines will be cut twice.");
+    }
+    if on_cut(locus_export::IssueKind::OpenPath) {
+        out.push("Open paths won't cut a piece free.");
+    }
+    let has_cut_layer = prepared
+        .model
+        .layers
+        .iter()
+        .any(|l| l.operation.kind() == OperationKind::Cut);
+    if matches!(format, "dxf" | "hpgl") && !has_cut_layer {
+        out.push("Check the result before you cut it.");
+    }
+    out
 }
 
 /// [`locus_export::prepare_with`] with the "Gradients as" choice for the
@@ -2233,6 +2333,190 @@ mod tests {
         }
         // The very file Fill makes of a drawn outline.
         assert_eq!(written[..2], written[2..]);
+    }
+
+    /// A sketch with one open line on a Cut layer: one blocking error.
+    #[allow(clippy::expect_used)]
+    fn open_line_on_a_cut_layer() -> AppState {
+        use locus_doc::{Command, Geom, LayerProps, Operation};
+        use locus_geom::Vec2;
+        let mut canvas = AppState::default();
+        let layer = Document::default_layer();
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(Operation::Cut(Default::default())),
+                ..Default::default()
+            },
+        });
+        // The demo sketch's shapes are closed: add one open line.
+        let mut point = |x: f64| {
+            canvas.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, 200.0),
+                },
+            });
+            canvas
+                .document()
+                .entities()
+                .iter()
+                .find(
+                    |(_, e)| matches!(e.geom, Geom::Point { pos } if pos.x == x && pos.y == 200.0),
+                )
+                .map(|(id, _)| id)
+                .expect("the point")
+        };
+        let (start, end) = (point(200.0), point(230.0));
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Line { start, end },
+        });
+        canvas
+    }
+
+    /// One frame of the export window; the AccessKit nodes it showed.
+    fn export_frame(
+        ctx: &egui::Context,
+        files: &mut FileIo,
+        canvas: &mut AppState,
+        events: Vec<egui::Event>,
+    ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        let mut settings = Settings::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            files.export_panel(&ctx, canvas, &mut settings);
+        })
+        .cleared()
+        .platform_output
+        .accesskit_update
+        .map_or_else(Vec::new, |u| u.nodes)
+    }
+
+    fn named<'a>(
+        nodes: &'a [(egui::accesskit::NodeId, egui::accesskit::Node)],
+        label: &str,
+    ) -> Option<&'a (egui::accesskit::NodeId, egui::accesskit::Node)> {
+        nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l == label))
+    }
+
+    /// #809: the tick is what lets an export with errors through, in every
+    /// format; it names the number of errors, says what can go wrong, starts
+    /// unticked and goes off when the format or the errors change.
+    #[test]
+    fn export_anyway_is_needed_for_every_format_with_errors() {
+        let settings = Settings::default();
+        for format in ["svg", "pdf", "dxf", "png"] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut canvas = open_line_on_a_cut_layer();
+            let mut files = FileIo::new(&ctx, None);
+            files.begin_export(format, &canvas, &settings);
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+            }
+            let n = files
+                .export
+                .as_ref()
+                .map_or(0, |p| p.prepared.report.counts().errors);
+            assert!(n > 0, "{format}");
+            let plural = if n == 1 { "" } else { "s" };
+            let label = format!("Export anyway ({n} error{plural})");
+            let id = named(&nodes, &label).expect(format).0;
+            assert!(
+                named(&nodes, "Open paths won't cut a piece free.").is_some()
+                    || nodes
+                        .iter()
+                        .any(|(_, n)| n.value() == Some("Open paths won't cut a piece free.")),
+                "{format}"
+            );
+            let export = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+                named(nodes, "Export…").expect("the button").1.is_disabled()
+            };
+            assert!(export(&nodes), "{format}: blocked without the tick");
+            let tick = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            });
+            export_frame(&ctx, &mut files, &mut canvas, vec![tick]);
+            for _ in 0..2 {
+                nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+            }
+            assert!(!export(&nodes), "{format}: the tick enables Export");
+            let panel = files.export.as_ref().expect("open");
+            let prepared = panel.prepared.clone();
+            assert!(prepared.blocked(), "the error list stays");
+            assert!(files.run_exporter(format, &prepared).is_some(), "{format}");
+
+            // Other errors: the tick goes off.
+            let panel = files.export.as_mut().expect("open");
+            for i in &mut panel.prepared.report.issues {
+                i.message.push('!');
+            }
+            export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+            assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
+
+            // Another format: off too.
+            let panel = files.export.as_mut().expect("open");
+            panel.accepted = Some(Accepted::of(&panel.format, &panel.prepared, &panel.extra));
+            panel.format = if format == "svg" { "pdf" } else { "svg" }.to_owned();
+            export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+            assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
+
+            // A new window starts unticked.
+            files.begin_export(format, &canvas, &settings);
+            assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
+        }
+    }
+
+    /// #809: what the tickbox warns about.
+    #[test]
+    fn override_warnings_name_only_what_can_go_wrong() {
+        let settings = Settings::default();
+        let canvas = open_line_on_a_cut_layer();
+        let prepared = prepare_as(
+            canvas.document(),
+            false,
+            None,
+            "svg",
+            settings.export_gradients,
+        );
+        assert_eq!(
+            override_warnings("svg", &prepared),
+            ["Open paths won't cut a piece free."]
+        );
+        // No Cut layer: nothing for SVG, "check it" for a cutter's file.
+        let plain = prepare_as(
+            &Document::new(),
+            false,
+            None,
+            "dxf",
+            settings.export_gradients,
+        );
+        assert!(override_warnings("svg", &plain).is_empty());
+        for f in ["dxf", "hpgl"] {
+            assert_eq!(
+                override_warnings(f, &plain),
+                ["Check the result before you cut it."]
+            );
+        }
     }
 
     /// #559: in the export window the bed preview grows with the window,

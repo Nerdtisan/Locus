@@ -196,7 +196,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 &prepared.model,
             )?;
             let blocked = prepared.blocked() || locus_plugin_host::validators::has_errors(&found);
-            if blocked && !opts.force {
+            if locus_export::stops_export(blocked, opts.force) {
                 let mut err = std::io::stderr().lock();
                 let _ = write_report(&mut err, &prepared, &found);
                 return Err(CliError::Failed(anyhow::anyhow!(

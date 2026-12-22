@@ -40,6 +40,16 @@ impl Prepared {
     }
 }
 
+/// The one rule for whether validation errors stop an export (SPEC §8, #809):
+/// they do, unless the user (the app's tickbox) or the caller (`--force`,
+/// MCP's `force`) chose to export anyway. `errors` is the built-in report's
+/// or a validator plugin's. A file that can't be written at all is not a
+/// validation error and still fails in its exporter.
+#[must_use]
+pub fn stops_export(errors: bool, override_errors: bool) -> bool {
+    errors && !override_errors
+}
+
 /// Collect, optionally fix, validate and order the document's export geometry.
 #[must_use]
 pub fn prepare(doc: &Document, auto_fix: bool) -> Prepared {
@@ -156,6 +166,15 @@ pub fn placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #809: errors stop an export only while nobody chose to ignore them.
+    #[test]
+    fn errors_stop_an_export_unless_overridden() {
+        assert!(stops_export(true, false));
+        assert!(!stops_export(true, true));
+        assert!(!stops_export(false, false));
+        assert!(!stops_export(false, true));
+    }
 
     /// #443: a placed job is moved onto the bed, the page is the bed, and
     /// the bed check sees the moved geometry; unplaced, nothing changes.

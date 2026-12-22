@@ -1302,7 +1302,7 @@ fn export(ws: &mut dyn Workspace, a: &ExportArgs) -> Result<Output, ToolError> {
     })?;
     let prepared = locus_export::prepare(ws.sketcher().document(), a.fix);
     let report = report_json(&prepared);
-    if prepared.blocked() && !a.force {
+    if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(
             "blocked by {} validation error(s); fix them, pass fix:true, or force:true (report: {report})",
             prepared.report.counts().errors

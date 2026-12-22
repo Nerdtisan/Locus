@@ -319,7 +319,7 @@ fn run_generator(args: &[String]) -> Result<(), CliError> {
     let doc = ed.into_document();
 
     let prepared = locus_export::prepare(&doc, false);
-    if prepared.blocked() && !o.force {
+    if locus_export::stops_export(prepared.blocked(), o.force) {
         let mut err = std::io::stderr().lock();
         let _ = crate::write_report(&mut err, &prepared, &[]);
         return Err(
