@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! Screen reader support for the web build (#843, ADR 0024).
 //!
 //! The web app draws on a canvas, which a screen reader cannot read. egui can

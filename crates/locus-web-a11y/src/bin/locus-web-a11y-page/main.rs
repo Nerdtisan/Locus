@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The browser test of the hidden copy (#843), built by trunk onto the web
 //! test page and run in headless Chrome. It drives a real `egui::Context` with
 //! nothing painted, and reads the page the way a screen reader's click would

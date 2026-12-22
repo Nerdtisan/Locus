@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The checks. Each is one line of the report; the report goes to
 //! `window.locusA11yReport`, which `run.js` waits for.
 

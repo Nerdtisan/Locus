@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The page side: the button, the hidden elements, and the events that come
 //! back. Switched off, the button is all there is: no egui plugin, no tree,
 //! no listeners on anything else.

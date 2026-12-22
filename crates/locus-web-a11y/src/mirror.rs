@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 //! The copy, as data: what each element should be, and the edits that take
 //! the page from one pass's tree to the next. Unchanged elements get no edit,
 //! so a screen reader's place in the page is not thrown away every frame.
