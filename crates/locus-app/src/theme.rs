@@ -904,6 +904,27 @@ impl FitsWindow for egui::ComboBox<'_> {
     }
 }
 
+/// The modifier keys held when the pointer was released this frame, else
+/// the ones held now. `i.modifiers` is the state at the END of the frame, so
+/// a quick click (key down, press, release and key up in one frame) reads as
+/// unmodified; the release event itself carries what was held (#642).
+pub fn modifiers_at_click(ui: &Ui) -> egui::Modifiers {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers)
+    })
+}
+
 /// Give a control the name a screen reader or voice control uses for it
 /// (#642). Call it after `on_hover_text`, which otherwise names the control
 /// by its whole tooltip.

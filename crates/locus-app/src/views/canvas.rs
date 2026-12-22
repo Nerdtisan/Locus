@@ -223,6 +223,19 @@ impl AppState {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let resp = crate::theme::named(resp, "Drawing");
         self.view.canvas_id = Some(resp.id);
+        // What is drawn, in one sentence, for a screen reader (#642).
+        if self.view.summary.0 != self.doc.scene_stamp
+            || self.view.summary.1 != Some(settings.units)
+        {
+            self.view.summary = (
+                self.doc.scene_stamp,
+                Some(settings.units),
+                crate::views::objects::drawing_summary(self, settings.units),
+            );
+        }
+        let summary = self.view.summary.2.clone();
+        ui.ctx()
+            .accesskit_node_builder(resp.id, |n| n.set_description(summary));
         // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
         // keyboard focus (#642), so its keys work.
         if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {

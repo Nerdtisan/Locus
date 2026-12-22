@@ -18,6 +18,9 @@ pub struct ViewState {
     /// the canvas pane's turn takes the focus onto it: its keys (arrows,
     /// nudge, zoom, #642) only reach a focused canvas.
     pub(crate) canvas_id: Option<egui::Id>,
+    /// The canvas's spoken summary of the drawing, with the scene stamp and
+    /// units it was made for (#642 stage 5): rebuilt only when they change.
+    pub(crate) summary: (u64, Option<crate::settings::Units>, String),
     pub(crate) focus_canvas: bool,
     /// A brush dropped on a path this frame (#613): the canvas selected the
     /// path, and the Brushes pane draws it as if the brush were clicked.
@@ -128,6 +131,7 @@ impl Default for ViewState {
             focus_pane: None,
             point_walk: Vec::new(),
             canvas_id: None,
+            summary: (0, None, String::new()),
             focus_canvas: false,
             dropped_brush: None,
             far_brush: None,

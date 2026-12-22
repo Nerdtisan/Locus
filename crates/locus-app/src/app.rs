@@ -1031,10 +1031,17 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     self.status.frame_ms
                 ));
                 let n = self.state.selection.items.len();
-                ui.label(if n == 0 {
+                let shown = ui.label(if n == 0 {
                     "Nothing selected".to_owned()
                 } else {
                     format!("{n} selected")
+                });
+                // Said in words ("2 selected: Line 6, Circle 7") by a polite
+                // live region when the selection changes (#642).
+                let said = crate::views::objects::selection_text(&self.state);
+                ui.ctx().accesskit_node_builder(shown.id, |node| {
+                    node.set_label(said);
+                    node.set_live(egui::accesskit::Live::Polite);
                 });
                 crate::views::properties::solve_pill(ui, &self.state);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1979,6 +1986,22 @@ mod clicks {
             })
         }
 
+        /// Open the Browser's Objects list, closed by default: a click on its
+        /// heading, which is named with its count ("Objects, 2").
+        fn open_objects(&mut self) {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            let heading = self.find_like("Objects, ");
+            let Some((_, r)) = heading.first() else {
+                panic!("no Objects heading");
+            };
+            self.click(r.center());
+            for _ in 0..4 {
+                self.frame(Vec::new());
+            }
+        }
+
         /// Every interactive widget under `p`.
         fn under(&self, p: Pos2) -> Vec<String> {
             self.ctx.viewport(|v| {
@@ -2755,6 +2778,287 @@ mod clicks {
         assert!(count(&rig) < before, "Delete with a point picked");
     }
 
+    /// A line and a circle, drawn the way the tools do.
+    fn rig_with_a_line_and_a_circle() -> Rig {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.set_tool(Tool::Circle);
+        for p in [Vec2::new(30.0, 40.0), Vec2::new(40.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        rig.open_objects();
+        rig
+    }
+
+    /// #642 stage 5: the Browser's Objects list names every object once
+    /// (not the end points that belong to them), grouped under the layer.
+    #[test]
+    fn the_objects_list_names_each_object() {
+        let rig = rig_with_a_line_and_a_circle();
+        let rows = rig.find(egui::Role::ListItem, "");
+        assert!(rows.is_empty(), "unlabelled rows: {rows:?}");
+        let lines = rig.find_like("Line ");
+        let circles = rig.find_like("Circle ");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(circles.len(), 1, "{circles:?}");
+        assert!(lines[0].0.contains("100.000 mm"), "{}", lines[0].0);
+        assert!(lines[0].0.ends_with("Layer 1"), "{}", lines[0].0);
+        assert!(
+            circles[0].0.contains("diameter 20.000 mm"),
+            "{}",
+            circles[0].0
+        );
+        assert!(rig.find_like("Point ").is_empty(), "owned points listed");
+    }
+
+    /// #642: the list is closed by default (it gets long quickly). Picking in
+    /// the drawing does not open it; opened, it shows the selected row, and
+    /// its heading carries the count and the open or closed state for a
+    /// screen reader.
+    #[test]
+    fn the_objects_list_is_closed_until_opened_and_then_shows_the_selection() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        rig.ctx.enable_accesskit();
+        let expanded = |out: egui::FullOutput| {
+            let Some(tree) = out.platform_output.accesskit_update else {
+                panic!("no AccessKit tree");
+            };
+            tree.nodes
+                .into_iter()
+                .find(|(_, n)| n.label() == Some("Objects, 1"))
+                .map(|(_, n)| n.is_expanded())
+        };
+        let mut out = rig.frame(Vec::new());
+        for _ in 0..4 {
+            out = rig.frame(Vec::new());
+        }
+        assert_eq!(
+            expanded(out),
+            Some(Some(false)),
+            "named, with its count, closed"
+        );
+        assert!(rig.find_like("Line ").is_empty(), "no rows while closed");
+        // Picking in the drawing leaves it closed.
+        rig.click(line_point(&rig));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        assert!(rig.find_like("Line ").is_empty(), "a pick must not open it");
+        // Opened, the selected object's row is there.
+        rig.open_objects();
+        let rows = rig.find_like("Line ");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let out = rig.frame(Vec::new());
+        assert_eq!(expanded(out), Some(Some(true)), "open");
+    }
+
+    /// Clicking a row selects that object, and the list shows what the
+    /// canvas selects.
+    #[test]
+    fn a_row_selects_its_object_and_follows_the_canvas() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let circle = rig.find_like("Circle ")[0].1.center();
+        rig.click(circle);
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let name = rig.app.state.selection.items.iter().next();
+        let Some(id) = name else {
+            panic!("no selection")
+        };
+        let doc = rig.app.state.document();
+        assert_eq!(
+            doc.entity(id).map(|e| e.geom.kind()),
+            Some(locus_doc::EntityKind::Circle)
+        );
+        // The canvas picks the line; the list's row says selected.
+        rig.click(line_point(&rig));
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let said = crate::views::objects::selection_text(&rig.app.state);
+        assert!(said.starts_with("Line "), "{said}");
+        assert!(said.ends_with("selected"), "{said}");
+    }
+
+    /// A Ctrl or Shift click on a row adds to the selection even when the
+    /// key goes down and up inside the one frame that holds the click, as
+    /// a fast synthetic click does: the frame's own modifiers are clear by
+    /// its end, the pointer events still carry them.
+    #[test]
+    fn a_quick_ctrl_or_shift_click_on_a_row_adds_to_the_selection() {
+        for held in [Modifiers::COMMAND, Modifiers::SHIFT] {
+            let mut rig = rig_with_a_line_and_a_circle();
+            let line = rig.find_like("Line ")[0].1.center();
+            rig.click(line);
+            assert_eq!(rig.app.state.selection.items.len(), 1);
+            let at = rig.find_like("Circle ")[0].1.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: held,
+            };
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(vec![button(true), button(false)]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let said = crate::views::objects::selection_text(&rig.app.state);
+            assert!(said.starts_with("2 selected"), "{held:?}: {said}");
+        }
+    }
+
+    /// A selection made on the canvas scrolls the list to its row, once;
+    /// a click on a row does not scroll, and the next frames leave it be.
+    #[test]
+    fn the_list_scrolls_to_an_object_picked_on_the_canvas() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        let layer = rig.app.state.active_layer();
+        let commands = (0..2_000)
+            .map(|i| locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point {
+                    pos: Vec2::new(f64::from(i % 50), f64::from(i / 50)),
+                },
+            })
+            .collect();
+        let cmd = locus_doc::Command::Compound {
+            label: "Many points".to_owned(),
+            commands,
+        };
+        assert!(rig.app.state.apply(&cmd).is_ok());
+        rig.app.state.rebuild();
+        rig.open_objects();
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        let last = crate::views::objects::objects(&rig.app.state)
+            .last()
+            .copied();
+        let Some(last) = last else {
+            panic!("no objects")
+        };
+        let name = format!("Point {last},");
+        assert!(
+            rig.find_like(&name).is_empty(),
+            "row in view before scrolling"
+        );
+        rig.app.state.selection.items.set_all([last]);
+        rig.app.state.rebuild();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let rows = rig.find_like(&name);
+        assert_eq!(rows.len(), 1, "scrolled to the selected row: {rows:?}");
+        // Scrolled away by hand, it stays away: no scroll without a change.
+        let at = rows[0].1.center();
+        rig.frame(vec![
+            Event::PointerMoved(at),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 2000.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            },
+        ]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert!(rig.find_like(&name).is_empty(), "scrolled back on its own");
+    }
+
+    #[test]
+    fn the_drawing_and_the_selection_are_said_in_words() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let s = crate::views::objects::drawing_summary(&rig.app.state, Units::Mm);
+        assert!(s.starts_with("2 objects"), "{s}");
+        assert!(
+            s.contains("constrained") || s.contains("degrees of freedom"),
+            "{s}"
+        );
+        assert!(s.contains(" by "), "{s}");
+        assert_eq!(
+            crate::views::objects::selection_text(&rig.app.state),
+            "Nothing selected"
+        );
+        rig.app.state.select_all();
+        let said = crate::views::objects::selection_text(&rig.app.state);
+        assert!(
+            said.contains("selected: ") || said.ends_with("selected"),
+            "{said}"
+        );
+    }
+
+    /// The list stays fast with ten thousand objects: only the rows in view
+    /// are built, and the row list is rebuilt only when the scene is.
+    #[test]
+    fn ten_thousand_objects_keep_the_list_fast() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        let layer = rig.app.state.active_layer();
+        let commands = (0..10_000)
+            .map(|i| locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point {
+                    pos: Vec2::new(f64::from(i % 100), f64::from(i / 100)),
+                },
+            })
+            .collect();
+        let cmd = locus_doc::Command::Compound {
+            label: "Many points".to_owned(),
+            commands,
+        };
+        assert!(rig.app.state.apply(&cmd).is_ok());
+        rig.app.state.rebuild();
+        rig.open_objects();
+        rig.frame(Vec::new());
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            rig.frame(Vec::new());
+        }
+        let per_frame = t.elapsed().as_secs_f64() / 5.0;
+        let built = rig.find_like("Point ").len();
+        assert!(
+            built > 0 && built < 100,
+            "{built} rows built for 10 000 objects"
+        );
+        println!("OBJECTS per frame {per_frame:.4} s, {built} rows");
+        assert!(per_frame < 1.0, "{per_frame:.3} s a frame");
+        let n = crate::views::objects::objects(&rig.app.state).len();
+        assert_eq!(n, 10_000);
+        // A pick on the canvas scrolls to its row without a slow frame.
+        let ids = crate::views::objects::objects(&rig.app.state);
+        let Some(&last) = ids.last() else {
+            panic!("none")
+        };
+        rig.app.state.selection.items.set_all([last]);
+        rig.app.state.rebuild();
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            rig.frame(Vec::new());
+        }
+        let scrolled = t.elapsed().as_secs_f64() / 5.0;
+        println!("OBJECTS after the scroll {scrolled:.4} s a frame");
+        assert_eq!(rig.find_like(&format!("Point {last},")).len(), 1);
+        assert!(scrolled < 1.0, "{scrolled:.3} s a frame");
+    }
+
     /// #623: every colour swatch in the window opens its picker, the
     /// Inspector's as well as the Browser's.
     #[test]
@@ -2963,6 +3267,74 @@ mod clicks {
             let id = locus_doc::EntityId::new(e.source);
             let stroke = rig.app.state.document().entity(id).map(|e| e.style.stroke);
             assert_eq!(stroke, Some(locus_doc::Stroke::Colour([183, 65, 14])));
+        }
+    }
+
+    /// #642: a quick Shift+click on a scheme colour (the key down and up in
+    /// the one frame that holds the click) still outlines, and a quick plain
+    /// click still fills: the click's own modifiers decide, not the frame's.
+    #[test]
+    fn a_quick_click_on_a_scheme_colour_fills_and_a_quick_shift_click_outlines() {
+        for held in [Modifiers::NONE, Modifiers::SHIFT] {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::RectCorner);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            let region = rig.app.state.regions()[0].clone();
+            rig.app.state.selection.items.clear();
+            rig.app
+                .state
+                .selection
+                .regions
+                .selected
+                .insert(region.key.clone());
+            rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+                uid: 1,
+                name: "Autumn".to_owned(),
+                colours: vec![locus_export::library::LibColour {
+                    name: String::new(),
+                    rgb: [183, 65, 14],
+                }],
+            }];
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let tiles = rig.find(egui::Role::Button, "#b7410e");
+            let Some(tile) = tiles.first() else {
+                panic!("the scheme's colour isn't in the pane");
+            };
+            let at = tile.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: held,
+            };
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(vec![button(true), button(false)]);
+            rig.frame(Vec::new());
+            let outlined = region.outer.edges.iter().all(|e| {
+                let id = locus_doc::EntityId::new(e.source);
+                rig.app
+                    .state
+                    .document()
+                    .entity(id)
+                    .is_some_and(|e| e.style.stroke == locus_doc::Stroke::Colour([183, 65, 14]))
+            });
+            let filled = rig
+                .app
+                .state
+                .resolved_fill(&region.key)
+                .is_some_and(|f| f.fill.colour() == Some([183, 65, 14]));
+            assert_eq!(outlined, held == Modifiers::SHIFT, "outline, {held:?}");
+            assert_eq!(filled, held == Modifiers::NONE, "fill, {held:?}");
         }
     }
 
