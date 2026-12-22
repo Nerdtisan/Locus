@@ -1084,6 +1084,83 @@ impl AppState {
             .set_all(self.doc.scene.items.iter().map(|i| i.id));
     }
 
+    /// Select the next (or previous) object in drawing order, wrapping
+    /// round; with nothing selected, the first (or last). With several
+    /// selected it goes on from the last (or first) of them (#642: `]` and
+    /// `[` on the canvas, the keyboard's way to pick an object).
+    pub fn select_step(&mut self, forward: bool) {
+        let ids: Vec<EntityId> = self.doc.scene.items.iter().map(|i| i.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let at: Vec<usize> = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| self.selection.items.contains(**id))
+            .map(|(n, _)| n)
+            .collect();
+        let n = ids.len();
+        let next = match (at.first(), at.last(), forward) {
+            (_, Some(&last), true) => (last + 1) % n,
+            (Some(&first), _, false) => (first + n - 1) % n,
+            (_, _, true) => 0,
+            (_, _, false) => n - 1,
+        };
+        self.selection.items.set_all([ids[next]]);
+    }
+
+    /// Select the next (or previous) point of the selected object, wrapping
+    /// round, and say which: "Point 3 of 8: x, y mm" (#642: Ctrl+] and
+    /// Ctrl+[). Started from one or more objects it walks all their points;
+    /// started from a point it goes on through the same list.
+    pub fn select_point_step(&mut self, forward: bool, units: Units) {
+        let doc = self.doc.sketcher.document();
+        let sel: Vec<EntityId> = self.selection.items.iter().collect();
+        let current = match sel[..] {
+            [one] if self.view.point_walk.contains(&one) => Some(one),
+            _ => None,
+        };
+        if current.is_none() {
+            let mut points: Vec<EntityId> = Vec::new();
+            for id in &sel {
+                for p in doc
+                    .entity(*id)
+                    .map(|e| e.geom.point_refs())
+                    .unwrap_or_default()
+                {
+                    if !points.contains(&p) {
+                        points.push(p);
+                    }
+                }
+            }
+            if points.is_empty() {
+                self.doc.notice = Some("Select an object to walk through its points".to_owned());
+                return;
+            }
+            self.view.point_walk = points;
+        }
+        let walk = &self.view.point_walk;
+        let n = walk.len();
+        let at = current.and_then(|c| walk.iter().position(|p| *p == c));
+        let next = match (at, forward) {
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+            (None, true) => 0,
+            (None, false) => n - 1,
+        };
+        let id = walk[next];
+        let Some(pos) = doc.point_pos(id) else {
+            return;
+        };
+        self.doc.notice = Some(format!(
+            "Point {} of {n}: {}, {}",
+            next + 1,
+            units.format_len(pos.x),
+            units.format_len(pos.y)
+        ));
+        self.selection.items.set_all([id]);
+    }
+
     /// SELECT ▸ Select layer (#386): everything drawn on the active layer.
     pub fn select_layer(&mut self) {
         let layer = self.active_layer();
@@ -2758,6 +2835,51 @@ mod tests {
         assert!(c.selection.items.len() > 1);
         c.clear_selection();
         assert_eq!(c.doc.sketcher.document(), &before);
+    }
+
+    /// #642 slice 4: a Bézier's control points are points like any other, so
+    /// Ctrl+] / Ctrl+[ reach them and the Inspector's X / Y (the same move)
+    /// place them by typing, as dragging their handles does.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_beziers_control_points_are_walked_and_can_be_placed() {
+        use crate::tools::Pick;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::Bezier);
+        c.tool_event(ToolEvent::Click(Pick::free(Vec2::ZERO)), None, Units::Mm);
+        c.tool_event(
+            ToolEvent::Drag {
+                from: Pick::free(Vec2::new(20.0, 0.0)),
+                to: Vec2::new(25.0, 3.0),
+            },
+            None,
+            Units::Mm,
+        );
+        c.set_tool(Tool::Select);
+        let curve = c
+            .document()
+            .entities()
+            .iter()
+            .find_map(|(id, e)| matches!(e.geom, Geom::Bezier { .. }).then_some(id))
+            .unwrap();
+        let Some(Geom::Bezier { start_ctrl, .. }) =
+            c.document().entity(curve).map(|e| e.geom.clone())
+        else {
+            panic!("no curve");
+        };
+        c.selection.items.set_all([curve]);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            c.select_point_step(true, Units::Mm);
+            seen.extend(c.selection.items.iter());
+        }
+        assert_eq!(seen.len(), 4, "four points: {seen:?}");
+        assert!(seen.contains(&start_ctrl), "a control point is among them");
+        let at = c.document().point_pos(start_ctrl).unwrap();
+        assert!(c.move_entities(&[start_ctrl], Vec2::new(1.0, 2.0), Units::Mm));
+        let to = c.document().point_pos(start_ctrl).unwrap();
+        assert!((to.x - at.x - 1.0).abs() < 1e-6 && (to.y - at.y - 2.0).abs() < 1e-6);
     }
 
     /// #646: Alt-dragging a joint detaches the grabbed curve's end; a plain

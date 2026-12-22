@@ -220,6 +220,8 @@ pub enum Shell {
     ToggleShortcuts,
     /// Show or hide the Brushes pane (#435).
     ToggleBrushes,
+    /// Show or hide the Colours pane (#623).
+    ToggleColours,
     /// Add a `.locusbrush` file to the library, or write the brushes in
     /// `ViewState::brush_export` to one (#435).
     ImportBrushes,
@@ -1189,6 +1191,16 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Canvas,
         Op::Shell(Shell::ToggleBrushes),
     ),
+    a(
+        "view.colours",
+        "Colours",
+        Group::Automation,
+        &["colour", "color", "scheme", "palette", "swatch"],
+        "Show or hide the Colours pane",
+        &[],
+        KeyScope::Canvas,
+        Op::Shell(Shell::ToggleColours),
+    ),
     // ── App bar (#324, design §2, §6.1) ──
     a(
         "file.save",
@@ -1481,7 +1493,7 @@ pub const DISPLAY_MENU: &[Item] = &[
 ];
 
 /// The View menu's layout part, after the panes.
-pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.reset_layout")];
+pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.colours"), A("view.reset_layout")];
 
 /// Help menu: the shortcut map (design §5.1).
 pub const HELP_MENU: &[Item] = &[A("view.shortcuts")];
@@ -1781,8 +1793,11 @@ impl Registry {
         // A button, tab or pane that has the focus leaves the chords and the
         // function keys to us (Ctrl+F6 moves on from it, #642), but keeps the
         // plain keys: Space and Enter press it, the arrows move in it.
-        let on_a_control = ctx.egui_wants_keyboard_input();
-        let canvas_free = over_canvas && cx.state.accepts_keys();
+        let on_a_control = on_a_control(ctx, cx.state.view.canvas_id);
+        // With the canvas focused (Ctrl+F6 or a click) its keys work wherever
+        // the pointer is: a keyboard-only user has no pointer on it.
+        let canvas_free = (over_canvas || canvas_focused(ctx, cx.state.view.canvas_id))
+            && cx.state.accepts_keys();
         let select_mode = cx.state.tool() == Tool::Select && cx.state.modify().is_none();
         for &(sc, i) in &self.keys {
             let a = &self.actions[i];
@@ -1815,6 +1830,18 @@ impl Registry {
             }
         }
     }
+}
+
+/// Is the keyboard on a button, tab, pane or text box? The drawing area
+/// does not count: it has the focus after every click (since #780), and the
+/// plain-key shortcuts (Delete, tool letters) must still reach it. It keeps
+/// only the keys it owns, which no action binds (see the test below).
+pub fn on_a_control(ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
+    ctx.egui_wants_keyboard_input() && !canvas_focused(ctx, canvas)
+}
+
+fn canvas_focused(ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
+    canvas.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
 }
 
 /// Plain keys match with Shift but not Command or Alt held, as the
@@ -1951,6 +1978,36 @@ pub fn show_one(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// #642: the focused canvas owns the arrows, + = -, [ ], Enter and Esc
+    /// as plain keys; no action may also bind one (the a12 run suspected a
+    /// clash with "=": there is none, and this keeps it so). Chords with
+    /// Ctrl/Cmd (zoom, Ctrl+], Ctrl+F6) are not plain keys.
+    #[test]
+    fn no_action_binds_a_plain_key_the_canvas_owns() {
+        let r = Registry::default();
+        let owned = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Plus,
+            Key::Equals,
+            Key::Minus,
+            Key::OpenBracket,
+            Key::CloseBracket,
+            Key::Enter,
+            Key::Escape,
+        ];
+        for &(sc, i) in &r.keys {
+            let plain = !sc.modifiers.command && !sc.modifiers.ctrl && !sc.modifiers.alt;
+            assert!(
+                !(plain && owned.contains(&sc.logical_key)),
+                "{:?} binds a canvas key",
+                r.actions[i].id
+            );
+        }
+    }
 
     #[test]
     fn ids_are_unique_and_namespaced() {
