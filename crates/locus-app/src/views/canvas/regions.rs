@@ -157,26 +157,45 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
 
 /// Colours of the region overlays, by theme.
 pub(crate) struct Tints {
-    hover: Color32,
-    selected: Color32,
+    pub(crate) hover: Color32,
+    pub(crate) selected: Color32,
     pub(crate) target: Color32,
     pub(crate) tool: Color32,
-    result: Color32,
+    pub(crate) result: Color32,
 }
 
 impl Tints {
-    pub(crate) fn new(dark: bool) -> Self {
-        let result = if dark {
-            Color32::from_rgb(45, 200, 190)
-        } else {
-            Color32::from_rgb(0, 140, 135)
-        };
-        Self {
-            hover: Color32::from_rgb(240, 180, 40),
-            selected: Color32::from_rgb(240, 120, 30),
-            target: Color32::from_rgb(70, 130, 240),
-            tool: Color32::from_rgb(230, 70, 70),
-            result,
+    /// The tints of the theme the canvas is drawn in, high contrast
+    /// included: each is 3.2:1 or better against the canvas (4.7:1 in high
+    /// contrast), which a test holds (#642).
+    pub(crate) fn themed(ctx: &egui::Context, dark: bool) -> Self {
+        Self::with(dark, crate::theme::high_contrast(ctx))
+    }
+
+    pub(crate) fn with(dark: bool, high: bool) -> Self {
+        let rgb = Color32::from_rgb;
+        match (dark, high) {
+            (true, _) => Self {
+                hover: rgb(240, 180, 40),
+                selected: rgb(240, 120, 30),
+                target: rgb(70, 130, 240),
+                tool: rgb(230, 70, 70),
+                result: rgb(45, 200, 190),
+            },
+            (false, false) => Self {
+                hover: rgb(175, 131, 29),
+                selected: rgb(216, 108, 27),
+                target: rgb(70, 130, 240),
+                tool: rgb(230, 70, 70),
+                result: rgb(0, 140, 135),
+            },
+            (false, true) => Self {
+                hover: rgb(144, 108, 24),
+                selected: rgb(177, 88, 22),
+                target: rgb(60, 111, 206),
+                tool: rgb(204, 62, 62),
+                result: rgb(0, 127, 122),
+            },
         }
     }
 }
@@ -1420,7 +1439,7 @@ impl AppState {
         if self.tools.dragging {
             return;
         }
-        let t = Tints::new(dark);
+        let t = Tints::themed(painter.ctx(), dark);
         let view = &self.view.camera;
         let shade = |k: &RegionKey, c: Color32| {
             if let Some(r) = self.region(k) {
@@ -2649,7 +2668,7 @@ mod tests {
         assert_eq!(c.combine_blocker(), None);
         // Both sides read over the black fill: blue and red bands edged in
         // white, and outlines.
-        let t = Tints::new(false);
+        let t = Tints::with(false, false);
         c.view.display.fills = true;
         c.view.camera.center = Vec2::new(20.0, 20.0);
         let (colours, _) = painted(&c, false);

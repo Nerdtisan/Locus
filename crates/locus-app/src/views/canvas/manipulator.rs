@@ -482,11 +482,7 @@ impl AppState {
             frame.draw_preview(&ghost);
         }
         let hot = t.grip.map(|(g, _, _)| g);
-        let colors = [
-            Color32::from_rgb(230, 80, 80),
-            Color32::from_rgb(80, 190, 90),
-            frame.pal.selected,
-        ];
+        let colors = [frame.pal.axis_x, frame.pal.axis_y, frame.pal.selected];
         g.draw(frame.painter, hot, colors);
         let units = frame.units;
         let label = if self.tools.typed.is_empty() {

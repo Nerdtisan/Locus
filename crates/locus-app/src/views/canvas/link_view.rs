@@ -320,7 +320,7 @@ impl AppState {
         painter
             .ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(v.until - now));
-        let t = Tints::new(dark);
+        let t = Tints::themed(painter.ctx(), dark);
         let view = &self.view.camera;
         for (a, b) in &f.hatch {
             painter.line_segment(
