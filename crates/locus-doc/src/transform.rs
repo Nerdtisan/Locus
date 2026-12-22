@@ -583,7 +583,7 @@ fn pin(
         commands: cmds,
     })
     .map_err(refused)?;
-    Ok(Sketcher::new(ed.into_document()))
+    Ok(Sketcher::planning(ed.into_document()))
 }
 
 /// What constraints tie to the selection `all`, directly or through one

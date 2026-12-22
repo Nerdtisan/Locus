@@ -1038,7 +1038,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     self.status.frame_ms
                 ));
                 let n = self.state.selection.items.len();
-                let shown = ui.label(if n == 0 {
+                let regions = self.state.selection.regions.selected.len();
+                let shown = ui.label(if n == 0 && regions > 0 {
+                    crate::views::objects::regions_selected_text(regions)
+                } else if n == 0 {
                     "Nothing selected".to_owned()
                 } else {
                     format!("{n} selected")
@@ -1336,7 +1339,11 @@ impl eframe::App for App {
         self.plugins
             .windows(ui.ctx(), &mut self.state, &mut self.files);
         #[cfg(target_arch = "wasm32")]
-        self.plugins.windows(ui.ctx(), &mut self.state);
+        {
+            self.plugins.windows(ui.ctx(), &mut self.state);
+            self.plugins
+                .exchange(&mut self.files, &self.state, &self.settings);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.update(ui.ctx(), &mut self.state);
         let tk = crate::theme::tokens(ui);
@@ -1850,6 +1857,23 @@ mod frame_profile {
             st.regions().len()
         );
         {
+            // Select all regions on the whole drawing (#817).
+            let t = Instant::now();
+            let n = rig.app.state.select_regions(false);
+            println!("select all regions: {n} in {:.1} ms", msi(t));
+            for k in 0..3 {
+                let t = Instant::now();
+                rig.frame(vec![Event::PointerMoved(pos2(700.0 + k as f32, 400.0))]);
+                println!("  frame with every region selected: {:.1} ms", msi(t));
+            }
+            rig.app.state.clear_selection();
+            for k in 0..3 {
+                let t = Instant::now();
+                rig.frame(vec![Event::PointerMoved(pos2(700.0 + k as f32, 401.0))]);
+                println!("  frame with nothing selected: {:.1} ms", msi(t));
+            }
+        }
+        {
             // A move of a small piece of the drawing: it re-detects at once.
             let ids: Vec<_> = rig
                 .app
@@ -1861,6 +1885,7 @@ mod frame_profile {
                 .take(40)
                 .collect();
             for k in 0..3 {
+                let t_plan = Instant::now();
                 let plan = locus_doc::transform::transform(
                     rig.app.state.document(),
                     &ids,
@@ -1871,16 +1896,19 @@ mod frame_profile {
                     false,
                 );
                 let Ok(plan) = plan else { break };
+                let planned = msi(t_plan);
                 let t = Instant::now();
                 rig.app.state.apply(&plan.command).unwrap();
                 let a = msi(t);
                 let t0 = Instant::now();
                 rig.frame(vec![Event::PointerMoved(pos2(700.0, 400.0))]);
-                println!(
-                    "move #{k}: apply (detects) {a:.1} ms, next frame {:.1} ms",
-                    msi(t0)
-                );
+                let frame = msi(t0);
+                let t_undo = Instant::now();
                 rig.app.state.undo();
+                println!(
+                    "move #{k}: plan {planned:.1} ms, apply (detects) {a:.1} ms, next frame {frame:.1} ms, undo {:.1} ms",
+                    msi(t_undo)
+                );
             }
         }
         rig.app.state.request_fit();

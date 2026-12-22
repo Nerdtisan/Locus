@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use locus_doc::generated::{GenEntity, GenPath, GeneratedGeometry, PluginRef};
+use locus_doc::{Command, Geom};
 use locus_geom::Vec2;
 use locus_mcp::policy::RateLimiter;
 use locus_mcp::server::DOCUMENT_URI;
@@ -609,6 +610,120 @@ async fn export_returns_bytes_and_respects_validation() {
         .await
         .unwrap_err();
     assert!(matches!(err, ToolError::BadArguments(_)));
+}
+
+/// #826: the question says that errors will be ignored, with their number,
+/// only when `force` is set and there are some.
+#[tokio::test]
+async fn the_export_question_says_when_errors_will_be_ignored() {
+    let asking = Grants {
+        export: true,
+        ..Grants::default()
+    };
+    let questions = |t: &T| -> Vec<String> {
+        let asked = t.approver.asked.lock().unwrap();
+        asked.iter().map(|r| r.summary.clone()).collect()
+    };
+    let force = json!({"format": "svg", "force": true});
+
+    let t = setup("open.locus", asking, true);
+    let Ok(Output::File { info, .. }) = t.call("export", force.clone()).await else {
+        panic!("expected a file")
+    };
+    let errors = info["validation"]["errors"].as_u64().unwrap();
+    assert!(errors > 0);
+    let s = if errors == 1 { "" } else { "s" };
+    assert_eq!(
+        questions(&t),
+        [format!(
+            "export the document as svg. It has {errors} error{s}, which will be ignored."
+        )]
+    );
+    // Without `force` nothing is ignored, and nothing is said.
+    assert!(t.call("export", json!({"format": "svg"})).await.is_err());
+    assert_eq!(questions(&t)[1], "export the document as svg");
+
+    // `force` on a drawing with no errors says nothing either.
+    let t = setup("plate.locus", asking, true);
+    assert!(t.call("export", force.clone()).await.is_ok());
+    assert_eq!(questions(&t), ["export the document as svg"]);
+
+    // Denied: nothing comes back.
+    let t = setup("open.locus", asking, false);
+    let err = t.call("export", force.clone()).await.unwrap_err();
+    assert!(matches!(err, ToolError::Declined));
+
+    // Already allowed: no question, and the export runs as before.
+    let t = setup("open.locus", all(), false);
+    assert!(t.call("export", force).await.is_ok());
+    assert!(questions(&t).is_empty());
+}
+
+/// Draws one more open line while the question is on screen, then allows.
+struct DrawsThenAllows(Arc<Mutex<Headless>>);
+
+impl Approver for DrawsThenAllows {
+    fn ask(&self, _: ApprovalRequest, reply: tokio::sync::oneshot::Sender<bool>) {
+        let mut h = self.0.lock().unwrap();
+        let layer = locus_doc::Document::default_layer();
+        let mut add = |geom| {
+            h.sketcher
+                .apply(&Command::AddEntity {
+                    layer,
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let pos = |x| Geom::Point {
+            pos: Vec2::new(x, 500.0),
+        };
+        let (start, end) = (add(pos(500.0)), add(pos(600.0)));
+        add(Geom::Line { start, end });
+        let _ = reply.send(true);
+    }
+}
+
+/// #826: a change made while the question is open is not exported: the file is
+/// the drawing that was asked about.
+#[tokio::test]
+async fn a_forced_export_writes_the_drawing_that_was_asked_about() {
+    let force = json!({"format": "svg", "force": true});
+    let export = |server: LocusServer| {
+        let Value::Object(args) = force.clone() else {
+            unreachable!()
+        };
+        async move {
+            match server.call("export", args).await {
+                Some(Ok(Output::File { bytes, .. })) => bytes,
+                other => panic!("expected a file: {other:?}"),
+            }
+        }
+    };
+    let asked = export(setup("open.locus", all(), false).server).await;
+
+    let ws = Arc::new(Mutex::new(Headless::new(fixture("open.locus"))));
+    let asking = Grants {
+        export: true,
+        ..Grants::default()
+    };
+    let server = LocusServer::new(
+        Arc::new(Inline(ws.clone())),
+        Arc::new(DrawsThenAllows(ws.clone())),
+        asking,
+        Options::default(),
+    );
+    assert_eq!(export(server).await, asked);
+    // The line was drawn: a later export has it.
+    let later = LocusServer::new(
+        Arc::new(Inline(ws)),
+        Arc::new(Answer::default()),
+        all(),
+        Options::default(),
+    );
+    assert_ne!(export(later).await, asked);
 }
 
 // ── Caps and rate limits (§16.4) ───────────────────────────────────────────

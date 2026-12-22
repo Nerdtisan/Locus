@@ -222,7 +222,7 @@ impl Cubic {
             return;
         }
         if let Some(pieces) = self.biarc()
-            && self.max_error(&pieces) <= tol
+            && self.fits(&pieces, tol)
         {
             out.extend(pieces);
             return;
@@ -286,8 +286,11 @@ impl Cubic {
         Some([first, second])
     }
 
-    /// Largest distance from sampled curve points to the nearest piece.
-    fn max_error(&self, pieces: &[Piece]) -> f64 {
+    /// Whether the largest distance from sampled curve points to the
+    /// nearest piece, and from the pieces' own points to the curve, is within
+    /// `tol`. It stops at the first point that is not, since the answer
+    /// cannot change (#818).
+    fn fits(&self, pieces: &[Piece], tol: f64) -> bool {
         let mut worst = 0.0f64;
         for i in 0..=SAMPLES {
             let q = self.eval(i as f64 / SAMPLES as f64);
@@ -296,17 +299,34 @@ impl Cubic {
                 .map(|p| p.distance_to(q))
                 .fold(f64::INFINITY, f64::min);
             worst = worst.max(d);
+            if worst > tol {
+                return false;
+            }
         }
         // The biarc must also not stray: its own ends are checked via the
         // reverse measure on its midpoints.
-        let fine = self.flatten(5e-5);
+        let fine = Polyline::new(self.flatten(5e-5));
+        let mut hint = 0;
         for p in pieces {
+            // An arc's angles are worked out once, not for every sample (the
+            // same sums as [`Piece::eval`], so the same points).
+            let arc = match p {
+                Piece::Arc(a) => Some((a.center, a.start_angle(), a.sweep(), a.radius())),
+                Piece::Line(_) => None,
+            };
             for k in 1..SAMPLES {
-                let s = p.eval(k as f64 / SAMPLES as f64);
-                worst = worst.max(polyline_distance(&fine, s));
+                let t = k as f64 / SAMPLES as f64;
+                let s = match (arc, p) {
+                    (Some((c, a0, sweep, r)), _) => c + Vec2::from_angle(a0 + sweep * t) * r,
+                    (None, p) => p.eval(t),
+                };
+                worst = worst.max(fine.distance(s, &mut hint));
+                if worst > tol {
+                    return false;
+                }
             }
         }
-        worst
+        worst <= tol
     }
 }
 
@@ -332,6 +352,97 @@ impl Piece {
             Piece::Line(l) => (l.a, l.b),
             Piece::Arc(a) => (a.start, a.end),
         }
+    }
+}
+
+/// A polyline with each segment's box kept, so the nearest segment to many
+/// points is found without measuring every segment each time (#818). The
+/// answer is the one [`polyline_distance`] gives, bit for bit: a segment is
+/// passed over only when its box is farther than the best so far by more
+/// than any rounding.
+struct Polyline {
+    points: Vec<Vec2>,
+    /// `(min x, min y, max x, max y)` of segment `i`, from `points[i]` to
+    /// `points[i + 1]`.
+    boxes: Vec<[f64; 4]>,
+    /// The box of each run of [`BLOCK`] segments.
+    blocks: Vec<[f64; 4]>,
+}
+
+/// Segments to a block in [`Polyline`].
+const BLOCK: usize = 8;
+
+/// The box that holds both `a` and `b`.
+fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// How far `p` is from the box `b` (squared; 0 inside).
+fn box_gap_sq(b: &[f64; 4], p: Vec2) -> f64 {
+    let dx = (b[0] - p.x).max(p.x - b[2]).max(0.0);
+    let dy = (b[1] - p.y).max(p.y - b[3]).max(0.0);
+    dx * dx + dy * dy
+}
+
+impl Polyline {
+    fn new(points: Vec<Vec2>) -> Self {
+        let boxes = points
+            .windows(2)
+            .map(|w| {
+                [
+                    w[0].x.min(w[1].x),
+                    w[0].y.min(w[1].y),
+                    w[0].x.max(w[1].x),
+                    w[0].y.max(w[1].y),
+                ]
+            })
+            .collect::<Vec<[f64; 4]>>();
+        let blocks = boxes
+            .chunks(BLOCK)
+            .filter_map(|c| c.iter().copied().reduce(join))
+            .collect();
+        Self {
+            points,
+            boxes,
+            blocks,
+        }
+    }
+
+    /// Distance from `p` to the nearest segment. `hint` is where the last
+    /// point's nearest segment was (the next point is usually close by):
+    /// starting there makes the best so far tight at once.
+    fn distance(&self, p: Vec2, hint: &mut usize) -> f64 {
+        let n = self.boxes.len();
+        if n == 0 {
+            return f64::INFINITY;
+        }
+        let seg = |i: usize| Line::new(self.points[i], self.points[i + 1]).distance_to(p);
+        let start = (*hint).min(n - 1);
+        let mut best = seg(start);
+        *hint = start;
+        for (k, block) in self.blocks.iter().enumerate() {
+            let reach = best + 1e-9;
+            if box_gap_sq(block, p) > reach * reach {
+                continue;
+            }
+            for i in k * BLOCK..((k + 1) * BLOCK).min(n) {
+                let reach = best + 1e-9;
+                if i == start || box_gap_sq(&self.boxes[i], p) > reach * reach {
+                    continue;
+                }
+                let d = seg(i);
+                if d < best {
+                    best = d;
+                    *hint = i;
+                }
+            }
+        }
+        best
     }
 }
 
@@ -420,6 +531,116 @@ mod tests {
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)
+    }
+
+    /// Curves of the kind a trace makes: short, with ends and handles
+    /// scattered over a few millimetres, from a fixed sequence.
+    fn trace_like(n: usize) -> Vec<Cubic> {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| {
+                let (ox, oy) = (next() * 500.0, next() * 500.0);
+                let mut q = || v(ox + next() * 14.0 - 7.0, oy + next() * 14.0 - 7.0);
+                Cubic::new(q(), q(), q(), q())
+            })
+            .collect()
+    }
+
+    /// The nearest-segment search with boxes (#818) is the plain search,
+    /// to the last bit, so the arcs a curve is fitted with are unchanged.
+    #[test]
+    fn the_box_search_gives_the_distance_the_plain_one_does() {
+        let curves = trace_like(300);
+        let mut points = 0;
+        for c in &curves {
+            let fine = c.flatten(5e-5);
+            let poly = Polyline::new(fine.clone());
+            let mut hint = 0;
+            for k in 0..=60 {
+                let t = f64::from(k) / 60.0;
+                // On the curve, near it and far from it.
+                for off in [0.0, 0.003, 0.4, 25.0] {
+                    let q = c.eval(t) + v(off, -off * 0.5);
+                    let want = polyline_distance(&fine, q);
+                    assert_eq!(poly.distance(q, &mut hint).to_bits(), want.to_bits());
+                    points += 1;
+                }
+            }
+        }
+        assert!(points > 10_000);
+    }
+
+    /// The old whole-error measure, kept as the oracle for [`Cubic::fits`].
+    fn max_error_old(c: &Cubic, pieces: &[Piece]) -> f64 {
+        let mut worst = 0.0f64;
+        for i in 0..=SAMPLES {
+            let q = c.eval(i as f64 / SAMPLES as f64);
+            let d = pieces
+                .iter()
+                .map(|p| p.distance_to(q))
+                .fold(f64::INFINITY, f64::min);
+            worst = worst.max(d);
+        }
+        let fine = c.flatten(5e-5);
+        for p in pieces {
+            for k in 1..SAMPLES {
+                let s = p.eval(k as f64 / SAMPLES as f64);
+                worst = worst.max(polyline_distance(&fine, s));
+            }
+        }
+        worst
+    }
+
+    /// Stopping at the first point that is off, and the box search, give the
+    /// answer the plain measure does, for fits that pass and fits that fail,
+    /// and the fitted arcs are what they were.
+    #[test]
+    fn fits_is_the_old_error_within_the_tolerance() {
+        let (mut yes, mut no) = (0, 0);
+        for c in trace_like(400)
+            .into_iter()
+            .chain([s_curve(), loop_free_arch()])
+        {
+            let Some(pieces) = c.biarc() else { continue };
+            let err = max_error_old(&c, &pieces);
+            for tol in [
+                err * 0.5,
+                err * 0.999_999,
+                err,
+                err * 1.000_001,
+                err * 2.0,
+                1e-3,
+            ] {
+                let want = err <= tol;
+                assert_eq!(c.fits(&pieces, tol), want, "tol {tol} err {err}");
+                if want {
+                    yes += 1;
+                } else {
+                    no += 1;
+                }
+            }
+        }
+        assert!(yes > 200 && no > 200, "{yes} fits, {no} misfits");
+    }
+
+    /// Times the fit of many trace-like curves.
+    #[test]
+    #[ignore = "profiling"]
+    fn fit_speed() {
+        let curves = trace_like(3000);
+        let t = std::time::Instant::now();
+        let n: usize = curves.iter().map(|c| c.to_pieces(1e-3).len()).sum();
+        println!(
+            "to_pieces: {:.3} ms each, {:.1} pieces each",
+            t.elapsed().as_secs_f64() * 1e3 / curves.len() as f64,
+            n as f64 / curves.len() as f64
+        );
     }
 
     fn s_curve() -> Cubic {
