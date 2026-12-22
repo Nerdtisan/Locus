@@ -3182,6 +3182,74 @@ mod clicks {
         }
     }
 
+    /// #642: a quick Shift+click on a scheme colour (the key down and up in
+    /// the one frame that holds the click) still outlines, and a quick plain
+    /// click still fills: the click's own modifiers decide, not the frame's.
+    #[test]
+    fn a_quick_click_on_a_scheme_colour_fills_and_a_quick_shift_click_outlines() {
+        for held in [Modifiers::NONE, Modifiers::SHIFT] {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::RectCorner);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            let region = rig.app.state.regions()[0].clone();
+            rig.app.state.selection.items.clear();
+            rig.app
+                .state
+                .selection
+                .regions
+                .selected
+                .insert(region.key.clone());
+            rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+                uid: 1,
+                name: "Autumn".to_owned(),
+                colours: vec![locus_export::library::LibColour {
+                    name: String::new(),
+                    rgb: [183, 65, 14],
+                }],
+            }];
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let tiles = rig.find(egui::Role::Button, "#b7410e");
+            let Some(tile) = tiles.first() else {
+                panic!("the scheme's colour isn't in the pane");
+            };
+            let at = tile.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: held,
+            };
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(vec![button(true), button(false)]);
+            rig.frame(Vec::new());
+            let outlined = region.outer.edges.iter().all(|e| {
+                let id = locus_doc::EntityId::new(e.source);
+                rig.app
+                    .state
+                    .document()
+                    .entity(id)
+                    .is_some_and(|e| e.style.stroke == locus_doc::Stroke::Colour([183, 65, 14]))
+            });
+            let filled = rig
+                .app
+                .state
+                .resolved_fill(&region.key)
+                .is_some_and(|f| f.fill.colour() == Some([183, 65, 14]));
+            assert_eq!(outlined, held == Modifiers::SHIFT, "outline, {held:?}");
+            assert_eq!(filled, held == Modifiers::NONE, "fill, {held:?}");
+        }
+    }
+
     /// #744: in a draw tool Tab moves between the on-canvas fields only.
     /// It used to move the keyboard focus too, so Enter after two Tabs
     /// placed the shape and pressed whatever had the focus (a menu).
