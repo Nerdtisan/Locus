@@ -1,6 +1,6 @@
-# ADR-0024: Screen readers on the web build and on Linux (proposed)
+# ADR-0024: Screen readers on the web build and on Linux
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Spec:** `docs/SPEC.md §3` (web and Linux targets), §2 (dependency licences and advisories), §12.19
 - **Issue:** Nerdtisan/Locus#642, Nerdtisan/Locus#761
@@ -124,20 +124,24 @@ request to move is open with no change yet (AccessKit/accesskit#881).
 
 ## Decision
 
-**For the owner to decide.** Recommended:
+Decided by the owner on 2026-12-23.
 
-- **Web:** approve a throwaway trial of **W2**, measured the same way as above. Use it if it holds up and
-  the owner accepts a young one-author dependency; otherwise build **W1**. Either way it starts switched
-  off, behind a button, and `ACCESSIBILITY.md` claims nothing until a screen reader user has tried it.
-- **Linux:** **L1**, keep the shim. The real adapter works with Locus, so this is now only a policy
-  choice. Choose L2 if Linux support should not wait for upstream: it is a small change, but it loosens
-  `deny.toml` for three unmaintained (not known-vulnerable) crates.
+- **Web: W1, our own hidden ARIA copy.** It starts switched off, behind a button, and
+  `ACCESSIBILITY.md` claims nothing until a screen reader user has tried it. It is written from our own
+  design and the ARIA and egui documentation. The throwaway prototype is a starting point, not the code
+  to ship.
+- **W2 was not tried.** It was never downloaded as a dependency, built or measured, so nothing here says
+  whether it works.
+- **Linux: L1, keep the shim** until AccessKit moves to zbus 6 (#761). The owner's decision of
+  2026-12-16 stands.
 
 ## Consequences
 
-- Nothing changes until the owner decides. `deny.toml`, `Cargo.lock` and the shim are untouched.
-- Under L1, revisit when AccessKit/accesskit#881 closes (#761 lists the steps).
-- A web route needs follow-up work whichever option is chosen: role mapping for the Objects list, and a
-  first pass with a real screen reader.
-- The virtualised Objects list limits what a screen reader can reach on every platform. That is worth its
-  own issue.
+- `deny.toml`, `Cargo.lock` and the shim are unchanged. No new dependency.
+- The web work is its own ticket under M7, in stages: role mapping (including the Objects list),
+  actions, and a first pass with a real screen reader.
+- We maintain the mirror ourselves, and must follow egui's AccessKit tree when egui is upgraded.
+- Revisit Linux when AccessKit/accesskit#881 closes (#761 lists the steps).
+- The virtualised Objects list limits what a screen reader can browse on every platform. Keyboard
+  access to every row is #842.
+- "Still needs a real screen reader" above stays open: deciding the route has not tested any of it.
