@@ -23,9 +23,11 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   says which ("Point 3 of 8: x, y"); it is marked as a polite live region, but **no screen
   reader has been tried on it yet**. With a point selected,
   the Inspector's X and Y boxes move it, as dragging would.
-- The Browser has an **Objects** list (open by default): every object in the drawing as a named
-  row ("Line 6, 100.000 mm, Layer 1"), grouped by layer. Pressing a row selects that object, and
-  the list shows what the drawing area selects. The drawing area itself carries a one-sentence
+- The Browser has an **Objects** list, closed by default because it gets long quickly (the heading
+  reads "Objects, 12", with whether it is open or closed, and egui remembers the choice): every
+  object in the drawing as a named row ("Line 6, 100.000 mm, Layer 1"), grouped by layer. Pressing
+  a row selects that object. Picking in the drawing area never opens the list; once open it shows
+  what the drawing area selects. The drawing area itself carries a one-sentence
   description ("12 objects, 3 closed regions, fully constrained, 240 mm by 160 mm"), and the
   status bar says what is selected in words. **No screen reader has been tried on any of this.**
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
