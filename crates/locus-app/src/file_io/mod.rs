@@ -1302,15 +1302,15 @@ impl FileIo {
                 let one_file = self.deferred.is(&panel.format);
                 if !one_file {
                     crate::theme::checkbox(
-                    ui,
-                    &mut panel.per_layer,
-                    "Export each layer as a separate file",
-                )
-                .on_hover_text(if cfg!(target_arch = "wasm32") {
-                    "One file per layer on the same canvas, downloaded as a .zip."
-                } else {
-                    "One file per layer on the same canvas, written to a folder you pick."
-                });
+                        ui,
+                        &mut panel.per_layer,
+                        "Export each layer as a separate file",
+                    )
+                    .on_hover_text(if cfg!(target_arch = "wasm32") {
+                        "One file per layer on the same canvas, downloaded as a .zip."
+                    } else {
+                        "One file per layer on the same canvas, written to a folder you pick."
+                    });
                 }
                 if panel.per_layer && !one_file {
                     // Same page and origin on purpose (#457): LightBurn and
