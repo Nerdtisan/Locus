@@ -2563,13 +2563,13 @@ mod tests {
         assert_eq!(
             said,
             [
-                "Undid Add entity. 2 more to undo",
-                "Undid Add entity. 1 more to undo",
-                "Undid Add entity. Nothing more to undo",
+                "Undid Add point. 2 more to undo",
+                "Undid Add point. 1 more to undo",
+                "Undid Add point. Nothing more to undo",
             ]
         );
         c.redo();
-        assert_eq!(c.hint(), "Redid Add entity. 2 more to redo");
+        assert_eq!(c.hint(), "Redid Add point. 2 more to redo");
     }
 
     #[test]
@@ -2587,14 +2587,14 @@ mod tests {
         assert!(c.apply(&cmd).is_ok());
         let after = c.doc.sketcher.document().clone();
         assert_ne!(after, before);
-        assert_eq!(c.undo_label(), Some("Add entity"));
-        assert_eq!(c.undo().as_deref(), Some("Add entity"));
+        assert_eq!(c.undo_label(), Some("Add point"));
+        assert_eq!(c.undo().as_deref(), Some("Add point"));
         // IDs are never reused, so only the contents are compared.
         let same = |a: &Document, b: &Document| {
             a.entities() == b.entities() && a.constraints() == b.constraints()
         };
         assert!(same(c.doc.sketcher.document(), &before));
-        assert_eq!(c.redo_label(), Some("Add entity"));
+        assert_eq!(c.redo_label(), Some("Add point"));
         c.redo();
         assert!(same(c.doc.sketcher.document(), &after));
         assert_eq!(c.doc.scene.items.len(), after.entities().len());

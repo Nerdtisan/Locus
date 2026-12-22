@@ -374,22 +374,37 @@ pub enum Command {
     },
 }
 
+/// What an object is called in an undo label: the words the Objects list
+/// uses for each kind (#642), so the two places never disagree.
+fn kind_word(kind: EntityKind) -> &'static str {
+    match kind {
+        EntityKind::Point => "point",
+        EntityKind::Line => "line",
+        EntityKind::Circle => "circle",
+        EntityKind::Arc => "arc",
+        EntityKind::Bezier => "Bézier",
+        EntityKind::Text => "text",
+    }
+}
+
 impl Command {
-    /// Undo-menu label.
+    /// Undo-menu label. It is said aloud ("Undid Add line"), so it names
+    /// what the person did, not the data model (no "entity", #642).
     #[must_use]
     pub fn label(&self) -> String {
         match self {
-            Command::AddEntity { .. } => "Add entity".to_owned(),
-            Command::ModifyEntity { .. } => "Modify entity".to_owned(),
-            Command::DeleteEntity { .. } => "Delete entity".to_owned(),
-            Command::ToggleConstruction { .. } => "Toggle construction".to_owned(),
+            Command::AddEntity { geom, .. } => format!("Add {}", kind_word(geom.kind())),
+            Command::ModifyEntity { geom, .. } => format!("Change {}", kind_word(geom.kind())),
+            // Only the id is known here, not what kind of object it was.
+            Command::DeleteEntity { .. } => "Delete object".to_owned(),
+            Command::ToggleConstruction { .. } => "Switch construction".to_owned(),
             Command::SetConstruction { construction, .. } => if *construction {
                 "Make construction"
             } else {
                 "Make normal"
             }
             .to_owned(),
-            Command::SetStyle { .. } => "Set style".to_owned(),
+            Command::SetStyle { .. } => "Change style".to_owned(),
             Command::AddBrush { .. } => "Add brush".to_owned(),
             Command::EditBrush { .. } => "Edit brush".to_owned(),
             Command::RemoveBrush { .. } => "Delete brush".to_owned(),
@@ -397,9 +412,11 @@ impl Command {
                 format!("Add {} constraint", constraint.name())
             }
             Command::RemoveConstraint { .. } => "Remove constraint".to_owned(),
-            Command::SetDimension { .. } => "Set dimension".to_owned(),
-            Command::SetDimensionEdge { .. } => "Set dimension edge".to_owned(),
-            Command::SetDriven { .. } => "Set driven".to_owned(),
+            Command::SetDimension { .. } => "Change dimension".to_owned(),
+            Command::SetDimensionEdge { .. } => "Change dimension edge".to_owned(),
+            // "driven" is the word the Constraints panel and menu use.
+            Command::SetDriven { driven: true, .. } => "Make dimension driven".to_owned(),
+            Command::SetDriven { driven: false, .. } => "Make dimension driving".to_owned(),
             Command::AddLayer { .. } => "Add layer".to_owned(),
             Command::SetLayerProps { .. } => "Change layer".to_owned(),
             Command::ReorderLayer { .. } => "Reorder layers".to_owned(),
@@ -3139,6 +3156,66 @@ mod tests {
 
     const L: LayerId = Document::default_layer();
 
+    /// #642: undo labels are said aloud ("Undid Add line"), so they name what
+    /// the person did, never the data model. Two checks: the labels of the
+    /// object commands by kind, and the source of `label()` itself, so a
+    /// command added later cannot bring "entity" back.
+    #[test]
+    fn undo_labels_never_say_entity() {
+        let p = EntityId::new(1);
+        let geoms = [
+            (Geom::Point { pos: Vec2::ZERO }, "point"),
+            (Geom::Line { start: p, end: p }, "line"),
+            (
+                Geom::Circle {
+                    center: p,
+                    radius: 1.0,
+                },
+                "circle",
+            ),
+        ];
+        for (geom, word) in geoms {
+            let add = Command::AddEntity {
+                layer: L,
+                construction: false,
+                style: Default::default(),
+                geom: geom.clone(),
+            };
+            assert_eq!(add.label(), format!("Add {word}"));
+            let change = Command::ModifyEntity { id: p, geom };
+            assert_eq!(change.label(), format!("Change {word}"));
+        }
+        assert_eq!(Command::DeleteEntity { id: p }.label(), "Delete object");
+        let c = ConstraintId::new(1);
+        assert_eq!(
+            Command::SetDriven {
+                id: c,
+                driven: true
+            }
+            .label(),
+            "Make dimension driven"
+        );
+        assert_eq!(
+            Command::SetDriven {
+                id: c,
+                driven: false
+            }
+            .label(),
+            "Make dimension driving"
+        );
+        // Every arm of `label()`: no string literal in it may say entity or
+        // entities (the variant names, `AddEntity` and the like, are fine).
+        let src = include_str!("command.rs");
+        let from = src.find("pub fn label(&self)").expect("label fn");
+        let to = from + src[from..].find("ApplySolution").expect("last arm");
+        for (i, text) in src[from..to].split('"').enumerate() {
+            assert!(
+                i % 2 == 0 || !text.to_lowercase().contains("entit"),
+                "{text}"
+            );
+        }
+    }
+
     fn add_pt(ed: &mut Editor, x: f64, y: f64) -> EntityId {
         let r = ed
             .apply(&Command::AddEntity {
@@ -3186,13 +3263,13 @@ mod tests {
         let original = ed.document().clone();
         let a = add_pt(&mut ed, 1.0, 2.0);
         let after = ed.document().clone();
-        assert_eq!(ed.undo().unwrap(), "Add entity");
+        assert_eq!(ed.undo().unwrap(), "Add point");
         assert!(same_content(ed.document(), &original));
         assert!(
             ed.document().next_id() > original.next_id(),
             "counter never rewinds"
         );
-        assert_eq!(ed.redo().unwrap(), "Add entity");
+        assert_eq!(ed.redo().unwrap(), "Add point");
         assert_eq!(ed.document(), &after);
         assert!(
             ed.document().entity(a).is_some(),
