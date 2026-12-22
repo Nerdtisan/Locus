@@ -2559,6 +2559,13 @@ mod clicks {
             Update,
             Keep,
             Escape,
+            Enter,
+            /// The greyed window was clicked while the question was open.
+            Greyed,
+            /// The answer opens a window of its own.
+            Opens,
+            /// A second question follows the first.
+            Chain,
             /// Answered after the user left for another program.
             Away,
             /// The window was closed while the question was open.
@@ -2566,24 +2573,41 @@ mod clicks {
             /// The user was in the main window, not the Export one.
             FromMain,
         }
-        for then in [
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Window {
+            Export,
+            Preferences,
+            Pane,
+        }
+        let all = [
             Then::Update,
             Then::Keep,
             Then::Escape,
+            Then::Enter,
+            Then::Greyed,
+            Then::Opens,
+            Then::Chain,
             Then::Away,
             Then::Closed,
             Then::FromMain,
-        ] {
+        ];
+        let windows = [Window::Export, Window::Preferences, Window::Pane];
+        for (window, then) in windows.into_iter().flat_map(|w| all.map(|t| (w, t))) {
             let mut rig = Rig::new();
             rig.ctx.set_embed_viewports(false);
-            // The Export window, when it is drawn: its id, and has it focus?
+            let start = match window {
+                Window::Export => "Export ",
+                Window::Preferences => "Preferences",
+                Window::Pane => "Inspector",
+            };
+            // The window under test, when drawn: its id, and has it focus?
             let export: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
             let in_export = Rc::new(Cell::new(false));
             let (seen, has_focus) = (export.clone(), in_export.clone());
             egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
                 let id = window.ids.this;
                 let title = window.builder.title.clone().unwrap_or_default();
-                let is_export = title.starts_with("Export ");
+                let is_export = title.starts_with(start);
                 if is_export {
                     seen.set(Some(id));
                 }
@@ -2597,11 +2621,19 @@ mod clicks {
                 };
                 let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
             });
-            rig.app.state.view.shell.push(crate::app::Shell::Export);
+            match window {
+                Window::Export => rig.app.state.view.shell.push(crate::app::Shell::Export),
+                Window::Preferences => rig.app.preferences.open(),
+                Window::Pane => rig.app.undock(
+                    crate::layout::Tab::Inspector,
+                    Pos2::ZERO,
+                    vec2(300.0, 300.0),
+                ),
+            }
             for _ in 0..4 {
                 rig.frame(vec![]);
             }
-            let id = export.get().unwrap();
+            let id = export.get().unwrap_or_else(|| panic!("{window:?}"));
             // The user works in it, then a machine is picked there.
             rig.focused = then == Then::FromMain;
             in_export.set(then != Then::FromMain);
@@ -2623,6 +2655,7 @@ mod clicks {
                 rig.frame(vec![]);
             }
 
+            let mut second = rig.app.state.view.profile_offer.clone();
             let mut asked = 0;
             let mut count = |out: egui::FullOutput| {
                 if let Some(w) = out.viewport_output.get(&id) {
@@ -2646,8 +2679,30 @@ mod clicks {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
+            if then == Then::Greyed {
+                in_export.set(true);
+                rig.focused = false;
+                count(rig.frame(vec![]));
+                in_export.set(false);
+                rig.focused = true;
+                for _ in 0..3 {
+                    count(rig.frame(vec![]));
+                }
+            }
+            let key = |key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
             match then {
-                Then::Update | Then::Keep | Then::FromMain => {
+                Then::Update
+                | Then::Keep
+                | Then::FromMain
+                | Then::Greyed
+                | Then::Opens
+                | Then::Chain => {
                     let label = if then == Then::Update {
                         "Update 1"
                     } else {
@@ -2657,33 +2712,66 @@ mod clicks {
                     count(rig.frame(vec![Event::PointerMoved(p)]));
                     count(rig.frame(vec![press(p, true)]));
                     count(rig.frame(vec![press(p, false)]));
+                    if then == Then::Opens {
+                        rig.app.state.view.shell.push(crate::app::Shell::Profiles);
+                    }
+                    if then == Then::Chain {
+                        // The second question opens as the first closes.
+                        assert!(rig.app.state.view.profile_offer.is_none());
+                        rig.app.state.view.profile_offer = second.take();
+                        for _ in 0..3 {
+                            count(rig.frame(vec![]));
+                        }
+                        assert_eq!(asked, 0, "{window:?}: not between the two");
+                        let p = button(&rig, "Keep as they are");
+                        let mut after = |out: egui::FullOutput| {
+                            if let Some(w) = out.viewport_output.get(&id) {
+                                asked += w
+                                    .commands
+                                    .iter()
+                                    .filter(|c| **c == egui::ViewportCommand::Focus)
+                                    .count();
+                            }
+                        };
+                        after(rig.frame(vec![Event::PointerMoved(p)]));
+                        after(rig.frame(vec![press(p, true)]));
+                        after(rig.frame(vec![press(p, false)]));
+                    }
                 }
-                Then::Escape => count(rig.frame(vec![Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }])),
+                Then::Escape => count(rig.frame(vec![key(egui::Key::Escape)])),
+                Then::Enter => count(rig.frame(vec![key(egui::Key::Enter)])),
                 Then::Away => {
                     rig.focused = false;
                     count(rig.frame(vec![]));
                     rig.app.state.view.profile_offer = None;
                 }
                 Then::Closed => {
-                    rig.app.files.close_export();
+                    match window {
+                        Window::Export => rig.app.files.close_export(),
+                        Window::Preferences => rig.app.preferences.close_window(),
+                        Window::Pane => rig.app.windows.clear(),
+                    }
                     rig.app.state.view.profile_offer = None;
                 }
             }
             for _ in 0..4 {
-                count(rig.frame(vec![]));
+                if let Some(w) = rig.frame(vec![]).viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
             }
             assert!(
                 rig.app.state.view.profile_offer.is_none(),
-                "{then:?}: answered"
+                "{window:?} {then:?}: answered"
             );
-            let back = matches!(then, Then::Update | Then::Keep | Then::Escape);
-            assert_eq!(asked, usize::from(back), "{then:?}");
+            let back = !matches!(
+                then,
+                Then::Opens | Then::Away | Then::Closed | Then::FromMain
+            );
+            assert_eq!(asked, usize::from(back), "{window:?} {then:?}");
         }
     }
 

@@ -509,7 +509,10 @@ pub(crate) fn message(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
 /// The user asked for the OS window `id`: [`come_to_front`] brings it to the
 /// front when it is next drawn (#712).
 pub(crate) fn ask_front(ctx: &Context, id: ViewportId) {
-    ctx.data_mut(|d| d.insert_temp(Id::unique(id).with("front"), true));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique(id).with("front"), true);
+        d.insert_temp(Id::unique(ASKED_FRONT), true);
+    });
 }
 
 /// Call inside the OS window `id`: takes the focus, once, if the user asked
@@ -518,6 +521,7 @@ pub(crate) fn ask_front(ctx: &Context, id: ViewportId) {
 pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
     let key = Id::unique(id).with("front");
     if !hidden && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some() {
+        ctx.data_mut(|d| d.insert_temp(Id::unique(ASKED_FRONT), true));
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
     }
 }
@@ -555,18 +559,17 @@ fn modal_opening(ctx: &Context, id: Id) -> bool {
 fn modal_opened(ctx: &Context, front: bool) {
     let before = ctx.memory(|m| m.focused());
     ctx.data_mut(|d| d.insert_temp(Id::unique(BEFORE), before));
-    // The window in use: opening this brings the main one over it.
-    if !modal_open(ctx) {
+    // The window in use: opening this brings the main one over it. A message
+    // following another keeps the first one's window.
+    let remembered = ctx.data_mut(|d| d.get_temp::<ViewportId>(Id::unique(BACK_TO)).is_some());
+    if !modal_open(ctx) && !remembered {
         let in_use = ctx.data_mut(|d| {
             d.get_temp::<ViewportId>(Id::unique(FOCUS))
                 .or_else(|| d.get_temp::<ViewportId>(Id::unique(IN_USE)))
         });
-        ctx.data_mut(|d| match in_use {
-            Some(id) => {
-                d.insert_temp(Id::unique(BACK_TO), id);
-            }
-            None => d.remove::<ViewportId>(Id::unique(BACK_TO)),
-        });
+        if let Some(id) = in_use {
+            ctx.data_mut(|d| d.insert_temp(Id::unique(BACK_TO), id));
+        }
     }
     let in_locus = ctx
         .data_mut(|d| d.get_temp::<bool>(Id::unique(APP_WAS_FOCUSED)))
@@ -702,6 +705,12 @@ const IN_USE: &str = "locus-window-in-use";
 const DRAWN: &str = "locus-windows-drawn";
 /// The window to bring back when the last question closes (#844).
 const BACK_TO: &str = "locus-window-behind-modal";
+/// A window asked for the front, or opened, since the last question was up.
+const TOOK_FRONT: &str = "locus-window-took-front";
+/// Set by [`ask_front`] and [`come_to_front`] on the pass they act.
+const ASKED_FRONT: &str = "locus-window-asked-front";
+/// The Locus windows drawn on the pass before.
+const DRAWN_LAST: &str = "locus-windows-drawn-last";
 
 /// Call inside each OS window that isn't the main one: notes that it has the
 /// focus, for [`app_focused`]. Its own input says so on the frame the focus
@@ -745,17 +754,7 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     let drawn = ctx
         .data_mut(|d| d.remove_temp::<Vec<ViewportId>>(Id::unique(DRAWN)))
         .unwrap_or_default();
-    // The last question closed: the window it covered comes back, if the
-    // user is still in Locus and it is still there. Never taken from
-    // another program (§16.4).
-    if before_modals > 0
-        && modals == 0
-        && let Some(back) = ctx.data_mut(|d| d.remove_temp::<ViewportId>(Id::unique(BACK_TO)))
-        && was_focused
-        && drawn.contains(&back)
-    {
-        ctx.send_viewport_cmd_to(back, ViewportCommand::Focus);
-    }
+    bring_back(ctx, modals, before_modals, was_focused, drawn);
     if before_modals > 0
         && modals == 0
         && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
@@ -770,6 +769,53 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     ctx.data_mut(|d| d.insert_temp(last_key, now));
     if last > 0 && now == 0 && was_focused {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    }
+}
+
+/// Once a frame, from [`return_focus`]: when the last question has closed,
+/// the window it covered comes back (#844).
+///
+/// It waits one frame, so a message that follows another keeps the window
+/// for the end. An answer that opens or raises a window wins, a window that
+/// has gone stays gone, and the focus is never taken from another program
+/// (§16.4) or from a window the user has since chosen.
+fn bring_back(
+    ctx: &Context,
+    modals: u32,
+    before_modals: u32,
+    was_focused: bool,
+    drawn: Vec<ViewportId>,
+) {
+    let took_now = ctx.data_mut(|d| {
+        let last = d
+            .get_temp::<Vec<ViewportId>>(Id::unique(DRAWN_LAST))
+            .unwrap_or_default();
+        let opened = drawn.iter().any(|id| !last.contains(id));
+        d.insert_temp(Id::unique(DRAWN_LAST), drawn.clone());
+        d.remove_temp::<bool>(Id::unique(ASKED_FRONT)).is_some() || opened
+    });
+    // While a question is up only its latest frame counts, the one it is
+    // answered on; after it, everything up to the return does.
+    let took = ctx.data_mut(|d| {
+        let before = modals == 0 && d.get_temp::<bool>(Id::unique(TOOK_FRONT)) == Some(true);
+        let took = before || took_now;
+        d.insert_temp(Id::unique(TOOK_FRONT), took);
+        took
+    });
+    if modals > 0 {
+        return;
+    }
+    if before_modals > 0 {
+        ctx.request_repaint();
+        return;
+    }
+    if let Some(back) = ctx.data_mut(|d| d.remove_temp::<ViewportId>(Id::unique(BACK_TO)))
+        && !took
+        && was_focused
+        && ctx.input(|i| i.focused)
+        && drawn.contains(&back)
+    {
+        ctx.send_viewport_cmd_to(back, ViewportCommand::Focus);
     }
 }
 
