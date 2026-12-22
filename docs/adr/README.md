@@ -36,5 +36,6 @@ Decisions that close a `docs/SPEC.md §12` item, or any other choice that is cos
 | [0020](0020-portable-user-library.md) | Portable user library: one `.locuslib` file | Accepted | §10, §7, §16.4 |
 | [0021](0021-gpu-layer-blending.md) | GPU layer blending: a wgpu paint callback beside the Raster preview | Accepted | §3, §6.3 |
 | [0023](0023-ellipses-as-constrained-beziers.md) | Ellipses as constrained Béziers, ovoids as tangent arcs | Accepted | §4, §5 |
+| [0024](0024-screen-readers-web-and-linux.md) | Screen readers on the web build and on Linux | Accepted | §3, §2, §12.19 |
 
 All §12 M0 decisions are recorded.
