@@ -28,6 +28,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   the list shows what the drawing area selects. The drawing area itself carries a one-sentence
   description ("12 objects, 3 closed regions, fully constrained, 240 mm by 160 mm"), and the
   status bar says what is selected in words. **No screen reader has been tried on any of this.**
+- The status bar's message line is a polite live region, and the things you do through the
+  keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
+  and **export** ("Saved", "Exported SVG"), and problems the app reports. An error dialog's
+  message is read at once, though focus has not moved into it. **Untested with a screen reader.**
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
   of the shape's box.
 

@@ -911,15 +911,25 @@ impl AppState {
     pub fn undo(&mut self) -> Option<String> {
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.undo().ok()?;
+        let Ok(label) = self.doc.sketcher.undo() else {
+            self.doc.notice = Some("Nothing to undo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().undo_len();
+        self.doc.notice = Some(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.redo().ok()?;
+        let Ok(label) = self.doc.sketcher.redo() else {
+            self.doc.notice = Some("Nothing to redo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().redo_len();
+        self.doc.notice = Some(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 
@@ -1606,6 +1616,17 @@ pub(crate) fn parse_number(text: &str) -> Option<f64> {
         .trim()
         .trim_end_matches(|c: char| c.is_alphabetic() || c == '°' || c == '"');
     t.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// What the status bar (a polite live region) says after an undo or redo:
+/// the step and how many are left, so repeated steps read differently and
+/// the user knows where they are in the history (#642).
+fn history_said(did: &str, label: &str, left: usize, what: &str) -> String {
+    match left {
+        0 => format!("{did} {label}. Nothing more to {what}"),
+        1 => format!("{did} {label}. 1 more to {what}"),
+        n => format!("{did} {label}. {n} more to {what}"),
+    }
 }
 
 #[cfg(test)]
@@ -2505,6 +2526,43 @@ mod tests {
         press(&mut c, egui::Key::Backspace);
         press(&mut c, egui::Key::Delete);
         assert!(c.document().entity(p).is_some());
+    }
+
+    /// #642: undo and redo say what they did and how many steps are left,
+    /// so a screen reader hears each one even when the step repeats.
+    #[test]
+    fn undo_and_redo_are_said_in_the_status_bar() {
+        let mut c = AppState::default();
+        let add = |x: f64| Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(x, 0.0),
+            },
+        };
+        assert!(c.undo().is_none());
+        assert_eq!(c.hint(), "Nothing to undo");
+        assert!(c.redo().is_none());
+        assert_eq!(c.hint(), "Nothing to redo");
+        for x in [1.0, 2.0, 3.0] {
+            assert!(c.apply(&add(x)).is_ok());
+        }
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            c.undo();
+            said.push(c.hint());
+        }
+        assert_eq!(
+            said,
+            [
+                "Undid Add entity. 2 more to undo",
+                "Undid Add entity. 1 more to undo",
+                "Undid Add entity. Nothing more to undo",
+            ]
+        );
+        c.redo();
+        assert_eq!(c.hint(), "Redid Add entity. 2 more to redo");
     }
 
     #[test]

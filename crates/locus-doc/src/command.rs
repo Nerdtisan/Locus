@@ -2730,6 +2730,18 @@ impl Editor {
         Ok(label)
     }
 
+    /// How many steps undo would go back, and redo forward (#642: said
+    /// after each, so a screen reader hears where it is in the history).
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
     #[must_use]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()

@@ -1379,6 +1379,10 @@ impl eframe::App for App {
         if let Some(n) = self.library.take_notice() {
             self.state.doc.notice = Some(n);
         }
+        // A save or export finished: said in the status bar's live region.
+        if let Some(n) = self.files.take_done() {
+            self.state.doc.notice = Some(n);
+        }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
@@ -2864,6 +2868,19 @@ mod clicks {
             rig.frame(Vec::new());
         }
         assert!(rig.find_like(&name).is_empty(), "scrolled back on its own");
+    }
+
+    /// #642: Ctrl+Z says what it undid in the status bar's live region.
+    #[test]
+    fn ctrl_z_is_said_in_the_status_bar() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.key(egui::Key::Z, Modifiers::COMMAND);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        let said = rig.find_like("Undid ");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0.contains("more to undo"), "{}", said[0].0);
     }
 
     #[test]
