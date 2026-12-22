@@ -317,7 +317,7 @@ impl AppState {
             &f,
             p.contour.then_some(expand_tol),
         );
-        match self.apply(&cmd) {
+        match self.apply_stroke(&cmd) {
             Ok(()) => self.doc.notice = None,
             Err(e) => self.doc.notice = Some(e.to_string()),
         }
@@ -423,6 +423,57 @@ mod tests {
             mm_per_px: 0.1,
             ..PaintStroke::default()
         }
+    }
+
+    /// A frame at `time`, the pointer held down or not, driving the regions.
+    fn frame(c: &mut AppState, ctx: &egui::Context, time: f64, button: Option<bool>) {
+        let mut input = egui::RawInput {
+            time: Some(time),
+            ..egui::RawInput::default()
+        };
+        if let Some(pressed) = button {
+            input.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run_ui(input, |ui| c.drive_regions(ui.ctx())).cleared();
+    }
+
+    /// A released stroke leaves the regions to the pause (#795): not while
+    /// the pointer is down, and once it has rested they are worked out and
+    /// the rest of the rebuild follows. The document is as with `apply`.
+    #[test]
+    fn a_stroke_waits_for_a_pause_and_never_for_a_pointer_that_is_down() {
+        let mut c = AppState::default();
+        c.set_tool(Tool::Paint);
+        let mut now = AppState::default();
+        now.set_tool(Tool::Paint);
+        c.paint_commit(&stroke(), 0.01);
+        now.paint_commit(&stroke(), 0.01);
+        assert!(c.doc.sketcher.regions_pending());
+        let ctx = egui::Context::default();
+        frame(&mut c, &ctx, 1.0, None);
+        frame(&mut c, &ctx, 1.1, None);
+        assert!(c.doc.sketcher.regions_pending(), "not before the pause");
+        // A pointer held down (the next stroke begun) keeps waiting.
+        frame(&mut c, &ctx, 1.5, Some(true));
+        frame(&mut c, &ctx, 2.5, None);
+        assert!(c.doc.sketcher.regions_pending(), "never while it is down");
+        // Released: the pause starts again, then ends.
+        frame(&mut c, &ctx, 3.0, Some(false));
+        frame(&mut c, &ctx, 3.1, None);
+        assert!(c.doc.sketcher.regions_pending());
+        frame(&mut c, &ctx, 3.5, None);
+        assert!(!c.doc.sketcher.regions_pending());
+        assert!(!c.doc.regions_followup);
+        assert_eq!(c.regions().len(), now.regions().len());
+        assert_eq!(
+            locus_doc::file::save(c.document()).unwrap(),
+            locus_doc::file::save(now.document()).unwrap()
+        );
     }
 
     /// One stroke is one undo step: a chain of joined Béziers, all with
