@@ -806,7 +806,7 @@ impl FileIo {
             locus_import::reference_command_at
         };
         match import(canvas.document(), name, bytes, centre) {
-            Ok((cmd, warnings)) => match canvas.apply(&cmd) {
+            Ok((cmd, warnings)) => match canvas.apply_placed(&cmd) {
                 Ok(()) => {
                     let image = matches!(&cmd, locus_doc::Command::Compound { commands, .. }
                         if commands.iter().any(|c| matches!(c, locus_doc::Command::AddImage { .. })));

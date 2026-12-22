@@ -914,6 +914,17 @@ impl AppState {
         Ok(())
     }
 
+    /// [`Self::apply`] for an import placed at the middle of the view
+    /// (#390): the view stops following the content, as after a pan or
+    /// zoom. Otherwise a canvas that changed size while the file dialog was
+    /// open (no frame runs then) re-fits to the content in the next frame,
+    /// and the image, put at the view as it was, lands off centre (#838).
+    pub fn apply_placed(&mut self, cmd: &Command) -> Result<(), DocError> {
+        self.apply(cmd)?;
+        self.view.auto_fit = false;
+        Ok(())
+    }
+
     /// [`Self::apply`] for a painted stroke: the regions are worked out a
     /// moment later, when the pointer rests ([`Self::drive_regions`]), not in
     /// the frame the stroke is let go in (#795). The document and undo step

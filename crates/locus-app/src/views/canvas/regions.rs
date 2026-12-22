@@ -2177,6 +2177,65 @@ mod tests {
         assert_eq!(before, c.region_summary().unwrap());
     }
 
+    /// #838: where the image lands against the middle of the canvas, with
+    /// the canvas resized after the insert.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_inserted_image_stays_in_the_middle_of_the_canvas() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="30mm"><rect width="40" height="30"/></svg>"#;
+        let ctx = egui::Context::default();
+        let frame = |c: &mut AppState, size: egui::Vec2| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..egui::RawInput::default()
+            };
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        for (what, fit_origin, resize, first) in [
+            ("fitted to the content, no resize", false, false, 800.0),
+            ("fitted to the content, resized after", false, true, 800.0),
+            ("centred on the origin, resized after", true, true, 800.0),
+            (
+                "a first frame too small to fit, then 800",
+                false,
+                false,
+                5.0,
+            ),
+            ("a first frame too small to fit, origin", true, false, 5.0),
+            ("zoomed first, resized after", false, true, 800.0),
+        ] {
+            let (mut c, _, _) = three_squares();
+            if fit_origin {
+                c.centre_on_origin();
+            } else {
+                c.request_fit();
+            }
+            frame(&mut c, egui::vec2(first, 600.0));
+            if what.starts_with("zoomed") {
+                c.zoom_by(1.7);
+            }
+            let centre = c.view.camera.center;
+            let (cmd, _) =
+                locus_import::picture_command_at(c.document(), "a.svg", svg, centre).unwrap();
+            c.apply_placed(&cmd).unwrap();
+            if resize {
+                frame(&mut c, egui::vec2(700.0, 600.0));
+            }
+            frame(
+                &mut c,
+                egui::vec2(if resize { 700.0 } else { 800.0 }, 600.0),
+            );
+            let image = c.document().images().values().next().unwrap().centre();
+            let off = (c.view.camera.center - image).length() * c.view.camera.pt_per_mm;
+            println!("#838 {what}: image {off:.1} pt from the middle of the canvas");
+            assert!(off < 1.0, "{what}: {off} pt");
+        }
+    }
+
     /// #832: a shade carried to another view is where that view would draw it.
     #[test]
     fn a_carried_shade_lands_where_the_new_view_draws_it() {
