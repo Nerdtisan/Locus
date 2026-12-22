@@ -798,15 +798,16 @@ impl FileIo {
     /// Parses `bytes` and applies the import as one undo step. Failures are
     /// shown and change nothing; messages never contain the file name.
     fn add_reference(&mut self, canvas: &mut AppState, name: &str, bytes: &[u8]) {
-        // An image lands in the middle of the view (#390).
-        let centre = canvas.view.camera.center;
+        // An image is centred on the origin (#838); vector files keep their
+        // own coordinates.
+        let centre = locus_geom::Vec2::ZERO;
         let import = if self.reference_kind == Insert::Image {
             locus_import::picture_command_at
         } else {
             locus_import::reference_command_at
         };
         match import(canvas.document(), name, bytes, centre) {
-            Ok((cmd, warnings)) => match canvas.apply(&cmd) {
+            Ok((cmd, warnings)) => match canvas.apply_placed(&cmd) {
                 Ok(()) => {
                     let image = matches!(&cmd, locus_doc::Command::Compound { commands, .. }
                         if commands.iter().any(|c| matches!(c, locus_doc::Command::AddImage { .. })));
@@ -2280,6 +2281,69 @@ mod tests {
         assert!(!files.save(&canvas, false));
         assert_eq!(files.take_done(), None);
         assert!(files.error.is_some());
+    }
+
+    /// #838: an inserted image is centred on the origin, and all of it is on
+    /// show: the view moves only if it wasn't already.
+    #[test]
+    fn an_inserted_image_is_on_the_origin_and_all_on_show() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="30mm"><rect width="40" height="30"/></svg>"#;
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let frame = |c: &mut AppState, width: f32| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut status = crate::app::Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+        };
+        // Where the view is moved to before the insert, its zoom, the
+        // canvas width after it, and whether the view then stays.
+        for (what, to, zoom, after, stays) in [
+            ("centred", (0.0, 0.0), 4.0, 800.0, true),
+            ("panned", (900.0, -400.0), 4.0, 800.0, false),
+            ("panned, still on show", (30.0, 20.0), 4.0, 800.0, true),
+            ("zoomed in", (0.0, 0.0), 80.0, 800.0, false),
+            ("zoomed out", (0.0, 0.0), 0.5, 800.0, true),
+            ("far from the origin", (1e5, 1e5), 4.0, 800.0, false),
+            ("narrower after the dialog", (0.0, 0.0), 4.0, 500.0, true),
+            ("too narrow after the dialog", (0.0, 0.0), 4.0, 120.0, false),
+        ] {
+            let mut canvas = AppState::default();
+            canvas.load(sample());
+            frame(&mut canvas, 800.0);
+            canvas.view.auto_fit = false;
+            canvas.view.camera.center = locus_geom::Vec2::new(to.0, to.1);
+            canvas.view.camera.pt_per_mm = zoom;
+            let before = canvas.view.camera;
+            let mut files = FileIo::new(&ctx, None);
+            files.reference_kind = Insert::Image;
+            files.add_reference(&mut canvas, "a.svg", svg);
+            frame(&mut canvas, after);
+            frame(&mut canvas, after);
+
+            let image = canvas.document().images().values().next().unwrap();
+            assert_eq!(image.centre(), locus_geom::Vec2::ZERO, "{what}");
+            let rect = canvas.view.rect;
+            for corner in image.corners() {
+                let at = canvas.view.camera.to_screen(corner, rect);
+                assert!(rect.contains(at), "{what}: {at:?} is off {rect:?}");
+            }
+            assert_eq!(canvas.view.camera == before, stays, "{what}");
+
+            // One undo step, and the view stays where it is.
+            let shown = canvas.view.camera;
+            canvas.undo();
+            frame(&mut canvas, after);
+            assert!(canvas.document().images().is_empty(), "{what}");
+            assert!(canvas.view.camera == shown, "{what}: undo moved the view");
+        }
     }
 
     /// #698: what the Export window writes for an Engrave Fill layer with a
