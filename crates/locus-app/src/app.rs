@@ -1053,7 +1053,16 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     );
                     // A polite live region: a screen reader says what changed
                     // ("Point 3 of 8: ...") without moving the focus (#642).
+                    // A message said again word for word gets a trailing
+                    // space in its accessible name only, so the name
+                    // changes and is announced again (#642).
+                    let name = if self.state.doc.said % 2 == 1 {
+                        format!("{} ", self.state.hint())
+                    } else {
+                        self.state.hint()
+                    };
                     ui.ctx().accesskit_node_builder(label.id, |n| {
+                        n.set_label(name);
                         n.set_live(egui::accesskit::Live::Polite);
                     });
                     label.on_hover_text(hint);
@@ -1406,7 +1415,7 @@ impl eframe::App for App {
         }
         // A save or export finished: said in the status bar's live region.
         if let Some(n) = self.files.take_done() {
-            self.state.doc.notice = Some(n);
+            self.state.say(n);
         }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
@@ -2921,6 +2930,41 @@ mod clicks {
             rig.frame(Vec::new());
         }
         assert!(rig.find_like(&name).is_empty(), "scrolled back on its own");
+    }
+
+    /// #642: a message said twice in a row, word for word, changes the
+    /// status line's accessible name (so a live region announces it again)
+    /// but never the text on screen.
+    #[test]
+    fn a_repeated_message_changes_the_accessible_name_only() {
+        let mut rig = Rig::new();
+        rig.ctx.enable_accesskit();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            rig.app.state.say("Saved".to_owned());
+            // The name in the frame's AccessKit update that carries it.
+            let mut name = None;
+            for _ in 0..3 {
+                let out = rig.frame(Vec::new());
+                if let Some(tree) = out.platform_output.accesskit_update {
+                    for (_, node) in &tree.nodes {
+                        if let Some(l) = node.label().filter(|l| l.starts_with("Saved")) {
+                            name = Some(l.to_owned());
+                        }
+                    }
+                }
+            }
+            names.push(name);
+        }
+        let [Some(first), Some(second)] = &names[..] else {
+            panic!("the message wasn't in the tree each time: {names:?}");
+        };
+        assert_ne!(first, second);
+        assert_eq!(first.trim(), second.trim());
+        assert_eq!(rig.app.state.hint(), "Saved", "the visible text is plain");
     }
 
     /// #642: Ctrl+Z says what it undid in the status bar's live region.

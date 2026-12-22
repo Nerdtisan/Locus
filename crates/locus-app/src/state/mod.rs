@@ -539,6 +539,13 @@ impl AppState {
         }
     }
 
+    /// Say `text` in the status bar as the news of something just done: a
+    /// repeat of the same words still counts as said again (#642).
+    pub fn say(&mut self, text: String) {
+        self.doc.notice = Some(text);
+        self.doc.said = self.doc.said.wrapping_add(1);
+    }
+
     /// What to tell the user: the last problem, else the tool's next step.
     pub fn hint(&self) -> String {
         match &self.doc.notice {
@@ -912,24 +919,24 @@ impl AppState {
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.undo() else {
-            self.doc.notice = Some("Nothing to undo".to_owned());
+            self.say("Nothing to undo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().undo_len();
-        self.doc.notice = Some(history_said("Undid", &label, left, "undo"));
+        self.say(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.redo() else {
-            self.doc.notice = Some("Nothing to redo".to_owned());
+            self.say("Nothing to redo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().redo_len();
-        self.doc.notice = Some(history_said("Redid", &label, left, "redo"));
+        self.say(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 

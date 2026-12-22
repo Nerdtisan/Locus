@@ -41,6 +41,10 @@ pub struct DocState {
     pub(crate) construction_linetype: bool,
     /// Last refusal or error, shown in the status bar until the next action.
     pub(crate) notice: Option<String>,
+    /// Counts the messages said with [`AppState::say`]: the status bar's
+    /// accessible label changes with it, so a message repeated word for
+    /// word (Save, Save) is a change a screen reader announces again.
+    pub(crate) said: u32,
     /// The last constraint the solver refused, until dismissed (#72).
     pub(crate) refusal: Option<Refusal>,
     /// Bumped whenever a different document is loaded, so views drop
@@ -64,6 +68,7 @@ impl Default for DocState {
             current_style: Style::default(),
             construction_linetype: false,
             notice: None,
+            said: 0,
             refusal: None,
             generation: 0,
             scene_stamp: 0,

@@ -31,7 +31,7 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The status bar's message line is a polite live region, and the things you do through the
   keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
   and **export** ("Saved", "Exported SVG"), and problems the app reports. An error dialog's
-  message is read at once, though focus has not moved into it. **Untested with a screen reader.**
+  message is read at once, though focus has not moved into it. A message said twice in a row (Save, Save) gets a trailing space in its accessible name only, so it is announced again: **unproven; on the NVDA checklist**. **Untested with a screen reader.**
 - A gradient's handles (start and end, or centre and edge) can be typed in the Inspector, in percent
   of the shape's box.
 
