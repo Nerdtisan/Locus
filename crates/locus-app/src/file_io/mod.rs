@@ -760,12 +760,9 @@ impl FileIo {
         let (mut import, mut cancel) = (false, false);
         let text = large_image_text(&img.plan, img.bytes.len());
         crate::dialog::Dialog::new("Large image")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .short()
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(text);
+                crate::dialog::body(ui, |ui| ui.label(text));
                 let kind = crate::dialog::Confirm::Primary;
                 let a = crate::dialog::footer(ui, "Import downsampled", "Cancel", kind, Ok(()));
                 import = a == Some(crate::dialog::Answer::Confirm);
@@ -1482,9 +1479,7 @@ impl FileIo {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
                 .front(std::mem::take(&mut self.pending_front))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     ui.label("Save your changes before continuing?");
                     ui.horizontal(|ui| {
@@ -1495,9 +1490,10 @@ impl FileIo {
                             choice = Some(false);
                         }
                         let kind = crate::dialog::Confirm::Destructive;
-                        if ui.button("Cancel").clicked()
-                            || crate::dialog::keys(ui, kind, false).is_some()
-                        {
+                        // Cancel is the safe button: the keyboard starts there.
+                        let cancel = ui.button("Cancel");
+                        crate::dialog::focus_when_opens(ui, &cancel);
+                        if cancel.clicked() || crate::dialog::keys(ui, kind, false).is_some() {
                             self.pending = None;
                         }
                     });
@@ -1516,9 +1512,7 @@ impl FileIo {
         }
         if let Some(msg) = self.notice.clone() {
             crate::dialog::Dialog::new("Restored")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     crate::dialog::message(ui, msg);
                     ui.weak("Autosave is stored in this browser only.");
@@ -1531,9 +1525,7 @@ impl FileIo {
         self.large_image_dialog(ctx, canvas);
         if let Some(msg) = self.reference_notice.clone() {
             crate::dialog::Dialog::new("Reference imported")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
@@ -1544,9 +1536,7 @@ impl FileIo {
         }
         if let Some(msg) = self.error.clone() {
             crate::dialog::Dialog::new("Error")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     // Said at once by a screen reader, and again with the
                     // OK button the dialog opens on (#642).

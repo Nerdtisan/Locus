@@ -1305,7 +1305,11 @@ impl eframe::App for App {
             self.library_folder.refresh(&self.settings, &self.library);
         }
         self.registry.sync_plugins(self.plugins.plugin_actions());
-        self.shortcuts(ui.ctx());
+        // A short dialog is modal: the app behind it takes no keys (#642).
+        crate::dialog::hold_keys(ui.ctx());
+        if !crate::dialog::modal_open(ui.ctx()) {
+            self.shortcuts(ui.ctx());
+        }
         self.files
             .update(ui.ctx(), &mut self.state, &mut self.settings);
         #[cfg(not(target_arch = "wasm32"))]

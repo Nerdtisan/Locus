@@ -224,12 +224,11 @@ impl LayersView {
         };
         let name = doc.layer(layer).map_or("?", |l| l.name.as_str()).to_owned();
         crate::dialog::Dialog::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .short()
             .show(ctx, |ui| {
                 match &dialog {
                     Dialog::Lock { report, .. } => {
+                        crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Locking “{name}” fixes its geometry in place for the solver."
                         ));
@@ -248,6 +247,7 @@ impl LayersView {
                                 list_constraints(ui, doc, &g.constraints, settings);
                             }
                         }
+                        });
                         // Both change the sketch: Enter and Esc cancel (#517).
                         let ok = if report.conflicts.is_empty() {
                             Ok(())
@@ -268,6 +268,7 @@ impl LayersView {
                         }
                     }
                     Dialog::Delete { plan, error, .. } => {
+                        crate::dialog::body(ui, |ui| {
                         ui.label(format!(
                             "Delete “{name}” and its {} entit{}?",
                             plan.entities.len(),
@@ -332,6 +333,7 @@ impl LayersView {
                         ui.weak(
                             "Undo restores the layer, its geometry and every dropped constraint.",
                         );
+                        });
                         let ok = if plan.blocked_by.is_empty() {
                             Ok(())
                         } else {

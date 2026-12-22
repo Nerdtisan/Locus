@@ -33,9 +33,13 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The status bar's message line is a polite live region, and the things you do through the
   keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
   and **export** ("Saved", "Exported SVG"), and problems the app reports. A dialog that
-  tells you something (an error, a plugin message) opens with focus on its OK button, its message is an
-  assertive live region and is also the OK button's description, and closing a dialog window returns the
-  focus to the main window. A message said twice in a row (Save, Save) gets a trailing space in its
+  tells you something or asks something short (an error, a plugin message, Delete layer, Unsaved changes,
+  the MCP questions) is drawn **inside Locus** as a modal, because a screen reader can't read a second
+  window (eframe gives only the main window an accessibility tree). It is a named dialog, opens with the
+  keyboard on its safe button (OK or Cancel, never an approval), its message is an assertive live region and
+  the safe button's description, Tab stays inside, Esc cancels, and closing it returns the keyboard to where
+  it was. **Known gap:** forms (Export, Preferences, Pattern, Text...) are still windows of their own and
+  can't yet be read by a screen reader ([#816](https://github.com/Nerdtisan/Locus/issues/816)). A message said twice in a row (Save, Save) gets a trailing space in its
   accessible name only. A text label's spoken name is its *value* (not its label), so these live
   regions set the value; NVDA first heard only the visible words (selection names, repeats and the error text
   never arrived). Objects-list rows are list items that are selected or not (not checkboxes); picking one

@@ -249,10 +249,9 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
     };
     let mut answer = None;
     crate::dialog::Dialog::new("Update layers for the machine?")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .short()
         .show(ctx, |ui| {
+            crate::dialog::body(ui, |ui| {
             ui.label(format!(
                 "{} can't run every layer's operation. Layers are never changed without asking:",
                 o.profile
@@ -270,6 +269,7 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
                     }
                 });
             ui.weak("It is one undo step.");
+            });
             let n = o.layers.len();
             let text = if n == 1 {
                 "Update 1 layer".to_owned()
