@@ -20,6 +20,7 @@ pub mod machine_panel;
 pub mod machine_profile;
 pub mod marking_menu;
 pub mod nav_bar;
+pub mod objects;
 pub mod op_chip;
 pub mod palette;
 pub mod parameters;

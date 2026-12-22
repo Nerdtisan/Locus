@@ -4,6 +4,7 @@
 //! ```text
 //! ▾ coaster-tray
 //!   ▾ Layers          +
+//!   ▾ Objects        12
 //!   ▾ Parameters      3
 //!   ▾ Recipes         4
 //!   ▸ Regions         7
@@ -21,6 +22,7 @@ use crate::settings::Settings;
 use crate::state::AppState;
 use crate::views::icons;
 use crate::views::layers::LayersView;
+use crate::views::objects::ObjectsView;
 use crate::views::parameters::trimmed;
 use crate::views::recipes::RecipesView;
 use egui::Ui;
@@ -29,6 +31,7 @@ use egui::Ui;
 #[derive(Default)]
 pub struct BrowserView {
     pub layers: LayersView,
+    pub objects: ObjectsView,
     pub recipes: RecipesView,
 }
 
@@ -105,6 +108,12 @@ impl BrowserView {
                     if add {
                         self.layers.request_add();
                     }
+                    // The drawing as text (#642 stage 5): open by default, and
+                    // egui remembers it if the user collapses it.
+                    let n = self.objects.count(state);
+                    section(ui, "objects", "Objects", Badge::Count(n), true, |ui| {
+                        self.objects.ui(ui, state, settings.units);
+                    });
                     let n = state.document().parameters().len();
                     section(
                         ui,

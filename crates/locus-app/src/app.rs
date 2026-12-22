@@ -1008,10 +1008,17 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     self.status.frame_ms
                 ));
                 let n = self.state.selection.items.len();
-                ui.label(if n == 0 {
+                let shown = ui.label(if n == 0 {
                     "Nothing selected".to_owned()
                 } else {
                     format!("{n} selected")
+                });
+                // Said in words ("2 selected: Line 6, Circle 7") by a polite
+                // live region when the selection changes (#642).
+                let said = crate::views::objects::selection_text(&self.state);
+                ui.ctx().accesskit_node_builder(shown.id, |node| {
+                    node.set_label(said);
+                    node.set_live(egui::accesskit::Live::Polite);
                 });
                 crate::views::properties::solve_pill(ui, &self.state);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2728,6 +2735,135 @@ mod clicks {
         let before = count(&rig);
         rig.key(egui::Key::Delete, Modifiers::NONE);
         assert!(count(&rig) < before, "Delete with a point picked");
+    }
+
+    /// A line and a circle, drawn the way the tools do.
+    fn rig_with_a_line_and_a_circle() -> Rig {
+        let mut rig = Rig::with_a_selected_line();
+        rig.app.state.set_tool(Tool::Circle);
+        for p in [Vec2::new(30.0, 40.0), Vec2::new(40.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        rig
+    }
+
+    /// #642 stage 5: the Browser's Objects list names every object once
+    /// (not the end points that belong to them), grouped under the layer.
+    #[test]
+    fn the_objects_list_names_each_object() {
+        let rig = rig_with_a_line_and_a_circle();
+        let rows = rig.find(egui::Role::ListItem, "");
+        assert!(rows.is_empty(), "unlabelled rows: {rows:?}");
+        let lines = rig.find_like("Line ");
+        let circles = rig.find_like("Circle ");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(circles.len(), 1, "{circles:?}");
+        assert!(lines[0].0.contains("100.000 mm"), "{}", lines[0].0);
+        assert!(lines[0].0.ends_with("Layer 1"), "{}", lines[0].0);
+        assert!(
+            circles[0].0.contains("diameter 20.000 mm"),
+            "{}",
+            circles[0].0
+        );
+        assert!(rig.find_like("Point ").is_empty(), "owned points listed");
+    }
+
+    /// Clicking a row selects that object, and the list shows what the
+    /// canvas selects.
+    #[test]
+    fn a_row_selects_its_object_and_follows_the_canvas() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let circle = rig.find_like("Circle ")[0].1.center();
+        rig.click(circle);
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let name = rig.app.state.selection.items.iter().next();
+        let Some(id) = name else {
+            panic!("no selection")
+        };
+        let doc = rig.app.state.document();
+        assert_eq!(
+            doc.entity(id).map(|e| e.geom.kind()),
+            Some(locus_doc::EntityKind::Circle)
+        );
+        // The canvas picks the line; the list's row says selected.
+        rig.click(line_point(&rig));
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let said = crate::views::objects::selection_text(&rig.app.state);
+        assert!(said.starts_with("Line "), "{said}");
+        assert!(said.ends_with("selected"), "{said}");
+    }
+
+    #[test]
+    fn the_drawing_and_the_selection_are_said_in_words() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let s = crate::views::objects::drawing_summary(&rig.app.state, Units::Mm);
+        assert!(s.starts_with("2 objects"), "{s}");
+        assert!(
+            s.contains("constrained") || s.contains("degrees of freedom"),
+            "{s}"
+        );
+        assert!(s.contains(" by "), "{s}");
+        assert_eq!(
+            crate::views::objects::selection_text(&rig.app.state),
+            "Nothing selected"
+        );
+        rig.app.state.select_all();
+        let said = crate::views::objects::selection_text(&rig.app.state);
+        assert!(
+            said.contains("selected: ") || said.ends_with("selected"),
+            "{said}"
+        );
+    }
+
+    /// The list stays fast with ten thousand objects: only the rows in view
+    /// are built, and the row list is rebuilt only when the scene is.
+    #[test]
+    fn ten_thousand_objects_keep_the_list_fast() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        let layer = rig.app.state.active_layer();
+        let commands = (0..10_000)
+            .map(|i| locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point {
+                    pos: Vec2::new(f64::from(i % 100), f64::from(i / 100)),
+                },
+            })
+            .collect();
+        let cmd = locus_doc::Command::Compound {
+            label: "Many points".to_owned(),
+            commands,
+        };
+        assert!(rig.app.state.apply(&cmd).is_ok());
+        rig.app.state.rebuild();
+        rig.frame(Vec::new());
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            rig.frame(Vec::new());
+        }
+        let per_frame = t.elapsed().as_secs_f64() / 5.0;
+        let built = rig.find_like("Point ").len();
+        assert!(
+            built > 0 && built < 100,
+            "{built} rows built for 10 000 objects"
+        );
+        println!("OBJECTS per frame {per_frame:.4} s, {built} rows");
+        assert!(per_frame < 1.0, "{per_frame:.3} s a frame");
+        let n = crate::views::objects::objects(&rig.app.state).len();
+        assert_eq!(n, 10_000);
     }
 
     /// #623: every colour swatch in the window opens its picker, the

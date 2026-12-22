@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Browser's Objects list (#642 stage 5): every object in the drawing as
+//! a named row, grouped by layer, so a screen reader or a keyboard user can
+//! learn what is drawn and pick it without the canvas. It is the text model
+//! of the drawing; the canvas stays the picture.
+//!
+//! The rows follow the canvas selection both ways. Only the rows in view are
+//! built (`show_rows`), and the row list is rebuilt only when the scene is,
+//! so a file with 10 000 objects stays fast (§6.2.1).
+
+use crate::settings::Units;
+use crate::state::AppState;
+use egui::Ui;
+use locus_doc::{EntityId, EntityKind, LayerId};
+
+/// One line of the list: a layer's heading, or an object under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    Layer(LayerId),
+    Object(EntityId),
+}
+
+/// The list's cached rows, keyed on the scene they were built from.
+#[derive(Default)]
+pub struct ObjectsView {
+    stamp: Option<u64>,
+    rows: Vec<Row>,
+    objects: usize,
+}
+
+/// The objects as the list and the drawing summary count them: what `]`
+/// walks, minus the end points and centres that belong to a line, circle or
+/// arc (they are reached with Ctrl+]), and each object once.
+pub(crate) fn objects(state: &AppState) -> Vec<EntityId> {
+    let mut seen = std::collections::HashSet::new();
+    state
+        .doc
+        .scene
+        .items
+        .iter()
+        .filter(|i| !i.owned_point && !i.derived_point && i.handle.is_none())
+        .map(|i| i.id)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// "Line 6, 40.000 mm": what an object is and its main size.
+pub(crate) fn label(state: &AppState, id: EntityId, units: Units) -> String {
+    let doc = state.document();
+    let name = crate::constrain::entity_name(doc, id);
+    let size = match doc.entity(id).map(|e| e.geom.kind()) {
+        Some(EntityKind::Line) => doc.line(id).map(|l| units.format_len(l.length())),
+        Some(EntityKind::Circle) => doc
+            .circle(id)
+            .map(|c| format!("diameter {}", units.format_len(c.radius * 2.0))),
+        Some(EntityKind::Arc) => doc
+            .arc(id)
+            .map(|a| format!("radius {}", units.format_len(a.radius()))),
+        Some(EntityKind::Bezier) => doc.cubic(id).map(|c| units.format_len(c.length())),
+        Some(EntityKind::Text) => doc.text(id).map(|(t, ..)| format!("\"{}\"", t.content)),
+        Some(EntityKind::Point) => doc
+            .point_pos(id)
+            .map(|p| format!("{}, {}", units.format_len(p.x), units.format_len(p.y))),
+        None => None,
+    };
+    match size {
+        Some(s) => format!("{name}, {s}"),
+        None => name,
+    }
+}
+
+/// What is selected, said in words: "Nothing selected", "Line 6 selected",
+/// "3 selected: Line 6, Circle 7 and 1 more".
+pub(crate) fn selection_text(state: &AppState) -> String {
+    let doc = state.document();
+    let ids: Vec<EntityId> = state.selection.items.iter().collect();
+    match ids.len() {
+        0 => "Nothing selected".to_owned(),
+        1 => format!("{} selected", crate::constrain::entity_name(doc, ids[0])),
+        n => {
+            let names: Vec<String> = ids
+                .iter()
+                .take(3)
+                .map(|id| crate::constrain::entity_name(doc, *id))
+                .collect();
+            let more = n - names.len();
+            if more == 0 {
+                format!("{n} selected: {}", names.join(", "))
+            } else {
+                format!("{n} selected: {} and {more} more", names.join(", "))
+            }
+        }
+    }
+}
+
+/// One sentence about the whole drawing, for the canvas's description:
+/// "12 objects, 3 closed regions, fully constrained, 240 by 160 mm".
+pub(crate) fn drawing_summary(state: &AppState, units: Units) -> String {
+    let n = objects(state).len();
+    let regions = state.regions().len();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = vec![plural(n, "object", "objects")];
+    if regions > 0 {
+        parts.push(plural(regions, "closed region", "closed regions"));
+    }
+    let st = state.doc.sketcher.state();
+    parts.push(match st.status {
+        locus_doc::Status::FullyConstrained => "fully constrained".to_owned(),
+        locus_doc::Status::UnderConstrained => format!("{} degrees of freedom", st.dof),
+        _ => state.solve_summary(),
+    });
+    let mut bounds: Option<locus_geom::bbox::Aabb> = None;
+    for i in state.doc.scene.items.iter().filter(|i| !i.derived_point) {
+        bounds = Some(bounds.map_or(i.bbox, |b| b.union(i.bbox)));
+    }
+    if let Some(b) = bounds.filter(|b| b.width() > 0.0 || b.height() > 0.0) {
+        parts.push(format!(
+            "{} by {}",
+            units.format_len(b.width()),
+            units.format_len(b.height())
+        ));
+    }
+    parts.join(", ")
+}
+
+impl ObjectsView {
+    /// The rows for the current scene, rebuilt only when it changed.
+    fn rows(&mut self, state: &AppState) -> &[Row] {
+        if self.stamp != Some(state.doc.scene_stamp) {
+            let doc = state.document();
+            let ids = objects(state);
+            self.objects = ids.len();
+            let mut by_layer: std::collections::BTreeMap<LayerId, Vec<EntityId>> =
+                std::collections::BTreeMap::new();
+            for id in ids {
+                if let Some(e) = doc.entity(id) {
+                    by_layer.entry(e.layer).or_default().push(id);
+                }
+            }
+            self.rows.clear();
+            for (layer, ids) in by_layer {
+                self.rows.push(Row::Layer(layer));
+                self.rows.extend(ids.into_iter().map(Row::Object));
+            }
+            self.stamp = Some(state.doc.scene_stamp);
+        }
+        &self.rows
+    }
+
+    /// How many objects the list has (the section badge).
+    pub fn count(&mut self, state: &AppState) -> usize {
+        self.rows(state);
+        self.objects
+    }
+
+    /// Draw the list. A click selects the object (Ctrl or Shift adds it to
+    /// or takes it from the selection), as a click on the canvas does.
+    pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState, units: Units) {
+        let rows: Vec<Row> = self.rows(state).to_vec();
+        if rows.is_empty() {
+            ui.weak("Nothing drawn yet.");
+            return;
+        }
+        let height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        let mut clicked: Option<(EntityId, bool)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("objects-list")
+            .max_height(260.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, height, rows.len(), |ui, range| {
+                for row in &rows[range] {
+                    match *row {
+                        Row::Layer(l) => {
+                            let name = state
+                                .document()
+                                .layer(l)
+                                .map_or_else(|| "Layer".to_owned(), |l| l.name.clone());
+                            ui.weak(name);
+                        }
+                        Row::Object(id) => {
+                            let selected = state.selection.items.contains(id);
+                            let text = label(state, id, units);
+                            let layer = state
+                                .document()
+                                .entity(id)
+                                .and_then(|e| state.document().layer(e.layer))
+                                .map(|l| l.name.clone())
+                                .unwrap_or_default();
+                            let r = ui.selectable_label(selected, &text);
+                            let full = format!("{text}, {layer}");
+                            r.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::ListItem,
+                                    true,
+                                    selected,
+                                    &full,
+                                )
+                            });
+                            let r = crate::theme::named(r, &full);
+                            if r.clicked() {
+                                let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                                clicked = Some((id, add));
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some((id, add)) = clicked {
+            let mut now: Vec<EntityId> = state.selection.items.iter().collect();
+            if !add {
+                now = vec![id];
+            } else if let Some(at) = now.iter().position(|x| *x == id) {
+                now.remove(at);
+            } else {
+                now.push(id);
+            }
+            state.selection.items.set_all(now);
+            state.selection.regions.selected.clear();
+            state.rebuild();
+        }
+    }
+}
