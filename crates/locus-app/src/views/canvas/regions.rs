@@ -2140,7 +2140,10 @@ mod tests {
         let middle = Pos2::new(200.0, 200.0);
         frame(&mut c, over(middle));
         frame(&mut c, over(middle));
-        assert!(c.selection.regions.hover.is_some(), "Select hovers the area");
+        assert!(
+            c.selection.regions.hover.is_some(),
+            "Select hovers the area"
+        );
         // The pointer leaves the canvas.
         frame(&mut c, vec![egui::Event::PointerGone]);
         assert!(c.selection.regions.hover.is_none(), "pointer left");
