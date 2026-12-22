@@ -2958,14 +2958,14 @@ mod clicks {
             .files
             .set_error_for_test("Could not open the file: not a Locus file.");
         let (nodes, focus) = tree_after(&mut rig, 6);
-        let msg = nodes.iter().find(|n| {
-            n.value()
-                .is_some_and(|v| v.starts_with("Could not open the file"))
+        // The message may also show elsewhere (as plain text); one node of it
+        // is the assertive live region.
+        let said = nodes.iter().any(|n| {
+            n.live() == Some(egui::accesskit::Live::Assertive)
+                && n.value()
+                    .is_some_and(|v| v.starts_with("Could not open the file"))
         });
-        let Some(msg) = msg else {
-            panic!("the message is not in the tree");
-        };
-        assert_eq!(msg.live(), Some(egui::accesskit::Live::Assertive));
+        assert!(said, "the message is not an assertive live region");
         let Some(ok) = nodes
             .iter()
             .find(|n| n.label() == Some("OK") && n.role() == egui::accesskit::Role::Button)
