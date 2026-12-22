@@ -461,6 +461,8 @@ impl App {
                         });
                     });
                     egui::CentralPanel::default_margins().show(ui, |ui| {
+                        // A short dialog open in the main window blocks this one too.
+                        crate::dialog::block_behind_modal(ui);
                         egui::ScrollArea::both().show(ui, |ui| viewer.ui(ui, &mut tab));
                     });
                     // The canvas has drawn already: it takes this next frame.
@@ -1039,10 +1041,23 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 // Said in words ("2 selected: Line 6, Circle 7") by a polite
                 // live region when the selection changes (#642).
                 let said = crate::views::objects::selection_text(&self.state);
-                ui.ctx().accesskit_node_builder(shown.id, |node| {
-                    node.set_label(said);
-                    node.set_live(egui::accesskit::Live::Polite);
-                });
+                // Polite, except when the Objects list made the change: its row
+                // says "selected" itself, and saying it twice is noise. The
+                // setting only flips when the words do, so it never says an
+                // old selection again (#642).
+                let key = egui::Id::unique("status-selection-live");
+                let polite = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(key)) {
+                    Some((old, live)) if old == said => live,
+                    _ => !crate::views::objects::picked_here(ui.ctx()),
+                };
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(key, (said.clone(), polite)));
+                let live = if polite {
+                    egui::accesskit::Live::Polite
+                } else {
+                    egui::accesskit::Live::Off
+                };
+                crate::theme::say_live(ui.ctx(), shown.id, said, live);
                 crate::views::properties::solve_pill(ui, &self.state);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1053,9 +1068,15 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     );
                     // A polite live region: a screen reader says what changed
                     // ("Point 3 of 8: ...") without moving the focus (#642).
-                    ui.ctx().accesskit_node_builder(label.id, |n| {
-                        n.set_live(egui::accesskit::Live::Polite);
-                    });
+                    // A message said again word for word gets a trailing
+                    // space in its accessible name only, so the name
+                    // changes and is announced again (#642).
+                    let name = if self.state.doc.said % 2 == 1 {
+                        format!("{} ", self.state.hint())
+                    } else {
+                        self.state.hint()
+                    };
+                    crate::theme::say_live(ui.ctx(), label.id, name, egui::accesskit::Live::Polite);
                     label.on_hover_text(hint);
                 });
             });
@@ -1260,6 +1281,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::owner::remember(frame);
+        // Regions a painted stroke left to be worked out, after the pause (#795).
+        self.state.drive_regions(ui.ctx());
         crate::theme::set_units(ui.ctx(), self.settings.units);
         crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1288,7 +1311,11 @@ impl eframe::App for App {
             self.library_folder.refresh(&self.settings, &self.library);
         }
         self.registry.sync_plugins(self.plugins.plugin_actions());
-        self.shortcuts(ui.ctx());
+        // A short dialog is modal: the app behind it takes no keys (#642).
+        crate::dialog::hold_keys(ui.ctx());
+        if !crate::dialog::modal_open(ui.ctx()) {
+            self.shortcuts(ui.ctx());
+        }
         self.files
             .update(ui.ctx(), &mut self.state, &mut self.settings);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1381,6 +1408,12 @@ impl eframe::App for App {
         self.tab_dropped_outside(&ctx, dragged, dock_rect, origin);
         self.promote_floating(&ctx);
         self.pane_windows(&ctx);
+        // Its dialog is drawn here, in the main window, wherever the Browser
+        // is (docked or floated), so a screen reader can read it (#642).
+        self.panes
+            .browser
+            .layers
+            .layer_dialog(&mut self.state, &ctx, &self.settings);
         crate::views::machine_profile::profile_offer_window(&ctx, &mut self.state);
         let mut cx = cx!(self);
         if !marking_keys {
@@ -1406,9 +1439,14 @@ impl eframe::App for App {
         if let Some(n) = self.library.take_notice() {
             self.state.doc.notice = Some(n);
         }
+        // A save or export finished: said in the status bar's live region.
+        if let Some(n) = self.files.take_done() {
+            self.state.say(n);
+        }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
+        crate::dialog::return_focus(&ctx, self.focused);
         if focused && !self.focused {
             self.recheck = true;
             ctx.request_repaint();
@@ -1598,6 +1636,165 @@ mod frame_profile {
                 ms(tess[tess.len() / 2]),
                 ms(worst)
             );
+        }
+    }
+
+    /// Not a test: the frames around a released stroke, timed (#795). Run
+    /// with `--ignored --nocapture`; `LOCUS_PERF_FILE` names a drawing,
+    /// `LOCUS_PERF_CURVES` makes a synthetic one of about that many curves.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::unwrap_used, clippy::print_stdout)]
+    fn release_frame_795() {
+        let msi = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let ctx = egui::Context::default();
+        let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let mut rig = Rig {
+            app,
+            ctx,
+            frame: eframe::Frame::_new_kittest(),
+            clock: 0.0,
+        };
+        rig.app.settings.display.profiles = std::env::var("LOCUS_PERF_PROFILES").is_ok();
+        let mut seed = 12345u64;
+        let mut rnd = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64) / f64::from(1u32 << 31)
+        };
+        let walk = |rnd: &mut dyn FnMut() -> f64, n: usize, cx: f64, cy: f64, r: f64| {
+            let mut a = rnd() * std::f64::consts::TAU;
+            let (mut x, mut y) = (cx + (rnd() - 0.5) * r, cy + (rnd() - 0.5) * r);
+            let mut s = crate::views::canvas::paint::PaintStroke::default();
+            s.mm_per_px = 0.1;
+            for i in 0..n {
+                a += (rnd() - 0.5) * 0.6;
+                x = (x + a.cos() * 2.0).clamp(cx - r, cx + r);
+                y = (y + a.sin() * 2.0).clamp(cy - r, cy + r);
+                s.samples.push(locus_stroke::Sample {
+                    pos: locus_geom::Vec2::new(x, y),
+                    time: i as f64 * 0.01,
+                    pressure: None,
+                });
+            }
+            s
+        };
+        if let Ok(f) = std::env::var("LOCUS_PERF_FILE") {
+            let doc = locus_doc::file::load(&std::fs::read_to_string(f).unwrap()).unwrap();
+            rig.app.state.load(doc);
+        } else if let Some(curves) = std::env::var("LOCUS_PERF_CURVES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(crate::tools::Tool::Paint);
+            let t = Instant::now();
+            while rig
+                .app
+                .state
+                .document()
+                .entities()
+                .iter()
+                .filter(|(_, e)| matches!(e.geom, locus_doc::Geom::Bezier { .. }))
+                .count()
+                < curves
+            {
+                let st = walk(&mut rnd, 1500, 0.0, 0.0, 200.0);
+                rig.app.state.paint_commit(&st, 0.01);
+            }
+            rig.app.state.doc.sketcher.settle_regions();
+            println!("built {curves} curves in {:.0} ms", msi(t));
+        }
+        let st = &rig.app.state;
+        println!(
+            "drawing: {} entities, {} regions",
+            st.document().entities().len(),
+            st.regions().len()
+        );
+        rig.app.state.request_fit();
+        for _ in 0..30 {
+            rig.frame(Vec::new());
+        }
+        let (lo, hi) = rig.app.state.bounds();
+        let mid = (lo + hi) * 0.5;
+        let span = (hi - lo) * 0.3;
+        rig.app.state.set_tool(crate::tools::Tool::Paint);
+        let canvas = pos2(700.0, 400.0);
+        for mode in ["deferred", "at once"] {
+            for trial in 0..5 {
+                let mut s = crate::views::canvas::paint::PaintStroke::default();
+                s.mm_per_px = 0.1;
+                for i in 0..80 {
+                    let t = f64::from(i) / 79.0;
+                    s.samples.push(locus_stroke::Sample {
+                        pos: locus_geom::Vec2::new(
+                            mid.x - span.x + 2.0 * span.x * t,
+                            mid.y + span.y * (6.0 * t + trial as f64).sin(),
+                        ),
+                        time: f64::from(i) * 0.01,
+                        pressure: None,
+                    });
+                }
+                let d0 = rig.app.state.doc.sketcher.region_detections();
+                let t = Instant::now();
+                rig.app.state.paint_commit(&s, 0.01);
+                let commit = msi(t);
+                let settle = if mode == "at once" {
+                    let t = Instant::now();
+                    rig.app.state.doc.sketcher.settle_regions();
+                    msi(t)
+                } else {
+                    0.0
+                };
+                let mut frames = Vec::new();
+                for _ in 0..40 {
+                    let t = Instant::now();
+                    rig.frame(vec![Event::PointerMoved(canvas)]);
+                    frames.push(msi(t));
+                }
+                let d1 = rig.app.state.doc.sketcher.region_detections();
+                let (i_max, f_max) = frames
+                    .iter()
+                    .enumerate()
+                    .fold((0, 0.0), |a, (i, v)| if *v > a.1 { (i, *v) } else { a });
+                let med = {
+                    let mut v = frames.clone();
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                };
+                println!(
+                    "{mode:9} #{trial}: commit {commit:6.1} settle {settle:6.1} | frame1 {:6.1} frame2 {:6.1} | slowest {f_max:6.1} (frame {}) median {med:5.1} | detections {}",
+                    frames[0],
+                    frames[1],
+                    i_max + 1,
+                    d1 - d0
+                );
+                if trial == 0 && mode == "deferred" {
+                    let t = Instant::now();
+                    let _ = crate::views::objects::drawing_summary(
+                        &rig.app.state,
+                        crate::settings::Units::Mm,
+                    );
+                    let sum = msi(t);
+                    let t = Instant::now();
+                    let _ = crate::views::objects::objects(&rig.app.state).len();
+                    let obj = msi(t);
+                    let t = Instant::now();
+                    rig.app.state.rebuild();
+                    let rb = msi(t);
+                    let t = Instant::now();
+                    rig.app.state.refresh_machine();
+                    let rm = msi(t);
+                    println!(
+                        "   alone: drawing_summary {sum:.2} objects() {obj:.2} rebuild() {rb:.2} refresh_machine {rm:.2}"
+                    );
+                }
+                rig.app.state.undo();
+                for _ in 0..3 {
+                    rig.frame(Vec::new());
+                }
+            }
         }
     }
 
@@ -2781,6 +2978,129 @@ mod clicks {
     }
 
     /// A line and a circle, drawn the way the tools do.
+    /// #795: a painted stroke's regions wait for the pause in the whole
+    /// app's frames, not only in the parts the unit tests drive: the Browser
+    /// heading, the canvas description and the rest must show the old count
+    /// until they are worked out, once.
+    fn a_painted_stroke_defers_regions_through_whole_frames(
+        profiles: bool,
+        regions_open: bool,
+        objects_open: bool,
+    ) {
+        let mut rig = Rig::new();
+        rig.app.settings.display.profiles = profiles;
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        if regions_open {
+            let r = rig.find(egui::Role::Label, "Regions");
+            assert!(!r.is_empty(), "no Regions section");
+            rig.click(pos2(r[0].min.x - 10.0, r[0].center().y));
+        }
+        if objects_open {
+            rig.open_objects();
+        }
+        let canvas = pos2(700.0, 400.0);
+        for _ in 0..4 {
+            rig.frame(vec![Event::PointerMoved(canvas)]);
+        }
+        let ds = |rig: &Rig| rig.app.state.doc.sketcher.region_detections();
+        assert!(!rig.app.state.doc.sketcher.regions_pending());
+        let mut stroke = crate::views::canvas::paint::PaintStroke::default();
+        stroke.mm_per_px = 0.1;
+        stroke.samples = (0..60)
+            .map(|i| locus_stroke::Sample {
+                pos: Vec2::new(i as f64 * 0.5, 4.0 * (i as f64 / 8.0).sin()),
+                time: i as f64 * 0.01,
+                pressure: None,
+            })
+            .collect();
+        rig.app.state.set_tool(Tool::Paint);
+        rig.app.state.paint_commit(&stroke, 0.01);
+        let before = ds(&rig);
+        assert!(rig.app.state.doc.sketcher.regions_pending());
+        // Frames inside the pause (a quarter of a second is 15 frames).
+        for i in 0..8 {
+            rig.frame(Vec::new());
+            assert!(
+                rig.app.state.doc.sketcher.regions_pending(),
+                "frame {i}: the regions were worked out inside the pause"
+            );
+            assert_eq!(
+                ds(&rig),
+                before,
+                "frame {i}: detection ran inside the pause"
+            );
+        }
+        // After it: once.
+        for _ in 0..40 {
+            rig.frame(Vec::new());
+        }
+        assert!(!rig.app.state.doc.sketcher.regions_pending());
+        assert_eq!(ds(&rig), before + 1, "worked out exactly once after");
+    }
+
+    #[test]
+    fn deferred_regions_hold_in_default_frames() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, false, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_profiles_and_the_lists_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(true, true, true);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_profiles_on() {
+        a_painted_stroke_defers_regions_through_whole_frames(true, false, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_the_regions_list_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, true, false);
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_stroke_width_machine_and_hover_on() {
+        let mut rig = Rig::new();
+        rig.app.state.view.stroke_on = true;
+        rig.app.state.view.machine_on = true;
+        rig.app.state.refresh_machine();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let mut stroke = crate::views::canvas::paint::PaintStroke::default();
+        stroke.mm_per_px = 0.1;
+        stroke.samples = (0..60)
+            .map(|i| locus_stroke::Sample {
+                pos: Vec2::new(i as f64 * 0.5, 4.0 * (i as f64 / 8.0).sin()),
+                time: i as f64 * 0.01,
+                pressure: None,
+            })
+            .collect();
+        rig.app.state.set_tool(Tool::Paint);
+        rig.app.state.paint_commit(&stroke, 0.01);
+        let before = rig.app.state.doc.sketcher.region_detections();
+        // Back to Select with the pointer moving over the drawing.
+        rig.app.state.set_tool(Tool::Select);
+        for i in 0..8 {
+            rig.frame(vec![Event::PointerMoved(pos2(
+                600.0 + 5.0 * i as f32,
+                400.0,
+            ))]);
+            assert_eq!(
+                rig.app.state.doc.sketcher.region_detections(),
+                before,
+                "frame {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_regions_hold_with_the_objects_list_open() {
+        a_painted_stroke_defers_regions_through_whole_frames(false, false, true);
+    }
+
     fn rig_with_a_line_and_a_circle() -> Rig {
         let mut rig = Rig::with_a_selected_line();
         rig.app.state.set_tool(Tool::Circle);
@@ -2818,6 +3138,200 @@ mod clicks {
             circles[0].0
         );
         assert!(rig.find_like("Point ").is_empty(), "owned points listed");
+    }
+
+    /// The AccessKit nodes of the next few frames, latest version of each,
+    /// with the id that has the focus: what a screen reader is given.
+    fn tree_after(rig: &mut Rig, frames: usize) -> (Vec<egui::accesskit::Node>, Option<egui::Id>) {
+        rig.ctx.enable_accesskit();
+        let mut nodes = std::collections::HashMap::new();
+        let mut focus = None;
+        for _ in 0..frames {
+            let out = rig.frame(Vec::new());
+            if let Some(update) = out.platform_output.accesskit_update {
+                focus = Some(update.focus);
+                for (id, n) in update.nodes {
+                    nodes.insert(id, n);
+                }
+            }
+        }
+        let focus = focus.and_then(|f| nodes.get(&f).map(|_| f)).and_then(|f| {
+            rig.ctx
+                .memory(|m| m.focused())
+                .filter(|id| id.accesskit_id() == f)
+        });
+        (nodes.into_values().collect(), focus)
+    }
+
+    /// #642: a text label's spoken name is its value (that is how AccessKit
+    /// names a `Role::Label`), so the status text and the selection words go
+    /// in the value, in a polite live region. NVDA heard only the visible
+    /// "1 selected" while they were set as the label.
+    #[test]
+    fn the_status_line_speaks_through_the_value_of_a_live_label() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        rig.app.state.say("Saved".to_owned());
+        let (nodes, _) = tree_after(&mut rig, 4);
+        let live: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.live() == Some(egui::accesskit::Live::Polite))
+            .collect();
+        assert!(!live.is_empty(), "no polite live region");
+        for n in &live {
+            assert_eq!(n.role(), egui::accesskit::Role::Label);
+            assert!(n.value().is_some(), "a live label speaks its value");
+            assert!(n.label().is_none(), "a label on a Label is never spoken");
+        }
+        let values: Vec<_> = live.iter().filter_map(|n| n.value()).collect();
+        assert!(values.iter().any(|v| v.starts_with("Saved")), "{values:?}");
+        assert!(
+            values.iter().any(|v| v.contains("selected:")),
+            "the selection is said with names: {values:?}"
+        );
+    }
+
+    /// #642: the Objects list's rows are list items that are selected or
+    /// not, never checkboxes ("checked") and never toggles.
+    #[test]
+    fn objects_rows_are_selected_list_items_not_checkboxes() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.app.state.select_all();
+        rig.app.state.rebuild();
+        let (nodes, _) = tree_after(&mut rig, 4);
+        let rows: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for r in &rows {
+            assert!(r.toggled().is_none(), "a row is not a checkbox: {r:?}");
+            assert!(r.is_selected().is_some(), "selected or not: {r:?}");
+        }
+        assert!(rows.iter().all(|r| r.is_selected() == Some(true)));
+        rig.app.state.selection.items.set_all([]);
+        rig.app.state.rebuild();
+        let (nodes, _) = tree_after(&mut rig, 4);
+        assert!(
+            nodes
+                .iter()
+                .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+                .all(|r| r.is_selected() == Some(false))
+        );
+    }
+
+    /// #642: picking a row says "selected" through the row; the status line
+    /// stays quiet for that change, and speaks for a pick in the drawing.
+    #[test]
+    fn a_row_pick_is_said_once() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        let selection_live = |nodes: &[egui::accesskit::Node]| {
+            nodes
+                .iter()
+                .filter(|n| n.value().is_some_and(|v| v.ends_with(" selected")))
+                .map(|n| n.live())
+                .collect::<Vec<_>>()
+        };
+        let rows = rig.find_like("Circle ");
+        let at = rows[0].1.center();
+        rig.click(at);
+        let (nodes, _) = tree_after(&mut rig, 5);
+        assert_eq!(rig.app.state.selection.items.len(), 1);
+        let live = selection_live(&nodes);
+        assert!(live.contains(&Some(egui::accesskit::Live::Off)), "{live:?}");
+        assert!(
+            !live.contains(&Some(egui::accesskit::Live::Polite)),
+            "{live:?}"
+        );
+    }
+
+    /// #642: an error dialog tells a screen-reader user what went wrong: the
+    /// message is an assertive live region, it is the OK button's
+    /// description, and OK has the keyboard when the dialog opens.
+    #[test]
+    fn the_error_dialog_is_read_and_opens_on_ok() {
+        let mut rig = Rig::new();
+        rig.app
+            .files
+            .set_error_for_test("Could not open the file: not a Locus file.");
+        let (nodes, focus) = tree_after(&mut rig, 6);
+        // The message may also show elsewhere (as plain text); one node of it
+        // is the assertive live region.
+        let said = nodes.iter().any(|n| {
+            n.live() == Some(egui::accesskit::Live::Assertive)
+                && n.value()
+                    .is_some_and(|v| v.starts_with("Could not open the file"))
+        });
+        assert!(said, "the message is not an assertive live region");
+        let Some(ok) = nodes
+            .iter()
+            .find(|n| n.label() == Some("OK") && n.role() == egui::accesskit::Role::Button)
+        else {
+            panic!("no OK button");
+        };
+        assert!(
+            ok.description()
+                .is_some_and(|d| d.starts_with("Could not open")),
+            "{:?}",
+            ok.description()
+        );
+        assert!(focus.is_some(), "no focus in the dialog");
+        let Some(focused) = rig.ctx.memory(|m| m.focused()) else {
+            panic!("nothing has the focus");
+        };
+        let info = rig.ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .info(focused)
+                .and_then(|i| i.label.clone())
+        });
+        assert_eq!(info.as_deref(), Some("OK"));
+    }
+
+    /// #642 (owner, 2026-12-22): Delete layer from a Browser floated into its
+    /// own window is still drawn in the main window, where a screen reader
+    /// can read it, and the floated window behind it takes nothing.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_dialog_from_a_floated_browser_is_drawn_in_the_main_window() {
+        let mut rig = Rig::new();
+        rig.ctx.set_embed_viewports(false);
+        rig.app.undock(
+            crate::layout::Tab::Browser,
+            egui::pos2(160.0, 140.0),
+            egui::vec2(360.0, 480.0),
+        );
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::AddLayer {
+                name: "Second".to_owned(),
+                colour: [1, 2, 3],
+                operation: locus_doc::OperationKind::Draw.default_operation(),
+            });
+        let l2 = *rig
+            .app
+            .state
+            .document()
+            .layers()
+            .keys()
+            .next_back()
+            .unwrap();
+        let plan = rig.app.state.document().layer_deletion(l2).unwrap();
+        // The Layers view syncs itself to the document on its first frames.
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        rig.app.panes.browser.layers.dialog_for_test(l2, plan);
+        let (nodes, _) = tree_after(&mut rig, 6);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role() == egui::accesskit::Role::Dialog
+                    && n.label() == Some("Delete layer")),
+            "the dialog is not in the main window's tree"
+        );
+        assert!(crate::dialog::modal_open(&rig.ctx));
     }
 
     /// #642: the list is closed by default (it gets long quickly). Picking in
@@ -2983,6 +3497,55 @@ mod clicks {
         assert!(rig.find_like(&name).is_empty(), "scrolled back on its own");
     }
 
+    /// #642: a message said twice in a row, word for word, changes the
+    /// status line's accessible name (so a live region announces it again)
+    /// but never the text on screen.
+    #[test]
+    fn a_repeated_message_changes_the_accessible_name_only() {
+        let mut rig = Rig::new();
+        rig.ctx.enable_accesskit();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            rig.app.state.say("Saved".to_owned());
+            // The name in the frame's AccessKit update that carries it.
+            let mut name = None;
+            for _ in 0..3 {
+                let out = rig.frame(Vec::new());
+                if let Some(tree) = out.platform_output.accesskit_update {
+                    for (_, node) in &tree.nodes {
+                        let live = node.live() == Some(egui::accesskit::Live::Polite);
+                        if let Some(l) = node.value().filter(|l| live && l.starts_with("Saved")) {
+                            name = Some(l.to_owned());
+                        }
+                    }
+                }
+            }
+            names.push(name);
+        }
+        let [Some(first), Some(second)] = &names[..] else {
+            panic!("the message wasn't in the tree each time: {names:?}");
+        };
+        assert_ne!(first, second);
+        assert_eq!(first.trim(), second.trim());
+        assert_eq!(rig.app.state.hint(), "Saved", "the visible text is plain");
+    }
+
+    /// #642: Ctrl+Z says what it undid in the status bar's live region.
+    #[test]
+    fn ctrl_z_is_said_in_the_status_bar() {
+        let mut rig = rig_with_a_line_and_a_circle();
+        rig.key(egui::Key::Z, Modifiers::COMMAND);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        let said = rig.find_like("Undid ");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0.contains("more to undo"), "{}", said[0].0);
+    }
+
     #[test]
     fn the_drawing_and_the_selection_are_said_in_words() {
         let mut rig = rig_with_a_line_and_a_circle();
@@ -2999,8 +3562,11 @@ mod clicks {
         );
         rig.app.state.select_all();
         let said = crate::views::objects::selection_text(&rig.app.state);
+        // Shapes are named before the end points that Select all also takes.
         assert!(
-            said.contains("selected: ") || said.ends_with("selected"),
+            said.starts_with("5 selected: Line ")
+                && said.contains(", Circle ")
+                && said.ends_with(" and 3 more"),
             "{said}"
         );
     }

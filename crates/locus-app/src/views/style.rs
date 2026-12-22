@@ -605,7 +605,7 @@ impl AppState {
             .collect();
         if !commands.is_empty() {
             self.apply_reporting(&Command::Compound {
-                label: "Set style".to_owned(),
+                label: "Change style".to_owned(),
                 commands,
             });
         }

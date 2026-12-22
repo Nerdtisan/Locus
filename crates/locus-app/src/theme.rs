@@ -934,6 +934,18 @@ pub fn named(resp: Response, name: &str) -> Response {
     resp
 }
 
+/// Make a text label a live region that says `said` instead of its visible
+/// text (#642). A text label's spoken name is its *value*, not its label:
+/// AccessKit takes `Role::Label` names from the value, so `set_label` on it
+/// never reached a screen reader (NVDA heard only the visible words, and
+/// never the trailing space that makes a repeated message differ).
+pub fn say_live(ctx: &egui::Context, id: egui::Id, said: String, live: egui::accesskit::Live) {
+    ctx.accesskit_node_builder(id, |n| {
+        n.set_value(said);
+        n.set_live(live);
+    });
+}
+
 /// The colour scheme whose colours show under every colour picker (#623).
 fn picker_scheme_id() -> egui::Id {
     egui::Id::unique("locus.picker.scheme")

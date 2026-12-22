@@ -144,7 +144,7 @@ impl BrowserView {
                     section(ui, "recipes", "Recipes", Badge::Count(n), true, |ui| {
                         self.recipes.ui(ui, state, settings.units);
                     });
-                    let n = state.regions().len();
+                    let n = state.region_count();
                     section(ui, "regions", "Regions", Badge::Count(n), false, |ui| {
                         state.regions_ui(ui);
                     });

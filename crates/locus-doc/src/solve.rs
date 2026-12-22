@@ -110,22 +110,64 @@ pub struct Sketcher {
     solver: ls::LmSolver,
     state: SolveState,
     drag: Option<Drag>,
-    // Derived, recomputed with the solve state (§6.3, #121).
-    regions: Vec<locus_region::Region>,
-    /// Each region's fill, by [`crate::region_fill::resolve`] (#457).
-    fills: Vec<Option<crate::region_fill::RegionFill>>,
-    /// What knockouts leave of each filled region (#459).
-    knocked: Vec<Option<locus_region::Area>>,
-    /// What cut-out letters leave of each region (#564).
-    cut: Vec<Option<locus_region::Area>>,
-    results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+    /// The regions and what hangs on them (§6.3, #121), worked out with the
+    /// solve state, or left empty by [`Self::apply_deferred`] until
+    /// something asks, when the default readers work them out then (#795).
+    derived: std::sync::OnceLock<Derived>,
+    /// What [`Self::derived`] was before a deferred edit: a picture that
+    /// is nearly right, for painting only ([`Self::regions_maybe_stale`]).
+    old: Option<Derived>,
+    /// How many times the regions were worked out: a test of what is
+    /// deferred counts it ([`Self::region_detections`]).
+    detections: std::sync::atomic::AtomicU64,
     /// Where the outlines that booleans follow are (#708).
     places: crate::follow::Places,
     /// The followed outlines as of the last refresh.
     outlines: crate::follow::Outlines,
     /// Region work kept between refreshes: Béziers' arcs (#505) and
     /// unchanged layers' regions (#512).
-    pieces: crate::regions::RegionCache,
+    pieces: std::sync::Mutex<crate::regions::RegionCache>,
+}
+
+/// The regions of a document and what is worked out from them.
+#[derive(Debug, Default)]
+pub struct Derived {
+    pub(crate) regions: Vec<locus_region::Region>,
+    /// Each region's fill, by [`crate::region_fill::resolve`] (#457).
+    pub(crate) fills: Vec<Option<crate::region_fill::RegionFill>>,
+    /// What knockouts leave of each filled region (#459).
+    pub(crate) knocked: Vec<Option<locus_region::Area>>,
+    /// What cut-out letters leave of each region (#564).
+    pub(crate) cut: Vec<Option<locus_region::Area>>,
+    pub(crate) results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+}
+
+impl Derived {
+    /// The regions.
+    #[must_use]
+    pub fn regions(&self) -> &[locus_region::Region] {
+        self.regions.as_slice()
+    }
+
+    /// Each region's fill, in the order of [`Self::regions`].
+    #[must_use]
+    pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
+        self.fills.as_slice()
+    }
+
+    /// What is left to paint of each region after knockouts.
+    #[must_use]
+    pub fn knocked_out(&self) -> &[Option<locus_region::Area>] {
+        self.knocked.as_slice()
+    }
+
+    /// Every boolean recipe's result.
+    #[must_use]
+    pub fn boolean_results(
+        &self,
+    ) -> &BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>> {
+        &self.results
+    }
 }
 
 impl Sketcher {
@@ -140,14 +182,12 @@ impl Sketcher {
             solver: ls::LmSolver::new(),
             state: SolveState::unknown(),
             drag: None,
-            regions: Vec::new(),
-            fills: Vec::new(),
-            knocked: Vec::new(),
-            cut: Vec::new(),
-            results: BTreeMap::new(),
+            derived: std::sync::OnceLock::new(),
+            old: None,
+            detections: std::sync::atomic::AtomicU64::new(0),
             places: crate::follow::Places::new(),
             outlines: crate::follow::Outlines::default(),
-            pieces: crate::regions::RegionCache::default(),
+            pieces: std::sync::Mutex::new(crate::regions::RegionCache::default()),
         };
         if let Ok(sol) = solve(&mut s.solver, s.editor.document()) {
             // Can only fail on a solver bug (non-finite output); the stored
@@ -192,6 +232,9 @@ impl Sketcher {
     /// the history are unchanged.
     pub fn apply(&mut self, cmd: &Command) -> Result<Applied, DocError> {
         self.not_dragging()?;
+        // Regions a deferred edit left are worked out before this one
+        // changes the document under them (#795).
+        self.settle_regions();
         self.precheck(cmd)?;
         // A sketch that is already unsolvable (e.g. loaded that way) must
         // still accept edits, or the user could never repair it: keep stored
@@ -293,6 +336,7 @@ impl Sketcher {
     /// isn't a point; [`DocError::Invalid`] when a drag is already running.
     pub fn begin_drag(&mut self, point: EntityId) -> Result<(), DocError> {
         self.not_dragging()?;
+        self.settle_regions();
         let doc = self.editor.document();
         doc.check_not_driven(point)?;
         match doc.entity(point).map(|e| e.geom.kind()) {
@@ -605,20 +649,22 @@ impl Sketcher {
     /// source that was a region then and isn't now moves to the regions in
     /// its place, in the edit's undo step.
     fn refresh_carrying(&mut self) {
-        let before = std::mem::take(&mut self.regions);
+        // What was before the edit (nothing, if it was never worked out:
+        // an edit settles first, so only a deferred one leaves none).
+        let before = self.derived.take().map(|d| d.regions).unwrap_or_default();
         let places = self.places.clone();
         self.refresh();
         let doc = self.editor.document();
         if doc.booleans().is_empty() {
             return;
         }
-        let mut moves = crate::boolean::carry(doc, &self.regions, |k| {
+        let mut moves = crate::boolean::carry(doc, self.fresh().regions(), |k| {
             let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
             Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
         });
         moves.extend(crate::follow::update(
             doc,
-            &self.regions,
+            self.fresh().regions(),
             &self.outlines,
             &places,
         ));
@@ -628,15 +674,19 @@ impl Sketcher {
         }
         // With the sources found, the results' pieces are final: their
         // fills follow them (#602).
-        let fills =
-            crate::region_fill::carry_results(self.editor.document(), &before, &self.regions);
+        let fills = crate::region_fill::carry_results(
+            self.editor.document(),
+            &before,
+            self.fresh().regions(),
+        );
         if !fills.is_empty() {
             self.editor.fills_into_last(fills);
             self.refresh();
         }
     }
 
-    fn refresh(&mut self) {
+    /// Solve state and followed outlines: what every edit brings up to date.
+    fn refresh_state(&mut self) {
         self.state = analyse(&mut self.solver, self.editor.document());
         let doc = self.editor.document();
         let outlines = crate::follow::Outlines::of(doc);
@@ -644,22 +694,122 @@ impl Sketcher {
             self.places = crate::follow::places(&outlines);
             self.outlines = outlines;
         }
-        self.regions = crate::regions::regions_following(doc, &self.outlines, &mut self.pieces);
-        self.fills = crate::region_fill::resolve(doc, &self.regions);
-        self.cut = crate::text_regions::cut_out(doc, &self.regions);
-        self.knocked = crate::layer_links::knocked_out(doc, &self.regions, &self.fills, &self.cut);
-        self.results = doc
+    }
+
+    fn refresh(&mut self) {
+        self.refresh_state();
+        self.old = None;
+        self.derived = std::sync::OnceLock::new();
+        let d = self.compute();
+        let _ = self.derived.set(d);
+    }
+
+    /// Work out the regions and what hangs on them from the document as it
+    /// is now.
+    fn compute(&self) -> Derived {
+        self.detections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let doc = self.editor.document();
+        let regions = {
+            let mut pieces = self
+                .pieces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::regions::regions_following(doc, &self.outlines, &mut pieces)
+        };
+        let fills = crate::region_fill::resolve(doc, &regions);
+        let cut = crate::text_regions::cut_out(doc, &regions);
+        let knocked = crate::layer_links::knocked_out(doc, &regions, &fills, &cut);
+        let results = doc
             .booleans()
             .iter()
             .map(|(id, b)| {
                 let result = if crate::follow::lost(&self.outlines, b) {
                     Err(BooleanError::ShapeLost)
                 } else {
-                    b.evaluate(&self.regions, &self.cut)
+                    b.evaluate(&regions, &cut)
                 };
                 (*id, result)
             })
             .collect();
+        Derived {
+            regions,
+            fills,
+            knocked,
+            cut,
+            results,
+        }
+    }
+
+    /// The regions as they are now, worked out first if an edit was applied
+    /// with [`Self::apply_deferred`] and nothing has asked since. Every
+    /// reader but painting takes this one: one nobody thought of is slow,
+    /// never wrong (#795).
+    fn fresh(&self) -> &Derived {
+        self.derived.get_or_init(|| self.compute())
+    }
+
+    /// How many times the regions have been worked out since this was
+    /// made, for tests of what waits (#795).
+    #[must_use]
+    pub fn region_detections(&self) -> u64 {
+        self.detections.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Are the regions waiting to be worked out ([`Self::apply_deferred`])?
+    #[must_use]
+    pub fn regions_pending(&self) -> bool {
+        self.derived.get().is_none()
+    }
+
+    /// Work the regions out now, if they are waiting.
+    pub fn settle_regions(&self) {
+        let _ = self.fresh();
+    }
+
+    /// The regions as last worked out, **possibly before the latest edits**:
+    /// for painting only, where a picture a stroke off is better than a
+    /// pause (#795). Nothing that decides, exports or saves may use this.
+    #[must_use]
+    pub fn regions_maybe_stale(&self) -> &Derived {
+        self.derived
+            .get()
+            .or(self.old.as_ref())
+            .unwrap_or_else(|| self.fresh())
+    }
+
+    /// Apply `cmd` like [`Self::apply`], but leave the regions to be worked
+    /// out later when `cmd` only adds strokes and there are no boolean
+    /// recipes (which carry regions across edits): the solve and the
+    /// undo step are the same, so the document comes out byte for byte as
+    /// with [`Self::apply`] (#795). Several in a row stack up.
+    ///
+    /// # Errors
+    /// As [`Self::apply`].
+    pub fn apply_deferred(&mut self, cmd: &Command) -> Result<Applied, DocError> {
+        if !adds_strokes_only(cmd) || !self.document().booleans().is_empty() {
+            return self.apply(cmd);
+        }
+        self.not_dragging()?;
+        self.precheck(cmd)?;
+        let strict = self.state.converged;
+        let solver = &mut self.solver;
+        let out = self.editor.apply_solved(cmd, |doc, phase| {
+            let r = match phase {
+                SolvePhase::Main => solve(solver, doc).map(Some),
+                SolvePhase::Late => solve_late(solver, doc),
+            };
+            match r {
+                Ok(sol) => Ok(sol),
+                Err(e) if strict => Err(e),
+                Err(_) => Ok(None),
+            }
+        })?;
+        self.refresh_state();
+        if let Some(d) = self.derived.take() {
+            self.old = Some(d);
+        }
+        Ok(out)
     }
 
     /// Every boolean recipe's result (§6.3), as of the last solve: the exact
@@ -668,40 +818,61 @@ impl Sketcher {
     pub fn boolean_results(
         &self,
     ) -> &BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>> {
-        &self.results
+        &self.fresh().results
     }
 
     /// The sketch's closed regions (§6.3), as of the last solve. Not updated
     /// during a drag: they catch up when it ends.
     #[must_use]
     pub fn regions(&self) -> &[locus_region::Region] {
-        &self.regions
+        &self.fresh().regions
     }
 
     /// The whole shapes the regions are parts of (#706), worked out now.
     #[must_use]
     pub fn shapes(&self) -> crate::shapes::Shapes {
-        crate::shapes::Shapes::find(self.document(), &self.regions, self.pieces.curves())
+        {
+            // Worked out first: it takes the same lock.
+            let regions = &self.fresh().regions;
+            let pieces = self
+                .pieces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::shapes::Shapes::find(self.document(), regions, pieces.curves())
+        }
     }
 
     /// What cut-out letters leave of each region's area (#564), by region;
     /// `None` where they take nothing.
     #[must_use]
     pub fn cut_out(&self) -> &[Option<locus_region::Area>] {
-        &self.cut
+        &self.fresh().cut
     }
 
     /// What is left to paint of each region after knockouts (#459), by
     /// region; `None` where nothing is taken away.
     #[must_use]
     pub fn knocked_out(&self) -> &[Option<locus_region::Area>] {
-        &self.knocked
+        &self.fresh().knocked
     }
 
     /// Each region's fill, in the order of [`Self::regions`] (#457).
     #[must_use]
     pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
-        &self.fills
+        &self.fresh().fills
+    }
+}
+
+/// Does `cmd` only add strokes (points and curves), so the regions before
+/// it are nearly the regions after it (#795)? Moves, deletes, edits and
+/// anything else are not: old shading there would be plainly wrong.
+fn adds_strokes_only(cmd: &Command) -> bool {
+    match cmd {
+        Command::AddEntity { .. } => true,
+        Command::Compound { commands, .. } => {
+            !commands.is_empty() && commands.iter().all(adds_strokes_only)
+        }
+        _ => false,
     }
 }
 

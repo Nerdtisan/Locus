@@ -41,6 +41,10 @@ pub struct DocState {
     pub(crate) construction_linetype: bool,
     /// Last refusal or error, shown in the status bar until the next action.
     pub(crate) notice: Option<String>,
+    /// Counts the messages said with [`AppState::say`]: the status bar's
+    /// accessible label changes with it, so a message repeated word for
+    /// word (Save, Save) is a change a screen reader announces again.
+    pub(crate) said: u32,
     /// The last constraint the solver refused, until dismissed (#72).
     pub(crate) refusal: Option<Refusal>,
     /// Bumped whenever a different document is loaded, so views drop
@@ -50,6 +54,14 @@ pub struct DocState {
     /// Bumped on every scene rebuild, so caches derived from the scene know
     /// when to rebuild.
     pub(crate) scene_stamp: u64,
+    /// A stroke was added without working the regions out (#795): the
+    /// rest of the rebuild waits for them.
+    pub(crate) regions_followup: bool,
+    /// When the pointer last moved or was down since that stroke, for the
+    /// pause the regions wait for.
+    pub(crate) defer_since: Option<f64>,
+    /// Painting may use the regions as they were before the latest strokes.
+    pub(crate) paint_accepts_stale_regions: std::cell::Cell<bool>,
     /// The Stroke width view's triangles (#428), built on demand per scene.
     pub(crate) stroke_mesh: std::cell::RefCell<crate::views::canvas::StrokeMesh>,
 }
@@ -64,9 +76,13 @@ impl Default for DocState {
             current_style: Style::default(),
             construction_linetype: false,
             notice: None,
+            said: 0,
             refusal: None,
             generation: 0,
             scene_stamp: 0,
+            regions_followup: false,
+            defer_since: None,
+            paint_accepts_stale_regions: std::cell::Cell::new(false),
             stroke_mesh: Default::default(),
         }
     }

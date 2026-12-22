@@ -133,6 +133,9 @@ pub struct FileIo {
     recent: Vec<PathBuf>,
     error: Option<String>,
     notice: Option<String>,
+    /// What a save or export just did, for the status bar's live region:
+    /// taken by the app once (#642).
+    done: Option<String>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
     /// Said with the next reference import's result: an animated GIF or
@@ -172,6 +175,11 @@ pub struct FileIo {
 }
 
 impl FileIo {
+    #[cfg(test)]
+    pub(crate) fn set_error_for_test(&mut self, msg: &str) {
+        self.error = Some(msg.to_owned());
+    }
+
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
@@ -186,6 +194,7 @@ impl FileIo {
             recent: recent.into_iter().take(MAX_RECENT).collect(),
             error: None,
             notice: None,
+            done: None,
             reference_notice: None,
             import_note: None,
             reference_kind: Insert::Any,
@@ -300,6 +309,11 @@ impl FileIo {
     /// machine-profile picker, which validates first (SPEC §8).
     pub fn open_export(&mut self, canvas: &AppState, settings: &Settings) {
         self.begin_profile_export(canvas, settings);
+    }
+
+    /// What a save or export just did, once, to be said in the status bar.
+    pub fn take_done(&mut self) -> Option<String> {
+        self.done.take()
     }
 
     /// The app bar's Save (#324): as File ▸ Save.
@@ -746,12 +760,9 @@ impl FileIo {
         let (mut import, mut cancel) = (false, false);
         let text = large_image_text(&img.plan, img.bytes.len());
         crate::dialog::Dialog::new("Large image")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .short()
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
-                ui.label(text);
+                crate::dialog::body(ui, |ui| ui.label(text));
                 let kind = crate::dialog::Confirm::Primary;
                 let a = crate::dialog::footer(ui, "Import downsampled", "Cancel", kind, Ok(()));
                 import = a == Some(crate::dialog::Answer::Confirm);
@@ -829,6 +840,7 @@ impl FileIo {
         web::Web::download(&name, text.as_bytes(), "application/octet-stream");
         self.name = Some(name);
         self.baseline = canvas.document().clone();
+        self.done = Some("Saved: the browser is downloading the file".to_owned());
         true
     }
 
@@ -851,6 +863,7 @@ impl FileIo {
                 self.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.path = Some(path.clone());
                 self.remember(path);
+                self.done = Some("Saved".to_owned());
                 true
             }
             Err(msg) => {
@@ -947,6 +960,10 @@ impl FileIo {
             &done.bytes,
             &done.mime,
         );
+        self.done = Some(format!(
+            "Exported {}: the browser is downloading the file",
+            format.to_uppercase()
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -963,8 +980,9 @@ impl FileIo {
         ) else {
             return;
         };
-        if let Err(msg) = write_atomic(&path, &done.bytes) {
-            self.error = Some(msg);
+        match write_atomic(&path, &done.bytes) {
+            Ok(()) => self.done = Some(format!("Exported {}", format.to_uppercase())),
+            Err(msg) => self.error = Some(msg),
         }
     }
 
@@ -1006,6 +1024,10 @@ impl FileIo {
             Ok(bytes) => {
                 let stem = self.name.as_deref().map_or("untitled", strip_ext);
                 web::Web::download(&format!("{stem}.zip"), &bytes, "application/zip");
+                self.done = Some(format!(
+                    "Exported {} files as one zip: the browser is downloading it",
+                    files.len()
+                ));
             }
             Err(e) => self.error = Some(format!("Export failed: {e}.")),
         }
@@ -1050,6 +1072,7 @@ impl FileIo {
                 return;
             }
         }
+        self.done = Some(format!("Exported {} files", files.len()));
     }
 
     /// Run the registered exporter; a failure is shown to the user, never a crash.
@@ -1456,9 +1479,7 @@ impl FileIo {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
                 .front(std::mem::take(&mut self.pending_front))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
                     ui.label("Save your changes before continuing?");
                     ui.horizontal(|ui| {
@@ -1469,9 +1490,10 @@ impl FileIo {
                             choice = Some(false);
                         }
                         let kind = crate::dialog::Confirm::Destructive;
-                        if ui.button("Cancel").clicked()
-                            || crate::dialog::keys(ui, kind, false).is_some()
-                        {
+                        // Cancel is the safe button: the keyboard starts there.
+                        let cancel = ui.button("Cancel");
+                        crate::dialog::focus_when_opens(ui, &cancel);
+                        if cancel.clicked() || crate::dialog::keys(ui, kind, false).is_some() {
                             self.pending = None;
                         }
                     });
@@ -1490,11 +1512,9 @@ impl FileIo {
         }
         if let Some(msg) = self.notice.clone() {
             crate::dialog::Dialog::new("Restored")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     ui.weak("Autosave is stored in this browser only.");
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
@@ -1505,11 +1525,9 @@ impl FileIo {
         self.large_image_dialog(ctx, canvas);
         if let Some(msg) = self.reference_notice.clone() {
             crate::dialog::Dialog::new("Reference imported")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .short()
                 .show(ctx, |ui| {
-                    ui.label(msg);
+                    crate::dialog::message(ui, msg);
                     let kind = crate::dialog::Confirm::Primary;
                     if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
                         self.reference_notice = None;
@@ -1517,17 +1535,15 @@ impl FileIo {
                 });
         }
         if let Some(msg) = self.error.clone() {
-            crate::dialog::Dialog::new("Error")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(msg);
-                    let kind = crate::dialog::Confirm::Primary;
-                    if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
-                        self.error = None;
-                    }
-                });
+            crate::dialog::Dialog::new("Error").short().show(ctx, |ui| {
+                // Said at once by a screen reader, and again with the
+                // OK button the dialog opens on (#642).
+                crate::dialog::message(ui, msg);
+                let kind = crate::dialog::Confirm::Primary;
+                if crate::dialog::footer(ui, "OK", "", kind, Ok(())).is_some() {
+                    self.error = None;
+                }
+            });
         }
     }
 }
@@ -2069,6 +2085,25 @@ mod tests {
         push_recent(&mut r, PathBuf::from("f10"));
         assert_eq!(r[0], PathBuf::from("f10"));
         assert_eq!(r.iter().filter(|p| p.as_os_str() == "f10").count(), 1);
+    }
+
+    /// #642: a finished save is said once; a failed one is an error and
+    /// says nothing was saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_says_so_once_and_a_failed_save_does_not() {
+        let dir = scratch("said");
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        files.path = Some(dir.join("a.locus"));
+        assert!(files.save(&canvas, false));
+        assert_eq!(files.take_done().as_deref(), Some("Saved"));
+        assert_eq!(files.take_done(), None, "said once");
+        files.path = Some(dir.join("missing").join("a.locus"));
+        assert!(!files.save(&canvas, false));
+        assert_eq!(files.take_done(), None);
+        assert!(files.error.is_some());
     }
 
     /// #698: what the Export window writes for an Engrave Fill layer with a

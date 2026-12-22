@@ -539,6 +539,13 @@ impl AppState {
         }
     }
 
+    /// Say `text` in the status bar as the news of something just done: a
+    /// repeat of the same words still counts as said again (#642).
+    pub fn say(&mut self, text: String) {
+        self.doc.notice = Some(text);
+        self.doc.said = self.doc.said.wrapping_add(1);
+    }
+
     /// What to tell the user: the last problem, else the tool's next step.
     pub fn hint(&self) -> String {
         match &self.doc.notice {
@@ -907,19 +914,40 @@ impl AppState {
         Ok(())
     }
 
+    /// [`Self::apply`] for a painted stroke: the regions are worked out a
+    /// moment later, when the pointer rests ([`Self::drive_regions`]), not in
+    /// the frame the stroke is let go in (#795). The document and undo step
+    /// are the same.
+    pub fn apply_stroke(&mut self, cmd: &Command) -> Result<(), DocError> {
+        self.doc.sketcher.apply_deferred(cmd)?;
+        self.doc.defer_since = None;
+        self.rebuild();
+        Ok(())
+    }
+
     /// Undo the last step (SPEC §11); returns its label.
     pub fn undo(&mut self) -> Option<String> {
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.undo().ok()?;
+        let Ok(label) = self.doc.sketcher.undo() else {
+            self.say("Nothing to undo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().undo_len();
+        self.say(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
     pub fn redo(&mut self) -> Option<String> {
         self.tools.host.tool_mut().reset();
-        let label = self.doc.sketcher.redo().ok()?;
+        let Ok(label) = self.doc.sketcher.redo() else {
+            self.say("Nothing to redo".to_owned());
+            return None;
+        };
         self.rebuild();
+        let left = self.doc.sketcher.editor().redo_len();
+        self.say(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 
@@ -975,16 +1003,72 @@ impl AppState {
             &self.selection.handles,
             self.view.display.construction,
         );
-        self.doc
-            .scene
-            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        // Regions a stroke left to be worked out wait (#795); the rest of
+        // this follows when they are ([`Self::finish_regions`]).
+        let waiting = self.doc.sketcher.regions_pending();
+        self.doc.regions_followup = waiting;
+        if !waiting {
+            self.doc
+                .scene
+                .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        }
         let scene = &self.doc.scene;
         self.selection
             .items
             .retain(|id| scene.items.iter().any(|i| i.id == id));
         self.selection.hover = None;
-        self.retain_regions();
+        if !waiting {
+            self.retain_regions();
+        }
         self.refresh_machine();
+    }
+
+    /// What [`Self::rebuild`] left for the regions, once they are worked out
+    /// (by the pause, or by anything that needed them first), and the pause
+    /// itself: called every frame with the clock and the pointer (#795).
+    /// Regions are never worked out while the pointer is down or has just
+    /// moved, so a run of strokes pays once, after the last.
+    pub(crate) fn drive_regions(&mut self, ctx: &egui::Context) {
+        const PAUSE_S: f64 = 0.25;
+        let (now, down, moved) = ctx.input(|i| {
+            (
+                i.time,
+                i.pointer.any_down(),
+                i.pointer.is_moving()
+                    || i.pointer.delta() != egui::Vec2::ZERO
+                    || i.pointer.any_released(),
+            )
+        });
+        if self.doc.sketcher.regions_pending() {
+            let since = self.doc.defer_since.get_or_insert(now);
+            if down || moved {
+                *since = now;
+            }
+            let left = PAUSE_S - (now - *since);
+            if down || left > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(if down {
+                    PAUSE_S
+                } else {
+                    left
+                }));
+            } else {
+                self.doc.sketcher.settle_regions();
+            }
+        }
+        if self.doc.regions_followup && !self.doc.sketcher.regions_pending() {
+            self.finish_regions();
+        }
+    }
+
+    /// The rest of a rebuild that waited for the regions.
+    fn finish_regions(&mut self) {
+        self.doc.regions_followup = false;
+        self.doc.defer_since = None;
+        self.doc.scene_stamp += 1;
+        self.doc
+            .scene
+            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        self.retain_regions();
     }
 
     /// World bounds of the content; a sheet-sized default while empty.
@@ -1606,6 +1690,17 @@ pub(crate) fn parse_number(text: &str) -> Option<f64> {
         .trim()
         .trim_end_matches(|c: char| c.is_alphabetic() || c == '°' || c == '"');
     t.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// What the status bar (a polite live region) says after an undo or redo:
+/// the step and how many are left, so repeated steps read differently and
+/// the user knows where they are in the history (#642).
+fn history_said(did: &str, label: &str, left: usize, what: &str) -> String {
+    match left {
+        0 => format!("{did} {label}. Nothing more to {what}"),
+        1 => format!("{did} {label}. 1 more to {what}"),
+        n => format!("{did} {label}. {n} more to {what}"),
+    }
 }
 
 #[cfg(test)]
@@ -2507,6 +2602,43 @@ mod tests {
         assert!(c.document().entity(p).is_some());
     }
 
+    /// #642: undo and redo say what they did and how many steps are left,
+    /// so a screen reader hears each one even when the step repeats.
+    #[test]
+    fn undo_and_redo_are_said_in_the_status_bar() {
+        let mut c = AppState::default();
+        let add = |x: f64| Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(x, 0.0),
+            },
+        };
+        assert!(c.undo().is_none());
+        assert_eq!(c.hint(), "Nothing to undo");
+        assert!(c.redo().is_none());
+        assert_eq!(c.hint(), "Nothing to redo");
+        for x in [1.0, 2.0, 3.0] {
+            assert!(c.apply(&add(x)).is_ok());
+        }
+        let mut said = Vec::new();
+        for _ in 0..3 {
+            c.undo();
+            said.push(c.hint());
+        }
+        assert_eq!(
+            said,
+            [
+                "Undid Add point. 2 more to undo",
+                "Undid Add point. 1 more to undo",
+                "Undid Add point. Nothing more to undo",
+            ]
+        );
+        c.redo();
+        assert_eq!(c.hint(), "Redid Add point. 2 more to redo");
+    }
+
     #[test]
     fn undo_restores_the_document_exactly_and_redo_reapplies() {
         let mut c = AppState::default();
@@ -2522,14 +2654,14 @@ mod tests {
         assert!(c.apply(&cmd).is_ok());
         let after = c.doc.sketcher.document().clone();
         assert_ne!(after, before);
-        assert_eq!(c.undo_label(), Some("Add entity"));
-        assert_eq!(c.undo().as_deref(), Some("Add entity"));
+        assert_eq!(c.undo_label(), Some("Add point"));
+        assert_eq!(c.undo().as_deref(), Some("Add point"));
         // IDs are never reused, so only the contents are compared.
         let same = |a: &Document, b: &Document| {
             a.entities() == b.entities() && a.constraints() == b.constraints()
         };
         assert!(same(c.doc.sketcher.document(), &before));
-        assert_eq!(c.redo_label(), Some("Add entity"));
+        assert_eq!(c.redo_label(), Some("Add point"));
         c.redo();
         assert!(same(c.doc.sketcher.document(), &after));
         assert_eq!(c.doc.scene.items.len(), after.entities().len());
