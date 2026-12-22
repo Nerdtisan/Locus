@@ -6,6 +6,7 @@
 //! Each issue carries the entity IDs a UI should highlight.
 
 use crate::overlap::{Overlap, overlap};
+use crate::pieces::Pieces;
 use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach, Shape};
 use crate::profile::Bed;
 use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
@@ -134,7 +135,7 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
         }
         open_paths(layer, &mut issues);
         duplicates(layer, &mut issues);
-        self_intersections(layer, &mut issues);
+        self_intersections(layer, &model.pieces, &mut issues);
         if let Some(bed) = bed {
             outside_bed(layer, bed, &mut issues);
         }
@@ -390,7 +391,7 @@ fn duplicates(layer: &ExportLayer, out: &mut Vec<Issue>) {
     });
 }
 
-fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
+fn self_intersections(layer: &ExportLayer, made: &Pieces, out: &mut Vec<Issue>) {
     // A gradient's hatch lines (#436) are the fill's texture, not the user's
     // paths: they run edge to edge and end on the outline, so every one
     // "crosses" it. Only the user's own paths can cross themselves (#777).
@@ -410,7 +411,7 @@ fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
     // make: once each, not once per pair it is in (#837).
     let pieces: Vec<Option<Vec<Shape>>> = segs
         .iter()
-        .map(|s| matches!(s.shape, Shape::Cubic(_)).then(|| s.shape.pieces()))
+        .map(|s| matches!(s.shape, Shape::Cubic(_)).then(|| made.shapes(&s.shape)))
         .collect();
     let points = |i: usize, j: usize| -> Vec<Vec2> {
         if pieces[i].is_none() && pieces[j].is_none() {
@@ -774,7 +775,7 @@ mod tests {
             let l = random_layer(&mut r, n);
             let (mut new, mut old) = (Vec::new(), Vec::new());
             duplicates(&l, &mut new);
-            self_intersections(&l, &mut new);
+            self_intersections(&l, &Pieces::default(), &mut new);
             duplicates_all_pairs(&l, &mut old);
             self_intersections_all_pairs(&l, &mut old);
             let key = |v: &[Issue]| -> Vec<(IssueKind, Vec<EntityId>)> {
@@ -826,7 +827,7 @@ mod tests {
             let l = layer(OperationKind::Cut, segs);
             let (mut new, mut old) = (Vec::new(), Vec::new());
             duplicates(&l, &mut new);
-            self_intersections(&l, &mut new);
+            self_intersections(&l, &Pieces::default(), &mut new);
             duplicates_all_pairs(&l, &mut old);
             self_intersections_all_pairs(&l, &mut old);
             let key = |v: &[Issue]| -> Vec<(IssueKind, Vec<EntityId>)> {
@@ -853,7 +854,7 @@ mod tests {
         };
         let (new_d, n1) = time(&duplicates);
         let (old_d, o1) = time(&duplicates_all_pairs);
-        let (new_s, n2) = time(&self_intersections);
+        let (new_s, n2) = time(&|l, out| self_intersections(l, &Pieces::default(), out));
         let (old_s, o2) = time(&self_intersections_all_pairs);
         println!(
             "#837 worst case: duplicates new {new_d:.0} ms, old {old_d:.0} ms; self-intersections new {new_s:.0} ms, old {old_s:.0} ms"

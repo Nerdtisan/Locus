@@ -7,6 +7,7 @@
 //! later stage (validation, auto-fix, ordering, writers) reads or edits this
 //! model and never the [`Document`] (SPEC §11).
 
+use crate::pieces::Pieces;
 use locus_doc::{
     Align, Document, EntityId, Geom, LayerId, LineStyle, Operation, PlotFill, Stroke, StrokeStyles,
     Style,
@@ -763,9 +764,30 @@ pub struct ExportModel {
     /// made from, so an export of the selection keeps a result when any of
     /// its sources is selected.
     pub results: BTreeMap<EntityId, Vec<EntityId>>,
+    /// The Béziers' arc pieces, filled in by the prepare step (#837).
+    pub pieces: Pieces,
 }
 
 impl ExportModel {
+    /// Make the pieces of every Bézier in the layers' paths, once.
+    pub(crate) fn make_pieces(&mut self) {
+        let paths = self
+            .layers
+            .iter()
+            .flat_map(|l| l.paths.iter().chain(&l.edges));
+        for s in paths.flat_map(|p| &p.segs) {
+            if let Shape::Cubic(c) = &s.shape {
+                self.pieces.add(c);
+            }
+        }
+    }
+
+    /// [`path_chain`] of one of this model's paths, with its Béziers' pieces
+    /// taken from those already made.
+    #[must_use]
+    pub fn chain(&self, path: &ExportPath) -> locus_stroke::Chain {
+        chain_with(path, &self.pieces)
+    }
     #[must_use]
     pub fn bounds(&self) -> Option<Aabb> {
         if self.frame.is_some() {
@@ -864,6 +886,7 @@ impl ExportModel {
             fills,
             frame: None,
             results: self.results.clone(),
+            pieces: self.pieces.clone(),
             too_dense: self
                 .too_dense
                 .iter()
@@ -1571,6 +1594,10 @@ fn styled_strokes(path: &ExportPath, st: &Style) -> Option<Vec<ExportPath>> {
 /// order (Béziers as biarcs within [`EXPORT_TOL`]).
 #[must_use]
 pub fn path_chain(p: &ExportPath) -> locus_stroke::Chain {
+    chain_with(p, &Pieces::default())
+}
+
+fn chain_with(p: &ExportPath, pieces: &Pieces) -> locus_stroke::Chain {
     use locus_region::Seg;
     let arc = |a: &Arc| Seg::Arc {
         center: a.center,
@@ -1590,8 +1617,8 @@ pub fn path_chain(p: &ExportPath) -> locus_stroke::Chain {
                 sweep: core::f64::consts::TAU,
             }],
             // Biarc pieces are stored CCW: orient each along the curve.
-            Shape::Cubic(c) => c
-                .to_pieces_oriented(EXPORT_TOL)
+            Shape::Cubic(c) => pieces
+                .oriented(&c)
                 .into_iter()
                 .map(|(pc, back)| match pc {
                     Piece::Line(l) => Seg::Line { a: l.a, b: l.b },

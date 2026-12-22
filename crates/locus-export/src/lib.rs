@@ -25,6 +25,7 @@ pub mod ops;
 pub mod order;
 pub mod overlap;
 pub mod pdf;
+pub mod pieces;
 pub mod pipeline;
 pub mod plot;
 pub mod png;
