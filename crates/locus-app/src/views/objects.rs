@@ -101,8 +101,18 @@ pub(crate) fn selection_text(state: &AppState) -> String {
         0 => "Nothing selected".to_owned(),
         1 => format!("{} selected", crate::constrain::entity_name(doc, ids[0])),
         n => {
-            let names: Vec<String> = ids
-                .iter()
+            // Shapes before points: "Line 4, Circle 7 and 3 more" tells more
+            // than the end points that Select all also picks up.
+            let is_point = |id: &&EntityId| {
+                doc.entity(**id)
+                    .is_some_and(|e| e.geom.kind() == EntityKind::Point)
+            };
+            let (points, shapes): (Vec<&EntityId>, Vec<&EntityId>) =
+                ids.iter().partition(|id| is_point(id));
+            // Only when nothing but points is selected are points named.
+            let from = if shapes.is_empty() { points } else { shapes };
+            let names: Vec<String> = from
+                .into_iter()
                 .take(3)
                 .map(|id| crate::constrain::entity_name(doc, *id))
                 .collect();
