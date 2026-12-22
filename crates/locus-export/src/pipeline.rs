@@ -13,6 +13,7 @@ use locus_doc::{
     Style,
 };
 use locus_geom::{Aabb, Arc, Circle, Cubic, EXPORT_TOL, Line, Piece, Vec2};
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The stroke width machine layers export with when the profile sets none,
@@ -2102,6 +2103,7 @@ fn near(a: Vec2, b: Vec2) -> bool {
 /// chain simply continues with the nearest and leaves the rest as further paths.
 #[must_use]
 pub fn chain(segs: Vec<PathSeg>) -> Vec<ExportPath> {
+    let ends = Ends::new(&segs);
     let mut used = vec![false; segs.len()];
     let mut out = Vec::new();
     for i in 0..segs.len() {
@@ -2123,7 +2125,7 @@ pub fn chain(segs: Vec<PathSeg>) -> Vec<ExportPath> {
                 break true;
             }
             let tail = path[path.len() - 1].end();
-            let Some((j, flip)) = nearest_join(&segs, &used, tail) else {
+            let Some((j, flip)) = ends.nearest_join(&used, tail) else {
                 break false;
             };
             used[j] = true;
@@ -2133,7 +2135,7 @@ pub fn chain(segs: Vec<PathSeg>) -> Vec<ExportPath> {
             // Grow the head too; a chain may have been started mid-way.
             loop {
                 let head = path[0].start();
-                let Some((j, flip)) = nearest_join(&segs, &used, head) else {
+                let Some((j, flip)) = ends.nearest_join(&used, head) else {
                     break;
                 };
                 used[j] = true;
@@ -2154,24 +2156,55 @@ pub fn chain(segs: Vec<PathSeg>) -> Vec<ExportPath> {
     out
 }
 
-/// Nearest unused non-circle segment with an endpoint at `p`.
-/// `flip` = the segment must be reversed to *start* at `p`.
-fn nearest_join(segs: &[PathSeg], used: &[bool], p: Vec2) -> Option<(usize, bool)> {
-    let mut best: Option<(usize, bool, f64)> = None;
-    for (j, s) in segs.iter().enumerate() {
-        if used[j] {
-            continue;
-        }
-        let Some((a, b)) = s.shape.ends() else {
-            continue;
-        };
-        for (d, flip) in [(a.distance(p), false), (b.distance(p), true)] {
-            if d <= EXPORT_TOL && best.is_none_or(|(_, _, bd)| d < bd) {
-                best = Some((j, flip, d));
+/// One end of a segment: the segment, whether it is its end rather than its
+/// start, and where it is.
+type End = (usize, bool, Vec2);
+
+/// Every segment end by the cell it is in, so a join looks only at the ends
+/// nearby: searching them all took 2 s on a 74k-entity trace (#837).
+struct Ends(HashMap<(i64, i64), Vec<End>>);
+
+/// The cell of `p`. Cells are [`EXPORT_TOL`] wide, so every end within that
+/// of `p` is in `p`'s cell or one next to it.
+#[allow(clippy::cast_possible_truncation)]
+fn cell(p: Vec2) -> (i64, i64) {
+    let at = |v: f64| (v / EXPORT_TOL).floor() as i64;
+    (at(p.x), at(p.y))
+}
+
+impl Ends {
+    fn new(segs: &[PathSeg]) -> Self {
+        let mut cells: HashMap<_, Vec<End>> = HashMap::new();
+        for (j, s) in segs.iter().enumerate() {
+            let Some((a, b)) = s.shape.ends() else {
+                continue;
+            };
+            for (end, flip) in [(a, false), (b, true)] {
+                cells.entry(cell(end)).or_default().push((j, flip, end));
             }
         }
+        Self(cells)
     }
-    best.map(|(j, f, _)| (j, f))
+
+    /// Nearest unused non-circle segment with an endpoint at `p`, ties by
+    /// input order, its start before its end.
+    /// `flip` = the segment must be reversed to *start* at `p`.
+    fn nearest_join(&self, used: &[bool], p: Vec2) -> Option<(usize, bool)> {
+        let (x, y) = cell(p);
+        let mut best: Option<(f64, usize, bool)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let at = (x.saturating_add(dx), y.saturating_add(dy));
+                for &(j, flip, end) in self.0.get(&at).into_iter().flatten() {
+                    let d = end.distance(p);
+                    if !used[j] && d <= EXPORT_TOL && best.is_none_or(|b| (d, j, flip) < b) {
+                        best = Some((d, j, flip));
+                    }
+                }
+            }
+        }
+        best.map(|(_, j, flip)| (j, flip))
+    }
 }
 
 #[cfg(test)]
@@ -2212,6 +2245,59 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    /// #837: the ends near a point give the same joins as searching them
+    /// all, ties and ends either side of a cell's edge included.
+    #[test]
+    fn the_nearby_ends_give_what_searching_them_all_gave() {
+        fn all(segs: &[PathSeg], used: &[bool], p: Vec2) -> Option<(usize, bool)> {
+            let mut best: Option<(usize, bool, f64)> = None;
+            for (j, s) in segs.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
+                let Some((a, b)) = s.shape.ends() else {
+                    continue;
+                };
+                for (d, flip) in [(a.distance(p), false), (b.distance(p), true)] {
+                    if d <= EXPORT_TOL && best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((j, flip, d));
+                    }
+                }
+            }
+            best.map(|(j, f, _)| (j, f))
+        }
+        // Ends a fraction of the tolerance apart, on both sides of zero, many
+        // shared, a few not numbers.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut at = move || {
+            #[allow(clippy::cast_precision_loss)]
+            let step = |k: u64| (k as f64 - 6.0) * EXPORT_TOL * 0.45;
+            if next(200) == 0 {
+                (f64::NAN, step(next(12)))
+            } else {
+                (step(next(12)), step(next(12)))
+            }
+        };
+        let segs: Vec<PathSeg> = (0..600).map(|i| seg(i, at(), at())).collect();
+        let ends = Ends::new(&segs);
+        let used: Vec<bool> = (0..segs.len()).map(|i| i % 3 == 0).collect();
+        let mut joined = 0;
+        for _ in 0..2000 {
+            let (x, y) = at();
+            let p = Vec2::new(x, y);
+            let found = ends.nearest_join(&used, p);
+            assert_eq!(found, all(&segs, &used, p), "{p:?}");
+            joined += usize::from(found.is_some());
+        }
+        assert!(joined > 500, "{joined} joins");
+    }
 
     /// #692: a closed circle's stroke outline is a ring, its hole running
     /// the other way, so filling it non-zero (the PNG writer's inside and
