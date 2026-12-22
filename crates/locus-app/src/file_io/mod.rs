@@ -8,6 +8,7 @@
 //! contain file names or document contents, and nothing here logs either
 //! (CLAUDE.md, Secure Coding).
 
+mod deferred;
 mod profiles;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -102,6 +103,9 @@ pub fn download_file(name: &str, data: &[u8], mime: &str) {
     web::Web::download(name, data, mime);
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use deferred::Format as DeferredFormat;
+
 const RECENT_KEY: &str = "recent_files";
 const MAX_RECENT: usize = 10;
 
@@ -160,6 +164,8 @@ pub struct FileIo {
     /// Export only the selection as PNG.
     png_selection: bool,
     exporters: locus_export::Registry,
+    /// The formats in `exporters` that are written after the window closes.
+    deferred: deferred::Deferred,
     /// The machine profile manager (#286, design §6.4).
     profiles: profiles::Manager,
     /// The export dialog's bed view (#443).
@@ -207,6 +213,7 @@ impl FileIo {
             png: locus_export::PngOptions::default(),
             png_selection: false,
             exporters: locus_export::Registry::builtin(),
+            deferred: Default::default(),
             profiles: profiles::Manager::default(),
             bed_view: Default::default(),
             checks: None,
@@ -908,7 +915,7 @@ impl FileIo {
             && format != "png"
             && !asks_gradients
         {
-            if self.export_each_layer {
+            if self.export_each_layer && !self.deferred.is(format) {
                 self.write_export_per_layer(format, &prepared);
             } else {
                 self.write_export(format, &prepared);
@@ -966,6 +973,10 @@ impl FileIo {
 
     #[cfg(target_arch = "wasm32")]
     fn write_export(&mut self, format: &str, prepared: &Prepared) {
+        if self.deferred.is(format) {
+            self.start_job(format, &prepared.model);
+            return;
+        }
         let Some(done) = self.run_exporter(format, prepared) else {
             return;
         };
@@ -983,6 +994,10 @@ impl FileIo {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn write_export(&mut self, format: &str, prepared: &Prepared) {
+        if self.deferred.is(format) {
+            self.start_job(format, &prepared.model);
+            return;
+        }
         let Some(done) = self.run_exporter(format, prepared) else {
             return;
         };
@@ -1283,7 +1298,10 @@ impl FileIo {
                 {
                     act = Some(Do::Regrade);
                 }
-                crate::theme::checkbox(
+                // A plugin format written in the background is one file.
+                let one_file = self.deferred.is(&panel.format);
+                if !one_file {
+                    crate::theme::checkbox(
                     ui,
                     &mut panel.per_layer,
                     "Export each layer as a separate file",
@@ -1293,7 +1311,8 @@ impl FileIo {
                 } else {
                     "One file per layer on the same canvas, written to a folder you pick."
                 });
-                if panel.per_layer {
+                }
+                if panel.per_layer && !one_file {
                     // Same page and origin on purpose (#457): LightBurn and
                     // Cricut place each file where the others are.
                     ui.weak(
@@ -1317,6 +1336,8 @@ impl FileIo {
                 });
                 let ready = if !available {
                     Err("This format's exporter is not installed")
+                } else if self.deferred.blocks(&panel.format) {
+                    Err("Still writing the last export")
                 } else if locus_export::stops_export(
                     blocked(&panel.prepared, &panel.extra),
                     panel.accepted.is_some(),
@@ -1419,7 +1440,7 @@ impl FileIo {
                 );
                 let extra = extra_for(&prepared);
                 let format = panel.format.clone();
-                let per_layer = panel.per_layer;
+                let per_layer = panel.per_layer && !self.deferred.is(&format);
                 let mut prepared = prepared;
                 if format == "png" {
                     // The writers look the format up: give them these settings.
@@ -2484,6 +2505,139 @@ mod tests {
             files.begin_export(format, &canvas, &settings);
             assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
         }
+    }
+
+    fn hpgl() -> DeferredFormat {
+        DeferredFormat {
+            id: "hpgl".to_owned(),
+            name: "HPGL".to_owned(),
+            extension: "plt".to_owned(),
+            mime: "application/vnd.hp-hpgl".to_owned(),
+        }
+    }
+
+    /// A few frames of the export window, then a click on the control named
+    /// `label` and a few more. Returns what the last frame showed.
+    #[allow(clippy::expect_used)]
+    fn press(
+        ctx: &egui::Context,
+        files: &mut FileIo,
+        canvas: &mut AppState,
+        label: &str,
+    ) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = export_frame(ctx, files, canvas, Vec::new());
+        }
+        let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: named(&nodes, label).expect("the control").0,
+            data: None,
+        });
+        export_frame(ctx, files, canvas, vec![click]);
+        for _ in 0..2 {
+            nodes = export_frame(ctx, files, canvas, Vec::new());
+        }
+        nodes
+    }
+
+    /// #827: a plugin format goes through the same window and Export anyway,
+    /// and what is written is the drawing as it was when Export was pressed.
+    #[test]
+    fn a_background_format_is_written_from_the_drawing_as_it_was_at_export() {
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = open_line_on_a_cut_layer();
+        let mut files = FileIo::new(&ctx, None);
+        assert!(files.set_deferred_formats(vec![hpgl()]).is_empty());
+
+        files.export_as("hpgl", &canvas, &settings);
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        let export = named(&nodes, "Export…").expect("the button");
+        assert!(export.1.is_disabled(), "errors block it until the tick");
+        assert!(named(&nodes, "Export each layer as a separate file").is_none());
+        let errors = files
+            .export
+            .as_ref()
+            .map_or(0, |p| p.prepared.report.counts().errors);
+        let plural = if errors == 1 { "" } else { "s" };
+        press(
+            &ctx,
+            &mut files,
+            &mut canvas,
+            &format!("Export anyway ({errors} error{plural})"),
+        );
+        let expected = prepare_as(
+            canvas.document(),
+            false,
+            None,
+            "hpgl",
+            settings.export_gradients,
+        );
+        press(&ctx, &mut files, &mut canvas, "Export…");
+        assert!(files.export.is_none(), "the window closes");
+
+        // Edited while the plugin works: the job keeps what was agreed to.
+        canvas.apply_reporting(&locus_doc::Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Point {
+                pos: locus_geom::Vec2::new(900.0, 900.0),
+            },
+        });
+        // Asked again while it works: nothing new starts.
+        files.start_job("hpgl", &Default::default());
+        assert!(files.deferred.blocks("hpgl"));
+        let (format, model) = files.take_job().expect("a job");
+        assert_eq!(format, "hpgl");
+        assert_eq!(model, expected.model);
+        assert!(files.take_job().is_none(), "handed over once");
+
+        let (name, bytes, mime) = files.finish_job(Ok(vec![1, 2])).expect("a file");
+        assert_eq!(
+            (name.as_str(), bytes, mime.as_str()),
+            ("untitled.plt", vec![1, 2], "application/vnd.hp-hpgl")
+        );
+        assert!(files.take_done().is_some());
+        assert!(!files.deferred.blocks("hpgl"));
+
+        files.start_job("hpgl", &expected.model);
+        assert!(files.finish_job(Err("it hung".to_owned())).is_none());
+        assert_eq!(files.error.as_deref(), Some("Export failed: it hung."));
+    }
+
+    /// #827: a removed plugin's format goes, also from a window open on it,
+    /// and a plugin can't take a built-in format's id.
+    #[test]
+    fn a_background_format_can_go_away() {
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = open_line_on_a_cut_layer();
+        let mut files = FileIo::new(&ctx, None);
+        let taken = DeferredFormat {
+            id: "svg".to_owned(),
+            ..hpgl()
+        };
+        assert_eq!(files.set_deferred_formats(vec![taken]), ["svg"]);
+        assert!(!files.deferred.is("svg"));
+
+        files.set_deferred_formats(vec![hpgl()]);
+        files.export_as("hpgl", &canvas, &settings);
+        files.set_deferred_formats(Vec::new());
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        let export = named(&nodes, "Export…").expect("the button");
+        assert!(export.1.is_disabled());
+        assert!(files.take_job().is_none());
     }
 
     /// #809: what the tickbox warns about.

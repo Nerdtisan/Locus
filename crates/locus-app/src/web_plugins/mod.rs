@@ -6,9 +6,12 @@
 //!   is checked and described in the worker, and its id, version, API major
 //!   and kinds must match the manifest. Only then is it stored in OPFS
 //!   (`plugins/<id>.locusplugin`).
-//! - **Generators** (Insert), **modifiers** (Apply to selection) and
-//!   **exporters** (Export with …, a download) run as on desktop, through the
-//!   same parameter panel and the same one-command apply (`plugin_ui`).
+//! - **Generators** (Insert) and **modifiers** (Apply to selection) run as on
+//!   desktop, through the same parameter panel and the same one-command apply
+//!   (`plugin_ui`).
+//! - **Exporters** are asked for their format once, then listed in
+//!   File ▸ Export like the built-ins and exported through the same window
+//!   (§8); the worker writes the file afterwards (`file_io::deferred`).
 //! - Every call runs in a **fresh Web Worker** that imports nothing into the
 //!   plugin, caps its memory at 256 MB and is terminated after 5 s (§15.4).
 //!   Its output is validated in the worker and parsed with bounds here. A
@@ -20,6 +23,7 @@
 //! drops the result at once while the worker is stopped by its timeout.
 //! Importer and validator plugins are desktop-only for now.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::actions;
@@ -34,9 +38,11 @@ use locus_plugin_host::manifest::{Manifest, api_major};
 use locus_plugin_host::types::{FormatInfo, Kind, Param, ParamSpec};
 use wasm_bindgen::prelude::*;
 
+use crate::file_io::{DeferredFormat, FileIo};
 use crate::plugin_ui::{
     Done, Panel, PanelAction, Placement, Target, command, doc_parameters, show_panel,
 };
+use crate::settings::Settings;
 use crate::state::AppState;
 
 #[wasm_bindgen(module = "/src/web_plugins/web.js")]
@@ -78,6 +84,8 @@ enum Msg {
     Picked(Result<Option<Vec<u8>>, String>),
     /// A worker's answer to call `n`.
     Reply(u64, Result<Reply, String>),
+    /// An exporter's format: plugin id, which asking, and the answer.
+    Format(String, u64, Result<FormatInfo, String>),
     Stored(Result<WebPlugin, String>),
     Removed(Result<String, String>),
 }
@@ -100,14 +108,8 @@ enum Pending {
         params: Vec<Param>,
         manifest: Box<Manifest>,
     },
-    /// Asking an exporter for its format, then exporting.
-    Format {
-        id: String,
-        model: locus_plugin_host::types::ExportModel,
-    },
-    Export {
-        format: FormatInfo,
-    },
+    /// Writing the Export window's job.
+    Export,
 }
 
 #[derive(Debug)]
@@ -126,6 +128,17 @@ pub struct WebPlugins {
     manage_front: bool,
     confirm: Option<String>,
     message: Option<String>,
+    /// Exporter plugins' formats, by plugin id.
+    formats: BTreeMap<String, FormatInfo>,
+    /// The asking each plugin's answer is awaited from: a late answer from a
+    /// replaced or removed plugin is dropped.
+    asked: BTreeMap<String, u64>,
+    /// `formats` changed since File ▸ Export was told.
+    formats_changed: bool,
+    /// A format picked from the plugin menu, to open the Export window on.
+    wanted: Option<String>,
+    /// The worker's answer to the export job, to hand back.
+    written: Option<Result<Vec<u8>, String>>,
 }
 
 impl WebPlugins {
@@ -144,6 +157,11 @@ impl WebPlugins {
             manage_front: false,
             confirm: None,
             message: None,
+            formats: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            formats_changed: false,
+            wanted: None,
+            written: None,
         };
         p.spawn(async {
             let ids: Vec<String> = match plugin_ids().await {
@@ -287,13 +305,16 @@ impl WebPlugins {
             }
         }
         for (id, name) in exporters {
+            let format = self.formats.get(&id).map(|f| f.id.clone());
+            let button = egui::Button::new(format!("Export with {name}…"));
             if ui
-                .button(format!("Export with {name}…"))
-                .on_hover_text("Validates the drawing, runs the plugin and downloads the file.")
+                .add_enabled(format.is_some(), button)
+                .on_hover_text("Opens the Export window on the plugin's format.")
+                .on_disabled_hover_text("The plugin hasn't given its format.")
                 .clicked()
             {
                 ui.close();
-                self.export(&id, canvas);
+                self.wanted = format;
             }
         }
     }
@@ -320,26 +341,111 @@ impl WebPlugins {
         );
     }
 
-    fn export(&mut self, id: &str, canvas: &AppState) {
-        let Some(p) = self.get(id) else {
+    /// Asks an exporter for its format, in a worker of its own, so one that
+    /// fails or hangs (§15.4: 5 s, then terminated) holds up nothing else.
+    fn ask_format(&mut self, id: &str) {
+        let Some(p) = self
+            .get(id)
+            .filter(|p| p.manifest.kinds.contains(&Kind::Exporter))
+        else {
             return;
         };
-        let prepared = locus_export::prepare(canvas.document(), false);
-        if prepared.blocked() {
-            self.message =
-                Some("The drawing has export errors. Check it with File > Export first.".into());
+        let bytes = Uint8Array::from(p.component.as_slice());
+        let Ok(json) = serde_json::to_string(&Request::Format) else {
             return;
+        };
+        self.next_call += 1;
+        let (id, n) = (id.to_owned(), self.next_call);
+        self.asked.insert(id.clone(), n);
+        self.spawn(async move {
+            let answer = match plugin_call(bytes, &json, TIMEOUT_MS).await {
+                Ok(v) => v
+                    .as_string()
+                    .ok_or_else(|| "the plugin worker sent garbage".to_owned())
+                    .and_then(|j| parse_reply(&j).map_err(|e| e.message))
+                    .and_then(|reply| match reply {
+                        Reply::Format(f) => Ok(f),
+                        _ => Err("the plugin gave the wrong kind of answer".to_owned()),
+                    }),
+                Err(_) => Err("the plugin worker failed".to_owned()),
+            };
+            Msg::Format(id, n, answer)
+        });
+    }
+
+    fn forget_format(&mut self, id: &str) {
+        self.asked.remove(id);
+        if self.formats.remove(id).is_some() {
+            self.formats_changed = true;
         }
-        let model = locus_plugin_host::model::to_model(&prepared.model);
-        let component = p.component.clone();
-        self.call(
-            &component,
-            &Request::Format,
-            Pending::Format {
-                id: id.to_owned(),
-                model,
-            },
-        );
+    }
+
+    /// Adds `text` to the message on screen: several plugins can fail at once.
+    fn say(&mut self, text: String) {
+        match self.message.as_mut() {
+            Some(m) => {
+                m.push('\n');
+                m.push_str(&text);
+            }
+            None => self.message = Some(text),
+        }
+    }
+
+    // ── Export ──────────────────────────────────────────────────────────────
+
+    /// Trades with File ▸ Export each frame: the formats, the job to write and
+    /// the worker's answer.
+    pub fn exchange(&mut self, files: &mut FileIo, canvas: &AppState, settings: &Settings) {
+        if std::mem::take(&mut self.formats_changed) {
+            let formats = self
+                .formats
+                .values()
+                .map(|f| DeferredFormat {
+                    id: f.id.clone(),
+                    name: f.name.clone(),
+                    extension: f.extension.clone(),
+                    mime: f.mime.clone(),
+                })
+                .collect();
+            let skipped = files.set_deferred_formats(formats);
+            if !skipped.is_empty() {
+                self.say(format!(
+                    "Not offered in File ▸ Export, as the format id is taken: {}",
+                    skipped.join(", ")
+                ));
+            }
+        }
+        if let Some(format) = self.wanted.take() {
+            files.export_as(&format, canvas, settings);
+        }
+        if let Some(result) = self.written.take()
+            && let Some((name, bytes, mime)) = files.finish_job(result)
+        {
+            crate::file_io::download_file(&name, &bytes, &mime);
+        }
+        // Another plugin call first finishes; the job keeps its drawing.
+        if self.pending.is_none()
+            && let Some((format, model)) = files.take_job()
+        {
+            let component = self
+                .formats
+                .iter()
+                .find(|(_, f)| f.id == format)
+                .and_then(|(id, _)| self.get(id))
+                .map(|p| p.component.clone());
+            match component {
+                Some(component) => {
+                    // One pen-down per dash, as on desktop (#427).
+                    let model = locus_plugin_host::model::to_model(&model.dashes_as_paths(false));
+                    self.call(&component, &Request::Export(model), Pending::Export);
+                    if self.pending.is_none() {
+                        self.written = Some(Err("the request couldn't be sent".into()));
+                    }
+                }
+                None => self.written = Some(Err("the plugin was removed".into())),
+            }
+            self.ctx.request_repaint();
+        }
     }
 
     // ── Results ─────────────────────────────────────────────────────────────
@@ -349,6 +455,14 @@ impl WebPlugins {
             match msg {
                 Msg::Listed(found, bad) => {
                     self.installed = found;
+                    let ids: Vec<String> = self
+                        .installed
+                        .iter()
+                        .map(|p| p.manifest.id.clone())
+                        .collect();
+                    for id in ids {
+                        self.ask_format(&id);
+                    }
                     if bad > 0 {
                         self.message = Some(format!(
                             "{bad} installed plugin(s) couldn't be read and were skipped."
@@ -373,15 +487,38 @@ impl WebPlugins {
                         "Installed {} {} (unsigned).",
                         p.manifest.name, p.manifest.version
                     ));
-                    self.installed.retain(|q| q.manifest.id != p.manifest.id);
+                    let id = p.manifest.id.clone();
+                    self.installed.retain(|q| q.manifest.id != id);
                     self.installed.push(p);
                     self.installed
                         .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+                    self.forget_format(&id);
+                    self.ask_format(&id);
                 }
                 Msg::Stored(Err(e)) => {
                     self.message = Some(format!("Couldn't install the plugin: {e}"))
                 }
-                Msg::Removed(Ok(id)) => self.installed.retain(|p| p.manifest.id != id),
+                Msg::Removed(Ok(id)) => {
+                    self.installed.retain(|p| p.manifest.id != id);
+                    self.forget_format(&id);
+                }
+                Msg::Format(id, n, answer) => {
+                    if self.asked.get(&id) != Some(&n) {
+                        continue;
+                    }
+                    match answer {
+                        Ok(format) => {
+                            self.formats.insert(id, format);
+                            self.formats_changed = true;
+                        }
+                        Err(e) => {
+                            let name = self
+                                .get(&id)
+                                .map_or_else(|| id.clone(), |p| p.manifest.name.clone());
+                            self.say(format!("{name} isn't offered in File ▸ Export: {e}"));
+                        }
+                    }
+                }
                 Msg::Removed(Err(e)) => self.message = Some(format!("Couldn't uninstall: {e}")),
                 Msg::Reply(n, reply) => {
                     let Some((m, pending)) = self.pending.take() else {
@@ -409,7 +546,9 @@ impl WebPlugins {
         let reply = match reply {
             Ok(r) => r,
             Err(e) => {
-                if let Pending::Install(_) = pending {
+                if let Pending::Export = pending {
+                    self.written = Some(Err(e));
+                } else if let Pending::Install(_) = pending {
                     self.message = Some(format!("Couldn't install the plugin: {e}"));
                 } else {
                     self.fail(e);
@@ -509,22 +648,9 @@ impl WebPlugins {
                     Err(e) => self.fail(e),
                 }
             }
-            (Pending::Format { id, model }, Reply::Format(format)) => {
-                if let Some(p) = self.get(&id) {
-                    let component = p.component.clone();
-                    self.call(
-                        &component,
-                        &Request::Export(model),
-                        Pending::Export { format },
-                    );
-                }
-            }
-            (Pending::Export { format }, Reply::Bytes(bytes)) => {
-                crate::file_io::download_file(
-                    &format!("drawing.{}", format.extension),
-                    &bytes,
-                    &format.mime,
-                );
+            (Pending::Export, Reply::Bytes(bytes)) => self.written = Some(Ok(bytes)),
+            (Pending::Export, _) => {
+                self.written = Some(Err("the plugin gave the wrong kind of answer".into()));
             }
             _ => self.fail("the plugin gave the wrong kind of answer".into()),
         }

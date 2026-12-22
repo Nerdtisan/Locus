@@ -1336,7 +1336,11 @@ impl eframe::App for App {
         self.plugins
             .windows(ui.ctx(), &mut self.state, &mut self.files);
         #[cfg(target_arch = "wasm32")]
-        self.plugins.windows(ui.ctx(), &mut self.state);
+        {
+            self.plugins.windows(ui.ctx(), &mut self.state);
+            self.plugins
+                .exchange(&mut self.files, &self.state, &self.settings);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.update(ui.ctx(), &mut self.state);
         let tk = crate::theme::tokens(ui);
