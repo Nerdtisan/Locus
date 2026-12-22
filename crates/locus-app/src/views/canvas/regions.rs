@@ -75,7 +75,7 @@ pub(crate) struct RegionUi {
     /// is thousands, and a frame that changed nothing reuses them.
     shade: RefCell<Option<Shade>>,
     /// The view of the last frame that drew the shade: while it moves, the
-    /// kept shade follows it instead of being worked out again (#822).
+    /// kept shade follows it instead of being worked out again (#832).
     seen: std::cell::Cell<Option<[u64; 3]>>,
     area: RefCell<Option<(u64, f64)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
@@ -252,7 +252,7 @@ fn fill_with(
 /// [`fill_with`] adding to `mesh`: several regions of one colour can share a
 /// mesh (their quads keep their order, so see-through areas blend as when
 /// drawn one by one).
-/// `mesh`, built for `from`, moved and scaled to `to` (#822): the same
+/// `mesh`, built for `from`, moved and scaled to `to` (#832): the same
 /// shape a whole-view change would draw, to the point's width.
 fn carried(mesh: &Mesh, from: &View, to: &View, rect: Rect) -> Mesh {
     let k = to.pt_per_mm / from.pt_per_mm;
@@ -2177,7 +2177,7 @@ mod tests {
         assert_eq!(before, c.region_summary().unwrap());
     }
 
-    /// #822: a shade carried to another view is where that view would draw it.
+    /// #832: a shade carried to another view is where that view would draw it.
     #[test]
     fn a_carried_shade_lands_where_the_new_view_draws_it() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));

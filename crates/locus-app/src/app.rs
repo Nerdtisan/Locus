@@ -1866,7 +1866,7 @@ mod frame_profile {
                 rig.frame(vec![Event::PointerMoved(pos2(700.0 + k as f32, 400.0))]);
                 println!("  frame with every region selected: {:.1} ms", msi(t));
             }
-            // Panning and zooming with everything selected (#822): the kept
+            // Panning and zooming with everything selected (#832): the kept
             // shade follows the view, and is made again once it rests.
             for k in 0..6 {
                 let cam = &mut rig.app.state.view.camera;
