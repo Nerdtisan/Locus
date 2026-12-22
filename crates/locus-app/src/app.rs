@@ -3522,6 +3522,73 @@ mod clicks {
             assert_eq!(at(&mut rig), Some(1999));
         }
 
+        fn click_row(rig: &mut Rig, id: EntityId) {
+            let rect = rig.find_like(&format!("Point {id},"))[0].1;
+            rig.click(rect.center());
+        }
+
+        /// Delete acts on the selection from the list as on the canvas,
+        /// after Enter or a mouse click on a row, as one undo step.
+        #[test]
+        fn delete_from_the_list_deletes_the_selection() {
+            for key in [Key::Delete, Key::Backspace] {
+                let mut rig = rig_with_points(30);
+                let all = ids(&rig);
+                tab_to_list(&mut rig);
+                press(&mut rig, Key::ArrowDown);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig), all, "a row that is only current stays");
+                press(&mut rig, Key::Enter);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig).len(), 29, "{key:?} after Enter");
+                assert!(!ids(&rig).contains(&all[1]));
+                assert_eq!(rig.focused(), LIST);
+                rig.app.state.undo();
+                rig.app.state.rebuild();
+                assert_eq!(ids(&rig), all, "one undo step");
+            }
+        }
+
+        #[test]
+        fn delete_after_a_click_on_a_row_deletes_it() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            assert_eq!(selected(&rig), [all[2]]);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig).len(), 29);
+            assert!(!ids(&rig).contains(&all[2]));
+        }
+
+        /// A click somewhere else ends the list's claim on Delete.
+        #[test]
+        fn delete_after_leaving_the_list_is_as_before() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            let heading = rig.find_like("Objects, ")[0].1;
+            rig.click(pos2(heading.center().x, 5.0));
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
+        #[test]
+        fn delete_from_the_list_leaves_a_locked_layer_alone() {
+            let mut rig = rig_with_points(5);
+            let all = ids(&rig);
+            let layer = rig.app.state.active_layer();
+            let lock = locus_doc::Command::SetLayerLocked {
+                id: layer,
+                locked: true,
+            };
+            assert!(rig.app.state.apply(&lock).is_ok());
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::Enter);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
         #[test]
         fn tabbing_in_starts_at_the_first_selected_row() {
             let mut rig = rig_with_points(2000);

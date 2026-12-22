@@ -33,7 +33,8 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The Objects list is **one Tab stop**. Tab goes to the row you were last on, else the selected one,
   else the first; Tab and Shift+Tab leave it. Inside it, Up and Down, Page Up and Page Down, Home and
   End go through every object, scrolling as they go, and don't move the drawing. Enter or Space selects
-  the row; with Ctrl or Shift it adds or removes it. Moving alone selects nothing. If the row you were
+  the row; with Ctrl or Shift it adds or removes it. Moving alone selects nothing. Delete or Backspace deletes what is selected, as in
+  the drawing area, also right after clicking a row; it never deletes a row that is only current. If the row you were
   on is deleted or scrolled away, no other row takes its place until you press an arrow. Layer headings
   are text, not controls; each row's name ends with its layer. The list tells the system its size, each
   row's place in it and the current row. **Tested by automated tests only: not yet with a screen reader,

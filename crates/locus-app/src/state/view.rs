@@ -18,6 +18,9 @@ pub struct ViewState {
     /// the canvas pane's turn takes the focus onto it: its keys (arrows,
     /// nudge, zoom, #642) only reach a focused canvas.
     pub(crate) canvas_id: Option<egui::Id>,
+    /// The last pass in which Delete belonged to the Objects list: it had
+    /// the focus, or one of its rows was the last thing clicked (#842).
+    pub(crate) list_delete: Option<u64>,
     /// The canvas's spoken summary of the drawing, with the scene stamp and
     /// units it was made for (#642 stage 5): rebuilt only when they change.
     pub(crate) summary: (u64, Option<crate::settings::Units>, String),
@@ -131,6 +134,7 @@ impl Default for ViewState {
             focus_pane: None,
             point_walk: Vec::new(),
             canvas_id: None,
+            list_delete: None,
             summary: (0, None, String::new()),
             focus_canvas: false,
             dropped_brush: None,

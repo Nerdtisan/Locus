@@ -1835,6 +1835,11 @@ impl Registry {
         let canvas_free = (over_canvas || canvas_focused(ctx, cx.state.view.canvas_id))
             && cx.state.accepts_keys();
         let select_mode = cx.state.tool() == Tool::Select && cx.state.modify().is_none();
+        // Delete also belongs to the Objects list while it is the thing in
+        // use (#842): it deletes the selection, as on the canvas.
+        let pass = ctx.cumulative_pass_nr();
+        let from_list =
+            cx.state.view.list_delete.is_some_and(|p| p + 1 >= pass) && cx.state.accepts_keys();
         for &(sc, i) in &self.keys {
             let a = &self.actions[i];
             let live = match a.scope {
@@ -1860,7 +1865,8 @@ impl Registry {
                         | Key::F11
                         | Key::F12
                 );
-            if live && reaches && pressed(ctx, sc) {
+            let listed = from_list && matches!(a.op, Op::Delete);
+            if (live && reaches || listed) && pressed(ctx, sc) {
                 self.run(a, cx);
                 return;
             }

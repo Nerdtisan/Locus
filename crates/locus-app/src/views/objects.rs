@@ -45,6 +45,8 @@ pub struct ObjectsView {
     /// The last pass in which the list had the keyboard focus. A pass
     /// number, so that a list that was not drawn does not count.
     had_focus: Option<u64>,
+    /// A row was clicked and nothing outside the list since.
+    armed: bool,
     /// The selection the list last showed: a change that did not come from
     /// a click in the list scrolls it to the selected object, once.
     seen: Vec<EntityId>,
@@ -308,6 +310,8 @@ impl ObjectsView {
         if self.rows.is_empty() {
             ui.weak("Nothing drawn yet.");
             self.had_focus = None;
+            self.armed = false;
+            state.view.list_delete = None;
             return;
         }
         // Every line is this tall, headings too, or `show_rows` cannot say
@@ -486,6 +490,7 @@ impl ObjectsView {
                                 if r.clicked() {
                                     let m = crate::theme::modifiers_at_click(ui);
                                     pick = Some((id, m.command || m.shift));
+                                    self.armed = true;
                                     self.cursor = Some(id);
                                     self.at = at;
                                 }
@@ -501,6 +506,15 @@ impl ObjectsView {
         let out = shown.inner;
         self.view = (out.state.clamped_offset().y, out.inner_rect.height());
         let has_focus = ui.memory(|m| m.has_focus(list));
+        // A click on a row does not take the focus (the tool keys must keep
+        // working), so remember it for Delete until something else is used.
+        let area = out.inner_rect.intersect(ui.clip_rect());
+        let pressed_outside = ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_none_or(|p| !area.contains(p))
+        });
+        let elsewhere = ui.memory(|m| m.focused().is_some_and(|f| f != list));
+        self.armed &= !pressed_outside && !elsewhere;
+        state.view.list_delete = (has_focus || self.armed).then_some(pass);
         if has_focus {
             ui.painter().rect_stroke(
                 out.inner_rect,
