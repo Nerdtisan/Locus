@@ -6,7 +6,7 @@
 //! Each issue carries the entity IDs a UI should highlight.
 
 use crate::overlap::{Overlap, overlap};
-use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach};
+use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach, Shape};
 use crate::profile::Bed;
 use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
 use locus_geom::{Aabb, EXPORT_TOL, Vec2};
@@ -406,15 +406,29 @@ fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
             .ends()
             .is_some_and(|(a, b)| a.distance(p) <= EXPORT_TOL || b.distance(p) <= EXPORT_TOL)
     };
+    // A Bézier is compared through its arc pieces, which take a while to
+    // make: once each, not once per pair it is in (#837).
+    let pieces: Vec<Option<Vec<Shape>>> = segs
+        .iter()
+        .map(|s| matches!(s.shape, Shape::Cubic(_)).then(|| s.shape.pieces()))
+        .collect();
+    let points = |i: usize, j: usize| -> Vec<Vec2> {
+        if pieces[i].is_none() && pieces[j].is_none() {
+            return segs[i].shape.intersections(&segs[j].shape);
+        }
+        let one = |k: usize| pieces[k].clone().unwrap_or_else(|| vec![segs[k].shape]);
+        let (pa, pb) = (one(i), one(j));
+        pa.iter()
+            .flat_map(|x| pb.iter().flat_map(move |y| x.intersections(y)))
+            .collect()
+    };
     for_each_near_pair(&boxes, EXPORT_TOL, |i, j| {
         let (a, b) = (segs[i], segs[j]);
         if apart(&boxes[i], &boxes[j], EXPORT_TOL) || overlap(&a.shape, &b.shape) != Overlap::None {
             return;
         }
         // Meeting at a shared endpoint is a join, not a crossing.
-        let crossing = a
-            .shape
-            .intersections(&b.shape)
+        let crossing = points(i, j)
             .into_iter()
             .any(|p| !(touches_end(a, p) && touches_end(b, p)));
         if crossing {
@@ -432,7 +446,7 @@ fn self_intersections(layer: &ExportLayer, out: &mut Vec<Issue>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{Shape, testutil::*};
+    use crate::pipeline::testutil::*;
 
     fn model(op: OperationKind, segs: Vec<PathSeg>) -> ExportModel {
         ExportModel {
