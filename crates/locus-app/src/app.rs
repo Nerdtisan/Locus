@@ -3219,8 +3219,11 @@ mod clicks {
         );
         rig.app.state.select_all();
         let said = crate::views::objects::selection_text(&rig.app.state);
+        // Shapes are named before the end points that Select all also takes.
         assert!(
-            said.contains("selected: ") || said.ends_with("selected"),
+            said.starts_with("5 selected: Line ")
+                && said.contains(", Circle ")
+                && said.ends_with(" and 3 more"),
             "{said}"
         );
     }
