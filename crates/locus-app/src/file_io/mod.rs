@@ -15,7 +15,7 @@ mod shown;
 mod wait;
 #[cfg(target_arch = "wasm32")]
 mod web;
-mod work;
+pub(crate) mod work;
 
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -3336,6 +3336,108 @@ mod tests {
                 own.borrow_mut().focus.clear();
             }
         }
+    }
+
+    /// #847, the owner's fault: the Export window was still open (behind the
+    /// main window) when a PNG was asked for again and had to be made afresh.
+    /// The window is reused, so nothing about it is "opening": Export… lost
+    /// the keyboard as it was disabled, and nothing took it.
+    #[test]
+    fn a_fresh_png_in_a_window_already_open_gets_the_keyboard() {
+        let mut bad = Vec::new();
+        for release in [None, Some(0), Some(1), Some(2), Some(6), Some(30)] {
+            let mut t = Threaded::rectangle();
+            t.canvas.apply_reporting(&point_command(222.0));
+            t.canvas.apply_reporting(&locus_doc::Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Circle {
+                    center: locus_doc::EntityId::new(2),
+                    radius: 222.0,
+                },
+            });
+            let own = own_window(&t);
+            t.open();
+            t.finish();
+            t.frames(8);
+            // SVG to PNG, then PNG afresh, then PNG reused.
+            for (round, change) in [(0, false), (1, true), (2, true), (3, false)] {
+                if change {
+                    t.canvas
+                        .apply_reporting(&point_command(300.0 + f64::from(round)));
+                }
+                t.frames(12);
+                work::test_hooks::QUICK_DONE.set(release.is_none());
+                let go = release.map(|_| Threaded::hold());
+                t.files.open_export_png(&t.canvas, &t.settings);
+                if let (Some(go), Some(n)) = (go, release) {
+                    t.frames(n);
+                    drop(go);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                work::test_hooks::QUICK_DONE.set(false);
+                t.frames(2);
+                t.finish();
+                t.frames(20);
+                if own.borrow().focus != "Export…" {
+                    bad.push(format!(
+                        "release {release:?} round {round}: {:?}",
+                        own.borrow().focus
+                    ));
+                }
+                // A held gate nothing took must not hold the next round.
+                work::test_hooks::HOLD.take();
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// #847: Export… taken away from under the keyboard, after the person
+    /// had Tabbed to it, by a change to the drawing: the keyboard goes to the
+    /// line and back to Export….
+    #[test]
+    fn export_disabled_with_the_keyboard_on_it_does_not_drop_it() {
+        let mut t = Threaded::rectangle();
+        let own = own_window(&t);
+        t.open();
+        t.finish();
+        t.frames(8);
+        press_in(&mut t, &own, egui::Key::Tab);
+        tab_to(&mut t, &own, "Export…");
+        let go = Threaded::hold();
+        t.add_point();
+        t.frames(12);
+        assert!(!own.borrow().focus.is_empty(), "while preparing");
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Export…");
+    }
+
+    /// #847: however the keyboard got lost, while the person has done
+    /// nothing it comes back: on the line while preparing, then on Export….
+    #[test]
+    fn a_keyboard_lost_by_itself_comes_back() {
+        let mut t = Threaded::rectangle();
+        let own = own_window(&t);
+        let go = Threaded::hold();
+        t.open();
+        t.frames(8);
+        own.borrow_mut().blur = true;
+        t.frames(3);
+        assert!(!own.borrow().focus.is_empty(), "while preparing");
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Export…");
+        for _ in 0..3 {
+            own.borrow_mut().blur = true;
+            t.frames(3);
+            assert_eq!(own.borrow().focus, "Export…", "once ready");
+        }
+        // A press of the person's own that leaves nothing is left alone.
+        press_in(&mut t, &own, egui::Key::Tab);
+        own.borrow_mut().blur = true;
+        own.borrow_mut().focus.clear();
+        t.frames(3);
+        assert_eq!(own.borrow().focus, "", "after the person moved");
     }
 
     /// What Enter does while nothing in Export has the keyboard.

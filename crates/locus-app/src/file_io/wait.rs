@@ -5,24 +5,13 @@
 //! meant for Export would throw the export away.
 
 use super::background::{Background, PREPARING};
-use egui::{Event, Id, Key, Response, Sense, Ui, vec2};
+use egui::{Id, Key, Response, Sense, Ui, vec2};
 
 const READY: &str = "Ready to export";
-
-/// How far the Export window is from handing the keyboard to its button.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum Hand {
-    #[default]
-    Opening,
-    Waiting,
-    /// Once per opening: not again after a later "Preparing…".
-    Done,
-}
 
 /// The line above the Export window's buttons.
 #[derive(Debug, Default)]
 pub(super) struct Line {
-    hand: Hand,
     /// "Preparing…" was said, so that it is over is said too.
     said: bool,
 }
@@ -33,24 +22,21 @@ impl Line {
     pub(super) fn show(&mut self, ui: &mut Ui, background: &mut Background, busy: bool, can: bool) {
         let id = Id::unique("locus.export.wait");
         let held = ui.memory(|m| m.has_focus(id));
-        let mut take = false;
-        let mut give = false;
-        match self.hand {
-            Hand::Opening => {
-                take = busy && ui.memory(|m| m.focused()).is_none();
-                self.hand = if take { Hand::Waiting } else { Hand::Done };
-            }
-            Hand::Waiting if ui.input(|i| i.events.iter().any(acted)) => self.hand = Hand::Done,
-            // An Enter pressed before it was ready must not press Export: wait
-            // for a frame without one.
-            Hand::Waiting
-                if !busy && !ui.input(|i| i.key_down(Key::Enter) || i.key_pressed(Key::Enter)) =>
-            {
-                self.hand = Hand::Done;
-                give = held;
-            }
-            Hand::Waiting | Hand::Done => {}
-        }
+        // Decided from what is so on this pass, never from which pass it is,
+        // so that no timing can leave the keyboard nowhere (#847).
+        let acted = crate::dialog::acted_here(ui) == Some(true);
+        // Not on the pass of an Enter or Esc: the footer answers those while
+        // nothing has the keyboard.
+        let take = busy
+            && !acted
+            && ui.memory(|m| m.focused()).is_none()
+            && !ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+        // An Enter pressed before it was ready must not press Export: wait
+        // for a frame without one.
+        let give = !busy
+            && held
+            && !acted
+            && !ui.input(|i| i.key_down(Key::Enter) || i.key_pressed(Key::Enter));
         let ready = self.said && can;
         let shown = take || held || busy || ready;
         row(ui, id, shown, |ui| {
@@ -83,6 +69,7 @@ impl Line {
         .inspect(|r| {
             if take {
                 r.request_focus();
+                r.ctx.request_repaint();
             }
         });
         if give {
@@ -124,20 +111,4 @@ fn row(
         }
         r
     })
-}
-
-/// The person has done something since the window opened, so the keyboard
-/// stays where they have it. Enter does nothing while waiting, and Esc closes.
-fn acted(event: &Event) -> bool {
-    match event {
-        Event::Key {
-            key, pressed: true, ..
-        } => !matches!(key, Key::Enter | Key::Escape),
-        Event::PointerButton { pressed: true, .. }
-        | Event::Text(_)
-        | Event::Paste(_)
-        | Event::Touch { .. }
-        | Event::AccessKitActionRequest(_) => true,
-        _ => false,
-    }
 }

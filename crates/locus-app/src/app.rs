@@ -3902,6 +3902,249 @@ mod clicks {
             ]
         }
 
+        /// #847: the order of the note the fault was found with, with no
+        /// window left open: Tab, the Objects list and Esc, then Export
+        /// opened and closed twice, then a PNG from the search box.
+        #[test]
+        fn the_test_notes_order_takes_the_keyboard() {
+            use crate::file_io::work::test_hooks;
+            test_hooks::THREADED.set(true);
+            fn run(desk: &mut Desk, n: usize) {
+                for _ in 0..n {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    desk.step();
+                }
+            }
+            fn add(desk: &mut Desk, geom: locus_doc::Geom) {
+                let _ = desk.rig.app.state.apply(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                });
+                run(desk, 3);
+            }
+            let point = |x| locus_doc::Geom::Point {
+                pos: locus_geom::Vec2::new(x, x),
+            };
+            let mut bad = Vec::new();
+            // Done before the first pass, during it, and much later.
+            for release in [None, Some(0), Some(1), Some(40)] {
+                // Passes left before each Esc, and whether something is drawn
+                // between the last Esc and the PNG.
+                for (pause, drawn) in [(40, false), (40, true), (1, false), (1, true)] {
+                    let mut desk = Desk::new();
+                    desk.key(Key::Tab, Modifiers::NONE);
+                    add(&mut desk, point(0.0));
+                    add(
+                        &mut desk,
+                        locus_doc::Geom::Circle {
+                            center: locus_doc::EntityId::new(3),
+                            radius: 222.0,
+                        },
+                    );
+                    desk.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+                    desk.key(Key::Escape, Modifiers::NONE);
+                    test_hooks::QUICK_DONE.set(true);
+                    for turn in 0..2 {
+                        desk.key(Key::E, Modifiers::COMMAND);
+                        run(&mut desk, pause);
+                        assert!(desk.window("Export ").is_some(), "Ctrl+E {turn}");
+                        desk.key(Key::Escape, Modifiers::NONE);
+                        run(&mut desk, 8);
+                        assert!(desk.window("Export ").is_none(), "Esc {turn}");
+                    }
+                    if drawn {
+                        add(&mut desk, point(-300.0));
+                        run(&mut desk, 40);
+                    }
+                    desk.host
+                        .borrow_mut()
+                        .keys
+                        .push(Event::PointerMoved(pos2(700.0, 400.0)));
+                    run(&mut desk, 2);
+                    desk.key(Key::S, Modifiers::NONE);
+                    desk.host
+                        .borrow_mut()
+                        .keys
+                        .push(Event::Text("export png".to_owned()));
+                    run(&mut desk, 2);
+                    test_hooks::QUICK_DONE.set(release.is_none());
+                    let go = release.map(|_| {
+                        let (go, wait) = std::sync::mpsc::channel();
+                        test_hooks::HOLD.set(Some(wait));
+                        go
+                    });
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    if let (Some(go), Some(n)) = (go, release) {
+                        desk.frames(n);
+                        drop(go);
+                    }
+                    run(&mut desk, 60);
+                    // The PNG was made afresh, not reused.
+                    assert!(test_hooks::HOLD.take().is_none(), "{release:?}");
+                    let has = desk.holds(Kind::Window("Export "));
+                    if has.as_deref() != Ok("Export\u{2026}") {
+                        bad.push(format!("{release:?} {pause} {drawn}: {has:?}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// An Export window left open behind the main one does not hear the
+        /// main window's Esc: it stays open, with the keyboard where it was
+        /// when brought back.
+        #[test]
+        fn esc_in_the_main_window_leaves_export_open() {
+            let mut desk = Desk::new();
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(8);
+            desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+            desk.key(Key::Escape, Modifiers::NONE);
+            desk.frames(8);
+            let id = desk.window("Export ").map(|w| w.0);
+            assert!(id.is_some(), "still open");
+            desk.host.borrow_mut().focus = id;
+            desk.frames(3);
+            assert_eq!(
+                desk.holds(Kind::Window("Export ")).as_deref(),
+                Ok("Export\u{2026}")
+            );
+        }
+
+        /// #847: each format's Export window, however it is asked for, has
+        /// the keyboard on Export… whether it was made afresh or reused,
+        /// however long preparing took, and whether the window was closed or
+        /// still open behind the main one. The drawing is the size the fault
+        /// was found on, a circle 444 mm across, and the work runs on a real
+        /// thread.
+        #[test]
+        fn every_export_takes_the_keyboard() {
+            use crate::file_io::work::test_hooks;
+            test_hooks::THREADED.set(true);
+            #[derive(Clone, Copy, Debug)]
+            enum Route {
+                CtrlE,
+                Search,
+                Menu,
+            }
+            fn add(desk: &mut Desk, geom: locus_doc::Geom) {
+                let _ = desk.rig.app.state.apply(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                });
+                desk.frames(3);
+            }
+            fn point(x: f64) -> locus_doc::Geom {
+                locus_doc::Geom::Point {
+                    pos: locus_geom::Vec2::new(x, x),
+                }
+            }
+            fn ask(desk: &mut Desk, route: Route, png: bool, turn: u8) {
+                // As after clicking back on the drawing.
+                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                match route {
+                    Route::CtrlE => desk.key(Key::E, Modifiers::COMMAND),
+                    Route::Menu => desk.ask(if png { Shell::ExportPng } else { Shell::Export }),
+                    Route::Search => {
+                        let at = pos2(700.0 + f32::from(turn), 400.0);
+                        desk.host.borrow_mut().keys.push(Event::PointerMoved(at));
+                        desk.frames(2);
+                        desk.key(Key::S, Modifiers::NONE);
+                        let words = if png { "export png" } else { "export\u{2026}" };
+                        desk.host
+                            .borrow_mut()
+                            .keys
+                            .push(Event::Text(words.to_owned()));
+                        desk.frames(2);
+                        desk.key(Key::Enter, Modifiers::NONE);
+                    }
+                }
+            }
+            // Ctrl+E has no PNG of its own.
+            let windows = [
+                (Route::CtrlE, "generic-svg"),
+                (Route::CtrlE, "generic-dxf"),
+                (Route::Search, "generic-svg"),
+                (Route::Search, "generic-dxf"),
+                (Route::Search, "png"),
+                (Route::Menu, "generic-svg"),
+                (Route::Menu, "generic-dxf"),
+                (Route::Menu, "png"),
+            ];
+            let mut bad = Vec::new();
+            for (route, format) in windows {
+                let png = format == "png";
+                // Done before the first pass, during it, and much later.
+                for release in [None, Some(0), Some(40)] {
+                    for left_open in [false, true] {
+                        let mut desk = Desk::new();
+                        add(&mut desk, point(0.0));
+                        add(
+                            &mut desk,
+                            locus_doc::Geom::Circle {
+                                center: locus_doc::EntityId::new(3),
+                                radius: 222.0,
+                            },
+                        );
+                        if !png {
+                            let app = &mut desk.rig.app;
+                            assert!(
+                                app.state
+                                    .choose_profile(Some(format.to_owned()), &app.settings)
+                            );
+                        }
+                        let turns = ["first", "changed", "reused", "changed again"];
+                        for (turn, what) in (0..).zip(turns) {
+                            if what.starts_with("changed") {
+                                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                                add(&mut desk, point(-300.0 - f64::from(turn)));
+                                // Drawing takes a moment: a window still
+                                // open prepares again behind the main one.
+                                for _ in 0..40 {
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                    desk.step();
+                                }
+                            }
+                            test_hooks::QUICK_DONE.set(release.is_none());
+                            let go = release.map(|_| {
+                                let (go, wait) = std::sync::mpsc::channel();
+                                test_hooks::HOLD.set(Some(wait));
+                                go
+                            });
+                            ask(&mut desk, route, png, turn);
+                            if let (Some(go), Some(n)) = (go, release) {
+                                desk.frames(n);
+                                drop(go);
+                            }
+                            for _ in 0..40 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                desk.step();
+                            }
+                            test_hooks::HOLD.take();
+                            let kind = Kind::Window("Export ");
+                            let has = desk.holds(kind);
+                            if has.as_deref() != Ok("Export\u{2026}") {
+                                bad.push(format!(
+                                    "{route:?} {format} {release:?} open {left_open} {what}: \
+                                     {has:?}"
+                                ));
+                            }
+                            if !left_open {
+                                desk.host.borrow_mut().focus = desk.window("Export ").map(|w| w.0);
+                                desk.key(Key::Escape, Modifiers::NONE);
+                                desk.frames(8);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{} failed: {:#?}", bad.len(), bad);
+        }
+
         #[test]
         fn takes_the_keyboard_every_time_and_gives_it_back() {
             let mut faults = Vec::new();

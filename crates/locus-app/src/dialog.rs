@@ -23,8 +23,8 @@
 //! window keeps its size the same way. Stored sizes are bounded.
 
 use egui::{
-    Align, Align2, Context, Id, Key, Layout, Modifiers, Pos2, RichText, Ui, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId, vec2,
+    Align, Align2, Context, Event, Id, Key, Layout, Modifiers, Pos2, RichText, Ui, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId, vec2,
 };
 
 /// Margin between the content and the OS window edge, in points.
@@ -187,9 +187,11 @@ impl<'open> Dialog<'open> {
         }
         let fill = self.resizable;
         let new = opening(ctx, ViewportId(id));
+        note_moved(ctx, id, new || self.front);
         let shown = w.show(ctx, |ui| {
+            let held = ui.memory(|m| m.focused()).is_some();
             let r = add(ui);
-            take_keyboard(ui, id, new);
+            take_keyboard(ui, held);
             // A resizable window would shrink to short content; fill it, so
             // it opens at its size and then follows the user's (#361).
             if fill {
@@ -230,6 +232,7 @@ impl<'open> Dialog<'open> {
         // This frame's keys were held back from the app behind; this window
         // reads them, then they are held back again.
         give_keys(ctx);
+        note_moved(ctx, id, opening || refocus);
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique(MODAL_OPENING), opening || refocus);
             d.insert_temp(Id::unique(IN_MODAL), true);
@@ -298,15 +301,19 @@ impl<'open> Dialog<'open> {
             .with_minimize_button(false);
         let fit = !self.resizable;
         let remember = self.resizable;
+        // Asked for again, it starts over as if it had just opened (#847).
+        let afresh = hidden || self.front;
         let mut add = Some(add);
         let (out, closed) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
             note_focus(ui.ctx());
             note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
+            note_moved(ui.ctx(), Id::unique(id), afresh);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
+                let held = ui.memory(|m| m.focused()).is_some();
                 let r = add.take().map(|f| f(ui));
-                take_keyboard(ui, Id::unique(id), hidden);
+                take_keyboard(ui, held);
                 (r, ui.min_rect())
             });
             let (r, used) = inner.inner;
@@ -338,19 +345,84 @@ impl<'open> Dialog<'open> {
     }
 }
 
-/// A window that opens with nothing of its own asking for the keyboard
-/// gives it to its first control, so that none opens with the keyboard
-/// nowhere (#847). A dialog with a safe button has put it there already.
-fn take_keyboard(ui: &Ui, window: Id, opening: bool) {
+/// Whether the person has moved since the dialog being drawn opened.
+const ACTED_NOW: &str = "locus-dialog-acted";
+
+/// Something the person did: the keyboard stays where they have it from then
+/// on. Enter and Esc move nothing.
+fn moved(event: &Event) -> bool {
+    match event {
+        Event::Key {
+            key, pressed: true, ..
+        } => !matches!(key, Key::Enter | Key::Escape),
+        Event::PointerButton { pressed: true, .. }
+        | Event::Text(_)
+        | Event::Paste(_)
+        | Event::Touch { .. }
+        | Event::AccessKitActionRequest(_) => true,
+        _ => false,
+    }
+}
+
+/// Call before drawing a dialog's content, inside its window. `afresh`
+/// forgets what the person did before.
+fn note_moved(ctx: &Context, dialog: Id, afresh: bool) {
+    let key = dialog.with("locus-acted");
+    let acted = !afresh
+        && (ctx.data_mut(|d| d.get_temp::<bool>(key)) == Some(true)
+            || ctx.input(|i| i.events.iter().any(moved)));
+    ctx.data_mut(|d| {
+        d.insert_temp(key, acted);
+        d.insert_temp(Id::unique(ACTED_NOW), acted);
+        d.insert_temp(Id::unique(ACTED_KEY), key);
+    });
+}
+
+/// Which dialog [`ACTED_NOW`] is about.
+const ACTED_KEY: &str = "locus-dialog-acted-key";
+
+/// The program has taken the control the person was on: the keyboard is
+/// the dialog's to place again (#847).
+fn taken_away(ctx: &Context) {
+    ctx.data_mut(|d| {
+        if let Some(key) = d.get_temp::<Id>(Id::unique(ACTED_KEY)) {
+            d.insert_temp(key, false);
+        }
+    });
+    ctx.request_repaint();
+}
+
+/// `None` until a dialog has been drawn.
+pub(crate) fn acted_here(ui: &Ui) -> Option<bool> {
+    ui.data(|d| d.get_temp::<bool>(Id::unique(ACTED_NOW)))
+}
+
+/// Gives `r` the keyboard, and asks for a frame to see that it stayed.
+fn give(r: &egui::Response) {
+    if r.enabled() {
+        r.request_focus();
+        r.ctx.request_repaint();
+    }
+}
+
+/// While the person hasn't moved, a dialog in which nothing has the keyboard
+/// gives it to its first control (#847): however it was lost, it doesn't
+/// stay lost. A dialog with a safe button has put it there already.
+/// `held` says something had it before the content was drawn: if it has gone
+/// since, what is drawn above it gets the next pass to take it first.
+fn take_keyboard(ui: &Ui, held: bool) {
     let ctx = ui.ctx();
-    let key = window.with("locus-takes-keyboard");
-    if opening {
-        ctx.data_mut(|d| d.insert_temp(key, true));
-    }
-    if ctx.data_mut(|d| d.get_temp::<bool>(key)) != Some(true) {
-        return;
-    }
-    if ctx.memory(|m| m.focused()).is_none() {
+    if acted_here(ui) == Some(false)
+        && ui.is_visible()
+        && !modal_open(ctx)
+        && !question_drawn(ctx)
+        && !ui.input(|i| i.key_down(Key::Enter))
+        && ctx.memory(|m| m.focused()).is_none()
+    {
+        if held {
+            ctx.request_repaint();
+            return;
+        }
         // Of what was just drawn in it: not a title bar's buttons.
         let (layer, area) = (ui.layer_id(), ui.min_rect());
         let first = ctx.viewport(|v| {
@@ -363,8 +435,8 @@ fn take_keyboard(ui: &Ui, window: Id, opening: bool) {
             return;
         };
         ctx.memory_mut(|m| m.request_focus(first));
+        ctx.request_repaint();
     }
-    ctx.data_mut(|d| d.remove::<bool>(key));
 }
 
 /// What the user answered in a dialog's footer or with a key (#517).
@@ -441,10 +513,19 @@ pub(crate) fn footer(
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
+    // In a dialog, on any pass while the person hasn't moved (#847).
+    let claims = match acted_here(ui) {
+        Some(acted) => !acted && ui.is_visible() && !ui.input(|i| i.key_down(Key::Enter)),
+        None => opens,
+    };
     // Kept while this is a pass that only measures: a button that isn't
     // shown can't hold the keyboard (#847).
     let handed =
         ui.is_visible() && ui.data_mut(|d| d.remove_temp::<bool>(hand_key())) == Some(true);
+    // Asked before the buttons are drawn: a button that has just been
+    // disabled loses the keyboard here, and whatever is drawn above gets the
+    // next pass to take it first.
+    let nobody = ui.memory(|m| m.focused()).is_none();
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -457,6 +538,10 @@ pub(crate) fn footer(
             Confirm::Destructive => egui::Button::new(confirm),
         };
         let r = ui.add_enabled(ok.is_ok(), button);
+        // Disabled with the keyboard on it: that wasn't the person's doing.
+        if ok.is_err() && r.lost_focus() {
+            taken_away(ui.ctx());
+        }
         // A screen reader reads a focused button with its description, so the
         // message is heard with the button the dialog opens on (#642).
         if let Some(said) = &said {
@@ -466,8 +551,8 @@ pub(crate) fn footer(
         // The safe button has the keyboard when the dialog opens, unless a
         // field already took it (#642). A destructive confirm is not it.
         let safe_confirm = kind == Confirm::Primary && ok.is_ok();
-        if safe_confirm && (handed || opens && ui.memory(|m| m.focused()).is_none()) {
-            r.request_focus();
+        if safe_confirm && (handed || claims && nobody) {
+            give(&r);
         }
         match ok {
             Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
@@ -478,8 +563,12 @@ pub(crate) fn footer(
         }
         if !cancel.is_empty() {
             let c = ui.button(cancel);
-            if !safe_confirm && (handed || opens && ui.memory(|m| m.focused()).is_none()) {
-                c.request_focus();
+            if !safe_confirm && (handed || claims && nobody) {
+                give(&c);
+            }
+            // It was lost on this pass: look again on the next.
+            if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
+                c.ctx.request_repaint();
             }
             if c.clicked() {
                 answer = Some(Answer::Cancel);
