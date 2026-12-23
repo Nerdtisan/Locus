@@ -323,3 +323,15 @@ fn menus_are_groups_until_their_items_are_menu_items() {
         assert_eq!(role(&Node::new(menu)), Some("group"));
     }
 }
+
+/// AccessKit counts a row's place from 0 and ARIA from 1: passed through,
+/// the first of two reads as "0 of 2".
+#[test]
+fn a_rows_place_in_the_list_counts_from_one() {
+    let mut row = node(Role::ListBoxOption, "Line", &[]);
+    row.set_position_in_set(0);
+    row.set_size_of_set(2);
+    let edits = Mirror::default().update(&window(vec![(2, row)], 2));
+    assert_eq!(attribute(&edits, 2, "aria-posinset"), Some("1"));
+    assert_eq!(attribute(&edits, 2, "aria-setsize"), Some("2"));
+}

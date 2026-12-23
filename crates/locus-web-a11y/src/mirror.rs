@@ -175,7 +175,8 @@ fn element(node: &Node, children: Vec<u64>) -> Element {
     set("aria-modal", node.is_modal().then(|| "true".to_owned()));
     set(
         "aria-posinset",
-        node.position_in_set().map(|n| n.to_string()),
+        // AccessKit counts from 0, ARIA from 1.
+        node.position_in_set().map(|n| (n + 1).to_string()),
     );
     set("aria-setsize", node.size_of_set().map(|n| n.to_string()));
     if matches!(role, Some("slider" | "spinbutton" | "progressbar")) {
