@@ -1556,10 +1556,12 @@ fn exec(
             }
             let id = BooleanId::new(doc.alloc_id()?);
             crate::boolean::check_chain(doc, id, boolean)?;
+            let mut after = boolean.clone();
+            after.picked = Some(crate::cut_lines::picks(doc, boolean));
             let p = Patch::Boolean {
                 id,
                 before: None,
-                after: Some(boolean.clone()),
+                after: Some(after),
             };
             record(doc, patches, p);
             out.booleans.push(id);
@@ -1574,11 +1576,19 @@ fn exec(
                 .ok_or(DocError::UnknownBoolean(*id))?
                 .clone();
             crate::boolean::check_chain(doc, *id, boolean)?;
-            if before != *boolean {
+            // The picks are read again when they change, and for an older
+            // file that has none.
+            let mut after = boolean.clone();
+            let same = before.targets == after.targets && before.tools == after.tools;
+            after.picked = match &before.picked {
+                Some(p) if same => Some(p.clone()),
+                _ => Some(crate::cut_lines::picks(doc, boolean)),
+            };
+            if before != after {
                 let p = Patch::Boolean {
                     id: *id,
                     before: Some(before),
-                    after: Some(boolean.clone()),
+                    after: Some(after),
                 };
                 record(doc, patches, p);
             }
@@ -1620,10 +1630,28 @@ fn exec(
                 } else {
                     None
                 };
-                let after = crate::boolean::Boolean {
+                let mut after = crate::boolean::Boolean {
                     follow,
+                    picked: None,
                     ..before.clone()
                 };
+                // Turned off, the shapes followed until now are the picks.
+                if let Some(f) = before.follow.as_ref().filter(|_| !*on) {
+                    let mut picked = crate::cut_lines::picks(doc, &before);
+                    let outlines = f.sources().filter_map(|s| match s {
+                        crate::follow::Source::Shape { outline, .. } => Some(outline),
+                        crate::follow::Source::Region(_) => None,
+                    });
+                    let mut removes: std::collections::BTreeSet<u64> =
+                        outlines.flatten().copied().collect();
+                    if f.sources()
+                        .any(|s| matches!(s, crate::follow::Source::Region(_)))
+                    {
+                        removes.extend(&picked.removes);
+                    }
+                    picked.removes = removes.into_iter().collect();
+                    after.picked = Some(picked);
+                }
                 let p = Patch::Boolean {
                     id: *id,
                     before: Some(before),
@@ -2404,6 +2432,90 @@ fn carry_letter_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     out
 }
 
+/// Keep the pieces of a picked curve picked (#866): a curve `step` added
+/// that lies along one it cut back or deleted takes its place among the
+/// curves a boolean may remove. A curve drawn over an unchanged one does not,
+/// and where this can't tell, the line stays. The patches returned are
+/// applied and belong to the same undo step.
+fn carry_picks(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
+    let mut added = Vec::new();
+    let mut changed = std::collections::BTreeSet::new();
+    for p in step {
+        if let Patch::Entity { id, before, after } = p {
+            match (before, after) {
+                (None, Some(_)) => added.push(*id),
+                (Some(_), _) => {
+                    changed.insert(id.get());
+                }
+                _ => {}
+            }
+        }
+    }
+    // The curves a boolean's picks name.
+    let named = |p: &crate::boolean::Picked| -> std::collections::BTreeSet<u64> {
+        let areas = p.targets.iter().chain(&p.tools);
+        p.removes
+            .iter()
+            .chain(areas.flat_map(|a| &a.key.bounds))
+            .copied()
+            .collect()
+    };
+    let uses = |b: &crate::boolean::Boolean| {
+        b.picked
+            .as_ref()
+            .is_some_and(|p| named(p).iter().any(|c| changed.contains(c)))
+    };
+    if added.is_empty() || !doc.booleans.values().any(uses) {
+        return Vec::new();
+    }
+    let mut before = doc.clone();
+    for p in step.iter().rev() {
+        p.set(&mut before, false);
+    }
+    let mut moves = Vec::new();
+    for (id, b) in &doc.booleans {
+        let Some(picked) = b.picked.as_ref().filter(|_| uses(b)) else {
+            continue;
+        };
+        let pieces: Vec<(u64, u64)> = named(picked)
+            .into_iter()
+            .filter(|old| changed.contains(old))
+            .flat_map(|old| added.iter().map(move |&new| (old, new)))
+            .filter(|&(old, new)| crate::cut_lines::lies_on(doc, new, &before, EntityId::new(old)))
+            .map(|(old, new)| (old, new.get()))
+            .collect();
+        if pieces.is_empty() {
+            continue;
+        }
+        let mut next = picked.clone();
+        next.removes.extend(
+            pieces
+                .iter()
+                .filter(|(old, _)| picked.removes.contains(old))
+                .map(|&(_, new)| new),
+        );
+        next.removes.sort_unstable();
+        next.removes.dedup();
+        next.targets = crate::cut_lines::areas_after(&before, doc, &picked.targets, &pieces);
+        next.tools = crate::cut_lines::areas_after(&before, doc, &picked.tools, &pieces);
+        let after = crate::boolean::Boolean {
+            picked: Some(next),
+            ..b.clone()
+        };
+        moves.push((*id, b.clone(), after));
+    }
+    let mut out = Vec::new();
+    for (id, b, after) in moves {
+        let p = Patch::Boolean {
+            id,
+            before: Some(b),
+            after: Some(after),
+        };
+        record(doc, &mut out, p);
+    }
+    out
+}
+
 /// Move the fills of regions whose curves `step` regenerated to the regions
 /// now in their place (#515, [`crate::region_fill::carry`]). `step` holds
 /// the patches already applied; the returned ones are applied too and
@@ -2656,7 +2768,8 @@ impl Editor {
         if let Some(f) = failures {
             self.failures = f;
         }
-        let carried = carry_fills(&mut self.doc, &patches);
+        let mut carried = carry_fills(&mut self.doc, &patches);
+        carried.extend(carry_picks(&mut self.doc, &patches));
         patches.extend(carried);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
@@ -2818,7 +2931,8 @@ impl Editor {
         if let Some(f) = failures {
             self.failures = f;
         }
-        let carried = carry_fills(&mut self.doc, &patches);
+        let mut carried = carry_fills(&mut self.doc, &patches);
+        carried.extend(carry_picks(&mut self.doc, &patches));
         patches.extend(carried);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
@@ -2960,6 +3074,7 @@ impl Editor {
             .unwrap_or_default();
         all.extend(patches.iter().cloned());
         patches.extend(carry_fills(&mut self.doc, &all));
+        patches.extend(carry_picks(&mut self.doc, &all));
         match self.undo.last_mut() {
             Some(t) => t.patches.extend(patches),
             None => self.undo.push(Transaction {

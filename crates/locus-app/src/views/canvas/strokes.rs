@@ -330,6 +330,9 @@ fn objects(
     // are strokes of their own.
     let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
     let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
+    // Curves a boolean replaces in part (#866): each stretch left is a
+    // stroke's chain of its own, so dashes start again at the cut.
+    let mut cut: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     for item in &scene.items {
         // A boolean's replaced sources (#602) aren't stroked.
         // Nor is an outline the user hid (#698).
@@ -338,6 +341,11 @@ fn objects(
             || scene.unstroked.contains(&item.id)
             || doc.stroke_width(item.id) <= 0.0
         {
+            continue;
+        }
+        if let Some(left) = scene.replaced.kept.get(&item.id) {
+            let left = left.iter().map(|s| segs(&Shape::from(*s))).collect();
+            cut.insert(item.id, left);
             continue;
         }
         let s = segs(&item.shape);
@@ -385,6 +393,19 @@ fn objects(
             line_of(e.layer, &style),
             chains(items),
         );
+        out.push((id, e.layer, style, of));
+    }
+    for (id, stretches) in cut {
+        let Some(e) = doc.entity(id) else { continue };
+        let style = doc.drawn_style(e);
+        let chains = stretches
+            .into_iter()
+            .map(|segs| Chain {
+                segs,
+                closed: false,
+            })
+            .collect();
+        let of = Of::new(doc.stroke_width(id), line_of(e.layer, &style), chains);
         out.push((id, e.layer, style, of));
     }
     // Booleans' results (#602), each one object in its own style.

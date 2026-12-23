@@ -3308,6 +3308,7 @@ mod clicks {
                     tools: Vec::new(),
                     result: None,
                     follow: None,
+                    picked: None,
                 },
             });
         rig.app.state.rebuild();

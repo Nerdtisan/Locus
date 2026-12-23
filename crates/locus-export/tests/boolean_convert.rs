@@ -62,6 +62,7 @@ fn subtract(
                     keep_sources,
                 }),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -158,10 +159,10 @@ fn a_converted_result_looks_and_cuts_as_before() {
 }
 
 /// A square split at x = 5 with a hole in its left half; the left half
-/// minus the hole. The split line also outlines the right half, so it
-/// stays and isn't repeated; the left half's own lines and the hole go.
+/// minus the hole. The split line also outlines the right half: the new
+/// outline has that side, once, and the line itself goes (#866).
 #[test]
-fn a_curve_that_outlines_something_else_stays_once() {
+fn a_shared_side_is_drawn_once_after_converting() {
     let mut ed = Editor::new(Document::new());
     let mut pts = Vec::new();
     for (x, y) in [
@@ -203,11 +204,10 @@ fn a_curve_that_outlines_something_else_stays_once() {
     let before = picture(ed.document());
     convert(&mut ed, id);
     let doc = ed.document();
-    assert!(doc.entity(split).is_some());
-    for e in left.iter().chain([&hole]) {
+    for e in left.iter().chain([&hole, &split]) {
         assert!(doc.entity(*e).is_none(), "{e:?}");
     }
-    // Three new lines and a new circle, nothing along x = 5.
+    // Four new lines and a new circle, one of them along x = 5.
     let lines: Vec<_> = doc
         .entities()
         .iter()
@@ -218,7 +218,16 @@ fn a_curve_that_outlines_something_else_stays_once() {
         .filter(|l| (l.a.x - 5.0).abs() < 1e-9 && (l.b.x - 5.0).abs() < 1e-9)
         .count();
     assert_eq!(on_split, 1);
-    assert_eq!(picture(doc), before);
+    // The same lines, each once, and the same fill. Which of the two
+    // halves' paths has the shared side may differ.
+    let drawn = |p: &(Vec<String>, Vec<String>)| -> f64 {
+        p.0.iter()
+            .map(|l| l.split(' ').nth(1).unwrap().parse::<f64>().unwrap())
+            .sum()
+    };
+    let after = picture(doc);
+    assert!((drawn(&after) - drawn(&before)).abs() < 1e-3);
+    assert_eq!(after.1, before.1);
     // The fill is on the new left half, in the same place.
     let k = key_at(&ed, 1.0, 1.0);
     assert_eq!(
@@ -366,6 +375,7 @@ fn what_cant_be_converted_says_why() {
                 tools: vec![lens.clone()],
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -386,6 +396,7 @@ fn what_cant_be_converted_says_why() {
             tools: vec![b],
             result: None,
             follow: None,
+            picked: None,
         },
     })
     .unwrap();
