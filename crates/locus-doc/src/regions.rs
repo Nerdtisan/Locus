@@ -202,6 +202,8 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                         continue;
                     }
                     _ => {
+                        #[cfg(test)]
+                        fits::COUNT.with(|n| n.set(n.get() + 1));
                         let shapes: Vec<Shape> = c
                             .to_pieces(EXPORT_TOL)
                             .into_iter()
@@ -221,6 +223,15 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
     // Forget Béziers that are gone, hidden or construction now.
     cache.beziers.retain(|k, _| seen.contains(k));
     out
+}
+
+/// How many Béziers this thread has turned into arc chains, for the tests
+/// that pin what gets fitted.
+#[cfg(test)]
+pub(crate) mod fits {
+    thread_local! {
+        pub(crate) static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 }
 
 /// Every closed region of the document, layer by layer, and the letters of
@@ -392,10 +403,18 @@ pub(crate) fn rebuild(doc: &Document, key: &locus_region::RegionKey) -> Option<R
         return of_text.into_iter().find(|r| r.key == *key);
     }
     let ids: std::collections::BTreeSet<u64> = key.bounds.iter().copied().collect();
-    let curves: Vec<Curve> = region_curves(doc)
-        .into_iter()
-        .filter(|c| ids.contains(&c.key))
-        .collect();
+    // Only the key's curves are built: every stored fill whose region was
+    // split comes here on every edit, and fitting each Bézier of a traced
+    // drawing to find a few of them took a second (#811).
+    rebuild_from(doc, key, region_curves_of(doc, &ids))
+}
+
+/// [`rebuild`]'s face of `curves`, the curves `key` names.
+fn rebuild_from(
+    doc: &Document,
+    key: &locus_region::RegionKey,
+    curves: Vec<Curve>,
+) -> Option<Region> {
     if curves.is_empty() {
         return None;
     }
@@ -575,5 +594,169 @@ mod tests {
         let moved = regions_with(ed.document(), &mut cache);
         assert_eq!(moved, regions(ed.document()));
         assert_ne!(moved, first);
+    }
+}
+
+/// [`rebuild`] builds the curves its key names and no others (#811).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod rebuild_tests {
+    use super::*;
+    use crate::command::Command;
+    use crate::entity::Geom;
+    use crate::operation::Operation;
+    use crate::solve::Sketcher;
+    use crate::{EntityId, LayerId, RegionLinks};
+    use locus_geom::Vec2;
+    use locus_region::RegionKey;
+
+    const L1: LayerId = Document::default_layer();
+
+    fn add(sk: &mut Sketcher, layer: LayerId, geom: Geom) -> EntityId {
+        sk.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            geom,
+            style: Default::default(),
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(sk: &mut Sketcher, layer: LayerId, x: f64, y: f64) -> EntityId {
+        add(
+            sk,
+            layer,
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        )
+    }
+
+    fn line(sk: &mut Sketcher, layer: LayerId, a: (f64, f64), b: (f64, f64)) {
+        let start = point(sk, layer, a.0, a.1);
+        let end = point(sk, layer, b.0, b.1);
+        add(sk, layer, Geom::Line { start, end });
+    }
+
+    /// A square `size` wide at `(x, y)`; `curved` makes its top a Bézier.
+    fn square(sk: &mut Sketcher, layer: LayerId, (x, y): (f64, f64), size: f64, curved: bool) {
+        let p = [(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
+            .map(|(x, y)| point(sk, layer, x, y));
+        for i in 0..4 {
+            let (start, end) = (p[i], p[(i + 1) % 4]);
+            let geom = if curved && i == 2 {
+                let up = y + size * 1.3;
+                Geom::Bezier {
+                    start,
+                    start_ctrl: point(sk, layer, x + size * 0.7, up),
+                    end_ctrl: point(sk, layer, x + size * 0.3, up),
+                    end,
+                }
+            } else {
+                Geom::Line { start, end }
+            };
+            add(sk, layer, geom);
+        }
+    }
+
+    fn keys(sk: &Sketcher) -> Vec<RegionKey> {
+        sk.regions().iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// The face as it was found before #811: from every curve of the
+    /// drawing, the key's kept.
+    fn from_the_whole_drawing(doc: &Document, key: &RegionKey) -> Option<Region> {
+        let mut curves = region_curves(doc);
+        curves.retain(|c| key.bounds.contains(&c.key));
+        rebuild_from(doc, key, curves)
+    }
+
+    /// Every key gives the face it gave before; the number of them that are
+    /// no longer regions, but are still found.
+    fn same_as_before(sk: &Sketcher, keys_to_try: &[RegionKey]) -> usize {
+        let doc = sk.document();
+        let live = keys(sk);
+        keys_to_try
+            .iter()
+            .filter(|k| {
+                let now = rebuild(doc, k);
+                let was = from_the_whole_drawing(doc, k);
+                assert_eq!(format!("{now:?}"), format!("{was:?}"), "{k:?}");
+                now.is_some() && !live.contains(k)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_split_region_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 10.0, true);
+        square(&mut sk, L1, (30.0, 0.0), 10.0, true);
+        let before = keys(&sk);
+        line(&mut sk, L1, (-2.0, 5.0), (12.0, 5.0));
+        assert_eq!(same_as_before(&sk, &before), 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn a_holed_region_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 20.0, true);
+        square(&mut sk, L1, (5.0, 5.0), 4.0, true);
+        square(&mut sk, L1, (40.0, 0.0), 10.0, true);
+        let before = keys(&sk);
+        assert!(sk.regions().iter().any(|r| !r.holes.is_empty()));
+        line(&mut sk, L1, (-2.0, 15.0), (22.0, 15.0));
+        assert_eq!(same_as_before(&sk, &before), 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn a_cut_layers_piece_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        let two = sk
+            .apply(&Command::AddLayer {
+                name: "Two".to_owned(),
+                colour: [0, 0, 0],
+                operation: Operation::Draw,
+            })
+            .unwrap()
+            .layers[0];
+        square(&mut sk, L1, (0.0, 0.0), 10.0, true);
+        square(&mut sk, two, (5.0, 5.0), 10.0, false);
+        sk.apply(&Command::SetLayerRegions {
+            id: L1,
+            links: RegionLinks {
+                cut_by: vec![two],
+                knockout_by: Vec::new(),
+            },
+        })
+        .unwrap();
+        let pieces = keys(&sk);
+        line(&mut sk, L1, (-2.0, 2.0), (12.0, 2.0));
+        assert!(same_as_before(&sk, &pieces) >= 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn only_the_keys_curves_are_fitted() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 10.0, false);
+        square(&mut sk, L1, (30.0, 0.0), 10.0, true);
+        for x in [60.0, 90.0, 120.0] {
+            square(&mut sk, L1, (x, 0.0), 10.0, true);
+        }
+        let all = keys(&sk);
+        let doc = sk.document();
+        let fitted = |key: &RegionKey| {
+            fits::COUNT.with(|n| n.set(0));
+            assert!(rebuild(doc, key).is_some());
+            fits::COUNT.with(std::cell::Cell::get)
+        };
+        let mut counts: Vec<usize> = all.iter().map(fitted).collect();
+        counts.sort_unstable();
+        // The square of lines fits nothing; each curved one its own top.
+        assert_eq!(counts, [0, 1, 1, 1, 1]);
     }
 }

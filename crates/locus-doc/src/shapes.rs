@@ -17,6 +17,7 @@ use locus_geom::{Aabb, Vec2};
 use locus_region::{Curve, Region, RegionKey, SNAP, Seg, detect};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::sync::Arc;
 
 /// Outlines that share a corner and also cross are told apart one curve at a
 /// time; a tangle of more curves than this falls back to its faces.
@@ -39,6 +40,9 @@ pub struct Shapes {
     shapes: Vec<Shape>,
     /// The shapes each region is part of, smallest first.
     of: BTreeMap<RegionKey, Vec<usize>>,
+    /// The curves they were found from, by entity, so that naming them for a
+    /// following boolean fits no Bézier again (#811).
+    curves: Arc<BTreeMap<u64, Vec<Curve>>>,
 }
 
 impl Shapes {
@@ -74,7 +78,14 @@ impl Shapes {
                 );
             }
         }
-        Self::new(shapes)
+        let mut found = Self::new(shapes);
+        found.curves = Arc::new(curves.into_values().flatten().collect());
+        found
+    }
+
+    /// The curves they were found from, by entity.
+    pub(crate) fn curves(&self) -> &BTreeMap<u64, Vec<Curve>> {
+        &self.curves
     }
 
     fn new(mut shapes: Vec<Shape>) -> Self {
@@ -118,7 +129,11 @@ impl Shapes {
                 of.entry(k.clone()).or_default().push(i);
             }
         }
-        Self { shapes, of }
+        Self {
+            shapes,
+            of,
+            curves: Arc::default(),
+        }
     }
 
     /// `areas` as the whole shapes they are made of (#708), or `None` if
