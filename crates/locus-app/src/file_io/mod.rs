@@ -1092,101 +1092,114 @@ impl FileIo {
                         back,
                     );
                 }
-                if let Some(shown) = &shown {
-                    let counts = shown.report.counts();
-                    let extra_errors = shown.extra.iter().filter(|f| f.error).count();
-                    let errors = counts.errors + extra_errors;
-                    // The tick holds only for the errors and format it was given for.
-                    if panel.accepted.as_ref().is_some_and(|a| {
-                        *a != Accepted::of(&panel.format, shown, &shown.extra)
-                    }) {
-                        panel.accepted = None;
-                    }
-                    ui.label(format!(
-                        "{} error(s), {} warning(s)",
-                        counts.errors + extra_errors,
-                        counts.warnings + shown.extra.len() - extra_errors
-                    ));
-                    for f in &shown.fixes {
-                        ui.weak(format!("Fixed: {}", f.message));
-                    }
-                    // The findings scroll, leaving room for the buttons (#559).
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-findings")
-                        .max_height(
-                            (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
-                                .clamp(40.0, 180.0),
-                        )
-                        .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
-                            for issue in &shown.report.issues {
-                                let colour = match issue.severity {
-                                    Severity::Error => ui.visuals().error_fg_color,
-                                    Severity::Warning => ui.visuals().warn_fg_color,
-                                    Severity::Info => ui.visuals().weak_text_color(),
-                                };
-                                let text = egui::RichText::new(&issue.message).color(colour);
-                                if ui
-                                    .selectable_label(false, text)
-                                    .on_hover_text("Click to highlight on the canvas")
-                                    .clicked()
-                                {
-                                    select = Some(issue.entities.clone());
+                // Widgets are numbered in the order drawn, and the keyboard
+                // follows the number (#854). A child area takes one however
+                // much is in it, so what comes after the findings, or after a
+                // part of them that comes and goes, keeps its own.
+                ui.scope(|ui| {
+                    let Some(shown) = &shown else {
+                        return;
+                    };
+                    ui.scope(|ui| {
+                            let counts = shown.report.counts();
+                            let extra_errors = shown.extra.iter().filter(|f| f.error).count();
+                            let errors = counts.errors + extra_errors;
+                            // The tick holds only for the errors and format it was given for.
+                            if panel.accepted.as_ref().is_some_and(|a| {
+                                *a != Accepted::of(&panel.format, shown, &shown.extra)
+                            }) {
+                                panel.accepted = None;
+                            }
+                            ui.label(format!(
+                                "{} error(s), {} warning(s)",
+                                counts.errors + extra_errors,
+                                counts.warnings + shown.extra.len() - extra_errors
+                            ));
+                            for f in &shown.fixes {
+                                ui.weak(format!("Fixed: {}", f.message));
+                            }
+                            // The findings scroll, leaving room for the buttons (#559).
+                            egui::ScrollArea::vertical()
+                                .id_salt("export-findings")
+                                .max_height(
+                                    (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
+                                        .clamp(40.0, 180.0),
+                                )
+                                .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
+                                    for issue in &shown.report.issues {
+                                        let colour = match issue.severity {
+                                            Severity::Error => ui.visuals().error_fg_color,
+                                            Severity::Warning => ui.visuals().warn_fg_color,
+                                            Severity::Info => ui.visuals().weak_text_color(),
+                                        };
+                                        let text = egui::RichText::new(&issue.message).color(colour);
+                                        if ui
+                                            .selectable_label(false, text)
+                                            .on_hover_text("Click to highlight on the canvas")
+                                            .clicked()
+                                        {
+                                            select = Some(issue.entities.clone());
+                                        }
+                                    }
+                                    for f in &shown.extra {
+                                        let colour = if f.error {
+                                            ui.visuals().error_fg_color
+                                        } else {
+                                            ui.visuals().warn_fg_color
+                                        };
+                                        let text = egui::RichText::new(&f.message).color(colour);
+                                        if ui
+                                            .selectable_label(false, text)
+                                            .on_hover_text(
+                                                "From a validator plugin. Click to highlight on the canvas",
+                                            )
+                                            .clicked()
+                                        {
+                                            select = Some(f.entities.clone());
+                                        }
+                                    }
+                                }));
+                    });
+                    let errors = shown.report.counts().errors
+                        + shown.extra.iter().filter(|f| f.error).count();
+                    ui.scope(|ui| {
+                            if blocked(shown, &shown.extra) {
+                                let mut anyway = panel.accepted.is_some();
+                                let text = format!(
+                                    "Export anyway ({errors} error{})",
+                                    if errors == 1 { "" } else { "s" }
+                                );
+                                if crate::theme::checkbox(ui, &mut anyway, text).changed() {
+                                    panel.accepted = anyway.then(|| {
+                                        Accepted::of(&panel.format, shown, &shown.extra)
+                                    });
+                                }
+                                for warning in override_warnings(&panel.format, shown) {
+                                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                                }
+                                if panel.accepted.is_none() {
+                                    ui.label(
+                                        "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                                    );
                                 }
                             }
-                            for f in &shown.extra {
-                                let colour = if f.error {
-                                    ui.visuals().error_fg_color
-                                } else {
-                                    ui.visuals().warn_fg_color
-                                };
-                                let text = egui::RichText::new(&f.message).color(colour);
-                                if ui
-                                    .selectable_label(false, text)
-                                    .on_hover_text(
-                                        "From a validator plugin. Click to highlight on the canvas",
-                                    )
-                                    .clicked()
-                                {
-                                    select = Some(f.entities.clone());
-                                }
-                            }
-                        }));
-                    if blocked(shown, &shown.extra) {
-                        let mut anyway = panel.accepted.is_some();
-                        let text = format!(
-                            "Export anyway ({errors} error{})",
-                            if errors == 1 { "" } else { "s" }
-                        );
-                        if crate::theme::checkbox(ui, &mut anyway, text).changed() {
-                            panel.accepted = anyway.then(|| {
-                                Accepted::of(&panel.format, shown, &shown.extra)
-                            });
-                        }
-                        for warning in override_warnings(&panel.format, shown) {
-                            ui.colored_label(ui.visuals().warn_fg_color, warning);
-                        }
-                        if panel.accepted.is_none() {
-                            ui.label(
-                                "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                    });
+                        if panel.format == "png" {
+                            png_options(
+                                ui,
+                                &mut self.png,
+                                &mut self.png_selection,
+                                &shown.model,
+                                canvas.selected().len(),
                             );
                         }
-                    }
-                    if panel.format == "png" {
-                        png_options(
-                            ui,
-                            &mut self.png,
-                            &mut self.png_selection,
-                            &shown.model,
-                            canvas.selected().len(),
-                        );
-                    }
-                    if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
-                        && shown.gradients > 0
-                        && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
-                    {
-                        act = Some(Do::Regrade);
-                    }
-                }
+                        if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
+                            && shown.gradients > 0
+                            && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
+                        {
+                            act = Some(Do::Regrade);
+                        }
+                });
                 // A plugin format written in the background is one file.
                 let one_file = self.deferred.is(&panel.format);
                 if !one_file {
@@ -3758,10 +3771,67 @@ mod tests {
             reader_focuses(&mut t, &own, name);
             assert_eq!(own.borrow().focus, name);
             ready(&mut t, go);
-            // Not where it ends: the checkbox loses the keyboard when the
-            // findings appear above it, after Tab too.
-            assert_ne!(own.borrow().focus, "Export…", "after {name}");
+            // The findings appear above it; it stays where it is.
+            assert_eq!(own.borrow().focus, name);
         }
+    }
+
+    /// #854: lines appearing above a control, or going again, do not take
+    /// the keyboard off it.
+    #[test]
+    fn the_keyboard_stays_put_when_the_findings_change() {
+        let mut t = Threaded::rectangle();
+        t.canvas.apply_reporting(&point_command(10.0));
+        t.canvas.apply_reporting(&point_command(30.0));
+        let points: Vec<_> = t
+            .canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .collect();
+        let line = locus_doc::Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Line {
+                start: points[0],
+                end: points[1],
+            },
+        };
+        assert!(t.canvas.apply_reporting(&line));
+        let own = own_window(&t);
+        t.open();
+        t.finish();
+        t.frames(8);
+        let counted = |own: &Own| {
+            let own = own.borrow();
+            let found = own.words.iter().find(|w| w.0.ends_with("warning(s)"));
+            found.expect("the count").0.clone()
+        };
+        let before = counted(&own);
+        let mut bad = Vec::new();
+        for name in ["Export each layer as a separate file", "Cancel"] {
+            tab_to(&mut t, &own, name);
+            t.canvas.apply_reporting(&line);
+            t.frames(12);
+            t.finish();
+            t.frames(8);
+            assert_ne!(counted(&own), before, "a finding appeared");
+            if own.borrow().focus != name {
+                bad.push(format!("{name}, appearing: {:?}", own.borrow().focus));
+            }
+            tab_to(&mut t, &own, name);
+            t.canvas.undo();
+            t.frames(12);
+            t.finish();
+            t.frames(8);
+            assert_eq!(counted(&own), before, "and went");
+            if own.borrow().focus != name {
+                bad.push(format!("{name}, going: {:?}", own.borrow().focus));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]

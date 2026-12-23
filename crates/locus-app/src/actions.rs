@@ -1885,6 +1885,11 @@ impl Registry {
             let listed = from_list && matches!(a.op, Op::Delete);
             let wanted = !typing || matches!(a.op, Op::Shell(Shell::GoToObjects));
             if wanted && (live && reaches || listed) && pressed(ctx, sc) {
+                // The window it opens takes the keyboard, so the ring says
+                // where, whatever was used last (#854).
+                if matches!(a.op, Op::Shell(Shell::Export)) {
+                    crate::theme::key_used(ctx);
+                }
                 self.run(a, cx);
                 return;
             }

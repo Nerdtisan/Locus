@@ -4058,6 +4058,28 @@ mod clicks {
             assert!(bad.is_empty(), "{bad:#?}");
         }
 
+        /// #854: Ctrl+E is a key press, so Export opened with it shows the
+        /// ring even if the mouse was used last.
+        #[test]
+        fn ctrl_e_after_the_mouse_shows_the_ring() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .extend([true, false].map(|pressed| Event::PointerButton {
+                    pos: egui::pos2(400.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }));
+            desk.frames(4);
+            assert!(!crate::theme::by_keyboard(&desk.rig.ctx), "the mouse");
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            assert!(desk.is_open(Kind::Window("Export ")));
+            assert!(crate::theme::by_keyboard(&desk.rig.ctx));
+        }
+
         /// #854: an "Update" answered by mistake is undone by one Ctrl+Z,
         /// which the owner's test note says.
         #[test]
@@ -4066,10 +4088,7 @@ mod clicks {
             let mut desk = Desk::new();
             let kinds = |desk: &Desk| -> Vec<&'static str> {
                 let layers = desk.rig.app.state.document().layers();
-                layers
-                    .iter()
-                    .map(|(_, l)| l.operation.kind().name())
-                    .collect()
+                layers.values().map(|l| l.operation.kind().name()).collect()
             };
             let before = kinds(&desk);
             desk.key(Key::E, Modifiers::COMMAND);
