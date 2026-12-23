@@ -561,6 +561,8 @@ impl FileIo {
         path: Option<PathBuf>,
         name: Option<String>,
     ) {
+        // The Export window was opened for the file that is going.
+        self.close_window();
         canvas.load(doc);
         // An opened file shows its content; New centres the origin (#366).
         canvas.request_fit();
@@ -896,7 +898,10 @@ impl FileIo {
         self.background.abandon();
         self.background.forget_changed(canvas, true);
         // A PNG always asks for its resolution and background first (#332).
-        if format == "png" {
+        // With the Export window already open, that window becomes this
+        // format's and comes to the front, rather than staying behind while
+        // a file is written past it.
+        if format == "png" || self.export.is_some() {
             self.open_window(format.to_owned(), profile, false, per_layer);
         } else {
             self.background.place(
@@ -2348,7 +2353,7 @@ mod tests {
         }
 
         fn settle(&mut self) {
-            for _ in 0..4 {
+            for _ in 0..24 {
                 self.frame(Vec::new());
             }
         }
@@ -2410,7 +2415,10 @@ mod tests {
             settings: &mut Settings,
         ) -> usize {
             let before = PREPARED.get();
-            export_frame_with(ctx, files, canvas, settings, Vec::new());
+            // Long enough for the drawing to count as still.
+            for _ in 0..25 {
+                export_frame_with(ctx, files, canvas, settings, Vec::new());
+            }
             let made = PREPARED.get() - before;
             let panel = files.export.as_ref().expect("open");
             let fresh = prepare_as(
@@ -2475,7 +2483,9 @@ mod tests {
         let before = PREPARED.get();
         files.background.forget_changed(&canvas, true);
         assert!(files.background.kept.is_none(), "asked surely, it is seen");
-        files.advance(&canvas, &settings);
+        for _ in 0..25 {
+            export_frame_with(&ctx, &mut files, &mut canvas, &mut settings, Vec::new());
+        }
         assert_eq!(PREPARED.get() - before, 1);
         made!();
     }
@@ -3357,6 +3367,67 @@ mod tests {
             assert_eq!(saved(), []);
             assert_eq!(t.canvas.document(), &drawing);
         }
+    }
+
+    /// A drag changes the drawing every frame: the open window prepares once
+    /// it is over and the drawing has been still for a moment.
+    #[test]
+    fn the_window_waits_until_the_drawing_is_still() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        for _ in 0..5 {
+            t.add_point();
+            t.frames(1);
+            assert!(!t.files.working(), "not while it is changing");
+            assert!(
+                t.files.background.kept.is_none(),
+                "nor is the old one shown"
+            );
+        }
+        t.frames(4);
+        t.finish();
+        assert!(t.files.background.kept.is_some(), "once it is still");
+
+        // With the button held it waits however long nothing moves.
+        let down = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        t.frame_with(vec![
+            egui::Event::PointerMoved(egui::pos2(5.0, 5.0)),
+            down(true),
+        ]);
+        t.add_point();
+        t.frames(10);
+        assert!(!t.files.working() && t.files.background.kept.is_none());
+        t.frame_with(vec![down(false)]);
+        t.frames(1);
+        t.finish();
+        assert!(t.files.background.kept.is_some());
+    }
+
+    #[test]
+    fn file_export_with_the_window_open_shows_it_in_that_format() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        t.export("dxf");
+        t.finish();
+        let panel = t.files.export.as_ref().expect("still open");
+        assert_eq!(panel.format, "dxf");
+        assert_eq!(saved(), [], "nothing written past the window");
+    }
+
+    #[test]
+    fn another_file_closes_the_export_window() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        t.files.replace(&mut t.canvas, Document::new(), None, None);
+        assert!(t.files.export.is_none());
     }
 
     #[test]

@@ -36,6 +36,10 @@ const SHOW_AFTER: f64 = if cfg!(target_arch = "wasm32") {
 /// small drawing is done by then, and behaves as if it had never left.
 const QUICK: Duration = Duration::from_millis(50);
 
+/// How long the drawing must have been left alone before the open Export
+/// window prepares it again: a drag changes it every frame.
+const STILL_FOR: f64 = 0.3;
+
 pub(super) const PREPARING: &str = "Preparing…";
 pub(super) const WRITING: &str = "Writing…";
 
@@ -85,6 +89,9 @@ pub(super) struct Background {
     /// The canvas's (document, scene) counts when `kept` was last compared
     /// with the drawing in full.
     seen: (u64, u64),
+    /// When the drawing was last seen to change, until it has been still for
+    /// [`STILL_FOR`].
+    changed_at: Option<f64>,
     order: Option<(u64, u64, Order)>,
     orders: u64,
     /// When the wait was first seen, for [`SHOW_AFTER`].
@@ -121,8 +128,11 @@ impl Background {
     /// made when the canvas's counts have moved, or when `surely`.
     pub(super) fn forget_changed(&mut self, canvas: &AppState, surely: bool) {
         let now = (canvas.doc.generation, canvas.doc.scene_stamp);
-        if !surely && now == self.seen {
-            return;
+        if !surely {
+            if now == self.seen {
+                return;
+            }
+            self.changed_at = Some(self.ctx.input(|i| i.time));
         }
         self.seen = now;
         if self
@@ -132,6 +142,26 @@ impl Background {
         {
             self.kept = None;
         }
+    }
+
+    /// True while the drawing is still being changed: preparing it now would
+    /// only be thrown away, and the work would be in the drag's way.
+    fn changing(&mut self) -> bool {
+        let Some(at) = self.changed_at else {
+            return false;
+        };
+        let (now, down) = self.ctx.input(|i| (i.time, i.pointer.any_down()));
+        let left = STILL_FOR - (now - at);
+        if !down && left <= 0.0 {
+            self.changed_at = None;
+            return false;
+        }
+        // Letting go of the button asks for a frame by itself.
+        if !down {
+            self.ctx
+                .request_repaint_after(Duration::from_secs_f64(left));
+        }
+        true
     }
 
     /// The line to show about the wait, once it is long enough to mention.
@@ -243,8 +273,15 @@ impl FileIo {
         Rc::make_mut(self.background.kept.as_mut().expect("prepared"))
     }
 
+    /// Is a worker on something?
+    pub(super) fn working(&self) -> bool {
+        self.background.worker.is_some()
+    }
+
     pub(super) fn busy(&self) -> bool {
-        self.background.worker.is_some() || self.background.order.is_some()
+        self.background.worker.is_some()
+            || self.background.order.is_some()
+            || (self.export.is_some() && self.background.kept.is_none())
     }
 }
 
@@ -381,6 +418,10 @@ impl FileIo {
             (None, None) => return false,
         };
         let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref()) else {
+            // An export asked for is made at once; the window's own waits.
+            if order.is_none() && self.background.changing() {
+                return false;
+            }
             // The old one goes first: one copy at a time.
             self.background.kept = None;
             let inputs = Inputs {
