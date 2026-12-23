@@ -112,6 +112,7 @@ crates/
   locus-plugin-host/ # wasmtime-based plugin runtime, capability enforcement, plugin registry
   locus-mcp/         # MCP server exposing document/sketch operations to external AI clients (see §16)
   locus-app/         # GUI shell for desktop + web (framework chosen by ADR — see §12)
+  locus-web-a11y/    # Web build only (#843, ADR 0024): hidden ARIA copy of the interface for screen readers. Its own crate so a browser test can run it; core crates never depend on it
   locus-cli/         # Headless: validate/export a .locus file (used in tests + CI); builds the `locus-cli` binary
 ```
 

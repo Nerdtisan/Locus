@@ -2181,6 +2181,7 @@ dependencies = [
  "locus-stroke",
  "locus-text",
  "locus-trace",
+ "locus-web-a11y",
  "rfd",
  "serde",
  "serde_json",
@@ -2379,6 +2380,16 @@ dependencies = [
  "locus-export",
  "locus-geom",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "locus-web-a11y"
+version = "0.0.0"
+dependencies = [
+ "egui",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
