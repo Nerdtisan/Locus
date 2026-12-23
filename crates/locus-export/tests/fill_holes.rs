@@ -676,3 +676,56 @@ fn hidden_source_fills_dont_show_through_a_filled_circle() {
         assert_eq!(quarters(&Joined { s, id, layer: l }), ALL_RED, "{follow}");
     }
 }
+
+/// A square hole flush against the outline, whose edge there runs on past it:
+/// every millimetre of line is exported once.
+#[test]
+fn a_hole_flush_with_the_outline_leaves_no_line_out_or_doubled() {
+    for (a, b) in [
+        ([0.0, 0.0, 30.0, 30.0], [20.0, 20.0, 30.0, 30.0]),
+        ([0.0, 10.0, 30.0, 40.0], [20.0, 20.0, 30.0, 30.0]),
+    ] {
+        let mut s = Sketcher::new(Document::new());
+        let l = Document::default_layer();
+        rect(&mut s, l, a);
+        rect(&mut s, l, b);
+        let inside = |r: [f64; 4]| face(&s, l, (r[0] + 5.0, r[1] + 5.0));
+        let boolean = Boolean {
+            op: BoolOp::Subtract,
+            targets: vec![inside(a), inside(b)],
+            tools: vec![inside(b)],
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        s.apply(&Command::SetBooleanFollow { id, on: true })
+            .unwrap();
+        rect(&mut s, l, [10.0, 20.0, 20.0, 30.0]);
+        // Lengths along y = 20 and y = 30, a millimetre at a time.
+        let m = model(&Joined { s, id, layer: l });
+        for y in [20.0, 30.0] {
+            for i in 10..30 {
+                let p = Vec2::new(f64::from(i) + 0.5, y);
+                let times = m
+                    .layers
+                    .iter()
+                    .flat_map(|l| &l.paths)
+                    .flat_map(|path| &path.segs)
+                    .filter(|seg| {
+                        let (u, v) = (seg.start(), seg.end());
+                        u.y == y && v.y == y && u.x.min(v.x) <= p.x && p.x <= u.x.max(v.x)
+                    })
+                    .count();
+                // Once: the hole's own sides, and the notch's beside it. The
+                // corner notch leaves no outline above it.
+                let none = y == a[3] && i >= 20;
+                assert_eq!(times, usize::from(!none), "{a:?} at {p:?}");
+            }
+        }
+    }
+}

@@ -83,14 +83,14 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
     for (r, _) in &results {
         for e in std::iter::once(&r.outer)
             .chain(&r.holes)
-            .flat_map(|l| &l.edges)
+            .flat_map(|l| unpicked.split_at_unpicked(id, l).edges)
         {
             let source = EntityId::new(e.source);
             let stays = !keep_sources && !gone.contains(&e.source) && doc.text(source).is_some();
             if !stays {
                 // A shape that wasn't picked stays, with its own lines.
                 if !unpicked.along_unpicked(doc, id, &e.seg) {
-                    edges.push(*e);
+                    edges.push(e);
                 }
                 continue;
             }

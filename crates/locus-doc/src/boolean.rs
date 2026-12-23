@@ -16,6 +16,7 @@ use crate::document::Document;
 use crate::error::DocError;
 use crate::ids::{BooleanId, EntityId};
 use crate::style::Style;
+use locus_geom::{EXPORT_TOL, Vec2};
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey, boolean};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -480,6 +481,53 @@ impl Replaced {
             .iter()
             .filter(|m| m.boolean == id)
             .any(|m| at.iter().all(|&p| m.draws(doc, self, p)))
+    }
+
+    /// Whether `e` is a line of a shape that draws itself on result `id`. An
+    /// outline edge can take such a line's name and run on past it, so only
+    /// where it lies says which part that shape draws.
+    #[must_use]
+    pub fn is_unpicked_line(&self, id: BooleanId, e: EntityId) -> bool {
+        self.met
+            .iter()
+            .any(|m| m.boolean == id && m.drawn && m.entities.contains(&e))
+    }
+
+    /// `l`, its edges cut where a shape that draws itself turns off them: one
+    /// edge can run on past such a shape's side, and only the part along it
+    /// is that shape's to draw ([`Self::along_unpicked`]).
+    #[must_use]
+    pub fn split_at_unpicked(&self, id: BooleanId, l: &locus_region::Loop) -> locus_region::Loop {
+        let corners: Vec<Vec2> = self
+            .met
+            .iter()
+            .filter(|m| m.boolean == id && m.drawn)
+            .flat_map(|m| &m.area.loops)
+            .flat_map(|l| l.edges.iter().map(|e| e.seg.at(0.0)))
+            .collect();
+        let mut edges = Vec::with_capacity(l.edges.len());
+        for e in &l.edges {
+            let mut at: Vec<f64> = corners
+                .iter()
+                .filter(|&&c| {
+                    e.seg.distance(c) <= EXPORT_TOL
+                        && c.distance(e.seg.at(0.0)) > EXPORT_TOL
+                        && c.distance(e.seg.at(1.0)) > EXPORT_TOL
+                })
+                .map(|&c| e.seg.param_of(c))
+                .collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup_by(|a, b| e.seg.at(*a).distance(e.seg.at(*b)) <= EXPORT_TOL);
+            let mut from = 0.0;
+            for to in at.into_iter().chain([1.0]) {
+                edges.push(locus_region::Edge {
+                    seg: e.seg.sub(from, to),
+                    source: e.source,
+                });
+                from = to;
+            }
+        }
+        locus_region::Loop { edges }
     }
 
     /// Whether a click passes over region `key` to the result on it.

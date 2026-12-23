@@ -1973,6 +1973,7 @@ pub fn result_paths(
     id: locus_doc::BooleanId,
     l: &locus_region::Loop,
 ) -> Vec<ExportPath> {
+    let l = &replaced.split_at_unpicked(id, l);
     let Some(whole) = loop_path(l) else {
         return Vec::new();
     };
@@ -1984,6 +1985,7 @@ pub fn result_paths(
     // (a hole made by a circle), which is cut in full.
     let drawn = |s: &PathSeg| {
         !keep
+            && !replaced.is_unpicked_line(id, s.entity)
             && !replaced.curves.contains(&s.entity)
             && !replaced.kept.contains_key(&s.entity)
             && (doc.text(s.entity).is_some() || !replaced.sources.contains(&s.entity))
