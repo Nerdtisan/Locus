@@ -290,7 +290,8 @@ pub struct Pick {
     /// With `on_curve`: the intersection of two curves (#357).
     pub on_curve2: Option<EntityId>,
     /// A dashed inference guide to draw, in world mm (#357): from a line's
-    /// end along its extension to the pick.
+    /// end along its extension to the pick. The pick lines up only: nothing
+    /// ties it to that line (#859).
     pub guide: Option<(Vec2, Vec2)>,
 }
 

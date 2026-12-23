@@ -52,6 +52,7 @@ Decisions taken on **2026-11-04** after reviewing the initial brainstorm. Where 
 | Scatter colour jitter (M6) | **Decided** (owner and lead, #622, 2026-12-08): a scatter brush's copies can each take a colour of their own: **Random** (Hue ±, Saturation ±, Lightness ±, Any colour; artwork of several colours shifts together or takes one colour per copy) or **From a list** (colours with weights, in order or at random; one colour per copy). Colours come from the use's seed on a stream of their own, so turning jitter on never moves a copy. Stroke-coloured artwork jitters from the object's stroke colour. A per-brush **Max colours** (default 64, 1–1024) bounds the distinct colours on a path; past it a copy takes the nearest colour already used. Format **v44**; §10. |
 | Export anyway (M7) | **Decided** (owner, 2026-12-22, #809): blocking validation errors can be overridden with one tickbox, the same for every export format; no check becomes a warning (§8). |
 | Screen readers (M7) | **Decided** (owner, 2026-12-23, #642): the web build gets Locus's own hidden ARIA copy of the interface, off until turned on, with no new dependency; `egui-web-accesskit` was not tried. Linux keeps the adapter shim until AccessKit moves to zbus 6 (#761), leaving the decision of 2026-12-16 in place. §12.19, [ADR 0024](adr/0024-screen-readers-web-and-linux.md). |
+| Extension snaps (M7) | **Decided** (owner, 2026-12-23, #859, after trying a test build): a line's extension lines a point up and never ties it, in every sketch and tool, with no setting (§6.2). |
 | Milestones M5 and M6 | M5 "Fusion-style UX" was added from owner feedback after M3 and accepted on 2026-11-23 (#295). M6 "Line, brush and fill styles" was planned by the owner on 2026-11-18 (epic #424) and starts with a design pass and ADR (#425). Both are listed in §13. |
 
 ---
@@ -221,6 +222,8 @@ Text on a path (M5, #392, owner's flow): the Text on path tool binds an **existi
 Auto-constraint inference while drawing (horizontal/vertical/coincident/tangent snap hints), toggleable — mirrors Fusion behaviour.
 
 Dragging a point or a curve's end snaps as a drawing click does (#647): onto points, then lines and curves, then the grid, with the same markers. Releasing on a snap joins the point in the same undo step as the drag: coincident with a point, on a curve, or at a line's midpoint. View has three snap options: Snap to grid, Snap to geometry (points), and Snap to curves (lines and curves, with geometry on). Holding Alt during a drag turns snapping and joining off for it.
+
+**A line's extension lines up only (#859):** a click or a drag near where a line would carry on beyond its ends snaps onto that direction, with a dashed guide from the end, and adds no constraint, whatever the tool. The guide reaches any distance, so a tie there could land on a line far away and move it in a later drag (traced pictures are full of short lines). Snaps straight onto a point, a curve or a midpoint still tie. **Coincident** adds the tie by hand, and ties already saved in a drawing stay.
 
 ### 6.2.1 Mirror & pattern (detail)
 

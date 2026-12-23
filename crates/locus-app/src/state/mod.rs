@@ -3200,6 +3200,162 @@ mod tests {
         assert!(c.document().constraints().is_empty());
     }
 
+    /// #859: every drawing tool lines up on a line's extension, with the
+    /// guide, and none designates the line. Snap to grid on, as by default.
+    #[test]
+    fn no_tool_ties_to_an_extension() {
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0));
+        let at = Vec2::new(60.0, 10.2);
+        let tools = [
+            Tool::Point,
+            Tool::Line,
+            Tool::Circle,
+            Tool::ArcThreePoint,
+            Tool::ArcCentre,
+            Tool::RectCorner,
+            Tool::RectCentre,
+            Tool::RectThree,
+            Tool::Circle2,
+            Tool::Circle3,
+            Tool::Polygon,
+            Tool::PolygonEdge,
+            Tool::Star,
+            Tool::Ellipse,
+            Tool::EllipseEnds,
+            Tool::Ovoid,
+            Tool::OvoidEnds,
+            Tool::Slot,
+            Tool::Bezier,
+            Tool::Text,
+            Tool::Measure,
+        ];
+        for tool in tools {
+            c.set_tool(tool);
+            let pick = c.designate(at, true);
+            assert!(pick.guide.is_some(), "{tool:?}");
+            assert!(pick.pos.distance(Vec2::new(60.0, 10.0)) < 1e-9, "{tool:?}");
+            assert_eq!((pick.on_curve, pick.point), (None, None), "{tool:?}");
+        }
+        // These don't snap onto curves on their first click.
+        for tool in [Tool::ArcTangent, Tool::EllipseBox, Tool::OvoidBox] {
+            c.set_tool(tool);
+            assert_eq!(c.designate(at, true).on_curve, None, "{tool:?}");
+        }
+    }
+
+    /// Regression (#859): a rectangle drawn and dragged beside a fan of short
+    /// slanted lines, its corners on their extensions, ties nothing to them
+    /// and leaves their layer's curves exactly as they were, so its regions
+    /// aren't searched again.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_shape_beside_short_lines_leaves_them_alone() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        let home = c.active_layer();
+        c.apply_reporting(&Command::AddLayer {
+            name: "Fan".into(),
+            colour: [1, 2, 3],
+            operation: locus_doc::OperationKind::Draw.default_operation(),
+        });
+        let fan = *c.document().layers().keys().next_back().unwrap();
+        c.doc.active_layer = fan;
+        // Short lines along rays from the origin, at 10 to 70 degrees.
+        let ray = |deg: f64, r: f64| Vec2::new(1.0, 0.0).rotated(deg.to_radians()) * r;
+        let mut fan_ids = Vec::new();
+        for deg in [10.0, 25.0, 40.0, 55.0, 70.0] {
+            let (l, p, q) = test_line(&mut c, ray(deg, 20.0), ray(deg, 26.0));
+            fan_ids.extend([l, p, q]);
+        }
+        c.doc.active_layer = home;
+        let fan_curves = |c: &AppState| {
+            locus_doc::regions::region_curves(c.document())
+                .into_iter()
+                .filter(|k| fan_ids.iter().any(|id| id.get() == k.key))
+                .map(|k| (k.key, k.shape))
+                .collect::<Vec<_>>()
+        };
+        let before = fan_curves(&c);
+        assert_eq!(before.len(), 5);
+
+        c.set_tool(Tool::RectCorner);
+        for at in [ray(25.0, 120.0), ray(55.0, 180.0)] {
+            let pick = c.designate(at, true);
+            assert!(pick.guide.is_some(), "on an extension at {at:?}");
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let constraints = c.document().constraints().len();
+        assert!(constraints > 0, "the rectangle was drawn");
+
+        let corner = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(id, e)| !fan_ids.contains(id) && matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .next()
+            .unwrap();
+        for to in [ray(40.0, 100.0), ray(70.0, 150.0), ray(10.0, 130.0)] {
+            let from = c.document().point_pos(corner).unwrap();
+            assert!(c.drag_snap(to, true).distance(to) < 1.0, "lines up");
+            snapped_drag(&mut c, corner, from, to);
+        }
+        assert_eq!(c.document().constraints().len(), constraints, "no joins");
+        assert!(
+            c.document()
+                .constraints()
+                .iter()
+                .all(|(_, k)| k.references().iter().all(|r| !fan_ids.contains(r)))
+        );
+        assert_eq!(fan_curves(&c), before, "the fan did not move");
+    }
+
+    /// #647 with #859 and Snap to grid on: letting go still joins to a
+    /// point, to a curve and to a midpoint.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn release_still_joins_with_snap_to_grid_on() {
+        use locus_doc::Constraint;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        let (line, _, end) = test_line(&mut c, Vec2::ZERO, Vec2::new(100.0, 0.0));
+        let (_, p, _) = test_line(&mut c, Vec2::new(10.0, 40.0), Vec2::new(20.0, 60.0));
+        let has = |c: &AppState, want: Constraint| {
+            c.document().constraints().iter().any(|(_, k)| *k == want)
+        };
+        let drag = |c: &mut AppState, to: Vec2| {
+            let from = c.document().point_pos(p).unwrap();
+            snapped_drag(c, p, from, to);
+        };
+        drag(&mut c, Vec2::new(23.0, 0.3));
+        assert!(has(
+            &c,
+            Constraint::PointOnCurve {
+                point: p,
+                curve: line
+            }
+        ));
+        c.undo();
+        drag(&mut c, Vec2::new(50.3, 0.3));
+        assert!(has(&c, Constraint::Midpoint { point: p, line }));
+        c.undo();
+        drag(&mut c, Vec2::new(99.8, 0.2));
+        assert!(
+            has(&c, Constraint::Coincident { a: p, b: end })
+                || has(&c, Constraint::Coincident { a: end, b: p })
+        );
+    }
+
     /// #647: with Snap to curves off the end lands where it was let go,
     /// unjoined; onto a point it joins with a coincident.
     #[test]
