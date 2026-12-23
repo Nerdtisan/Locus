@@ -112,6 +112,7 @@ fn fills_and_booleans_stay_when_shapes_are_added_across_them() {
                 tools: vec![key_at(&s, 13.0, 13.0)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()

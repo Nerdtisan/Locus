@@ -749,6 +749,7 @@ mod tests {
             tools: vec![key(1)],
             result: None,
             follow: None,
+            picked: None,
         };
         let mut sk2 = Sketcher::new(sk.document().clone());
         assert!(sk2.apply(&Command::AddBoolean { boolean: b }).is_ok());
@@ -860,6 +861,7 @@ mod tests {
             tools: Vec::new(),
             result: None,
             follow: None,
+            picked: None,
         };
         let mut sk = Sketcher::new(d.clone());
         sk.apply(&Command::AddBoolean { boolean }).unwrap();
