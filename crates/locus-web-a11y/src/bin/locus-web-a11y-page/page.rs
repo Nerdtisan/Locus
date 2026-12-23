@@ -94,8 +94,13 @@ fn now() -> f64 {
 
 /// Press Tab on `target`; false when a listener took the key.
 fn tab(target: &HtmlElement) -> Option<bool> {
+    key(target, "Tab", false)
+}
+
+fn key(target: &HtmlElement, name: &str, shift: bool) -> Option<bool> {
     let init = web_sys::KeyboardEventInit::new();
-    init.set_key("Tab");
+    init.set_key(name);
+    init.set_shift_key(shift);
     init.set_bubbles(true);
     init.set_cancelable(true);
     let event = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init).ok()?;
@@ -297,8 +302,45 @@ fn checks(r: &mut Report) -> Option<()> {
         "a stored choice switches it on by itself",
     );
     switch()?.click();
+    first_tab_checks(r, &canvas)?;
     canvas.remove();
     by_id("locus-ax-switch")?.remove();
+    Some(())
+}
+
+/// What cancels the hand-over of the first Tab to the button. Each case starts
+/// from a new install, as a page hands over once.
+fn first_tab_checks(r: &mut Report, canvas: &HtmlElement) -> Option<()> {
+    let fresh = || -> Option<()> {
+        by_id("locus-ax-switch")?.remove();
+        by_id("locus-ax-style")?.remove();
+        locus_web_a11y::install(&egui::Context::default(), CANVAS);
+        canvas.focus().ok()
+    };
+
+    fresh()?;
+    r.check(!tab(canvas)?, "a new install hands over its first Tab");
+
+    fresh()?;
+    let held = key(canvas, "Shift", true)?;
+    let back = key(canvas, "Tab", true)?;
+    r.check(
+        held && back && tab(canvas)?,
+        "Shift+Tab cancels the hand-over",
+    );
+
+    for (pointer, name) in [
+        ("mouse", "a click cancels the hand-over"),
+        ("touch", "a touch cancels the hand-over"),
+    ] {
+        fresh()?;
+        let init = web_sys::PointerEventInit::new();
+        init.set_pointer_type(pointer);
+        init.set_bubbles(true);
+        let down = web_sys::PointerEvent::new_with_event_init_dict("pointerdown", &init).ok()?;
+        canvas.dispatch_event(&down).ok()?;
+        r.check(tab(canvas)?, name);
+    }
     Some(())
 }
 

@@ -36,6 +36,8 @@ web-sys = { workspace = true, features = [
     "KeyboardEvent",
     # The test page only.
     "KeyboardEventInit",
+    "PointerEvent",
+    "PointerEventInit",
     "Storage",
     "console",
     # The test page only.
