@@ -2713,6 +2713,8 @@ pub struct Editor {
     /// ADR 0019 decision 5): they keep their last good copies and the
     /// command that changed their input still applies. Session state.
     failures: BTreeMap<RecipeId, String>,
+    /// Whether the last command or drag made the newest undo step.
+    stepped: bool,
 }
 
 impl Editor {
@@ -2724,6 +2726,7 @@ impl Editor {
             redo: Vec::new(),
             runner: None,
             failures: BTreeMap::new(),
+            stepped: false,
         }
     }
 
@@ -2901,6 +2904,7 @@ impl Editor {
         cmd: &Command,
         mut solve: impl FnMut(&Document, SolvePhase) -> Result<Option<Solution>, DocError>,
     ) -> Result<Applied, DocError> {
+        self.stepped = false;
         let mut patches = Vec::new();
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
@@ -2942,8 +2946,33 @@ impl Editor {
                 patches,
             });
             self.redo.clear();
+            self.stepped = true;
         }
         Ok(out)
+    }
+
+    /// The entities the newest step changed, when the last command or drag
+    /// made it.
+    pub(crate) fn step_entities(&self) -> BTreeSet<EntityId> {
+        self.undo
+            .last()
+            .filter(|_| self.stepped)
+            .into_iter()
+            .flat_map(|t| &t.patches)
+            .filter_map(|p| match p {
+                Patch::Entity { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The document as it was before the newest step.
+    pub(crate) fn before_step(&self) -> Document {
+        let mut before = self.doc.clone();
+        for p in self.undo.last().iter().flat_map(|t| t.patches.iter().rev()) {
+            p.set(&mut before, false);
+        }
+        before
     }
 
     /// Record everything that changed since `start` as **one** undo step.
@@ -2958,6 +2987,7 @@ impl Editor {
         solution_patches(&mut self.doc, start, &mut Vec::new())?;
         let mut patches = Vec::new();
         solution_patches(&mut self.doc, &end, &mut patches)?;
+        self.stepped = !patches.is_empty();
         if !patches.is_empty() {
             self.undo.push(Transaction {
                 label: label.to_owned(),

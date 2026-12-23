@@ -48,6 +48,9 @@ pub enum IssueKind {
     /// A joined shape from a file that stored no picks (#866): every one of
     /// its original lines goes out as well as its outline.
     OldBoolean,
+    /// A joined shape has no result (#868): it is not in the file, and its
+    /// original shapes are.
+    BrokenBoolean,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +127,28 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
     for layer in &model.layers {
         degenerate(layer, &mut issues);
         hidden_strokes(layer, &mut issues);
+        for b in &layer.broken_booleans {
+            let name = match b.op {
+                locus_region::BoolOp::Union => "Union",
+                locus_region::BoolOp::Subtract => "Subtract",
+                locus_region::BoolOp::Intersect => "Intersect",
+            };
+            let cut = if b.keep_sources {
+                "its result will not be cut, only its original shapes as drawn"
+            } else {
+                "its original shapes will be cut whole instead"
+            };
+            issues.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::BrokenBoolean,
+                layer: layer.id,
+                entities: b.entities.clone(),
+                message: format!(
+                    "layer \"{}\": the {name} is broken, so {cut}; Undo the change that broke it, or delete it and join the shapes again",
+                    layer.name
+                ),
+            });
+        }
         for entities in &layer.old_booleans {
             issues.push(Issue {
                 severity: Severity::Warning,

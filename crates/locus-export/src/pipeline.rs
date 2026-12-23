@@ -254,6 +254,16 @@ impl ExportPath {
     }
 }
 
+/// A joined shape with no result (#868).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokenBoolean {
+    pub op: locus_region::BoolOp,
+    /// Whether its original shapes were going out anyway.
+    pub keep_sources: bool,
+    /// The curves it was made from that are still there.
+    pub entities: Vec<EntityId>,
+}
+
 /// One exported layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportLayer {
@@ -269,6 +279,8 @@ pub struct ExportLayer {
     pub empty_intersects: Vec<Vec<EntityId>>,
     /// The curves of each joined shape on this layer that stored no picks.
     pub old_booleans: Vec<Vec<EntityId>>,
+    /// The joined shapes on this layer that are broken (#868).
+    pub broken_booleans: Vec<BrokenBoolean>,
     /// Sides shared with a boolean's shapes that its outline draws (#866):
     /// they close a shape that ends on them.
     pub closing: Vec<Shape>,
@@ -348,6 +360,7 @@ impl ExportLayer {
             merged: BTreeMap::new(),
             empty_intersects: Vec::new(),
             old_booleans: Vec::new(),
+            broken_booleans: Vec::new(),
             closing: Vec::new(),
         }
     }
@@ -1254,6 +1267,33 @@ fn collect_by(
                     .filter(|e| doc.entity(*e).is_some())
                     .collect(),
             );
+        }
+    }
+    // A broken boolean replaces nothing, and the file is all that tells.
+    for id in regions.map_or_else(Vec::new, |rs| locus_doc::boolean::broken(doc, rs)) {
+        let Some(b) = doc.boolean(id) else {
+            continue;
+        };
+        let layer = b
+            .targets
+            .first()
+            .and_then(|k| locus_doc::regions::key_layer(doc, k));
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| Some(l.id) == layer) {
+            let curves: BTreeSet<u64> = b
+                .targets
+                .iter()
+                .chain(&b.tools)
+                .flat_map(|k| k.bounds.iter().copied())
+                .collect();
+            l.broken_booleans.push(BrokenBoolean {
+                op: b.op,
+                keep_sources: b.result.as_ref().is_some_and(|r| r.keep_sources),
+                entities: curves
+                    .into_iter()
+                    .map(EntityId::new)
+                    .filter(|e| doc.entity(*e).is_some())
+                    .collect(),
+            });
         }
     }
     // Files before v54 stored no picks, so nothing of theirs is removed.
