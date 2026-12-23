@@ -121,21 +121,17 @@ struct Namer<'a> {
     doc: &'a Document,
     regions: &'a [Region],
     outlines: Vec<(&'a [u64], &'a BTreeSet<RegionKey>)>,
-    curves: BTreeMap<u64, Vec<Curve>>,
+    curves: &'a BTreeMap<u64, Vec<Curve>>,
 }
 
 impl<'a> Namer<'a> {
     fn new(doc: &'a Document, regions: &'a [Region], shapes: &'a Shapes) -> Self {
         let outlines: Vec<_> = shapes.outlines().collect();
-        let ids = outlines
-            .iter()
-            .flat_map(|(o, _)| o.iter().copied())
-            .collect();
         Self {
             doc,
             regions,
             outlines,
-            curves: by_entity(doc, &ids),
+            curves: shapes.curves(),
         }
     }
 
@@ -148,7 +144,7 @@ impl<'a> Namer<'a> {
     /// lie inside that outline without being part of it.
     fn name(&self, i: usize) -> Source {
         let (outline, areas) = self.outlines[i];
-        let outer = faces(&self.curves, outline).unwrap_or_default();
+        let outer = faces(self.curves, outline).unwrap_or_default();
         let inside: Vec<usize> = (0..self.outlines.len())
             .filter(|&j| {
                 let (_, other) = self.outlines[j];
@@ -166,7 +162,7 @@ impl<'a> Namer<'a> {
             .collect();
         let found: Vec<Vec<Region>> = inside
             .iter()
-            .map(|&j| faces(&self.curves, self.outlines[j].0).unwrap_or_default())
+            .map(|&j| faces(self.curves, self.outlines[j].0).unwrap_or_default())
             .collect();
         let outermost = |n: usize| {
             let size = |f: &[Region]| f.iter().map(|f| f.outer.area()).sum::<f64>();
@@ -320,7 +316,7 @@ fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area)
         if was.is_some() && layer_of(outline) != was {
             continue;
         }
-        let Some(f) = faces(&namer.curves, outline) else {
+        let Some(f) = faces(namer.curves, outline) else {
             continue;
         };
         let new = area_of(&f);
@@ -493,4 +489,93 @@ pub(crate) fn update(
         ));
     }
     out
+}
+
+/// Naming the shapes of a boolean fits no Bézier (#811).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod naming_tests {
+    use super::*;
+    use crate::boolean::Boolean;
+    use crate::command::Command;
+    use crate::entity::Geom;
+    use crate::regions::fits;
+    use crate::solve::Sketcher;
+    use locus_geom::Vec2;
+
+    fn add(sk: &mut Sketcher, geom: Geom) -> EntityId {
+        sk.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            geom,
+            style: Default::default(),
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    /// A square `size` wide at `(x, y)` with a Bézier for its top: its
+    /// curves' ids.
+    fn square(sk: &mut Sketcher, (x, y): (f64, f64), size: f64) -> Vec<u64> {
+        let point = |sk: &mut Sketcher, x: f64, y: f64| {
+            add(
+                sk,
+                Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            )
+        };
+        let p = [(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
+            .map(|(x, y)| point(sk, x, y));
+        (0..4)
+            .map(|i| {
+                let (start, end) = (p[i], p[(i + 1) % 4]);
+                let geom = if i == 2 {
+                    let up = y + size * 1.3;
+                    Geom::Bezier {
+                        start,
+                        start_ctrl: point(sk, x + size * 0.7, up),
+                        end_ctrl: point(sk, x + size * 0.3, up),
+                        end,
+                    }
+                } else {
+                    Geom::Line { start, end }
+                };
+                add(sk, geom).get()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_boolean_is_named_from_the_curves_already_built() {
+        let mut sk = Sketcher::new(Document::new());
+        let outer = square(&mut sk, (0.0, 0.0), 20.0);
+        let hole = square(&mut sk, (5.0, 5.0), 4.0);
+        let other = square(&mut sk, (40.0, 0.0), 10.0);
+        let at = |sk: &Sketcher, x: f64, y: f64| {
+            let p = Vec2::new(x, y);
+            let r = sk.regions().iter().find(|r| r.contains(p)).unwrap();
+            r.key.clone()
+        };
+        let b = Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![at(&sk, 1.0, 1.0)],
+            tools: vec![at(&sk, 45.0, 5.0)],
+            result: None,
+            follow: None,
+        };
+        let shapes = sk.shapes();
+        // What it names from is what it would have built.
+        let all = [&outer, &hole, &other].into_iter().flatten().copied();
+        assert_eq!(*shapes.curves(), by_entity(sk.document(), &all.collect()));
+        fits::COUNT.with(|n| n.set(0));
+        let named = of(sk.document(), sk.regions(), &shapes, &b).unwrap();
+        assert_eq!(fits::COUNT.with(std::cell::Cell::get), 0);
+        let shape = |outline: &[u64], holes: &[&[u64]]| Source::Shape {
+            outline: outline.to_vec(),
+            holes: holes.iter().map(|h| h.to_vec()).collect(),
+        };
+        assert_eq!(named.targets, [shape(&outer, &[&hole])]);
+        assert_eq!(named.tools, [shape(&other, &[])]);
+    }
 }

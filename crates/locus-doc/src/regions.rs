@@ -12,7 +12,7 @@
 use crate::document::Document;
 use crate::entity::Geom;
 use locus_geom::{Cubic, EXPORT_TOL, Piece};
-use locus_region::{Curve, Region, Shape};
+use locus_region::{Curve, Kept, Region, Shape};
 
 /// What a [`crate::Sketcher`] keeps between edits so regions are rebuilt
 /// only where something changed:
@@ -26,14 +26,120 @@ pub struct RegionCache {
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     layers: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
     texts: crate::text_regions::TextCache,
-    /// Layers cut by others (#459): the curves together, and the pieces.
-    cut: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
+    /// Layers cut by others (#459): the curves together, the layer's own,
+    /// and the pieces.
+    cut: std::collections::HashMap<crate::LayerId, CutLayer>,
+    /// What a layer's regions need to be searched again only around an
+    /// edit (#811, ADR 0025).
+    kept: std::collections::HashMap<crate::LayerId, Kept>,
+    /// Keep that, and search so. Off, every changed layer is searched in
+    /// full by `detect`: exports and everything else that asks
+    /// [`regions`] afresh.
+    keep: bool,
+    /// Layers to search in full next time, after they were found wrong.
+    distrusted: std::collections::HashSet<crate::LayerId>,
+    /// How often kept regions differed from a full search.
+    pub(crate) mismatches: u64,
     /// The layers searched for regions so far, for tests.
     #[cfg(test)]
     pub(crate) searched: Vec<crate::LayerId>,
+    /// How many of those were searched only around an addition.
+    #[cfg(test)]
+    pub(crate) added: u64,
 }
 
+/// The curves of a cut layer and its cutters together, the layer's own, and
+/// the pieces. Both lists matter: moving a curve from the layer to a cutter
+/// leaves them together as they were.
+type CutLayer = (Vec<Curve>, Vec<Curve>, Vec<Region>);
+
+/// Debug builds compare layers of up to this many curves with a full search.
+const CHECKED_IN_DEBUG: usize = 20_000;
+
 impl RegionCache {
+    /// A cache that is used edit after edit, and so keeps what it needs to
+    /// search only around one.
+    pub(crate) fn keeping() -> Self {
+        Self {
+            keep: true,
+            ..Self::default()
+        }
+    }
+
+    /// The regions of `layer`'s `curves`, searched only around what was
+    /// added since `old` when that is enough (#811).
+    fn search(
+        &mut self,
+        layer: crate::LayerId,
+        old: Option<(Vec<Curve>, Vec<Region>)>,
+        curves: &[Curve],
+    ) -> Vec<Region> {
+        let kept = self.kept.remove(&layer);
+        if !self.keep || self.distrusted.remove(&layer) {
+            return locus_region::detect(curves);
+        }
+        let around = match (kept, old) {
+            (Some(k), Some((was, rs))) => k.add(&was, rs, curves),
+            _ => None,
+        };
+        #[cfg(test)]
+        {
+            self.added += u64::from(around.is_some());
+        }
+        let (regions, kept) = around.unwrap_or_else(|| Kept::search(curves));
+        // Debug builds hold every search to the full one, up to a size that
+        // stays quick there. A difference is counted, never a panic, and the
+        // full search is used (ADR 0025).
+        if cfg!(debug_assertions) && curves.len() <= CHECKED_IN_DEBUG {
+            let full = locus_region::detect(curves);
+            if full != regions {
+                self.mismatches += 1;
+                return full;
+            }
+        }
+        self.kept.insert(layer, kept);
+        regions
+    }
+
+    /// `full` is a full search of the document the kept regions are of, and
+    /// `ours` what was kept. Where they differ, count it and search the
+    /// layers concerned in full next time. True when they differ.
+    pub(crate) fn check(&mut self, doc: &Document, ours: &[Region], full: &[Region]) -> bool {
+        if ours == full {
+            return false;
+        }
+        self.mismatches += 1;
+        let by_key = |rs: &'_ [Region]| {
+            rs.iter()
+                .map(|r| (r.key.clone(), r.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let (a, b) = (by_key(ours), by_key(full));
+        let mut wrong: std::collections::HashSet<crate::LayerId> = ours
+            .iter()
+            .filter(|r| b.get(&r.key) != Some(*r))
+            .chain(full.iter().filter(|r| a.get(&r.key) != Some(*r)))
+            .filter_map(|r| layer_of(doc, r))
+            .collect();
+        // The same regions in another order, or ones no layer is known
+        // for: distrust them all.
+        if wrong.is_empty() {
+            wrong.extend(self.layers.keys().copied());
+        }
+        for layer in wrong {
+            self.kept.remove(&layer);
+            self.layers.remove(&layer);
+            self.cut.remove(&layer);
+            self.distrusted.insert(layer);
+        }
+        true
+    }
+
+    /// Whether a layer waits to be searched in full again.
+    pub(crate) fn distrusts_any(&self) -> bool {
+        !self.distrusted.is_empty()
+    }
+
     /// The curves the regions were last built from, so nothing need fit a
     /// Bézier's arcs again.
     pub(crate) fn curves(&self) -> impl Iterator<Item = Curve> + '_ {
@@ -96,6 +202,8 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                         continue;
                     }
                     _ => {
+                        #[cfg(test)]
+                        fits::COUNT.with(|n| n.set(n.get() + 1));
                         let shapes: Vec<Shape> = c
                             .to_pieces(EXPORT_TOL)
                             .into_iter()
@@ -115,6 +223,15 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
     // Forget Béziers that are gone, hidden or construction now.
     cache.beziers.retain(|k, _| seen.contains(k));
     out
+}
+
+/// How many Béziers this thread has turned into arc chains, for the tests
+/// that pin what gets fitted.
+#[cfg(test)]
+pub(crate) mod fits {
+    thread_local! {
+        pub(crate) static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 }
 
 /// Every closed region of the document, layer by layer, and the letters of
@@ -148,10 +265,10 @@ pub(crate) fn regions_following(
     for (layer, curves) in by_layer {
         let rs = match cache.layers.remove(&layer) {
             Some((was, rs)) if was == curves => rs,
-            _ => {
+            old => {
                 #[cfg(test)]
                 cache.searched.push(layer);
-                locus_region::detect(&curves)
+                cache.search(layer, old, &curves)
             }
         };
         layers.insert(layer, (curves, rs));
@@ -171,13 +288,14 @@ pub(crate) fn regions_following(
         }
         curves.sort_by_key(|c| c.key);
         let pieces = match cache.cut.remove(layer) {
-            Some((was, p)) if was == curves => p,
+            Some((was, was_own, p)) if was == curves && was_own == *own => p,
             _ => cut_pieces(doc, *layer, &curves, rs),
         };
         out.extend(pieces.iter().cloned());
-        cut.insert(*layer, (curves, pieces));
+        cut.insert(*layer, (curves, own.clone(), pieces));
     }
     cache.cut = cut;
+    cache.kept.retain(|l, _| layers.contains_key(l));
     // Layers with no curves now are forgotten.
     cache.layers = layers;
     crate::text_regions::add(doc, &mut cache.texts, &mut out);
@@ -285,10 +403,18 @@ pub(crate) fn rebuild(doc: &Document, key: &locus_region::RegionKey) -> Option<R
         return of_text.into_iter().find(|r| r.key == *key);
     }
     let ids: std::collections::BTreeSet<u64> = key.bounds.iter().copied().collect();
-    let curves: Vec<Curve> = region_curves(doc)
-        .into_iter()
-        .filter(|c| ids.contains(&c.key))
-        .collect();
+    // Only the key's curves are built: every stored fill whose region was
+    // split comes here on every edit, and fitting each Bézier of a traced
+    // drawing to find a few of them took a second (#811).
+    rebuild_from(doc, key, region_curves_of(doc, &ids))
+}
+
+/// [`rebuild`]'s face of `curves`, the curves `key` names.
+fn rebuild_from(
+    doc: &Document,
+    key: &locus_region::RegionKey,
+    curves: Vec<Curve>,
+) -> Option<Region> {
     if curves.is_empty() {
         return None;
     }
@@ -468,5 +594,169 @@ mod tests {
         let moved = regions_with(ed.document(), &mut cache);
         assert_eq!(moved, regions(ed.document()));
         assert_ne!(moved, first);
+    }
+}
+
+/// [`rebuild`] builds the curves its key names and no others (#811).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod rebuild_tests {
+    use super::*;
+    use crate::command::Command;
+    use crate::entity::Geom;
+    use crate::operation::Operation;
+    use crate::solve::Sketcher;
+    use crate::{EntityId, LayerId, RegionLinks};
+    use locus_geom::Vec2;
+    use locus_region::RegionKey;
+
+    const L1: LayerId = Document::default_layer();
+
+    fn add(sk: &mut Sketcher, layer: LayerId, geom: Geom) -> EntityId {
+        sk.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            geom,
+            style: Default::default(),
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(sk: &mut Sketcher, layer: LayerId, x: f64, y: f64) -> EntityId {
+        add(
+            sk,
+            layer,
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        )
+    }
+
+    fn line(sk: &mut Sketcher, layer: LayerId, a: (f64, f64), b: (f64, f64)) {
+        let start = point(sk, layer, a.0, a.1);
+        let end = point(sk, layer, b.0, b.1);
+        add(sk, layer, Geom::Line { start, end });
+    }
+
+    /// A square `size` wide at `(x, y)`; `curved` makes its top a Bézier.
+    fn square(sk: &mut Sketcher, layer: LayerId, (x, y): (f64, f64), size: f64, curved: bool) {
+        let p = [(x, y), (x + size, y), (x + size, y + size), (x, y + size)]
+            .map(|(x, y)| point(sk, layer, x, y));
+        for i in 0..4 {
+            let (start, end) = (p[i], p[(i + 1) % 4]);
+            let geom = if curved && i == 2 {
+                let up = y + size * 1.3;
+                Geom::Bezier {
+                    start,
+                    start_ctrl: point(sk, layer, x + size * 0.7, up),
+                    end_ctrl: point(sk, layer, x + size * 0.3, up),
+                    end,
+                }
+            } else {
+                Geom::Line { start, end }
+            };
+            add(sk, layer, geom);
+        }
+    }
+
+    fn keys(sk: &Sketcher) -> Vec<RegionKey> {
+        sk.regions().iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// The face as it was found before #811: from every curve of the
+    /// drawing, the key's kept.
+    fn from_the_whole_drawing(doc: &Document, key: &RegionKey) -> Option<Region> {
+        let mut curves = region_curves(doc);
+        curves.retain(|c| key.bounds.contains(&c.key));
+        rebuild_from(doc, key, curves)
+    }
+
+    /// Every key gives the face it gave before; the number of them that are
+    /// no longer regions, but are still found.
+    fn same_as_before(sk: &Sketcher, keys_to_try: &[RegionKey]) -> usize {
+        let doc = sk.document();
+        let live = keys(sk);
+        keys_to_try
+            .iter()
+            .filter(|k| {
+                let now = rebuild(doc, k);
+                let was = from_the_whole_drawing(doc, k);
+                assert_eq!(format!("{now:?}"), format!("{was:?}"), "{k:?}");
+                now.is_some() && !live.contains(k)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_split_region_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 10.0, true);
+        square(&mut sk, L1, (30.0, 0.0), 10.0, true);
+        let before = keys(&sk);
+        line(&mut sk, L1, (-2.0, 5.0), (12.0, 5.0));
+        assert_eq!(same_as_before(&sk, &before), 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn a_holed_region_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 20.0, true);
+        square(&mut sk, L1, (5.0, 5.0), 4.0, true);
+        square(&mut sk, L1, (40.0, 0.0), 10.0, true);
+        let before = keys(&sk);
+        assert!(sk.regions().iter().any(|r| !r.holes.is_empty()));
+        line(&mut sk, L1, (-2.0, 15.0), (22.0, 15.0));
+        assert_eq!(same_as_before(&sk, &before), 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn a_cut_layers_piece_is_rebuilt_as_before() {
+        let mut sk = Sketcher::new(Document::new());
+        let two = sk
+            .apply(&Command::AddLayer {
+                name: "Two".to_owned(),
+                colour: [0, 0, 0],
+                operation: Operation::Draw,
+            })
+            .unwrap()
+            .layers[0];
+        square(&mut sk, L1, (0.0, 0.0), 10.0, true);
+        square(&mut sk, two, (5.0, 5.0), 10.0, false);
+        sk.apply(&Command::SetLayerRegions {
+            id: L1,
+            links: RegionLinks {
+                cut_by: vec![two],
+                knockout_by: Vec::new(),
+            },
+        })
+        .unwrap();
+        let pieces = keys(&sk);
+        line(&mut sk, L1, (-2.0, 2.0), (12.0, 2.0));
+        assert!(same_as_before(&sk, &pieces) >= 1);
+        same_as_before(&sk, &keys(&sk));
+    }
+
+    #[test]
+    fn only_the_keys_curves_are_fitted() {
+        let mut sk = Sketcher::new(Document::new());
+        square(&mut sk, L1, (0.0, 0.0), 10.0, false);
+        square(&mut sk, L1, (30.0, 0.0), 10.0, true);
+        for x in [60.0, 90.0, 120.0] {
+            square(&mut sk, L1, (x, 0.0), 10.0, true);
+        }
+        let all = keys(&sk);
+        let doc = sk.document();
+        let fitted = |key: &RegionKey| {
+            fits::COUNT.with(|n| n.set(0));
+            assert!(rebuild(doc, key).is_some());
+            fits::COUNT.with(std::cell::Cell::get)
+        };
+        let mut counts: Vec<usize> = all.iter().map(fitted).collect();
+        counts.sort_unstable();
+        // The square of lines fits nothing; each curved one its own top.
+        assert_eq!(counts, [0, 1, 1, 1, 1]);
     }
 }

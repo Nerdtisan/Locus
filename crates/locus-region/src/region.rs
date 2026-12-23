@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Faces smaller than this (mm²) are slivers of the arrangement, not regions.
-const MIN_AREA: f64 = 1e-9;
+pub(crate) const MIN_AREA: f64 = 1e-9;
 
 /// A sketch curve offered to region detection.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,7 +31,7 @@ pub struct Curve {
 }
 
 impl Curve {
-    fn to_edge(self) -> Option<Edge> {
+    pub(crate) fn to_edge(self) -> Option<Edge> {
         let seg = match self.shape {
             Shape::Line(l) => Seg::Line { a: l.a, b: l.b },
             Shape::Circle(c) => Seg::Arc {
@@ -181,7 +181,7 @@ pub fn detect(curves: &[Curve]) -> Vec<Region> {
     out
 }
 
-fn assign_indices(regions: &mut [Region]) {
+pub(crate) fn assign_indices(regions: &mut [Region]) {
     let mut groups: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
     for (i, r) in regions.iter().enumerate() {
         groups.entry(r.key.bounds.clone()).or_default().push(i);
@@ -228,7 +228,7 @@ fn centroid(l: &Loop) -> Vec2 {
 }
 
 /// Half-edge `h` of the arrangement: edge `h / 2`, reversed when `h` is odd.
-fn half_edge(arr: &Arrangement, h: usize) -> Edge {
+pub(crate) fn half_edge(arr: &Arrangement, h: usize) -> Edge {
     let e = arr.edges[h / 2].edge;
     if h.is_multiple_of(2) {
         e
@@ -250,7 +250,7 @@ fn tail(e: &GEdge, h: usize) -> usize {
 
 /// Removes dangling edges (an end of degree one) and bridges (both sides in
 /// the same face), repeatedly, so every edge left bounds two different faces.
-fn prune(arr: &mut Arrangement) {
+pub(crate) fn prune(arr: &mut Arrangement) {
     loop {
         let mut degree = vec![0usize; arr.verts.len()];
         for e in &arr.edges {
@@ -281,7 +281,7 @@ fn prune(arr: &mut Arrangement) {
 }
 
 /// Connected component of every vertex.
-fn components(arr: &Arrangement) -> Vec<usize> {
+pub(crate) fn components(arr: &Arrangement) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..arr.verts.len()).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -300,7 +300,7 @@ fn components(arr: &Arrangement) -> Vec<usize> {
 /// Traces every face cycle (half-edge ids) with the face on the left: at each
 /// vertex, leave by the first outgoing half-edge clockwise from the way back
 /// (the twin is taken only at a dead end).
-fn faces(arr: &Arrangement) -> Vec<Vec<usize>> {
+pub(crate) fn faces(arr: &Arrangement) -> Vec<Vec<usize>> {
     let n = arr.edges.len() * 2;
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); arr.verts.len()];
     for h in 0..n {
