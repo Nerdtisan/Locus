@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What a joined shape does with closed shapes that weren't picked (#870,
+//! SPEC §6.3).
+//!
+//! The **base** of a boolean is what its picks alone make, whatever else has
+//! been drawn. An unpicked shape lying wholly inside the base (touching its
+//! outline counts) is a **hole**: left out of the result, or covered by it
+//! when [`crate::boolean::BooleanResult::fill_over`] is on. Either way its
+//! own fill shows. An unpicked shape that **crosses** the base is covered
+//! inside it, unless it has a fill of its own, which then shows all over it.
+
+use crate::boolean::{Boolean, result_of};
+use crate::document::Document;
+use crate::entity::Geom;
+use crate::follow::Source;
+use crate::ids::{BooleanId, EntityId, LayerId};
+use crate::region_fill::{RegionFill, interior_point};
+use crate::regions::region_curves_of;
+use crate::shapes::{Outline, outlines};
+use locus_geom::{Aabb, Vec2};
+use locus_region::{Area, BoolOp, Curve, Region, RegionKey, SNAP, boolean, detect};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A curve that can bound a region: where it is, roughly, and where it ends.
+struct Entry {
+    id: u64,
+    bbox: Aabb,
+    ends: Vec<(i64, i64)>,
+}
+
+/// Each layer's curves, found without building any of them: fitting every
+/// Bezier of a traced drawing here would take a second (#811).
+fn index(doc: &Document) -> BTreeMap<LayerId, Vec<Entry>> {
+    let mut out: BTreeMap<LayerId, Vec<Entry>> = BTreeMap::new();
+    let node = |p: Vec2| {
+        let n = |v: f64| (v / (4.0 * SNAP)).round() as i64;
+        (n(p.x), n(p.y))
+    };
+    for (id, e) in doc.entities().iter() {
+        if e.construction || matches!(e.geom, Geom::Point { .. } | Geom::Text { .. }) {
+            continue;
+        }
+        let at: Vec<Vec2> = e
+            .geom
+            .point_refs()
+            .into_iter()
+            .filter_map(|p| doc.point_pos(p))
+            .collect();
+        let (points, ends): (Vec<Vec2>, Vec<Vec2>) = match (&e.geom, at.as_slice()) {
+            (Geom::Circle { radius, .. }, [c]) => {
+                let r = Vec2::new(*radius, *radius);
+                (vec![*c - r, *c + r], Vec::new())
+            }
+            (Geom::Arc { .. }, [c, a, b]) => {
+                let r = Vec2::new(c.distance(*a), c.distance(*a));
+                (vec![*c - r, *c + r], vec![*a, *b])
+            }
+            (_, [a, .., b]) => (at.clone(), vec![*a, *b]),
+            _ => continue,
+        };
+        let Some(bbox) = points
+            .iter()
+            .map(|&p| Aabb { min: p, max: p })
+            .reduce(Aabb::union)
+        else {
+            continue;
+        };
+        out.entry(e.layer).or_default().push(Entry {
+            id: id.get(),
+            bbox,
+            ends: ends.into_iter().map(node).collect(),
+        });
+    }
+    out
+}
+
+fn holds(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.min.x + SNAP
+        && a.min.y <= b.min.y + SNAP
+        && a.max.x + SNAP >= b.max.x
+        && a.max.y + SNAP >= b.max.y
+}
+
+fn apart(a: Aabb, b: Aabb) -> bool {
+    a.min.x > b.max.x + SNAP
+        || b.min.x > a.max.x + SNAP
+        || a.min.y > b.max.y + SNAP
+        || b.min.y > a.max.y + SNAP
+}
+
+/// The closed outlines of a layer that could meet `around`: those of the
+/// curves there and of everything joined to them or to `picked`. None where
+/// only `picked` is there.
+fn outlines_near(
+    doc: &Document,
+    layer: &[Entry],
+    around: Aabb,
+    picked: &BTreeSet<u64>,
+) -> Vec<Outline> {
+    let near = |e: &Entry| !picked.contains(&e.id) && !apart(e.bbox, around);
+    if !layer.iter().any(near) {
+        return Vec::new();
+    }
+    let mut at: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, e) in layer.iter().enumerate() {
+        for n in &e.ends {
+            at.entry(*n).or_default().push(i);
+        }
+    }
+    let mut taken = vec![false; layer.len()];
+    let mut todo: Vec<usize> = (0..layer.len())
+        .filter(|&i| near(&layer[i]) || picked.contains(&layer[i].id))
+        .collect();
+    for &i in &todo {
+        taken[i] = true;
+    }
+    while let Some(i) = todo.pop() {
+        for n in &layer[i].ends {
+            for &j in &at[n] {
+                if !taken[j] {
+                    taken[j] = true;
+                    todo.push(j);
+                }
+            }
+        }
+    }
+    let ids = layer
+        .iter()
+        .zip(taken)
+        .filter_map(|(e, t)| t.then_some(e.id))
+        .collect();
+    let mut curves: BTreeMap<u64, Vec<Curve>> = BTreeMap::new();
+    for c in region_curves_of(doc, &ids) {
+        curves.entry(c.key).or_default().push(c);
+    }
+    outlines(doc, &curves)
+}
+
+/// One unpicked shape that a boolean's base holds or crosses.
+pub(crate) struct Unpicked {
+    pub(crate) curves: BTreeSet<u64>,
+    /// Everything within its outline.
+    pub(crate) area: Area,
+    /// Wholly inside the base.
+    pub(crate) hole: bool,
+}
+
+/// What one boolean's base does with the unpicked shapes of its layer.
+pub(crate) struct Met {
+    pub(crate) layer: LayerId,
+    pub(crate) base: Area,
+    pub(crate) shapes: Vec<Unpicked>,
+}
+
+/// The curves `b` was made from; `None` when the file didn't keep them.
+fn picked_curves(b: &Boolean) -> Option<BTreeSet<u64>> {
+    if let Some(f) = &b.follow {
+        return Some(
+            f.sources()
+                .flat_map(|s| match s {
+                    Source::Shape { outline, .. } => outline.clone(),
+                    Source::Region(k) => k.bounds.clone(),
+                })
+                .collect(),
+        );
+    }
+    let p = b.picked.as_ref()?;
+    let areas = p.targets.iter().chain(&p.tools);
+    Some(
+        areas
+            .flat_map(|a| a.key.bounds.iter().copied())
+            .chain(p.removes.iter().copied())
+            .collect(),
+    )
+}
+
+fn filled_outlines(faces: &[Region]) -> Vec<locus_region::Loop> {
+    faces.iter().map(|f| f.outer.clone()).collect()
+}
+
+/// What the picks alone make. `found` gives the loops of a source that is
+/// named by its key (a letter, another boolean's result).
+fn base(
+    doc: &Document,
+    b: &Boolean,
+    found: &impl Fn(&RegionKey) -> Option<Vec<locus_region::Loop>>,
+) -> Option<Area> {
+    let own = |ids: &BTreeSet<u64>| region_curves_of(doc, ids);
+    let (targets, tools) = if let Some(f) = &b.follow {
+        let side = |sources: &[Source]| -> Option<Area> {
+            let mut area = Area::default();
+            for s in sources {
+                match s {
+                    Source::Region(k) => area.loops.extend(found(k)?),
+                    Source::Shape { outline, .. } => {
+                        let faces = detect(&own(&outline.iter().copied().collect()));
+                        area.loops.extend(filled_outlines(&faces));
+                    }
+                }
+            }
+            Some(area)
+        };
+        (side(&f.targets)?, side(&f.tools)?)
+    } else {
+        let p = b.picked.as_ref()?;
+        // Each pick among the curves of all picks on its layer.
+        let mut named: BTreeMap<LayerId, BTreeSet<u64>> = BTreeMap::new();
+        for a in p.targets.iter().chain(&p.tools) {
+            for &id in &a.key.bounds {
+                if let Some(e) = doc.entity(EntityId::new(id)) {
+                    named.entry(e.layer).or_default().insert(id);
+                }
+            }
+        }
+        let faces: Vec<Region> = named.values().flat_map(|ids| detect(&own(ids))).collect();
+        let side = |areas: &[crate::boolean::PickedArea]| -> Option<Area> {
+            let mut area = Area::default();
+            for a in areas {
+                match faces.iter().find(|r| r.key == a.key) {
+                    Some(r) => area.loops.extend(r.to_area().loops),
+                    None => area.loops.extend(found(&a.key)?),
+                }
+            }
+            Some(area)
+        };
+        (side(&p.targets)?, side(&p.tools)?)
+    };
+    Some(boolean(&targets, &tools, b.op))
+}
+
+fn bbox(a: &Area) -> Option<Aabb> {
+    a.loops
+        .iter()
+        .filter_map(locus_region::Loop::bbox)
+        .reduce(Aabb::union)
+}
+
+/// A difference too thin to be anything, around a shape of this size.
+fn nothing(a: &Area, around: &Area) -> bool {
+    let length: f64 = around.edges().map(|e| e.seg.length()).sum();
+    a.area() <= SNAP * length
+}
+
+/// For each boolean with a result whose picks are known: its base and the
+/// unpicked shapes on its layer that the base holds or crosses.
+pub(crate) fn met(
+    doc: &Document,
+    found: &impl Fn(&RegionKey) -> Option<Vec<locus_region::Loop>>,
+) -> BTreeMap<BooleanId, Met> {
+    let mut out = BTreeMap::new();
+    let mut layers = None;
+    for (id, b) in doc.booleans() {
+        if b.result.is_none() {
+            continue;
+        }
+        let Some(picked) = picked_curves(b) else {
+            continue;
+        };
+        let Some(layer) = b
+            .targets
+            .first()
+            .and_then(|k| crate::regions::key_layer(doc, k))
+        else {
+            continue;
+        };
+        if !doc.layer(layer).is_some_and(|l| l.visible) {
+            continue;
+        }
+        let Some(base) = base(doc, b, found) else {
+            continue;
+        };
+        let Some(around) = bbox(&base) else {
+            continue;
+        };
+        let entries = layers.get_or_insert_with(|| index(doc));
+        let Some(entries) = entries.get(&layer) else {
+            continue;
+        };
+        let all = outlines_near(doc, entries, around, &picked);
+        // A copy lying exactly on a picked shape is that shape drawn twice,
+        // not a shape of its own.
+        let picks: Vec<Area> = all
+            .iter()
+            .filter(|o| o.ids.is_subset(&picked))
+            .map(|o| Area {
+                loops: filled_outlines(&o.faces),
+            })
+            .collect();
+        let copy = |area: &Area| {
+            picks.iter().any(|p| {
+                (p.area() - area.area()).abs() <= SNAP * area.area().sqrt()
+                    && nothing(&boolean(area, p, BoolOp::Subtract), area)
+            })
+        };
+        let shapes = all
+            .iter()
+            .filter(|o| o.ids.is_disjoint(&picked))
+            .filter_map(|o| {
+                let area = Area {
+                    loops: filled_outlines(&o.faces),
+                };
+                if apart(bbox(&area)?, around) || copy(&area) {
+                    return None;
+                }
+                let hole = nothing(&boolean(&area, &base, BoolOp::Subtract), &area);
+                if !hole && nothing(&boolean(&area, &base, BoolOp::Intersect), &area) {
+                    return None;
+                }
+                Some(Unpicked {
+                    curves: o.ids.clone(),
+                    area,
+                    hole,
+                })
+            })
+            .collect();
+        out.insert(
+            *id,
+            Met {
+                layer,
+                base,
+                shapes,
+            },
+        );
+    }
+    out
+}
+
+/// `area`, the boolean of the current sources, as the holes and the setting
+/// make it.
+pub(crate) fn applied(area: Area, met: &Met, over: bool) -> Area {
+    // All the holes at once, their loops all one way round: one at a time is
+    // seconds on a plate with hundreds of them.
+    let holes = Area {
+        loops: met
+            .shapes
+            .iter()
+            .filter(|s| s.hole)
+            .flat_map(|s| &s.area.loops)
+            .map(|l| {
+                if l.area() >= 0.0 {
+                    l.clone()
+                } else {
+                    l.reversed()
+                }
+            })
+            .collect(),
+    };
+    if holes.loops.is_empty() {
+        return area;
+    }
+    let op = if over {
+        BoolOp::Union
+    } else {
+        BoolOp::Subtract
+    };
+    boolean(&area, &holes, op)
+}
+
+/// What the unpicked shapes mean for the areas of `regions`.
+#[derive(Debug, Default)]
+pub(crate) struct Shown {
+    /// Faces that stay their own although they lie among a boolean's sources.
+    pub(crate) faces: BTreeSet<RegionKey>,
+    /// Faces that show the fill their shape has outside the result.
+    pub(crate) fills: BTreeMap<RegionKey, RegionFill>,
+    /// Faces of holes that a result covers, and that boolean: they go with
+    /// its sources.
+    pub(crate) covered: BTreeMap<RegionKey, u64>,
+    /// Every face of a hole, and that boolean: the lines around it are cut
+    /// as though it were one of the sources.
+    pub(crate) holes: BTreeMap<RegionKey, u64>,
+    /// The unpicked shapes a result holds or crosses.
+    pub(crate) met: Vec<Across>,
+}
+
+/// An unpicked shape and the base of the boolean whose result it is under or
+/// over: engraving marks the shape only outside it, so nothing twice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Across {
+    pub boolean: BooleanId,
+    pub layer: LayerId,
+    pub entities: BTreeSet<EntityId>,
+    /// Everything within the shape's outline.
+    pub area: Area,
+    /// The box round [`Self::area`].
+    pub bbox: Aabb,
+    pub base: Area,
+    /// A hole that stays itself, left out or showing its own fill: it draws
+    /// its own lines, so nothing else draws along them.
+    pub drawn: bool,
+}
+
+impl Across {
+    /// Whether the shape still draws its own line at `p`: a curve of its
+    /// outline runs there, and nothing has cut that part away or hidden it.
+    pub(crate) fn draws(
+        &self,
+        doc: &Document,
+        replaced: &crate::boolean::Replaced,
+        p: Vec2,
+    ) -> bool {
+        self.drawn
+            && !apart(self.bbox, Aabb { min: p, max: p })
+            && self.area.edges().any(|edge| {
+                let e = EntityId::new(edge.source);
+                edge.seg.distance(p) <= SNAP
+                    && !replaced.curves.contains(&e)
+                    && replaced.kept.get(&e).is_none_or(|left| {
+                        left.iter().any(|s| s.closest_point(p).distance(p) <= SNAP)
+                    })
+                    && doc.entity(e).is_some_and(|x| !x.style.stroke_off)
+            })
+    }
+}
+
+/// Which faces show themselves over the booleans' results. `fill_of` is the
+/// fill stored for a face.
+pub(crate) fn shown(
+    doc: &Document,
+    regions: &[Region],
+    fill_of: impl Fn(usize) -> Option<RegionFill>,
+) -> Shown {
+    let mut out = Shown::default();
+    if doc.booleans().values().all(|b| b.result.is_none()) {
+        return out;
+    }
+    let found = |k: &RegionKey| {
+        let i = regions.binary_search_by(|r| r.key.cmp(k)).ok()?;
+        Some(regions[i].to_area().loops)
+    };
+    let all = met(doc, &found);
+    if all.values().all(|m| m.shapes.is_empty()) {
+        return out;
+    }
+    let boxes: Vec<Aabb> = all
+        .values()
+        .flat_map(|m| &m.shapes)
+        .filter_map(|s| bbox(&s.area))
+        .collect();
+    let faces: Vec<(usize, LayerId, Vec2)> = regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.outer
+                .bbox()
+                .is_some_and(|b| boxes.iter().any(|a| !apart(*a, b)))
+        })
+        .filter(|(_, r)| result_of(doc, &r.key).is_none() && !crate::text_regions::is_text(doc, r))
+        .filter_map(|(i, r)| Some((i, crate::regions::layer_of(doc, r)?, interior_point(r)?)))
+        .collect();
+    let live: BTreeSet<BooleanId> = regions
+        .iter()
+        .filter_map(|r| result_of(doc, &r.key))
+        .collect();
+    for (id, m) in all.iter().filter(|(id, _)| live.contains(id)) {
+        let first = out.met.len();
+        out.met.extend(m.shapes.iter().map(|s| Across {
+            boolean: *id,
+            layer: m.layer,
+            entities: s.curves.iter().map(|&c| EntityId::new(c)).collect(),
+            area: s.area.clone(),
+            bbox: bbox(&s.area).unwrap_or(Aabb {
+                min: Vec2::ZERO,
+                max: Vec2::ZERO,
+            }),
+            drawn: false,
+            base: m.base.clone(),
+        }));
+        let Some(over) = doc
+            .boolean(*id)
+            .and_then(|b| b.result.as_ref())
+            .map(|r| r.fill_over)
+        else {
+            continue;
+        };
+        let sized: Vec<(Option<Aabb>, f64)> = m
+            .shapes
+            .iter()
+            .map(|s| (bbox(&s.area), s.area.area()))
+            .collect();
+        // Faces by where they are, so each shape looks only at its own.
+        let mut across: Vec<(usize, LayerId, Vec2)> = faces.clone();
+        across.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
+        for (n, s) in m.shapes.iter().enumerate() {
+            let inside = |a: &Area, p| a.loops.iter().any(|l| l.winding(p) != 0);
+            let around = bbox(&s.area);
+            // Its own faces: not those of a shape wholly within it.
+            let within: Vec<&Unpicked> = m
+                .shapes
+                .iter()
+                .enumerate()
+                .filter(|(o, other)| {
+                    *o != n
+                        && sized[*o].0.zip(around).is_some_and(|(b, a)| holds(a, b))
+                        && sized[*o].1 < sized[n].1
+                        && nothing(
+                            &boolean(&other.area, &s.area, BoolOp::Subtract),
+                            &other.area,
+                        )
+                })
+                .map(|(_, other)| other)
+                .collect();
+            let from = around.map_or(across.len(), |a| {
+                across.partition_point(|(_, _, p)| p.x < a.min.x - SNAP)
+            });
+            let own: Vec<(usize, Vec2)> = across[from..]
+                .iter()
+                .take_while(|(_, _, p)| around.is_some_and(|a| p.x <= a.max.x + SNAP))
+                .filter(|(_, l, p)| {
+                    *l == m.layer
+                        && around.is_some_and(|a| a.contains(*p, SNAP))
+                        && inside(&s.area, *p)
+                        && !within.iter().any(|w| inside(&w.area, *p))
+                })
+                .map(|(i, _, p)| (*i, *p))
+                .collect();
+            if s.hole {
+                out.met[first + n].drawn = !over
+                    || own
+                        .iter()
+                        .any(|(i, _)| fill_of(*i).is_some_and(|f| f.painted().is_some()));
+                for (i, _) in own {
+                    let key = regions[i].key.clone();
+                    out.holes.insert(key.clone(), id.get());
+                    if !over || fill_of(i).is_some_and(|f| f.painted().is_some()) {
+                        out.faces.insert(key);
+                    } else {
+                        out.covered.insert(key, id.get());
+                    }
+                }
+                continue;
+            }
+            // Crossing: a fill of its own is one it has outside the result.
+            let Some(fill) = own
+                .iter()
+                .filter(|(_, p)| !inside(&m.base, *p))
+                .find_map(|(i, _)| fill_of(*i).filter(|f| f.painted().is_some()))
+            else {
+                continue;
+            };
+            for (i, p) in own {
+                // A fill set on the face itself stays.
+                if inside(&m.base, p) && !doc.region_fills.contains_key(&regions[i].key) {
+                    out.faces.insert(regions[i].key.clone());
+                    out.fills.insert(regions[i].key.clone(), fill.clone());
+                }
+            }
+        }
+    }
+    out
+}

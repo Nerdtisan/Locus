@@ -303,6 +303,12 @@ pub struct ExportLayer {
     /// Engrave layers: the areas other layers knock out of its fill (#459),
     /// each an outline and its holes, until the operation uses them.
     pub knockouts: Vec<Vec<locus_region::Loop>>,
+    /// Outlines a joined shape holds or crosses (#870), and what it covers
+    /// of them: engraving leaves that to the result.
+    pub under_results: Vec<(BTreeSet<EntityId>, locus_region::Area)>,
+    /// Those joined shapes' own loops, engraved in place of their outlines:
+    /// an outline that runs along a shape's is exported once for both.
+    pub result_loops: Vec<locus_region::Loop>,
     /// The layer's blend mode and opacity (#459), on Draw layers; machine
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
@@ -353,6 +359,8 @@ impl ExportLayer {
             edges: Vec::new(),
             gradient_areas: Vec::new(),
             knockouts: Vec::new(),
+            under_results: Vec::new(),
+            result_loops: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
             unstroked: Vec::new(),
@@ -1328,6 +1336,13 @@ fn collect_by(
             l.closing.push(Shape::from(*stretch));
         }
     }
+    for m in &replaced.met {
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == m.layer) {
+            l.under_results.push((m.entities.clone(), m.base.clone()));
+            let tag = BTreeSet::from([EntityId::new(m.boolean.get())]);
+            l.under_results.push((tag, m.base.clone()));
+        }
+    }
     let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
     if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {
@@ -1571,6 +1586,10 @@ fn add_results(
             continue;
         };
         let tag = EntityId::new(id.get());
+        if replaced.met.iter().any(|m| m.boolean == id) {
+            l.result_loops
+                .extend(std::iter::once(&r.outer).chain(&r.holes).cloned());
+        }
         // Its outline can be hidden like an object's (#698).
         let off = style.stroke_off;
         if !style.is_default() {
@@ -1972,7 +1991,14 @@ pub fn result_paths(
                 .entity(s.entity)
                 .is_some_and(|e| !e.construction && !e.style.stroke_off)
     };
-    let Some(first) = whole.segs.iter().position(drawn) else {
+    // A shape that wasn't picked draws itself (#870).
+    let drawn: Vec<bool> = whole
+        .segs
+        .iter()
+        .zip(&l.edges)
+        .map(|(s, e)| drawn(s) || !keep && replaced.along_unpicked(doc, id, &e.seg))
+        .collect();
+    let Some(first) = drawn.iter().position(|d| *d) else {
         return vec![whole];
     };
     // Walk once round from just after a drawn edge, so no run wraps past
@@ -1982,7 +2008,7 @@ pub fn result_paths(
     let mut run = Vec::new();
     for i in 1..=n {
         let s = whole.segs[(first + i) % n];
-        if !drawn(&s) {
+        if !drawn[(first + i) % n] {
             run.push(s);
         } else if !run.is_empty() {
             out.push(ExportPath {

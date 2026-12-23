@@ -286,6 +286,24 @@ type Split = (
 /// One entry per region, in the order of `regions`.
 #[must_use]
 pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<RegionFill>> {
+    let mut fills = resolve_stored(doc, regions);
+    // A shape across a joined shape shows its own fill all over (#870).
+    if fills.iter().any(Option::is_some) {
+        let shown = crate::holes::shown(doc, regions, |i| fills.get(i).cloned().flatten());
+        for (r, f) in regions.iter().zip(&mut fills) {
+            if let Some(own) = shown.fills.get(&r.key) {
+                *f = Some(own.clone());
+            }
+        }
+    }
+    fills
+}
+
+/// [`resolve`] without what a joined shape changes.
+pub(crate) fn resolve_stored(
+    doc: &Document,
+    regions: &[locus_region::Region],
+) -> Vec<Option<RegionFill>> {
     if doc.region_fills.is_empty() {
         return vec![None; regions.len()];
     }

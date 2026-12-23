@@ -94,6 +94,7 @@ fn drawing(op: BoolOp, frame: &[Boxed], before: bool) -> (Sketcher, BooleanId) {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,
@@ -480,6 +481,7 @@ fn a_shape_from_before_that_was_not_picked_is_cut() {
                     result: Some(BooleanResult {
                         style: Default::default(),
                         keep_sources: false,
+                        fill_over: false,
                     }),
                     follow: None,
                     picked: None,
@@ -528,6 +530,7 @@ fn a_hole_from_before_is_cut_once() {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
@@ -637,6 +640,7 @@ fn a_neighbour_on_another_layer_than_the_result_keeps_its_side() {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
@@ -735,6 +739,7 @@ fn single_areas(arched: bool) -> (Sketcher, BooleanId) {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,
@@ -852,6 +857,7 @@ proptest::proptest! {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
@@ -1104,7 +1110,7 @@ proptest::proptest! {
             op,
             targets,
             tools,
-            result: Some(BooleanResult { style: Default::default(), keep_sources: false }),
+            result: Some(BooleanResult { style: Default::default(), keep_sources: false, fill_over: false }),
             follow: None,
             picked: None,
         };
@@ -1208,6 +1214,7 @@ fn a_shape_nobody_picked_survives_holes_and_later_edits() {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
@@ -1248,6 +1255,7 @@ fn a_line_between_two_single_areas_joined_goes() {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,
@@ -1277,6 +1285,7 @@ fn joined() -> (Sketcher, BooleanId, Vec<EntityId>) {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,

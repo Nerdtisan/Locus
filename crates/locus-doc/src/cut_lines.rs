@@ -35,6 +35,16 @@ pub enum Stretch {
     Cubic(Cubic),
 }
 
+impl Stretch {
+    pub(crate) fn closest_point(&self, p: Vec2) -> Vec2 {
+        match self {
+            Stretch::Line(l) => l.closest_point(p),
+            Stretch::Arc(a) => a.closest_point(p),
+            Stretch::Cubic(c) => c.closest_point(p),
+        }
+    }
+}
+
 /// What a side shared with another shape keeps of its own line (owner
 /// 2026-12-23: it takes the joined shape's style, #866): nothing where the result's outline draws it on the curve's
 /// own layer (`drawn_here`), else what the outline covers (**Show outline**

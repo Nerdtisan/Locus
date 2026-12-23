@@ -1104,6 +1104,7 @@ mod tests {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,

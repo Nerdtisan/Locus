@@ -124,6 +124,7 @@ fn crescent(keep_sources: bool) -> (Editor, Vec<EntityId>, locus_doc::BooleanId)
                 result: Some(BooleanResult {
                     style: Default::default(),
                     keep_sources,
+                    fill_over: false,
                 }),
                 follow: None,
                 picked: None,
@@ -316,6 +317,7 @@ fn a_shared_side_is_cut_once() {
                 result: Some(BooleanResult {
                     style: Default::default(),
                     keep_sources: false,
+                    fill_over: false,
                 }),
                 follow: None,
                 picked: None,
@@ -437,6 +439,7 @@ fn pulled_apart(op: BoolOp) -> (locus_doc::Sketcher, Vec<EntityId>) {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,

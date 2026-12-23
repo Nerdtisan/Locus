@@ -139,6 +139,8 @@ pub struct Derived {
     pub(crate) knocked: Vec<Option<locus_region::Area>>,
     /// What cut-out letters leave of each region (#564).
     pub(crate) cut: Vec<Option<locus_region::Area>>,
+    /// [`crate::regions::paint_order`] of the regions.
+    pub(crate) order: Vec<usize>,
     pub(crate) results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
 }
 
@@ -153,6 +155,12 @@ impl Derived {
     #[must_use]
     pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
         self.fills.as_slice()
+    }
+
+    /// The order to paint the regions in.
+    #[must_use]
+    pub fn paint_order(&self) -> &[usize] {
+        &self.order
     }
 
     /// What is left to paint of each region after knockouts.
@@ -765,6 +773,7 @@ impl Sketcher {
         let fills = crate::region_fill::resolve(doc, &regions);
         let cut = crate::text_regions::cut_out(doc, &regions);
         let knocked = crate::layer_links::knocked_out(doc, &regions, &fills, &cut);
+        let order = crate::regions::paint_order(doc, &regions);
         let results = doc
             .booleans()
             .iter()
@@ -782,6 +791,7 @@ impl Sketcher {
             fills,
             knocked,
             cut,
+            order,
             results,
         }
     }
@@ -941,6 +951,13 @@ impl Sketcher {
     #[must_use]
     pub fn cut_out(&self) -> &[Option<locus_region::Area>] {
         &self.fresh().cut
+    }
+
+    /// The order to paint the regions in
+    /// ([`crate::regions::paint_order`]), worked out with them.
+    #[must_use]
+    pub fn paint_order(&self) -> &[usize] {
+        &self.fresh().order
     }
 
     /// What is left to paint of each region after knockouts (#459), by
@@ -1854,6 +1871,7 @@ mod following_708 {
                         result: Some(BooleanResult {
                             style: Style::default(),
                             keep_sources: false,
+                            fill_over: false,
                         }),
                         follow: None,
                         picked: None,

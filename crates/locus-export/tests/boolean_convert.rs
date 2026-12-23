@@ -60,6 +60,7 @@ fn subtract(
                 result: Some(BooleanResult {
                     style: Default::default(),
                     keep_sources,
+                    fill_over: false,
                 }),
                 follow: None,
                 picked: None,

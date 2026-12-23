@@ -148,8 +148,18 @@ fn empty_reason(op: BoolOp) -> &'static str {
 
 /// The Follow shapes switch (#708).
 const FOLLOW_TIP: &str = "On: the result follows the shapes you picked, even when you pull \
-    them apart. A shape drawn inside one later isn't a hole in it.\n\
+    them apart.\n\
     Off: it uses the areas it was made from, and stops while they don't exist.";
+
+/// The Fill over holes switch (#870).
+const FILL_OVER_TIP: &str = "On: the result covers closed shapes inside it that you didn't pick, \
+    in fill and engraving.\n\
+    Off: they are left out.\n\
+    A shape with a fill of its own shows it either way. Holes on other layers aren't affected.";
+
+/// Why it has nothing to switch on a boolean from an older file.
+const FILL_OVER_UNKNOWN: &str = "What was picked for this boolean isn't stored: \
+    Edit it and press Apply first.";
 
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
@@ -774,6 +784,15 @@ impl AppState {
         }
     }
 
+    /// The paint order, as for [`Self::regions`].
+    fn region_paint_order(&self) -> &[usize] {
+        if self.doc.paint_accepts_stale_regions.get() {
+            self.doc.sketcher.regions_maybe_stale().paint_order()
+        } else {
+            self.doc.sketcher.paint_order()
+        }
+    }
+
     /// The regions' fills, as for [`Self::regions`].
     fn region_fills_of_regions(&self) -> &[Option<locus_doc::region_fill::RegionFill>] {
         if self.doc.paint_accepts_stale_regions.get() {
@@ -992,6 +1011,25 @@ impl AppState {
     /// Follow shapes on or off for boolean `id` (#708), one undo step.
     pub(crate) fn follow_shapes(&mut self, id: BooleanId, on: bool) {
         self.apply_reporting(&Command::SetBooleanFollow { id, on });
+        self.rebuild();
+    }
+
+    /// Fill over holes on or off for boolean `id` (#870), one undo step.
+    pub(crate) fn fill_over_holes(&mut self, id: BooleanId, on: bool) {
+        let Some(mut result) = self
+            .doc
+            .sketcher
+            .document()
+            .boolean(id)
+            .and_then(|b| b.result.clone())
+        else {
+            return;
+        };
+        result.fill_over = on;
+        self.apply_reporting(&Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        });
         self.rebuild();
     }
 
@@ -1281,6 +1319,7 @@ impl AppState {
             locus_doc::boolean::BooleanResult {
                 style,
                 keep_sources: false,
+                fill_over: false,
             },
             fill,
         )
@@ -1546,9 +1585,9 @@ impl AppState {
         if self.view.display.fills && (!hidden.is_empty() || !self.draw_blend(painter, rect)) {
             // In layer order (#462): earlier layers' fills underneath.
             let doc = self.doc.sketcher.document();
-            let filled = locus_doc::regions::paint_order(doc, self.regions());
+            let filled = self.region_paint_order();
             let knocked = self.knocked_out_regions();
-            for i in filled {
+            for &i in filled {
                 let r = &self.regions()[i];
                 // A boolean's sources aren't painted (#602): its result is.
                 if self.doc.scene.replaced.regions.contains(&r.key) {
@@ -1841,7 +1880,16 @@ impl AppState {
         ui.separator();
         ui.strong("Booleans");
         // Each row: its result, and Keep sources, when it is a shape (#602).
-        type Row = (BooleanId, String, Option<String>, bool, Option<bool>, bool);
+        // With it, whether Fill over holes is on; none where it can't tell.
+        type Shaped = (bool, bool, bool);
+        type Row = (
+            BooleanId,
+            String,
+            Option<String>,
+            bool,
+            Option<Shaped>,
+            bool,
+        );
         let idle = self.idle_booleans();
         let unfollowable = self.unfollowable();
         let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
@@ -1869,7 +1917,11 @@ impl AppState {
                     }
                     _ => (None, false),
                 };
-                let shape = b.result.as_ref().map(|r| r.keep_sources);
+                let knows = b.follow.is_some() || b.picked.is_some();
+                let shape = b
+                    .result
+                    .as_ref()
+                    .map(|r| (r.keep_sources, r.fill_over, knows));
                 (*id, label, err, swap, shape, b.follow.is_some())
             })
             .collect();
@@ -1882,6 +1934,7 @@ impl AppState {
         let mut keep = None;
         let mut convert = None;
         let mut follow = None;
+        let mut over = None;
         for (id, label, err, swap, shape, follows) in rows {
             ui.horizontal(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
@@ -1924,13 +1977,24 @@ impl AppState {
                             made = Some(id);
                         }
                     }
-                    Some(kept) => {
+                    Some((kept, filled, knows)) => {
                         let mut k = kept;
                         if crate::theme::checkbox(ui, &mut k, "Keep sources")
                             .on_hover_text("Fill and export the sources too, not only the result")
                             .changed()
                         {
                             keep = Some((id, k));
+                        }
+                        let mut o = filled;
+                        let holes = ui
+                            .add_enabled_ui(knows, |ui| {
+                                crate::theme::checkbox(ui, &mut o, "Fill over holes")
+                            })
+                            .inner
+                            .on_hover_text(FILL_OVER_TIP)
+                            .on_disabled_hover_text(FILL_OVER_UNKNOWN);
+                        if holes.changed() {
+                            over = Some((id, o));
                         }
                         if ui
                             .small_button("Convert to shapes")
@@ -1972,6 +2036,9 @@ impl AppState {
         }
         if let Some((id, k)) = keep {
             self.keep_sources(id, k);
+        }
+        if let Some((id, o)) = over {
+            self.fill_over_holes(id, o);
         }
         if let Some(id) = convert {
             self.convert_to_shapes(id);
@@ -3416,6 +3483,38 @@ mod tests {
             c.finish_combine();
             assert!(follows(&c));
         }
+    }
+
+    /// #870: a new joined shape starts with Fill over holes unticked; the
+    /// switch is one undo step and Edit keeps it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fill_over_holes_starts_off_and_is_one_step() {
+        let mut c = two_rectangles();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+        c.selection.regions.selected.insert(a);
+        c.start_combine(BoolOp::Union);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let over = |c: &AppState| {
+            let b = c.document().boolean(id).unwrap();
+            b.result.as_ref().unwrap().fill_over
+        };
+        assert!(!over(&c));
+        assert!(panel_text(&mut c).contains("Fill over holes"));
+        c.fill_over_holes(id, true);
+        assert!(over(&c));
+        c.edit_recipe(id);
+        c.finish_combine();
+        assert!(over(&c), "Edit keeps it");
+        c.keep_sources(id, true);
+        assert!(over(&c), "so does Keep sources");
+        c.undo();
+        c.undo();
+        c.undo();
+        assert!(!over(&c));
     }
 
     /// #706 Single areas: picks are exactly what is clicked, as before, and

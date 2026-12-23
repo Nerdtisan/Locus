@@ -372,7 +372,8 @@ pub fn key_layer(doc: &Document, key: &locus_region::RegionKey) -> Option<crate:
 }
 
 /// The order fills are painted in: by layer, bottom first, and within a
-/// layer letters (#538) over the shapes' regions, which they may lie on.
+/// layer the faces that show over a joined shape (#870) after it, and
+/// letters (#538) over the shapes' regions, which they may lie on.
 #[must_use]
 pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
     let rank: std::collections::HashMap<crate::LayerId, usize> = doc
@@ -381,12 +382,19 @@ pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
         .enumerate()
         .map(|(i, l)| (l, i))
         .collect();
+    let shown = if doc.booleans().values().any(|b| b.result.is_some()) {
+        let fills = crate::region_fill::resolve_stored(doc, regions);
+        crate::holes::shown(doc, regions, |i| fills.get(i).cloned().flatten()).faces
+    } else {
+        Default::default()
+    };
     let mut order: Vec<usize> = (0..regions.len()).collect();
     order.sort_by_key(|i| {
         let r = &regions[*i];
         (
             layer_of(doc, r).and_then(|l| rank.get(&l).copied()),
             crate::text_regions::is_text(doc, r),
+            shown.contains(&r.key),
         )
     });
     order

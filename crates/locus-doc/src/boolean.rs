@@ -99,6 +99,25 @@ pub struct BooleanResult {
     /// Leave the sources painted and exported too (off by default).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_sources: bool,
+    /// **Fill over holes** (#870, v55): the result runs across closed shapes
+    /// inside it that were not picked. Off, they are left out of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_over: bool,
+}
+
+/// **Fill over holes** as a new joined shape starts (#870, owner's decision).
+pub const FILL_OVER: bool = false;
+
+/// Files before v55 (#870): a following boolean covered what was drawn inside
+/// it, so it loads ticked; any other loads unticked.
+pub(crate) fn migrate_fill_over(doc: &mut Document) {
+    for b in doc.booleans.values_mut() {
+        if b.follow.is_some()
+            && let Some(r) = &mut b.result
+        {
+            r.fill_over = true;
+        }
+    }
 }
 
 impl BooleanResult {
@@ -317,6 +336,11 @@ pub(crate) fn add_results(
     // Letters cut out of the sources (#564), as `Sketcher` evaluates them.
     let cut = crate::text_regions::cut_out(doc, regions);
     let base = regions.len();
+    // Unpicked shapes inside the picks (#870).
+    let met = crate::holes::met(doc, &|k| {
+        let i = regions.binary_search_by(|r| r.key.cmp(k)).ok()?;
+        Some(regions[i].to_area().loops)
+    });
     let mut added: Vec<Region> = Vec::new();
     loop {
         let ready: Vec<BooleanId> = pending
@@ -347,7 +371,10 @@ pub(crate) fn add_results(
                     .find(|r| r.key == *k)
                     .map(|r| r.to_area().loops)
             });
-            if let Ok(area) = found {
+            if let Ok(mut area) = found {
+                if let (Some(m), Some(r)) = (met.get(&id), &b.result) {
+                    area = crate::holes::applied(area, m, r.fill_over);
+                }
                 added.extend(result_regions(id, &area));
             }
         }
@@ -435,9 +462,23 @@ pub struct Replaced {
     pub sources: BTreeSet<EntityId>,
     /// How many curves were projected to work this out.
     pub projected: usize,
+    /// The unpicked shapes a result holds or crosses (#870).
+    pub met: Vec<crate::holes::Across>,
 }
 
 impl Replaced {
+    /// Whether `seg`, part of boolean `id`'s outline, runs along a shape
+    /// that wasn't picked and is still drawn whole (#870), so the result
+    /// doesn't draw it a second time.
+    #[must_use]
+    pub fn along_unpicked(&self, doc: &Document, id: BooleanId, seg: &locus_region::Seg) -> bool {
+        let at = [0.25, 0.5, 0.75].map(|t| seg.at(t));
+        self.met
+            .iter()
+            .filter(|m| m.boolean == id)
+            .any(|m| at.iter().all(|&p| m.draws(doc, self, p)))
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty() && self.curves.is_empty() && self.kept.is_empty()
@@ -478,18 +519,57 @@ fn replaced_where(
             sources.entry(k.clone()).or_insert(id.get());
         }
     }
-    if sources.is_empty() {
-        return Replaced::default();
+    // Shapes that weren't picked stay themselves, or are covered (#870).
+    let shown = crate::holes::shown(doc, regions, {
+        let fills = crate::region_fill::resolve_stored(doc, regions);
+        move |i| fills.get(i).cloned().flatten()
+    });
+    let replaces = |id: &u64| {
+        let id = BooleanId::new(*id);
+        let result = doc.boolean(id).and_then(|b| b.result.as_ref());
+        want(id) && result.is_some_and(|r| !r.keep_sources)
+    };
+    for (k, id) in &shown.covered {
+        if replaces(id) {
+            sources.entry(k.clone()).or_insert(*id);
+        }
     }
-    let cut = crate::cut_lines::cut(doc, regions, &sources);
-    Replaced {
+    sources.retain(|k, _| !shown.faces.contains(k));
+    if sources.is_empty() {
+        return Replaced {
+            met: shown.met,
+            ..Replaced::default()
+        };
+    }
+    // The lines are cut as though every hole were covered; a hole that stays
+    // itself then keeps all of its own.
+    let mut cutting = sources.clone();
+    for (k, id) in &shown.holes {
+        if replaces(id) {
+            cutting.entry(k.clone()).or_insert(*id);
+        }
+    }
+    let cut = crate::cut_lines::cut(doc, regions, &cutting);
+    let mut replaced = Replaced {
         regions: sources.into_keys().collect(),
         curves: cut.whole,
         kept: cut.kept,
         closing: cut.closing,
         sources: cut.sources,
         projected: cut.projected,
+        met: shown.met,
+    };
+    for e in replaced
+        .met
+        .iter()
+        .filter(|m| m.drawn)
+        .flat_map(|m| &m.entities)
+    {
+        replaced.curves.remove(e);
+        replaced.kept.remove(e);
+        replaced.sources.remove(e);
     }
+    replaced
 }
 
 /// Booleans whose sources an edit lost (#645), each with its sources moved
