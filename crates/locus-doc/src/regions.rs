@@ -12,7 +12,7 @@
 use crate::document::Document;
 use crate::entity::Geom;
 use locus_geom::{Cubic, EXPORT_TOL, Piece};
-use locus_region::{Curve, Region, Shape};
+use locus_region::{Curve, Kept, Region, Shape};
 
 /// What a [`crate::Sketcher`] keeps between edits so regions are rebuilt
 /// only where something changed:
@@ -26,14 +26,120 @@ pub struct RegionCache {
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     layers: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
     texts: crate::text_regions::TextCache,
-    /// Layers cut by others (#459): the curves together, and the pieces.
-    cut: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
+    /// Layers cut by others (#459): the curves together, the layer's own,
+    /// and the pieces.
+    cut: std::collections::HashMap<crate::LayerId, CutLayer>,
+    /// What a layer's regions need to be searched again only around an
+    /// edit (#811, ADR 0025).
+    kept: std::collections::HashMap<crate::LayerId, Kept>,
+    /// Keep that, and search so. Off, every changed layer is searched in
+    /// full by `detect`: exports and everything else that asks
+    /// [`regions`] afresh.
+    keep: bool,
+    /// Layers to search in full next time, after they were found wrong.
+    distrusted: std::collections::HashSet<crate::LayerId>,
+    /// How often kept regions differed from a full search.
+    pub(crate) mismatches: u64,
     /// The layers searched for regions so far, for tests.
     #[cfg(test)]
     pub(crate) searched: Vec<crate::LayerId>,
+    /// How many of those were searched only around an addition.
+    #[cfg(test)]
+    pub(crate) added: u64,
 }
 
+/// The curves of a cut layer and its cutters together, the layer's own, and
+/// the pieces. Both lists matter: moving a curve from the layer to a cutter
+/// leaves them together as they were.
+type CutLayer = (Vec<Curve>, Vec<Curve>, Vec<Region>);
+
+/// Debug builds compare layers of up to this many curves with a full search.
+const CHECKED_IN_DEBUG: usize = 20_000;
+
 impl RegionCache {
+    /// A cache that is used edit after edit, and so keeps what it needs to
+    /// search only around one.
+    pub(crate) fn keeping() -> Self {
+        Self {
+            keep: true,
+            ..Self::default()
+        }
+    }
+
+    /// The regions of `layer`'s `curves`, searched only around what was
+    /// added since `old` when that is enough (#811).
+    fn search(
+        &mut self,
+        layer: crate::LayerId,
+        old: Option<(Vec<Curve>, Vec<Region>)>,
+        curves: &[Curve],
+    ) -> Vec<Region> {
+        let kept = self.kept.remove(&layer);
+        if !self.keep || self.distrusted.remove(&layer) {
+            return locus_region::detect(curves);
+        }
+        let around = match (kept, old) {
+            (Some(k), Some((was, rs))) => k.add(&was, rs, curves),
+            _ => None,
+        };
+        #[cfg(test)]
+        {
+            self.added += u64::from(around.is_some());
+        }
+        let (regions, kept) = around.unwrap_or_else(|| Kept::search(curves));
+        // Debug builds hold every search to the full one, up to a size that
+        // stays quick there. A difference is counted, never a panic, and the
+        // full search is used (ADR 0025).
+        if cfg!(debug_assertions) && curves.len() <= CHECKED_IN_DEBUG {
+            let full = locus_region::detect(curves);
+            if full != regions {
+                self.mismatches += 1;
+                return full;
+            }
+        }
+        self.kept.insert(layer, kept);
+        regions
+    }
+
+    /// `full` is a full search of the document the kept regions are of, and
+    /// `ours` what was kept. Where they differ, count it and search the
+    /// layers concerned in full next time. True when they differ.
+    pub(crate) fn check(&mut self, doc: &Document, ours: &[Region], full: &[Region]) -> bool {
+        if ours == full {
+            return false;
+        }
+        self.mismatches += 1;
+        let by_key = |rs: &'_ [Region]| {
+            rs.iter()
+                .map(|r| (r.key.clone(), r.clone()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let (a, b) = (by_key(ours), by_key(full));
+        let mut wrong: std::collections::HashSet<crate::LayerId> = ours
+            .iter()
+            .filter(|r| b.get(&r.key) != Some(*r))
+            .chain(full.iter().filter(|r| a.get(&r.key) != Some(*r)))
+            .filter_map(|r| layer_of(doc, r))
+            .collect();
+        // The same regions in another order, or ones no layer is known
+        // for: distrust them all.
+        if wrong.is_empty() {
+            wrong.extend(self.layers.keys().copied());
+        }
+        for layer in wrong {
+            self.kept.remove(&layer);
+            self.layers.remove(&layer);
+            self.cut.remove(&layer);
+            self.distrusted.insert(layer);
+        }
+        true
+    }
+
+    /// Whether a layer waits to be searched in full again.
+    pub(crate) fn distrusts_any(&self) -> bool {
+        !self.distrusted.is_empty()
+    }
+
     /// The curves the regions were last built from, so nothing need fit a
     /// Bézier's arcs again.
     pub(crate) fn curves(&self) -> impl Iterator<Item = Curve> + '_ {
@@ -148,10 +254,10 @@ pub(crate) fn regions_following(
     for (layer, curves) in by_layer {
         let rs = match cache.layers.remove(&layer) {
             Some((was, rs)) if was == curves => rs,
-            _ => {
+            old => {
                 #[cfg(test)]
                 cache.searched.push(layer);
-                locus_region::detect(&curves)
+                cache.search(layer, old, &curves)
             }
         };
         layers.insert(layer, (curves, rs));
@@ -171,13 +277,14 @@ pub(crate) fn regions_following(
         }
         curves.sort_by_key(|c| c.key);
         let pieces = match cache.cut.remove(layer) {
-            Some((was, p)) if was == curves => p,
+            Some((was, was_own, p)) if was == curves && was_own == *own => p,
             _ => cut_pieces(doc, *layer, &curves, rs),
         };
         out.extend(pieces.iter().cloned());
-        cut.insert(*layer, (curves, pieces));
+        cut.insert(*layer, (curves, own.clone(), pieces));
     }
     cache.cut = cut;
+    cache.kept.retain(|l, _| layers.contains_key(l));
     // Layers with no curves now are forgotten.
     cache.layers = layers;
     crate::text_regions::add(doc, &mut cache.texts, &mut out);

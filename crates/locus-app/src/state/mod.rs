@@ -1073,6 +1073,27 @@ impl AppState {
         if self.doc.regions_followup && !self.doc.sketcher.regions_pending() {
             self.finish_regions();
         }
+        self.mind_region_mismatches();
+    }
+
+    /// An export makes its own full search: hold the kept regions to it
+    /// (#811).
+    pub(crate) fn check_regions(&self, full: &[locus_region::Region]) {
+        self.doc.sketcher.check_regions(full);
+    }
+
+    /// Report kept regions found different from a full search, and search
+    /// again where an export found them so (ADR 0025).
+    fn mind_region_mismatches(&mut self) {
+        let count = self.doc.sketcher.region_mismatches();
+        if count > self.doc.mismatches_told {
+            // Counts only: nothing of the drawing is logged.
+            tracing::error!(count, "kept regions differed from a full search");
+            self.doc.mismatches_told = count;
+        }
+        if self.doc.sketcher.heal_regions() {
+            self.rebuild();
+        }
     }
 
     /// The rest of a rebuild that waited for the regions.

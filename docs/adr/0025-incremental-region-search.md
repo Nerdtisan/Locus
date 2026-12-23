@@ -1,6 +1,6 @@
 # ADR-0025: Search for areas again only around an edit
 
-- **Status:** Proposed (the owner approved both stages on #811 on 2026-12-23; this ADR is the design they build to)
+- **Status:** Accepted on 2026-12-23. Stage 1 (additions) is built; stage 2 (removals and changes) is not
 - **Date:** 2026-12-23
 - **Spec:** `docs/SPEC.md §6.3`, `§12.20`
 - **Issue:** Nerdtisan/Locus#811
@@ -29,7 +29,7 @@ Rejected. Undo, redo, the solver and recipes all move geometry. Comparing the la
 
 ### Groups
 
-Two curves are in one group when pieces of them come within `REACH = 4 × SNAP` (`SNAP` = 1e-6 mm) of each other, directly or through other curves, or when they belong to the same entity. The arrangement's sweep already visits these pairs, so the grouping is a union-find inside it.
+Two curves are in one group when pieces of them come within `REACH = 32 × SNAP` (`SNAP` = 1e-6 mm; vertices snap within `SNAP`, the rest is margin) of each other, directly or through other curves, or when they belong to the same entity. The arrangement's sweep already visits these pairs, so the grouping is a union-find inside it.
 
 Curves in different groups are more than `REACH` apart. They share no vertex, so splitting, snapping, coincident-edge removal, pruning and face tracing never cross a group.
 
@@ -58,7 +58,9 @@ The cache keeps each layer's curves, in entity order, as it does today. After an
 4. holes are listed in the order their outlines were traced;
 5. a run of pieces up to `SNAP` long is joined in input order, across entities.
 
-Input order is entity order, and a group's pieces keep their relative order when searched alone, so 1 to 4 come out the same. Every area with a given set of outline entities lies in one group, so **the indices of untouched groups never change**. For 5, the existing linear pass over short pieces runs on the whole layer (15 ms at 219,473 curves), and the layer is searched in full if a changed entity or its neighbour in input order has such a piece.
+Input order is entity order, and a group's pieces keep their relative order when searched alone, so 1 to 4 come out the same. Every area with a given set of outline entities lies in one group, so **the indices of untouched groups never change**. For 5, the layer is searched in full if an added curve, or its neighbour in input order, is that short. Short pieces elsewhere on the layer are joined as the full search joins them, by handing the search every short curve with its neighbours.
+
+An entity never changes its place among the others: entities are stored by id, and a new id is higher than the old ones. Only an entity coming back (undo of a delete, redo of an add) lands among them.
 
 New areas are merged into the kept list by key; nothing else is re-sorted.
 
@@ -66,20 +68,22 @@ New areas are merged into the kept list by key; nothing else is re-sorted.
 
 An outline that is the outside of a component is a hole of the smallest area of another component around it. After an edit this is worked out again only for outsides that could have a new host: those in the removed areas' holes, and those (hosted or not) inside the box of an added area. Hosted outsides are read back from the kept areas' holes; only the unhosted ones are stored. Holes never change a key.
 
+`detect` hosts a hole by the area's outline as traced, before arcs of one circle are joined, and a joined circle's two ends need not agree to the last bit. Where the joined outline differs, the traced one is kept too: the property test found a hole lost without it.
+
 ### When the whole layer is searched
 
 - there are no kept areas for the layer: document opened, layer shown again, layer newly given curves;
-- the curves to search are more than half the layer's;
+- more than half the layer's curves are added, or the curves to search are more than half;
 - the short-piece case above;
 - in stage 1 only: any curve was removed or changed.
 
-Layers with cutters keep their own areas this way; the pieces the cutters divide them into are still searched in full. Text areas and booleans are built from the areas afterwards and need no change. Each of many layers is compared and searched on its own.
+Layers with cutters keep their own areas this way; the pieces the cutters divide them into are still searched in full. (Those pieces were reused while the layer's and cutters' curves together read the same, so moving a curve from the layer to its cutter could leave stale pieces. Stage 1 compares the two lists apart.) Text areas and booleans are built from the areas afterwards and need no change. Each of many layers is compared and searched on its own.
 
 **A layer where everything touches is one group, and gains nothing.** That is true of a grid, many CAD drawings, or a trace with a connected background. A line drawn across a whole trace joins the groups it crosses, and later edits on any of them search the joined group.
 
 ### What is kept, and when it is dropped
 
-Already kept today, at 219,473 curves: the curves (about 14 MB) and the areas (438,186 edges at 56 bytes, about 25 MB). Added: a group number per curve (0.9 MB), a box per group (under 0.2 MB), and the unhosted outlines. **Estimated 2 to 5 MB more at this size, under 15 MB at 696,132 curves**; to be measured in stage 1.
+Already kept today, at 219,473 curves: the curves (about 14 MB) and the areas (438,186 edges at 56 bytes, about 25 MB). Added: a group per entity, a box per group, the areas' records, the unhosted outlines and the traced outlines. **Measured: 1.5 MB at 219,473 curves and 7.4 MB at 696,132** (2.2 MB of it traced outlines).
 
 It is dropped with the layer's areas: when the layer has no visible curves, or another document is loaded. Undo keeps no extra copies.
 
@@ -117,6 +121,22 @@ Estimated for the trace's layer at 219,473 curves: **the pause falls to about th
 
 What is left is work on the whole drawing that this does not touch: freedom analysis (50 to 90 ms on Windows), the canvas scene rebuild (30 ms), the solve (20 ms), the curve list and comparison (about 25 ms), and layout and tessellation.
 
+## Stage 1 as built
+
+Linux release, one 4-core container, assembly of kept and new areas included (it is under 1 ms for a small addition). Every result below equalled a full search.
+
+| Adding to the trace's layer (ms) | 219,473 curves | 696,132 curves |
+|---|---|---|
+| Full search | 510 to 550 | 2,580 to 2,920 |
+| First search, keeping the groups | 540 to 570 | 2,830 to 2,900 |
+| Rectangle beside the trace | 3 | 23 |
+| 20 mm rectangle in the middle | 10 | 50 to 60 |
+| 100 mm rectangle in the middle | 13 | 60 |
+| Rectangle round the whole trace | 3 | 23 |
+| Line across the whole trace | 125 | 295 |
+
+Windows, and the whole-frame pause, were not measured.
+
 ## Decision
 
 Option C: keep the groups of each layer, compare curves to find what changed, and search only the groups reached. Stage 1 handles additions; stage 2 removals and changes, which covers move, reshape, delete, undo and redo.
@@ -124,13 +144,21 @@ Option C: keep the groups of each layer, compare curves to find what changed, an
 ## Testing
 
 - **The full search is the oracle.** `detect` stays as it is and is what the incremental result is compared with: `==` on `Vec<Region>`, so loops, holes, keys and order, bit for bit.
-- **Property tests** (`proptest`, already a dev-dependency): random layers of lines, arcs and circles, including touching, coincident, nested, near-`SNAP` and short pieces; random sequences of add, move, reshape, delete, undo and redo; compared after every step. In `locus-doc`, the same through real commands, checking that fills and booleans stay on their areas.
+- **Property tests** (`proptest`, already a dev-dependency): in `locus-region`, addition after addition of lines, arcs, circles and rectangles, including touching, coincident, nested, near-`SNAP` and short pieces, with new entities anywhere in the order (256 cases by default; run once by hand with 300,000). In `locus-doc`, editing sessions through real commands: shapes added, moved between layers, made construction, a layer's operation, visibility and cutters changed, undo and redo (48 cases by default, or `PROPTEST_CASES`; run once by hand with 20,000). Compared after every step. Stage 2 adds move, reshape and delete.
 - **Named cases:** hole gained and lost; areas joined and split; a shape around everything; a line across everything; equal centroids; coincident edges from two entities; a cut layer; text on the layer; several layers in one command.
-- **Debug builds** also run the full search on layers of up to 20,000 curves and compare. On a mismatch nothing panics: the full result is used, that layer's cache is dropped, and a counter on the `Sketcher` goes up. The app logs the count with `tracing::error!` (no geometry, ids or names); tests require zero. Release builds do not check.
+- **Debug builds** also run the full search on layers of up to 20,000 curves and compare. On a mismatch nothing panics: the full result is used, that layer's cache is dropped, and a counter on the `Sketcher` goes up. The app logs the count with `tracing::error!` (no geometry, ids or names); tests require zero.
+
+## Exports never use kept areas
+
+What reaches a machine does not depend on this code. An export that needs areas (fills, boolean results, engraved knockouts) searches the whole drawing in the snapshot it prepares, as it already did; MCP export prepares the same way, and `locus-cli` loads afresh. The app, and MCP export, then compare those areas with the kept ones in every build, release included: on a difference the full result is used, the kept areas are dropped and searched again, and the mismatch is counted and logged as above. An export that needs no areas does not search and does not compare.
+
+The cost is the comparison alone: **4 ms at 219,473 curves, 13 ms at 696,132** (Linux). On desktop it is made when the background worker's result is taken in. The web build prepares without a worker and makes the same comparison; it was not timed there.
+
+Kept areas do reach the document itself: boolean results and fills are carried across an edit with them. Those are written as they are made, so the comparison can only find a wrong area at the next export; it does not undo what was already written.
 
 ## Consequences
 
 - `locus-region` gains the grouped, repeatable search as pure code; `locus-doc`'s `RegionCache` holds its state. No new dependency, no threads, no `unsafe`, `wasm32` unaffected.
 - A first search (open, show a layer) costs about what it does today.
-- A new way for areas to be wrong, only after an edit, and in release builds not noticed by the program. Reopening the file rebuilds everything.
+- A new way for areas to be wrong, only after an edit. In release builds the program notices only when it next prepares an export. Reopening the file rebuilds the areas, but not a boolean result or a fill already carried to the wrong place.
 - Revisit if drawings that are one big group turn out to be common, or if the cut layers' full search is felt.

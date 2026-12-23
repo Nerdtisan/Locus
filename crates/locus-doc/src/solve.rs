@@ -205,7 +205,7 @@ impl Sketcher {
             detections: std::sync::atomic::AtomicU64::new(0),
             places: crate::follow::Places::new(),
             outlines: crate::follow::Outlines::default(),
-            pieces: std::sync::Mutex::new(crate::regions::RegionCache::default()),
+            pieces: std::sync::Mutex::new(crate::regions::RegionCache::keeping()),
         };
         if let Ok(sol) = solve(&mut s.solver, s.editor.document()) {
             // Can only fail on a solver bug (non-finite output); the stored
@@ -793,6 +793,55 @@ impl Sketcher {
             .get()
             .or(self.old.as_ref())
             .unwrap_or_else(|| self.fresh())
+    }
+
+    /// Compare the kept regions with `full`, a full search of this document
+    /// as it is ([`crate::regions::regions`]): what an export makes for
+    /// itself. A difference is counted ([`Self::region_mismatches`]) and the
+    /// layers concerned are searched in full at [`Self::heal_regions`].
+    /// Nothing is compared while the regions wait to be worked out.
+    pub fn check_regions(&self, full: &[locus_region::Region]) -> bool {
+        let Some(d) = self.derived.get() else {
+            return false;
+        };
+        self.pieces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check(self.editor.document(), &d.regions, full)
+    }
+
+    /// Work the regions out again if [`Self::check_regions`] found some
+    /// wrong. True when it did.
+    pub fn heal_regions(&mut self) -> bool {
+        let wrong = self
+            .pieces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .distrusts_any();
+        if wrong && self.drag.is_none() {
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
+    /// How many searches only went round an addition, for tests.
+    #[cfg(test)]
+    pub(crate) fn added_searches(&self) -> u64 {
+        self.pieces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .added
+    }
+
+    /// How often the kept regions have differed from a full search: always
+    /// 0 unless there is a defect (ADR 0025).
+    #[must_use]
+    pub fn region_mismatches(&self) -> u64 {
+        self.pieces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mismatches
     }
 
     /// Apply `cmd` like [`Self::apply`], but leave the regions to be worked

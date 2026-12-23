@@ -294,9 +294,7 @@ impl Call {
     /// every other call.
     pub(crate) fn prepare_forced(&self, ws: &mut dyn Workspace) -> Option<Prepared> {
         match self {
-            Call::Export(a) if a.force => {
-                Some(locus_export::prepare(ws.sketcher().document(), a.fix))
-            }
+            Call::Export(a) if a.force => Some(prepare_checked(ws, a.fix)),
             _ => None,
         }
     }
@@ -677,6 +675,16 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::HiddenStroke => "hidden_stroke",
         K::EmptyIntersect => "empty_intersect",
     }
+}
+
+/// Prepare an export and hold the regions the workspace keeps to the full
+/// search it made (#811): the file uses the full one whatever they say.
+fn prepare_checked(ws: &(impl Workspace + ?Sized), fix: bool) -> Prepared {
+    let prepared = locus_export::prepare(ws.sketcher().document(), fix);
+    if let Some(full) = &prepared.searched {
+        ws.sketcher().check_regions(full);
+    }
+    prepared
 }
 
 fn report_json(p: &locus_export::Prepared) -> Value {
@@ -1329,7 +1337,7 @@ fn export(
             ws.exporters().ids().join(", ")
         ))
     })?;
-    let prepared = ready.unwrap_or_else(|| locus_export::prepare(ws.sketcher().document(), a.fix));
+    let prepared = ready.unwrap_or_else(|| prepare_checked(ws, a.fix));
     let report = report_json(&prepared);
     if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(

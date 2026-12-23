@@ -13,6 +13,7 @@ use locus_doc::{
     Style,
 };
 use locus_geom::{Aabb, Arc, Circle, Cubic, EXPORT_TOL, Line, Piece, Vec2};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -1116,7 +1117,15 @@ fn layer_exported(layer: &locus_doc::Layer) -> bool {
 /// document it did not validate). Layers with nothing to write are omitted.
 #[must_use]
 pub fn collect(doc: &Document) -> ExportModel {
-    collect_by(doc, None)
+    collect_searched(doc).0
+}
+
+/// [`collect`], with the regions it searched the whole drawing for when it
+/// needed any (#811).
+pub(crate) fn collect_searched(doc: &Document) -> (ExportModel, Option<Vec<locus_region::Region>>) {
+    let searched = OnceCell::new();
+    let model = collect_by(doc, None, &searched);
+    (model, searched.into_inner())
 }
 
 /// The visible layers as the canvas draws them (#459): whatever their
@@ -1135,7 +1144,7 @@ pub fn collect_visible(
         fills,
         knocked,
     };
-    collect_by(doc, Some(&drawn))
+    collect_by(doc, Some(&drawn), &OnceCell::new())
 }
 
 /// The sketch's regions, for [`collect_visible`].
@@ -1145,7 +1154,11 @@ struct Drawn<'a> {
     knocked: &'a [Option<locus_region::Area>],
 }
 
-fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
+fn collect_by(
+    doc: &Document,
+    drawn: Option<&Drawn<'_>>,
+    searched: &OnceCell<Vec<locus_region::Region>>,
+) -> ExportModel {
     let mut layers: Vec<(ExportLayer, Vec<PathSeg>)> = doc
         .layers()
         .iter()
@@ -1185,14 +1198,10 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
 
     // Booleans' results (#602): their sources are left out, their loops
     // go in. Regions are only built when some boolean has a result.
-    let owned;
     let (regions, replaced) = if doc.booleans().values().any(|b| b.result.is_some()) {
         let rs: &[locus_region::Region] = match drawn {
             Some(d) => d.regions,
-            None => {
-                owned = locus_doc::regions::regions(doc);
-                &owned
-            }
+            None => searched.get_or_init(|| locus_doc::regions::regions(doc)),
         };
         (Some(rs), locus_doc::boolean::replaced(doc, rs))
     } else {
@@ -1332,7 +1341,15 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
         })
         .collect();
     let mut too_dense = Vec::new();
-    let fills = collect_fills(doc, &mut layers, drawn, regions, &replaced, &mut too_dense);
+    let fills = collect_fills(
+        doc,
+        &mut layers,
+        drawn,
+        regions,
+        &replaced,
+        &mut too_dense,
+        searched,
+    );
     for l in &mut layers {
         fill_reach(l, &fills);
     }
@@ -1941,6 +1958,7 @@ fn collect_fills(
     built: Option<&[locus_region::Region]>,
     replaced: &locus_doc::boolean::Replaced,
     too_dense: &mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    searched: &OnceCell<Vec<locus_region::Region>>,
 ) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
         matches!(l.operation, Operation::Engrave(_))
@@ -1951,14 +1969,10 @@ fn collect_fills(
     if doc.region_fills().is_empty() && !layers.iter().any(engraved) {
         return Vec::new();
     }
-    let detected;
     let regions: &[locus_region::Region] = match (built, drawn) {
         (Some(rs), _) => rs,
         (None, Some(d)) => d.regions,
-        (None, None) => {
-            detected = locus_doc::regions::regions(doc);
-            &detected
-        }
+        (None, None) => searched.get_or_init(|| locus_doc::regions::regions(doc)),
     };
     // Engrave layers' own fill leaves out what knocks it out (#459); a
     // boolean's sources knock out nothing, its result does (#602).
