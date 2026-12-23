@@ -1481,6 +1481,195 @@ mod profile_505 {
     }
 }
 
+/// Moving a shape leaves other layers exactly as they are (#848).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod untouched_848 {
+    use super::*;
+    use crate::{Geom, Style};
+
+    fn add(s: &mut Sketcher, layer: LayerId, geom: Geom) -> EntityId {
+        s.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Style::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(s: &mut Sketcher, layer: LayerId, x: f64, y: f64) -> EntityId {
+        let pos = Vec2::new(x, y);
+        add(s, layer, Geom::Point { pos })
+    }
+
+    fn line(s: &mut Sketcher, layer: LayerId, start: EntityId, end: EntityId) -> EntityId {
+        add(s, layer, Geom::Line { start, end })
+    }
+
+    fn hold(s: &mut Sketcher, constraint: Constraint) {
+        s.apply(&Command::AddConstraint { constraint }).unwrap();
+    }
+
+    struct Scene {
+        s: Sketcher,
+        /// The corners of the rectangle that gets moved.
+        moved: [EntityId; 4],
+        /// Every point of the other layer.
+        others: Vec<EntityId>,
+        other_layer: LayerId,
+    }
+
+    /// A rectangle, and on another layer slanted triangles with a point held
+    /// on one side: satisfied, but only to rounding.
+    fn scene() -> Scene {
+        let mut s = Sketcher::new(Document::new());
+        let a = Document::default_layer();
+        let b = s
+            .apply(&Command::AddLayer {
+                name: "Other".to_owned(),
+                colour: [0, 0, 0],
+                operation: crate::Operation::Score,
+            })
+            .unwrap()
+            .layers[0];
+        let moved = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)]
+            .map(|(x, y)| point(&mut s, a, x, y));
+        for i in 0..4 {
+            let l = line(&mut s, a, moved[i], moved[(i + 1) % 4]);
+            hold(
+                &mut s,
+                if i % 2 == 0 {
+                    Constraint::Horizontal { line: l }
+                } else {
+                    Constraint::Vertical { line: l }
+                },
+            );
+        }
+        let mut others = Vec::new();
+        for i in 0..12 {
+            let x = 100.0 + 37.1 * f64::from(i);
+            let p =
+                [(x, 3.3), (x + 29.7, 11.9), (x + 7.1, 23.7)].map(|(x, y)| point(&mut s, b, x, y));
+            let side = line(&mut s, b, p[0], p[1]);
+            line(&mut s, b, p[1], p[2]);
+            line(&mut s, b, p[2], p[0]);
+            let on = point(&mut s, b, x + 11.3, 7.0);
+            hold(
+                &mut s,
+                Constraint::PointOnCurve {
+                    point: on,
+                    curve: side,
+                },
+            );
+            others.extend(p);
+            others.push(on);
+        }
+        Scene {
+            s,
+            moved,
+            others,
+            other_layer: b,
+        }
+    }
+
+    fn bits(s: &Sketcher, points: &[EntityId]) -> Vec<(u64, u64)> {
+        points
+            .iter()
+            .map(|p| {
+                let at = s.document().point_pos(*p).unwrap();
+                (at.x.to_bits(), at.y.to_bits())
+            })
+            .collect()
+    }
+
+    fn move_by(s: &mut Sketcher, points: &[EntityId], by: Vec2) {
+        let commands = points
+            .iter()
+            .map(|id| Command::ModifyEntity {
+                id: *id,
+                geom: Geom::Point {
+                    pos: s.document().point_pos(*id).unwrap() + by,
+                },
+            })
+            .collect();
+        s.apply(&Command::Compound {
+            label: "Move".to_owned(),
+            commands,
+        })
+        .unwrap();
+    }
+
+    /// Searches of `layer` since this was last asked.
+    fn searches(s: &mut Sketcher, layer: LayerId) -> usize {
+        let _ = s.regions();
+        let cache = s.pieces.get_mut().unwrap();
+        let n = cache.searched.iter().filter(|l| **l == layer).count();
+        cache.searched.clear();
+        n
+    }
+
+    #[test]
+    fn a_move_leaves_the_other_layer_exactly_as_it_was_and_unsearched() {
+        let mut c = scene();
+        let was = bits(&c.s, &c.others);
+        let start = bits(&c.s, &c.moved);
+        assert!(searches(&mut c.s, c.other_layer) > 0);
+        // Two corners only, so the solver has the rectangle to put right: a
+        // whole rectangle translated breaks nothing and runs no solve.
+        move_by(&mut c.s, &c.moved[..2], Vec2::new(3.0, 2.0));
+        assert_eq!(bits(&c.s, &c.others), was);
+        assert_eq!(searches(&mut c.s, c.other_layer), 0);
+        let after = bits(&c.s, &c.moved);
+        assert_ne!(after, start);
+        c.s.undo().unwrap();
+        assert_eq!(bits(&c.s, &c.moved), start);
+        assert_eq!(bits(&c.s, &c.others), was);
+        c.s.redo().unwrap();
+        assert_eq!(bits(&c.s, &c.moved), after);
+        assert_eq!(bits(&c.s, &c.others), was);
+        assert_eq!(searches(&mut c.s, c.other_layer), 0);
+    }
+
+    #[test]
+    fn a_live_drag_and_many_small_moves_leave_the_other_layer_alone() {
+        let mut c = scene();
+        let was = bits(&c.s, &c.others);
+        let _ = searches(&mut c.s, c.other_layer);
+        c.s.begin_drag(c.moved[2]).unwrap();
+        for i in 1..30 {
+            let at = Vec2::new(40.0 + f64::from(i) * 0.7, 30.0 + f64::from(i) * 0.3);
+            assert!(c.s.drag_to(at).unwrap().converged);
+            assert_eq!(bits(&c.s, &c.others), was);
+        }
+        c.s.end_drag().unwrap();
+        for _ in 0..100 {
+            move_by(&mut c.s, &c.moved, Vec2::new(0.1, -0.07));
+        }
+        assert_eq!(bits(&c.s, &c.others), was);
+        assert_eq!(searches(&mut c.s, c.other_layer), 0);
+        c.s.undo().unwrap();
+        assert_eq!(bits(&c.s, &c.others), was);
+    }
+
+    #[test]
+    fn a_constraint_across_layers_still_solves() {
+        let mut c = scene();
+        hold(
+            &mut c.s,
+            Constraint::Coincident {
+                a: c.moved[1],
+                b: c.others[0],
+            },
+        );
+        move_by(&mut c.s, &c.moved, Vec2::new(5.0, 4.0));
+        let at = |id| c.s.document().point_pos(id).unwrap();
+        assert!((at(c.moved[1]) - at(c.others[0])).length() < 1e-9);
+        assert!(c.s.state().converged);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod following_708 {

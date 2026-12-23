@@ -11,6 +11,8 @@
 //! Exporters never see the [`Document`](locus_doc::Document) (SPEC §11) and
 //! never do I/O: the caller saves the bytes.
 
+use std::sync::Arc;
+
 use crate::pipeline::ExportModel;
 use thiserror::Error;
 
@@ -107,7 +109,9 @@ builtin!(
 /// The exporters available to the app and CLI, in menu order.
 #[derive(Default)]
 pub struct Registry {
-    exporters: Vec<Box<dyn Exporter>>,
+    /// Shared, so a writer can go to another thread while the registry
+    /// stays where it is (#837).
+    exporters: Vec<Arc<dyn Exporter>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -134,8 +138,8 @@ impl Registry {
     /// plugin cannot end up listed twice.
     pub fn register(&mut self, exporter: Box<dyn Exporter>) {
         match self.exporters.iter().position(|e| e.id() == exporter.id()) {
-            Some(i) => self.exporters[i] = exporter,
-            None => self.exporters.push(exporter),
+            Some(i) => self.exporters[i] = exporter.into(),
+            None => self.exporters.push(exporter.into()),
         }
     }
 
@@ -146,7 +150,7 @@ impl Registry {
         if self.get(exporter.id()).is_some() {
             return false;
         }
-        self.exporters.push(exporter);
+        self.exporters.push(exporter.into());
         true
     }
 
@@ -156,6 +160,12 @@ impl Registry {
             .iter()
             .find(|e| e.id() == id)
             .map(AsRef::as_ref)
+    }
+
+    /// [`Self::get`], to be kept or sent to another thread.
+    #[must_use]
+    pub fn shared(&self, id: &str) -> Option<Arc<dyn Exporter>> {
+        self.exporters.iter().find(|e| e.id() == id).cloned()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &dyn Exporter> {

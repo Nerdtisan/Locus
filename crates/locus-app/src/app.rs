@@ -2816,6 +2816,86 @@ mod clicks {
         }
     }
 
+    /// The ribbon's EXPORT button, with the Export window in OS windows of
+    /// its own: it opens one, raises the one already open, and still works
+    /// after an export has been written and the focus has come back.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_export_button_opens_and_raises_the_window() {
+        use std::{cell::Cell, rc::Rc};
+        let mut rig = Rig::new();
+        rig.ctx.set_embed_viewports(false);
+        let shown: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
+        let seen = shown.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+            let id = window.ids.this;
+            seen.set(Some(id));
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                focused: false,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+        });
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        let button = rig
+            .find(egui::Role::Button, "EXPORT")
+            .first()
+            .copied()
+            .expect("the button")
+            .center();
+        rig.click(button);
+        let id = shown.get().expect("opened");
+
+        // Open, and behind the main window.
+        let press = |pressed| Event::PointerButton {
+            pos: button,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut raised = 0;
+        for events in [
+            vec![Event::PointerMoved(button)],
+            vec![press(true)],
+            vec![press(false)],
+            vec![],
+            vec![],
+        ] {
+            if let Some(w) = rig.frame(events).viewport_output.get(&id) {
+                raised += w
+                    .commands
+                    .iter()
+                    .filter(|c| **c == egui::ViewportCommand::Focus)
+                    .count();
+            }
+        }
+        assert_eq!(raised, 1, "brought to the front");
+
+        // Closed, a PNG written, then a click that arrives whole, in the
+        // frame the focus comes back.
+        rig.app.files.close_export();
+        rig.app.state.view.shell.push(crate::app::Shell::ExportPng);
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        rig.app.files.close_export();
+        rig.focused = false;
+        rig.frame(vec![Event::PointerGone]);
+        rig.focused = true;
+        shown.set(None);
+        rig.frame(vec![Event::PointerMoved(button), press(true), press(false)]);
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        assert!(shown.get().is_some(), "opened again");
+    }
+
     /// #767: dropdowns on a small screen.
     mod small_windows {
         use super::*;
