@@ -537,7 +537,8 @@ pub(crate) fn footer(
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+    let safe_confirm = kind == Confirm::Primary && ok.is_ok();
+    let confirm_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
         let t = crate::theme::tokens(ui);
         let button = match kind {
             Confirm::Primary => {
@@ -558,31 +559,59 @@ pub(crate) fn footer(
         }
         // The safe button has the keyboard when the dialog opens, unless a
         // field already took it (#642). A destructive confirm is not it.
-        let safe_confirm = kind == Confirm::Primary && ok.is_ok();
         if safe_confirm && (handed || claims && nobody) {
             give(&r);
         }
         match ok {
-            Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
+            Ok(()) if r.clicked() => *answer = Some(Answer::Confirm),
             Ok(()) => {}
             Err(why) => {
                 r.on_disabled_hover_text(why);
             }
         }
-        if !cancel.is_empty() {
-            let c = ui.button(cancel);
-            if !safe_confirm && (handed || claims && nobody) {
-                give(&c);
-            }
-            // It was lost on this pass: look again on the next.
-            if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
-                c.ctx.request_repaint();
-            }
-            if c.clicked() {
-                answer = Some(Answer::Cancel);
-            }
+    };
+    let cancel_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
+        if cancel.is_empty() {
+            return;
         }
-    });
+        let c = ui.button(cancel);
+        if !safe_confirm && (handed || claims && nobody) {
+            give(&c);
+        }
+        // It was lost on this pass: look again on the next.
+        if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
+            c.ctx.request_repaint();
+        }
+        if c.clicked() {
+            *answer = Some(Answer::Cancel);
+        }
+    };
+    // Tab goes in the order the buttons are drawn, and from nowhere to the
+    // first. Where confirming changes something, that must be Cancel (#854),
+    // so those draw left to right, pushed to the right by hand.
+    if kind == Confirm::Destructive && !cancel.is_empty() {
+        let wide = |ui: &Ui, text: &str| {
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            galley.size().x + 2.0 * ui.spacing().button_padding.x
+        };
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let used = wide(ui, cancel) + gap + wide(ui, confirm);
+            ui.add_space((ui.available_width() - used).max(0.0));
+            cancel_button(ui, &mut answer);
+            confirm_button(ui, &mut answer);
+        });
+    } else {
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            confirm_button(ui, &mut answer);
+            cancel_button(ui, &mut answer);
+        });
+    }
     answer
 }
 
@@ -1314,6 +1343,27 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    /// #854: a destructive dialog draws Cancel first, so Tab from nowhere
+    /// lands on it, and its buttons still end at the right edge.
+    #[test]
+    fn destructive_buttons_are_in_reading_order_at_the_right() {
+        let bounds = |title: &str| {
+            let ctx = Context::default();
+            let tree = tree_of(&ctx, title, "Sure?", &["Yes, do it", "No"]);
+            ["Yes, do it", "No"].map(|label| {
+                let id = tree.find(egui::accesskit::Role::Button, label);
+                let Some(bounds) = id.and_then(|id| tree.nodes[&id].bounds()) else {
+                    panic!("no button {label}");
+                };
+                bounds
+            })
+        };
+        let [yes, no] = bounds("Delete layer");
+        let [primary, _] = bounds("Update layers");
+        assert!(no.x1 < yes.x0, "Cancel is on the left: {no:?} {yes:?}");
+        assert!((yes.x1 - primary.x1).abs() < 1.0, "{yes:?} {primary:?}");
     }
 
     /// One frame as the app draws it: keys held back for the app, the

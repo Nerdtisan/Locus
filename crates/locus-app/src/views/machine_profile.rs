@@ -276,7 +276,8 @@ pub fn profile_offer_window(ctx: &egui::Context, app: &mut AppState) {
             } else {
                 format!("Update {n} layers")
             };
-            let kind = crate::dialog::Confirm::Primary;
+            // It changes the layers, so no key presses it unasked (#854).
+            let kind = crate::dialog::Confirm::Destructive;
             answer = crate::dialog::footer(ui, &text, "Keep as they are", kind, Ok(()));
         });
     match answer {

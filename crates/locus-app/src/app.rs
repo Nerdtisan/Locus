@@ -4035,12 +4035,12 @@ mod clicks {
                     assert!(desk.is_open(Kind::Message), "{machine}: asked");
                     match answer {
                         "Esc" => desk.key(Key::Escape, Modifiers::NONE),
-                        // "Update" has the keyboard as it opens.
-                        "update" => desk.key(Key::Enter, Modifiers::NONE),
-                        _ => {
+                        // "Keep as they are" has the keyboard as it opens.
+                        "update" => {
                             desk.key(Key::Tab, Modifiers::NONE);
                             desk.key(Key::Enter, Modifiers::NONE);
                         }
+                        _ => desk.key(Key::Enter, Modifiers::NONE),
                     }
                     desk.frames(12);
                     assert!(!desk.is_open(Kind::Message), "{machine} {answer}");
@@ -4056,6 +4056,52 @@ mod clicks {
                 }
             }
             assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: the layers question opens on "Keep as they are", with the
+        /// ring, and no early key changes a layer: Enter and Esc keep, and
+        /// Tab with the keyboard nowhere lands on Keep, not Update.
+        #[test]
+        fn the_layers_question_never_updates_by_an_early_key() {
+            const KEEP: &str = "Keep as they are";
+            let export = Kind::Window("Export ");
+            for case in ["Enter", "Esc", "lost, Tab, Enter"] {
+                let mut desk = Desk::new();
+                desk.key(Key::E, Modifiers::COMMAND);
+                desk.frames(12);
+                let on =
+                    |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+                tab_until(&mut desk, "Machine", on("Generic SVG"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                desk.frames(8);
+                assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                assert!(crate::theme::by_keyboard(&desk.rig.ctx), "{case}");
+                match case {
+                    "Esc" => desk.key(Key::Escape, Modifiers::NONE),
+                    "Enter" => desk.key(Key::Enter, Modifiers::NONE),
+                    _ => {
+                        desk.rig.ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                        // In the same frame: a frame later the question has
+                        // taken the keyboard back.
+                        desk.key(Key::Tab, Modifiers::NONE);
+                        assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                        desk.key(Key::Enter, Modifiers::NONE);
+                    }
+                }
+                desk.frames(8);
+                assert!(!desk.is_open(Kind::Message), "{case}");
+                let layers = desk.rig.app.state.document().layers();
+                assert!(
+                    layers.values().all(|l| l.operation.kind().name() == "Draw"),
+                    "{case}"
+                );
+            }
         }
 
         /// #854: Ctrl+E is a key press, so Export opened with it shows the
@@ -4099,6 +4145,7 @@ mod clicks {
             tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
             desk.key(Key::Enter, Modifiers::NONE);
             desk.frames(8);
+            desk.key(Key::Tab, Modifiers::NONE);
             desk.key(Key::Enter, Modifiers::NONE);
             desk.frames(12);
             assert!(kinds(&desk).iter().all(|k| *k == "Cut"));
