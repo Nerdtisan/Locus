@@ -3413,6 +3413,24 @@ mod tests {
         assert_eq!(own.borrow().focus, "Export…");
     }
 
+    /// #843: the line the keyboard waits on has a role, so that a screen
+    /// reader has something to read where the focus is. Not a button's.
+    #[test]
+    fn the_waiting_line_has_a_role() {
+        let mut t = Threaded::rectangle();
+        let go = Threaded::hold();
+        t.open();
+        t.frames(8);
+        let line = egui::Id::unique("locus.export.wait").accesskit_id();
+        let found = t.nodes.iter().find(|(id, _)| *id == line);
+        assert_eq!(
+            found.map(|(_, n)| (n.role(), n.label())),
+            Some((egui::accesskit::Role::Note, Some("Preparing…")))
+        );
+        drop(go);
+        t.finish();
+    }
+
     /// #847: however the keyboard got lost, while the person has done
     /// nothing it comes back: on the line while preparing, then on Export….
     #[test]

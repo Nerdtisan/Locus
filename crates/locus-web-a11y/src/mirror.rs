@@ -119,6 +119,8 @@ fn role(node: &Node) -> Option<&'static str> {
         Role::Splitter => "separator",
         Role::ProgressIndicator => "progressbar",
         Role::Image => "img",
+        // Text that can hold the focus and is not to be pressed.
+        Role::Note => "note",
         _ => return None,
     })
 }
@@ -262,6 +264,12 @@ impl Mirror {
         id != MORE && self.shadow.contains_key(&id)
     }
 
+    /// Is `id` where the page was last told the focus is?
+    #[must_use]
+    pub fn is_focus(&self, id: u64) -> bool {
+        self.focus == Some(id)
+    }
+
     /// The edits that make the page match `update`, egui's whole tree.
     pub fn update(&mut self, update: &TreeUpdate) -> Vec<Edit> {
         let nodes: HashMap<u64, &Node> = update.nodes.iter().map(|(i, n)| (i.0, n)).collect();
@@ -271,7 +279,14 @@ impl Mirror {
         let Some(root) = self.root else {
             return Vec::new();
         };
-        let (keep, left_out) = chosen(&nodes, root, update.focus.0);
+        // A list that keeps the focus says which of its rows it is on.
+        let at = nodes
+            .get(&update.focus.0)
+            .and_then(|n| n.active_descendant())
+            .map(|d| d.0)
+            .filter(|d| nodes.contains_key(d))
+            .unwrap_or(update.focus.0);
+        let (keep, left_out) = chosen(&nodes, root, at);
 
         let mut next: Vec<(u64, Element)> = Vec::with_capacity(keep.len() + 1);
         let mut polite = Vec::new();
@@ -382,7 +397,9 @@ impl Mirror {
         gone.sort_unstable();
         edits.extend(gone.into_iter().map(Edit::Remove));
 
-        let focus = Some(update.focus.0).filter(|f| *f != root && now.contains(f));
+        let focus = [at, update.focus.0]
+            .into_iter()
+            .find(|f| *f != root && now.contains(f));
         if focus != self.focus || focus.is_some_and(|f| fresh.contains(&f)) {
             self.focus = focus;
             edits.push(Edit::Focus(focus));

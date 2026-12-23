@@ -15,6 +15,8 @@ struct App {
     cuts: Cell<u32>,
     saved: Cell<bool>,
     rows: Cell<usize>,
+    /// Requests for the focus that reached egui.
+    asked: Cell<u32>,
 }
 
 struct Report {
@@ -39,6 +41,17 @@ impl Report {
 /// One pass of the app, with egui's plugins around it as eframe would have.
 fn frame(ctx: &egui::Context, app: &App) -> egui::FullOutput {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let asked = ui.input(|i| {
+            i.events
+                .iter()
+                .filter(|e| {
+                    matches!(e, egui::Event::AccessKitActionRequest(r)
+                        if r.action == egui::accesskit::Action::Focus)
+                })
+                .count()
+        });
+        app.asked
+            .set(app.asked.get() + u32::try_from(asked).unwrap_or(0));
         if ui.button("Cut").clicked() {
             app.cuts.set(app.cuts.get() + 1);
         }
@@ -216,6 +229,13 @@ fn checks(r: &mut Report) -> Option<()> {
     r.check(
         canvas.get_attribute("aria-activedescendant") == Some(cut.id()),
         "egui's focus is followed",
+    );
+    let asked = app.asked.get();
+    cut.focus().ok()?;
+    frame(&ctx, &app);
+    r.check(
+        asked == 1 && app.asked.get() == asked,
+        "focusing what already has the focus asks for nothing",
     );
 
     app.saved.set(true);

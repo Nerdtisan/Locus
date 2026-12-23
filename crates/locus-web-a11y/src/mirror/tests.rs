@@ -153,6 +153,46 @@ fn what_goes_is_removed_and_focus_is_followed() {
     assert!(!mirror.contains(3));
 }
 
+/// A list that keeps the focus and says which row it is on (the Objects
+/// list): the page is told the row, or its reader never hears the arrows.
+#[test]
+fn an_active_descendant_is_where_the_focus_is() {
+    let list = |active: Option<u64>| {
+        let mut list = node(Role::ListBox, "Objects list", &[3, 4]);
+        if let Some(row) = active {
+            list.set_active_descendant(NodeId(row));
+        }
+        tree(
+            vec![
+                (1, node(Role::GenericContainer, "", &[2])),
+                (2, list),
+                (3, node(Role::ListBoxOption, "Line", &[])),
+                (4, node(Role::ListBoxOption, "Circle", &[])),
+            ],
+            2,
+        )
+    };
+    let mut mirror = Mirror::default();
+    assert!(
+        mirror
+            .update(&list(Some(3)))
+            .contains(&Edit::Focus(Some(3)))
+    );
+    assert_eq!(mirror.update(&list(Some(4))), vec![Edit::Focus(Some(4))]);
+    // Scrolled away, or a row that is not in the tree: the list itself.
+    assert_eq!(mirror.update(&list(None)), vec![Edit::Focus(Some(2))]);
+    assert_eq!(mirror.update(&list(Some(9))), Vec::new());
+}
+
+/// The export's waiting line: text that can hold the focus.
+#[test]
+fn a_note_has_its_name() {
+    let mut mirror = Mirror::default();
+    let edits = mirror.update(&window(vec![(2, node(Role::Note, "Preparing", &[]))], 2));
+    assert_eq!(attribute(&edits, 2, "role"), Some("note"), "{edits:?}");
+    assert_eq!(attribute(&edits, 2, "aria-label"), Some("Preparing"));
+}
+
 #[test]
 fn a_live_region_speaks_when_it_changes_and_not_at_the_start() {
     let said = |text: &str, live| {
