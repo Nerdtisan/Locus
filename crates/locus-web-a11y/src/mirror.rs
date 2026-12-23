@@ -102,9 +102,7 @@ fn role(node: &Node) -> Option<&'static str> {
         Role::ComboBox | Role::EditableComboBox => "combobox",
         Role::ListBox => "listbox",
         Role::ListBoxOption | Role::MenuListOption => "option",
-        Role::Menu => "menu",
         Role::MenuItem => "menuitem",
-        Role::MenuBar => "menubar",
         Role::Tab => "tab",
         Role::TabList => "tablist",
         Role::Window | Role::Dialog => "dialog",
@@ -115,7 +113,9 @@ fn role(node: &Node) -> Option<&'static str> {
         Role::ListItem => "listitem",
         Role::Tree => "tree",
         Role::TreeItem => "treeitem",
-        Role::Group | Role::Pane => "group",
+        // egui's menu bar and drop-downs hold plain buttons, which a `menu`
+        // or `menubar` may not: a group until they are real menus (stage 2).
+        Role::Group | Role::Pane | Role::Menu | Role::MenuBar => "group",
         Role::Splitter => "separator",
         Role::ProgressIndicator => "progressbar",
         Role::Image => "img",

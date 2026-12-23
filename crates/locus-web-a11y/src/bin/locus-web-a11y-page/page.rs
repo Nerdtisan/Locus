@@ -92,6 +92,16 @@ fn now() -> f64 {
         .map_or(0.0, |p| p.now())
 }
 
+/// Press Tab on `target`; false when a listener took the key.
+fn tab(target: &HtmlElement) -> Option<bool> {
+    let init = web_sys::KeyboardEventInit::new();
+    init.set_key("Tab");
+    init.set_bubbles(true);
+    init.set_cancelable(true);
+    let event = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init).ok()?;
+    target.dispatch_event(&event).ok()
+}
+
 fn switch() -> Option<HtmlElement> {
     by_id("locus-ax-switch")?.dyn_into().ok()
 }
@@ -116,12 +126,27 @@ fn checks(r: &mut Report) -> Option<()> {
         "off: only the button is there",
     );
     r.check(
-        canvas.next_element_sibling().is_some_and(|e| {
-            e.id() == "locus-ax-style"
-                && e.next_element_sibling()
-                    .is_some_and(|b| b.id() == "locus-ax-switch")
-        }),
-        "off: the button comes after the canvas, so Tab reaches the canvas first",
+        canvas
+            .owner_document()
+            .and_then(|d| d.body())
+            .and_then(|b| b.first_element_child())
+            .is_some_and(|b| b.id() == "locus-ax-switch"),
+        "off: the button is first in the page",
+    );
+    canvas.focus().ok()?;
+    let first = tab(&canvas)?;
+    r.check(
+        !first
+            && document
+                .active_element()
+                .is_some_and(|e| e.id() == "locus-ax-switch"),
+        "the first Tab goes to the button",
+    );
+    canvas.focus().ok()?;
+    let second = tab(&canvas)?;
+    r.check(
+        second && document.active_element().is_some_and(|e| e.id() == CANVAS),
+        "later Tabs are left to the app",
     );
     let hidden = button.offset_width() <= 1;
     button.focus().ok()?;

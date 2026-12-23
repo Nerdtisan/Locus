@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use egui::accesskit::{TreeId, TreeInfo};
+use egui::accesskit::{Node, Role, TreeId, TreeInfo};
 
 fn run(ctx: &egui::Context, add: impl FnMut(&mut egui::Ui)) -> TreeUpdate {
     let mut out = ctx.run_ui(egui::RawInput::default(), add);
@@ -273,5 +273,13 @@ fn nothing_writes_html() {
         "document.write",
     ] {
         assert!(!dom.contains(call), "{call} in dom.rs");
+    }
+}
+
+/// A `menu` or `menubar` may not hold plain buttons, as egui's do.
+#[test]
+fn menus_are_groups_until_their_items_are_menu_items() {
+    for menu in [Role::Menu, Role::MenuBar] {
+        assert_eq!(role(&Node::new(menu)), Some("group"));
     }
 }

@@ -79,9 +79,9 @@ fn focus_quietly(e: &Element) {
 /// Add the "Enable screen reader support" button for the canvas with this id,
 /// and switch on at once if this device chose it before.
 ///
-/// The button goes after the canvas, so the first Tab and the first click do
-/// what they did: Tab reaches the canvas first. A screen reader finds the
-/// button by reading the page, and Shift+Tab from a fresh page reaches it.
+/// The first Tab reaches the button and the second the app, which keeps Tab
+/// from then on. The button takes no room until it is focused, so a click on
+/// the canvas does what it did.
 pub fn install(ctx: &egui::Context, canvas: &str) {
     if let Err(e) = try_install(ctx, canvas) {
         web_sys::console::warn_2(&"locus: no screen reader button".into(), &e);
@@ -98,7 +98,8 @@ fn try_install(ctx: &egui::Context, canvas: &str) -> Result<(), JsValue> {
     button.set_attribute("type", "button")?;
     button.set_attribute("class", "locus-ax-hidden")?;
     button.set_text_content(Some(ENABLE));
-    body.append_child(&button)?;
+    // First in the page, so it is read first and Tab goes from it to the app.
+    body.insert_before(&button, body.first_child().as_ref())?;
     STATE.with_borrow_mut(|s| canvas.clone_into(&mut s.canvas));
 
     let click = {
@@ -126,6 +127,7 @@ fn try_install(ctx: &egui::Context, canvas: &str) -> Result<(), JsValue> {
     button.add_event_listener_with_callback("click", click.as_ref().unchecked_ref())?;
     // The button lives as long as the page.
     click.forget();
+    first_tab(&button)?;
 
     if storage()
         .and_then(|s| s.get_item(STORED).ok().flatten())
@@ -134,6 +136,45 @@ fn try_install(ctx: &egui::Context, canvas: &str) -> Result<(), JsValue> {
     {
         set(ctx, &button, true);
     }
+    Ok(())
+}
+
+/// eframe focuses the app as it loads and takes Tab there, so page order alone
+/// never reaches the button. Hand it the first Tab, unless a click or another
+/// key came before it.
+fn first_tab(button: &Element) -> Result<(), JsValue> {
+    let window = web_sys::window().ok_or("no window")?;
+    let button = button.clone();
+    let mut armed = true;
+    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+        if !armed {
+            return;
+        }
+        let Some(key) = ev.dyn_ref::<web_sys::KeyboardEvent>() else {
+            armed = false;
+            return;
+        };
+        // Holding a modifier down is not yet a key press.
+        if matches!(key.key().as_str(), "Shift" | "Control" | "Alt" | "Meta") {
+            return;
+        }
+        armed = false;
+        let plain = !(key.shift_key() || key.ctrl_key() || key.alt_key() || key.meta_key());
+        if key.key() == "Tab" && plain {
+            ev.prevent_default();
+            ev.stop_propagation();
+            focus_quietly(&button);
+        }
+    });
+    for event in ["keydown", "pointerdown"] {
+        // Capture, to come before eframe's own listeners.
+        window.add_event_listener_with_callback_and_bool(
+            event,
+            closure.as_ref().unchecked_ref(),
+            true,
+        )?;
+    }
+    closure.forget();
     Ok(())
 }
 
