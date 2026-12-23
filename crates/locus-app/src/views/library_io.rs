@@ -126,7 +126,7 @@ impl LibraryIo {
                 .resizable(false)
                 .show(ctx, |ui| {
                     done = crate::dialog::closes(ui);
-                    if let Some(o) = export_ui(ui, e, &settings.library) {
+                    if let Some(o) = export_ui(ui, e, &settings.library, &mut done) {
                         out = Some(o);
                         done = true;
                     }
@@ -225,7 +225,7 @@ fn file_name(kinds: &BTreeSet<LibKind>) -> String {
     }
 }
 
-fn export_ui(ui: &mut Ui, e: &mut Export, lib: &Library) -> Option<Out> {
+fn export_ui(ui: &mut Ui, e: &mut Export, lib: &Library, close: &mut bool) -> Option<Out> {
     ui.label("What goes into the file:");
     for kind in KINDS {
         let n = kind.len(lib);
@@ -252,9 +252,17 @@ fn export_ui(ui: &mut Ui, e: &mut Export, lib: &Library) -> Option<Out> {
         .collect();
     ui.separator();
     let go = ui
-        .add_enabled(!chosen.is_empty(), egui::Button::new("Export…"))
-        .on_disabled_hover_text("Nothing to export")
-        .clicked();
+        .horizontal(|ui| {
+            let go = ui
+                .add_enabled(!chosen.is_empty(), egui::Button::new("Export…"))
+                .on_disabled_hover_text("Nothing to export")
+                .clicked();
+            // With an empty library everything else here is greyed: the
+            // keyboard has this to be on (#847).
+            *close |= ui.button("Close").clicked();
+            go
+        })
+        .inner;
     go.then(|| Out::Write {
         name: file_name(&chosen.iter().copied().collect()),
         text: library::write(&library::subset(lib, &chosen)),
@@ -333,21 +341,23 @@ fn import_ui(ui: &mut Ui, i: &mut Import, ours: &Library) -> Option<Step> {
         .max_height((ui.available_height() - bottom).max(80.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            for kind in KINDS {
-                let rows: Vec<usize> = (0..i.plan.items.len())
-                    .filter(|n| i.plan.items[*n].kind == kind)
-                    .collect();
-                if rows.is_empty() {
-                    continue;
+            crate::theme::follow_focus_in(ui, |ui| {
+                for kind in KINDS {
+                    let rows: Vec<usize> = (0..i.plan.items.len())
+                        .filter(|n| i.plan.items[*n].kind == kind)
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    ui.label(RichText::new(kind.label()).strong());
+                    for n in rows {
+                        let item = i.plan.items[n].clone();
+                        ui.push_id(("import", n), |ui| {
+                            item_row(ui, &item, &i.theirs, ours, &mut i.choices[n]);
+                        });
+                    }
                 }
-                ui.label(RichText::new(kind.label()).strong());
-                for n in rows {
-                    let item = i.plan.items[n].clone();
-                    ui.push_id(("import", n), |ui| {
-                        item_row(ui, &item, &i.theirs, ours, &mut i.choices[n]);
-                    });
-                }
-            }
+            })
         });
     ui.separator();
     let (added, replaced) =

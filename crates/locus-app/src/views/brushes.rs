@@ -638,38 +638,40 @@ impl BrushesView {
             .max_height((ui.available_height() - 210.0).max(80.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                if self.show != Show::Library {
-                    ui.label(RichText::new("IN THIS DOCUMENT").small().strong());
-                    let mut any = false;
-                    for (id, b) in app.document().brushes().iter().filter(|(_, b)| hit(b)) {
-                        any = true;
-                        let n = brush_paths(app.document(), *id);
-                        let mut tag = super::canvas::count(n, "use", "uses");
-                        if twin(settings, b).is_some_and(|t| t != *b) {
-                            tag.push_str(", edited");
+                crate::theme::follow_focus_in(ui, |ui| {
+                    if self.show != Show::Library {
+                        ui.label(RichText::new("IN THIS DOCUMENT").small().strong());
+                        let mut any = false;
+                        for (id, b) in app.document().brushes().iter().filter(|(_, b)| hit(b)) {
+                            any = true;
+                            let n = brush_paths(app.document(), *id);
+                            let mut tag = super::canvas::count(n, "use", "uses");
+                            if twin(settings, b).is_some_and(|t| t != *b) {
+                                tag.push_str(", edited");
+                            }
+                            if self.row(ui, Pick::Doc(*id), b, &tag, new) {
+                                clicked = Some(Pick::Doc(*id));
+                            }
                         }
-                        if self.row(ui, Pick::Doc(*id), b, &tag, new) {
-                            clicked = Some(Pick::Doc(*id));
-                        }
-                    }
-                    if !any {
-                        ui.weak("None yet. Click a library brush to use it.");
-                    }
-                }
-                if self.show != Show::Document {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("LIBRARY").small().strong());
-                    for b in all_library(settings).iter().filter(|b| hit(b)) {
-                        let tag = if library::is_starter(b.uid) {
-                            "bundled"
-                        } else {
-                            ""
-                        };
-                        if self.row(ui, Pick::Lib(b.uid), b, tag, new) {
-                            clicked = Some(Pick::Lib(b.uid));
+                        if !any {
+                            ui.weak("None yet. Click a library brush to use it.");
                         }
                     }
-                }
+                    if self.show != Show::Document {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("LIBRARY").small().strong());
+                        for b in all_library(settings).iter().filter(|b| hit(b)) {
+                            let tag = if library::is_starter(b.uid) {
+                                "bundled"
+                            } else {
+                                ""
+                            };
+                            if self.row(ui, Pick::Lib(b.uid), b, tag, new) {
+                                clicked = Some(Pick::Lib(b.uid));
+                            }
+                        }
+                    }
+                })
             });
         let mut ids = app.brush_targets();
         // Dropped on a path: the canvas selected it; draw it, whichever tool

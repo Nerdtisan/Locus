@@ -164,8 +164,9 @@ impl Background {
         true
     }
 
-    /// The line to show about the wait, once it is long enough to mention.
-    pub(super) fn waiting(&mut self, ui: &mut egui::Ui) {
+    /// The line to show about the wait, once it is long enough to mention:
+    /// what was said, if it was.
+    pub(super) fn waiting(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
         let text = match self.worker {
             Some(Worker::Write { id, .. }) if self.order.as_ref().is_some_and(|o| o.0 == id) => {
                 WRITING
@@ -177,7 +178,7 @@ impl Background {
         if now - since < SHOW_AFTER {
             ui.ctx()
                 .request_repaint_after(Duration::from_secs_f64(SHOW_AFTER - (now - since)));
-            return;
+            return None;
         }
         ui.horizontal(|ui| {
             ui.spinner();
@@ -195,6 +196,7 @@ impl Background {
             Some(Worker::Write { job, .. }) => job.said(),
             None => {}
         }
+        Some(text)
     }
 
     pub(super) fn quiet(&mut self) {
@@ -522,6 +524,7 @@ impl FileIo {
             picker,
             per_layer,
             accepted: None,
+            wait: Default::default(),
         });
     }
 
@@ -541,7 +544,7 @@ impl FileIo {
         crate::dialog::Dialog::new("Export")
             .short()
             .show(ctx, |ui| {
-                self.background.waiting(ui);
+                super::wait::waiting_line(ui, &mut self.background);
                 let kind = crate::dialog::Confirm::Primary;
                 // Esc answers too.
                 cancel = crate::dialog::footer(ui, "Cancel", "", kind, Ok(())).is_some();

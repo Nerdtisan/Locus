@@ -23,8 +23,8 @@
 //! window keeps its size the same way. Stored sizes are bounded.
 
 use egui::{
-    Align, Align2, Context, Id, Key, Layout, Modifiers, Pos2, RichText, Ui, Vec2, ViewportBuilder,
-    ViewportCommand, ViewportId, vec2,
+    Align, Align2, Context, Event, Id, Key, Layout, Modifiers, Pos2, RichText, Ui, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId, vec2,
 };
 
 /// Margin between the content and the OS window edge, in points.
@@ -186,8 +186,12 @@ impl<'open> Dialog<'open> {
             w = w.open(open);
         }
         let fill = self.resizable;
+        let new = opening(ctx, ViewportId(id));
+        note_moved(ctx, id, new || self.front);
         let shown = w.show(ctx, |ui| {
+            let held = ui.memory(|m| m.focused()).is_some();
             let r = add(ui);
+            take_keyboard(ui, held);
             // A resizable window would shrink to short content; fill it, so
             // it opens at its size and then follows the user's (#361).
             if fill {
@@ -216,7 +220,9 @@ impl<'open> Dialog<'open> {
         let refocus = ctx
             .data_mut(|d| d.remove_temp::<bool>(Id::unique(REFOCUS)))
             .unwrap_or(false);
-        if refocus {
+        // Nor may a control behind keep it as the message opens: it would
+        // lose it a frame later, after the safe button had been passed by.
+        if opening || refocus {
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
                     m.surrender_focus(f);
@@ -226,6 +232,7 @@ impl<'open> Dialog<'open> {
         // This frame's keys were held back from the app behind; this window
         // reads them, then they are held back again.
         give_keys(ctx);
+        note_moved(ctx, id, opening || refocus);
         ctx.data_mut(|d| {
             d.insert_temp(Id::unique(MODAL_OPENING), opening || refocus);
             d.insert_temp(Id::unique(IN_MODAL), true);
@@ -294,14 +301,24 @@ impl<'open> Dialog<'open> {
             .with_minimize_button(false);
         let fit = !self.resizable;
         let remember = self.resizable;
+        // Asked for again, it starts over as if it had just opened (#847).
+        let afresh = hidden || self.front;
         let mut add = Some(add);
         let (out, closed) = ctx.show_viewport_immediate(id, builder, |ui, _class| {
             note_focus(ui.ctx());
             note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
+            // A window that was closed still remembers where its keyboard
+            // was, Cancel say: it opens as it did the first time (#847).
+            if hidden && let Some(was) = ui.memory(|m| m.focused()) {
+                ui.memory_mut(|m| m.surrender_focus(was));
+            }
+            note_moved(ui.ctx(), Id::unique(id), afresh);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
+                let held = ui.memory(|m| m.focused()).is_some();
                 let r = add.take().map(|f| f(ui));
+                take_keyboard(ui, held);
                 (r, ui.min_rect())
             });
             let (r, used) = inner.inner;
@@ -330,6 +347,100 @@ impl<'open> Dialog<'open> {
             });
         }
         out
+    }
+}
+
+/// Whether the person has moved since the dialog being drawn opened.
+const ACTED_NOW: &str = "locus-dialog-acted";
+
+/// Something the person did: the keyboard stays where they have it from then
+/// on. Enter and Esc move nothing.
+fn moved(event: &Event) -> bool {
+    match event {
+        Event::Key {
+            key, pressed: true, ..
+        } => !matches!(key, Key::Enter | Key::Escape),
+        Event::PointerButton { pressed: true, .. }
+        | Event::Text(_)
+        | Event::Paste(_)
+        | Event::Touch { .. }
+        | Event::AccessKitActionRequest(_) => true,
+        _ => false,
+    }
+}
+
+/// Call before drawing a dialog's content, inside its window. `afresh`
+/// forgets what the person did before.
+fn note_moved(ctx: &Context, dialog: Id, afresh: bool) {
+    let key = dialog.with("locus-acted");
+    let acted = !afresh
+        && (ctx.data_mut(|d| d.get_temp::<bool>(key)) == Some(true)
+            || ctx.input(|i| i.events.iter().any(moved)));
+    ctx.data_mut(|d| {
+        d.insert_temp(key, acted);
+        d.insert_temp(Id::unique(ACTED_NOW), acted);
+        d.insert_temp(Id::unique(ACTED_KEY), key);
+    });
+}
+
+/// Which dialog [`ACTED_NOW`] is about.
+const ACTED_KEY: &str = "locus-dialog-acted-key";
+
+/// The program has taken the control the person was on: the keyboard is
+/// the dialog's to place again (#847).
+fn taken_away(ctx: &Context) {
+    ctx.data_mut(|d| {
+        if let Some(key) = d.get_temp::<Id>(Id::unique(ACTED_KEY)) {
+            d.insert_temp(key, false);
+        }
+    });
+    ctx.request_repaint();
+}
+
+/// `None` until a dialog has been drawn.
+pub(crate) fn acted_here(ui: &Ui) -> Option<bool> {
+    ui.data(|d| d.get_temp::<bool>(Id::unique(ACTED_NOW)))
+}
+
+/// Gives `r` the keyboard, and asks for a frame to see that it stayed.
+fn give(r: &egui::Response) {
+    if r.enabled() {
+        r.request_focus();
+        r.ctx.request_repaint();
+    }
+}
+
+/// While the person hasn't moved, a dialog in which nothing has the keyboard
+/// gives it to its first control (#847): however it was lost, it doesn't
+/// stay lost. A dialog with a safe button has put it there already.
+/// `held` says something had it before the content was drawn: if it has gone
+/// since, what is drawn above it gets the next pass to take it first.
+fn take_keyboard(ui: &Ui, held: bool) {
+    let ctx = ui.ctx();
+    if acted_here(ui) == Some(false)
+        && ui.is_visible()
+        && !modal_open(ctx)
+        && !question_drawn(ctx)
+        && !ui.input(|i| i.key_down(Key::Enter))
+        && ctx.memory(|m| m.focused()).is_none()
+    {
+        if held {
+            ctx.request_repaint();
+            return;
+        }
+        // Of what was just drawn in it: not a title bar's buttons.
+        let (layer, area) = (ui.layer_id(), ui.min_rect());
+        let first = ctx.viewport(|v| {
+            let mut drawn = v.this_pass.widgets.get_layer(layer);
+            drawn
+                .find(|w| w.enabled && w.sense.is_focusable() && area.intersects(w.rect))
+                .map(|w| w.id)
+        });
+        let Some(first) = first else {
+            return;
+        };
+        ctx.memory_mut(|m| m.request_focus(first));
+        ctx.request_repaint();
     }
 }
 
@@ -384,6 +495,16 @@ pub(crate) fn closes(ui: &Ui) -> bool {
     keys(ui, Confirm::Primary, false) == Some(Answer::Cancel)
 }
 
+fn hand_key() -> Id {
+    Id::unique("locus.dialog.hand-over")
+}
+
+/// The next [`footer`] takes the keyboard to the button the dialog would have
+/// opened on: for a window that had to wait before it could say which (#844).
+pub(crate) fn hand_to_footer(ui: &Ui) {
+    ui.data_mut(|d| d.insert_temp(hand_key(), true));
+}
+
 /// A dialog's buttons, at the right: `cancel`, then `confirm`, filled with
 /// the accent when it is the safe primary action. `ok` is `Err(why)` while it
 /// can't run yet, shown on hover. Reads [`keys`] too.
@@ -397,6 +518,19 @@ pub(crate) fn footer(
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
+    // In a dialog, on any pass while the person hasn't moved (#847).
+    let claims = match acted_here(ui) {
+        Some(acted) => !acted && ui.is_visible() && !ui.input(|i| i.key_down(Key::Enter)),
+        None => opens,
+    };
+    // Kept while this is a pass that only measures: a button that isn't
+    // shown can't hold the keyboard (#847).
+    let handed =
+        ui.is_visible() && ui.data_mut(|d| d.remove_temp::<bool>(hand_key())) == Some(true);
+    // Asked before the buttons are drawn: a button that has just been
+    // disabled loses the keyboard here, and whatever is drawn above gets the
+    // next pass to take it first.
+    let nobody = ui.memory(|m| m.focused()).is_none();
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -409,6 +543,10 @@ pub(crate) fn footer(
             Confirm::Destructive => egui::Button::new(confirm),
         };
         let r = ui.add_enabled(ok.is_ok(), button);
+        // Disabled with the keyboard on it: that wasn't the person's doing.
+        if ok.is_err() && r.lost_focus() {
+            taken_away(ui.ctx());
+        }
         // A screen reader reads a focused button with its description, so the
         // message is heard with the button the dialog opens on (#642).
         if let Some(said) = &said {
@@ -418,8 +556,8 @@ pub(crate) fn footer(
         // The safe button has the keyboard when the dialog opens, unless a
         // field already took it (#642). A destructive confirm is not it.
         let safe_confirm = kind == Confirm::Primary && ok.is_ok();
-        if opens && safe_confirm && ui.memory(|m| m.focused()).is_none() {
-            r.request_focus();
+        if safe_confirm && (handed || claims && nobody) {
+            give(&r);
         }
         match ok {
             Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
@@ -430,8 +568,12 @@ pub(crate) fn footer(
         }
         if !cancel.is_empty() {
             let c = ui.button(cancel);
-            if opens && !safe_confirm && ui.memory(|m| m.focused()).is_none() {
-                c.request_focus();
+            if !safe_confirm && (handed || claims && nobody) {
+                give(&c);
+            }
+            // It was lost on this pass: look again on the next.
+            if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
+                c.ctx.request_repaint();
             }
             if c.clicked() {
                 answer = Some(Answer::Cancel);
@@ -464,7 +606,7 @@ pub(crate) fn body<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::ScrollArea::vertical()
         .max_height(most)
         .auto_shrink([false, true])
-        .show(ui, add)
+        .show(ui, |ui| crate::theme::follow_focus_in(ui, add))
         .inner
 }
 
@@ -476,11 +618,24 @@ fn opened_key(ui: &Ui) -> Id {
     ui.scope_id().with("locus-dialog-seen")
 }
 
+/// The pass being drawn, as the main window counts them. A window's own
+/// count starts again from nothing once it has been closed, so a number kept
+/// from the last time it was open can't be compared with it (#847): ask
+/// this wherever something is "seen since the last pass".
+pub(crate) fn pass_nr(ctx: &Context) -> u64 {
+    ctx.cumulative_pass_nr_for(ViewportId::ROOT)
+}
+
 /// True on the first frame this dialog's footer is drawn since it last was
 /// closed: the frame to give its safe button the keyboard. Keyed by the
 /// dialog's own id and the pass counter, so reopening counts as opening.
 fn opens_now(ui: &Ui) -> bool {
-    let now = ui.ctx().cumulative_pass_nr();
+    // A pass that only measures shows no button to hold the keyboard: the
+    // window opens on the first one that does (#847).
+    if !ui.is_visible() {
+        return false;
+    }
+    let now = pass_nr(ui.ctx());
     let last = ui.ctx().data_mut(|d| {
         let last = d.get_temp::<u64>(opened_key(ui));
         d.insert_temp(opened_key(ui), now);
@@ -541,7 +696,7 @@ const REFOCUS: &str = "locus-modal-refocus";
 /// True on the first pass a modal is drawn since it last closed.
 fn modal_opening(ctx: &Context, id: Id) -> bool {
     let key = id.with("last-pass");
-    let now = ctx.cumulative_pass_nr();
+    let now = pass_nr(ctx);
     let last = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(key);
         d.insert_temp(key, now);
@@ -652,6 +807,7 @@ pub(crate) fn block_a_new_question(ui: &mut Ui, waiting: bool) {
         return;
     }
     ui.disable();
+    crate::theme::input_dropped(&ctx);
     ctx.input_mut(|i| {
         i.events.retain(|e| {
             !is_key_event(e) && !matches!(e, egui::Event::PointerButton { pressed: true, .. })
@@ -699,6 +855,8 @@ fn keep_keys(ctx: &Context) {
 }
 
 const FOCUS: &str = "locus-window-focused";
+#[cfg(not(target_arch = "wasm32"))]
+const SYSTEM_DIALOGS: &str = "locus-system-dialogs-seen";
 /// The Locus window, other than the main one, that was last in use.
 const IN_USE: &str = "locus-window-in-use";
 /// The Locus windows drawn on this pass.
@@ -723,6 +881,27 @@ pub(crate) fn note_focus(ctx: &Context) {
     });
     if ctx.input(|i| i.focused) {
         ctx.data_mut(|d| d.insert_temp(Id::unique(FOCUS), id));
+    }
+    keep_window_focus(ctx, id);
+}
+
+/// A question greys every window, and egui takes the keyboard focus from what
+/// it greys. Put it back where it was in this window once the question has
+/// gone, so the keyboard carries on from there and its ring shows (#847).
+fn keep_window_focus(ctx: &Context, window: ViewportId) {
+    let key = Id::unique(window).with("locus-window-widget");
+    if modal_open(ctx) || question_drawn(ctx) {
+        ctx.data_mut(|d| d.insert_temp(key.with("covered"), true));
+        return;
+    }
+    let now = ctx.memory(|m| m.focused());
+    if ctx.data_mut(|d| d.remove_temp::<bool>(key.with("covered"))) == Some(true) {
+        let was = ctx.data_mut(|d| d.get_temp::<Option<Id>>(key)).flatten();
+        if let (None, Some(was)) = (now, was) {
+            ctx.memory_mut(|m| m.request_focus(was));
+        }
+    } else {
+        ctx.data_mut(|d| d.insert_temp(key, now));
     }
 }
 
@@ -835,6 +1014,25 @@ pub(crate) fn app_focused(ctx: &Context) -> bool {
     other.is_some() || main
 }
 
+/// A system dialog is owned by the main window, so closing it gives the main
+/// window the focus, and hides the Locus window it was opened from behind it.
+/// Give that window the focus back (#844). Call once a frame, after
+/// [`app_focused`], with [`crate::owner::opened`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn return_from_system_dialog(ctx: &Context, opened: u64) {
+    let seen = ctx.data_mut(|d| {
+        let key = Id::unique(SYSTEM_DIALOGS);
+        let seen = d.get_temp::<u64>(key);
+        d.insert_temp(key, opened);
+        seen
+    });
+    if seen.is_some_and(|s| s != opened)
+        && let Some(id) = ctx.data_mut(|d| d.get_temp::<ViewportId>(Id::unique(IN_USE)))
+    {
+        ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+}
+
 /// True on the frame an OS-window viewport opens (it wasn't shown on the
 /// previous pass). egui-winit creates a new window visible before it knows
 /// the monitor's scale, so it would appear at the OS default place and size
@@ -843,7 +1041,7 @@ pub(crate) fn app_focused(ctx: &Context) -> bool {
 /// pass counter, so a dialog or pane that closes and reopens hides again.
 pub(crate) fn opening(ctx: &Context, id: ViewportId) -> bool {
     let key = Id::unique(id).with("locus-last-pass");
-    let now = ctx.cumulative_pass_nr();
+    let now = pass_nr(ctx);
     let last = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(key);
         d.insert_temp(key, now);

@@ -25,6 +25,21 @@ type Parent = Box<
 
 static OWNER: Mutex<Option<Parent>> = Mutex::new(None);
 
+thread_local! {
+    static OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many system dialogs the UI thread has made. The window each was opened
+/// from takes the focus back (`dialog::return_from_system_dialog`, #844).
+pub(crate) fn opened() -> u64 {
+    OPENED.get()
+}
+
+/// Count one more system dialog.
+pub(crate) fn count() {
+    OPENED.set(OPENED.get() + 1);
+}
+
 /// Remember the root window. Call once a frame from the UI thread; it is
 /// cheap and only the first call keeps anything.
 pub(crate) fn remember(frame: &eframe::Frame) {
@@ -44,6 +59,7 @@ pub(crate) fn remember(frame: &eframe::Frame) {
 
 /// A file picker owned by the Locus window.
 pub(crate) fn file_dialog() -> rfd::FileDialog {
+    count();
     let owner = OWNER.lock().unwrap_or_else(PoisonError::into_inner);
     match owner.as_ref() {
         Some(own) => own(rfd::FileDialog::new(), rfd::MessageDialog::new()).0,
@@ -53,6 +69,7 @@ pub(crate) fn file_dialog() -> rfd::FileDialog {
 
 /// A message box owned by the Locus window.
 pub(crate) fn message_dialog() -> rfd::MessageDialog {
+    count();
     let owner = OWNER.lock().unwrap_or_else(PoisonError::into_inner);
     match owner.as_ref() {
         Some(own) => own(rfd::FileDialog::new(), rfd::MessageDialog::new()).1,

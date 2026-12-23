@@ -546,7 +546,9 @@ impl Manager {
         egui::ScrollArea::vertical()
             .id_salt("profile-editor")
             .show(ui, |ui| {
-                ui.add_enabled_ui(!builtin, |ui| fields(ui, &mut p, exporters));
+                crate::theme::follow_focus_in(ui, |ui| {
+                    ui.add_enabled_ui(!builtin, |ui| fields(ui, &mut p, exporters));
+                })
             });
         // What is saved now, after a Save above.
         let stored = profile::find(&id, &settings.library.machines).unwrap_or(saved);
