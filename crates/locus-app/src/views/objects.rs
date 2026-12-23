@@ -498,11 +498,10 @@ impl ObjectsView {
                                 if self.cursor == Some(id) {
                                     cursor_row = Some(r.id);
                                     if focused && crate::theme::window_in_use(ui.ctx()) {
-                                        ui.painter().rect_stroke(
+                                        crate::theme::paint_ring(
+                                            ui.painter(),
                                             r.rect,
-                                            3.0,
-                                            ui.visuals().selection.stroke,
-                                            egui::StrokeKind::Inside,
+                                            crate::theme::RingSide::Inside,
                                         );
                                     }
                                 }

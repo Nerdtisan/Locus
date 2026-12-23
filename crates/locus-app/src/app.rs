@@ -3525,6 +3525,127 @@ mod clicks {
             to
         }
 
+        /// A frame without the boxes the rig paints over widgets to record
+        /// their names, for reading colours. The names come back after.
+        fn clean_frame(rig: &mut Rig) -> egui::FullOutput {
+            let boxes = |ctx: &egui::Context, on: bool| {
+                ctx.all_styles_mut(|s| {
+                    s.debug.show_interactive_widgets = on;
+                    s.debug.warn_if_rect_changes_id = on && cfg!(debug_assertions);
+                });
+            };
+            boxes(&rig.ctx, false);
+            // The second: a warning is about the frame before.
+            rig.frame(Vec::new());
+            let out = rig.frame(Vec::new());
+            boxes(&rig.ctx, true);
+            rig.frame(Vec::new());
+            out
+        }
+
+        /// The colour the rectangles of a frame leave at `p`. Words and
+        /// icons are not looked at: a ring is compared with fills and edges.
+        /// Nor is a pane's own outline, in the ring's colour round the whole
+        /// of the ring: it is a focus mark itself.
+        fn colour_at(
+            out: &egui::FullOutput,
+            base: egui::Color32,
+            p: Pos2,
+            (colour, ring): (egui::Color32, Rect),
+        ) -> egui::Color32 {
+            fn over(top: egui::Color32, under: egui::Color32) -> egui::Color32 {
+                let keep = f32::from(255 - top.a()) / 255.0;
+                let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * keep).round() as u8;
+                egui::Color32::from_rgb(
+                    mix(top.r(), under.r()),
+                    mix(top.g(), under.g()),
+                    mix(top.b(), under.b()),
+                )
+            }
+            fn walk(s: &egui::Shape, p: Pos2, pane: (egui::Color32, Rect), at: &mut egui::Color32) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, p, pane, at)),
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == pane.0
+                            && r.rect.width() > pane.1.width() + 4.0
+                            && r.rect.expand(1.0).contains_rect(pane.1) => {}
+                    egui::Shape::Rect(r) => {
+                        if r.rect.contains(p) {
+                            *at = over(r.fill, *at);
+                        }
+                        let w = r.stroke.width;
+                        let (out, within) = match r.stroke_kind {
+                            egui::StrokeKind::Inside => (r.rect, r.rect.shrink(w)),
+                            egui::StrokeKind::Outside => (r.rect.expand(w), r.rect),
+                            egui::StrokeKind::Middle => {
+                                (r.rect.expand(w / 2.0), r.rect.shrink(w / 2.0))
+                            }
+                        };
+                        if w > 0.0 && out.contains(p) && !within.contains(p) {
+                            *at = over(r.stroke.color, *at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut at = base;
+            for c in &out.shapes {
+                if c.clip_rect.contains(p) {
+                    walk(&c.shape, p, (colour, ring), &mut at);
+                }
+            }
+            at
+        }
+
+        /// WCAG 2 contrast of two opaque colours.
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+            let light = |c: egui::Color32| {
+                let lin = |v: u8| {
+                    let v = f32::from(v) / 255.0;
+                    if v <= 0.040_45 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+            };
+            let (a, b) = (light(a), light(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        /// Does the ring stand out from what is just inside and just outside
+        /// it, on every side (3:1, WCAG 1.4.11)? `ring` is the edge its
+        /// stroke starts from; `inner` and `outer` are how far outward of it to look.
+        fn hidden(
+            rig: &Rig,
+            out: &egui::FullOutput,
+            ring: Rect,
+            (inner, outer): (f32, f32),
+        ) -> Option<String> {
+            let visuals = rig.ctx.global_style().visuals.clone();
+            let (colour, base) = (visuals.selection.stroke.color, visuals.panel_fill);
+            let c = ring.center();
+            for (side, at, away) in [
+                ("left", pos2(ring.left(), c.y), vec2(-1.0, 0.0)),
+                ("right", pos2(ring.right(), c.y), vec2(1.0, 0.0)),
+                ("top", pos2(c.x, ring.top()), vec2(0.0, -1.0)),
+                ("bottom", pos2(c.x, ring.bottom()), vec2(0.0, 1.0)),
+            ] {
+                for (where_, step) in [("inside", inner), ("outside", outer)] {
+                    let p = at + away * step;
+                    if !rig.ctx.content_rect().contains(p) {
+                        continue;
+                    }
+                    let ratio = contrast(colour, colour_at(out, base, p, (colour, ring)));
+                    if ratio < 3.0 {
+                        return Some(format!("ring {ratio:.2}:1 {where_} its {side} edge"));
+                    }
+                }
+            }
+            None
+        }
+
         fn name(rig: &Rig, id: egui::Id) -> String {
             rig.ctx.viewport(|v| {
                 let at = v.prev_pass.widgets.get(id).map(|w| w.rect);
@@ -3569,12 +3690,22 @@ mod clicks {
                     .any(|(r, _)| r.expand(4.0).contains(w.rect.min) && r.width() > 50.0);
                 return (!outlined).then(|| "the pane has no outline".to_owned());
             }
-            let ringed = rings.iter().any(|(r, clip)| {
-                (r.min - w.rect.min).length() < 1.0
-                    && (r.max - w.rect.max).length() < 1.0
+            let round = w.rect.expand(crate::theme::FOCUS_GAP);
+            let ringed = rings.iter().find(|(r, clip)| {
+                (r.min - round.min).length() < 1.0
+                    && (r.max - round.max).length() < 1.0
                     && clip.intersect(*r).is_positive()
             });
-            (!ringed).then(|| "nothing drawn".to_owned())
+            let Some((ring, _)) = ringed else {
+                return Some("nothing drawn".to_owned());
+            };
+            let ring = *ring;
+            // A widget under a form window: the window hides its ring.
+            if rig.ctx.layer_id_at(w.rect.center()) != Some(w.layer_id) {
+                return None;
+            }
+            let clean = clean_frame(rig);
+            hidden(rig, &clean, ring, (-0.5, crate::theme::FOCUS_RING + 0.5))
         }
 
         /// Tab round the whole window; every stop that shows nothing.
@@ -3708,8 +3839,23 @@ mod clicks {
 
         #[test]
         fn every_stop_of_the_form_windows() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    form_windows(theme, high);
+                }
+            }
+        }
+
+        fn form_windows(theme: egui::Theme, high: bool) {
             use crate::actions::Shell;
-            let (without, _) = walk(&mut drawn(2));
+            let themed = || {
+                let mut rig = drawn(2);
+                rig.ctx.set_theme(theme);
+                crate::theme::set_high_contrast(&rig.ctx, high);
+                settle(&mut rig);
+                rig
+            };
+            let (without, _) = walk(&mut themed());
             for what in [
                 Shell::Preferences,
                 Shell::Export,
@@ -3717,13 +3863,17 @@ mod clicks {
                 Shell::PluginManager,
                 Shell::Mcp,
             ] {
-                let mut rig = drawn(2);
+                let mut rig = themed();
                 rig.app.state.view.shell.push(what);
                 settle(&mut rig);
                 let (seen, faults) = walk(&mut rig);
                 let own = seen.difference(&without).count();
                 assert!(own > 0, "{what:?}: Tab never got into the window");
-                assert!(faults.is_empty(), "{what:?}:\n{}", faults.join("\n"));
+                assert!(
+                    faults.is_empty(),
+                    "{what:?} {theme:?} high {high}:\n{}",
+                    faults.join("\n")
+                );
             }
         }
 
@@ -3749,6 +3899,81 @@ mod clicks {
             let mut rig = drawn(2);
             rig.open_objects();
             check(&mut rig, "Objects open", 80);
+        }
+
+        /// The cursor's row in the Objects list, selected and so filled.
+        #[test]
+        fn the_objects_row_mark_stands_out_from_its_fill() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    rig.open_objects();
+                    rig.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+                    settle(&mut rig);
+                    rig.key(Key::Enter, Modifiers::NONE);
+                    settle(&mut rig);
+                    let out = clean_frame(&mut rig);
+                    let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+                    // Within the list, which has the keyboard.
+                    let list = rig
+                        .ctx
+                        .memory(|m| m.focused())
+                        .and_then(|id| rig.ctx.read_response(id));
+                    let Some(list) = list else {
+                        panic!("the list has no keyboard")
+                    };
+                    let marks: Vec<Rect> = rings(&out, colour)
+                        .into_iter()
+                        .map(|(r, _)| r)
+                        .filter(|r| list.rect.contains_rect(*r) && r.height() < 30.0)
+                        .collect();
+                    let [mark] = marks[..] else {
+                        panic!("{theme:?} {high}: {} row marks", marks.len())
+                    };
+                    let ring = crate::theme::FOCUS_RING;
+                    assert_eq!(
+                        hidden(&rig, &out, mark, (-(ring + 0.5), 0.5)),
+                        None,
+                        "{theme:?} high {high}"
+                    );
+                }
+            }
+        }
+
+        /// Tab until the stop that `want` takes.
+        fn tab_until(rig: &mut Rig, want: impl Fn(&str, Rect) -> bool) -> egui::Id {
+            for _ in 0..300 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(rig);
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if let Some(r) = rig.ctx.read_response(id)
+                    && want(&name(rig, id), r.rect)
+                {
+                    return id;
+                }
+            }
+            panic!("never reached");
+        }
+
+        /// The button Export opens on is filled with the ring's own colour:
+        /// without a gap the two read as one, slightly bigger, button.
+        #[test]
+        fn the_export_buttons_ring_stands_out_from_its_fill() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    rig.app.state.view.shell.push(crate::actions::Shell::Export);
+                    settle(&mut rig);
+                    let export = tab_until(&mut rig, |s, _| s.contains("Export…"));
+                    assert_eq!(fault(&mut rig, export), None, "{theme:?} high {high}");
+                }
+            }
         }
 
         /// The rings in the next frame.

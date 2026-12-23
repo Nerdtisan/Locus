@@ -254,6 +254,62 @@ pub fn install(ctx: &egui::Context) {
 /// Width of the keyboard focus ring, in every theme (#847).
 pub(crate) const FOCUS_RING: f32 = 2.0;
 
+/// Panel colour left between a control and its ring (#847). Without it the
+/// ring round a filled control (a blue button, a chosen tool or row) is the
+/// same colour as the fill, and the control only looks a little bigger.
+pub(crate) const FOCUS_GAP: f32 = 2.0;
+
+/// Panel colour outside the ring, so that a neighbour's edge or fill never
+/// runs into it.
+const FOCUS_EDGE: f32 = 1.0;
+
+/// How far the ring, with the panel colour round it, reaches past a control.
+pub(crate) const FOCUS_REACH: f32 = FOCUS_GAP + FOCUS_RING + FOCUS_EDGE;
+
+/// Which side of a control's edge the ring goes.
+#[derive(Clone, Copy)]
+pub(crate) enum RingSide {
+    /// Round the control.
+    Outside,
+    /// Within it, for a row in a list, which has no room round it.
+    Inside,
+}
+
+/// The one way a focus ring is drawn: the ring, and the gap between it and
+/// the control.
+pub(crate) fn paint_ring(painter: &egui::Painter, rect: egui::Rect, side: RingSide) {
+    let visuals = &painter.ctx().global_style().visuals;
+    let ring = Stroke::new(FOCUS_RING, visuals.selection.stroke.color);
+    let gap = Stroke::new(FOCUS_GAP, visuals.panel_fill);
+    match side {
+        RingSide::Outside => {
+            painter.rect_stroke(rect, FIELD_RADIUS, gap, StrokeKind::Outside);
+            painter.rect_stroke(
+                rect.expand(FOCUS_GAP),
+                FIELD_RADIUS + FOCUS_GAP as u8,
+                ring,
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                rect.expand(FOCUS_GAP + FOCUS_RING),
+                FIELD_RADIUS + (FOCUS_GAP + FOCUS_RING) as u8,
+                Stroke::new(FOCUS_EDGE, visuals.panel_fill),
+                StrokeKind::Outside,
+            );
+        }
+        RingSide::Inside => {
+            painter.rect_stroke(rect, FIELD_RADIUS, ring, StrokeKind::Inside);
+            // Thinner within, or it would cover the row's words.
+            painter.rect_stroke(
+                rect.shrink(FOCUS_RING),
+                FIELD_RADIUS - FOCUS_RING as u8,
+                Stroke::new(1.0, visuals.panel_fill),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
 fn no_ring_key(id: egui::Id) -> egui::Id {
     id.with("locus-no-focus-ring")
 }
@@ -359,15 +415,10 @@ fn focus_ring(ctx: &egui::Context) {
     if r.rect.width() <= 2.0 || !r.interact_rect.is_positive() {
         return;
     }
-    let colour = ctx.global_style().visuals.selection.stroke.color;
-    ctx.layer_painter(r.layer_id)
-        .with_clip_rect(r.interact_rect.expand(FOCUS_RING + 1.0))
-        .rect_stroke(
-            r.rect,
-            FIELD_RADIUS,
-            Stroke::new(FOCUS_RING, colour),
-            StrokeKind::Outside,
-        );
+    let painter = ctx
+        .layer_painter(r.layer_id)
+        .with_clip_rect(r.interact_rect.expand(FOCUS_REACH + 1.0));
+    paint_ring(&painter, r.rect, RingSide::Outside);
 }
 
 /// The contents of a scroll area, which scrolls to the widget that the
@@ -391,7 +442,7 @@ pub(crate) fn follow_focus_in<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) ->
         && let Some(r) = ui.ctx().read_response(id)
         && r.rect.width() > 2.0
     {
-        ui.scroll_to_rect(r.rect.expand(FOCUS_RING + 2.0), None);
+        ui.scroll_to_rect(r.rect.expand(FOCUS_REACH + 2.0), None);
         ui.ctx().request_repaint();
     }
     out
@@ -1013,7 +1064,7 @@ fn follow_focus(ui: &Ui) {
     if let Some(r) = focused.and_then(|id| ui.ctx().read_response(id))
         && r.layer_id == ui.layer_id()
     {
-        ui.scroll_to_rect(r.rect.expand(2.0), None);
+        ui.scroll_to_rect(r.rect.expand(FOCUS_REACH), None);
     }
 }
 
