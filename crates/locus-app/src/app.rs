@@ -1468,7 +1468,7 @@ impl eframe::App for App {
         }
         // A save or export finished: said in the status bar's live region.
         if let Some(n) = self.files.take_done() {
-            self.state.say(n);
+            self.state.say_finished(n);
         }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).

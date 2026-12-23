@@ -49,6 +49,11 @@ pub struct AppState {
     pub(crate) tools: ToolState,
 }
 
+/// Said when an export finds kept regions that its own search does not
+/// (#811, ADR 0025).
+const REGIONS_CORRECTED: &str =
+    "Some closed areas were out of date and have been corrected. Check your fills.";
+
 impl Default for AppState {
     /// On the demo sketch: the fixture tests draw and constrain against.
     /// The app itself opens on [`AppState::untitled`].
@@ -1073,6 +1078,40 @@ impl AppState {
         if self.doc.regions_followup && !self.doc.sketcher.regions_pending() {
             self.finish_regions();
         }
+        self.mind_region_mismatches();
+    }
+
+    /// An export makes its own full search: hold the kept regions to it
+    /// (#811). True when they differ; the next frame puts them right.
+    pub(crate) fn check_regions(&self, full: &[locus_region::Region]) -> bool {
+        self.doc.sketcher.check_regions(full)
+    }
+
+    /// Report kept regions found different from a full search, and search
+    /// again where an export found them so (ADR 0025).
+    fn mind_region_mismatches(&mut self) {
+        let count = self.doc.sketcher.region_mismatches();
+        if self.doc.sketcher.heal_regions() {
+            self.rebuild();
+        }
+        if count > self.doc.mismatches_told {
+            // Counts only: nothing of the drawing is logged.
+            tracing::error!(count, "kept regions differed from a full search");
+            self.doc.mismatches_told = count;
+            self.doc.correction_untold = true;
+            self.say(REGIONS_CORRECTED.to_owned());
+        }
+    }
+
+    /// Say that a save or an export finished. A correction made since the
+    /// last such news is said again after it, so that this doesn't replace
+    /// it before it is read.
+    pub(crate) fn say_finished(&mut self, news: String) {
+        if std::mem::take(&mut self.doc.correction_untold) {
+            self.say(format!("{news}. {REGIONS_CORRECTED}"));
+        } else {
+            self.say(news);
+        }
     }
 
     /// The rest of a rebuild that waited for the regions.
@@ -1755,6 +1794,59 @@ mod tests {
     use crate::views::properties::describe;
     use crate::views::recipes::RecipesView;
     use locus_doc::RecipeKind;
+
+    /// #811: kept regions that an export's own search does not agree with
+    /// are put right, and the user is told, also after "Exported".
+    #[test]
+    fn a_region_mismatch_is_corrected_and_said() {
+        let mut c = AppState::default();
+        let ctx = egui::Context::default();
+        let frame = |c: &mut AppState| {
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| c.drive_regions(ui.ctx()))
+                .cleared();
+        };
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, geom| {
+            c.apply_reporting(&locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style: Default::default(),
+            });
+            c.document().entities().iter().map(|(id, _)| id).max()
+        };
+        let pos = Vec2::new(500.0, 500.0);
+        let center = add(&mut c, locus_doc::Geom::Point { pos });
+        if let Some(center) = center {
+            add(
+                &mut c,
+                locus_doc::Geom::Circle {
+                    center,
+                    radius: 10.0,
+                },
+            );
+        }
+        let mut full = locus_doc::regions::regions(c.document());
+        assert!(!c.check_regions(&full));
+        frame(&mut c);
+        assert_ne!(c.hint(), REGIONS_CORRECTED);
+
+        // Forced: the export's search has one area fewer than what is kept.
+        assert!(full.pop().is_some());
+        assert!(c.check_regions(&full));
+        frame(&mut c);
+        assert_eq!(c.hint(), REGIONS_CORRECTED);
+        assert_eq!(
+            c.doc.sketcher.regions(),
+            locus_doc::regions::regions(c.document())
+        );
+        c.say_finished("Exported SVG".to_owned());
+        assert_eq!(c.hint(), format!("Exported SVG. {REGIONS_CORRECTED}"));
+        // Once: the next news stands alone.
+        c.say_finished("Saved".to_owned());
+        assert_eq!(c.hint(), "Saved");
+    }
 
     /// SELECT ▸ Select layer (#386) selects what is on the active layer
     /// and nothing else.
@@ -3198,6 +3290,162 @@ mod tests {
         c.undo();
         assert!(pos(&c, p2).distance(Vec2::new(10.0, 10.0)) < 1e-6);
         assert!(c.document().constraints().is_empty());
+    }
+
+    /// #859: every drawing tool lines up on a line's extension, with the
+    /// guide, and none designates the line. Snap to grid on, as by default.
+    #[test]
+    fn no_tool_ties_to_an_extension() {
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0));
+        let at = Vec2::new(60.0, 10.2);
+        let tools = [
+            Tool::Point,
+            Tool::Line,
+            Tool::Circle,
+            Tool::ArcThreePoint,
+            Tool::ArcCentre,
+            Tool::RectCorner,
+            Tool::RectCentre,
+            Tool::RectThree,
+            Tool::Circle2,
+            Tool::Circle3,
+            Tool::Polygon,
+            Tool::PolygonEdge,
+            Tool::Star,
+            Tool::Ellipse,
+            Tool::EllipseEnds,
+            Tool::Ovoid,
+            Tool::OvoidEnds,
+            Tool::Slot,
+            Tool::Bezier,
+            Tool::Text,
+            Tool::Measure,
+        ];
+        for tool in tools {
+            c.set_tool(tool);
+            let pick = c.designate(at, true);
+            assert!(pick.guide.is_some(), "{tool:?}");
+            assert!(pick.pos.distance(Vec2::new(60.0, 10.0)) < 1e-9, "{tool:?}");
+            assert_eq!((pick.on_curve, pick.point), (None, None), "{tool:?}");
+        }
+        // These don't snap onto curves on their first click.
+        for tool in [Tool::ArcTangent, Tool::EllipseBox, Tool::OvoidBox] {
+            c.set_tool(tool);
+            assert_eq!(c.designate(at, true).on_curve, None, "{tool:?}");
+        }
+    }
+
+    /// Regression (#859): a rectangle drawn and dragged beside a fan of short
+    /// slanted lines, its corners on their extensions, ties nothing to them
+    /// and leaves their layer's curves exactly as they were, so its regions
+    /// aren't searched again.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_shape_beside_short_lines_leaves_them_alone() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        let home = c.active_layer();
+        c.apply_reporting(&Command::AddLayer {
+            name: "Fan".into(),
+            colour: [1, 2, 3],
+            operation: locus_doc::OperationKind::Draw.default_operation(),
+        });
+        let fan = *c.document().layers().keys().next_back().unwrap();
+        c.doc.active_layer = fan;
+        // Short lines along rays from the origin, at 10 to 70 degrees.
+        let ray = |deg: f64, r: f64| Vec2::new(1.0, 0.0).rotated(deg.to_radians()) * r;
+        let mut fan_ids = Vec::new();
+        for deg in [10.0, 25.0, 40.0, 55.0, 70.0] {
+            let (l, p, q) = test_line(&mut c, ray(deg, 20.0), ray(deg, 26.0));
+            fan_ids.extend([l, p, q]);
+        }
+        c.doc.active_layer = home;
+        let fan_curves = |c: &AppState| {
+            locus_doc::regions::region_curves(c.document())
+                .into_iter()
+                .filter(|k| fan_ids.iter().any(|id| id.get() == k.key))
+                .map(|k| (k.key, k.shape))
+                .collect::<Vec<_>>()
+        };
+        let before = fan_curves(&c);
+        assert_eq!(before.len(), 5);
+
+        c.set_tool(Tool::RectCorner);
+        for at in [ray(25.0, 120.0), ray(55.0, 180.0)] {
+            let pick = c.designate(at, true);
+            assert!(pick.guide.is_some(), "on an extension at {at:?}");
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let constraints = c.document().constraints().len();
+        assert!(constraints > 0, "the rectangle was drawn");
+
+        let corner = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(id, e)| !fan_ids.contains(id) && matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .next()
+            .unwrap();
+        for to in [ray(40.0, 100.0), ray(70.0, 150.0), ray(10.0, 130.0)] {
+            let from = c.document().point_pos(corner).unwrap();
+            assert!(c.drag_snap(to, true).distance(to) < 1.0, "lines up");
+            snapped_drag(&mut c, corner, from, to);
+        }
+        assert_eq!(c.document().constraints().len(), constraints, "no joins");
+        assert!(
+            c.document()
+                .constraints()
+                .iter()
+                .all(|(_, k)| k.references().iter().all(|r| !fan_ids.contains(r)))
+        );
+        assert_eq!(fan_curves(&c), before, "the fan did not move");
+    }
+
+    /// #647 with #859 and Snap to grid on: letting go still joins to a
+    /// point, to a curve and to a midpoint.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn release_still_joins_with_snap_to_grid_on() {
+        use locus_doc::Constraint;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        assert!(c.view.display.snap_grid, "the default");
+        let (line, _, end) = test_line(&mut c, Vec2::ZERO, Vec2::new(100.0, 0.0));
+        let (_, p, _) = test_line(&mut c, Vec2::new(10.0, 40.0), Vec2::new(20.0, 60.0));
+        let has = |c: &AppState, want: Constraint| {
+            c.document().constraints().iter().any(|(_, k)| *k == want)
+        };
+        let drag = |c: &mut AppState, to: Vec2| {
+            let from = c.document().point_pos(p).unwrap();
+            snapped_drag(c, p, from, to);
+        };
+        drag(&mut c, Vec2::new(23.0, 0.3));
+        assert!(has(
+            &c,
+            Constraint::PointOnCurve {
+                point: p,
+                curve: line
+            }
+        ));
+        c.undo();
+        drag(&mut c, Vec2::new(50.3, 0.3));
+        assert!(has(&c, Constraint::Midpoint { point: p, line }));
+        c.undo();
+        drag(&mut c, Vec2::new(99.8, 0.2));
+        assert!(
+            has(&c, Constraint::Coincident { a: p, b: end })
+                || has(&c, Constraint::Coincident { a: end, b: p })
+        );
     }
 
     /// #647: with Snap to curves off the end lands where it was let go,

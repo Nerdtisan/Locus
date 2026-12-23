@@ -51,6 +51,88 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 /// the solver made coincident are equal only to this.
 pub const SNAP: f64 = SOLVER_TOL;
 
+/// Curves farther apart than this cannot affect each other's areas, so
+/// they may be searched apart (ADR 0025). Vertices snap within [`SNAP`];
+/// the rest is margin.
+pub(crate) const REACH: f64 = 32.0 * SNAP;
+
+/// Which entities come within [`REACH`] of each other: a union-find over
+/// sources, filled by the arrangement's own sweep.
+pub(crate) struct Groups {
+    /// Each source once, ascending.
+    pub sources: Vec<u64>,
+    parent: Vec<usize>,
+}
+
+impl Groups {
+    pub fn new(input: &[Edge]) -> Self {
+        let mut sources: Vec<u64> = input.iter().map(|e| e.source).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        let parent = (0..sources.len()).collect();
+        Self { sources, parent }
+    }
+
+    fn index(&self, source: u64) -> usize {
+        self.sources.binary_search(&source).unwrap_or(0)
+    }
+
+    /// The representative of the source at `x`.
+    pub fn root(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.root(a), self.root(b));
+        self.parent[a] = b;
+    }
+}
+
+/// Whether two pieces come within [`REACH`] of each other. The closest
+/// points of two lines or arcs that don't cross are an end of one, or lie on
+/// the line through a centre.
+pub(crate) fn near(a: &Seg, b: &Seg) -> bool {
+    let within = |s: &Seg, q: Vec2| s.distance(q) <= REACH;
+    if within(a, b.start())
+        || within(a, b.end())
+        || within(b, a.start())
+        || within(b, a.end())
+        || !crossings(a, b).is_empty()
+    {
+        return true;
+    }
+    match (*a, *b) {
+        (Seg::Line { .. }, Seg::Line { .. }) => false,
+        (Seg::Line { a: p, b: q }, Seg::Arc { center, .. }) => foot_within(p, q, center, b, a),
+        (Seg::Arc { center, .. }, Seg::Line { a: p, b: q }) => foot_within(p, q, center, a, b),
+        (
+            Seg::Arc {
+                center: c0,
+                radius: r0,
+                ..
+            },
+            Seg::Arc { center: c1, .. },
+        ) => (c1 - c0).normalized(0.0).is_some_and(|u| {
+            [c0 + u * r0, c0 - u * r0]
+                .iter()
+                .any(|&q| within(a, q) && within(b, q))
+        }),
+    }
+}
+
+/// Does `arc` pass within [`REACH`] of `line` (from `p` to `q`) at the point
+/// of the line nearest the arc's centre?
+fn foot_within(p: Vec2, q: Vec2, center: Vec2, arc: &Seg, line: &Seg) -> bool {
+    (q - p).normalized(0.0).is_some_and(|u| {
+        let foot = p + u * (center - p).dot(u);
+        line.distance(foot) <= REACH && arc.distance(foot) <= REACH
+    })
+}
+
 /// An edge of the arrangement, from vertex `v0` to `v1`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GEdge {
@@ -121,7 +203,7 @@ impl Pool {
 /// of them in a row would otherwise leave a gap of two SNAPs, which opens
 /// the loop, and it is lost (#431). A run of them that is longer together is
 /// one line.
-fn arrangeable(input: &[Edge]) -> (Vec<Edge>, Vec<(Vec2, Vec2)>) {
+pub(crate) fn arrangeable(input: &[Edge]) -> (Vec<Edge>, Vec<(Vec2, Vec2)>) {
     let mut out: Vec<Edge> = Vec::with_capacity(input.len());
     let mut dropped = Vec::new();
     let mut run: Option<Edge> = None;
@@ -253,8 +335,20 @@ pub(crate) fn arrange(input: &[Edge]) -> Arrangement {
 /// [`arrange`]; `quick` turns on the box test of the second pass, which
 /// leaves the result as it was (a test holds the two together, #795).
 fn arrange_with(input: &[Edge], quick: bool) -> Arrangement {
-    // Arcs longer than a half turn are halved so no piece wraps on itself.
     let (input, dropped) = arrangeable(input);
+    arrange_prepared(&input, &dropped, quick, None)
+}
+
+/// The arrangement of what [`arrangeable`] left of some input. With
+/// `groups`, also notes which sources come within reach of each other; the
+/// arrangement is the same either way.
+pub(crate) fn arrange_prepared(
+    input: &[Edge],
+    dropped: &[(Vec2, Vec2)],
+    quick: bool,
+    mut groups: Option<&mut Groups>,
+) -> Arrangement {
+    // Arcs longer than a half turn are halved so no piece wraps on itself.
     let pieces: Vec<Edge> = input
         .iter()
         .flat_map(|e| match e.seg {
@@ -283,13 +377,17 @@ fn arrange_with(input: &[Edge], quick: bool) -> Arrangement {
     let sorted: Vec<Aabb> = order.iter().map(|&i| bbs[i]).collect();
     // Pairs that meet in some way, for the second pass below.
     let mut met: Vec<(usize, usize)> = Vec::new();
+    let reach = if groups.is_some() { REACH } else { SNAP };
+    let owner: Vec<usize> = groups.as_deref().map_or_else(Vec::new, |g| {
+        pieces.iter().map(|e| g.index(e.source)).collect()
+    });
     for (oi, &i) in order.iter().enumerate() {
         let bi = sorted[oi];
         for (oj, bj) in sorted.iter().enumerate().skip(oi + 1) {
-            if bj.min.x > bi.max.x + SNAP {
+            if bj.min.x > bi.max.x + reach {
                 break;
             }
-            if bj.min.y > bi.max.y + SNAP || bi.min.y > bj.max.y + SNAP {
+            if bj.min.y > bi.max.y + reach || bi.min.y > bj.max.y + reach {
                 continue;
             }
             let j = order[oj];
@@ -309,8 +407,15 @@ fn arrange_with(input: &[Edge], quick: bool) -> Arrangement {
                     cuts[j].push(q);
                 }
             }
-            if before != (cuts[i].len(), cuts[j].len()) {
+            let cut = before != (cuts[i].len(), cuts[j].len());
+            if cut {
                 met.push((i, j));
+            }
+            if let Some(g) = groups.as_deref_mut() {
+                let (a, b) = (g.root(owner[i]), g.root(owner[j]));
+                if a != b && (cut || near(si, sj)) {
+                    g.join(a, b);
+                }
             }
         }
     }
@@ -348,7 +453,7 @@ fn arrange_with(input: &[Edge], quick: bool) -> Arrangement {
         grid: FxMap::default(),
         root: Vec::new(),
     };
-    for (p, q) in dropped {
+    for &(p, q) in dropped {
         pool.join(p, q);
     }
     let mut edges: Vec<GEdge> = Vec::new();

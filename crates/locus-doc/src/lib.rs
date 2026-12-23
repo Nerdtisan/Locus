@@ -51,6 +51,8 @@ pub mod text_regions;
 pub mod transform;
 
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod testutil;
 
 pub use boolean::{Boolean, BooleanError};
