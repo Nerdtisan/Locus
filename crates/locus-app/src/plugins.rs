@@ -150,6 +150,17 @@ fn call(plugin: &Plugin, values: &[Param], input: Option<Vec<GenPath>>) -> Resul
 }
 
 impl Plugins {
+    #[cfg(test)]
+    pub(crate) fn say_for_test(&mut self) {
+        self.message = Some("The plugin said something.".to_owned());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readme_for_test(&mut self) {
+        self.readme = Some(("Example".to_owned(), "What it does.".to_owned()));
+        self.readme_front = true;
+    }
+
     fn registry() -> Result<Registry, String> {
         plugin_dir()
             .map(Registry::new)
@@ -819,10 +830,14 @@ impl Plugins {
             .show(ctx, |ui| {
                 esc = crate::dialog::closes(ui);
                 egui::ScrollArea::vertical()
-                    .max_height(480.0)
+                    .max_height(440.0)
                     .show(ui, |ui| {
                         crate::theme::follow_focus_in(ui, |ui| ui.label(text.as_str()))
                     });
+                // Something for the keyboard to be on (#847): the text
+                // alone takes none.
+                ui.separator();
+                esc |= ui.button("Close").clicked();
             });
         if !open || esc {
             self.readme = None;

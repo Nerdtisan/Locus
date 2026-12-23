@@ -186,8 +186,10 @@ impl<'open> Dialog<'open> {
             w = w.open(open);
         }
         let fill = self.resizable;
+        let new = opening(ctx, ViewportId(id));
         let shown = w.show(ctx, |ui| {
             let r = add(ui);
+            take_keyboard(ui, id, new);
             // A resizable window would shrink to short content; fill it, so
             // it opens at its size and then follows the user's (#361).
             if fill {
@@ -216,7 +218,9 @@ impl<'open> Dialog<'open> {
         let refocus = ctx
             .data_mut(|d| d.remove_temp::<bool>(Id::unique(REFOCUS)))
             .unwrap_or(false);
-        if refocus {
+        // Nor may a control behind keep it as the message opens: it would
+        // lose it a frame later, after the safe button had been passed by.
+        if opening || refocus {
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
                     m.surrender_focus(f);
@@ -302,6 +306,7 @@ impl<'open> Dialog<'open> {
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
                 let r = add.take().map(|f| f(ui));
+                take_keyboard(ui, Id::unique(id), hidden);
                 (r, ui.min_rect())
             });
             let (r, used) = inner.inner;
@@ -331,6 +336,35 @@ impl<'open> Dialog<'open> {
         }
         out
     }
+}
+
+/// A window that opens with nothing of its own asking for the keyboard
+/// gives it to its first control, so that none opens with the keyboard
+/// nowhere (#847). A dialog with a safe button has put it there already.
+fn take_keyboard(ui: &Ui, window: Id, opening: bool) {
+    let ctx = ui.ctx();
+    let key = window.with("locus-takes-keyboard");
+    if opening {
+        ctx.data_mut(|d| d.insert_temp(key, true));
+    }
+    if ctx.data_mut(|d| d.get_temp::<bool>(key)) != Some(true) {
+        return;
+    }
+    if ctx.memory(|m| m.focused()).is_none() {
+        // Of what was just drawn in it: not a title bar's buttons.
+        let (layer, area) = (ui.layer_id(), ui.min_rect());
+        let first = ctx.viewport(|v| {
+            let mut drawn = v.this_pass.widgets.get_layer(layer);
+            drawn
+                .find(|w| w.enabled && w.sense.is_focusable() && area.intersects(w.rect))
+                .map(|w| w.id)
+        });
+        let Some(first) = first else {
+            return;
+        };
+        ctx.memory_mut(|m| m.request_focus(first));
+    }
+    ctx.data_mut(|d| d.remove::<bool>(key));
 }
 
 /// What the user answered in a dialog's footer or with a key (#517).
@@ -407,7 +441,10 @@ pub(crate) fn footer(
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
-    let handed = ui.data_mut(|d| d.remove_temp::<bool>(hand_key())) == Some(true);
+    // Kept while this is a pass that only measures: a button that isn't
+    // shown can't hold the keyboard (#847).
+    let handed =
+        ui.is_visible() && ui.data_mut(|d| d.remove_temp::<bool>(hand_key())) == Some(true);
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -487,11 +524,24 @@ fn opened_key(ui: &Ui) -> Id {
     ui.scope_id().with("locus-dialog-seen")
 }
 
+/// The pass being drawn, as the main window counts them. A window's own
+/// count starts again from nothing once it has been closed, so a number kept
+/// from the last time it was open can't be compared with it (#847): ask
+/// this wherever something is "seen since the last pass".
+pub(crate) fn pass_nr(ctx: &Context) -> u64 {
+    ctx.cumulative_pass_nr_for(ViewportId::ROOT)
+}
+
 /// True on the first frame this dialog's footer is drawn since it last was
 /// closed: the frame to give its safe button the keyboard. Keyed by the
 /// dialog's own id and the pass counter, so reopening counts as opening.
 fn opens_now(ui: &Ui) -> bool {
-    let now = ui.ctx().cumulative_pass_nr();
+    // A pass that only measures shows no button to hold the keyboard: the
+    // window opens on the first one that does (#847).
+    if !ui.is_visible() {
+        return false;
+    }
+    let now = pass_nr(ui.ctx());
     let last = ui.ctx().data_mut(|d| {
         let last = d.get_temp::<u64>(opened_key(ui));
         d.insert_temp(opened_key(ui), now);
@@ -552,7 +602,7 @@ const REFOCUS: &str = "locus-modal-refocus";
 /// True on the first pass a modal is drawn since it last closed.
 fn modal_opening(ctx: &Context, id: Id) -> bool {
     let key = id.with("last-pass");
-    let now = ctx.cumulative_pass_nr();
+    let now = pass_nr(ctx);
     let last = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(key);
         d.insert_temp(key, now);
@@ -897,7 +947,7 @@ pub(crate) fn return_from_system_dialog(ctx: &Context, opened: u64) {
 /// pass counter, so a dialog or pane that closes and reopens hides again.
 pub(crate) fn opening(ctx: &Context, id: ViewportId) -> bool {
     let key = Id::unique(id).with("locus-last-pass");
-    let now = ctx.cumulative_pass_nr();
+    let now = pass_nr(ctx);
     let last = ctx.data_mut(|d| {
         let last = d.get_temp::<u64>(key);
         d.insert_temp(key, now);

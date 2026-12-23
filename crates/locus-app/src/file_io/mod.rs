@@ -192,6 +192,30 @@ impl FileIo {
         self.error = Some(msg.to_owned());
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_notice_for_test(&mut self, restored: bool) {
+        let msg = Some("Something happened.".to_owned());
+        if restored {
+            self.notice = msg;
+        } else {
+            self.reference_notice = msg;
+        }
+    }
+
+    /// The "Unsaved changes" question, as quitting asks it.
+    #[cfg(test)]
+    pub(crate) fn ask_unsaved_for_test(&mut self) {
+        self.pending = Some(Action::Quit);
+        self.pending_front = true;
+    }
+
+    /// An image picked from a file, as INSERT ▸ Image does.
+    #[cfg(test)]
+    pub(crate) fn image_for_test(&mut self, canvas: &mut AppState, bytes: Vec<u8>) {
+        self.reference_kind = Insert::Image;
+        self.take_reference(canvas, "picture.png".to_owned(), bytes);
+    }
+
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
             .and_then(|s| s.get_string(RECENT_KEY))
@@ -3172,6 +3196,8 @@ mod tests {
         said: Vec<String>,
         /// Keys for its next frame.
         keys: Vec<egui::Event>,
+        /// Drop the keyboard focus on its next frame.
+        blur: bool,
         /// Its clock: what is said waits on it.
         time: f64,
     }
@@ -3202,7 +3228,15 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+            let blur = std::mem::take(&mut shared.borrow_mut().blur);
+            let out = ctx
+                .run_ui(input, |ui| {
+                    if blur && let Some(id) = ui.memory(|m| m.focused()) {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    show(ui);
+                })
+                .cleared();
             let Some(u) = &out.platform_output.accesskit_update else {
                 return;
             };
@@ -3266,6 +3300,61 @@ mod tests {
         drop(go);
         t.finish();
         t.frames(4);
+    }
+
+    /// #847: a window closed and opened again is opening again, whether the
+    /// export is ready at once or waited for.
+    #[test]
+    fn a_reopened_window_takes_the_keyboard_again() {
+        for slow in [false, true] {
+            let mut t = Threaded::rectangle();
+            let own = own_window(&t);
+            for round in 0..3 {
+                // Slow: a change each round, so that it is prepared again.
+                // Quick: none, so what was prepared is shown at once.
+                if slow {
+                    t.canvas
+                        .apply_reporting(&point_command(200.0 + f64::from(round)));
+                }
+                let go = slow.then(Threaded::hold);
+                t.open();
+                t.frames(8);
+                if let Some(go) = go {
+                    ready(&mut t, go);
+                } else {
+                    t.finish();
+                    t.frames(4);
+                }
+                assert_eq!(
+                    own.borrow().focus,
+                    "Export…",
+                    "slow {slow}, opening {round}"
+                );
+                press_in(&mut t, &own, egui::Key::Escape);
+                t.frames(8);
+                assert!(t.files.export.is_none(), "slow {slow}, opening {round}");
+                own.borrow_mut().focus.clear();
+            }
+        }
+    }
+
+    /// What Enter does while nothing in Export has the keyboard.
+    #[test]
+    fn enter_with_nothing_focused_exports() {
+        let mut t = Threaded::rectangle();
+        let own = own_window(&t);
+        t.open();
+        t.frames(8);
+        t.finish();
+        t.frames(4);
+        // A first Esc would close: take the focus away as a click on the
+        // window's background does.
+        own.borrow_mut().blur = true;
+        t.frames(3);
+        assert!(saved().is_empty());
+        press_in(&mut t, &own, egui::Key::Enter);
+        t.finish();
+        assert_eq!(saved().len(), 1);
     }
 
     #[test]

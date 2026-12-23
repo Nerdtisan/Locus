@@ -105,13 +105,13 @@ fn pick_key() -> egui::Id {
 /// The Objects list just changed the selection: the row itself says
 /// "selected", so [`picked_here`] lets the status line skip saying it too.
 fn note_pick(ctx: &egui::Context) {
-    let now = ctx.cumulative_pass_nr();
+    let now = crate::dialog::pass_nr(ctx);
     ctx.data_mut(|d| d.insert_temp(pick_key(), now));
 }
 
 /// Was the selection changed by the Objects list in the last few frames?
 pub(crate) fn picked_here(ctx: &egui::Context) -> bool {
-    let now = ctx.cumulative_pass_nr();
+    let now = crate::dialog::pass_nr(ctx);
     ctx.data(|d| d.get_temp::<u64>(pick_key()))
         .is_some_and(|at| now.saturating_sub(at) <= 3)
 }
@@ -339,7 +339,7 @@ impl ObjectsView {
         let focused = ui.memory(|m| m.has_focus(list));
         let mut follow = false;
         let mut pick: Option<(EntityId, bool)> = None;
-        let pass = ui.ctx().cumulative_pass_nr();
+        let pass = crate::dialog::pass_nr(ui.ctx());
         if focused {
             if self.had_focus.is_none_or(|p| p + 1 < pass) {
                 self.enter(state);

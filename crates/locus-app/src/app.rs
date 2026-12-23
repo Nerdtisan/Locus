@@ -3495,6 +3495,485 @@ mod clicks {
         cam.to_screen(Vec2::new(50.0, 0.0), rect)
     }
 
+    /// #847: every window and short message, opened and closed by each way
+    /// there is, three times over. One thing remembered from the last
+    /// opening is enough to leave the keyboard nowhere.
+    mod every_window {
+        use super::*;
+        use crate::actions::Shell;
+        use egui::{Key, ViewportId};
+        use std::{cell::RefCell, rc::Rc};
+
+        /// What the window system does: keys go to the window with the
+        /// focus, a new window takes it, and `Focus` moves it. A window
+        /// that closes leaves it with nobody.
+        #[derive(Default)]
+        struct Host {
+            focus: Option<ViewportId>,
+            /// This frame's own windows: id, title, the focused control.
+            drawn: Vec<(ViewportId, String, Option<String>)>,
+            before: Vec<ViewportId>,
+            keys: Vec<Event>,
+            close: Option<ViewportId>,
+        }
+
+        struct Desk {
+            rig: Rig,
+            host: Rc<RefCell<Host>>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum By {
+            Esc,
+            Cancel,
+            CloseButton,
+        }
+
+        /// A window of its own, by the start of its title, or a message over
+        /// the main window.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Window(&'static str),
+            Message,
+        }
+
+        struct Case {
+            name: &'static str,
+            kind: Kind,
+            /// The button that leaves without doing anything.
+            cancel: Option<&'static str>,
+            open: fn(&mut Desk),
+        }
+
+        impl Desk {
+            fn new() -> Self {
+                let mut rig = Rig::new();
+                rig.ctx.enable_accesskit();
+                rig.ctx.set_embed_viewports(false);
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: "Layer 2".to_owned(),
+                    colour: [200, 60, 40],
+                    operation: locus_doc::Operation::Draw,
+                });
+                let host = Rc::new(RefCell::new(Host {
+                    focus: Some(ViewportId::ROOT),
+                    ..Host::default()
+                }));
+                let shared = host.clone();
+                egui::Context::set_immediate_viewport_renderer(move |ctx, child| {
+                    let id = child.ids.this;
+                    let title = child.builder.title.clone().unwrap_or_default();
+                    let mut show = child.viewport_ui_cb;
+                    let mut info = egui::ViewportInfo::default();
+                    let (focused, events) = {
+                        let mut h = shared.borrow_mut();
+                        if !h.before.contains(&id) {
+                            h.focus = Some(id);
+                        }
+                        let focused = h.focus == Some(id);
+                        if h.close == Some(id) {
+                            h.close = None;
+                            info.events.push(egui::ViewportEvent::Close);
+                        }
+                        let events = if focused {
+                            std::mem::take(&mut h.keys)
+                        } else {
+                            Vec::new()
+                        };
+                        (focused, events)
+                    };
+                    let input = egui::RawInput {
+                        viewport_id: id,
+                        viewports: std::iter::once((id, info)).collect(),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 700.0))),
+                        focused,
+                        events,
+                        ..Default::default()
+                    };
+                    let mut has = None;
+                    let out = ctx
+                        .run_ui(input, |ui| {
+                            show(ui);
+                            has = ui.memory(|m| m.focused());
+                        })
+                        .cleared();
+                    let label = out.platform_output.accesskit_update.as_ref().and_then(|u| {
+                        let node = u.nodes.iter().find(|(i, _)| *i == u.focus)?;
+                        node.1.label().or(node.1.value()).map(str::to_owned)
+                    });
+                    let has = has.map(|_| label.unwrap_or_default());
+                    shared.borrow_mut().drawn.push((id, title, has));
+                });
+                let mut desk = Self { rig, host };
+                desk.frames(8);
+                desk
+            }
+
+            fn step(&mut self) {
+                let events = {
+                    let mut h = self.host.borrow_mut();
+                    self.rig.focused = h.focus == Some(ViewportId::ROOT);
+                    h.drawn.clear();
+                    if self.rig.focused {
+                        std::mem::take(&mut h.keys)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let out = self.rig.frame(events);
+                let mut h = self.host.borrow_mut();
+                for (id, w) in &out.viewport_output {
+                    if w.commands.contains(&egui::ViewportCommand::Focus) {
+                        h.focus = Some(*id);
+                    }
+                }
+                let now: Vec<ViewportId> = h.drawn.iter().map(|d| d.0).collect();
+                if let Some(f) = h.focus
+                    && f != ViewportId::ROOT
+                    && !now.contains(&f)
+                {
+                    h.focus = None;
+                }
+                h.before = now;
+            }
+
+            fn frames(&mut self, n: usize) {
+                for _ in 0..n {
+                    self.step();
+                }
+            }
+
+            fn key(&mut self, key: Key, modifiers: Modifiers) {
+                self.host
+                    .borrow_mut()
+                    .keys
+                    .extend([true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }));
+                self.frames(3);
+            }
+
+            /// As a menu chosen with the keyboard does.
+            fn ask(&mut self, what: Shell) {
+                self.key(Key::F9, Modifiers::NONE);
+                self.rig.app.state.view.shell.push(what);
+            }
+
+            fn window(&self, title: &str) -> Option<(ViewportId, Option<String>)> {
+                let h = self.host.borrow();
+                let found = h.drawn.iter().find(|d| d.1.starts_with(title));
+                found.map(|d| (d.0, d.2.clone()))
+            }
+
+            fn is_open(&self, kind: Kind) -> bool {
+                match kind {
+                    Kind::Window(title) => self.window(title).is_some(),
+                    Kind::Message => crate::dialog::modal_open(&self.rig.ctx),
+                }
+            }
+
+            /// The control the keyboard is on in the window under test.
+            fn holds(&self, kind: Kind) -> Result<String, &'static str> {
+                match kind {
+                    Kind::Window(title) => {
+                        let (id, has) = self.window(title).ok_or("not open")?;
+                        if self.host.borrow().focus != Some(id) {
+                            return Err("the window has not got the focus");
+                        }
+                        has.ok_or("nothing in it has the keyboard")
+                    }
+                    Kind::Message => {
+                        if !self.is_open(kind) {
+                            return Err("not open");
+                        }
+                        if self.host.borrow().focus != Some(ViewportId::ROOT) {
+                            return Err("the main window has not got the focus");
+                        }
+                        let id = self.rig.ctx.memory(|m| m.focused());
+                        let r = id.and_then(|id| self.rig.ctx.read_response(id));
+                        match r {
+                            Some(r) if r.layer_id.order == egui::Order::Foreground => {
+                                Ok(format!("{:?}", r.id))
+                            }
+                            _ => Err("nothing in it has the keyboard"),
+                        }
+                    }
+                }
+            }
+
+            fn open(&mut self, case: &Case) {
+                (case.open)(self);
+                // Long enough for a first export to be prepared and shown.
+                self.frames(20);
+            }
+
+            fn close(&mut self, case: &Case, by: By) -> Result<(), &'static str> {
+                match by {
+                    By::Esc => self.key(Key::Escape, Modifiers::NONE),
+                    By::Cancel => {
+                        let want = case.cancel.unwrap_or_default();
+                        let mut found = false;
+                        for _ in 0..80 {
+                            let on = match case.kind {
+                                Kind::Window(t) => self.window(t).and_then(|w| w.1),
+                                Kind::Message => {
+                                    let id = self.rig.ctx.memory(|m| m.focused());
+                                    id.and_then(|id| {
+                                        self.rig.ctx.viewport(|v| {
+                                            v.prev_pass.widgets.info(id)?.label.clone()
+                                        })
+                                    })
+                                }
+                            };
+                            if on.as_deref() == Some(want) {
+                                found = true;
+                                break;
+                            }
+                            self.key(Key::Tab, Modifiers::NONE);
+                        }
+                        if !found {
+                            return Err("Tab never reaches its cancel button");
+                        }
+                        self.key(Key::Enter, Modifiers::NONE);
+                    }
+                    By::CloseButton => {
+                        let Kind::Window(title) = case.kind else {
+                            return Ok(());
+                        };
+                        self.host.borrow_mut().close = self.window(title).map(|w| w.0);
+                        self.frames(1);
+                    }
+                }
+                self.frames(8);
+                if self.is_open(case.kind) {
+                    return Err("still open");
+                }
+                Ok(())
+            }
+
+            /// The main window has the focus, and Tab moves in it.
+            fn back(&mut self) -> Result<(), &'static str> {
+                if self.host.borrow().focus != Some(ViewportId::ROOT) {
+                    return Err("the main window did not get the focus back");
+                }
+                self.key(Key::Tab, Modifiers::NONE);
+                let id = self.rig.ctx.memory(|m| m.focused());
+                if id.and_then(|id| self.rig.ctx.read_response(id)).is_none() {
+                    return Err("Tab does nothing in the main window");
+                }
+                Ok(())
+            }
+        }
+
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let image = image::GrayImage::new(width, height);
+            if let Err(e) = image.write_to(&mut out, image::ImageFormat::Png) {
+                panic!("{e}");
+            }
+            out.into_inner()
+        }
+
+        fn cases() -> Vec<Case> {
+            use Kind::{Message, Window};
+            let case = |name, kind, cancel, open| Case {
+                name,
+                kind,
+                cancel,
+                open,
+            };
+            vec![
+                case("Export", Window("Export "), Some("Cancel"), |d| {
+                    d.key(Key::E, Modifiers::COMMAND)
+                }),
+                case("Export PNG", Window("Export "), Some("Cancel"), |d| {
+                    d.ask(Shell::ExportPng)
+                }),
+                case("Preferences", Window("Preferences"), None, |d| {
+                    d.key(Key::Comma, Modifiers::COMMAND)
+                }),
+                case("Machine profiles", Window("Machine profiles"), None, |d| {
+                    d.ask(Shell::Profiles)
+                }),
+                case("MCP server", Window("MCP server"), None, |d| {
+                    d.ask(Shell::Mcp)
+                }),
+                case("Plugin manager", Window("Plugin manager"), None, |d| {
+                    d.ask(Shell::PluginManager)
+                }),
+                case(
+                    "Plugin README",
+                    Window("Example: README"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.plugins.readme_for_test();
+                    },
+                ),
+                case("Auto trace", Window("Auto trace"), Some("Cancel"), |d| {
+                    if d.rig.app.state.document().images().is_empty() {
+                        let app = &mut d.rig.app;
+                        app.files.image_for_test(&mut app.state, png(8, 8));
+                        d.frames(6);
+                        d.key(Key::Enter, Modifiers::NONE);
+                    }
+                    d.ask(Shell::AutoTrace);
+                }),
+                case(
+                    "Export library",
+                    Window("Export library"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.library_io.open_export();
+                    },
+                ),
+                case(
+                    "Import library",
+                    Window("Import library"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        let text = locus_export::library::write(
+                            &locus_export::library::Library::default(),
+                        );
+                        let app = &mut d.rig.app;
+                        let why = app
+                            .library_io
+                            .start_import("x.locuslib", &text, &app.settings);
+                        assert_eq!(why, None);
+                    },
+                ),
+                case(
+                    "A library is there already",
+                    Window("A library is there already"),
+                    Some("Cancel"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.library_folder.ask_for_test();
+                    },
+                ),
+                case("Error", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_error_for_test("It went wrong.");
+                }),
+                case("Restored", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_notice_for_test(true);
+                }),
+                case("Reference imported", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_notice_for_test(false);
+                }),
+                case("Large image", Message, Some("Cancel"), |d| {
+                    let app = &mut d.rig.app;
+                    app.files.image_for_test(&mut app.state, png(20_000, 4));
+                }),
+                case("Unsaved changes", Message, Some("Cancel"), |d| {
+                    d.rig.app.files.ask_unsaved_for_test();
+                }),
+                case("Delete layer", Message, Some("Cancel"), |d| {
+                    let layer = d.rig.app.state.active_layer();
+                    let Ok(plan) = d.rig.app.state.document().layer_deletion(layer) else {
+                        panic!("no plan")
+                    };
+                    d.rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+                }),
+                case(
+                    "Update layers for the machine",
+                    Message,
+                    Some("Keep as they are"),
+                    |d| {
+                        let app = &mut d.rig.app;
+                        app.state.choose_profile(None, &app.settings);
+                        d.frames(3);
+                        let app = &mut d.rig.app;
+                        app.state
+                            .choose_profile(Some("lightburn".into()), &app.settings);
+                    },
+                ),
+                case("Turn on the MCP server", Message, Some("Cancel"), |d| {
+                    d.rig.app.mcp.ask_enable_for_test();
+                }),
+                case("Plugins message", Message, Some("OK"), |d| {
+                    d.rig.app.plugins.say_for_test();
+                }),
+            ]
+        }
+
+        #[test]
+        fn takes_the_keyboard_every_time_and_gives_it_back() {
+            let mut faults = Vec::new();
+            for case in cases() {
+                let mut desk = Desk::new();
+                let mut ways = vec![By::Esc];
+                if case.cancel.is_some() {
+                    ways.push(By::Cancel);
+                }
+                if matches!(case.kind, Kind::Window(_)) {
+                    ways.push(By::CloseButton);
+                }
+                let mut fault = |what: String| {
+                    let line = format!("{}: {what}", case.name);
+                    if !faults.contains(&line) {
+                        faults.push(line);
+                    }
+                };
+                for round in 0..3 {
+                    for by in &ways {
+                        desk.open(&case);
+                        if let Err(e) = desk.holds(case.kind) {
+                            fault(format!("opening before {by:?}: {e} (round {round})"));
+                        }
+                        if let Err(e) = desk.close(&case, *by) {
+                            fault(format!("{by:?}: {e} (round {round})"));
+                            desk = Desk::new();
+                            continue;
+                        }
+                        if let Err(e) = desk.back() {
+                            fault(format!("after {by:?}: {e} (round {round})"));
+                        }
+                    }
+                }
+                // Straight after it closed, with no frame between.
+                desk = Desk::new();
+                desk.open(&case);
+                desk.key(Key::Escape, Modifiers::NONE);
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    fault(format!("straight after: {e}"));
+                }
+                let _ = desk.close(&case, By::Esc);
+                // A system dialog in between.
+                let _ = crate::owner::file_dialog();
+                desk.host.borrow_mut().focus = None;
+                desk.frames(4);
+                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                desk.frames(4);
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    fault(format!("after a system dialog: {e}"));
+                }
+            }
+            // One kind of window straight after another, in one run.
+            let mut desk = Desk::new();
+            for case in cases() {
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                }
+                if let Err(e) = desk.close(&case, By::Esc) {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                    desk = Desk::new();
+                } else if let Err(e) = desk.back() {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                }
+            }
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+    }
+
     /// #847: every Tab stop, in every pane, shows where the keyboard is.
     mod focus_is_seen {
         use super::*;

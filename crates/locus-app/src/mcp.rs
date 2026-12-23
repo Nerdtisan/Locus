@@ -165,6 +165,11 @@ fn scopes_label(g: Grants) -> String {
 }
 
 impl Mcp {
+    #[cfg(test)]
+    pub(crate) fn ask_enable_for_test(&mut self) {
+        self.confirm_enable = true;
+    }
+
     /// Restore the saved choice; start the server if the user left it on.
     pub fn load(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let saved = storage

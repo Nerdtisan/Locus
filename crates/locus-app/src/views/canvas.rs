@@ -626,7 +626,8 @@ impl AppState {
             });
         // The Delete key that asked for this mustn't answer it, so only
         // from the next frame on.
-        let frame = ui.ctx().cumulative_frame_nr();
+        // By the main window's count: this one may have been closed (#847).
+        let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
         let id = egui::Id::unique("delete-prompt-asked");
         let asked = ui.data_mut(|d| {
             let seen = d.get_temp::<(u64, u64)>(id);
