@@ -4058,6 +4058,40 @@ mod clicks {
             assert!(bad.is_empty(), "{bad:#?}");
         }
 
+        /// #854: an "Update" answered by mistake is undone by one Ctrl+Z,
+        /// which the owner's test note says.
+        #[test]
+        fn one_undo_puts_the_layers_back_after_update() {
+            let export = Kind::Window("Export ");
+            let mut desk = Desk::new();
+            let kinds = |desk: &Desk| -> Vec<&'static str> {
+                let layers = desk.rig.app.state.document().layers();
+                layers
+                    .iter()
+                    .map(|(_, l)| l.operation.kind().name())
+                    .collect()
+            };
+            let before = kinds(&desk);
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            let on = |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+            tab_until(&mut desk, "Machine", on("Generic SVG"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(8);
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(12);
+            assert!(kinds(&desk).iter().all(|k| *k == "Cut"));
+            assert_ne!(kinds(&desk), before);
+            desk.key(Key::Escape, Modifiers::NONE);
+            desk.frames(8);
+            assert!(!desk.is_open(export), "Export shut");
+            desk.key(Key::Z, Modifiers::COMMAND);
+            desk.frames(8);
+            assert_eq!(kinds(&desk), before);
+        }
+
         /// #854: a pick from a layer's operation chip with the keyboard
         /// leaves the keyboard on the chip.
         #[test]
