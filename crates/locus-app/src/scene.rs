@@ -511,6 +511,9 @@ impl Scene {
             ) else {
                 continue;
             };
+            if doc.layer(layer).is_some_and(|l| !l.visible) {
+                continue;
+            }
             let loops: Vec<locus_region::Loop> =
                 std::iter::once(&r.outer).chain(&r.holes).cloned().collect();
             if let Some(b) = loops
@@ -530,6 +533,17 @@ impl Scene {
                 style: doc.resolved(res.style.clone()),
                 paths,
             });
+        }
+    }
+}
+
+impl From<locus_doc::boolean::Stretch> for Shape {
+    fn from(s: locus_doc::boolean::Stretch) -> Self {
+        use locus_doc::boolean::Stretch;
+        match s {
+            Stretch::Line(l) => Shape::Line(l),
+            Stretch::Arc(a) => Shape::Arc(a),
+            Stretch::Cubic(c) => Shape::Cubic(c),
         }
     }
 }

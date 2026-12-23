@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 53;
+pub const CURRENT_VERSION: u32 = 54;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -3138,6 +3138,7 @@ mod tests {
                 tools: vec![by_area(false)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         );
         doc
@@ -5148,6 +5149,7 @@ mod tests {
                     tools: Vec::new(),
                     result: None,
                     follow: None,
+                    picked: None,
                 },
             })
             .unwrap()
@@ -5398,27 +5400,60 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v54() -> Document {
+        // `sample_v53()` with its boolean applied again, which stores what
+        // was picked (#866).
+        let mut ed = crate::Editor::new(sample_v53());
+        let (id, boolean) = ed
+            .document()
+            .booleans()
+            .iter()
+            .map(|(id, b)| (*id, b.clone()))
+            .next()
+            .unwrap();
+        ed.apply(&Command::EditBoolean { id, boolean }).unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v53_fixture_is_current_and_loads() {
+    fn v54_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v54/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v54()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 54"));
+        assert!(text.contains("picked: Some"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v54());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v54()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+    }
+
+    #[test]
+    fn v53_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v53/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v53()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 53"));
         assert!(text.contains("pressure"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v53());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v53()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        assert!(doc.booleans().values().all(|b| b.picked.is_none()));
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("picked"));
+        assert_eq!(load(&out).unwrap(), doc);
     }
 
     #[test]

@@ -5,16 +5,16 @@
 //! the boolean goes, as one [`Command`] (one undo step) made of the
 //! ordinary commands, so nothing here touches the document.
 //!
-//! The picture and the cut stay as they were: the source curves that only
-//! outlined this boolean's sources are deleted, and the sources' fills
-//! cleared. A curve that also outlines something else stays and isn't
-//! repeated. With Keep sources on, the sources stay, as they were drawn.
+//! The picture and the cut stay as they were: the source curves the boolean
+//! replaces are deleted, one it cuts in part (#866) becomes new curves for
+//! what is left, and the sources' fills are cleared. With Keep sources on,
+//! the sources stay, as they were drawn.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use locus_doc::boolean::result_of;
+use locus_doc::boolean::{Stretch, replaced_by, result_of};
 use locus_doc::region_fill::interior_point;
-use locus_doc::{BooleanId, Command, Document, Editor, EntityId};
+use locus_doc::{BooleanId, Command, Document, Editor, EntityId, Geom};
 use locus_region::{Edge, Region, RegionKey};
 
 use crate::gradient_expand::curves;
@@ -51,9 +51,10 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
     }
     let sources: BTreeSet<&RegionKey> = b.targets.iter().chain(&b.tools).collect();
     let keep_sources = result.keep_sources;
-    // The curves that only outline its sources (as for what is replaced,
-    // over the regions that aren't results).
+    // What the boolean takes from its source curves: what export leaves
+    // out (#866).
     let mut gone: BTreeSet<u64> = BTreeSet::new();
+    let mut trimmed = BTreeMap::new();
     if !keep_sources {
         if others().any(|(_, o)| uses(o, &|k| sources.contains(k))) {
             return Err(
@@ -61,23 +62,21 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
                     .to_owned(),
             );
         }
-        let mut keep: BTreeSet<u64> = BTreeSet::new();
-        for r in regions.iter().filter(|r| result_of(doc, &r.key).is_none()) {
-            let set = if sources.contains(&r.key) {
-                &mut gone
-            } else {
-                &mut keep
-            };
-            for e in std::iter::once(&r.outer)
-                .chain(&r.holes)
-                .flat_map(|l| &l.edges)
-            {
-                set.insert(e.source);
-            }
+        let cut = replaced_by(doc, &regions, id);
+        gone = cut.curves.iter().map(|e| e.get()).collect();
+        trimmed = cut.kept;
+        let cut_by = |k: &RegionKey| {
+            k.bounds
+                .iter()
+                .any(|b| trimmed.contains_key(&EntityId::new(*b)))
+        };
+        if others().any(|(_, o)| uses(o, &cut_by)) {
+            return Err(
+                "Another boolean uses a shape that shares a side: remove it first".to_owned(),
+            );
         }
-        gone.retain(|s| !keep.contains(s) && doc.entity(EntityId::new(*s)).is_some());
     }
-    // The result's outline, but not along a curve that stays drawn.
+    // The result's outline, but not along a letter that stays drawn.
     let mut edges: Vec<Edge> = Vec::new();
     for (r, _) in &results {
         for e in std::iter::once(&r.outer)
@@ -85,9 +84,7 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
             .flat_map(|l| &l.edges)
         {
             let source = EntityId::new(e.source);
-            let stays = !keep_sources
-                && !gone.contains(&e.source)
-                && doc.entity(source).is_some_and(|x| !x.construction);
+            let stays = !keep_sources && !gone.contains(&e.source) && doc.text(source).is_some();
             if !stays {
                 edges.push(*e);
                 continue;
@@ -121,7 +118,11 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
         });
     }
     commands.push(Command::RemoveBoolean { id });
-    let ids: Vec<EntityId> = gone.iter().map(|s| EntityId::new(*s)).collect();
+    let ids: Vec<EntityId> = gone
+        .iter()
+        .map(|s| EntityId::new(*s))
+        .chain(trimmed.keys().copied())
+        .collect();
     if let Some(plan) = locus_doc::delete::delete_plan(doc, &ids) {
         if !plan.dependent_recipes.is_empty() {
             return Err(
@@ -130,7 +131,14 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
         }
         commands.push(plan.command);
     }
-    commands.extend(curves(layer, &edges, &result.style, doc.next_id()));
+    let outline = curves(layer, &edges, &result.style, doc.next_id());
+    let next = doc.next_id()
+        + outline
+            .iter()
+            .filter(|c| matches!(c, Command::AddEntity { .. }))
+            .count() as u64;
+    commands.extend(outline);
+    commands.extend(left_over(doc, &trimmed, next));
     // The new shapes' regions, as those commands make them: each takes the
     // fill of the result region it is.
     let mut ed = Editor::new(doc.clone());
@@ -158,8 +166,82 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
             fill: Some((*fill).clone()),
         });
     }
+    // A shape sharing a side with a trimmed curve keeps its fill: its
+    // region is now bounded by other curves.
+    for (r, fill) in regions.iter().zip(&fills) {
+        let cut = r
+            .key
+            .bounds
+            .iter()
+            .any(|b| trimmed.contains_key(&EntityId::new(*b)));
+        let (false, true, Some(fill), Some(p)) =
+            (sources.contains(&r.key), cut, fill, interior_point(r))
+        else {
+            continue;
+        };
+        let on = locus_doc::regions::layer_of(doc, r);
+        if let Some(new) = made
+            .iter()
+            .filter(|n| locus_doc::regions::layer_of(after, n) == on)
+            .filter(|n| !locus_doc::text_regions::is_text(after, n) && n.contains(p))
+            .min_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))
+        {
+            commands.push(Command::SetRegionFill {
+                regions: vec![new.key.clone()],
+                fill: Some(fill.clone()),
+            });
+        }
+    }
     Ok(Command::Compound {
         label: "Convert to shapes".to_owned(),
         commands,
     })
+}
+
+/// The stretches of `trimmed` curves as new curves, each on its curve's
+/// layer in its style. `next` is the ID the first new entity will get.
+fn left_over(
+    doc: &Document,
+    trimmed: &BTreeMap<EntityId, Vec<Stretch>>,
+    mut next: u64,
+) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for (id, stretches) in trimmed {
+        let Some(was) = doc.entity(*id) else {
+            continue;
+        };
+        for s in stretches {
+            let mut add = |geom, style| {
+                let made = EntityId::new(next);
+                next += 1;
+                commands.push(Command::AddEntity {
+                    layer: was.layer,
+                    construction: false,
+                    geom,
+                    style,
+                });
+                made
+            };
+            let mut point = |pos| add(Geom::Point { pos }, Default::default());
+            let geom = match *s {
+                Stretch::Line(l) => Geom::Line {
+                    start: point(l.a),
+                    end: point(l.b),
+                },
+                Stretch::Arc(a) => Geom::Arc {
+                    center: point(a.center),
+                    start: point(a.start),
+                    end: point(a.end),
+                },
+                Stretch::Cubic(c) => Geom::Bezier {
+                    start: point(c.p0),
+                    start_ctrl: point(c.c0),
+                    end_ctrl: point(c.c1),
+                    end: point(c.p1),
+                },
+            };
+            add(geom, was.style.clone());
+        }
+    }
+    commands
 }

@@ -1041,6 +1041,7 @@ impl AppState {
                     tools: Vec::new(),
                     result: None,
                     follow: None,
+                    picked: None,
                 },
             );
             return;
@@ -1094,6 +1095,7 @@ impl AppState {
                     .and_then(|id| self.doc.sketcher.document().boolean(id))
                     .and_then(|b| b.result.clone()),
                 follow: None,
+                picked: None,
             },
         ))
     }
@@ -1118,6 +1120,7 @@ impl AppState {
                 tools: b.targets,
                 result: b.result,
                 follow: b.follow.as_ref().map(locus_doc::follow::Follow::swapped),
+                picked: None,
             };
             let cmd = Command::EditBoolean { id, boolean };
             self.apply_boolean_command(Some(id), &cmd);
@@ -2948,6 +2951,7 @@ mod tests {
                 tools: vec![inner.clone(), by_area(false, &c)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         );
         let id = *c.document().booleans().keys().next().unwrap();
@@ -2973,6 +2977,7 @@ mod tests {
                 tools: vec![by_area(false, &c)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
@@ -3003,9 +3008,9 @@ mod tests {
         c.combine_click(Some(b));
         c.finish_combine();
         let id = *c.document().booleans().keys().next().unwrap();
-        // The first rectangle's left and bottom lines only outlined the
-        // sources, so they go; its top and right also outline the second
-        // rectangle's own part, so they stay, as the second does.
+        // All four of the first rectangle's lines lie beside replaced areas
+        // only where they can be cut away (#866): they go, and the outline
+        // has what is left of them.
         let first: Vec<_> = c
             .document()
             .entities()
@@ -3021,7 +3026,7 @@ mod tests {
             .iter()
             .filter(|e| c.document().entity(**e).is_none())
             .count();
-        assert_eq!(gone, 2);
+        assert_eq!(gone, 4);
         assert!(c.region_at(Vec2::new(5.0, 5.0)).is_some());
         c.undo();
         assert_eq!(c.document().booleans().len(), 1);
@@ -3131,6 +3136,55 @@ mod tests {
         assert_eq!(combine.tools.iter().collect::<Vec<_>>(), vec![&inner]);
         assert!(c.doc.notice.as_ref().unwrap().contains("no longer exist"));
         assert_eq!(c.combine_blocker(), None);
+    }
+
+    /// #866: inside a border the sources are replaced on the canvas as they
+    /// are without it, and the result's outline is all that is left of them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_border_does_not_bring_a_booleans_sources_back() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for (a, b) in [
+            ((0.0, 0.0), (60.0, 60.0)),
+            ((30.0, 30.0), (90.0, 90.0)),
+            ((-30.0, -30.0), (150.0, 130.0)),
+        ] {
+            for p in [a, b] {
+                let p = Vec2::new(p.0, p.1);
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+        }
+        c.set_tool(Tool::Select);
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        c.selection
+            .regions
+            .click(Some(&at(&c, 10.0, 10.0)), Mods::default());
+        c.selection.regions.click(
+            Some(&at(&c, 45.0, 45.0)),
+            Mods {
+                add: true,
+                toggle: false,
+            },
+        );
+        c.start_combine(BoolOp::Union);
+        c.combine_click(Some(at(&c, 80.0, 80.0)));
+        c.finish_combine();
+        assert_eq!(c.doc.scene.replaced.curves.len(), 8);
+        let drawn: f64 = c
+            .doc
+            .scene
+            .results
+            .iter()
+            .flat_map(|r| &r.paths)
+            .flat_map(|p| &p.segs)
+            .map(|s| s.shape.length())
+            .sum();
+        assert!((drawn - 360.0).abs() < 1e-6, "{drawn}");
     }
 
     /// #602: two overlapping filled rectangles; a Subtract made in the app
@@ -3429,12 +3483,18 @@ mod tests {
                 tools: vec![at(&c, 50.0, 40.0)],
                 result: None,
                 follow: None,
+                picked: None,
             };
             c.apply_reporting(&Command::AddBoolean {
                 boolean: boolean.clone(),
             });
             let id = *c.document().booleans().keys().next().unwrap();
-            assert_eq!(c.document().boolean(id), Some(&boolean));
+            // The command layer adds the picks (#866).
+            let stored = c.document().boolean(id).map(|b| Boolean {
+                picked: None,
+                ..b.clone()
+            });
+            assert_eq!(stored, Some(boolean.clone()));
             let file = locus_doc::file::save(c.document()).unwrap();
             c.load(locus_doc::file::load(&file).unwrap());
             c.selection.regions.focus = None;

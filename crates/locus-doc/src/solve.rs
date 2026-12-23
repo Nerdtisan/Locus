@@ -1828,6 +1828,7 @@ mod following_708 {
                             keep_sources: false,
                         }),
                         follow: None,
+                        picked: None,
                     },
                 })
                 .unwrap()

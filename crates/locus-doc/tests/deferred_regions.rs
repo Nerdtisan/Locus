@@ -169,6 +169,7 @@ fn a_document_with_a_boolean_never_defers() {
             tools: vec![keys[1].clone()],
             result: None,
             follow: None,
+            picked: None,
         },
     })
     .unwrap();
