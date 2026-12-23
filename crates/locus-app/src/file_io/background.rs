@@ -351,6 +351,13 @@ impl FileIo {
                         .from
                         .as_ref()
                         .is_some_and(|f| *f.doc == *canvas.document());
+                    if of_this
+                        && let Some(full) = &shown.prepared().searched
+                        && canvas.check_regions(full)
+                    {
+                        // A frame for the correction, and for saying it.
+                        self.background.ctx.request_repaint();
+                    }
                     if wanted && of_this {
                         self.background.seen = (canvas.doc.generation, canvas.doc.scene_stamp);
                         self.background.kept = Some(Rc::new(shown));

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cb4683d0c204eef3ddd24aba9c54a8126a2c9d3331e855d925aa12cb3f4f08eb # shrinks to edits = [Undo, Rect(2, 0, 0, 1, 1)]
+cc 2c51ebc89031bb27fa7700608535442eb8630cdc622e8e793b01d5f47e229415 # shrinks to edits = [CutBy(1, 0), Rect(0, 0, 0, 1, 1), Circle(0, 0, 0, 1), Circle(0, 0, 0, 1), Rect(1, 0, 0, 1, 1), Circle(0, 0, 0, 1), Circle(0, 0, 0, 1), Rect(0, 0, 0, 1, 1), ToLayer(86, 0)]
