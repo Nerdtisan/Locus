@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
-use egui::accesskit::{Node, Role, TreeId, TreeInfo};
+use egui::accesskit::{Action, Node, Role, TreeId, TreeInfo};
 
 fn run(ctx: &egui::Context, add: impl FnMut(&mut egui::Ui)) -> TreeUpdate {
     let mut out = ctx.run_ui(egui::RawInput::default(), add);
@@ -334,4 +334,42 @@ fn a_rows_place_in_the_list_counts_from_one() {
     let edits = Mirror::default().update(&window(vec![(2, row)], 2));
     assert_eq!(attribute(&edits, 2, "aria-posinset"), Some("1"));
     assert_eq!(attribute(&edits, 2, "aria-setsize"), Some("2"));
+}
+
+/// A reader's focus is passed on only where egui would move the keyboard:
+/// reading a label must not count as the person moving. What a node takes is
+/// read again on every pass, so a button that is disabled or enabled follows.
+#[test]
+fn focus_is_asked_only_of_what_takes_it() {
+    let button = |focus: bool, disabled: bool| {
+        let mut b = node(Role::Button, "Export", &[]);
+        b.add_action(Action::Click);
+        if focus {
+            b.add_action(Action::Focus);
+        }
+        if disabled {
+            b.set_disabled();
+        }
+        b
+    };
+    let mut mirror = Mirror::default();
+    for (focus, disabled) in [
+        (true, true),
+        (true, false),
+        (true, true),
+        (false, false),
+        (true, false),
+    ] {
+        let words = node(Role::Label, "Machine", &[]);
+        mirror.update(&window(vec![(2, button(focus, disabled)), (3, words)], 1));
+        let now = format!("focus {focus}, disabled {disabled}");
+        assert_eq!(mirror.asks(2, Action::Focus), focus && !disabled, "{now}");
+        assert!(!mirror.asks(3, Action::Focus), "plain words");
+        // Only Focus is held back.
+        for id in [2, 3] {
+            assert!(mirror.asks(id, Action::Click), "{now}");
+        }
+    }
+    mirror.update(&window(Vec::new(), 1));
+    assert!(!mirror.asks(2, Action::Focus), "gone");
 }

@@ -4,7 +4,7 @@
 //! the page from one pass's tree to the next. Unchanged elements get no edit,
 //! so a screen reader's place in the page is not thrown away every frame.
 
-use egui::accesskit::{Live, Node, NodeId, Role, Toggled, TreeUpdate};
+use egui::accesskit::{Action, Live, Node, NodeId, Role, Toggled, TreeUpdate};
 use std::collections::{HashMap, HashSet};
 
 /// The most elements the copy holds. egui sends what it drew, so an ordinary
@@ -73,6 +73,9 @@ struct Element {
     children: Vec<u64>,
     /// What a live region last said.
     live: String,
+    /// egui would move the keyboard here if asked. It offers the action on a
+    /// disabled widget too, and then does not.
+    takes_focus: bool,
 }
 
 /// What the page holds now.
@@ -200,6 +203,7 @@ fn element(node: &Node, children: Vec<u64>) -> Element {
         text,
         children,
         live: String::new(),
+        takes_focus: node.supports_action(Action::Focus) && !node.is_disabled(),
     }
 }
 
@@ -265,10 +269,14 @@ impl Mirror {
         id != MORE && self.shadow.contains_key(&id)
     }
 
-    /// Is `id` where the page was last told the focus is?
+    /// Is this request from the page one to pass on to egui?
     #[must_use]
-    pub fn is_focus(&self, id: u64) -> bool {
-        self.focus == Some(id)
+    pub fn asks(&self, id: u64, action: Action) -> bool {
+        // Any request counts as the person moving, so a Focus goes only where
+        // the keyboard would: reading a label changes nothing. Nor does Focus
+        // on what the page was just told has it, a reader following the app.
+        action != Action::Focus
+            || (self.focus != Some(id) && self.shadow.get(&id).is_some_and(|e| e.takes_focus))
     }
 
     /// The edits that make the page match `update`, egui's whole tree.

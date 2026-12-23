@@ -222,12 +222,13 @@ fn turn_on(ctx: &egui::Context) -> Result<(), JsValue> {
                 .and_then(|t| t.dyn_into::<Element>().ok())
                 .and_then(|e| e.id().strip_prefix("locus-ax-")?.parse::<u64>().ok());
             let Some(id) = id else { return };
-            // Focus on what the page was just told has it asks for nothing:
-            // it is a reader following the app, not the person moving.
             // (`STATE` is borrowed while the copy is being edited.)
-            let echo = action == Action::Focus
-                && STATE.with(|s| s.try_borrow().is_ok_and(|s| s.mirror.is_focus(id)));
-            if !echo {
+            let ask = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .is_none_or(|s| s.mirror.asks(id, action))
+            });
+            if ask {
                 ASKED.with_borrow_mut(|q| {
                     if q.len() < QUEUE {
                         q.push_back((id, action));
