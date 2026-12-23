@@ -14,6 +14,7 @@ pub mod brush_art;
 pub mod command;
 pub mod constraint;
 pub mod corner;
+mod cut_lines;
 pub mod delete;
 pub mod document;
 pub mod ellipse;

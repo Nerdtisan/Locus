@@ -11,6 +11,7 @@
 //! exported ([`replaced`]). Without one (every file before v43) the result
 //! is only an overlay and the sources export as they are.
 
+pub use crate::cut_lines::Stretch;
 use crate::document::Document;
 use crate::error::DocError;
 use crate::ids::{BooleanId, EntityId};
@@ -348,19 +349,25 @@ pub fn result_regions(id: BooleanId, area: &Area) -> Vec<Region> {
 
 /// What booleans with a result replace (#602): what the canvas, every
 /// exporter, the checks and Machine preview leave out.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Replaced {
     /// Source regions: not painted, hatched or engraved.
     pub regions: BTreeSet<RegionKey>,
-    /// Source curves: not stroked or cut. A curve that also bounds a region
-    /// that isn't replaced is drawn whole (owner, 2026-12-02).
+    /// Curves not stroked or cut at all.
     pub curves: BTreeSet<EntityId>,
+    /// Curves stroked and cut only along these stretches (#866).
+    pub kept: BTreeMap<EntityId, Vec<Stretch>>,
+    /// Sides shared with another shape that the result's outline draws, so
+    /// the checks don't call that shape open.
+    pub closing: Vec<(crate::LayerId, Stretch)>,
+    /// How many curves were projected to work this out.
+    pub projected: usize,
 }
 
 impl Replaced {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.regions.is_empty() && self.curves.is_empty()
+        self.regions.is_empty() && self.curves.is_empty() && self.kept.is_empty()
     }
 }
 
@@ -368,47 +375,47 @@ impl Replaced {
 /// [`crate::regions::regions`] returns them). A boolean replaces its sources
 /// only while its result exists there: if a source is missing or the result
 /// has no area, nothing is replaced, so a failed boolean never drops
-/// geometry from a cut.
+/// geometry from a cut. Which stretches of the curves go: SPEC §6.3.
 #[must_use]
 pub fn replaced(doc: &Document, regions: &[Region]) -> Replaced {
-    let mut out = Replaced::default();
+    replaced_where(doc, regions, |_| true)
+}
+
+/// [`replaced`] as if only boolean `id` had its result on.
+#[must_use]
+pub fn replaced_by(doc: &Document, regions: &[Region], id: BooleanId) -> Replaced {
+    replaced_where(doc, regions, |b| b == id)
+}
+
+fn replaced_where(
+    doc: &Document,
+    regions: &[Region],
+    want: impl Fn(BooleanId) -> bool,
+) -> Replaced {
     let live: BTreeSet<BooleanId> = regions
         .iter()
         .filter_map(|r| result_of(doc, &r.key))
         .collect();
+    let mut sources: BTreeMap<RegionKey, u64> = BTreeMap::new();
     for (id, b) in doc.booleans() {
-        if b.result.as_ref().is_none_or(|r| r.keep_sources) || !live.contains(id) {
+        if b.result.as_ref().is_none_or(|r| r.keep_sources) || !live.contains(id) || !want(*id) {
             continue;
         }
-        out.regions
-            .extend(b.targets.iter().chain(&b.tools).cloned());
-    }
-    if out.regions.is_empty() {
-        return out;
-    }
-    // A curve is replaced when every region it bounds is. Result regions
-    // keep their sources' curves as edge sources but aren't drawn by them.
-    let mut keep: BTreeSet<u64> = BTreeSet::new();
-    let mut hidden: BTreeSet<u64> = BTreeSet::new();
-    for r in regions.iter().filter(|r| result_of(doc, &r.key).is_none()) {
-        let set = if out.regions.contains(&r.key) {
-            &mut hidden
-        } else {
-            &mut keep
-        };
-        for e in std::iter::once(&r.outer)
-            .chain(&r.holes)
-            .flat_map(|l| &l.edges)
-        {
-            set.insert(e.source);
+        for k in b.targets.iter().chain(&b.tools) {
+            sources.entry(k.clone()).or_insert(id.get());
         }
     }
-    out.curves = hidden
-        .difference(&keep)
-        .map(|id| EntityId::new(*id))
-        .filter(|id| doc.entity(*id).is_some())
-        .collect();
-    out
+    if sources.is_empty() {
+        return Replaced::default();
+    }
+    let cut = crate::cut_lines::cut(doc, regions, &sources);
+    Replaced {
+        regions: sources.into_keys().collect(),
+        curves: cut.whole,
+        kept: cut.kept,
+        closing: cut.closing,
+        projected: cut.projected,
+    }
 }
 
 /// Booleans whose sources an edit lost (#645), each with its sources moved

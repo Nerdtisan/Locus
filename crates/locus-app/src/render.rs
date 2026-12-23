@@ -463,6 +463,21 @@ impl Frame<'_> {
                 }
                 _ => draw(stroke, dashed),
             }
+            // What a boolean leaves of a source it replaces in part (#866):
+            // drawn as any line, over the dimmed whole.
+            if e == Emphasis::Replaced
+                && let Some(left) = scene.replaced.kept.get(&item.id)
+            {
+                let stroke = Stroke::new(STROKE_W, self.colour(item, Emphasis::None));
+                for s in left {
+                    match Shape::from(*s) {
+                        Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, false),
+                        Shape::Arc(a) => self.arc(a, stroke, false),
+                        Shape::Cubic(c) => self.cubic(&c, stroke, false),
+                        Shape::Circle(_) | Shape::Point(_) => {}
+                    }
+                }
+            }
         }
         drawn
     }

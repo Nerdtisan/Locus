@@ -283,11 +283,57 @@ fn degenerate(layer: &ExportLayer, out: &mut Vec<Issue>) {
     }
 }
 
+/// `stretches` grouped into runs that meet end to end.
+fn joined(stretches: &[Shape]) -> Vec<Vec<Shape>> {
+    let meets = |a: &Shape, b: &Shape| {
+        let (Some(a), Some(b)) = (a.ends(), b.ends()) else {
+            return false;
+        };
+        [a.0, a.1]
+            .iter()
+            .any(|p| p.distance(b.0) <= EXPORT_TOL || p.distance(b.1) <= EXPORT_TOL)
+    };
+    let mut groups: Vec<Vec<Shape>> = Vec::new();
+    for s in stretches {
+        let (with, apart): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|g| g.iter().any(|o| meets(s, o)));
+        groups = apart;
+        let mut group: Vec<Shape> = with.into_iter().flatten().collect();
+        group.push(*s);
+        groups.push(group);
+    }
+    groups
+}
+
+/// Whether both ends of `p` lie on one run of sides that a boolean's outline
+/// draws (#866): the outline closes it, as it did when the side was its own.
+fn closed_by(p: &crate::pipeline::ExportPath, sides: &[Vec<Shape>]) -> bool {
+    let (Some(a), Some(b)) = (p.segs.first(), p.segs.last()) else {
+        return false;
+    };
+    let (a, b) = (a.start(), b.end());
+    let on = |s: &Shape, q: Vec2| match s {
+        Shape::Line(l) => l.distance_to(q) <= EXPORT_TOL,
+        Shape::Arc(x) => x.closest_point(q).distance(q) <= EXPORT_TOL,
+        Shape::Circle(c) => c.closest_point(q).distance(q) <= EXPORT_TOL,
+        Shape::Cubic(c) => c.distance_to(q) <= EXPORT_TOL,
+    };
+    sides
+        .iter()
+        .any(|g| g.iter().any(|s| on(s, a)) && g.iter().any(|s| on(s, b)))
+}
+
 fn open_paths(layer: &ExportLayer, out: &mut Vec<Issue>) {
     if layer.operation.kind() != OperationKind::Cut {
         return;
     }
-    for p in layer.paths.iter().filter(|p| !p.closed) {
+    let sides = joined(&layer.closing);
+    for p in layer
+        .paths
+        .iter()
+        .filter(|p| !p.closed && !closed_by(p, &sides))
+    {
         out.push(Issue {
             severity: Severity::Error,
             kind: IssueKind::OpenPath,

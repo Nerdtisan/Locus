@@ -468,7 +468,7 @@ impl AppState {
                 && matches!(item.shape, crate::scene::Shape::Point(_))
             {
                 Emphasis::Hidden
-            } else if replaced.curves.contains(&item.id) {
+            } else if replaced.curves.contains(&item.id) || replaced.kept.contains_key(&item.id) {
                 Emphasis::Replaced
             } else if unstroked.contains(&item.id) {
                 // Hover and selection show it whatever the toggle (#698).

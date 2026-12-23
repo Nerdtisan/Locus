@@ -534,6 +534,17 @@ impl Scene {
     }
 }
 
+impl From<locus_doc::boolean::Stretch> for Shape {
+    fn from(s: locus_doc::boolean::Stretch) -> Self {
+        use locus_doc::boolean::Stretch;
+        match s {
+            Stretch::Line(l) => Shape::Line(l),
+            Stretch::Arc(a) => Shape::Arc(a),
+            Stretch::Cubic(c) => Shape::Cubic(c),
+        }
+    }
+}
+
 /// What text on a path leaves behind (#416): the construction baseline the
 /// Text tool drew from its anchor, and the anchor and direction points when
 /// nothing else uses them. They keep the text's own placement, where Detach

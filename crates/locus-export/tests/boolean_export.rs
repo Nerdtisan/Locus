@@ -246,12 +246,11 @@ fn a_failed_result_drops_nothing() {
     assert_eq!(entities(&m), vec![circles[0]]);
 }
 
-/// A source curve that also bounds a region outside the boolean is drawn
-/// whole (owner, 2026-12-02); the result's outline then leaves that curve's
-/// edges out, so a plotter doesn't trace them twice (owner's B2 step 8:
-/// the "t" hole of a plate minus a letter of a text was plotted twice).
+/// A side a source shares with another shape is cut once: the result's
+/// outline draws it, and the source line does not (#866; before it, the
+/// line was drawn whole and the outline left the side out).
 #[test]
-fn a_kept_curve_is_not_plotted_twice() {
+fn a_shared_side_is_cut_once() {
     // A 10 x 10 square split at x = 5, a hole of radius 1 in its left half.
     let mut ed = Editor::new(Document::new());
     let mut add = |geom| {
@@ -304,8 +303,8 @@ fn a_kept_curve_is_not_plotted_twice() {
             .key
             .clone()
     };
-    // The left half minus its hole: the split line still bounds the
-    // right half, which isn't a source, so it is drawn whole.
+    // The left half minus its hole: the split line also bounds the right
+    // half, which isn't a source.
     let id = ed
         .apply(&Command::AddBoolean {
             boolean: Boolean {
@@ -325,11 +324,6 @@ fn a_kept_curve_is_not_plotted_twice() {
     let result = |ed: &Editor| -> Vec<locus_export::pipeline::ExportPath> {
         let m = prepare(ed.document(), false).model;
         let all: Vec<_> = m.layers.iter().flat_map(|l| &l.paths).collect();
-        // The split line is drawn once, on its own.
-        assert_eq!(
-            all.iter().filter(|p| p.entities().contains(&split)).count(),
-            1
-        );
         all.into_iter()
             .filter(|p| p.entities().contains(&tag))
             .cloned()
@@ -337,25 +331,13 @@ fn a_kept_curve_is_not_plotted_twice() {
     };
     let paths = result(&ed);
     let m = prepare(ed.document(), false).model;
-    for e in left.iter().chain([&hole]) {
+    for e in left.iter().chain([&hole, &split]) {
         assert!(!entities(&m).contains(e), "{e:?}");
     }
-    // The hole, closed; the left half's other three sides, open; nothing
-    // along the split line.
+    // The hole and the left half's four sides, both closed.
     assert_eq!(paths.len(), 2, "{paths:?}");
-    let closed: Vec<_> = paths.iter().filter(|p| p.closed).collect();
-    assert_eq!(closed.len(), 1);
-    assert!(matches!(closed[0].segs[0].shape, Shape::Circle(_)));
-    let open = paths.iter().find(|p| !p.closed).unwrap();
-    assert_eq!(open.segs.len(), 3);
-    assert!(open.segs.iter().all(|s| match s.shape {
-        Shape::Line(l) => (l.a.x - 5.0).abs() > 1e-9 || (l.b.x - 5.0).abs() > 1e-9,
-        _ => false,
-    }));
-    // Joined end to end.
-    for w in open.segs.windows(2) {
-        assert!(w[0].end().distance(w[1].start()) < 1e-9, "{:?}", open.segs);
-    }
+    assert!(paths.iter().all(|p| p.closed));
+    assert!(paths.iter().any(|p| p.segs.len() == 4));
     // With Keep sources both are drawn, on purpose: the whole loop.
     let mut b = ed.document().booleans()[&id].clone();
     b.result.as_mut().unwrap().keep_sources = true;

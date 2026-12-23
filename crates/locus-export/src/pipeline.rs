@@ -54,6 +54,17 @@ pub enum Shape {
     Cubic(Cubic),
 }
 
+impl From<locus_doc::boolean::Stretch> for Shape {
+    fn from(s: locus_doc::boolean::Stretch) -> Self {
+        use locus_doc::boolean::Stretch;
+        match s {
+            Stretch::Line(l) => Shape::Line(l),
+            Stretch::Arc(a) => Shape::Arc(a),
+            Stretch::Cubic(c) => Shape::Cubic(c),
+        }
+    }
+}
+
 impl Shape {
     /// The ends other curves can join; `None` for a circle or a curve
     /// closed on itself.
@@ -255,6 +266,9 @@ pub struct ExportLayer {
     /// The source curves of each Intersect whose result has no area (#708):
     /// nothing is replaced, so they go out as they are.
     pub empty_intersects: Vec<Vec<EntityId>>,
+    /// Sides shared with a boolean's shapes that its outline draws (#866):
+    /// they close a shape that ends on them.
+    pub closing: Vec<Shape>,
     /// Stroke width of a machine layer, mm: the profile's hairline, or
     /// [`DEFAULT_HAIRLINE_MM`] (SPEC §7, #284).
     pub hairline: f64,
@@ -330,6 +344,7 @@ impl ExportLayer {
             hidden_loops: Vec::new(),
             merged: BTreeMap::new(),
             empty_intersects: Vec::new(),
+            closing: Vec::new(),
         }
     }
 
@@ -1229,6 +1244,11 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             );
         }
     }
+    for (id, stretch) in &replaced.closing {
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == *id) {
+            l.closing.push(Shape::from(*stretch));
+        }
+    }
     let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
     if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {
@@ -1278,30 +1298,40 @@ fn collect_by(doc: &Document, drawn: Option<&Drawn<'_>>) -> ExportModel {
             }
             continue;
         }
-        let shape = match &e.geom {
-            Geom::Point { .. } | Geom::Text { .. } => continue,
-            Geom::Line { .. } => doc.line(eid).map(Shape::Line),
-            Geom::Circle { .. } => doc.circle(eid).map(Shape::Circle),
-            Geom::Arc { .. } => doc.arc(eid).map(Shape::Arc),
-            Geom::Bezier { .. } => doc.cubic(eid).map(Shape::Cubic),
-        };
-        let Some(shape) = shape else { continue };
-        let Some((layer, segs)) = layers.iter_mut().find(|(l, _)| l.id == e.layer) else {
-            continue;
-        };
-        if shape.is_degenerate() || !shape.bbox().min.is_finite() || !shape.bbox().max.is_finite() {
-            layer.degenerate.push(eid);
+        // What booleans left of it (#866), or all of it.
+        let shapes: Vec<Shape> = if let Some(left) = replaced.kept.get(&eid) {
+            left.iter().copied().map(Shape::from).collect()
         } else {
-            let seg = PathSeg {
-                entity: eid,
-                shape,
-                reversed: false,
+            let shape = match &e.geom {
+                Geom::Point { .. } | Geom::Text { .. } => continue,
+                Geom::Line { .. } => doc.line(eid).map(Shape::Line),
+                Geom::Circle { .. } => doc.circle(eid).map(Shape::Circle),
+                Geom::Arc { .. } => doc.arc(eid).map(Shape::Arc),
+                Geom::Bezier { .. } => doc.cubic(eid).map(Shape::Cubic),
             };
-            // A hidden outline isn't written (#698); it still bounds its fill.
-            if e.style.stroke_off {
-                hidden.entry(e.layer).or_default().push(seg);
+            shape.into_iter().collect()
+        };
+        for shape in shapes {
+            let Some((layer, segs)) = layers.iter_mut().find(|(l, _)| l.id == e.layer) else {
+                continue;
+            };
+            if shape.is_degenerate()
+                || !shape.bbox().min.is_finite()
+                || !shape.bbox().max.is_finite()
+            {
+                layer.degenerate.push(eid);
             } else {
-                segs.push(seg);
+                let seg = PathSeg {
+                    entity: eid,
+                    shape,
+                    reversed: false,
+                };
+                // A hidden outline isn't written (#698); it still bounds its fill.
+                if e.style.stroke_off {
+                    hidden.entry(e.layer).or_default().push(seg);
+                } else {
+                    segs.push(seg);
+                }
             }
         }
     }
@@ -1826,11 +1856,10 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
 }
 
 /// A loop of boolean `id`'s result (#602) as export writes it, and the
-/// canvas strokes it. A source curve that also bounds a region outside the
-/// boolean is drawn whole (owner, 2026-12-02), so the result leaves that
-/// curve's edges out and a plotter doesn't trace them twice; the rest are
-/// open runs. With Keep sources both are drawn on purpose, and a loop with
-/// no such edge stays one closed path. Segments keep their edge sources.
+/// canvas strokes it: the whole loop, except along a letter that stays
+/// drawn (letters aren't cut in pieces), so a plotter doesn't trace it
+/// twice; the rest are then open runs. With Keep sources both are drawn on
+/// purpose.
 #[must_use]
 pub fn result_paths(
     doc: &Document,
@@ -1848,6 +1877,7 @@ pub fn result_paths(
     let drawn = |s: &PathSeg| {
         !keep
             && !replaced.curves.contains(&s.entity)
+            && doc.text(s.entity).is_some()
             && doc.entity(s.entity).is_some_and(|e| !e.construction)
     };
     let Some(first) = whole.segs.iter().position(drawn) else {
