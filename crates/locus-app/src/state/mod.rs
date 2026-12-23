@@ -3200,6 +3200,105 @@ mod tests {
         assert!(c.document().constraints().is_empty());
     }
 
+    /// Spike #859: every drawing tool lines up on an extension either way,
+    /// and designates the line only with the box ticked.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn every_tool_ties_to_an_extension_only_when_ticked() {
+        use crate::tools::Tool;
+        let tools = [
+            Tool::Point,
+            Tool::Line,
+            Tool::Circle,
+            Tool::ArcThreePoint,
+            Tool::ArcCentre,
+            Tool::RectCorner,
+            Tool::RectCentre,
+            Tool::RectThree,
+            Tool::Circle2,
+            Tool::Circle3,
+            Tool::Polygon,
+            Tool::PolygonEdge,
+            Tool::Star,
+            Tool::Ellipse,
+            Tool::EllipseEnds,
+            Tool::Ovoid,
+            Tool::OvoidEnds,
+            Tool::Slot,
+            Tool::Bezier,
+            Tool::Text,
+            Tool::Measure,
+        ];
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let (line, _, _) = test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0));
+        assert!(!c.view.tie_extensions, "starts unticked");
+        for tool in tools {
+            c.set_tool(tool);
+            for tie in [false, true] {
+                c.view.tie_extensions = tie;
+                let pick = c.designate(Vec2::new(60.0, 10.2), true);
+                assert!(pick.guide.is_some(), "{tool:?} tie {tie}");
+                assert!(pick.pos.distance(Vec2::new(60.0, 10.0)) < 1e-9, "{tool:?}");
+                assert_eq!(pick.on_curve, tie.then_some(line), "{tool:?} tie {tie}");
+            }
+        }
+        // These don't snap onto curves on their first click, ticked or not: a
+        // tangent arc starts from a line's end, a box from its corner.
+        for tool in [Tool::ArcTangent, Tool::EllipseBox, Tool::OvoidBox] {
+            c.set_tool(tool);
+            assert_eq!(c.designate(Vec2::new(60.0, 10.2), true).on_curve, None);
+        }
+    }
+
+    /// Spike #859: what is placed and what is let go on an extension, in both
+    /// positions of the box.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn placing_and_letting_go_on_an_extension_follow_the_box() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::Tool;
+        for tie in [false, true] {
+            let mut c = AppState::default();
+            c.load(Document::new());
+            c.view.display.snap_grid = false;
+            c.view.tie_extensions = tie;
+            let (line, _, _) = test_line(&mut c, Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0));
+            let on_line = |c: &AppState| {
+                c.document()
+                    .constraints()
+                    .iter()
+                    .filter(|(_, k)| {
+                        matches!(k, locus_doc::Constraint::PointOnCurve { curve, .. } if *curve == line)
+                    })
+                    .count()
+            };
+            // Placed: a rectangle whose corner lines up with the line.
+            c.set_tool(Tool::RectCorner);
+            for at in [Vec2::new(40.0, 10.3), Vec2::new(55.0, 30.0)] {
+                let pick = c.designate(at, true);
+                c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+            }
+            assert_eq!(on_line(&c), usize::from(tie), "placed, tie {tie}");
+            // Let go: another line's end dragged onto the extension.
+            c.set_tool(Tool::Select);
+            let (_, p, _) = test_line(&mut c, Vec2::new(70.0, 25.0), Vec2::new(90.0, 40.0));
+            let before = on_line(&c);
+            snapped_drag(&mut c, p, Vec2::new(70.0, 25.0), Vec2::new(80.0, 10.3));
+            assert!(
+                c.document()
+                    .point_pos(p)
+                    .unwrap()
+                    .distance(Vec2::new(80.0, 10.0))
+                    < 1e-6,
+                "lined up either way"
+            );
+            assert_eq!(on_line(&c) - before, usize::from(tie), "let go, tie {tie}");
+        }
+    }
+
     /// #647: with Snap to curves off the end lands where it was let go,
     /// unjoined; onto a point it joins with a coincident.
     #[test]

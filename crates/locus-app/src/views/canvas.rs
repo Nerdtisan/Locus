@@ -762,6 +762,7 @@ impl AppState {
             grid: d
                 .snap_grid
                 .then(|| grid::minor_step(self.view.camera.pt_per_mm).0),
+            tie_extensions: self.view.tie_extensions,
         }
     }
 

@@ -63,6 +63,9 @@ pub struct ViewState {
     /// After a profile change: the offer to update layers the machine
     /// can't run (#419). Never applied without the user's yes.
     pub(crate) profile_offer: Option<crate::views::machine_profile::LayerOffer>,
+    /// Spike #859: the palette's "Tie to line extensions (test)" box. Not
+    /// saved anywhere; it starts off.
+    pub(crate) tie_extensions: bool,
     /// Draw pen width / kerf at true scale under the sketch (#240).
     pub(crate) stroke_on: bool,
     /// What a layer's links do, marked on the canvas (#597).
@@ -153,6 +156,7 @@ impl Default for ViewState {
             machine_profile: None,
             machine_offset: locus_geom::Vec2::ZERO,
             profile_offer: None,
+            tie_extensions: false,
             stroke_on: false,
             blend: Default::default(),
             dim_rects: Vec::new(),

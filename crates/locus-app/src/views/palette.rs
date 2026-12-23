@@ -29,6 +29,9 @@ const CHECKS: &[(&str, &str)] = &[
 /// The linetype switch's action: on means construction (design §6.10).
 const LINETYPE: &str = "sketch.linetype_construction";
 
+/// Spike #859's temporary box.
+const TIE_EXTENSIONS: &str = "Tie to line extensions (test)";
+
 pub fn ui(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>) {
     if let Some(a) = reg.get(LINETYPE) {
         let construction = reg.is_on(a, cx.state, cx.settings);
@@ -51,7 +54,8 @@ pub fn ui(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>) {
         .num_columns(cols)
         .spacing([10.0, 2.0])
         .show(ui, |ui| {
-            for (i, (id, label)) in CHECKS.iter().enumerate() {
+            let mut cell = 0;
+            for (id, label) in CHECKS {
                 if let Some(a) = reg.get(id) {
                     let mut on = reg.is_on(a, cx.state, cx.settings);
                     let hover = if a.hint.is_empty() {
@@ -66,8 +70,21 @@ pub fn ui(ui: &mut egui::Ui, reg: &Registry, cx: &mut Cx<'_>) {
                         reg.run(a, cx);
                     }
                 }
-                if i % cols == cols - 1 {
+                cell += 1;
+                if cell % cols == 0 {
                     ui.end_row();
+                }
+                // Spike #859, temporary: beside Auto-constrain.
+                if *id == "constrain.auto" {
+                    crate::theme::checkbox(ui, &mut cx.state.view.tie_extensions, TIE_EXTENSIONS)
+                        .on_hover_text(
+                            "Test for #859: ticked, a point snapped onto a line's extension stays \
+                         tied to that line. Unticked, it only lines up.",
+                        );
+                    cell += 1;
+                    if cell % cols == 0 {
+                        ui.end_row();
+                    }
                 }
             }
         });

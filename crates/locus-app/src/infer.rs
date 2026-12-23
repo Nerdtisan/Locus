@@ -34,6 +34,9 @@ pub struct Options {
     /// Snap free picks to this grid step in mm (Snap to grid). Geometry
     /// wins where both apply, as in Fusion.
     pub grid: Option<f64>,
+    /// Spike #859: a snap onto a line's extension also ties the point to
+    /// that line (today's behaviour). Off, it only lines the point up.
+    pub tie_extensions: bool,
 }
 
 /// `p` rounded to the nearest multiple of `step` (mm) on each axis.
@@ -158,7 +161,9 @@ pub fn infer(
         && let Some((line, pos, from)) = extension(items, cursor, opts.tol)
     {
         pick.pos = pos;
-        pick.on_curve = Some(line);
+        // Spike #859: the extension has no length limit, so on a big trace
+        // the tie lands on lines far away, and a later drag moves them.
+        pick.on_curve = opts.tie_extensions.then_some(line);
         pick.guide = Some((from, pos));
         return pick;
     }
@@ -463,7 +468,32 @@ mod tests {
         geometry: true,
         curves: true,
         grid: None,
+        tie_extensions: true,
     };
+
+    /// Spike #859: the extension snaps the same either way; only the tie is
+    /// switched. Snaps straight onto a line or a point tie in both.
+    #[test]
+    fn an_extension_ties_only_when_asked() {
+        let items = [
+            item(1, Shape::Line(Line::new(v(0.0, 0.0), v(10.0, 0.0)))),
+            item(2, Shape::Point(v(10.0, 0.0))),
+        ];
+        for tie in [false, true] {
+            let opts = Options {
+                tie_extensions: tie,
+                ..ON
+            };
+            let p = infer(&items, opts, Tool::Point, None, true, v(30.0, 0.4));
+            assert_eq!(p.pos, v(30.0, 0.0), "lined up, tie {tie}");
+            assert!(p.guide.is_some(), "guide shown, tie {tie}");
+            assert_eq!(p.on_curve, tie.then_some(EntityId::new(1)));
+            let on = infer(&items, opts, Tool::Point, None, true, v(3.0, 0.4));
+            assert_eq!(on.on_curve, Some(EntityId::new(1)), "on the line");
+            let end = infer(&items, opts, Tool::Point, None, true, v(10.2, 0.2));
+            assert_eq!(end.point, Some(EntityId::new(2)), "onto a point");
+        }
+    }
 
     /// #335: near (0, 0) the pick is the origin; an existing point there
     /// wins (it is the origin once fixed); Snap to geometry off ignores it.
