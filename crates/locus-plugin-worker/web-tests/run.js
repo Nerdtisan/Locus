@@ -58,6 +58,16 @@ function cls(kind) {
   }
 }
 
+// The second suite is Rust on this page (locus-web-a11y, #843); it leaves its
+// report on the window when it has run.
+async function screenReader() {
+  for (let i = 0; i < 1200; i++) {
+    if (window.locusA11yReport) return window.locusA11yReport;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return { lines: "FAIL screen reader: no report", verdict: "FAILED: no report" };
+}
+
 async function main() {
   const out = document.getElementById("out");
   const lines = [];
@@ -84,7 +94,15 @@ async function main() {
     log(`${ok ? "PASS" : "FAIL"} ${c.name} ${req} -> ${shown} (${ms} ms)` +
       (ok ? "" : `  expected ${JSON.stringify(c.expect).slice(0, 200)}`));
   }
-  const verdict = failed === 0 ? `ALL PASS (${cases.length})` : `FAILED ${failed} of ${cases.length}`;
+  const plugins = failed === 0 ? `ALL PASS (${cases.length})` : `FAILED ${failed} of ${cases.length}`;
+  log(`Plugin host: ${plugins}`);
+  const a11y = await screenReader();
+  log(a11y.lines);
+  log(`Screen reader copy: ${a11y.verdict}`);
+  // CI reads the last line: it passes only when both suites do.
+  const verdict = failed === 0 && a11y.verdict.startsWith("ALL PASS")
+    ? `ALL PASS: plugin host ${plugins}; screen reader copy ${a11y.verdict}`
+    : `FAILED: plugin host ${plugins}; screen reader copy ${a11y.verdict}`;
   log(verdict);
   document.title = verdict;
   try {

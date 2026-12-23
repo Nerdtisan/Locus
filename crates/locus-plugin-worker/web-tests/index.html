@@ -8,9 +8,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Locus web plugin host tests</title>
+  <title>Locus web tests</title>
   <link data-trunk rel="rust" href="../Cargo.toml" data-bin="locus-plugin-worker"
     data-type="worker" data-loader-shim data-wasm-opt="z"
+    data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals" />
+  <!-- The screen reader copy's checks (#843) run on this page too. -->
+  <link data-trunk rel="rust" href="../../locus-web-a11y/Cargo.toml" data-bin="locus-web-a11y-page"
+    data-wasm-opt="z"
     data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals" />
   <link data-trunk rel="copy-file" href="run.js" />
 </head>

@@ -107,7 +107,12 @@ fn row(
     shown.then(|| {
         let r = ui.interact(rect, id, Sense::focusable_noninteractive());
         if let Some(text) = text {
-            ui.ctx().accesskit_node_builder(id, |n| n.set_label(text));
+            // A role, so that a screen reader has something to read where
+            // the focus is, and not a button's (#843).
+            ui.ctx().accesskit_node_builder(id, |n| {
+                n.set_role(egui::accesskit::Role::Note);
+                n.set_label(text);
+            });
         }
         r
     })
