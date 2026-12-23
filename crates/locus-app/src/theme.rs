@@ -239,6 +239,213 @@ pub fn install(ctx: &egui::Context) {
             spacing(&mut s.spacing);
         });
     }
+    // Last in every pass of every window, so it lies on top (#847).
+    // Read before the widgets take the keys out of the input.
+    ctx.on_begin_pass(
+        "focus-input",
+        std::sync::Arc::new(|ui: &mut Ui| note_input(ui.ctx())),
+    );
+    ctx.on_end_pass(
+        "focus-ring",
+        std::sync::Arc::new(|ui: &mut Ui| focus_ring(ui.ctx())),
+    );
+}
+
+/// Width of the keyboard focus ring, in every theme (#847).
+pub(crate) const FOCUS_RING: f32 = 2.0;
+
+/// Panel colour left between a control and its ring (#847). Without it the
+/// ring round a filled control (a blue button, a chosen tool or row) is the
+/// same colour as the fill, and the control only looks a little bigger.
+pub(crate) const FOCUS_GAP: f32 = 2.0;
+
+/// Panel colour outside the ring, so that a neighbour's edge or fill never
+/// runs into it.
+const FOCUS_EDGE: f32 = 1.0;
+
+/// How far the ring, with the panel colour round it, reaches past a control.
+pub(crate) const FOCUS_REACH: f32 = FOCUS_GAP + FOCUS_RING + FOCUS_EDGE;
+
+/// Which side of a control's edge the ring goes.
+#[derive(Clone, Copy)]
+pub(crate) enum RingSide {
+    /// Round the control.
+    Outside,
+    /// Within it, for a row in a list, which has no room round it.
+    Inside,
+}
+
+/// The one way a focus ring is drawn: the ring, and the gap between it and
+/// the control.
+pub(crate) fn paint_ring(painter: &egui::Painter, rect: egui::Rect, side: RingSide) {
+    let visuals = &painter.ctx().global_style().visuals;
+    let ring = Stroke::new(FOCUS_RING, visuals.selection.stroke.color);
+    let gap = Stroke::new(FOCUS_GAP, visuals.panel_fill);
+    match side {
+        RingSide::Outside => {
+            painter.rect_stroke(rect, FIELD_RADIUS, gap, StrokeKind::Outside);
+            painter.rect_stroke(
+                rect.expand(FOCUS_GAP),
+                FIELD_RADIUS + FOCUS_GAP as u8,
+                ring,
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                rect.expand(FOCUS_GAP + FOCUS_RING),
+                FIELD_RADIUS + (FOCUS_GAP + FOCUS_RING) as u8,
+                Stroke::new(FOCUS_EDGE, visuals.panel_fill),
+                StrokeKind::Outside,
+            );
+        }
+        RingSide::Inside => {
+            painter.rect_stroke(rect, FIELD_RADIUS, ring, StrokeKind::Inside);
+            // Thinner within, or it would cover the row's words.
+            painter.rect_stroke(
+                rect.shrink(FOCUS_RING),
+                FIELD_RADIUS - FOCUS_RING as u8,
+                Stroke::new(1.0, visuals.panel_fill),
+                StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+fn no_ring_key(id: egui::Id) -> egui::Id {
+    id.with("locus-no-focus-ring")
+}
+
+/// This widget draws its own focus mark: the drawing area (its pane's
+/// outline) and the Objects list. No second one.
+pub(crate) fn no_focus_ring(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(no_ring_key(id), true));
+}
+
+fn keyboard_key() -> egui::Id {
+    egui::Id::unique("locus-focus-by-keyboard")
+}
+
+/// Is the person getting about by keyboard? Focus marks show only then
+/// (#847): a click gives a text box or a dialog's button the focus too.
+pub(crate) fn by_keyboard(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(keyboard_key()))
+        .unwrap_or(false)
+}
+
+/// Whichever came last: a key that moves about or presses, or a press of the
+/// mouse or a finger. Typing and other shortcuts change nothing.
+fn note_input(ctx: &egui::Context) {
+    use egui::{Event, Key};
+    let now = ctx.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            Event::PointerButton { pressed: true, .. } => Some(false),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => (matches!(
+                key,
+                Key::Tab
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Enter
+                    | Key::Space
+                    | Key::Escape
+                    | Key::F6
+                    | Key::F10
+            ) || (*key == Key::L && modifiers.command && modifiers.shift))
+                .then_some(true),
+            _ => None,
+        })
+    });
+    let before = previous_key(ctx);
+    ctx.data_mut(|d| {
+        let was = d.get_temp::<bool>(keyboard_key()).unwrap_or(false);
+        d.insert_temp(before, was);
+        if let Some(keys) = now {
+            d.insert_temp(keyboard_key(), keys);
+        }
+    });
+}
+
+fn previous_key(ctx: &egui::Context) -> egui::Id {
+    keyboard_key().with(ctx.viewport_id())
+}
+
+/// This pass's presses reached nothing (a question opened over them, #844):
+/// they don't count as the last thing used either.
+pub(crate) fn input_dropped(ctx: &egui::Context) {
+    let before = previous_key(ctx);
+    ctx.data_mut(|d| {
+        if let Some(was) = d.get_temp::<bool>(before) {
+            d.insert_temp(keyboard_key(), was);
+        }
+    });
+}
+
+/// Is this the window in use? A window keeps its own focused widget while
+/// another has the keyboard; only one of them may show a mark.
+pub(crate) fn window_in_use(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused)
+}
+
+/// One ring round whatever has the keyboard focus (#847). Many of egui's
+/// widgets and of ours paint nothing, or only a faint tint, when focused.
+fn focus_ring(ctx: &egui::Context) {
+    if !by_keyboard(ctx) || !window_in_use(ctx) {
+        return;
+    }
+    let Some(id) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    if ctx.data(|d| d.get_temp::<bool>(no_ring_key(id))) == Some(true) {
+        return;
+    }
+    let Some(r) = ctx.read_response(id) else {
+        return;
+    };
+    // A pane's own stop is a dot: the pane draws its outline. Nothing is
+    // drawn for a widget that is scrolled out of sight.
+    if r.rect.width() <= 2.0 || !r.interact_rect.is_positive() {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(r.layer_id)
+        .with_clip_rect(r.interact_rect.expand(FOCUS_REACH + 1.0));
+    paint_ring(&painter, r.rect, RingSide::Outside);
+}
+
+/// The contents of a scroll area, which scrolls to the widget that the
+/// keyboard has just moved to (#847).
+pub(crate) fn follow_focus_in<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let drawn = |ui: &Ui, id: egui::Id| ui.ctx().viewport(|v| v.this_pass.widgets.contains(id));
+    let focused = ui.memory(|m| m.focused());
+    let before = focused.is_some_and(|id| drawn(ui, id));
+    let out = add(ui);
+    let key = ui.scope_id().with("follow-focus");
+    let seen = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
+    if seen == focused {
+        return out;
+    }
+    ui.data_mut(|d| d.insert_temp(key, focused));
+    // Not a click: what was clicked is already where the pointer is.
+    if before || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        return out;
+    }
+    if let Some(id) = focused.filter(|id| drawn(ui, *id))
+        && let Some(r) = ui.ctx().read_response(id)
+        && r.rect.width() > 2.0
+    {
+        ui.scroll_to_rect(r.rect.expand(FOCUS_REACH + 2.0), None);
+        ui.ctx().request_repaint();
+    }
+    out
 }
 
 /// Switch between the normal and the high-contrast token sets (#642 stage 4):
@@ -857,7 +1064,7 @@ fn follow_focus(ui: &Ui) {
     if let Some(r) = focused.and_then(|id| ui.ctx().read_response(id))
         && r.layer_id == ui.layer_id()
     {
-        ui.scroll_to_rect(r.rect.expand(2.0), None);
+        ui.scroll_to_rect(r.rect.expand(FOCUS_REACH), None);
     }
 }
 

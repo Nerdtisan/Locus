@@ -64,7 +64,7 @@ impl<T: Send + 'static> Job<T> {
     /// Give a quick answer the chance to be there before anything is drawn.
     pub(super) fn wait(&mut self, at_most: Duration) {
         #[cfg(test)]
-        if test_hooks::THREADED.get() {
+        if test_hooks::THREADED.get() && !test_hooks::QUICK_DONE.get() {
             return;
         }
         if self.early.is_none() {
@@ -130,7 +130,7 @@ impl<T> std::fmt::Debug for Job<T> {
 }
 
 #[cfg(test)]
-pub(super) mod test_hooks {
+pub(crate) mod test_hooks {
     use std::cell::{Cell, RefCell};
     use std::sync::mpsc::Receiver;
 
@@ -138,6 +138,8 @@ pub(super) mod test_hooks {
         /// Work runs on the calling thread unless a test asks for threads,
         /// so the other tests see each answer at once.
         pub(crate) static THREADED: Cell<bool> = const { Cell::new(false) };
+        /// Wait for a quick answer as the app does, threads or not.
+        pub(crate) static QUICK_DONE: Cell<bool> = const { Cell::new(false) };
         /// The next work waits for this before it starts.
         pub(crate) static HOLD: RefCell<Option<Receiver<()>>> = const { RefCell::new(None) };
         /// The next work panics.

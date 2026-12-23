@@ -75,19 +75,21 @@ impl ColoursView {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                todo = self.schemes_ui(ui, settings);
-                if let Some(s) = chosen(settings) {
-                    self.follow(s);
-                    ui.separator();
-                    self.colours_ui(ui, app);
-                } else {
-                    self.draft = None;
-                    ui.add_space(4.0);
-                    ui.weak(
-                        "A scheme is a set of colours to pick from. \
+                crate::theme::follow_focus_in(ui, |ui| {
+                    todo = self.schemes_ui(ui, settings);
+                    if let Some(s) = chosen(settings) {
+                        self.follow(s);
+                        ui.separator();
+                        self.colours_ui(ui, app);
+                    } else {
+                        self.draft = None;
+                        ui.add_space(4.0);
+                        ui.weak(
+                            "A scheme is a set of colours to pick from. \
                          Its colours also show under every colour picker.",
-                    );
-                }
+                        );
+                    }
+                })
             });
         let settled = !ui.input(|i| i.pointer.any_down())
             && ui.memory(|m| m.focused().is_none())
