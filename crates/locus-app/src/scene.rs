@@ -511,6 +511,9 @@ impl Scene {
             ) else {
                 continue;
             };
+            if doc.layer(layer).is_some_and(|l| !l.visible) {
+                continue;
+            }
             let loops: Vec<locus_region::Loop> =
                 std::iter::once(&r.outer).chain(&r.holes).cloned().collect();
             if let Some(b) = loops

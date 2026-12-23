@@ -33,10 +33,10 @@ pub enum Stretch {
     Cubic(Cubic),
 }
 
-/// What a side shared with another shape keeps of its own line (owner to
-/// choose, #866): nothing where the result's outline draws it on the curve's
+/// What a side shared with another shape keeps of its own line (owner
+/// 2026-12-23: it takes the joined shape's style, #866): nothing where the result's outline draws it on the curve's
 /// own layer (`drawn_here`), else what the outline covers (**Show outline**
-/// off, or the result is on another layer). The one place to change that.
+/// off, or the result is on another layer).
 fn kept_for_neighbour(shared: &Spans, on_outline: &Spans, drawn_here: &Spans, eps: f64) -> Spans {
     shared.and(on_outline, eps).less(drawn_here, eps)
 }

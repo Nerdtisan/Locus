@@ -481,7 +481,7 @@ impl AppState {
                 Emphasis::None
             }
         };
-        self.view.drawn = frame.draw_items(&self.doc.scene, emphasis);
+        self.view.drawn = frame.draw_items(&self.doc.scene, emphasis, display.hidden_outlines);
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.
         self.draw_machine(&painter, rect, dark);

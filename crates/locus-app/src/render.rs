@@ -397,8 +397,15 @@ impl Frame<'_> {
 
     /// Draw the geometry, calling `emphasis` for each visible item. Bézier
     /// handles are left to [`Frame::draw_handles`], so they go on top of
-    /// their guide lines.
-    pub fn draw_items(&self, scene: &Scene, emphasis: impl Fn(&Item) -> Emphasis) -> usize {
+    /// their guide lines. A boolean's result outline is a solid line like
+    /// any other curve (#866), so solid is what is cut and dimmed dashes are
+    /// what isn't; `hidden_outlines` shows a hidden one faintly (#698).
+    pub fn draw_items(
+        &self,
+        scene: &Scene,
+        emphasis: impl Fn(&Item) -> Emphasis,
+        hidden_outlines: bool,
+    ) -> usize {
         let (lo, hi) = self.visible(4.0);
         let mut drawn = 0;
         let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
@@ -408,7 +415,22 @@ impl Frame<'_> {
             .take(FULL_LOOK_MAX + 1)
             .count()
             <= FULL_LOOK_MAX;
-        for (item, e) in scene.items.iter().zip(emphases) {
+        // Replaced sources first, then the results' outlines over them, then
+        // everything else, so a selected source still shows on its outline.
+        let order = |replaced: bool| {
+            scene
+                .items
+                .iter()
+                .zip(emphases.iter().copied())
+                .filter(move |(_, e)| (*e == Emphasis::Replaced) == replaced)
+                .map(Some)
+        };
+        let parts = order(true).chain(std::iter::once(None)).chain(order(false));
+        for part in parts {
+            let Some((item, e)) = part else {
+                self.draw_results(scene, hidden_outlines);
+                continue;
+            };
             if item.handle.is_some() || !intersects(&item.bbox, lo, hi) {
                 continue;
             }
@@ -480,6 +502,41 @@ impl Frame<'_> {
             }
         }
         drawn
+    }
+
+    /// Booleans' result outlines (#602), in the colour of the curves they
+    /// came from.
+    fn draw_results(&self, scene: &Scene, hidden_outlines: bool) {
+        if scene.results.is_empty() {
+            return;
+        }
+        let constrained: std::collections::HashSet<_> = scene
+            .items
+            .iter()
+            .filter(|i| i.constrained)
+            .map(|i| i.id)
+            .collect();
+        for r in &scene.results {
+            if r.style.stroke_off && !hidden_outlines {
+                continue;
+            }
+            for seg in r.paths.iter().flat_map(|p| &p.segs) {
+                let colour = if constrained.contains(&seg.entity) {
+                    self.pal.constrained
+                } else {
+                    self.pal.free
+                };
+                let fade = if r.style.stroke_off { 0.35 } else { 1.0 };
+                let stroke = Stroke::new(STROKE_W, colour.gamma_multiply(fade));
+                use locus_export::pipeline::Shape as Out;
+                match seg.shape {
+                    Out::Line(l) => self.world_polyline(&[l.a, l.b], stroke, false),
+                    Out::Circle(c) => self.circle(c, stroke, false),
+                    Out::Arc(a) => self.arc(a, stroke, false),
+                    Out::Cubic(c) => self.cubic(&c, stroke, false),
+                }
+            }
+        }
     }
 
     /// Filled triangles given in world mm (the stroke preview, #428); those
@@ -992,5 +1049,129 @@ mod tests {
         assert!(small >= 4 && big > small);
         assert_eq!(Frame::segments(1e9, tau), MAX_SEGMENTS);
         assert!(Frame::segments(0.0, 0.0) >= 4);
+    }
+
+    /// #866: a union's outline is painted solid though no curve draws it,
+    /// and the sources inside it only dashed; a hidden outline isn't.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_booleans_outline_is_solid_and_its_replaced_sources_are_not() {
+        use locus_doc::boolean::BooleanResult;
+        use locus_doc::{Boolean, Command, Document, Sketcher};
+        let mut s = Sketcher::new(Document::new());
+        for (x0, y0, x1, y1) in [(0.0, 0.0, 60.0, 60.0), (30.0, 30.0, 90.0, 90.0)] {
+            let at = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+            let ids: Vec<_> = at
+                .iter()
+                .map(|&(x, y)| {
+                    s.apply(&Command::AddEntity {
+                        layer: Document::default_layer(),
+                        construction: false,
+                        style: Default::default(),
+                        geom: locus_doc::Geom::Point {
+                            pos: Vec2::new(x, y),
+                        },
+                    })
+                    .unwrap()
+                    .entities[0]
+                })
+                .collect();
+            for i in 0..4 {
+                s.apply(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Line {
+                        start: ids[i],
+                        end: ids[(i + 1) % 4],
+                    },
+                })
+                .unwrap();
+            }
+        }
+        let key = |x: f64, y: f64| {
+            s.regions()
+                .iter()
+                .find(|r| r.contains(Vec2::new(x, y)))
+                .unwrap()
+                .key
+                .clone()
+        };
+        let boolean = Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![key(5.0, 5.0), key(45.0, 45.0)],
+            tools: vec![key(75.0, 75.0), key(45.0, 45.0)],
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+            }),
+            follow: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        let pal = Palette::with(true, false);
+        // The lengths, in mm, painted solid in the plain colour.
+        let solid = |s: &Sketcher| {
+            let mut scene = Scene::build(s.document(), &BTreeSet::new(), &BTreeSet::new());
+            scene.add_results(s.document(), s.regions());
+            let ctx = egui::Context::default();
+            let view = View {
+                center: Vec2::new(45.0, 45.0),
+                pt_per_mm: 4.0,
+            };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, EVec2::splat(600.0));
+                let painter = ui
+                    .ctx()
+                    .layer_painter(egui::LayerId::background())
+                    .with_clip_rect(rect);
+                let frame = Frame {
+                    painter: &painter,
+                    view: &view,
+                    rect,
+                    pal,
+                    units: Units::Mm,
+                };
+                frame.draw_items(
+                    &scene,
+                    |item| {
+                        if scene.replaced.curves.contains(&item.id) {
+                            Emphasis::Replaced
+                        } else if matches!(item.shape, Shape::Point(_)) {
+                            Emphasis::Hidden
+                        } else {
+                            Emphasis::None
+                        }
+                    },
+                    false,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .map(|c| match &c.shape {
+                    EShape::Path(p)
+                        if p.stroke.color == egui::epaint::ColorMode::Solid(pal.free) =>
+                    {
+                        p.points
+                            .windows(2)
+                            .map(|w| f64::from(w[0].distance(w[1])) / 4.0)
+                            .sum()
+                    }
+                    EShape::LineSegment { points, stroke } if stroke.color == pal.free => {
+                        f64::from(points[0].distance(points[1])) / 4.0
+                    }
+                    _ => 0.0,
+                })
+                .sum::<f64>()
+        };
+        assert!((solid(&s) - 360.0).abs() < 0.1, "{}", solid(&s));
+        let mut result = s.document().booleans()[&id].result.clone().unwrap();
+        result.style.stroke_off = true;
+        s.apply(&Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        })
+        .unwrap();
+        assert!(solid(&s).abs() < 0.1, "{}", solid(&s));
     }
 }
