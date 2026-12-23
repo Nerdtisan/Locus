@@ -249,12 +249,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// The next save window is cancelled.
     pub(super) static CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A per-layer export is really written, into this folder, with this
+    /// answer to "Replace existing files?".
+    pub(super) static FOLDER: std::cell::RefCell<Option<(std::path::PathBuf, bool)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn intercepted(written: &Written) -> Option<bool> {
     if CANCEL.take() {
         return Some(false);
+    }
+    if matches!(written, Written::Layers(_)) && FOLDER.with_borrow(Option::is_some) {
+        return None;
     }
     SAVED.with_borrow_mut(|saved| match written {
         Written::One(done) => saved.push((done.extension.clone(), done.bytes.clone())),
@@ -540,6 +547,7 @@ impl FileIo {
             drawn: Default::default(),
             profile,
             picker,
+            to_machine: false,
             per_layer,
             accepted: None,
             wait: Default::default(),

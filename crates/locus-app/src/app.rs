@@ -3517,6 +3517,8 @@ mod clicks {
             before: Vec<ViewportId>,
             keys: Vec<Event>,
             close: Option<ViewportId>,
+            /// The main window's focused control.
+            root: String,
         }
 
         struct Desk {
@@ -3624,6 +3626,11 @@ mod clicks {
                 };
                 let out = self.rig.frame(events);
                 let mut h = self.host.borrow_mut();
+                if let Some(u) = &out.platform_output.accesskit_update {
+                    let node = u.nodes.iter().find(|(i, _)| *i == u.focus);
+                    let name = node.and_then(|(_, n)| n.label().or(n.value()));
+                    name.unwrap_or_default().clone_into(&mut h.root);
+                }
                 for (id, w) in &out.viewport_output {
                     if w.commands.contains(&egui::ViewportCommand::Focus) {
                         h.focus = Some(*id);
@@ -3989,6 +3996,97 @@ mod clicks {
                     if has.as_deref() != Ok("Export\u{2026}") {
                         bad.push(format!("{release:?} {pause} {drawn}: {has:?}"));
                     }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// Tab until `on` says the keyboard is where it is wanted.
+        #[track_caller]
+        fn tab_until(desk: &mut Desk, what: &str, on: impl Fn(&Desk) -> bool) {
+            for _ in 0..200 {
+                if on(desk) {
+                    return;
+                }
+                desk.key(Key::Tab, Modifiers::NONE);
+            }
+            panic!("Tab never reaches {what}");
+        }
+
+        /// #854: a machine picked in Export, then the question about the
+        /// layers answered: Export is in front again, on the Machine box.
+        /// The DXF one changes the window's title, so it is a new window.
+        #[test]
+        fn export_comes_back_to_the_machine_box_after_the_layers_question() {
+            let export = Kind::Window("Export ");
+            let mut bad = Vec::new();
+            for machine in ["LightBurn (SVG)", "LightBurn (DXF)"] {
+                for answer in ["Esc", "keep", "update"] {
+                    let mut desk = Desk::new();
+                    desk.key(Key::E, Modifiers::COMMAND);
+                    desk.frames(12);
+                    let on =
+                        |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+                    tab_until(&mut desk, "Machine", on("Generic SVG"));
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    tab_until(&mut desk, machine, on(machine));
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    desk.frames(8);
+                    assert!(desk.is_open(Kind::Message), "{machine}: asked");
+                    match answer {
+                        "Esc" => desk.key(Key::Escape, Modifiers::NONE),
+                        // "Update" has the keyboard as it opens.
+                        "update" => desk.key(Key::Enter, Modifiers::NONE),
+                        _ => {
+                            desk.key(Key::Tab, Modifiers::NONE);
+                            desk.key(Key::Enter, Modifiers::NONE);
+                        }
+                    }
+                    desk.frames(12);
+                    assert!(!desk.is_open(Kind::Message), "{machine} {answer}");
+                    let layers = desk.rig.app.state.document().layers();
+                    let cut = layers
+                        .iter()
+                        .all(|(_, l)| l.operation.kind() == locus_doc::OperationKind::Cut);
+                    assert_eq!(cut, answer == "update", "{machine} {answer}");
+                    let has = desk.holds(export);
+                    if has.as_deref() != Ok(machine) {
+                        bad.push(format!("{machine}, {answer}: {has:?}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: a pick from a layer's operation chip with the keyboard
+        /// leaves the keyboard on the chip.
+        #[test]
+        fn a_layer_operation_picked_with_the_keyboard_stays_on_the_chip() {
+            const CHIP: &str = "Layer 1: operation";
+            let mut bad = Vec::new();
+            for (key, row) in [
+                (Key::Enter, "Cut"),
+                (Key::Space, "Score"),
+                (Key::Enter, "Settings\u{2026}"),
+            ] {
+                let mut desk = Desk::new();
+                tab_until(&mut desk, "the chip", |d| {
+                    d.host.borrow().root.starts_with(CHIP)
+                });
+                desk.key(Key::Enter, Modifiers::NONE);
+                tab_until(&mut desk, row, |d| d.host.borrow().root == row);
+                desk.key(key, Modifiers::NONE);
+                desk.frames(6);
+                let on = desk.host.borrow().root.clone();
+                let layers = desk.rig.app.state.document().layers();
+                let chosen = layers.iter().next().map(|(_, l)| l.operation.kind());
+                if row.starts_with("Settings") {
+                    assert_eq!(chosen.map(|k| k.name()), Some("Draw"));
+                } else {
+                    assert_eq!(chosen.map(|k| k.name()), Some(row));
+                }
+                if !on.starts_with(CHIP) {
+                    bad.push(format!("{row}: {on:?}"));
                 }
             }
             assert!(bad.is_empty(), "{bad:#?}");

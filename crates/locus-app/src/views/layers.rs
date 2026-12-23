@@ -794,6 +794,7 @@ fn operation_chip(
     };
     let r = op_chip::chip(ui, kind, foreign.is_some()).on_hover_text(tip);
     let r = crate::theme::named(r, &format!("{}: operation {}", l.name, kind.name()));
+    let mut picked_here = false;
     egui::Popup::menu(&r)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -825,6 +826,7 @@ fn operation_chip(
                             });
                             st.op = None;
                         }
+                        picked_here = true;
                         ui.close();
                     }
                 }
@@ -835,10 +837,16 @@ fn operation_chip(
                     .clicked()
                 {
                     st.expanded = if open { None } else { Some(id) };
+                    picked_here = true;
                     ui.close();
                 }
             });
         });
+    // A pick with a key or a screen reader leaves the keyboard on the chip,
+    // as a list does (`theme::pick_one`, #854).
+    if picked_here && !ui.input(|i| i.pointer.any_click()) {
+        r.request_focus();
+    }
 }
 
 /// A layer row's menu: rename, settings, order and delete (design §2).

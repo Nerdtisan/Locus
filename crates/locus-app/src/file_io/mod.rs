@@ -965,10 +965,7 @@ impl FileIo {
     /// Desktop: the files of a per-layer export, into one folder.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_layers(&mut self, files: &[(String, Vec<u8>)]) -> bool {
-        let Some(dir) = crate::owner::file_dialog()
-            .set_title("Export each layer to a folder")
-            .pick_folder()
-        else {
+        let Some(dir) = layers_folder() else {
             return false;
         };
         let existing: Vec<&str> = files
@@ -976,20 +973,8 @@ impl FileIo {
             .filter(|(n, _)| dir.join(n).exists())
             .map(|(n, _)| n.as_str())
             .collect();
-        if !existing.is_empty() {
-            let answer = crate::owner::message_dialog()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Replace existing files?")
-                .set_description(format!(
-                    "{} of these files already exist in that folder and will be replaced:\n{}",
-                    existing.len(),
-                    existing.join("\n")
-                ))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if answer != rfd::MessageDialogResult::Yes {
-                return false;
-            }
+        if !existing.is_empty() && !replace_files(&existing) {
+            return false;
         }
         for (name, bytes) in files {
             if let Err(msg) = write_atomic(&dir.join(name), bytes) {
@@ -1061,6 +1046,15 @@ impl FileIo {
         let mut act = None;
         let mut picked_error: Option<String> = None;
         let mut select: Option<Vec<EntityId>> = None;
+        // After a pick here, once any question about the layers is answered,
+        // this window comes back with the keyboard on Machine (#854). A new
+        // format gives it a new title, so it is a new window.
+        let back = panel.to_machine
+            && canvas.view.profile_offer.is_none()
+            && !crate::dialog::modal_open(ctx);
+        if back {
+            self.export_front = true;
+        }
         let available = self.exporters.get(&panel.format).is_some();
         let fixable = shown.as_ref().is_some_and(|s| {
             s.report.issues.iter().any(|i| {
@@ -1095,6 +1089,7 @@ impl FileIo {
                         &self.exporters,
                         &mut picked_error,
                         &mut self.profiles,
+                        back,
                     );
                 }
                 if let Some(shown) = &shown {
@@ -1522,6 +1517,9 @@ struct ExportPanel {
     profile: Option<MachineProfile>,
     /// Show the profile picker (the "For a machine…" entry).
     picker: bool,
+    /// A machine was picked here: the keyboard goes to the Machine box once
+    /// nothing is in the way (#854).
+    to_machine: bool,
     /// Write one file per layer instead of one file (#291).
     per_layer: bool,
     /// The errors the user ticked "Export anyway" for (#809). `None` while
@@ -1731,13 +1729,16 @@ fn profile_picker(
     exporters: &locus_export::Registry,
     error: &mut Option<String>,
     manager: &mut profiles::Manager,
+    back: bool,
 ) {
     let all = profiles::all(settings);
     let mut chosen: Option<String> = None;
+    // The question a pick can ask has been answered (#854).
+    let back = back && std::mem::take(&mut panel.to_machine);
     ui.horizontal(|ui| {
         ui.label("Machine");
         let current = panel.profile.as_ref().map_or("None", |p| p.name.as_str());
-        crate::theme::pick_one(
+        let list = crate::theme::pick_one(
             crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
                 .selected_text(current.to_owned())
                 .width(320.0),
@@ -1751,6 +1752,9 @@ fn profile_picker(
                 }
             },
         );
+        if back {
+            list.response.request_focus();
+        }
     });
     if let Some(p) = &panel.profile {
         // Rounded: an inch bed is 304.8 mm, not 304.79999999999995.
@@ -1798,7 +1802,41 @@ fn profile_picker(
         }
         panel.format.clone_from(&p.format);
         panel.profile = Some(p);
+        panel.to_machine = true;
+        ui.ctx().request_repaint();
     }
+}
+
+/// The folder a per-layer export goes into.
+#[cfg(not(target_arch = "wasm32"))]
+fn layers_folder() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = background::FOLDER.with_borrow(|f| f.as_ref().map(|f| f.0.clone())) {
+        return Some(dir);
+    }
+    crate::owner::file_dialog()
+        .set_title("Export each layer to a folder")
+        .pick_folder()
+}
+
+/// Asks before files in that folder are replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_files(existing: &[&str]) -> bool {
+    #[cfg(test)]
+    if let Some((_, answer)) = background::FOLDER.take() {
+        return answer;
+    }
+    let answer = crate::owner::message_dialog()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace existing files?")
+        .set_description(format!(
+            "{} of these files already exist in that folder and will be replaced:\n{}",
+            existing.len(),
+            existing.join("\n")
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3405,6 +3443,51 @@ mod tests {
             assert!(!background::SAVED.take().is_empty(), "saved this time");
             assert!(t.files.export.is_none(), "and closed");
         }
+    }
+
+    /// #854: No to "Replace existing files?" leaves the files as they are
+    /// and goes back to Export, the keyboard on Export….
+    #[test]
+    fn answering_no_to_replacing_files_goes_back_to_export() {
+        let dir = std::env::temp_dir().join(format!("locus-app-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let entries = std::fs::read_dir(&dir).unwrap();
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect()
+        };
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let export = |t: &mut Threaded, own: &Own, replace: bool| {
+            t.files.export.as_mut().unwrap().per_layer = true;
+            tab_to(t, own, "Export…");
+            background::FOLDER.set(Some((dir.clone(), replace)));
+            press_in(t, own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            background::FOLDER.take();
+        };
+        // Into an empty folder, to have files that are there already.
+        export(&mut t, &own, false);
+        assert!(!files().is_empty(), "written");
+        for (path, _) in files() {
+            std::fs::write(path, b"old").unwrap();
+        }
+        t.open();
+        t.frames(8);
+        t.finish();
+        t.frames(4);
+        export(&mut t, &own, false);
+        assert!(files().iter().all(|(_, b)| b == b"old"), "nothing replaced");
+        assert!(t.files.export.is_some(), "still open");
+        assert_eq!(own.borrow().focus, "Export…");
+        export(&mut t, &own, true);
+        assert!(files().iter().all(|(_, b)| b != b"old"), "replaced on Yes");
+        assert!(t.files.export.is_none(), "and closed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #847: a window closed and opened again is opening again, whether the
