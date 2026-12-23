@@ -675,6 +675,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::HiddenStroke => "hidden_stroke",
         K::EmptyIntersect => "empty_intersect",
         K::OldBoolean => "old_boolean",
+        K::BrokenBoolean => "broken_boolean",
     }
 }
 

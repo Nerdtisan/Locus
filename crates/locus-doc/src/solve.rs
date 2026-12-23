@@ -671,6 +671,24 @@ impl Sketcher {
         let before = self.derived.take().map(|d| d.regions).unwrap_or_default();
         let places = self.places.clone();
         self.refresh();
+        let edited = self.editor.step_entities();
+        let curves = crate::faces::changed_curves(self.editor.document(), &edited);
+        // Faces that share their curves keep their fills and sources when
+        // their numbers change (#868).
+        if !curves.is_empty() {
+            let kept = crate::faces::carry(
+                self.editor.document(),
+                || self.editor.before_step(),
+                &before,
+                self.fresh().regions(),
+                &curves,
+            );
+            if !kept.fills.is_empty() || !kept.booleans.is_empty() {
+                self.editor.fills_into_last(kept.fills);
+                self.editor.carry_into_last(kept.booleans);
+                self.refresh();
+            }
+        }
         let doc = self.editor.document();
         if doc.booleans().is_empty() {
             return;
@@ -688,6 +706,16 @@ impl Sketcher {
         if !moves.is_empty() {
             self.editor.carry_into_last(moves);
             self.refresh();
+        }
+        // Sources picked, not followed, come from the picks, whatever has
+        // been drawn since (#868).
+        if !curves.is_empty() {
+            let moves =
+                crate::faces::from_picks(self.editor.document(), self.fresh().regions(), &curves);
+            if !moves.is_empty() {
+                self.editor.carry_into_last(moves);
+                self.refresh();
+            }
         }
         // With the sources found, the results' pieces are final: their
         // fills follow them (#602).

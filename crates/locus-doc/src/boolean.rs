@@ -357,6 +357,22 @@ pub(crate) fn add_results(
     regions.sort_by(|a, b| a.key.cmp(&b.key));
 }
 
+/// The booleans with a result that have none now, as
+/// [`crate::regions::regions`] sees them (#868): a source is gone, or a
+/// followed outline no longer closes.
+#[must_use]
+pub fn broken(doc: &Document, regions: &[Region]) -> Vec<BooleanId> {
+    let outlines = crate::follow::Outlines::of(doc);
+    doc.booleans()
+        .iter()
+        .filter(|(_, b)| {
+            b.result.is_some()
+                && (crate::follow::lost(&outlines, b) || b.evaluate(regions, &[]).is_err())
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// `area` as boolean `id`'s result regions: one per outer loop, with the
 /// holes whose nearest enclosing outer loop it is, keyed
 /// `bounds: [id], index: n`, numbered left to right then bottom to top.
@@ -502,6 +518,8 @@ pub(crate) fn carry(
         .flat_map(|b| b.targets.iter().chain(&b.tools))
         .filter(|k| result_of(doc, k).is_none())
         .filter(|k| now.binary_search_by(|r| r.key.cmp(k)).is_err())
+        // Broken on purpose (#868): no face is it.
+        .filter(|k| k.index != crate::faces::BROKEN)
         .collect();
     if lost.is_empty() {
         return Vec::new();
