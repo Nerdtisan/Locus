@@ -3440,6 +3440,33 @@ mod tests {
         assert_eq!(own.borrow().focus, "", "after the person moved");
     }
 
+    /// #847: closed with Cancel, the window opens on Export… again, not on
+    /// the Cancel it was closed from, ready or still preparing.
+    #[test]
+    fn a_window_closed_with_cancel_opens_on_export_again() {
+        let mut t = Threaded::rectangle();
+        let own = own_window(&t);
+        t.open();
+        t.finish();
+        t.frames(8);
+        for change in [false, true] {
+            press_in(&mut t, &own, egui::Key::Tab);
+            tab_to(&mut t, &own, "Cancel");
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.frames(8);
+            assert!(t.files.export.is_none());
+            own.borrow_mut().focus.clear();
+            if change {
+                t.add_point();
+                t.frames(12);
+            }
+            t.open();
+            t.finish();
+            t.frames(8);
+            assert_eq!(own.borrow().focus, "Export…", "changed {change}");
+        }
+    }
+
     /// What Enter does while nothing in Export has the keyboard.
     #[test]
     fn enter_with_nothing_focused_exports() {

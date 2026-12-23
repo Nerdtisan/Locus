@@ -308,6 +308,11 @@ impl<'open> Dialog<'open> {
             note_focus(ui.ctx());
             note_dialog(ui.ctx());
             come_to_front(ui.ctx(), id, hidden);
+            // A window that was closed still remembers where its keyboard
+            // was, Cancel say: it opens as it did the first time (#847).
+            if hidden && let Some(was) = ui.memory(|m| m.focused()) {
+                ui.memory_mut(|m| m.surrender_focus(was));
+            }
             note_moved(ui.ctx(), Id::unique(id), afresh);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
