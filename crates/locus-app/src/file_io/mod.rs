@@ -8,11 +8,13 @@
 //! contain file names or document contents, and nothing here logs either
 //! (CLAUDE.md, Secure Coding).
 
+mod background;
 mod deferred;
 mod profiles;
 mod shown;
 #[cfg(target_arch = "wasm32")]
 mod web;
+mod work;
 
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -172,6 +174,8 @@ pub struct FileIo {
     /// The export dialog's bed view (#443).
     bed_view: crate::views::machine_panel::BedView,
     checks: Option<ExtraChecks>,
+    /// Preparing and writing off the UI thread (#837).
+    background: background::Background,
     allow_close: bool,
     last_title: String,
     /// A library file picked for Import library… (#571): its name and
@@ -187,7 +191,6 @@ impl FileIo {
         self.error = Some(msg.to_owned());
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
             .and_then(|s| s.get_string(RECENT_KEY))
@@ -218,6 +221,7 @@ impl FileIo {
             profiles: profiles::Manager::default(),
             bed_view: Default::default(),
             checks: None,
+            background: background::Background::new(ctx),
             allow_close: false,
             last_title: String::new(),
             library_file: None,
@@ -237,13 +241,6 @@ impl FileIo {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_checks(&mut self, checks: Option<ExtraChecks>) {
         self.checks = checks;
-    }
-
-    fn extra(&self, prepared: &Prepared) -> Vec<ExtraFinding> {
-        self.checks
-            .as_ref()
-            .map(|c| (c.0)(&prepared.model))
-            .unwrap_or_default()
     }
 
     pub fn save_state(&self, storage: &mut dyn eframe::Storage) {
@@ -335,7 +332,7 @@ impl FileIo {
     /// The Export window, closed as its own button would.
     #[cfg(test)]
     pub(crate) fn close_export(&mut self) {
-        self.export = None;
+        self.close_window();
     }
 
     /// What a save or export just did, once, to be said in the status bar.
@@ -376,12 +373,7 @@ impl FileIo {
     }
 
     /// The profile manager window and what it asks for (#286).
-    fn profile_manager(
-        &mut self,
-        ctx: &egui::Context,
-        canvas: &mut AppState,
-        settings: &mut Settings,
-    ) {
+    fn profile_manager(&mut self, ctx: &egui::Context, settings: &mut Settings) {
         for req in self.profiles.window(ctx, settings, &self.exporters) {
             match req {
                 profiles::Request::Import => {
@@ -399,13 +391,13 @@ impl FileIo {
                         self.profiles.error(e);
                     }
                 }
-                profiles::Request::Changed(id) => self.profile_edited(&id, canvas, settings),
+                profiles::Request::Changed(id) => self.profile_edited(&id, settings),
             }
         }
     }
 
     /// An open export panel showing the profile `id` picks up its edit.
-    fn profile_edited(&mut self, id: &str, canvas: &AppState, settings: &Settings) {
+    fn profile_edited(&mut self, id: &str, settings: &Settings) {
         let Some(panel) = &mut self.export else {
             return;
         };
@@ -413,21 +405,10 @@ impl FileIo {
             return;
         }
         let p = locus_export::profile::find(id, &settings.library.machines);
-        let format = p
-            .as_ref()
-            .map_or_else(|| panel.format.clone(), |p| p.format.clone());
-        panel.prepared = shown::Shown::prepare(
-            canvas.document(),
-            panel.fixed,
-            p.as_ref(),
-            &format,
-            settings.export_gradients,
-        );
         if let Some(p) = &p {
             panel.format.clone_from(&p.format);
         }
         panel.profile = p;
-        panel.profile_changed = true;
     }
 
     /// The File menu entries up to (not including) Samples / Quit.
@@ -580,6 +561,8 @@ impl FileIo {
         path: Option<PathBuf>,
         name: Option<String>,
     ) {
+        // The Export window was opened for the file that is going.
+        self.close_window();
         canvas.load(doc);
         // An opened file shows its content; New centres the origin (#366).
         canvas.request_fit();
@@ -911,41 +894,30 @@ impl FileIo {
     /// hairlines and bed check whatever the format (SPEC §7, #419).
     fn begin_export(&mut self, format: &str, canvas: &AppState, settings: &Settings) {
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
-        let prepared = shown::Shown::prepare(
-            canvas.document(),
-            false,
-            profile.as_ref(),
-            format,
-            settings.export_gradients,
-        );
-        let extra = self.extra(&prepared);
-        // A PNG always asks for its resolution and background first (#332);
-        // so does a file with gradients, for "Gradients as" (#649).
-        let asks_gradients = prepared.gradients > 0 && matches!(format, "svg" | "pdf");
-        if prepared.report.issues.is_empty()
-            && extra.is_empty()
-            && format != "png"
-            && !asks_gradients
-        {
-            if self.export_each_layer && !self.deferred.is(format) {
-                self.write_export_per_layer(format, &prepared);
-            } else {
-                self.write_export(format, &prepared);
-            }
+        let per_layer = self.export_each_layer;
+        self.background.abandon();
+        self.background.forget_changed(canvas, true);
+        // A PNG always asks for its resolution and background first (#332).
+        // With the Export window already open, that window becomes this
+        // format's and comes to the front, rather than staying behind while
+        // a file is written past it.
+        if format == "png" || self.export.is_some() {
+            self.open_window(format.to_owned(), profile, false, per_layer);
         } else {
-            self.export_front = true;
-            self.export = Some(ExportPanel {
-                format: format.to_owned(),
-                fixed: false,
-                prepared,
-                profile,
-                picker: false,
-                profile_changed: false,
-                extra,
-                per_layer: self.export_each_layer,
-                accepted: None,
-            });
+            self.background.place(
+                canvas,
+                background::Order {
+                    format: format.to_owned(),
+                    fix: false,
+                    profile,
+                    per_layer: per_layer && !self.deferred.is(format),
+                    selection: None,
+                    ask_first: true,
+                    accepted: None,
+                },
+            );
         }
+        self.advance(canvas, settings);
     }
 
     /// Open the export panel with the machine-profile picker (SPEC §7, #238).
@@ -959,129 +931,15 @@ impl FileIo {
         let format = profile
             .as_ref()
             .map_or_else(|| "svg".to_owned(), |p| p.format.clone());
-        let prepared = shown::Shown::prepare(
-            canvas.document(),
-            false,
-            profile.as_ref(),
-            &format,
-            settings.export_gradients,
-        );
-        let extra = self.extra(&prepared);
-        self.export_front = true;
-        self.export = Some(ExportPanel {
-            format: profile
-                .as_ref()
-                .map_or_else(|| "svg".to_owned(), |p| p.format.clone()),
-            fixed: false,
-            prepared,
-            profile,
-            picker: true,
-            profile_changed: false,
-            extra,
-            per_layer: self.export_each_layer,
-            accepted: None,
-        });
+        self.background.abandon();
+        self.background.forget_changed(canvas, true);
+        self.open_window(format, profile, true, self.export_each_layer);
+        self.advance(canvas, settings);
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn write_export(&mut self, format: &str, prepared: &Prepared) {
-        if self.deferred.is(format) {
-            self.start_job(format, &prepared.model);
-            return;
-        }
-        let Some(done) = self.run_exporter(format, prepared) else {
-            return;
-        };
-        let stem = self.name.as_deref().map_or("untitled", strip_ext);
-        web::Web::download(
-            &format!("{stem}.{}", done.extension),
-            &done.bytes,
-            &done.mime,
-        );
-        self.done = Some(format!(
-            "Exported {}: the browser is downloading the file",
-            format.to_uppercase()
-        ));
-    }
-
+    /// Desktop: the files of a per-layer export, into one folder.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_export(&mut self, format: &str, prepared: &Prepared) {
-        if self.deferred.is(format) {
-            self.start_job(format, &prepared.model);
-            return;
-        }
-        let Some(done) = self.run_exporter(format, prepared) else {
-            return;
-        };
-        let stem = self.name.as_deref().map_or("untitled", strip_ext);
-        let filter = format!("{} file", format.to_uppercase());
-        let Some(path) = pick_save(
-            &format!("{stem}.{}", done.extension),
-            &done.extension,
-            &filter,
-        ) else {
-            return;
-        };
-        match write_atomic(&path, &done.bytes) {
-            Ok(()) => self.done = Some(format!("Exported {}", format.to_uppercase())),
-            Err(msg) => self.error = Some(msg),
-        }
-    }
-
-    /// One exported file per layer, named `<document>-<layer>.<ext>` (#291).
-    /// Returns the (name, bytes) pairs, or reports why there are none.
-    fn per_layer_files(
-        &mut self,
-        format: &str,
-        prepared: &Prepared,
-    ) -> Option<Vec<(String, Vec<u8>)>> {
-        let files = locus_export::split_layers(&prepared.model);
-        if files.is_empty() {
-            self.error = Some("No layer has anything to export.".to_owned());
-            return None;
-        }
-        let exporter = self.exporters.get(format)?;
-        let stem = self.name.as_deref().map_or("untitled", strip_ext);
-        let names = locus_export::file_names(stem, &files, exporter.extension());
-        let mut out = Vec::with_capacity(files.len());
-        for (f, name) in files.iter().zip(names) {
-            match exporter.export(&f.model) {
-                Ok(done) => out.push((name, done.bytes)),
-                Err(e) => {
-                    self.error = Some(format!("Export failed: {e}."));
-                    return None;
-                }
-            }
-        }
-        Some(out)
-    }
-
-    /// Browser: all the layer files as one `.zip` download.
-    #[cfg(target_arch = "wasm32")]
-    fn write_export_per_layer(&mut self, format: &str, prepared: &Prepared) {
-        let Some(files) = self.per_layer_files(format, prepared) else {
-            return;
-        };
-        match locus_export::zip(&files) {
-            Ok(bytes) => {
-                let stem = self.name.as_deref().map_or("untitled", strip_ext);
-                web::Web::download(&format!("{stem}.zip"), &bytes, "application/zip");
-                self.done = Some(format!(
-                    "Exported {} files as one zip: the browser is downloading it",
-                    files.len()
-                ));
-            }
-            Err(e) => self.error = Some(format!("Export failed: {e}.")),
-        }
-    }
-
-    /// Desktop: pick a folder once, ask before replacing files, write each
-    /// atomically.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn write_export_per_layer(&mut self, format: &str, prepared: &Prepared) {
-        let Some(files) = self.per_layer_files(format, prepared) else {
-            return;
-        };
+    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) {
         let Some(dir) = crate::owner::file_dialog()
             .set_title("Export each layer to a folder")
             .pick_folder()
@@ -1108,7 +966,7 @@ impl FileIo {
                 return;
             }
         }
-        for (name, bytes) in &files {
+        for (name, bytes) in files {
             if let Err(msg) = write_atomic(&dir.join(name), bytes) {
                 self.error = Some(msg);
                 return;
@@ -1117,27 +975,14 @@ impl FileIo {
         self.done = Some(format!("Exported {} files", files.len()));
     }
 
-    /// Run the registered exporter; a failure is shown to the user, never a crash.
+    /// The bytes the window's Export… would write now.
+    #[cfg(test)]
     fn run_exporter(
         &mut self,
         format: &str,
         prepared: &Prepared,
     ) -> Option<locus_export::Exported> {
-        let result = self
-            .exporters
-            .get(format)
-            .ok_or_else(|| "That export format is not available.".to_owned())
-            .and_then(|e| {
-                e.export(&prepared.model)
-                    .map_err(|e| format!("Export failed: {e}."))
-            });
-        match result {
-            Ok(done) => Some(done),
-            Err(msg) => {
-                self.error = Some(msg);
-                None
-            }
-        }
+        self.exporters.get(format)?.export(&prepared.model).ok()
     }
 
     /// The pre-export panel: fixes applied, errors (which block export) and
@@ -1159,11 +1004,25 @@ impl FileIo {
         settings: &mut Settings,
         size: [f32; 2],
     ) {
-        let checks = self.checks.clone();
+        self.advance(canvas, settings);
+        self.export_wait_message(ctx);
+        let Some((format, fixed, profile)) = self
+            .export
+            .as_ref()
+            .map(|p| (p.format.clone(), p.fixed, p.profile.clone()))
+        else {
+            return;
+        };
+        // What is shown, if it is what would be prepared now.
+        let shown = self.kept_for(settings, &format, fixed, profile.as_ref());
+        let ordered = self.background.order().is_some_and(|o| !o.ask_first);
+        let busy = ordered || shown.is_none();
+        if !busy {
+            self.background.quiet();
+        }
         let Some(panel) = self.export.as_mut() else {
             return;
         };
-        let extra_for = |p: &Prepared| checks.as_ref().map(|c| (c.0)(&p.model)).unwrap_or_default();
         let blocked =
             |p: &Prepared, extra: &[ExtraFinding]| p.blocked() || extra.iter().any(|f| f.error);
         enum Do {
@@ -1177,11 +1036,13 @@ impl FileIo {
         let mut picked_error: Option<String> = None;
         let mut select: Option<Vec<EntityId>> = None;
         let available = self.exporters.get(&panel.format).is_some();
-        let fixable = panel.prepared.report.issues.iter().any(|i| {
-            matches!(
-                i.kind,
-                locus_export::IssueKind::DuplicateSegment | locus_export::IssueKind::Degenerate
-            )
+        let fixable = shown.as_ref().is_some_and(|s| {
+            s.report.issues.iter().any(|i| {
+                matches!(
+                    i.kind,
+                    locus_export::IssueKind::DuplicateSegment | locus_export::IssueKind::Degenerate
+                )
+            })
         });
         let title = self
             .exporters
@@ -1196,6 +1057,9 @@ impl FileIo {
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
+                // Nothing is changed under an export being written; Cancel,
+                // below, still works.
+                ui.add_enabled_ui(!ordered, |ui| {
                 if panel.picker {
                     profile_picker(
                         ui,
@@ -1207,108 +1071,100 @@ impl FileIo {
                         &mut self.profiles,
                     );
                 }
-                // A new profile or placement re-prepared the model: re-run
-                // the plugin checks.
-                if panel.profile_changed {
-                    panel.profile_changed = false;
-                    panel.extra = extra_for(&panel.prepared);
-                }
-                let counts = panel.prepared.report.counts();
-                let extra_errors = panel.extra.iter().filter(|f| f.error).count();
-                let errors = counts.errors + extra_errors;
-                // The tick holds only for the errors and format it was given for.
-                if panel.accepted.as_ref().is_some_and(|a| {
-                    *a != Accepted::of(&panel.format, &panel.prepared, &panel.extra)
-                }) {
-                    panel.accepted = None;
-                }
-                ui.label(format!(
-                    "{} error(s), {} warning(s)",
-                    counts.errors + extra_errors,
-                    counts.warnings + panel.extra.len() - extra_errors
-                ));
-                for f in &panel.prepared.fixes {
-                    ui.weak(format!("Fixed: {}", f.message));
-                }
-                // The findings scroll, leaving room for the buttons (#559).
-                egui::ScrollArea::vertical()
-                    .id_salt("export-findings")
-                    .max_height(
-                        (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
-                            .clamp(40.0, 180.0),
-                    )
-                    .show(ui, |ui| {
-                        for issue in &panel.prepared.report.issues {
-                            let colour = match issue.severity {
-                                Severity::Error => ui.visuals().error_fg_color,
-                                Severity::Warning => ui.visuals().warn_fg_color,
-                                Severity::Info => ui.visuals().weak_text_color(),
-                            };
-                            let text = egui::RichText::new(&issue.message).color(colour);
-                            if ui
-                                .selectable_label(false, text)
-                                .on_hover_text("Click to highlight on the canvas")
-                                .clicked()
-                            {
-                                select = Some(issue.entities.clone());
+                if let Some(shown) = &shown {
+                    let counts = shown.report.counts();
+                    let extra_errors = shown.extra.iter().filter(|f| f.error).count();
+                    let errors = counts.errors + extra_errors;
+                    // The tick holds only for the errors and format it was given for.
+                    if panel.accepted.as_ref().is_some_and(|a| {
+                        *a != Accepted::of(&panel.format, shown, &shown.extra)
+                    }) {
+                        panel.accepted = None;
+                    }
+                    ui.label(format!(
+                        "{} error(s), {} warning(s)",
+                        counts.errors + extra_errors,
+                        counts.warnings + shown.extra.len() - extra_errors
+                    ));
+                    for f in &shown.fixes {
+                        ui.weak(format!("Fixed: {}", f.message));
+                    }
+                    // The findings scroll, leaving room for the buttons (#559).
+                    egui::ScrollArea::vertical()
+                        .id_salt("export-findings")
+                        .max_height(
+                            (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
+                                .clamp(40.0, 180.0),
+                        )
+                        .show(ui, |ui| {
+                            for issue in &shown.report.issues {
+                                let colour = match issue.severity {
+                                    Severity::Error => ui.visuals().error_fg_color,
+                                    Severity::Warning => ui.visuals().warn_fg_color,
+                                    Severity::Info => ui.visuals().weak_text_color(),
+                                };
+                                let text = egui::RichText::new(&issue.message).color(colour);
+                                if ui
+                                    .selectable_label(false, text)
+                                    .on_hover_text("Click to highlight on the canvas")
+                                    .clicked()
+                                {
+                                    select = Some(issue.entities.clone());
+                                }
                             }
-                        }
-                        for f in &panel.extra {
-                            let colour = if f.error {
-                                ui.visuals().error_fg_color
-                            } else {
-                                ui.visuals().warn_fg_color
-                            };
-                            let text = egui::RichText::new(&f.message).color(colour);
-                            if ui
-                                .selectable_label(false, text)
-                                .on_hover_text(
-                                    "From a validator plugin. Click to highlight on the canvas",
-                                )
-                                .clicked()
-                            {
-                                select = Some(f.entities.clone());
+                            for f in &shown.extra {
+                                let colour = if f.error {
+                                    ui.visuals().error_fg_color
+                                } else {
+                                    ui.visuals().warn_fg_color
+                                };
+                                let text = egui::RichText::new(&f.message).color(colour);
+                                if ui
+                                    .selectable_label(false, text)
+                                    .on_hover_text(
+                                        "From a validator plugin. Click to highlight on the canvas",
+                                    )
+                                    .clicked()
+                                {
+                                    select = Some(f.entities.clone());
+                                }
                             }
-                        }
-                    });
-                if blocked(&panel.prepared, &panel.extra) {
-                    let mut anyway = panel.accepted.is_some();
-                    let text = format!(
-                        "Export anyway ({errors} error{})",
-                        if errors == 1 { "" } else { "s" }
-                    );
-                    if crate::theme::checkbox(ui, &mut anyway, text).changed() {
-                        panel.accepted = anyway.then(|| {
-                            Accepted::of(&panel.format, &panel.prepared, &panel.extra)
                         });
+                    if blocked(shown, &shown.extra) {
+                        let mut anyway = panel.accepted.is_some();
+                        let text = format!(
+                            "Export anyway ({errors} error{})",
+                            if errors == 1 { "" } else { "s" }
+                        );
+                        if crate::theme::checkbox(ui, &mut anyway, text).changed() {
+                            panel.accepted = anyway.then(|| {
+                                Accepted::of(&panel.format, shown, &shown.extra)
+                            });
+                        }
+                        for warning in override_warnings(&panel.format, shown) {
+                            ui.colored_label(ui.visuals().warn_fg_color, warning);
+                        }
+                        if panel.accepted.is_none() {
+                            ui.label(
+                                "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                            );
+                        }
                     }
-                    for warning in override_warnings(&panel.format, &panel.prepared) {
-                        ui.colored_label(ui.visuals().warn_fg_color, warning);
-                    }
-                    if panel.accepted.is_none() {
-                        ui.label(
-                            "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                    if panel.format == "png" {
+                        png_options(
+                            ui,
+                            &mut self.png,
+                            &mut self.png_selection,
+                            &shown.model,
+                            canvas.selected().len(),
                         );
                     }
-                }
-                if panel.format == "png" {
-                    png_options(
-                        ui,
-                        &mut self.png,
-                        &mut self.png_selection,
-                        &panel.prepared.model,
-                        canvas.selected().len(),
-                    );
-                }
-                if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
-                    && panel.prepared.gradients > 0
-                    && gradients_options(
-                        ui,
-                        &mut settings.export_gradients,
-                        panel.prepared.unhatched,
-                    )
-                {
-                    act = Some(Do::Regrade);
+                    if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
+                        && shown.gradients > 0
+                        && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
+                    {
+                        act = Some(Do::Regrade);
+                    }
                 }
                 // A plugin format written in the background is one file.
                 let one_file = self.deferred.is(&panel.format);
@@ -1346,20 +1202,28 @@ impl FileIo {
                         act = Some(Do::Fix);
                     }
                 });
-                let ready = if !available {
+                });
+                let ready = if ordered {
+                    Err("Still writing the export")
+                } else if shown.is_none() {
+                    Err("Still preparing the export")
+                } else if !available {
                     Err("This format's exporter is not installed")
                 } else if self.deferred.blocks(&panel.format) {
                     Err("Still writing the last export")
-                } else if locus_export::stops_export(
-                    blocked(&panel.prepared, &panel.extra),
-                    panel.accepted.is_some(),
-                ) {
+                } else if shown.as_ref().is_some_and(|s| {
+                    locus_export::stops_export(blocked(s, &s.extra), panel.accepted.is_some())
+                }) {
                     Err("Errors block export")
                 } else {
                     Ok(())
                 };
+                if busy {
+                    self.background.waiting(ui);
+                }
                 let kind = crate::dialog::Confirm::Primary;
-                match crate::dialog::footer(ui, "Export…", "Cancel", kind, ready) {
+                let answer = crate::dialog::footer(ui, "Export…", "Cancel", kind, ready);
+                match answer {
                     Some(crate::dialog::Answer::Confirm) => act = Some(Do::Export),
                     Some(crate::dialog::Answer::Cancel) => act = Some(Do::Cancel),
                     None => {}
@@ -1368,6 +1232,9 @@ impl FileIo {
                 // placement as the Machine preview pane, below everything
                 // else and taking all the room left (#559).
                 if let Some(bed) = panel.profile.as_ref().and_then(|p| p.bed) {
+                    if ordered {
+                        ui.disable();
+                    }
                     ui.separator();
                     let header = egui::collapsing_header::CollapsingState::load_with_default_open(
                         ui.ctx(),
@@ -1383,31 +1250,27 @@ impl FileIo {
                                 .id_salt("export-placement")
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    let paths = panel.prepared.paths();
+                                    // The last lines stay while the next
+                                    // are made.
+                                    if let Some(s) = &shown {
+                                        panel.drawn = s.paths().clone();
+                                    }
+                                    let paths = panel.drawn.clone();
                                     let offset = locus_export::prepare::placement(
                                         canvas.document(),
                                         panel.profile.as_ref(),
                                     )
                                     .map_or(locus_geom::Vec2::ZERO, |(o, _)| o);
-                                    if crate::views::machine_panel::placement_ui(
+                                    crate::views::machine_panel::placement_ui(
                                         ui,
                                         &mut self.bed_view,
                                         canvas,
                                         settings.units,
                                         &bed,
-                                        paths,
+                                        &paths,
                                         offset,
                                         crate::views::machine_panel::BedLayout::Fill(room),
-                                    ) {
-                                        panel.prepared = shown::Shown::prepare(
-                                            canvas.document(),
-                                            panel.fixed,
-                                            panel.profile.as_ref(),
-                                            &panel.format,
-                                            settings.export_gradients,
-                                        );
-                                        panel.profile_changed = true;
-                                    }
+                                    );
                                 });
                         });
                 }
@@ -1419,60 +1282,35 @@ impl FileIo {
             act = Some(Do::Cancel);
         }
         match act {
-            Some(Do::Fix) => {
-                panel.prepared = shown::Shown::prepare(
-                    canvas.document(),
-                    true,
-                    panel.profile.as_ref(),
-                    &panel.format,
-                    settings.export_gradients,
-                );
-                panel.extra = extra_for(&panel.prepared);
-                panel.fixed = true;
-            }
-            Some(Do::Regrade) => {
-                panel.prepared = shown::Shown::prepare(
-                    canvas.document(),
-                    panel.fixed,
-                    panel.profile.as_ref(),
-                    &panel.format,
-                    settings.export_gradients,
-                );
-                panel.extra = extra_for(&panel.prepared);
-            }
+            Some(Do::Fix) => panel.fixed = true,
+            // Another "Gradients as" choice is seen by what is asked for.
+            Some(Do::Regrade) | None => {}
             Some(Do::Export) => {
-                let prepared = for_export(panel, canvas.document(), settings.export_gradients);
-                let extra = extra_for(&prepared);
                 let format = panel.format.clone();
-                let per_layer = panel.per_layer && !self.deferred.is(&format);
-                let mut prepared = prepared;
-                if format == "png" {
+                let selection = (format == "png" && self.png_selection)
+                    .then(|| canvas.selected().into_iter().collect());
+                let order = background::Order {
+                    fix: panel.fixed,
+                    profile: panel.profile.clone(),
+                    per_layer: panel.per_layer && !self.deferred.is(&format),
+                    selection,
+                    ask_first: false,
+                    accepted: panel.accepted.clone(),
+                    format,
+                };
+                if order.format == "png" {
                     // The writers look the format up: give them these settings.
                     self.exporters
                         .register(Box::new(locus_export::PngExporter { options: self.png }));
-                    if self.png_selection {
-                        let keep = canvas.selected().into_iter().collect();
-                        prepared.model = prepared.model.only(&keep);
-                    }
                 }
-                // A tick given for other errors doesn't carry over.
-                let agreed =
-                    panel.accepted.as_ref() == Some(&Accepted::of(&format, &prepared, &extra));
-                if locus_export::stops_export(blocked(&prepared, &extra), agreed) {
-                    panel.prepared = prepared.into();
-                    panel.extra = extra;
-                } else {
-                    self.export = None;
-                    if per_layer {
-                        self.write_export_per_layer(&format, &prepared);
-                    } else {
-                        self.write_export(&format, &prepared);
-                    }
-                }
+                // Asked again whether the drawing is still the one shown.
+                self.background.forget_changed(canvas, true);
+                self.background.place(canvas, order);
             }
-            Some(Do::Cancel) => self.export = None,
-            None => {}
+            Some(Do::Cancel) => self.close_window(),
         }
+        // What that changed is started at once.
+        self.advance(canvas, settings);
         if picked_error.is_some() {
             self.error = picked_error;
         }
@@ -1545,7 +1383,7 @@ impl FileIo {
 
     fn dialogs(&mut self, ctx: &egui::Context, canvas: &mut AppState, settings: &mut Settings) {
         self.export_panel(ctx, canvas, settings);
-        self.profile_manager(ctx, canvas, settings);
+        self.profile_manager(ctx, settings);
         if self.pending.is_some() {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
@@ -1651,15 +1489,13 @@ struct ExportPanel {
     format: String,
     /// Auto-fixes have been applied to `prepared`.
     fixed: bool,
-    prepared: shown::Shown,
+    /// The bed preview's lines, from the last export prepared for this
+    /// window.
+    drawn: std::sync::Arc<Vec<crate::views::canvas::MachinePath>>,
     /// The machine profile in force (colour mapping, bed), if any.
     profile: Option<MachineProfile>,
     /// Show the profile picker (the "For a machine…" entry).
     picker: bool,
-    /// The picker re-prepared `prepared`; the plugin checks must re-run.
-    profile_changed: bool,
-    /// Validator plugins' findings on `prepared` (#234).
-    extra: Vec<ExtraFinding>,
     /// Write one file per layer instead of one file (#291).
     per_layer: bool,
     /// The errors the user ticked "Export anyway" for (#809). `None` while
@@ -1737,9 +1573,8 @@ thread_local! {
     static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`locus_export::prepare_with`] with the "Gradients as" choice for the
-/// formats that take it, SVG, PDF and PNG (#649); the rest write gradients
-/// as they always did.
+/// What preparing for `format` makes, without the worker or what is kept.
+#[cfg(test)]
 fn prepare_as(
     doc: &locus_doc::Document,
     fix: bool,
@@ -1747,31 +1582,8 @@ fn prepare_as(
     format: &str,
     gradients: locus_export::GradientsAs,
 ) -> Prepared {
-    let mode = if matches!(format, "svg" | "pdf" | "png") {
-        gradients
-    } else {
-        locus_export::GradientsAs::Gradient
-    };
-    #[cfg(test)]
-    PREPARED.set(PREPARED.get() + 1);
+    let mode = shown::gradients_for(format, gradients);
     locus_export::prepare_with(doc, fix, profile, mode)
-}
-
-/// What Export… writes. The model on show is used when nothing it was made
-/// from has changed; on any difference the sketch is prepared again, as the
-/// window may have stayed open over edits (#837).
-fn for_export(
-    panel: &ExportPanel,
-    doc: &locus_doc::Document,
-    gradients: locus_export::GradientsAs,
-) -> Prepared {
-    let profile = panel.profile.as_ref();
-    let shown = &panel.prepared;
-    if shown.made_from(doc, panel.fixed, profile, &panel.format, gradients) {
-        (**shown).clone()
-    } else {
-        prepare_as(doc, panel.fixed, profile, &panel.format, gradients)
-    }
 }
 
 /// "Gradients as" in the export dialog (#649): true when the choice changed.
@@ -1954,15 +1766,7 @@ fn profile_picker(
             ));
         }
         panel.format.clone_from(&p.format);
-        panel.prepared = shown::Shown::prepare(
-            canvas.document(),
-            panel.fixed,
-            Some(&p),
-            &p.format,
-            settings.export_gradients,
-        );
         panel.profile = Some(p);
-        panel.profile_changed = true;
     }
 }
 
@@ -2435,9 +2239,10 @@ mod tests {
                 files.open_export(&canvas, &settings);
                 let panel = files.export.take().expect("the Export window");
                 assert_eq!(panel.format, "svg");
-                let notes = panel.prepared.report.counts();
+                let prepared = files.shown().prepared();
+                let notes = prepared.report.counts();
                 assert_eq!((notes.errors, notes.notes), (0, usize::from(!shown)));
-                let file = files.run_exporter(&panel.format, &panel.prepared).unwrap();
+                let file = files.run_exporter(&panel.format, &prepared).unwrap();
                 let svg = String::from_utf8(file.bytes).unwrap();
                 assert!(svg.matches("<path").count() > 10, "the hatch: {svg}");
                 assert!(!svg.contains("<circle"), "no outline: {svg}");
@@ -2548,7 +2353,7 @@ mod tests {
         }
 
         fn settle(&mut self) {
-            for _ in 0..4 {
+            for _ in 0..24 {
                 self.frame(Vec::new());
             }
         }
@@ -2571,7 +2376,7 @@ mod tests {
         #[track_caller]
         fn check(&self, made: usize, after: &str) {
             assert_eq!(shown::BUILT.get(), made, "{after}");
-            let panel = self.files.export.as_ref().expect("open");
+            assert!(self.files.export.is_some(), "open");
             let drawn = |paths: &[crate::views::canvas::MachinePath]| {
                 paths
                     .iter()
@@ -2579,32 +2384,43 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(
-                drawn(panel.prepared.paths()),
-                drawn(&crate::views::canvas::machine_paths(&panel.prepared.model)),
+                drawn(self.files.shown().paths()),
+                drawn(&crate::views::canvas::machine_paths(
+                    &self.files.shown().model
+                )),
                 "{after}"
             );
             assert_eq!(shown::BUILT.get(), made, "{after}: asking makes none");
         }
     }
 
-    /// #837: Export… uses what the window shows only while everything that
-    /// was made from compares equal, and either way writes what preparing
-    /// afresh would.
+    /// #837: what the window shows is what preparing afresh would make,
+    /// whatever changed, and Export… writes that even when nothing has had
+    /// the chance to show it.
     #[test]
     fn export_prepares_again_after_any_change() {
         let mut settings = Settings::default();
+        let ctx = egui::Context::default();
         let mut canvas = open_line_on_a_cut_layer();
         assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
         canvas.view.profile_offer = None;
-        let mut files = FileIo::new(&egui::Context::default(), None);
+        let mut files = FileIo::new(&ctx, None);
         files.begin_profile_export(&canvas, &settings);
-        // How many times Export… prepared, after checking what it would write.
+        // How many times the next frame prepared, checking what it shows.
         #[track_caller]
-        fn export(files: &FileIo, canvas: &AppState, settings: &Settings) -> usize {
-            let panel = files.export.as_ref().expect("open");
+        fn frame(
+            ctx: &egui::Context,
+            files: &mut FileIo,
+            canvas: &mut AppState,
+            settings: &mut Settings,
+        ) -> usize {
             let before = PREPARED.get();
-            let written = for_export(panel, canvas.document(), settings.export_gradients);
+            // Long enough for the drawing to count as still.
+            for _ in 0..25 {
+                export_frame_with(ctx, files, canvas, settings, Vec::new());
+            }
             let made = PREPARED.get() - before;
+            let panel = files.export.as_ref().expect("open");
             let fresh = prepare_as(
                 canvas.document(),
                 panel.fixed,
@@ -2612,10 +2428,15 @@ mod tests {
                 &panel.format,
                 settings.export_gradients,
             );
-            assert_eq!(written, fresh);
+            assert_eq!(*files.shown().prepared(), fresh);
             made
         }
-        assert_eq!(export(&files, &canvas, &settings), 0, "nothing changed");
+        macro_rules! made {
+            () => {
+                frame(&ctx, &mut files, &mut canvas, &mut settings)
+            };
+        }
+        assert_eq!(made!(), 0, "nothing changed");
 
         let add = Command::AddEntity {
             layer: Document::default_layer(),
@@ -2626,39 +2447,47 @@ mod tests {
             },
         };
         canvas.apply_reporting(&add);
-        assert_eq!(export(&files, &canvas, &settings), 1, "an edit");
+        assert_eq!(made!(), 1, "an edit");
         canvas.undo();
-        // Undone to the same document or not, what is written must match.
-        export(&files, &canvas, &settings);
-        files.begin_profile_export(&canvas, &settings);
+        assert_eq!(made!(), 1, "undo");
         canvas.redo();
-        assert_eq!(export(&files, &canvas, &settings), 1, "a redo");
-
+        assert_eq!(made!(), 1, "redo");
         // An AI client's edit is a command like any other.
-        files.begin_profile_export(&canvas, &settings);
         canvas.apply(&add).expect("applied");
-        assert_eq!(export(&files, &canvas, &settings), 1, "an AI edit");
-
-        files.begin_profile_export(&canvas, &settings);
+        assert_eq!(made!(), 1, "an AI edit");
         canvas.load(Document::new());
-        assert_eq!(export(&files, &canvas, &settings), 1, "another file");
+        assert_eq!(made!(), 1, "another file");
 
-        files.begin_profile_export(&canvas, &settings);
         let profile = files.export.as_mut().and_then(|p| p.profile.as_mut());
         profile.expect("a machine").name.push('!');
-        assert_eq!(export(&files, &canvas, &settings), 1, "an edited machine");
-
-        files.begin_profile_export(&canvas, &settings);
+        assert_eq!(made!(), 1, "an edited machine");
         files.export.as_mut().expect("open").fixed = true;
-        assert_eq!(export(&files, &canvas, &settings), 1, "auto-fixes");
-
-        files.begin_profile_export(&canvas, &settings);
+        assert_eq!(made!(), 1, "auto-fixes");
         settings.export_gradients = locus_export::GradientsAs::Lines;
-        assert_eq!(export(&files, &canvas, &settings), 1, "gradients");
-
-        files.begin_profile_export(&canvas, &settings);
+        assert_eq!(made!(), 1, "gradients");
         files.export.as_mut().expect("open").format = "dxf".to_owned();
-        assert_eq!(export(&files, &canvas, &settings), 1, "another format");
+        assert_eq!(made!(), 1, "a format without the gradient option");
+
+        // Changed behind the canvas's back, so no frame has seen it: Export…
+        // still compares the drawing itself.
+        canvas.load(open_line_on_a_cut_layer().document().clone());
+        made!();
+        canvas.doc.sketcher.apply(&add).expect("applied");
+        assert!(
+            files
+                .shown()
+                .from
+                .as_ref()
+                .is_some_and(|f| *f.doc != *canvas.document())
+        );
+        let before = PREPARED.get();
+        files.background.forget_changed(&canvas, true);
+        assert!(files.background.kept.is_none(), "asked surely, it is seen");
+        for _ in 0..25 {
+            export_frame_with(&ctx, &mut files, &mut canvas, &mut settings, Vec::new());
+        }
+        assert_eq!(PREPARED.get() - before, 1);
+        made!();
     }
 
     /// #837: the bed preview's paths are kept with the prepared model, and
@@ -2731,8 +2560,8 @@ mod tests {
         settings.library.machines.push(mine);
         assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
         let mut files = FileIo::new(&ctx, None);
-        files.begin_profile_export(&canvas, &settings);
         shown::BUILT.set(0);
+        files.begin_profile_export(&canvas, &settings);
         let mut w = Preview {
             ctx,
             files,
@@ -2774,7 +2603,7 @@ mod tests {
         // The machine's bed, edited.
         let bed = w.settings.library.machines[0].bed.as_mut().expect("a bed");
         bed.width_mm += 100.0;
-        w.files.profile_edited("mine", &w.canvas, &w.settings);
+        w.files.profile_edited("mine", &w.settings);
         w.settle();
         w.check(3, "an edited bed");
 
@@ -2833,10 +2662,7 @@ mod tests {
             for _ in 0..3 {
                 nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
             }
-            let n = files
-                .export
-                .as_ref()
-                .map_or(0, |p| p.prepared.report.counts().errors);
+            let n = files.shown().report.counts().errors;
             assert!(n > 0, "{format}");
             let plural = if n == 1 { "" } else { "s" };
             let label = format!("Export anyway ({n} error{plural})");
@@ -2863,22 +2689,22 @@ mod tests {
                 nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
             }
             assert!(!export(&nodes), "{format}: the tick enables Export");
-            let panel = files.export.as_ref().expect("open");
-            let prepared = panel.prepared.clone();
+            let prepared = files.shown().prepared();
             assert!(prepared.blocked(), "the error list stays");
             assert!(files.run_exporter(format, &prepared).is_some(), "{format}");
 
             // Other errors: the tick goes off.
-            let panel = files.export.as_mut().expect("open");
-            for i in &mut panel.prepared.report.issues {
+            for i in &mut files.shown_mut().report.issues {
                 i.message.push('!');
             }
             export_frame(&ctx, &mut files, &mut canvas, Vec::new());
             assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
 
             // Another format: off too.
+            let prepared = files.shown().prepared();
+            let extra = files.shown().extra.clone();
             let panel = files.export.as_mut().expect("open");
-            panel.accepted = Some(Accepted::of(&panel.format, &panel.prepared, &panel.extra));
+            panel.accepted = Some(Accepted::of(&panel.format, &prepared, &extra));
             panel.format = if format == "svg" { "pdf" } else { "svg" }.to_owned();
             export_frame(&ctx, &mut files, &mut canvas, Vec::new());
             assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
@@ -2943,10 +2769,7 @@ mod tests {
         let export = named(&nodes, "Export…").expect("the button");
         assert!(export.1.is_disabled(), "errors block it until the tick");
         assert!(named(&nodes, "Export each layer as a separate file").is_none());
-        let errors = files
-            .export
-            .as_ref()
-            .map_or(0, |p| p.prepared.report.counts().errors);
+        let errors = files.shown().report.counts().errors;
         let plural = if errors == 1 { "" } else { "s" };
         press(
             &ctx,
@@ -3115,5 +2938,522 @@ mod tests {
             sizes[2].x > sizes[1].x + 300.0 && sizes[2].y > sizes[1].y + 150.0,
             "{sizes:?}"
         );
+    }
+
+    // ── #837: prepared and written on a thread ───────────────────────────
+
+    /// A window and canvas whose export work runs on a real thread.
+    struct Threaded {
+        ctx: egui::Context,
+        files: FileIo,
+        canvas: AppState,
+        settings: Settings,
+        time: f64,
+        nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    }
+
+    impl Threaded {
+        fn new(canvas: AppState) -> Self {
+            work::test_hooks::THREADED.set(true);
+            background::SAVED.take();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let files = FileIo::new(&ctx, None);
+            Self {
+                ctx,
+                files,
+                canvas,
+                settings: Settings::default(),
+                time: 0.0,
+                nodes: Vec::new(),
+            }
+        }
+
+        fn rectangle() -> Self {
+            Self::new(AppState::default())
+        }
+
+        /// Hold the next piece of work until the sender is used or dropped.
+        fn hold() -> std::sync::mpsc::Sender<()> {
+            let (go, wait) = std::sync::mpsc::channel();
+            work::test_hooks::HOLD.set(Some(wait));
+            go
+        }
+
+        fn frame_with(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (files, canvas, settings) = (&mut self.files, &mut self.canvas, &mut self.settings);
+            self.nodes = self
+                .ctx
+                .run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    files.export_panel(&ctx, canvas, settings);
+                })
+                .cleared()
+                .platform_output
+                .accesskit_update
+                .map_or_else(Vec::new, |u| u.nodes);
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame_with(Vec::new());
+            }
+        }
+
+        /// Frames until no work is left.
+        #[track_caller]
+        fn finish(&mut self) {
+            for _ in 0..1000 {
+                self.frames(1);
+                if !self.files.busy() {
+                    self.frames(1);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the work never ended");
+        }
+
+        fn says(&self, text: &str) -> bool {
+            self.nodes.iter().any(|(_, n)| {
+                n.value() == Some(text) && n.live() == Some(egui::accesskit::Live::Polite)
+            })
+        }
+
+        #[track_caller]
+        fn press(&mut self, label: &str) {
+            let id = named(&self.nodes, label).expect(label).0;
+            self.frame_with(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: id,
+                    data: None,
+                },
+            )]);
+        }
+
+        fn escape(&mut self) {
+            self.frame_with(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+
+        fn export(&mut self, format: &str) {
+            let (canvas, settings) = (&self.canvas, &self.settings);
+            self.files.begin_export(format, canvas, settings);
+        }
+
+        fn open(&mut self) {
+            let (canvas, settings) = (&self.canvas, &self.settings);
+            self.files.open_export(canvas, settings);
+        }
+
+        /// What `format` writes when everything is done directly.
+        fn direct(&self, format: &str) -> Vec<u8> {
+            let profile =
+                crate::views::machine_profile::current(self.canvas.document(), &self.settings);
+            let prepared = prepare_as(
+                self.canvas.document(),
+                false,
+                profile.as_ref(),
+                format,
+                self.settings.export_gradients,
+            );
+            let registry = locus_export::Registry::builtin();
+            let exporter = registry.get(format).expect("built in");
+            exporter.export(&prepared.model).expect("written").bytes
+        }
+
+        fn add_point(&mut self) {
+            self.canvas.apply_reporting(&point_command(300.0));
+        }
+    }
+
+    fn point_command(x: f64) -> locus_doc::Command {
+        locus_doc::Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Point {
+                pos: locus_geom::Vec2::new(x, x),
+            },
+        }
+    }
+
+    fn saved() -> Vec<(String, Vec<u8>)> {
+        background::SAVED.take()
+    }
+
+    #[test]
+    fn a_thread_writes_the_same_bytes_as_a_direct_call() {
+        for format in ["svg", "pdf", "dxf"] {
+            let mut t = Threaded::rectangle();
+            t.export(format);
+            t.finish();
+            assert!(t.files.export.is_none(), "{format}: nothing to ask");
+            assert_eq!(saved(), [(format.to_owned(), t.direct(format))], "{format}");
+        }
+    }
+
+    #[test]
+    fn png_and_per_layer_files_are_the_same_bytes_too() {
+        let mut t = Threaded::rectangle();
+        t.export("png");
+        t.finish();
+        t.press("Export…");
+        t.finish();
+        assert_eq!(saved(), [("png".to_owned(), t.direct("png"))]);
+
+        t.files.export_each_layer = true;
+        t.export("svg");
+        t.finish();
+        let profile = crate::views::machine_profile::current(t.canvas.document(), &t.settings);
+        let prepared = prepare_as(
+            t.canvas.document(),
+            false,
+            profile.as_ref(),
+            "svg",
+            t.settings.export_gradients,
+        );
+        let layers = locus_export::split_layers(&prepared.model);
+        let registry = locus_export::Registry::builtin();
+        let svg = registry.get("svg").expect("built in");
+        let direct: Vec<(String, Vec<u8>)> = locus_export::file_names("untitled", &layers, "svg")
+            .into_iter()
+            .zip(&layers)
+            .map(|(name, l)| (name, svg.export(&l.model).expect("written").bytes))
+            .collect();
+        assert!(!direct.is_empty());
+        assert_eq!(saved(), direct);
+    }
+
+    #[test]
+    fn a_wait_is_said_only_once_it_is_long() {
+        let mut t = Threaded::rectangle();
+        let go = Threaded::hold();
+        t.export("svg");
+        t.frames(1);
+        assert!(!t.says(background::PREPARING), "not at once");
+        t.frames(4);
+        assert!(t.says(background::PREPARING), "after a while, out loud");
+        assert!(named(&t.nodes, "Cancel").is_some());
+        drop(go);
+        t.finish();
+        assert!(!t.says(background::PREPARING));
+        assert_eq!(saved().len(), 1);
+    }
+
+    #[test]
+    fn a_change_while_preparing_is_never_written_or_shown() {
+        type Change = fn(&mut Threaded);
+        let changes: [(&str, Change); 7] = [
+            ("edit", |t| t.add_point()),
+            ("undo", |t| {
+                t.canvas.undo();
+            }),
+            ("redo", |t| {
+                t.canvas.undo();
+                t.canvas.redo();
+                t.add_point();
+            }),
+            ("AI edit", |t| {
+                t.canvas.apply(&point_command(250.0)).expect("applied");
+            }),
+            ("machine", |t| {
+                let p = locus_export::profile::find("lightburn", &[]);
+                let panel = t.files.export.as_mut().expect("open");
+                panel
+                    .format
+                    .clone_from(&p.as_ref().expect("built in").format);
+                panel.profile = p;
+            }),
+            ("auto-fixes", |t| {
+                t.files.export.as_mut().expect("open").fixed = true;
+            }),
+            ("gradients", |t| {
+                t.settings.export_gradients = locus_export::GradientsAs::Lines;
+            }),
+        ];
+        for (name, change) in changes {
+            let mut canvas = AppState::default();
+            canvas.apply_reporting(&point_command(200.0));
+            let mut t = Threaded::new(canvas);
+            let go = Threaded::hold();
+            t.open();
+            t.frames(5);
+            change(&mut t);
+            t.frames(2);
+            assert!(t.says(background::PREPARING), "{name}");
+            assert!(
+                named(&t.nodes, "Export…").expect("button").1.is_disabled(),
+                "{name}: not ready"
+            );
+            drop(go);
+            t.finish();
+            let panel = t.files.export.as_ref().expect("open");
+            let fresh = prepare_as(
+                t.canvas.document(),
+                panel.fixed,
+                panel.profile.as_ref(),
+                &panel.format,
+                t.settings.export_gradients,
+            );
+            assert_eq!(*t.files.shown().prepared(), fresh, "{name}");
+        }
+    }
+
+    #[test]
+    fn export_in_the_window_writes_the_drawing_as_it_is_now() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        let go = Threaded::hold();
+        t.press("Export…");
+        t.frames(5);
+        assert!(t.says(background::WRITING));
+        assert!(named(&t.nodes, "Export…").expect("button").1.is_disabled());
+        // Edited while it is written: that one is thrown away.
+        t.add_point();
+        drop(go);
+        t.finish();
+        assert!(t.files.export.is_none());
+        let written = saved();
+        assert_eq!(written.len(), 1);
+        let panel_bytes = {
+            let prepared = t.files.shown().prepared();
+            let fresh = prepare_as(
+                t.canvas.document(),
+                false,
+                locus_export::profile::find("generic-svg", &[]).as_ref(),
+                "svg",
+                t.settings.export_gradients,
+            );
+            assert_eq!(*prepared, fresh);
+            let registry = locus_export::Registry::builtin();
+            registry
+                .get("svg")
+                .expect("svg")
+                .export(&fresh.model)
+                .expect("written")
+        };
+        assert_eq!(written[0].1, panel_bytes.bytes);
+    }
+
+    #[test]
+    fn cancel_esc_another_file_and_a_closed_window_write_nothing() {
+        type Stop = fn(&mut Threaded);
+        let stops: [(&str, Stop); 4] = [
+            ("Cancel", |t| t.press("Cancel")),
+            ("Esc", |t| t.escape()),
+            ("another file", |t| {
+                t.canvas.load(Document::new());
+                t.frames(1);
+            }),
+            ("closed", |t| t.files.close_window()),
+        ];
+        // While preparing, then while writing; from File ▸ Export and from
+        // the window.
+        for (name, stop) in stops {
+            for window in [false, true] {
+                for writing in [false, true] {
+                    let at = format!("{name}, window {window}, writing {writing}");
+                    let mut t = Threaded::rectangle();
+                    let go = if window {
+                        if writing {
+                            t.open();
+                            t.finish();
+                            let go = Threaded::hold();
+                            t.press("Export…");
+                            go
+                        } else {
+                            let go = Threaded::hold();
+                            t.open();
+                            go
+                        }
+                    } else if writing {
+                        // Prepared and kept first, so the next work is the write.
+                        t.open();
+                        t.finish();
+                        t.files.close_window();
+                        t.settings.export_gradients = locus_export::GradientsAs::Gradient;
+                        let go = Threaded::hold();
+                        t.files.background.place(
+                            &t.canvas,
+                            background::Order {
+                                format: "svg".to_owned(),
+                                fix: false,
+                                profile: locus_export::profile::find("generic-svg", &[]),
+                                per_layer: false,
+                                selection: None,
+                                ask_first: true,
+                                accepted: None,
+                            },
+                        );
+                        go
+                    } else {
+                        let go = Threaded::hold();
+                        t.export("svg");
+                        go
+                    };
+                    t.frames(8);
+                    assert!(t.files.busy(), "{at}");
+                    // "another file" leaves a window open, to prepare the
+                    // new one; nothing asked of the old one is written.
+                    stop(&mut t);
+                    drop(go);
+                    t.finish();
+                    assert_eq!(saved(), [], "{at}");
+                    assert!(t.files.error.is_none(), "{at}");
+                    if name != "another file" {
+                        assert!(t.files.export.is_none(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_request_waits_its_turn_and_is_the_one_written() {
+        let mut t = Threaded::rectangle();
+        let go = Threaded::hold();
+        t.export("svg");
+        t.frames(2);
+        let before = PREPARED.get();
+        t.export("dxf");
+        t.frames(2);
+        assert_eq!(PREPARED.get(), before, "one worker at a time");
+        drop(go);
+        t.finish();
+        assert_eq!(saved(), [("dxf".to_owned(), t.direct("dxf"))]);
+    }
+
+    #[test]
+    fn a_worker_that_dies_says_so_and_leaves_the_drawing() {
+        for writing in [false, true] {
+            let mut t = Threaded::rectangle();
+            let drawing = t.canvas.document().clone();
+            if writing {
+                t.open();
+                t.finish();
+                work::test_hooks::DIE.set(true);
+                t.press("Export…");
+            } else {
+                work::test_hooks::DIE.set(true);
+                t.open();
+            }
+            t.finish();
+            let said = if writing {
+                "Could not write the export."
+            } else {
+                "Could not prepare the export."
+            };
+            assert_eq!(t.files.error.as_deref(), Some(said));
+            assert!(t.files.export.is_none(), "not asked again and again");
+            assert_eq!(saved(), []);
+            assert_eq!(t.canvas.document(), &drawing);
+        }
+    }
+
+    /// A drag changes the drawing every frame: the open window prepares once
+    /// it is over and the drawing has been still for a moment.
+    #[test]
+    fn the_window_waits_until_the_drawing_is_still() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        for _ in 0..5 {
+            t.add_point();
+            t.frames(1);
+            assert!(!t.files.working(), "not while it is changing");
+            assert!(
+                t.files.background.kept.is_none(),
+                "nor is the old one shown"
+            );
+        }
+        t.frames(4);
+        t.finish();
+        assert!(t.files.background.kept.is_some(), "once it is still");
+
+        // With the button held it waits however long nothing moves.
+        let down = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        t.frame_with(vec![
+            egui::Event::PointerMoved(egui::pos2(5.0, 5.0)),
+            down(true),
+        ]);
+        t.add_point();
+        t.frames(10);
+        assert!(!t.files.working() && t.files.background.kept.is_none());
+        t.frame_with(vec![down(false)]);
+        t.frames(1);
+        t.finish();
+        assert!(t.files.background.kept.is_some());
+    }
+
+    #[test]
+    fn file_export_with_the_window_open_shows_it_in_that_format() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        t.export("dxf");
+        t.finish();
+        let panel = t.files.export.as_ref().expect("still open");
+        assert_eq!(panel.format, "dxf");
+        assert_eq!(saved(), [], "nothing written past the window");
+    }
+
+    #[test]
+    fn another_file_closes_the_export_window() {
+        let mut t = Threaded::rectangle();
+        t.open();
+        t.finish();
+        t.files.replace(&mut t.canvas, Document::new(), None, None);
+        assert!(t.files.export.is_none());
+    }
+
+    #[test]
+    fn png_after_svg_uses_the_same_result_until_the_drawing_changes() {
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        let mut canvas = AppState::default();
+        assert!(canvas.choose_profile(Some("lightburn".into()), &settings));
+        canvas.view.profile_offer = None;
+        let mut files = FileIo::new(&ctx, None);
+        files.begin_profile_export(&canvas, &settings);
+        files.close_window();
+        let before = PREPARED.get();
+        files.open_export_png(&canvas, &settings);
+        assert_eq!(PREPARED.get(), before, "used again");
+        files.close_window();
+        assert!(files.background.kept.is_some());
+
+        // Gone as soon as the drawing is another, window or no window.
+        canvas.apply_reporting(&point_command(10.0));
+        files.advance(&canvas, &settings);
+        assert!(files.background.kept.is_none(), "an edit");
+        files.begin_profile_export(&canvas, &settings);
+        files.close_window();
+        canvas.load(Document::new());
+        files.advance(&canvas, &settings);
+        assert!(files.background.kept.is_none(), "another file");
     }
 }

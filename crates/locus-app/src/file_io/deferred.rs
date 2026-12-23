@@ -91,7 +91,7 @@ impl super::FileIo {
             .as_ref()
             .is_some_and(|p| self.deferred.ids.contains(&p.format) && !ids.contains(&p.format))
         {
-            self.export = None;
+            self.close_window();
             self.error = Some(
                 "The export plugin for this format was removed, so the Export window was closed."
                     .to_owned(),

@@ -28,6 +28,9 @@ pub struct RegionCache {
     texts: crate::text_regions::TextCache,
     /// Layers cut by others (#459): the curves together, and the pieces.
     cut: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
+    /// The layers searched for regions so far, for tests.
+    #[cfg(test)]
+    pub(crate) searched: Vec<crate::LayerId>,
 }
 
 impl RegionCache {
@@ -145,7 +148,11 @@ pub(crate) fn regions_following(
     for (layer, curves) in by_layer {
         let rs = match cache.layers.remove(&layer) {
             Some((was, rs)) if was == curves => rs,
-            _ => locus_region::detect(&curves),
+            _ => {
+                #[cfg(test)]
+                cache.searched.push(layer);
+                locus_region::detect(&curves)
+            }
         };
         layers.insert(layer, (curves, rs));
     }
