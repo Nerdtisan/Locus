@@ -291,6 +291,7 @@ impl<'open> Dialog<'open> {
         let hidden = opening(ctx, id);
         if self.front {
             ask_front(ctx, id);
+            expect_window(ctx, id);
         }
         let builder = ViewportBuilder::default()
             .with_visible(!hidden)
@@ -316,6 +317,7 @@ impl<'open> Dialog<'open> {
                 ui.memory_mut(|m| m.surrender_focus(was));
             }
             note_moved(ui.ctx(), Id::unique(id), afresh);
+            arrived(ui, id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
                 let held = ui.memory(|m| m.focused()).is_some();
@@ -357,12 +359,24 @@ impl<'open> Dialog<'open> {
 const ACTED_NOW: &str = "locus-dialog-acted";
 
 /// Something the person did: the keyboard stays where they have it from then
-/// on. Enter and Esc move nothing.
+/// on. Enter and Esc move nothing, and nor does Shift, Ctrl, Alt or AltGr
+/// on its own (#854): Windows is sent an Alt press by winit to bring a window
+/// forward, which no person made.
 fn moved(event: &Event) -> bool {
     match event {
         Event::Key {
             key, pressed: true, ..
-        } => !matches!(key, Key::Enter | Key::Escape),
+        } => !matches!(
+            key,
+            Key::Enter
+                | Key::Escape
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::ControlLeft
+                | Key::ControlRight
+                | Key::AltLeft
+                | Key::AltRight
+        ),
         Event::PointerButton { pressed: true, .. }
         | Event::Text(_)
         | Event::Paste(_)
@@ -710,6 +724,146 @@ pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
     if !hidden && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some() {
         ctx.data_mut(|d| d.insert_temp(Id::unique(ASKED_FRONT), true));
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+}
+
+/// A window the person has asked for, which may not have the keyboard yet
+/// (#854). Until it does, what is typed still reaches the main window.
+#[derive(Clone, Copy)]
+struct Coming {
+    /// The window, once it has been drawn.
+    id: Option<ViewportId>,
+    /// When it was asked for.
+    since: f64,
+    /// The last pass that asked for it or drew it.
+    pass: u64,
+    /// Esc was pressed, and is owed to it.
+    esc: bool,
+}
+
+const COMING: &str = "locus-window-coming";
+
+/// How long a window is waited for: if Windows hasn't given it the focus by
+/// then it isn't going to, and the keys are the drawing's again.
+const COMING_LIMIT: f64 = 2.0;
+
+fn coming(ctx: &Context) -> Option<Coming> {
+    ctx.data_mut(|d| d.get_temp(Id::unique(COMING)))
+}
+
+fn set_coming(ctx: &Context, to: Option<Coming>) {
+    ctx.data_mut(|d| match to {
+        Some(c) => {
+            d.insert_temp(Id::unique(COMING), c);
+        }
+        None => d.remove::<Coming>(Id::unique(COMING)),
+    });
+}
+
+/// Call in the main window on the pass the person asks for a window of its
+/// own: the keys are that window's from here (#854). Nothing to do where
+/// windows are drawn inside the main one, as on the web.
+pub(crate) fn window_coming(ctx: &Context) {
+    if ctx.embed_viewports() {
+        return;
+    }
+    let now = Coming {
+        id: None,
+        since: ctx.input(|i| i.time),
+        pass: pass_nr(ctx),
+        esc: false,
+    };
+    set_coming(ctx, Some(now));
+    take_keys_for_it(ctx);
+}
+
+/// Call first in the main window's frame: while a window asked for doesn't
+/// have the keyboard yet, nothing typed reaches the drawing, and Esc is kept
+/// for that window (#854). The wait ends when the window has the focus or
+/// isn't drawn, after [`COMING_LIMIT`], when a question opens, or when the
+/// person clicks in the main window.
+pub(crate) fn hold_for_new_window(ctx: &Context) {
+    let Some(c) = coming(ctx) else {
+        return;
+    };
+    let clicked = ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+    });
+    let over = ctx.input(|i| i.time) - c.since > COMING_LIMIT
+        || pass_nr(ctx) > c.pass.saturating_add(1)
+        || modal_open(ctx)
+        || clicked;
+    if over {
+        set_coming(ctx, None);
+    } else {
+        take_keys_for_it(ctx);
+    }
+}
+
+fn take_keys_for_it(ctx: &Context) {
+    let Some(mut c) = coming(ctx) else {
+        return;
+    };
+    ctx.input_mut(|i| {
+        c.esc |= i.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        i.events.retain(|e| !is_key_event(e));
+    });
+    set_coming(ctx, Some(c));
+}
+
+/// The window `id` has been asked for and is being shown.
+fn expect_window(ctx: &Context, id: ViewportId) {
+    if coming(ctx).is_none_or(|c| c.id.is_some_and(|i| i != id)) {
+        window_coming(ctx);
+    }
+    if let Some(mut c) = coming(ctx) {
+        c.id = Some(id);
+        set_coming(ctx, Some(c));
+        take_keys_for_it(ctx);
+    }
+}
+
+/// Call inside the OS window `id`, before its content: ends the wait once it
+/// has the focus, and hands it the Esc pressed meanwhile.
+fn arrived(ui: &Ui, id: ViewportId, hidden: bool) {
+    let ctx = ui.ctx();
+    let Some(mut c) = coming(ctx).filter(|c| c.id == Some(id)) else {
+        return;
+    };
+    c.pass = pass_nr(ctx);
+    if c.esc && !hidden {
+        // As egui does with a real Esc before the window reads it.
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        ctx.input_mut(|i| {
+            i.events.push(Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        });
+        set_coming(ctx, None);
+    } else if !c.esc && !hidden && ctx.input(|i| i.focused) {
+        set_coming(ctx, None);
+    } else {
+        ctx.request_repaint();
+        set_coming(ctx, Some(c));
     }
 }
 
@@ -1085,6 +1239,41 @@ pub(crate) fn opening(ctx: &Context, id: ViewportId) -> bool {
 /// Was the viewport absent on the pass before `now`?
 fn first_pass(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|l| l.saturating_add(1) < now)
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    fn press(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// #854: a modifier on its own isn't the person acting; what moves the
+    /// keyboard or types still is.
+    #[test]
+    fn a_modifier_alone_is_not_the_person_acting() {
+        for key in [
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::AltLeft,
+            Key::AltRight,
+        ] {
+            assert!(!moved(&press(key)), "{key:?}");
+        }
+        for key in [Key::Tab, Key::ArrowDown, Key::Space, Key::A] {
+            assert!(moved(&press(key)), "{key:?}");
+        }
+        assert!(moved(&Event::Text("a".to_owned())));
+    }
 }
 
 /// The size a dialog opens at: the one the user left it at, if usable,
