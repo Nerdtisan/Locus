@@ -343,15 +343,19 @@ fn open_path_errors(s: &Sketcher) -> usize {
         .count()
 }
 
-/// Circles across a corner of the overlap and round everything: the
-/// result's outline and the circle, whole. One wholly inside the shapes is
-/// part of them and isn't drawn, as before.
+// --- Shapes drawn afterwards ---------------------------------------------
+
+/// Circles across the edges, well inside, and round everything: the
+/// result's outline and the whole circle, each cut once. A hole drawn
+/// inside a joined shape is cut.
 #[test]
-fn a_circle_drawn_later_leaves_the_outline_and_itself() {
+fn a_circle_drawn_later_is_cut_in_full() {
     for (op, outline) in OPS.into_iter().zip([360.0, 240.0, 120.0]) {
         for (x, y, r) in [
             (60.0, 30.0, 12.0),
+            // In the overlap, and in `A` alone.
             (45.0, 45.0, 5.0),
+            (15.0, 15.0, 5.0),
             // Across what a subtract or an intersect throws away.
             (80.0, 80.0, 15.0),
             (10.0, 10.0, 15.0),
@@ -360,18 +364,13 @@ fn a_circle_drawn_later_leaves_the_outline_and_itself() {
             let (mut s, _) = drawing(op, &[], false);
             cut_layer(&mut s);
             circle(&mut s, x, y, r);
-            let drawn = if (x, y) == (45.0, 45.0) && r < 10.0 {
-                0.0
-            } else {
-                std::f64::consts::TAU * r
-            };
             let (lines, curves) = lengths(&model(&s));
             assert!(
                 (lines - outline).abs() < 1e-6,
-                "{op:?} circle {x} {y} {r}: {lines}"
+                "{op:?} {x} {y} {r}: {lines}"
             );
             assert!(
-                (curves - drawn).abs() < 1e-6,
+                (curves - std::f64::consts::TAU * r).abs() < 1e-6,
                 "{op:?} {x} {y} {r}: {curves}"
             );
             assert_eq!(open_path_errors(&s), 0, "{op:?} {x} {y} {r}");
@@ -379,19 +378,95 @@ fn a_circle_drawn_later_leaves_the_outline_and_itself() {
     }
 }
 
-/// Two lines closing a triangle on a hidden line, inside the union: the
-/// triangle is part of the shapes, so none of it is drawn, as before.
+/// Lines and boxes inside, and two lines closing a triangle on a hidden
+/// side: all cut in full. The triangle is then open, and the checks say so.
 #[test]
-fn a_shape_drawn_inside_on_a_hidden_line_is_not_drawn() {
-    let (mut s, _) = drawing(BoolOp::Union, &[], false);
-    cut_layer(&mut s);
-    chain(
-        &mut s,
-        Document::default_layer(),
-        &[(30.0, 40.0), (45.0, 45.0), (30.0, 50.0)],
-    );
-    assert_eq!(lengths(&model(&s)), (360.0, 0.0));
-    assert_eq!(open_path_errors(&s), 0);
+fn lines_drawn_later_inside_are_cut_in_full() {
+    for (at, open) in [
+        (&[(30.0, 40.0), (45.0, 45.0), (30.0, 50.0)][..], 1),
+        (&[(10.0, 20.0), (20.0, 30.0)][..], 1),
+        (
+            &[
+                (65.0, 65.0),
+                (75.0, 65.0),
+                (75.0, 75.0),
+                (65.0, 75.0),
+                (65.0, 65.0),
+            ][..],
+            0,
+        ),
+    ] {
+        let (mut s, _) = drawing(BoolOp::Union, &[], false);
+        cut_layer(&mut s);
+        chain(&mut s, Document::default_layer(), at);
+        let added: f64 = at
+            .windows(2)
+            .map(|w| Vec2::new(w[0].0, w[0].1).distance(Vec2::new(w[1].0, w[1].1)))
+            .sum();
+        let (lines, _) = lengths(&model(&s));
+        assert!((lines - 360.0 - added).abs() < 1e-6, "{at:?}: {lines}");
+        assert_eq!(open_path_errors(&s), open, "{at:?}");
+    }
+}
+
+/// With Follow shapes off, a circle inside is a hole in the result: the
+/// circle cuts it, and the outline leaves it out.
+#[test]
+fn a_hole_drawn_later_is_cut_once_with_follow_off() {
+    for (x, y) in [(45.0, 45.0), (15.0, 15.0)] {
+        let (mut s, id) = drawing(BoolOp::Union, &[], false);
+        s.apply(&Command::SetBooleanFollow { id, on: false })
+            .unwrap();
+        circle(&mut s, x, y, 5.0);
+        let (lines, curves) = lengths(&model(&s));
+        assert!((lines - 360.0).abs() < 1e-6, "{x}: {lines}");
+        assert!(
+            (curves - std::f64::consts::TAU * 5.0).abs() < 1e-6,
+            "{x}: {curves}"
+        );
+    }
+}
+
+/// A circle drawn before the union and left out of it is a hole in it,
+/// and is cut once.
+#[test]
+fn a_hole_from_before_is_cut_once() {
+    for follow in [true, false] {
+        let mut s = Sketcher::new(Document::new());
+        cut_layer(&mut s);
+        circle(&mut s, 15.0, 15.0, 5.0);
+        rect(&mut s, A);
+        rect(&mut s, B);
+        let not_disc = |s: &Sketcher, of| {
+            keys_in(s, of)
+                .into_iter()
+                .filter(|k| {
+                    s.regions()
+                        .iter()
+                        .any(|r| r.key == *k && r.outer.edges.len() > 1)
+                })
+                .collect::<Vec<_>>()
+        };
+        let boolean = Boolean {
+            op: BoolOp::Union,
+            targets: not_disc(&s, A),
+            tools: not_disc(&s, B),
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+            }),
+            follow: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        s.apply(&Command::SetBooleanFollow { id, on: follow })
+            .unwrap();
+        let (lines, curves) = lengths(&model(&s));
+        assert!((lines - 360.0).abs() < 1e-6, "{follow}: {lines}");
+        assert!(
+            (curves - std::f64::consts::TAU * 5.0).abs() < 1e-6,
+            "{follow}: {curves}"
+        );
+    }
 }
 
 /// A box on a side that a subtract throws away loses that side, and the
@@ -733,22 +808,9 @@ proptest::proptest! {
                 want.insert(k, 1);
             }
         }
-        // Each side of the later box is one line: it goes only if, where it
-        // isn't a line of the first two, it is nowhere outside them.
-        let theirs: Vec<_> = sides(a).into_iter().chain(sides(b)).collect();
-        let [x0, y0, x1, y1] = c;
-        for line in [[x0, y0, x1, y0], [x0, y1, x1, y1], [x0, y0, x0, y1], [x1, y0, x1, y1]] {
-            let mut its: Vec<_> = sides(line);
-            its.sort_unstable();
-            its.dedup();
-            let own: Vec<_> = its.iter().filter(|k| !theirs.contains(k)).collect();
-            let outside = |k: &&(i64, i64)| {
-                let p = (k.0 as f64 / 2.0, k.1 as f64 / 2.0);
-                !inside(a, p) && !inside(b, p)
-            };
-            if own.is_empty() || own.iter().any(outside) {
-                want.extend(its.into_iter().map(|k| (k, 1)));
-            }
+        // The later box is cut in full.
+        for k in sides(c) {
+            want.insert(k, 1);
         }
         proptest::prop_assert_eq!(got, want);
     }

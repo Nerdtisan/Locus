@@ -1873,10 +1873,10 @@ fn seg_path(seg: locus_region::Seg, entity: EntityId) -> PathSeg {
 }
 
 /// A loop of boolean `id`'s result (#602) as export writes it, and the
-/// canvas strokes it: the whole loop, except along a letter that stays
-/// drawn (letters aren't cut in pieces), so a plotter doesn't trace it
-/// twice; the rest are then open runs. With Keep sources both are drawn on
-/// purpose.
+/// canvas strokes it: the whole loop, except along a curve that is drawn by
+/// itself (a letter that stays, or a shape drawn later that makes a hole),
+/// so a plotter doesn't trace it twice; the rest are then open runs. With
+/// Keep sources both are drawn on purpose.
 #[must_use]
 pub fn result_paths(
     doc: &Document,
@@ -1891,11 +1891,16 @@ pub fn result_paths(
         .boolean(id)
         .and_then(|b| b.result.as_ref())
         .is_some_and(|r| r.keep_sources);
+    // Drawn by itself already: a letter that stays, or a curve drawn later
+    // (a hole made by a circle), which is cut in full.
     let drawn = |s: &PathSeg| {
         !keep
             && !replaced.curves.contains(&s.entity)
-            && doc.text(s.entity).is_some()
-            && doc.entity(s.entity).is_some_and(|e| !e.construction)
+            && !replaced.kept.contains_key(&s.entity)
+            && (doc.text(s.entity).is_some() || !replaced.sources.contains(&s.entity))
+            && doc
+                .entity(s.entity)
+                .is_some_and(|e| !e.construction && !e.style.stroke_off)
     };
     let Some(first) = whole.segs.iter().position(drawn) else {
         return vec![whole];

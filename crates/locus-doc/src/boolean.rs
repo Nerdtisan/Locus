@@ -360,6 +360,9 @@ pub struct Replaced {
     /// Sides shared with another shape that the result's outline draws, so
     /// the checks don't call that shape open.
     pub closing: Vec<(crate::LayerId, Stretch)>,
+    /// The curves of the replacing booleans' own shapes: only these lose
+    /// anything.
+    pub sources: BTreeSet<EntityId>,
     /// How many curves were projected to work this out.
     pub projected: usize,
 }
@@ -414,6 +417,7 @@ fn replaced_where(
         curves: cut.whole,
         kept: cut.kept,
         closing: cut.closing,
+        sources: cut.sources,
         projected: cut.projected,
     }
 }

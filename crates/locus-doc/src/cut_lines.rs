@@ -415,6 +415,7 @@ pub(crate) struct Cut {
     pub kept: BTreeMap<EntityId, Vec<Stretch>>,
     /// Sides shared with another shape that the outline draws: they close
     /// that shape for the checks.
+    pub sources: BTreeSet<EntityId>,
     pub closing: Vec<(LayerId, Stretch)>,
     /// Curves projected, for the test that nothing else is.
     pub projected: usize,
@@ -462,10 +463,10 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
     let mut carriers: BTreeMap<u64, Option<Carrier>> = BTreeMap::new();
     let mut sides: BTreeMap<u64, Sides> = BTreeMap::new();
     let source = |r: &Region| replaced.get(&r.key).copied();
-    // The curves of the replacing booleans' own shapes: only these are cut
-    // in parts. Anything else is drawn or not as a whole.
+    // Only the curves of the replacing booleans' own shapes can lose
+    // anything. What is drawn afterwards is drawn and cut in full.
     let own = own_curves(doc, replaced.values().copied().collect());
-    let mut guests: BTreeSet<u64> = BTreeSet::new();
+    out.sources = own.iter().map(|&id| EntityId::new(id)).collect();
     for r in regions {
         if source(r).is_some() {
             for e in std::iter::once(&r.outer)
@@ -474,27 +475,8 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
             {
                 if own.contains(&e.source) {
                     sides.entry(e.source).or_default();
-                } else {
-                    guests.insert(e.source);
                 }
             }
-        }
-    }
-    // A shape drawn later goes only if it bounds nothing but replaced areas.
-    for r in regions {
-        if source(r).is_none() && result_of(doc, &r.key).is_none() {
-            for e in std::iter::once(&r.outer)
-                .chain(&r.holes)
-                .flat_map(|l| &l.edges)
-            {
-                guests.remove(&e.source);
-            }
-        }
-    }
-    for id in guests {
-        let eid = EntityId::new(id);
-        if doc.entity(eid).is_some() {
-            out.whole.insert(eid);
         }
     }
     for &id in sides.keys() {
@@ -545,9 +527,8 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
 
     // What each source curve loses, and what a curve lying along it loses.
     let mut lost: BTreeMap<u64, Spans> = BTreeMap::new();
-    // (source curve, boolean replacing it or `None` for "whenever drawn
-    // twice", stretches).
-    let mut along: Vec<(u64, Option<u64>, Spans)> = Vec::new();
+    // (source curve, whether only another source loses these, stretches).
+    let mut along: Vec<(u64, bool, Spans)> = Vec::new();
     for (&id, s) in &sides {
         let eid = EntityId::new(id);
         let Some(Some(c)) = carriers.get(&id) else {
@@ -584,11 +565,12 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
                 .into_iter()
                 .map(|stretch| (layer, stretch)),
         );
-        for (by, spans) in &s.replaced {
-            along.push((id, Some(*by), spans.less(&kept_for_neighbour, eps)));
+        along.push((id, true, gone.clone()));
+        along.push((id, false, gone.and(&drawn_here, eps)));
+        // A line lying on one that stays goes too, if that one is shown.
+        if doc.entity(eid).is_some_and(|e| !e.style.stroke_off) {
+            along.push((id, false, kept_for_neighbour.clone()));
         }
-        along.push((id, None, gone.and(&drawn_here, eps)));
-        along.push((id, None, kept_for_neighbour.clone()));
         // A stub bounding no area goes with a curve that keeps nothing.
         if s.other.less(&gone, eps).is_empty() && kept_for_neighbour.is_empty() {
             lost.insert(id, Spans::full());
@@ -598,8 +580,9 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
     }
 
     // Curves lying along a source (two shapes sharing a side are two lines):
-    // one drawn before the boolean goes with it; one drawn after is the new
-    // shape's own, and goes only where it would be cut twice.
+    // another source goes with it; anything else goes only where it would
+    // be cut twice.
+    let own_has = |e: EntityId| own.contains(&e.get());
     let mut boxes: Option<Aabb> = None;
     for &(id, _, ref spans) in &along {
         if let (false, Some(Some(c))) = (spans.is_empty(), carriers.get(&id)) {
@@ -625,9 +608,9 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
                 continue;
             }
             let mut extra = Spans::default();
-            let mut own: Option<Carrier> = None;
-            for (of, by, spans) in &along {
-                if *of == eid.get() || spans.is_empty() || by.is_some_and(|b| eid.get() > b) {
+            let mut mine: Option<Carrier> = None;
+            for (of, sources_only, spans) in &along {
+                if *of == eid.get() || spans.is_empty() || *sources_only && !own_has(eid) {
                     continue;
                 }
                 let Some(Some(c)) = carriers.get(of) else {
@@ -638,13 +621,13 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
                 {
                     continue;
                 }
-                let Some(mine) = own.or_else(|| Carrier::of(doc, eid)) else {
+                let Some(this) = mine.or_else(|| Carrier::of(doc, eid)) else {
                     break;
                 };
-                own = Some(mine);
-                extra.extend(&mine.shared(c, spans));
+                mine = Some(this);
+                extra.extend(&this.shared(c, spans));
             }
-            let (Some(mine), false) = (own, extra.is_empty()) else {
+            let (Some(mine), false) = (mine, extra.is_empty()) else {
                 continue;
             };
             out.projected += 1;
