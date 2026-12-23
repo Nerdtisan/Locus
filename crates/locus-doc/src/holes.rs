@@ -370,6 +370,9 @@ pub(crate) struct Shown {
     /// Every face of a hole, and that boolean: the lines around it are cut
     /// as though it were one of the sources.
     pub(crate) holes: BTreeMap<RegionKey, u64>,
+    /// Every face of each shape that crosses a result, inside and out: they
+    /// take one fill.
+    pub(crate) crossing: Vec<BTreeSet<RegionKey>>,
     /// The unpicked shapes a result holds or crosses.
     pub(crate) met: Vec<Across>,
 }
@@ -531,6 +534,8 @@ pub(crate) fn shown(
                 }
                 continue;
             }
+            out.crossing
+                .push(own.iter().map(|(i, _)| regions[*i].key.clone()).collect());
             // Crossing: a fill of its own is one it has outside the result.
             let Some(fill) = own
                 .iter()
@@ -540,13 +545,42 @@ pub(crate) fn shown(
                 continue;
             };
             for (i, p) in own {
-                // A fill set on the face itself stays.
-                if inside(&m.base, p) && !doc.region_fills.contains_key(&regions[i].key) {
+                if inside(&m.base, p) {
                     out.faces.insert(regions[i].key.clone());
-                    out.fills.insert(regions[i].key.clone(), fill.clone());
+                    // A fill set on the face itself stays.
+                    if !doc.region_fills.contains_key(&regions[i].key) {
+                        out.fills.insert(regions[i].key.clone(), fill.clone());
+                    }
                 }
             }
         }
     }
+    out
+}
+
+/// `keys`, with the other faces of any shape across a joined shape that one of
+/// them is a face of: its fill is the whole shape's (#870), whichever piece
+/// was clicked. A face two such shapes share stays itself.
+pub(crate) fn whole_shapes(
+    doc: &Document,
+    regions: &[Region],
+    keys: &[RegionKey],
+) -> Vec<RegionKey> {
+    let fills = crate::region_fill::resolve_stored(doc, regions);
+    let crossing = shown(doc, regions, |i| fills.get(i).cloned().flatten()).crossing;
+    let mut out = keys.to_vec();
+    for k in keys {
+        let mut of = crossing.iter().filter(|faces| faces.contains(k));
+        if let (Some(faces), None) = (of.next(), of.next()) {
+            out.extend(
+                faces
+                    .iter()
+                    .filter(|f| crossing.iter().filter(|s| s.contains(*f)).count() == 1)
+                    .cloned(),
+            );
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|k| seen.insert(k.clone()));
     out
 }

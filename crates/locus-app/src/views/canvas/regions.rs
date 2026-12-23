@@ -812,12 +812,12 @@ impl AppState {
         // A boolean's result over its replaced sources (#602), except while
         // picking sources for a boolean.
         let picking = self.selection.regions.combine.is_some();
-        let replaced = &self.doc.scene.replaced.regions;
+        let replaced = &self.doc.scene.replaced;
         self.regions()
             .iter()
             .filter(|r| r.contains(w))
             .min_by(|a, b| {
-                let under = |r: &Region| !picking && replaced.contains(&r.key);
+                let under = |r: &Region| !picking && replaced.hides(&r.key);
                 let off = |r: &Region| locus_doc::regions::layer_of(doc, r) != Some(active);
                 under(a)
                     .cmp(&under(b))
@@ -3515,6 +3515,57 @@ mod tests {
         c.undo();
         c.undo();
         assert!(!over(&c));
+    }
+
+    /// #870: a circle drawn across a joined shape is filled whole by one
+    /// click on either side of the outline.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_click_on_either_side_fills_the_whole_crossing_circle() {
+        for inside in [true, false] {
+            let mut c = two_rectangles();
+            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+            let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+            c.selection.regions.selected.insert(a);
+            c.start_combine(BoolOp::Union);
+            c.combine_click(Some(b));
+            c.finish_combine();
+            let layer = c.doc.active_layer;
+            let add = |c: &mut AppState, geom| {
+                c.doc
+                    .sketcher
+                    .apply(&Command::AddEntity {
+                        layer,
+                        construction: false,
+                        style: Default::default(),
+                        geom,
+                    })
+                    .unwrap()
+                    .entities[0]
+            };
+            let pos = Vec2::new(0.0, 15.0);
+            let center = add(&mut c, locus_doc::Geom::Point { pos });
+            add(
+                &mut c,
+                locus_doc::Geom::Circle {
+                    center,
+                    radius: 5.0,
+                },
+            );
+            c.rebuild();
+            let (left, right) = (Vec2::new(-3.0, 15.0), Vec2::new(3.0, 15.0));
+            let clicked = c.region_at(if inside { right } else { left }).unwrap();
+            c.apply_reporting(&Command::SetRegionFill {
+                regions: vec![clicked],
+                fill: Some(locus_doc::region_fill::RegionFill::colour([255, 0, 0])),
+            });
+            c.rebuild();
+            for p in [left, right] {
+                let k = c.region_at(p).unwrap();
+                let fill = c.resolved_fill(&k).and_then(|f| f.painted());
+                assert_eq!(fill, Some([255, 0, 0]), "clicked inside {inside}, at {p:?}");
+            }
+        }
     }
 
     /// #706 Single areas: picks are exactly what is clicked, as before, and

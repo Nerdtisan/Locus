@@ -27,6 +27,7 @@ use crate::ids::BooleanId;
 use crate::ids::{ConstraintId, EntityId, LayerId, MAX_ID};
 use locus_geom::Vec2;
 use locus_solver::{self as ls, Check, Solver as _};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use locus_solver::Status;
@@ -260,6 +261,7 @@ impl Sketcher {
         // Regions a deferred edit left are worked out before this one
         // changes the document under them (#795).
         self.settle_regions();
+        let cmd = &*self.fill_whole_shapes(cmd);
         self.precheck(cmd)?;
         // A sketch that is already unsolvable (e.g. loaded that way) must
         // still accept edits, or the user could never repair it: keep stored
@@ -279,6 +281,16 @@ impl Sketcher {
         })?;
         self.refresh_carrying();
         Ok(out)
+    }
+
+    /// `cmd` with each region fill in it given to the whole of a shape that
+    /// crosses a joined shape ([`crate::holes::whole_shapes`], #870).
+    fn fill_whole_shapes<'a>(&self, cmd: &'a Command) -> Cow<'a, Command> {
+        let doc = self.editor.document();
+        if !fills_regions(cmd) || doc.booleans().values().all(|b| b.result.is_none()) {
+            return Cow::Borrowed(cmd);
+        }
+        Cow::Owned(widened(doc, self.regions(), cmd))
     }
 
     /// Set (or clear) what re-runs modifier plugins when their sources
@@ -971,6 +983,31 @@ impl Sketcher {
     #[must_use]
     pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
         &self.fresh().fills
+    }
+}
+
+fn fills_regions(cmd: &Command) -> bool {
+    match cmd {
+        Command::SetRegionFill { .. } => true,
+        Command::Compound { commands, .. } => commands.iter().any(fills_regions),
+        _ => false,
+    }
+}
+
+fn widened(doc: &crate::Document, regions: &[locus_region::Region], cmd: &Command) -> Command {
+    match cmd {
+        Command::SetRegionFill {
+            regions: keys,
+            fill,
+        } => Command::SetRegionFill {
+            regions: crate::holes::whole_shapes(doc, regions, keys),
+            fill: fill.clone(),
+        },
+        Command::Compound { label, commands } => Command::Compound {
+            label: label.clone(),
+            commands: commands.iter().map(|c| widened(doc, regions, c)).collect(),
+        },
+        other => other.clone(),
     }
 }
 

@@ -533,3 +533,146 @@ fn a_crossing_shapes_own_fill_beats_one_picked_up_from_a_hidden_source() {
         assert_eq!(painted(&m, (50.0, 50.0)), Some(YELLOW), "{follow}");
     }
 }
+
+/// The four quarters of a circle centred on an inside corner of the joined
+/// shape, where the two squares' sides cross: three inside it, one outside.
+const CORNER: (f64, f64) = (100.0, 60.0);
+const OUTSIDE_QUARTER: (f64, f64) = (104.0, 56.0);
+const INSIDE_QUARTERS: [(f64, f64); 3] = [(96.0, 56.0), (96.0, 64.0), (104.0, 64.0)];
+const QUARTERS: [(f64, f64); 4] = [
+    OUTSIDE_QUARTER,
+    INSIDE_QUARTERS[0],
+    INSIDE_QUARTERS[1],
+    INSIDE_QUARTERS[2],
+];
+
+/// The face a click at `p` takes on the canvas: the smallest there that
+/// isn't hidden under a result.
+fn clicked(s: &Sketcher, p: (f64, f64)) -> RegionKey {
+    let replaced = locus_doc::boolean::replaced(s.document(), s.regions());
+    s.regions()
+        .iter()
+        .filter(|r| r.contains(Vec2::new(p.0, p.1)))
+        .min_by(|a, b| {
+            let under = |r: &locus_region::Region| replaced.hides(&r.key);
+            under(a)
+                .cmp(&under(b))
+                .then(a.area().abs().total_cmp(&b.area().abs()))
+        })
+        .unwrap()
+        .key
+        .clone()
+}
+
+/// The four quarters' colours, on the canvas and in the export.
+/// One point's colour on the canvas and in the export.
+type Seen = (Option<[u8; 3]>, Option<[u8; 3]>);
+
+fn quarters(j: &Joined) -> [Seen; 4] {
+    let replaced = locus_doc::boolean::replaced(j.s.document(), j.s.regions());
+    let m = model(j);
+    QUARTERS.map(|p| {
+        let key = clicked(&j.s, p);
+        let i = j.s.regions().iter().position(|r| r.key == key).unwrap();
+        let canvas = j.s.region_fills()[i].as_ref().and_then(RegionFill::painted);
+        assert!(!replaced.regions.contains(&key), "{p:?} is hidden");
+        (canvas, painted(&m, p))
+    })
+}
+
+const ALL_RED: [Seen; 4] = [(Some(RED), Some(RED)); 4];
+
+#[test]
+fn a_red_circle_on_an_inside_corner_is_red_all_over() {
+    let mut wrong = Vec::new();
+    for follow in [true, false] {
+        for over in [false, true] {
+            // Filled inside, then dragged there.
+            let mut j = joined(follow, Operation::Draw);
+            let c = circle(&mut j.s, j.layer, DISC, 10.0);
+            let k = clicked(&j.s, DISC);
+            fill(&mut j.s, k, RED);
+            fill_over(&mut j, over);
+            j.s.begin_drag(c).unwrap();
+            j.s.drag_to(Vec2::new(CORNER.0, CORNER.1)).unwrap();
+            j.s.end_drag().unwrap();
+            let got = quarters(&j);
+            if got != ALL_RED {
+                wrong.push(format!("drag, follow {follow}, over {over}: {got:?}"));
+            }
+            j.s.undo().unwrap();
+            assert_eq!(painted(&model(&j), DISC), Some(RED), "undo {follow} {over}");
+            j.s.redo().unwrap();
+            if quarters(&j) != ALL_RED {
+                wrong.push(format!("redo, follow {follow}, over {over}"));
+            }
+            // Drawn across, then filled with one click on any piece.
+            for at in QUARTERS {
+                let mut j = joined(follow, Operation::Draw);
+                fill_over(&mut j, over);
+                circle(&mut j.s, j.layer, CORNER, 10.0);
+                let k = clicked(&j.s, at);
+                fill(&mut j.s, k, RED);
+                let got = quarters(&j);
+                if got != ALL_RED {
+                    wrong.push(format!(
+                        "click {at:?}, follow {follow}, over {over}: {got:?}"
+                    ));
+                }
+                // One step back takes all of it off, and leaves the yellow.
+                j.s.undo().unwrap();
+                let m = model(&j);
+                assert_eq!(painted(&m, OUTSIDE_QUARTER), None, "{at:?}");
+                for p in INSIDE_QUARTERS {
+                    assert_eq!(painted(&m, p), Some(YELLOW), "{at:?} {p:?}");
+                }
+                assert_eq!(painted(&m, BODY), Some(YELLOW));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same when the squares had fills of their own before the join, which
+/// their pieces under the circle still carry.
+#[test]
+fn hidden_source_fills_dont_show_through_a_filled_circle() {
+    for follow in [true, false] {
+        let mut s = Sketcher::new(Document::new());
+        let l = Document::default_layer();
+        rect(&mut s, l, [0.0, 0.0, 100.0, 100.0]);
+        rect(&mut s, l, [60.0, 60.0, 160.0, 160.0]);
+        for p in [(10.0, 10.0), (150.0, 150.0), (80.0, 80.0)] {
+            let k = face(&s, l, p);
+            fill(&mut s, k, BLUE);
+        }
+        let both = face(&s, l, (80.0, 80.0));
+        let boolean = Boolean {
+            op: BoolOp::Union,
+            targets: vec![face(&s, l, (10.0, 10.0)), both.clone()],
+            tools: vec![face(&s, l, (150.0, 150.0)), both],
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        s.apply(&Command::SetBooleanFollow { id, on: follow })
+            .unwrap();
+        fill(
+            &mut s,
+            RegionKey {
+                bounds: vec![id.get()],
+                index: 0,
+            },
+            YELLOW,
+        );
+        circle(&mut s, l, CORNER, 10.0);
+        let k = clicked(&s, OUTSIDE_QUARTER);
+        fill(&mut s, k, RED);
+        assert_eq!(quarters(&Joined { s, id, layer: l }), ALL_RED, "{follow}");
+    }
+}

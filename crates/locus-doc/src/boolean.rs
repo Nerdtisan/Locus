@@ -464,6 +464,9 @@ pub struct Replaced {
     pub projected: usize,
     /// The unpicked shapes a result holds or crosses (#870).
     pub met: Vec<crate::holes::Across>,
+    /// Faces under a result that a click still takes: those of a shape across
+    /// it that has no fill yet, so it can be given one from either side.
+    pub pickable: BTreeSet<RegionKey>,
 }
 
 impl Replaced {
@@ -477,6 +480,12 @@ impl Replaced {
             .iter()
             .filter(|m| m.boolean == id)
             .any(|m| at.iter().all(|&p| m.draws(doc, self, p)))
+    }
+
+    /// Whether a click passes over region `key` to the result on it.
+    #[must_use]
+    pub fn hides(&self, key: &RegionKey) -> bool {
+        self.regions.contains(key) && !self.pickable.contains(key)
     }
 
     #[must_use]
@@ -558,6 +567,7 @@ fn replaced_where(
         sources: cut.sources,
         projected: cut.projected,
         met: shown.met,
+        pickable: shown.crossing.into_iter().flatten().collect(),
     };
     for e in replaced
         .met
