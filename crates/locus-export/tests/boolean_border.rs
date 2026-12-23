@@ -18,7 +18,7 @@ use locus_export::pipeline::Shape;
 use locus_export::validate::IssueKind;
 use locus_export::{ExportModel, prepare, to_dxf_model, to_pdf_model, to_svg_model};
 use locus_geom::Vec2;
-use locus_region::{BoolOp, RegionKey};
+use locus_region::{BoolOp, Region, RegionKey, Seg};
 
 /// A box, lower-left and upper-right.
 type Boxed = [f64; 4];
@@ -427,6 +427,78 @@ fn a_hole_drawn_later_is_cut_once_with_follow_off() {
     }
 }
 
+/// A point inside `r`, just off the middle of one of its outer edges.
+fn within(r: &Region) -> Option<Vec2> {
+    r.outer.edges.iter().find_map(|e| {
+        let (mid, along) = match e.seg {
+            Seg::Line { a, b } => (a + (b - a) * 0.5, b - a),
+            Seg::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } => {
+                let out = Vec2::from_angle(start + sweep / 2.0);
+                (center + out * radius, Vec2::new(-out.y, out.x))
+            }
+        };
+        let off = Vec2::new(-along.y, along.x) * (1e-5 / along.distance(Vec2::new(0.0, 0.0)));
+        [mid + off, mid - off].into_iter().find(|&p| r.contains(p))
+    })
+}
+
+/// Each area inside `of`, the pieces other curves cut a square into
+/// included, which `keys_in`'s boxes would miss.
+fn areas_in(s: &Sketcher, [x0, y0, x1, y1]: Boxed) -> Vec<RegionKey> {
+    s.regions()
+        .iter()
+        .filter(|r| within(r).is_some_and(|p| p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1))
+        .map(|r| r.key.clone())
+        .collect()
+}
+
+/// Circles drawn before the boolean and not picked, crossing both squares:
+/// one stays inside the union, so only its curves tell it from a source.
+/// Picking the pieces on both sides of it gives the same keys, so it is
+/// kept then too (a leftover line, never a missing cut).
+#[test]
+fn a_shape_from_before_that_was_not_picked_is_cut() {
+    let mut followed = 0;
+    for (x, y, r) in [(45.0, 45.0, 20.0), (60.0, 30.0, 12.0)] {
+        for op in OPS {
+            for follow in [true, false] {
+                let mut s = Sketcher::new(Document::new());
+                cut_layer(&mut s);
+                circle(&mut s, x, y, r);
+                rect(&mut s, A);
+                rect(&mut s, B);
+                let boolean = Boolean {
+                    op,
+                    targets: areas_in(&s, A),
+                    tools: areas_in(&s, B),
+                    result: Some(BooleanResult {
+                        style: Default::default(),
+                        keep_sources: false,
+                    }),
+                    follow: None,
+                };
+                let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+                // Refused where the areas make no whole shape.
+                if follow {
+                    followed +=
+                        usize::from(s.apply(&Command::SetBooleanFollow { id, on: true }).is_ok());
+                }
+                let (_, curves) = lengths(&model(&s));
+                assert!(
+                    (curves - std::f64::consts::TAU * r).abs() < 1e-6,
+                    "{op:?} {follow} {r}: {curves}"
+                );
+            }
+        }
+    }
+    eprintln!("followed {followed} of 6");
+}
+
 /// A circle drawn before the union and left out of it is a hole in it,
 /// and is cut once.
 #[test]
@@ -565,7 +637,9 @@ fn a_neighbour_on_another_layer_than_the_result_keeps_its_side() {
             }),
             follow: None,
         };
-        s.apply(&Command::AddBoolean { boolean }).unwrap();
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        s.apply(&Command::SetBooleanFollow { id, on: true })
+            .unwrap();
         chain(
             &mut s,
             other,
@@ -652,7 +726,7 @@ fn single_areas(arched: bool) -> (Sketcher, BooleanId) {
     };
     let boolean = Boolean {
         op: BoolOp::Subtract,
-        targets: vec![key(5.0, 5.0), key(45.0, 45.0)],
+        targets: vec![key(5.0, 5.0)],
         tools: vec![key(45.0, 45.0)],
         result: Some(BooleanResult {
             style: Default::default(),
@@ -814,4 +888,314 @@ proptest::proptest! {
         }
         proptest::prop_assert_eq!(got, want);
     }
+}
+
+// --- Every mode ------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Extra {
+    Disc(f64, f64, f64),
+    Box(f64, f64, f64, f64),
+    Line(f64, f64, f64, f64),
+}
+
+impl Extra {
+    /// Whether it is a closed shape wholly inside `of`.
+    fn inside(&self, [x0, y0, x1, y1]: Boxed) -> bool {
+        let [a, b, c, d] = match *self {
+            Extra::Disc(x, y, r) => [x - r, y - r, x + r, y + r],
+            Extra::Box(a, b, c, d) => [a, b, c, d],
+            Extra::Line(..) => return false,
+        };
+        a > x0 && b > y0 && c < x1 && d < y1
+    }
+
+    fn holds(&self, p: Vec2) -> bool {
+        match *self {
+            Extra::Disc(x, y, r) => p.distance(Vec2::new(x, y)) < r,
+            Extra::Box(a, b, c, d) => p.x > a && p.x < c && p.y > b && p.y < d,
+            Extra::Line(..) => false,
+        }
+    }
+}
+
+/// Coordinates on a grid of five, so shapes cross and nest often. `n` shifts
+/// each shape, so no two lie along each other.
+fn extras(n: f64) -> impl proptest::strategy::Strategy<Value = Extra> {
+    use proptest::prelude::*;
+    let at = move || (-2i32..20).prop_map(move |v| f64::from(v) * 5.0 + n);
+    let size = || (1i32..12).prop_map(|v| f64::from(v) * 5.0);
+    prop_oneof![
+        (at(), at(), size()).prop_map(|(x, y, r)| Extra::Disc(x, y, r)),
+        (at(), at(), size(), size()).prop_map(|(x, y, w, h)| Extra::Box(x, y, x + w, y + h)),
+        (at(), at(), size(), size()).prop_map(|(x, y, w, h)| Extra::Line(x, y, x + w, y + h)),
+    ]
+}
+
+fn draw(s: &mut Sketcher, e: &Extra) -> Vec<EntityId> {
+    let had: std::collections::BTreeSet<EntityId> =
+        s.document().entities().iter().map(|(id, _)| id).collect();
+    match *e {
+        Extra::Disc(x, y, r) => {
+            circle(s, x, y, r);
+        }
+        Extra::Box(x0, y0, x1, y1) => {
+            rect(s, [x0, y0, x1, y1]);
+        }
+        Extra::Line(x0, y0, x1, y1) => {
+            chain(s, Document::default_layer(), &[(x0, y0), (x1, y1)]);
+        }
+    }
+    s.document()
+        .entities()
+        .iter()
+        .filter(|(id, e)| !had.contains(id) && !matches!(e.geom, Geom::Point { .. }))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Of 97 points along curve `id`, how many the export cuts, and how many it
+/// cuts twice.
+fn cut_points(s: &Sketcher, model: &ExportModel, id: EntityId) -> (usize, usize) {
+    let (mut once, mut twice) = (0, 0);
+    for i in 0..97 {
+        let t = (f64::from(i) + 0.377) / 97.0;
+        let q = match s.document().line(id) {
+            Some(l) => l.a + (l.b - l.a) * t,
+            None => {
+                let c = s.document().circle(id).unwrap();
+                c.center + Vec2::from_angle(t * std::f64::consts::TAU) * c.radius
+            }
+        };
+        let n = model
+            .layers
+            .iter()
+            .flat_map(|l| &l.paths)
+            .flat_map(|p| &p.segs)
+            .filter(|seg| match seg.shape {
+                Shape::Line(l) => l.distance_to(q) < 1e-6,
+                Shape::Arc(a) => a.closest_point(q).distance(q) < 1e-6,
+                Shape::Circle(c) => c.closest_point(q).distance(q) < 1e-6,
+                Shape::Cubic(c) => c.distance_to(q) < 1e-6,
+            })
+            .count();
+        once += usize::from(n > 0);
+        twice += usize::from(n > 1);
+    }
+    (once, twice)
+}
+
+/// Whether straight line `id` runs along another line for part of its length.
+fn lies_along(s: &Sketcher, id: EntityId) -> bool {
+    let doc = s.document();
+    let Some(l) = doc.line(id) else {
+        return false;
+    };
+    let way = (l.b - l.a) * (1.0 / l.a.distance(l.b));
+    let off = |p: Vec2| ((p.x - l.a.x) * way.y - (p.y - l.a.y) * way.x).abs();
+    let along = |p: Vec2| (p.x - l.a.x) * way.x + (p.y - l.a.y) * way.y;
+    doc.entities().iter().any(|(other, e)| {
+        other != id
+            && !e.construction
+            && doc.line(other).is_some_and(|o| {
+                let (from, to) = (along(o.a), along(o.b));
+                off(o.a) < 1e-9
+                    && off(o.b) < 1e-9
+                    && from.max(to).min(l.a.distance(l.b)) - from.min(to).max(0.0) > 1e-9
+            })
+    })
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: std::env::var("BOOLEAN_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(128),
+        failure_persistence: None,
+        ..Default::default()
+    })]
+
+    /// Whatever isn't one of the picked shapes is cut once, over its whole
+    /// length, in every mode. Nothing is moved after Apply: with Follow
+    /// shapes off a shape dragged onto the others can't be told from a
+    /// picked one (#866).
+    #[test]
+    fn every_other_curve_is_cut_once_in_full(
+        op in 0usize..3,
+        mode in 0usize..3,
+        (bx, by) in (1i32..11, 1i32..11),
+        before in proptest::collection::vec(extras(1.0), 0..2),
+        before_two in proptest::collection::vec(extras(2.0), 0..2),
+        later in proptest::collection::vec(extras(3.0), 0..2),
+        later_two in proptest::collection::vec(extras(4.0), 0..2),
+        mask in proptest::collection::vec(proptest::bool::weighted(0.7), 64),
+    ) {
+        let op = OPS[op];
+        let b = [f64::from(bx) * 5.0, f64::from(by) * 5.0];
+        let b = [b[0], b[1], b[0] + 60.0, b[1] + 60.0];
+        let mut s = Sketcher::new(Document::new());
+        cut_layer(&mut s);
+        let mut other = Vec::new();
+        for e in before.iter().chain(&before_two) {
+            other.extend(draw(&mut s, e));
+        }
+        rect(&mut s, A);
+        rect(&mut s, b);
+        // Picking a whole square leaves a shape nested in it as a hole.
+        let picked = |of: Boxed| {
+            let mut keys = areas_in(&s, of);
+            keys.retain(|k| {
+                let at = s.regions().iter().find(|r| r.key == *k).and_then(within);
+                !at.is_some_and(|p| {
+                    before
+                        .iter()
+                        .chain(&before_two)
+                        .any(|e| mode != 2 && e.inside(of) && e.holds(p))
+                })
+            });
+            keys
+        };
+        let (mut targets, mut tools) = (picked(A), picked(b));
+        // Mode 2: some of the areas only, as single areas are picked.
+        let mut bounding = std::collections::BTreeSet::new();
+        if mode == 2 {
+            let mut i = 0;
+            let mut some = |_: &RegionKey| {
+                i += 1;
+                mask[i % mask.len()]
+            };
+            targets.retain(&mut some);
+            tools.retain(&mut some);
+            bounding.extend(
+                targets.iter().chain(&tools).flat_map(|k| k.bounds.iter().copied()),
+            );
+        }
+        proptest::prop_assume!(!targets.is_empty() && !tools.is_empty());
+        let boolean = Boolean {
+            op,
+            targets,
+            tools,
+            result: Some(BooleanResult { style: Default::default(), keep_sources: false }),
+            follow: None,
+        };
+        let added = s.apply(&Command::AddBoolean { boolean });
+        proptest::prop_assume!(added.is_ok());
+        let id = added.unwrap().booleans[0];
+        if mode == 0 {
+            // Refused where the areas make no whole shape.
+            let _ = s.apply(&Command::SetBooleanFollow { id, on: true });
+        }
+        // Single areas: a curve round a picked area may have been a source.
+        other.retain(|e| !bounding.contains(&e.get()));
+        for e in later.iter().chain(&later_two) {
+            other.extend(draw(&mut s, e));
+        }
+        let model = model(&s);
+        for c in other {
+            let (once, twice) = cut_points(&s, &model, c);
+            proptest::prop_assert_eq!(once, 97, "curve {} is not cut in full", c.get());
+            // A point where curves cross may be met twice. Two lines drawn
+            // along each other are two cuts, as they were drawn.
+            proptest::prop_assert!(twice <= 2 || lies_along(&s, c), "curve {} is cut twice: {} points", c.get(), twice);
+        }
+    }
+}
+
+/// Drawings the property test above lost a cut on, kept: the circle, a
+/// second square at `b`, and one shape drawn afterwards.
+#[test]
+fn a_shape_nobody_picked_survives_holes_and_later_edits() {
+    for (op, follow, b, disc, later) in [
+        // A hole in the second square, clear of the first.
+        (1, true, [40.0, 10.0, 100.0, 70.0], (67.0, 17.0, 5.0), None),
+        // A hole in the second square that the first partly covers.
+        (0, true, [15.0, 10.0, 75.0, 70.0], (52.0, 25.6, 10.0), None),
+        (0, false, [15.0, 10.0, 75.0, 70.0], (52.0, 25.6, 10.0), None),
+        // A later shape cuts one half of the circle, so the other half is
+        // left with the number a stored key still names (#868).
+        (
+            0,
+            false,
+            [5.0, 5.0, 65.0, 65.0],
+            (52.0, 25.6, 10.0),
+            Some(Extra::Box(38.0, 0.9, 43.0, 25.9)),
+        ),
+        (
+            0,
+            false,
+            [15.0, 10.0, 75.0, 70.0],
+            (46.0, 46.0, 20.0),
+            Some(Extra::Box(4.0, 4.0, 29.0, 39.0)),
+        ),
+    ] {
+        let mut s = Sketcher::new(Document::new());
+        cut_layer(&mut s);
+        let circle = draw(&mut s, &Extra::Disc(disc.0, disc.1, disc.2))[0];
+        rect(&mut s, A);
+        rect(&mut s, b);
+        // Whole squares: a circle wholly inside one is a hole in it.
+        let picked = |of: Boxed| {
+            let mut keys = areas_in(&s, of);
+            let hole = Extra::Disc(disc.0, disc.1, disc.2);
+            keys.retain(|k| {
+                let at = s.regions().iter().find(|r| r.key == *k).and_then(within);
+                !(hole.inside(of) && at.is_some_and(|p| hole.holds(p)))
+            });
+            keys
+        };
+        let boolean = Boolean {
+            op: OPS[op],
+            targets: picked(A),
+            tools: picked(b),
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+            }),
+            follow: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        if follow {
+            let _ = s.apply(&Command::SetBooleanFollow { id, on: true });
+        }
+        if let Some(e) = &later {
+            draw(&mut s, e);
+        }
+        let (once, twice) = cut_points(&s, &model(&s), circle);
+        assert_eq!(once, 97, "{op} {follow} {disc:?} {later:?}");
+        assert!(twice <= 2, "{op} {follow} {disc:?}: {twice}");
+    }
+}
+
+/// Two areas picked one by one and joined: the line between them was merged
+/// across, so it goes.
+#[test]
+fn a_line_between_two_single_areas_joined_goes() {
+    let mut s = Sketcher::new(Document::new());
+    cut_layer(&mut s);
+    circle(&mut s, 60.0, 30.0, 12.0);
+    rect(&mut s, A);
+    let at = |s: &Sketcher, x: f64| {
+        s.regions()
+            .iter()
+            .find(|r| r.contains(Vec2::new(x, 30.0)))
+            .unwrap()
+            .key
+            .clone()
+    };
+    let boolean = Boolean {
+        op: BoolOp::Union,
+        targets: vec![at(&s, 10.0)],
+        tools: vec![at(&s, 55.0)],
+        result: Some(BooleanResult {
+            style: Default::default(),
+            keep_sources: false,
+        }),
+        follow: None,
+    };
+    s.apply(&Command::AddBoolean { boolean }).unwrap();
+    // Half the circle was between the two areas; the other half bounds
+    // neither and stays.
+    let (_, curves) = lengths(&model(&s));
+    assert!(
+        (curves - std::f64::consts::TAU * 6.0).abs() < 1e-6,
+        "{curves}"
+    );
 }

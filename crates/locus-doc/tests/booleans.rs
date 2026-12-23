@@ -340,24 +340,20 @@ fn the_sources_are_replaced_unless_kept() {
     assert_eq!(locus_doc::boolean::replaced(s.document(), s.regions()), rep);
 }
 
-/// A curve that also bounds a region the boolean does not use loses only
-/// what lies beside a replaced one (owner, 2026-12-23, #866).
+/// A circle subtracted only where it overlaps the plate was not picked
+/// whole, so it is not a source: it stays as it is, and the outline leaves
+/// the stretch along it to the circle (owner, 2026-12-23, #866).
 #[test]
-fn a_curve_bounding_another_region_is_cut_to_what_is_left() {
+fn a_curve_bounding_another_region_is_left_whole() {
     let mut s = Sketcher::new(Document::new());
-    // Tool: only the lens, so the circle's outer part stays.
+    // Tool: only the lens, so the circle's outer part is in neither operand.
     let (_, circle) = plate_less_circle(&mut s, &[(38.0, 18.0)]);
     let rep = locus_doc::boolean::replaced(s.document(), s.regions());
     assert_eq!(rep.regions.len(), 2);
     assert!(!rep.curves.contains(&circle));
+    assert!(!rep.kept.contains_key(&circle));
     // All four sides of the plate: the outline is what is left of them.
     assert_eq!(rep.curves.len(), 4);
-    // The circle keeps the three quarters outside the plate; the outline
-    // draws the fourth.
-    let [locus_doc::boolean::Stretch::Arc(a)] = rep.kept[&circle][..] else {
-        panic!("{:?}", rep.kept);
-    };
-    assert!((a.sweep() - 1.5 * PI).abs() < 1e-6, "{a:?}");
 }
 
 /// If a source goes, nothing is replaced and there is no result region:

@@ -17,8 +17,9 @@ use locus_region::{Region, RegionKey, Seg};
 use crate::boolean::result_of;
 use crate::document::Document;
 use crate::entity::Geom;
-use crate::follow::Source;
+use crate::follow::{Follow, Source};
 use crate::ids::{EntityId, LayerId};
+use crate::shapes::Shapes;
 
 /// How near a line or arc must be to count as lying along another, mm:
 /// ten times the snap the arrangement itself works to.
@@ -432,29 +433,188 @@ struct Sides {
     neighbour: Spans,
 }
 
-/// The curves of the shapes `booleans` were made from: a following boolean's
-/// outlines, else what its source keys name.
-fn own_curves(doc: &Document, booleans: BTreeSet<u64>) -> BTreeSet<u64> {
+/// The curves of the shapes `booleans` were made from, which alone may lose
+/// anything. A hole in a picked shape is not one of them: it is a shape of
+/// its own, which nobody picked.
+///
+/// A following boolean records its shapes' outlines. Otherwise there are
+/// only area keys, and a key names every curve round its area, whoever drew
+/// it, so see [`picked_curves`].
+fn own_curves(doc: &Document, regions: &[Region], booleans: BTreeSet<u64>) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for id in booleans {
         let Some(b) = doc.boolean(crate::BooleanId::new(id)) else {
             continue;
         };
-        let Some(follow) = &b.follow else {
-            out.extend(b.targets.iter().chain(&b.tools).flat_map(|k| &k.bounds));
-            continue;
-        };
-        for source in follow.sources() {
+        let mut by_areas = b.follow.is_none();
+        for source in b.follow.iter().flat_map(Follow::sources) {
             match source {
-                Source::Shape { outline, holes } => {
-                    out.extend(outline);
-                    out.extend(holes.iter().flatten());
-                }
-                Source::Region(k) => out.extend(&k.bounds),
+                Source::Shape { outline, .. } => out.extend(outline),
+                Source::Region(_) => by_areas = true,
             }
         }
+        if !by_areas {
+            continue;
+        }
+        out.extend(picked_curves(doc, regions, id, [&b.targets, &b.tools]));
     }
     out
+}
+
+/// Whether the keys of the boolean `id` may no longer name the areas that
+/// were picked: one is gone, or has been rewritten to name a curve drawn
+/// since (#645), or areas that only a number tells apart (#868), then or now,
+/// have had a curve drawn across them since.
+fn drifted(
+    doc: &Document,
+    regions: &[Region],
+    id: u64,
+    sides: [&Vec<RegionKey>; 2],
+    near: &BTreeSet<u64>,
+    since: &[Aabb],
+) -> bool {
+    let keys = || sides.iter().flat_map(|side| side.iter());
+    if keys().any(|k| {
+        k.bounds.iter().any(|&c| c > id) || regions.binary_search_by(|r| r.key.cmp(k)).is_err()
+    }) {
+        return true;
+    }
+    if since.is_empty() {
+        return false;
+    }
+    // The areas as the boolean found them.
+    let older: BTreeSet<u64> = near.iter().copied().filter(|&c| c < id).collect();
+    let mut by_layer: BTreeMap<LayerId, Vec<locus_region::Curve>> = BTreeMap::new();
+    for c in crate::regions::region_curves_of(doc, &older) {
+        if let Some(e) = doc.entity(EntityId::new(c.key)) {
+            by_layer.entry(e.layer).or_default().push(c);
+        }
+    }
+    let then: Vec<Region> = by_layer
+        .values()
+        .flat_map(|c| locus_region::detect(c))
+        .collect();
+    [then.as_slice(), regions].into_iter().any(|areas| {
+        keys().any(|key| {
+            let twins: Vec<Aabb> = areas
+                .iter()
+                .filter(|r| r.key.bounds == key.bounds)
+                .filter_map(|r| r.outer.bbox())
+                .collect();
+            twins.len() > 1 && twins.iter().any(|&a| since.iter().any(|&b| touch(a, b)))
+        })
+    })
+}
+
+/// The curves the areas `sides` (targets, tools) show to have been used:
+///
+/// * the outline of a shape one side holds whole,
+/// * a curve with the targets alone on one side of it and the tools alone on
+///   the other: two areas picked one by one and merged across it, and
+/// * where there is such a curve and one side holds no whole shape, the
+///   outline of a shape the two sides hold whole between them.
+///
+/// A curve that only crosses the picked shapes is none of these. Keys drift
+/// when something is drawn over their areas (#868), so once a curve newer
+/// than the boolean `id` (they share one ID counter) is drawn on a curve the
+/// keys name, or in an area only a number tells apart, nothing is read from
+/// them. What this misses is left drawn: a spare line, never a missing cut.
+fn picked_curves(
+    doc: &Document,
+    regions: &[Region],
+    id: u64,
+    sides: [&Vec<RegionKey>; 2],
+) -> Vec<u64> {
+    let named = sides
+        .iter()
+        .flat_map(|side| side.iter())
+        .flat_map(|k| &k.bounds)
+        .filter(|&&c| c < id)
+        .filter_map(|&c| bbox(doc, EntityId::new(c)))
+        .reduce(Aabb::union);
+    let Some(around) = named else {
+        return Vec::new();
+    };
+    let mut near = BTreeSet::new();
+    let mut since: Vec<Aabb> = Vec::new();
+    for (eid, e) in doc.entities().iter() {
+        let Some(b) = bbox(doc, eid).filter(|&b| !e.construction && touch(b, around)) else {
+            continue;
+        };
+        near.insert(eid.get());
+        if eid.get() > id {
+            since.push(b);
+        }
+    }
+    if drifted(doc, regions, id, sides, &near, &since) {
+        return Vec::new();
+    }
+    let shapes = Shapes::find(doc, regions, crate::regions::region_curves_of(doc, &near));
+    let outlines: Vec<_> = shapes.outlines().collect();
+    // The outlines of the shapes `areas` hold whole.
+    let whole = |areas: &BTreeSet<&RegionKey>| {
+        outlines
+            .iter()
+            .filter(|(_, shape)| shape.iter().all(|k| areas.contains(k)))
+            .flat_map(|(outline, _)| outline.iter().copied())
+            .collect::<Vec<u64>>()
+    };
+    let held = sides.map(|side| side.iter().collect::<BTreeSet<&RegionKey>>());
+    let [targets, tools] = [whole(&held[0]), whole(&held[1])];
+    let partial = targets.is_empty() || tools.is_empty();
+    let mut out = [targets, tools].concat();
+    // The edges of the areas one side alone holds.
+    let alone = |one: usize| {
+        regions
+            .iter()
+            .filter(|r| held[one].contains(&r.key) && !held[1 - one].contains(&r.key))
+            .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+            .flat_map(|l| &l.edges)
+            .map(|e| (e.source, middle(&e.seg)))
+            .collect::<Vec<_>>()
+    };
+    let others = alone(1);
+    let across: Vec<u64> = alone(0)
+        .into_iter()
+        .filter(|(c, p)| {
+            others
+                .iter()
+                .any(|(d, q)| c == d && p.distance(*q) < EXPORT_TOL)
+        })
+        .map(|(c, _)| c)
+        .collect();
+    // Areas picked one by one, a shape often split between the two sides:
+    // what both together hold whole was used too.
+    if partial && !across.is_empty() {
+        out.extend(whole(&held[0].union(&held[1]).copied().collect()));
+    }
+    out.extend(across);
+    out.retain(|&c| c < id);
+    out
+}
+
+/// Halfway along an area's edge.
+fn middle(seg: &Seg) -> Vec2 {
+    match *seg {
+        Seg::Line { a, b } => (a + b) * 0.5,
+        Seg::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center + Vec2::from_angle(start + sweep / 2.0) * radius,
+    }
+}
+
+/// The box round a curve, `None` for what isn't one.
+fn bbox(doc: &Document, id: EntityId) -> Option<Aabb> {
+    match doc.entity(id)?.geom {
+        Geom::Line { .. } => doc.line(id).map(|l| l.bbox()),
+        Geom::Circle { .. } => doc.circle(id).map(|c| c.bbox()),
+        Geom::Arc { .. } => doc.arc(id).map(|a| a.bbox()),
+        Geom::Bezier { .. } => doc.cubic(id).map(|c| c.bbox()),
+        Geom::Point { .. } | Geom::Text { .. } => None,
+    }
 }
 
 /// The rule, for the areas `replaced` (keyed to the boolean replacing each).
@@ -465,7 +625,7 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
     let source = |r: &Region| replaced.get(&r.key).copied();
     // Only the curves of the replacing booleans' own shapes can lose
     // anything. What is drawn afterwards is drawn and cut in full.
-    let own = own_curves(doc, replaced.values().copied().collect());
+    let own = own_curves(doc, regions, replaced.values().copied().collect());
     out.sources = own.iter().map(|&id| EntityId::new(id)).collect();
     for r in regions {
         if source(r).is_some() {
@@ -597,13 +757,7 @@ pub(crate) fn cut(doc: &Document, regions: &[Region], replaced: &BTreeMap<Region
             {
                 continue;
             }
-            let near = match e.geom {
-                Geom::Line { .. } => doc.line(eid).map(|l| l.bbox()),
-                Geom::Circle { .. } => doc.circle(eid).map(|c| c.bbox()),
-                Geom::Arc { .. } => doc.arc(eid).map(|a| a.bbox()),
-                Geom::Bezier { .. } => doc.cubic(eid).map(|c| c.bbox()),
-                Geom::Point { .. } | Geom::Text { .. } => None,
-            };
+            let near = bbox(doc, eid);
             if !near.is_some_and(|b| touch(b, around)) {
                 continue;
             }
