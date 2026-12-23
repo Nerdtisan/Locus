@@ -331,13 +331,28 @@ pub(crate) fn by_keyboard(ctx: &egui::Context) -> bool {
         .unwrap_or(false)
 }
 
+fn had_focus_key(ctx: &egui::Context) -> egui::Id {
+    keyboard_key().with(("had", ctx.viewport_id()))
+}
+
 /// Whichever came last: a key that moves about or presses, or a press of the
-/// mouse or a finger. Typing and other shortcuts change nothing.
+/// mouse or a finger. Typing and other shortcuts change nothing. A screen
+/// reader presses and moves without either, so its requests count as keys
+/// (#843), unless they ask for the focus to be where it already was.
 fn note_input(ctx: &egui::Context) {
+    use egui::accesskit::Action;
     use egui::{Event, Key};
+    let key = had_focus_key(ctx);
+    let had = ctx.data(|d| d.get_temp::<Option<egui::Id>>(key));
+    let had = had.flatten().map(|id| id.accesskit_id());
     let now = ctx.input(|i| {
         i.events.iter().rev().find_map(|e| match e {
             Event::PointerButton { pressed: true, .. } => Some(false),
+            Event::AccessKitActionRequest(r) => match r.action {
+                Action::Click => Some(true),
+                Action::Focus => (had != Some(r.target_node)).then_some(true),
+                _ => None,
+            },
             Event::Key {
                 key,
                 pressed: true,
@@ -398,6 +413,10 @@ pub(crate) fn window_in_use(ctx: &egui::Context) -> bool {
 /// One ring round whatever has the keyboard focus (#847). Many of egui's
 /// widgets and of ours paint nothing, or only a faint tint, when focused.
 fn focus_ring(ctx: &egui::Context) {
+    // For the next pass: egui moves the focus before anything can ask.
+    let has = ctx.memory(|m| m.focused());
+    let key = had_focus_key(ctx);
+    ctx.data_mut(|d| d.insert_temp(key, has));
     if !by_keyboard(ctx) || !window_in_use(ctx) {
         return;
     }
@@ -2284,5 +2303,73 @@ mod tests {
             rects.iter().all(|r| r.right() <= visible),
             "a cell is cut off: {rects:?}"
         );
+    }
+
+    /// #843: a screen reader's own click or focus counts as the keyboard,
+    /// so the ring shows where it says the focus is. A focus request for
+    /// what already has the focus is an echo, and changes nothing.
+    #[test]
+    fn a_screen_readers_requests_count_as_the_keyboard() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        super::install(&ctx);
+        let ids = std::cell::Cell::new([None; 2]);
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    let a = super::named(ui.label("a"), "a").id;
+                    let a = ui
+                        .interact(ui.min_rect(), a.with("a"), egui::Sense::click())
+                        .id;
+                    let b = ui
+                        .interact(ui.min_rect(), a.with("b"), egui::Sense::click())
+                        .id;
+                    ids.set([Some(a), Some(b)]);
+                })
+                .cleared();
+        };
+        let ask = |action, id: Option<egui::Id>| {
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: id.unwrap_or(egui::Id::NULL).accesskit_id(),
+                data: None,
+            })]
+        };
+        let mouse = || {
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(500.0, 500.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        frame(Vec::new());
+        let [a, b] = ids.get();
+        assert!(!super::by_keyboard(&ctx));
+
+        frame(ask(Action::Focus, a));
+        assert!(super::by_keyboard(&ctx), "focus moved by the reader");
+
+        // After the mouse, the page hears of the focus and hands it back.
+        frame(mouse());
+        ctx.memory_mut(|m| {
+            if let Some(a) = a {
+                m.request_focus(a);
+            }
+        });
+        frame(Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), a);
+        frame(ask(Action::Focus, a));
+        assert!(!super::by_keyboard(&ctx), "an echo of the program's own");
+
+        frame(ask(Action::Click, b));
+        assert!(super::by_keyboard(&ctx), "pressed by the reader");
     }
 }

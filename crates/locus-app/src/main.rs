@@ -129,7 +129,12 @@ fn main() {
             .start(
                 canvas,
                 eframe::WebOptions::default(),
-                Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+                Box::new(|cc| {
+                    let app = app::App::new(cc);
+                    // A hidden copy of the interface for screen readers (#843).
+                    locus_web_a11y::install(&cc.egui_ctx, "locus_canvas");
+                    Ok(Box::new(app))
+                }),
             )
             .await;
         if let Err(e) = started {

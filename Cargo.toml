@@ -29,6 +29,7 @@ locus-stroke = { path = "crates/locus-stroke" }
 locus-text = { path = "crates/locus-text" }
 locus-import = { path = "crates/locus-import" }
 locus-trace = { path = "crates/locus-trace" }
+locus-web-a11y = { path = "crates/locus-web-a11y" }
 locus-plugin-host = { path = "crates/locus-plugin-host" }
 
 # GUI (ADR 0001): only locus-app may use these. Same feature set as Parchment:

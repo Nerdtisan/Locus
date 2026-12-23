@@ -3206,6 +3206,10 @@ mod tests {
         time: f64,
         /// A list, menu or colour pop-up is open in it.
         popup: bool,
+        /// The web page's copy of it.
+        mirror: locus_web_a11y::mirror::Mirror,
+        /// Its tree's words, and whose they are.
+        words: Vec<(String, egui::accesskit::NodeId)>,
     }
 
     type Own = std::rc::Rc<std::cell::RefCell<OwnWindow>>;
@@ -3248,6 +3252,12 @@ mod tests {
                 return;
             };
             let mut own = shared.borrow_mut();
+            own.mirror.update(u);
+            own.words = u
+                .nodes
+                .iter()
+                .filter_map(|(i, n)| Some((n.label().or(n.value())?.to_owned(), *i)))
+                .collect();
             let focused = u.nodes.iter().find(|(i, _)| *i == u.focus);
             let name = focused.and_then(|(_, n)| n.label().or(n.value()));
             name.unwrap_or_default().clone_into(&mut own.focus);
@@ -3290,6 +3300,28 @@ mod tests {
             press_in(t, own, egui::Key::Tab);
         }
         panic!("Tab never reaches {name}");
+    }
+
+    /// A screen reader's focus on what says `name`, passed on or not as the
+    /// web page decides.
+    #[track_caller]
+    fn reader_focuses(t: &mut Threaded, own: &Own, name: &str) {
+        let action = egui::accesskit::Action::Focus;
+        let found = own.borrow().words.iter().find(|(w, _)| w == name).cloned();
+        let id = found.expect(name).1;
+        if own.borrow().mirror.asks(id.0, action) {
+            own.borrow_mut()
+                .keys
+                .push(egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: id,
+                        data: None,
+                    },
+                ));
+        }
+        t.frames(1);
     }
 
     /// An open Export window still preparing, and what lets it finish.
@@ -3486,6 +3518,24 @@ mod tests {
         assert_eq!(own.borrow().focus, "Export…");
     }
 
+    /// #843: the line the keyboard waits on has a role, so that a screen
+    /// reader has something to read where the focus is. Not a button's.
+    #[test]
+    fn the_waiting_line_has_a_role() {
+        let mut t = Threaded::rectangle();
+        let go = Threaded::hold();
+        t.open();
+        t.frames(8);
+        let line = egui::Id::unique("locus.export.wait").accesskit_id();
+        let found = t.nodes.iter().find(|(id, _)| *id == line);
+        assert_eq!(
+            found.map(|(_, n)| (n.role(), n.label())),
+            Some((egui::accesskit::Role::Note, Some("Preparing…")))
+        );
+        drop(go);
+        t.finish();
+    }
+
     /// #847: however the keyboard got lost, while the person has done
     /// nothing it comes back: on the line while preparing, then on Export….
     #[test]
@@ -3608,6 +3658,27 @@ mod tests {
         t.frames(1);
         ready(&mut t, go);
         assert_ne!(own.borrow().focus, "Export…", "a click stops the hand-over");
+    }
+
+    /// #843: a reader on plain words, or on a button not yet enabled, has
+    /// moved nothing. On a control that takes the keyboard it has.
+    #[test]
+    fn only_a_readers_focus_on_a_control_stops_the_hand_over() {
+        for name in ["Machine", "Export…"] {
+            let (mut t, own, go) = preparing();
+            reader_focuses(&mut t, &own, name);
+            ready(&mut t, go);
+            assert_eq!(own.borrow().focus, "Export…", "after {name}");
+        }
+        for name in ["Cancel", "Export each layer as a separate file"] {
+            let (mut t, own, go) = preparing();
+            reader_focuses(&mut t, &own, name);
+            assert_eq!(own.borrow().focus, name);
+            ready(&mut t, go);
+            // Not where it ends: the checkbox loses the keyboard when the
+            // findings appear above it, after Tab too.
+            assert_ne!(own.borrow().focus, "Export…", "after {name}");
+        }
     }
 
     #[test]
