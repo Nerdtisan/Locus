@@ -62,6 +62,7 @@ fn subtract(
                     keep_sources,
                 }),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -374,6 +375,7 @@ fn what_cant_be_converted_says_why() {
                 tools: vec![lens.clone()],
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -394,6 +396,7 @@ fn what_cant_be_converted_says_why() {
             tools: vec![b],
             result: None,
             follow: None,
+            picked: None,
         },
     })
     .unwrap();

@@ -96,6 +96,7 @@ fn drawing(op: BoolOp, frame: &[Boxed], before: bool) -> (Sketcher, BooleanId) {
             keep_sources: false,
         }),
         follow: None,
+        picked: None,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: true })
@@ -481,6 +482,7 @@ fn a_shape_from_before_that_was_not_picked_is_cut() {
                         keep_sources: false,
                     }),
                     follow: None,
+                    picked: None,
                 };
                 let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
                 // Refused where the areas make no whole shape.
@@ -528,6 +530,7 @@ fn a_hole_from_before_is_cut_once() {
                 keep_sources: false,
             }),
             follow: None,
+            picked: None,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -636,6 +639,7 @@ fn a_neighbour_on_another_layer_than_the_result_keeps_its_side() {
                 keep_sources: false,
             }),
             follow: None,
+            picked: None,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: true })
@@ -733,6 +737,7 @@ fn single_areas(arched: bool) -> (Sketcher, BooleanId) {
             keep_sources: false,
         }),
         follow: None,
+        picked: None,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     (s, id)
@@ -790,6 +795,7 @@ fn convert_to_shapes_refuses_to_split_what_another_boolean_uses() {
         tools: vec![key(120.0, 10.0)],
         result: None,
         follow: None,
+        picked: None,
     };
     s.apply(&Command::AddBoolean { boolean }).unwrap();
     let said = convert_to_shapes(s.document(), id).unwrap_err();
@@ -848,6 +854,7 @@ proptest::proptest! {
                 keep_sources: false,
             }),
             follow: None,
+            picked: None,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
@@ -985,6 +992,21 @@ fn cut_points(s: &Sketcher, model: &ExportModel, id: EntityId) -> (usize, usize)
     (once, twice)
 }
 
+/// Move the points curve `id` hangs on.
+fn shift(s: &mut Sketcher, id: EntityId, to: impl Fn(Vec2) -> Vec2) {
+    let points = match s.document().entity(id).map(|e| e.geom.clone()) {
+        Some(Geom::Line { start, end }) => vec![start, end],
+        Some(Geom::Circle { center, .. }) => vec![center],
+        _ => Vec::new(),
+    };
+    for id in points {
+        if let Some(Geom::Point { pos }) = s.document().entity(id).map(|e| e.geom.clone()) {
+            let geom = Geom::Point { pos: to(pos) };
+            let _ = s.apply(&Command::ModifyEntity { id, geom });
+        }
+    }
+}
+
 /// Whether straight line `id` runs along another line for part of its length.
 fn lies_along(s: &Sketcher, id: EntityId) -> bool {
     let doc = s.document();
@@ -1014,9 +1036,8 @@ proptest::proptest! {
     })]
 
     /// Whatever isn't one of the picked shapes is cut once, over its whole
-    /// length, in every mode. Nothing is moved after Apply: with Follow
-    /// shapes off a shape dragged onto the others can't be told from a
-    /// picked one (#866).
+    /// length, in every mode, whatever is drawn, moved, turned or deleted
+    /// afterwards.
     #[test]
     fn every_other_curve_is_cut_once_in_full(
         op in 0usize..3,
@@ -1027,6 +1048,7 @@ proptest::proptest! {
         later in proptest::collection::vec(extras(3.0), 0..2),
         later_two in proptest::collection::vec(extras(4.0), 0..2),
         mask in proptest::collection::vec(proptest::bool::weighted(0.7), 64),
+        then in proptest::option::of((0usize..10, 0usize..3, -6i32..7, -6i32..7)),
     ) {
         let op = OPS[op];
         let b = [f64::from(bx) * 5.0, f64::from(by) * 5.0];
@@ -1037,8 +1059,17 @@ proptest::proptest! {
         for e in before.iter().chain(&before_two) {
             other.extend(draw(&mut s, e));
         }
+        let had: std::collections::BTreeSet<EntityId> =
+            s.document().entities().iter().map(|(id, _)| id).collect();
         rect(&mut s, A);
         rect(&mut s, b);
+        let squares: Vec<EntityId> = s
+            .document()
+            .entities()
+            .iter()
+            .filter(|(id, e)| !had.contains(id) && !matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .collect();
         // Picking a whole square leaves a shape nested in it as a hole.
         let picked = |of: Boxed| {
             let mut keys = areas_in(&s, of);
@@ -1075,6 +1106,7 @@ proptest::proptest! {
             tools,
             result: Some(BooleanResult { style: Default::default(), keep_sources: false }),
             follow: None,
+            picked: None,
         };
         let added = s.apply(&Command::AddBoolean { boolean });
         proptest::prop_assume!(added.is_ok());
@@ -1088,8 +1120,36 @@ proptest::proptest! {
         for e in later.iter().chain(&later_two) {
             other.extend(draw(&mut s, e));
         }
+        // Afterwards something is moved, turned or deleted: a shape that was
+        // not picked, or a side of a square.
+        if let Some((which, how, dx, dy)) = then {
+            let target = other
+                .get(which)
+                .copied()
+                .unwrap_or_else(|| squares[which % squares.len()]);
+            let by = Vec2::new(f64::from(dx) * 5.0, f64::from(dy) * 5.0);
+            match how {
+                0 => shift(&mut s, target, |p| p + by),
+                1 => {
+                    let turn = f64::from(dx) * 0.3;
+                    let about = Vec2::new(30.0, 30.0) + by;
+                    shift(&mut s, target, |p| {
+                        let d = p - about;
+                        about + Vec2::from_angle(d.y.atan2(d.x) + turn) * d.distance(Vec2::new(0.0, 0.0))
+                    });
+                }
+                _ => {
+                    if s.apply(&Command::DeleteEntity { id: target }).is_ok() {
+                        other.retain(|&c| c != target);
+                    }
+                }
+            }
+        }
         let model = model(&s);
         for c in other {
+            if s.document().line(c).is_some_and(|l| l.a.distance(l.b) < 1e-6) {
+                continue;
+            }
             let (once, twice) = cut_points(&s, &model, c);
             proptest::prop_assert_eq!(once, 97, "curve {} is not cut in full", c.get());
             // A point where curves cross may be met twice. Two lines drawn
@@ -1150,6 +1210,7 @@ fn a_shape_nobody_picked_survives_holes_and_later_edits() {
                 keep_sources: false,
             }),
             follow: None,
+            picked: None,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         if follow {
@@ -1189,6 +1250,7 @@ fn a_line_between_two_single_areas_joined_goes() {
             keep_sources: false,
         }),
         follow: None,
+        picked: None,
     };
     s.apply(&Command::AddBoolean { boolean }).unwrap();
     // Half the circle was between the two areas; the other half bounds
@@ -1198,4 +1260,250 @@ fn a_line_between_two_single_areas_joined_goes() {
         (curves - std::f64::consts::TAU * 6.0).abs() < 1e-6,
         "{curves}"
     );
+}
+
+/// A union of `A` and `B`, Follow shapes off, with its sides' line ids in the
+/// order drawn: `A`'s four, then `B`'s.
+fn joined() -> (Sketcher, BooleanId, Vec<EntityId>) {
+    let mut s = Sketcher::new(Document::new());
+    cut_layer(&mut s);
+    rect(&mut s, A);
+    rect(&mut s, B);
+    let lines = curves(&s);
+    let boolean = Boolean {
+        op: BoolOp::Union,
+        targets: areas_in(&s, A),
+        tools: areas_in(&s, B),
+        result: Some(BooleanResult {
+            style: Default::default(),
+            keep_sources: false,
+        }),
+        follow: None,
+        picked: None,
+    };
+    let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+    (s, id, lines)
+}
+
+fn curves(s: &Sketcher) -> Vec<EntityId> {
+    s.document()
+        .entities()
+        .iter()
+        .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn cut_length(s: &Sketcher) -> f64 {
+    lengths(&model(s)).0
+}
+
+fn picked(s: &Sketcher, id: BooleanId) -> locus_doc::Picked {
+    s.document().boolean(id).unwrap().picked.clone().unwrap()
+}
+
+/// Both squares whole: all eight sides may lose stretches, and each square is
+/// one face of the sides alone, however the whole drawing cuts it up.
+#[test]
+fn the_picks_are_stored_apart_from_what_is_drawn_later() {
+    let (mut s, id, lines) = joined();
+    let stored = picked(&s, id);
+    assert_eq!(
+        stored.removes,
+        lines.iter().map(|l| l.get()).collect::<Vec<_>>()
+    );
+    assert_eq!((stored.targets.len(), stored.tools.len()), (2, 2));
+    for a in stored.targets.iter().chain(&stored.tools) {
+        assert_eq!(a.left.len(), a.key.bounds.len());
+    }
+    circle(&mut s, 60.0, 15.0, 8.0);
+    assert_eq!(picked(&s, id), stored);
+    // Moving the second square keeps which side of each curve a face is on.
+    let sides = |p: &locus_doc::Picked| -> Vec<(Vec<u64>, Vec<bool>)> {
+        p.targets
+            .iter()
+            .chain(&p.tools)
+            .map(|a| (a.key.bounds.clone(), a.left.clone()))
+            .collect()
+    };
+    for line in &lines[4..] {
+        shift(&mut s, *line, |p| p + Vec2::new(1.0, 0.0));
+    }
+    assert_eq!(sides(&picked(&s, id)), sides(&stored));
+}
+
+/// A picked side split in pieces stays picked: the drawing cuts the same, and
+/// undo, redo and reopening keep it so.
+#[test]
+fn a_picked_side_split_or_trimmed_stays_picked() {
+    let (mut s, id, lines) = joined();
+    let was = cut_length(&s);
+    let before = picked(&s, id);
+    // A's top side, inside B from x = 30.
+    let side = lines[2];
+    let split = locus_doc::modify::split(s.document(), side, Vec2::new(10.0, 60.0));
+    let split =
+        split.or_else(|_| locus_doc::modify::split(s.document(), side, Vec2::new(45.0, 60.0)));
+    s.apply(&split.unwrap().command).unwrap();
+    let after = picked(&s, id);
+    assert!(after.removes.len() > before.removes.len(), "{after:?}");
+    assert!((cut_length(&s) - was).abs() < 1e-6, "{}", cut_length(&s));
+    s.undo().unwrap();
+    assert_eq!(picked(&s, id), before);
+    s.redo().unwrap();
+    assert_eq!(picked(&s, id), after);
+    let text = locus_doc::file::save(s.document()).unwrap();
+    let again = Sketcher::new(locus_doc::file::load(&text).unwrap());
+    assert_eq!(picked(&again, id), after);
+    assert!((cut_length(&again) - was).abs() < 1e-6);
+    // Trim the part inside the other square away: what is left is still picked.
+    let (mut s, _, lines) = joined();
+    let trim = locus_doc::modify::trim(s.document(), lines[2], Vec2::new(45.0, 60.0));
+    s.apply(&trim.unwrap().command).unwrap();
+    // That opens A, so the union has no result and every line left is cut.
+    assert!((cut_length(&s) - 450.0).abs() < 1e-6, "{}", cut_length(&s));
+}
+
+/// A copy of a picked side, a line drawn over one, a mirrored and a repeated
+/// circle are not picked: each is cut in full.
+#[test]
+fn copies_of_picked_curves_are_cut_in_full() {
+    let (mut s, id, lines) = joined();
+    let stored = picked(&s, id);
+    // Over A's top side, inside B.
+    let over = draw(&mut s, &Extra::Line(30.0, 60.0, 60.0, 60.0))[0];
+    let copy = draw(&mut s, &Extra::Line(0.0, 100.0, 60.0, 100.0))[0];
+    let disc = draw(&mut s, &Extra::Disc(60.0, 60.0, 8.0))[0];
+    let axis = lines[0];
+    let mirrored = s
+        .apply(&Command::AddRecipe {
+            kind: locus_doc::RecipeKind::Mirror { axis },
+            sources: vec![disc],
+        })
+        .unwrap();
+    assert_eq!(picked(&s, id), stored);
+    let m = model(&s);
+    let mut all = vec![over, copy, disc];
+    all.extend(
+        mirrored
+            .entities
+            .iter()
+            .copied()
+            .filter(|e| s.document().circle(*e).is_some()),
+    );
+    for c in all {
+        assert_eq!(cut_points(&s, &m, c).0, 97, "{}", c.get());
+    }
+}
+
+#[test]
+fn a_filleted_or_deleted_picked_side_cuts_everything_left() {
+    let (mut s, _, lines) = joined();
+    let plan = locus_doc::corner::fillet(s.document(), lines[0], lines[1], 5.0).unwrap();
+    s.apply(&plan.command).unwrap();
+    let m = model(&s);
+    let arc = curves(&s)
+        .into_iter()
+        .find(|c| s.document().arc(*c).is_some())
+        .unwrap();
+    assert!(!m.layers.is_empty() && s.document().arc(arc).is_some());
+    let (mut s, _, lines) = joined();
+    s.apply(&Command::DeleteEntity { id: lines[0] }).unwrap();
+    let m = model(&s);
+    for c in curves(&s) {
+        assert_eq!(cut_points(&s, &m, c).0, 97, "{}", c.get());
+    }
+}
+
+/// `text` without its `picked` entries, as an older build wrote it.
+fn without_picks(text: &str) -> String {
+    let mut out = text.to_owned();
+    while let Some(start) = out.find("picked: Some((") {
+        let mut depth = 0;
+        let end = out[start..]
+            .char_indices()
+            .find(|(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => return false,
+                }
+                depth == 0
+            })
+            .map(|(i, _)| start + i + 1)
+            .unwrap();
+        let comma = usize::from(out[end..].starts_with(','));
+        out.replace_range(start..end + comma, "");
+    }
+    out.replace("format_version: 54", "format_version: 53")
+}
+
+fn old_findings(s: &Sketcher) -> usize {
+    locus_export::validate(&model(s))
+        .of_kind(IssueKind::OldBoolean)
+        .count()
+}
+
+/// A file from before v54 removes no line, says so, and Edit then Apply, with
+/// the same picks, fixes it.
+#[test]
+fn an_older_file_cuts_every_line_until_edit_and_apply() {
+    let (s, id, _) = joined();
+    let fixed = cut_length(&s);
+    let text = without_picks(&locus_doc::file::save(s.document()).unwrap());
+    assert!(!text.contains("picked"), "{text}");
+    let mut old = Sketcher::new(locus_doc::file::load(&text).unwrap());
+    assert!(old.document().boolean(id).unwrap().picked.is_none());
+    assert!(
+        (cut_length(&old) - 480.0).abs() < 1e-6,
+        "{}",
+        cut_length(&old)
+    );
+    assert_eq!(old_findings(&old), 1);
+    let boolean = old.document().boolean(id).unwrap().clone();
+    old.apply(&Command::EditBoolean { id, boolean }).unwrap();
+    assert!((cut_length(&old) - fixed).abs() < 1e-6);
+    assert_eq!(old_findings(&old), 0);
+    old.undo().unwrap();
+    assert_eq!(old_findings(&old), 1);
+}
+
+/// Picks naming curves that don't exist, points, or nothing that closes load,
+/// and remove no line.
+#[test]
+fn nonsense_picks_load_and_keep_every_line() {
+    let (s, id, lines) = joined();
+    let text = locus_doc::file::save(s.document()).unwrap();
+    let start = text.find("removes: [").unwrap();
+    let end = start + text[start..].find(']').unwrap() + 1;
+    for nonsense in [
+        "removes: [999999, 1, 2, 18446744073709551615]",
+        "removes: []",
+    ] {
+        let mut bad = text.clone();
+        bad.replace_range(start..end, nonsense);
+        let bad = Sketcher::new(locus_doc::file::load(&bad).unwrap());
+        let m = model(&bad);
+        for &c in &lines {
+            assert_eq!(cut_points(&bad, &m, c).0, 97, "{nonsense}");
+        }
+        assert!(bad.document().boolean(id).is_some());
+    }
+}
+
+/// Turning Follow shapes off stores the shapes followed until then, not what
+/// was drawn inside them since.
+#[test]
+fn follow_shapes_off_keeps_the_followed_outlines_as_the_picks() {
+    let (mut s, id, lines) = joined();
+    s.apply(&Command::SetBooleanFollow { id, on: true })
+        .unwrap();
+    let hole = draw(&mut s, &Extra::Disc(15.0, 15.0, 5.0))[0];
+    s.apply(&Command::SetBooleanFollow { id, on: false })
+        .unwrap();
+    assert_eq!(
+        picked(&s, id).removes,
+        lines.iter().map(|l| l.get()).collect::<Vec<_>>()
+    );
+    assert_eq!(cut_points(&s, &model(&s), hole).0, 97);
 }

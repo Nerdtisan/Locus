@@ -40,6 +40,54 @@ pub struct Boolean {
     /// areas it was made from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<crate::follow::Follow>,
+    /// What was picked, as it stood at Apply or Edit (#866, v54). The
+    /// command layer writes it: a caller's value is ignored. `None` (every
+    /// file before v54) removes no source line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<Picked>,
+}
+
+/// The picks of a boolean, kept so that later drawing can't change what they
+/// mean (#866).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Picked {
+    /// The curves that may lose stretches: the outlines of shapes a side held
+    /// whole, and curves between two areas picked one by one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removes: Vec<u64>,
+    /// The picked areas as faces of the arrangement of only the curves that
+    /// bounded them, so they can be found again whatever is drawn later
+    /// (#868).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<PickedArea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<PickedArea>,
+}
+
+/// One picked face among the curves that bounded the picks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PickedArea {
+    pub key: RegionKey,
+    /// For each of `key.bounds`, whether the face lies left of the curve as
+    /// it runs (inside, for a circle). Moving, turning or scaling the drawing
+    /// keeps this, where `key.index` can change between faces of the same
+    /// curves (#868).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<bool>,
+}
+
+impl Picked {
+    /// Whether the size is within bounds, for loading.
+    fn within_bounds(&self) -> bool {
+        const MAX_CURVES: usize = 200_000;
+        let areas = || self.targets.iter().chain(&self.tools);
+        self.removes.len() <= MAX_CURVES
+            && self.targets.len() + self.tools.len() <= MAX_SOURCES
+            && areas()
+                .map(|a| a.key.bounds.len().max(a.left.len()))
+                .sum::<usize>()
+                <= MAX_CURVES
+    }
 }
 
 /// How a boolean's result is drawn and exported (#602). Its fill is an
@@ -134,6 +182,7 @@ impl Boolean {
             tools: Vec::new(),
             result: None,
             follow: None,
+            picked: None,
         };
         kept.evaluate(regions, cut).is_ok_and(|kept| {
             // Thinner than points can be told apart, all the way round.
@@ -232,6 +281,11 @@ pub(crate) fn check_all(doc: &Document) -> Result<(), DocError> {
         if b.follow.as_ref().is_some_and(|f| !f.within_bounds()) {
             return Err(DocError::Invalid(
                 "a boolean follows too many shapes".to_owned(),
+            ));
+        }
+        if b.picked.as_ref().is_some_and(|p| !p.within_bounds()) {
+            return Err(DocError::Invalid(
+                "a boolean's picks name too many curves".to_owned(),
             ));
         }
         check_chain(doc, *id, b)?;
@@ -610,6 +664,7 @@ mod tests {
             tools: vec![],
             result: None,
             follow: None,
+            picked: None,
         };
         b.validate().unwrap();
         let out = b.evaluate(&rs, &[]).unwrap();
@@ -631,6 +686,7 @@ mod tests {
             tools: vec![gone.clone()],
             result: None,
             follow: None,
+            picked: None,
         };
         assert_eq!(
             b.evaluate(&rs, &[]),
@@ -650,6 +706,7 @@ mod tests {
             tools,
             result: None,
             follow: None,
+            picked: None,
         };
         assert!(b(BoolOp::Union, vec![], vec![]).validate().is_err());
         assert!(

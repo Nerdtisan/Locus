@@ -1041,6 +1041,7 @@ impl AppState {
                     tools: Vec::new(),
                     result: None,
                     follow: None,
+                    picked: None,
                 },
             );
             return;
@@ -1094,6 +1095,7 @@ impl AppState {
                     .and_then(|id| self.doc.sketcher.document().boolean(id))
                     .and_then(|b| b.result.clone()),
                 follow: None,
+                picked: None,
             },
         ))
     }
@@ -1118,6 +1120,7 @@ impl AppState {
                 tools: b.targets,
                 result: b.result,
                 follow: b.follow.as_ref().map(locus_doc::follow::Follow::swapped),
+                picked: None,
             };
             let cmd = Command::EditBoolean { id, boolean };
             self.apply_boolean_command(Some(id), &cmd);
@@ -2948,6 +2951,7 @@ mod tests {
                 tools: vec![inner.clone(), by_area(false, &c)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         );
         let id = *c.document().booleans().keys().next().unwrap();
@@ -2973,6 +2977,7 @@ mod tests {
                 tools: vec![by_area(false, &c)],
                 result: None,
                 follow: None,
+                picked: None,
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
@@ -3478,12 +3483,18 @@ mod tests {
                 tools: vec![at(&c, 50.0, 40.0)],
                 result: None,
                 follow: None,
+                picked: None,
             };
             c.apply_reporting(&Command::AddBoolean {
                 boolean: boolean.clone(),
             });
             let id = *c.document().booleans().keys().next().unwrap();
-            assert_eq!(c.document().boolean(id), Some(&boolean));
+            // The command layer adds the picks (#866).
+            let stored = c.document().boolean(id).map(|b| Boolean {
+                picked: None,
+                ..b.clone()
+            });
+            assert_eq!(stored, Some(boolean.clone()));
             let file = locus_doc::file::save(c.document()).unwrap();
             c.load(locus_doc::file::load(&file).unwrap());
             c.selection.regions.focus = None;

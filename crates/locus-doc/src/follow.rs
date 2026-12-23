@@ -300,7 +300,13 @@ pub(crate) fn places(outlines: &Outlines) -> Places {
 /// The outlines that now stand where `old` was: shapes on its layer, each
 /// more than half inside it and together covering more than half of it (the
 /// rule of #645). Empty when nothing does.
-fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area) -> Vec<Source> {
+fn replacements(
+    shapes: &Shapes,
+    doc: &Document,
+    regions: &[Region],
+    old: &Area,
+    of: &[u64],
+) -> Vec<Source> {
     let layer_of =
         |ids: &[u64]| -> Option<LayerId> { Some(doc.entity(EntityId::new(*ids.first()?))?.layer) };
     let was = old
@@ -314,6 +320,14 @@ fn replacements(shapes: &Shapes, doc: &Document, regions: &[Region], old: &Area)
     for i in 0..namer.outlines.len() {
         let outline = namer.outlines[i].0;
         if was.is_some() && layer_of(outline) != was {
+            continue;
+        }
+        // While some of the old outline is still drawn, what stands in its
+        // place shares a curve with it: a shape that merely lay inside is
+        // not adopted, and so is not left out of the cut (#866).
+        let shares = outline.iter().any(|c| of.contains(c));
+        let gone = of.iter().all(|c| doc.entity(EntityId::new(*c)).is_none());
+        if !shares && !gone {
             continue;
         }
         let Some(f) = faces(namer.curves, outline) else {
@@ -355,10 +369,10 @@ pub(crate) fn update(
     }
     let curves = &outlines.curves;
     let mut shapes: Option<Shapes> = None;
-    let mut find = |old: &Area| {
+    let mut find = |old: &Area, of: &[u64]| {
         let shapes = shapes
             .get_or_insert_with(|| Shapes::find(doc, regions, crate::regions::region_curves(doc)));
-        replacements(shapes, doc, regions, old)
+        replacements(shapes, doc, regions, old, of)
     };
     let inside: Vec<(&Region, Option<LayerId>, locus_geom::Vec2)> = regions
         .iter()
@@ -371,9 +385,10 @@ pub(crate) fn update(
             let mut to: Vec<Source> = Vec::new();
             for s in side {
                 let found = match s {
-                    Source::Shape { outline, .. } if faces(curves, outline).is_none() => {
-                        was.get(outline).map(&mut find).unwrap_or_default()
-                    }
+                    Source::Shape { outline, .. } if faces(curves, outline).is_none() => was
+                        .get(outline)
+                        .map(|old| find(old, outline))
+                        .unwrap_or_default(),
                     Source::Shape { outline, holes } => {
                         let holes: Vec<Vec<u64>> = holes
                             .iter()
@@ -381,7 +396,7 @@ pub(crate) fn update(
                                 if faces(curves, h).is_some() {
                                     return vec![h.clone()];
                                 }
-                                let new = was.get(h).map(&mut find).unwrap_or_default();
+                                let new = was.get(h).map(|old| find(old, h)).unwrap_or_default();
                                 if new.is_empty() {
                                     // Kept: closing it again brings the hole back.
                                     return vec![h.clone()];
@@ -484,6 +499,7 @@ pub(crate) fn update(
                 targets,
                 tools,
                 follow: Some(follow),
+                picked: None,
                 ..b.clone()
             },
         ));
@@ -563,6 +579,7 @@ mod naming_tests {
             tools: vec![at(&sk, 45.0, 5.0)],
             result: None,
             follow: None,
+            picked: None,
         };
         let shapes = sk.shapes();
         // What it names from is what it would have built.

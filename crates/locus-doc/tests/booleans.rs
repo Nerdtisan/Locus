@@ -94,6 +94,7 @@ fn subtract_follows_source_edits_and_keeps_arcs() {
                 tools,
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -150,6 +151,7 @@ fn add_edit_remove_and_undo() {
         tools: vec![],
         result: None,
         follow: None,
+        picked: None,
     };
     let id = s
         .apply(&Command::AddBoolean {
@@ -167,20 +169,34 @@ fn add_edit_remove_and_undo() {
         tools: all.clone(),
         result: None,
         follow: None,
+        picked: None,
     };
     s.apply(&Command::EditBoolean {
         id,
         boolean: inter.clone(),
     })
     .unwrap();
-    assert_eq!(s.document().boolean(id), Some(&inter));
+    // The command layer adds the picks (#866).
+    let stored = s.document().boolean(id).map(|b| Boolean {
+        picked: None,
+        ..b.clone()
+    });
+    assert_eq!(stored, Some(inter.clone()));
     s.undo().unwrap();
-    assert_eq!(s.document().boolean(id), Some(&union));
+    let back = s.document().boolean(id).map(|b| Boolean {
+        picked: None,
+        ..b.clone()
+    });
+    assert_eq!(back, Some(union.clone()));
 
     s.apply(&Command::RemoveBoolean { id }).unwrap();
     assert!(s.document().booleans().is_empty() && s.boolean_results().is_empty());
     s.undo().unwrap();
-    assert_eq!(s.document().boolean(id), Some(&union));
+    let back = s.document().boolean(id).map(|b| Boolean {
+        picked: None,
+        ..b.clone()
+    });
+    assert_eq!(back, Some(union.clone()));
 
     // Bad recipes are refused without a history entry.
     let before = s.editor().can_redo();
@@ -191,6 +207,7 @@ fn add_edit_remove_and_undo() {
             tools: vec![],
             result: None,
             follow: None,
+            picked: None,
         },
     };
     assert!(s.apply(&bad).is_err());
@@ -210,6 +227,7 @@ fn recipes_round_trip_through_the_file() {
             tools: vec![],
             result: None,
             follow: None,
+            picked: None,
         },
     })
     .unwrap();
@@ -242,6 +260,7 @@ fn plate_less_circle(s: &mut Sketcher, tools: &[(f64, f64)]) -> (locus_doc::Bool
                 tools,
                 result: on(false),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -383,6 +402,7 @@ fn chains_evaluate_in_order_and_cycles_are_refused() {
                 tools: vec![],
                 result: on(false),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -485,6 +505,7 @@ fn two_unions(s: &mut Sketcher) -> [locus_doc::BooleanId; 2] {
                 tools: vec![],
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -586,6 +607,7 @@ fn a_file_with_a_lost_source_finds_it_again_on_load() {
                 tools: vec![],
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -609,6 +631,7 @@ fn a_source_that_is_really_gone_still_warns_after_a_reload() {
                 tools,
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -695,6 +718,7 @@ fn a_results_fill_stays_on_its_pieces_when_they_change() {
                 tools: letter,
                 result: on(false),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -773,6 +797,7 @@ fn a_subtract_that_cuts_nothing_says_so() {
             tools: tools.iter().map(|k| (*k).clone()).collect(),
             result: None,
             follow: None,
+            picked: None,
         }
         .cuts_nothing(s.regions(), s.cut_out())
     };

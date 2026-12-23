@@ -62,6 +62,7 @@ fn a_boolean_does_not_change_the_export_today() {
                 tools: regions[1..].to_vec(),
                 result: None,
                 follow: None,
+                picked: None,
             },
         })
         .unwrap();
@@ -125,6 +126,7 @@ fn crescent(keep_sources: bool) -> (Editor, Vec<EntityId>, locus_doc::BooleanId)
                     keep_sources,
                 }),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -316,6 +318,7 @@ fn a_shared_side_is_cut_once() {
                     keep_sources: false,
                 }),
                 follow: None,
+                picked: None,
             },
         })
         .unwrap()
@@ -436,6 +439,7 @@ fn pulled_apart(op: BoolOp) -> (locus_doc::Sketcher, Vec<EntityId>) {
             keep_sources: false,
         }),
         follow: None,
+        picked: None,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: true })

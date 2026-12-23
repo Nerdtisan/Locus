@@ -55,7 +55,7 @@ mod kept_tests;
 #[cfg(test)]
 mod testutil;
 
-pub use boolean::{Boolean, BooleanError};
+pub use boolean::{Boolean, BooleanError, Picked, PickedArea};
 pub use command::{Applied, Command, Editor, History, LayerProps, MAX_HISTORY};
 pub use constraint::{Constraint, Dimension, Edge};
 pub use document::{

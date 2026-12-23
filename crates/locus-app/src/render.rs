@@ -1106,6 +1106,7 @@ mod tests {
                 keep_sources: false,
             }),
             follow: None,
+            picked: None,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         let pal = Palette::with(true, false);

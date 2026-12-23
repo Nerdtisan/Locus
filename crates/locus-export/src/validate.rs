@@ -45,6 +45,9 @@ pub enum IssueKind {
     /// An Intersect has no area because its shapes don't overlap (#708):
     /// the shapes go out as they are.
     EmptyIntersect,
+    /// A joined shape from a file that stored no picks (#866): every one of
+    /// its original lines goes out as well as its outline.
+    OldBoolean,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +124,18 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
     for layer in &model.layers {
         degenerate(layer, &mut issues);
         hidden_strokes(layer, &mut issues);
+        for entities in &layer.old_booleans {
+            issues.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::OldBoolean,
+                layer: layer.id,
+                entities: entities.clone(),
+                message: format!(
+                    "layer \"{}\": this joined shape was made in an older version, so its original lines will be cut too; Edit it and press Apply to fix that",
+                    layer.name
+                ),
+            });
+        }
         for entities in &layer.empty_intersects {
             issues.push(Issue {
                 severity: Severity::Warning,

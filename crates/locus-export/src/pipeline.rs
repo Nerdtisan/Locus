@@ -267,6 +267,8 @@ pub struct ExportLayer {
     /// The source curves of each Intersect whose result has no area (#708):
     /// nothing is replaced, so they go out as they are.
     pub empty_intersects: Vec<Vec<EntityId>>,
+    /// The curves of each joined shape on this layer that stored no picks.
+    pub old_booleans: Vec<Vec<EntityId>>,
     /// Sides shared with a boolean's shapes that its outline draws (#866):
     /// they close a shape that ends on them.
     pub closing: Vec<Shape>,
@@ -345,6 +347,7 @@ impl ExportLayer {
             hidden_loops: Vec::new(),
             merged: BTreeMap::new(),
             empty_intersects: Vec::new(),
+            old_booleans: Vec::new(),
             closing: Vec::new(),
         }
     }
@@ -1245,6 +1248,33 @@ fn collect_by(
                 .flat_map(|k| k.bounds.iter().copied())
                 .collect();
             l.empty_intersects.push(
+                curves
+                    .into_iter()
+                    .map(EntityId::new)
+                    .filter(|e| doc.entity(*e).is_some())
+                    .collect(),
+            );
+        }
+    }
+    // Files before v54 stored no picks, so nothing of theirs is removed.
+    for b in doc.booleans().values() {
+        let unknown = b.picked.is_none()
+            && b.result.as_ref().is_some_and(|r| !r.keep_sources)
+            && b.follow.as_ref().is_none_or(|f| {
+                let mut all = f.targets.iter().chain(&f.tools);
+                all.any(|s| matches!(s, locus_doc::follow::Source::Region(_)))
+            });
+        let keys = || b.targets.iter().chain(&b.tools);
+        if !unknown || !keys().any(|k| replaced.regions.contains(k)) {
+            continue;
+        }
+        let layer = b
+            .targets
+            .first()
+            .and_then(|k| locus_doc::regions::key_layer(doc, k));
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| Some(l.id) == layer) {
+            let curves: BTreeSet<u64> = keys().flat_map(|k| k.bounds.iter().copied()).collect();
+            l.old_booleans.push(
                 curves
                     .into_iter()
                     .map(EntityId::new)
