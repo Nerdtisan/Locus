@@ -234,13 +234,16 @@ pub fn param_widget(
         }
         (ParamKind::Choice(c), ParamValue::Choice(i)) => {
             let current = c.options.get(*i as usize).cloned().unwrap_or_default();
-            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
-                .selected_text(current)
-                .show_ui(ui, |ui| {
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
+                    .selected_text(current),
+                ui,
+                |ui| {
                     for (k, o) in c.options.iter().enumerate() {
                         ui.selectable_value(i, k as u32, o);
                     }
-                });
+                },
+            );
         }
         (ParamKind::Text(t), ParamValue::Text(s)) => {
             ui.add(egui::TextEdit::singleline(s).char_limit(t.max_length as usize));
@@ -251,15 +254,18 @@ pub fn param_widget(
                 .iter()
                 .find(|(_, x)| x.to_bits() == v.to_bits())
                 .map_or_else(|| "pick a parameter".to_owned(), |(n, _)| n.clone());
-            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(&spec.key), ui)
+                    .selected_text(shown),
+                ui,
+                |ui| {
                     for (name, x) in doc_params {
                         if ui.selectable_label(false, name).clicked() {
                             *v = *x;
                         }
                     }
-                });
+                },
+            );
         }
         _ => {
             ui.weak("(unsupported)");

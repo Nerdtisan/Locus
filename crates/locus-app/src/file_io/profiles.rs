@@ -611,26 +611,34 @@ fn fields(ui: &mut egui::Ui, p: &mut MachineProfile, exporters: &locus_export::R
             ui.end_row();
             ui.label("Format");
             let installed = exporters.get(&p.format).map(|e| e.name().to_owned());
-            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-format"), ui)
-                .selected_text(installed.unwrap_or_else(|| format!("{} (not installed)", p.format)))
-                .show_ui(ui, |ui| {
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-format"), ui)
+                    .selected_text(
+                        installed.unwrap_or_else(|| format!("{} (not installed)", p.format)),
+                    ),
+                ui,
+                |ui| {
                     for e in exporters.iter() {
                         ui.selectable_value(&mut p.format, e.id().to_owned(), e.name());
                     }
-                });
+                },
+            );
             ui.end_row();
             ui.label("Machine");
-            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-machine"), ui)
-                .selected_text(p.machine.name())
-                .show_ui(ui, |ui| {
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("profile-machine"), ui)
+                    .selected_text(p.machine.name()),
+                ui,
+                |ui| {
                     for m in MachineKind::ALL {
                         ui.selectable_value(&mut p.machine, m, m.name());
                     }
-                })
-                .response
-                .on_hover_text(
-                    "Sets the operation new layers get and the operations layers can use (SPEC §7)",
-                );
+                },
+            )
+            .response
+            .on_hover_text(
+                "Sets the operation new layers get and the operations layers can use (SPEC §7)",
+            );
             ui.end_row();
             ui.label("Units");
             let units = [(ProfileUnits::Mm, "mm"), (ProfileUnits::Inch, "in")];

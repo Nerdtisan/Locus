@@ -1111,6 +1111,77 @@ impl FitsWindow for egui::ComboBox<'_> {
     }
 }
 
+/// A list one thing is picked from. egui shuts it on a pointer click only:
+/// a pick with a key or a screen reader shuts it too, and the keyboard goes
+/// back to the list's button (#854). A list for several picks uses
+/// `show_ui` itself.
+pub fn pick_one<R>(
+    combo: egui::ComboBox,
+    ui: &mut Ui,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let mut picked = false;
+    #[allow(clippy::disallowed_methods)] // wrapped here, once
+    let shown = combo.show_ui(ui, |ui| {
+        let r = content(ui);
+        let asked = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::AccessKitActionRequest(a)
+                        if a.action == egui::accesskit::Action::Click =>
+                    {
+                        Some(a.target_node)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let focused = ui.memory(|m| m.focused());
+        let layer = ui.layer_id();
+        picked = !ui.input(|i| i.pointer.any_click())
+            && ui
+                .ctx()
+                .viewport(|v| {
+                    v.this_pass
+                        .widgets
+                        .get_layer(layer)
+                        .map(|w| w.id)
+                        .collect::<Vec<_>>()
+                })
+                .into_iter()
+                .filter(|id| focused == Some(*id) || asked.iter().any(|t| *t == id.accesskit_id()))
+                .any(|id| ui.ctx().read_response(id).is_some_and(|r| r.clicked()));
+        if picked {
+            ui.close();
+        }
+        r
+    });
+    if picked {
+        shown.response.request_focus();
+    }
+    shown
+}
+
+/// One Esc does one thing (#854): with a list, menu or colour pop-up open,
+/// Esc shuts it and goes no further, and the keyboard goes back to what
+/// opened it. Called before anything in a viewport reads the keys: egui's
+/// own pop-ups leave the key for the window behind them.
+pub fn esc_shuts_popups(ctx: &egui::Context) {
+    let key = egui::Id::unique(("locus.popup.opener", ctx.viewport_id()));
+    if !egui::Popup::is_any_open(ctx) {
+        let focused = ctx.memory(|m| m.focused());
+        ctx.data_mut(|d| d.insert_temp(key, focused));
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        egui::Popup::close_all(ctx);
+        if let Some(id) = ctx.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+}
+
 /// The modifier keys held when the pointer was released this frame, else
 /// the ones held now. `i.modifiers` is the state at the END of the frame, so
 /// a quick click (key down, press, release and key up in one frame) reads as
@@ -1442,6 +1513,46 @@ mod tests {
     /// #808: the picker has the hex box every colour picker shares. A code
     /// pasted in, in any of its forms, sets the colour; one that is no colour
     /// changes nothing.
+    /// #854: a screen reader's click on a row shuts a list of one pick.
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn a_readers_pick_shuts_a_list() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut picked = 0;
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut button = egui::Id::NULL;
+            let out = ctx.run_ui(input, |ui| {
+                let combo = egui::ComboBox::from_id_salt("test").selected_text("list");
+                button = super::pick_one(combo, ui, |ui| {
+                    ui.selectable_value(&mut picked, 1, "Other");
+                })
+                .response
+                .id;
+            });
+            let out = out.cleared();
+            (button, out.platform_output.accesskit_update.unwrap().nodes)
+        };
+        let (button, _) = frame(Vec::new());
+        egui::Popup::open_id(&ctx, button.with("popup"));
+        let _ = frame(Vec::new());
+        let (_, nodes) = frame(Vec::new());
+        let row = nodes.iter().find(|(_, n)| n.label() == Some("Other"));
+        let click = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: row.expect("the list is open").0,
+            data: None,
+        };
+        let _ = frame(vec![egui::Event::AccessKitActionRequest(click)]);
+        assert!(!egui::Popup::is_any_open(&ctx), "shut");
+        assert_eq!(picked, 1);
+    }
+
     #[test]
     fn the_picker_takes_a_pasted_hex_code() {
         let tab = || egui::Event::Key {

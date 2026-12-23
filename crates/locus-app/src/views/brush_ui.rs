@@ -1309,9 +1309,11 @@ fn nib_fields(ui: &mut Ui, brush: &Brush, with_size: bool) -> Option<Brush> {
                     Variation::Random { .. } => "Random",
                     Variation::Pressure { .. } => "Pen pressure",
                 };
-                let combo = egui::ComboBox::from_id_salt("nib-variation")
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
+                let combo = crate::theme::pick_one(
+egui::ComboBox::from_id_salt("nib-variation")
+                    .selected_text(shown),
+ui,
+|ui| {
                         for (name, tip, next) in [
                             ("Fixed", "Every line has the nib's size", Variation::Fixed),
                             (
@@ -1401,9 +1403,11 @@ pub(crate) fn row(
     };
     ui.horizontal(|ui| {
         ui.label("Brush");
-        let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("style-brush"), ui)
-            .selected_text(name)
-            .show_ui(ui, |ui| {
+        let combo = crate::theme::pick_one(
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("style-brush"), ui)
+                .selected_text(name),
+            ui,
+            |ui| {
                 let none = shared.brush == Some(None);
                 if ui.selectable_label(none, "None").clicked() && !none {
                     ask = Some(Ask::Use(None));
@@ -1418,7 +1422,8 @@ pub(crate) fn row(
                 if ui.selectable_label(false, "New calligraphic nib").clicked() {
                     ask = Some(Ask::New);
                 }
-            });
+            },
+        );
         crate::theme::named(combo.response, "Brush");
     });
     let Some(u) = current else {

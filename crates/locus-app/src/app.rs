@@ -1341,6 +1341,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::owner::remember(frame);
+        // Before anything reads the keys: an open list takes Esc (#854).
+        crate::theme::esc_shuts_popups(ui.ctx());
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
         crate::theme::set_units(ui.ctx(), self.settings.units);
@@ -6462,10 +6464,40 @@ mod clicks {
                 for _ in 0..4 {
                     rig.frame(Vec::new());
                 }
-                egui::Popup::close_all(&rig.ctx);
-                rig.frame(Vec::new());
+                assert!(!egui::Popup::is_any_open(&rig.ctx), "Esc shuts it");
+                // One Esc does one thing (#854).
+                assert_eq!(
+                    rig.app.state.selection.items.iter().next().is_some(),
+                    selected,
+                    "Esc went on past the pop-up"
+                );
             }
         }
+    }
+
+    /// #854: Esc with a menu open shuts the menu and goes no further: the
+    /// drawing keeps its selection and the keyboard is back on the menu.
+    #[test]
+    fn esc_with_a_menu_open_shuts_only_the_menu() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        for _ in 0..40 {
+            if rig.focused() == "View" {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(rig.focused(), "View");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(egui::Popup::is_any_open(&rig.ctx), "Enter opens the menu");
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        rig.frame(Vec::new());
+        assert!(!egui::Popup::is_any_open(&rig.ctx), "the menu is shut");
+        assert!(rig.app.state.selection.items.iter().next().is_some());
+        assert_eq!(rig.focused(), "View");
     }
 
     /// Draws one window's frame as eframe's renderer does: take the new

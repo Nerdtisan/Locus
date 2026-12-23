@@ -964,12 +964,12 @@ impl FileIo {
 
     /// Desktop: the files of a per-layer export, into one folder.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) {
+    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) -> bool {
         let Some(dir) = crate::owner::file_dialog()
             .set_title("Export each layer to a folder")
             .pick_folder()
         else {
-            return;
+            return false;
         };
         let existing: Vec<&str> = files
             .iter()
@@ -988,16 +988,17 @@ impl FileIo {
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if answer != rfd::MessageDialogResult::Yes {
-                return;
+                return false;
             }
         }
         for (name, bytes) in files {
             if let Err(msg) = write_atomic(&dir.join(name), bytes) {
                 self.error = Some(msg);
-                return;
+                return false;
             }
         }
         self.done = Some(format!("Exported {} files", files.len()));
+        true
     }
 
     /// The bytes the window's Export… would write now.
@@ -1736,17 +1737,20 @@ fn profile_picker(
     ui.horizontal(|ui| {
         ui.label("Machine");
         let current = panel.profile.as_ref().map_or("None", |p| p.name.as_str());
-        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
-            .selected_text(current.to_owned())
-            .width(320.0)
-            .show_ui(ui, |ui| {
+        crate::theme::pick_one(
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
+                .selected_text(current.to_owned())
+                .width(320.0),
+            ui,
+            |ui| {
                 for p in &all {
                     let on = panel.profile.as_ref().is_some_and(|q| q.id == p.id);
                     if ui.selectable_label(on, &p.name).clicked() {
                         chosen = Some(p.id.clone());
                     }
                 }
-            });
+            },
+        );
     });
     if let Some(p) = &panel.profile {
         // Rounded: an inch bed is 304.8 mm, not 304.79999999999995.
@@ -3200,6 +3204,8 @@ mod tests {
         blur: bool,
         /// Its clock: what is said waits on it.
         time: f64,
+        /// A list, menu or colour pop-up is open in it.
+        popup: bool,
     }
 
     type Own = std::rc::Rc<std::cell::RefCell<OwnWindow>>;
@@ -3235,6 +3241,7 @@ mod tests {
                         ui.memory_mut(|m| m.surrender_focus(id));
                     }
                     show(ui);
+                    shared.borrow_mut().popup = egui::Popup::is_any_open(ui.ctx());
                 })
                 .cleared();
             let Some(u) = &out.platform_output.accesskit_update else {
@@ -3300,6 +3307,72 @@ mod tests {
         drop(go);
         t.finish();
         t.frames(4);
+    }
+
+    /// The Export window ready, its Machine list open and the keyboard on
+    /// the list's first other row. Returns what the list's button reads.
+    fn machine_list_open() -> (Threaded, Own, String) {
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let current = t.files.export.as_ref().unwrap().profile.as_ref();
+        let current = current.map_or("None", |p| p.name.as_str()).to_owned();
+        tab_to(&mut t, &own, &current);
+        press_in(&mut t, &own, egui::Key::Enter);
+        assert!(own.borrow().popup, "Enter opens the list");
+        press_in(&mut t, &own, egui::Key::Tab);
+        assert_ne!(own.borrow().focus, current, "a row has the keyboard");
+        (t, own, current)
+    }
+
+    /// #854: a row picked with the keyboard shuts the list, as a click does,
+    /// and the keyboard is back on the list's button.
+    #[test]
+    fn a_machine_picked_with_the_keyboard_shuts_the_list() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let (mut t, own, _) = machine_list_open();
+            let picked = own.borrow().focus.clone();
+            press_in(&mut t, &own, key);
+            t.frames(4);
+            assert!(!own.borrow().popup, "{key:?}: the list is shut");
+            assert_eq!(own.borrow().focus, picked, "{key:?}: on the button");
+        }
+    }
+
+    /// #854: one Esc does one thing: the open list first, then the window.
+    #[test]
+    fn esc_shuts_the_machine_list_before_the_window() {
+        let (mut t, own, current) = machine_list_open();
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(!own.borrow().popup, "the list is shut");
+        assert!(t.files.export.is_some(), "the window is still open");
+        assert_eq!(own.borrow().focus, current, "on the list's button");
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(t.files.export.is_none(), "the next Esc closes the window");
+    }
+
+    /// #854: cancelling the save window goes back to Export, its settings
+    /// kept and the keyboard on Export…; saving then closes it.
+    #[test]
+    fn a_cancelled_save_goes_back_to_export() {
+        for per_layer in [false, true] {
+            let (mut t, own, go) = preparing();
+            ready(&mut t, go);
+            t.files.export.as_mut().unwrap().per_layer = per_layer;
+            tab_to(&mut t, &own, "Export…");
+            background::CANCEL.set(true);
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            assert!(!background::CANCEL.get(), "the save window was asked for");
+            assert!(background::SAVED.take().is_empty());
+            let panel = t.files.export.as_ref().expect("still open");
+            assert_eq!(panel.per_layer, per_layer);
+            assert_eq!(own.borrow().focus, "Export…");
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            assert!(!background::SAVED.take().is_empty(), "saved this time");
+            assert!(t.files.export.is_none(), "and closed");
+        }
     }
 
     /// #847: a window closed and opened again is opening again, whether the
@@ -3808,7 +3881,10 @@ mod tests {
                 "Could not prepare the export."
             };
             assert_eq!(t.files.error.as_deref(), Some(said));
-            assert!(t.files.export.is_none(), "not asked again and again");
+            // Not asked again and again: preparing closes the window. A
+            // failed write leaves it, settings and all (#854).
+            assert_eq!(t.files.export.is_some(), writing);
+            assert!(!t.files.busy());
             assert_eq!(saved(), []);
             assert_eq!(t.canvas.document(), &drawing);
         }
