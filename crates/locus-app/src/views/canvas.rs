@@ -811,7 +811,10 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.hovered() || !self.tools.typed.is_empty() {
+        // A half-drawn shape is also finished or dropped by a drawing that has
+        // the keyboard, wherever the pointer is (#854).
+        if resp.hovered() || (resp.has_focus() && self.is_drawing()) || !self.tools.typed.is_empty()
+        {
             self.tool_keys(ui, settings.units);
         }
         if self.tool() == Tool::Bezier {
@@ -975,9 +978,10 @@ impl AppState {
                         tab: drawing,
                         horizontal_arrows: true,
                         vertical_arrows: true,
-                        // Esc clears the selection first (egui would drop
-                        // the focus instead), and lets go once it is empty.
-                        escape: self.selection.items.iter().next().is_some(),
+                        // Esc drops a half-drawn shape or the selection first
+                        // (egui would drop the focus instead), and lets go once
+                        // there is neither.
+                        escape: drawing || self.selection.items.iter().next().is_some(),
                     },
                 );
             });
