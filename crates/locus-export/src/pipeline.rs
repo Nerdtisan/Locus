@@ -1568,7 +1568,8 @@ fn add_results(
     out: &mut Vec<(LayerId, ExportPath)>,
     results: &mut BTreeMap<EntityId, Vec<EntityId>>,
 ) {
-    for r in regions {
+    let covering = locus_doc::holes::covering(doc, regions);
+    for (i, r) in regions.iter().enumerate() {
         let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
             continue;
         };
@@ -1587,8 +1588,12 @@ fn add_results(
         };
         let tag = EntityId::new(id.get());
         if replaced.met.iter().any(|m| m.boolean == id) {
-            l.result_loops
-                .extend(std::iter::once(&r.outer).chain(&r.holes).cloned());
+            match covering.get(&i) {
+                Some(all) => l.result_loops.extend(all.loops.iter().cloned()),
+                None => l
+                    .result_loops
+                    .extend(std::iter::once(&r.outer).chain(&r.holes).cloned()),
+            }
         }
         // Its outline can be hidden like an object's (#698).
         let off = style.stroke_off;
@@ -2109,11 +2114,18 @@ fn collect_fills(
     };
     // Engrave layers' own fill leaves out what knocks it out (#459); a
     // boolean's sources knock out nothing, its result does (#602).
+    let covering = locus_doc::holes::covering(doc, regions);
     for l in layers.iter_mut().filter(|l| engraved(l)) {
         l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, regions)
             .into_iter()
             .filter(|r| !replaced.regions.contains(&r.key))
-            .map(|r| crate::gradient_hatch::area_of(r).loops)
+            .map(|r| {
+                let at = regions.binary_search_by(|o| o.key.cmp(&r.key)).ok();
+                match at.and_then(|i| covering.get(&i)) {
+                    Some(all) => all.loops.clone(),
+                    None => crate::gradient_hatch::area_of(r).loops,
+                }
+            })
             .collect();
     }
     let mut fills = match drawn {

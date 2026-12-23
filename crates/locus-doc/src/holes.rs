@@ -5,9 +5,10 @@
 //!
 //! The **base** of a boolean is what its picks alone make, whatever else has
 //! been drawn. An unpicked shape lying wholly inside the base (touching its
-//! outline counts) is a **hole**: left out of the result, or covered by it
-//! when [`crate::boolean::BooleanResult::fill_over`] is on. Either way its
-//! own fill shows. An unpicked shape that **crosses** the base is covered
+//! outline counts) is a **hole**: cut out of the result's area and drawing its
+//! own lines. [`crate::boolean::BooleanResult::fill_over`] only widens what is
+//! painted, engraved and knocks out to cover it ([`covering`]), so no line
+//! depends on that box. Either way its own fill shows. An unpicked shape that **crosses** the base is covered
 //! inside it, unless it has a fill of its own, which then shows all over it.
 
 use crate::boolean::{Boolean, result_of};
@@ -326,16 +327,10 @@ pub(crate) fn met(
     out
 }
 
-/// `area`, the boolean of the current sources, as the holes and the setting
-/// make it.
-pub(crate) fn applied(area: Area, met: &Met, over: bool) -> Area {
-    // All the holes at once, their loops all one way round: one at a time is
-    // seconds on a plate with hundreds of them.
-    let holes = Area {
-        loops: met
-            .shapes
-            .iter()
-            .filter(|s| s.hole)
+/// Loops all one way round, so a union or difference takes them together.
+fn anticlockwise<'a>(shapes: impl Iterator<Item = &'a Unpicked>) -> Area {
+    Area {
+        loops: shapes
             .flat_map(|s| &s.area.loops)
             .map(|l| {
                 if l.area() >= 0.0 {
@@ -345,16 +340,64 @@ pub(crate) fn applied(area: Area, met: &Met, over: bool) -> Area {
                 }
             })
             .collect(),
-    };
+    }
+}
+
+/// `area`, the boolean of the current sources, with the holes cut out.
+pub(crate) fn applied(area: Area, met: &Met) -> Area {
+    // All the holes at once: one at a time is seconds on a plate with
+    // hundreds of them.
+    let holes = anticlockwise(met.shapes.iter().filter(|s| s.hole));
     if holes.loops.is_empty() {
         return area;
     }
-    let op = if over {
-        BoolOp::Union
-    } else {
-        BoolOp::Subtract
+    boolean(&area, &holes, BoolOp::Subtract)
+}
+
+/// Where a result with **Fill over holes** on is painted, engraved and knocks
+/// out: its area with its holes put back, by region index (#870).
+#[must_use]
+pub fn covering(doc: &Document, regions: &[Region]) -> BTreeMap<usize, Area> {
+    let ticked = |id: BooleanId| {
+        doc.boolean(id)
+            .and_then(|b| b.result.as_ref())
+            .is_some_and(|r| r.fill_over)
     };
-    boolean(&area, &holes, op)
+    let mut out = BTreeMap::new();
+    if !doc.booleans().keys().any(|id| ticked(*id)) {
+        return out;
+    }
+    let all = met(doc, &|k| {
+        let i = regions.binary_search_by(|r| r.key.cmp(k)).ok()?;
+        Some(regions[i].to_area().loops)
+    });
+    let results: Vec<(usize, BooleanId)> = regions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, result_of(doc, &r.key).filter(|id| ticked(*id))?)))
+        .collect();
+    for &(i, id) in &results {
+        let Some(m) = all.get(&id) else {
+            continue;
+        };
+        // A result in several pieces takes the holes within each.
+        let alone = results.iter().filter(|(_, o)| *o == id).count() == 1;
+        let outer = Area {
+            loops: vec![regions[i].outer.clone()],
+        };
+        let around = regions[i].outer.bbox();
+        let holes = anticlockwise(m.shapes.iter().filter(|s| {
+            s.hole
+                && (alone
+                    || around.zip(bbox(&s.area)).is_some_and(|(a, b)| holds(a, b))
+                        && !nothing(&boolean(&s.area, &outer, BoolOp::Intersect), &s.area))
+        }));
+        if !holes.loops.is_empty() {
+            let area = regions[i].to_area();
+            out.insert(i, boolean(&area, &holes, BoolOp::Union));
+        }
+    }
+    out
 }
 
 /// What the unpicked shapes mean for the areas of `regions`.
@@ -364,9 +407,6 @@ pub(crate) struct Shown {
     pub(crate) faces: BTreeSet<RegionKey>,
     /// Faces that show the fill their shape has outside the result.
     pub(crate) fills: BTreeMap<RegionKey, RegionFill>,
-    /// Faces of holes that a result covers, and that boolean: they go with
-    /// its sources.
-    pub(crate) covered: BTreeMap<RegionKey, u64>,
     /// Every face of a hole, and that boolean: the lines around it are cut
     /// as though it were one of the sources.
     pub(crate) holes: BTreeMap<RegionKey, u64>,
@@ -389,8 +429,7 @@ pub struct Across {
     /// The box round [`Self::area`].
     pub bbox: Aabb,
     pub base: Area,
-    /// A hole that stays itself, left out or showing its own fill: it draws
-    /// its own lines, so nothing else draws along them.
+    /// A hole: it draws its own lines, so nothing else draws along them.
     pub drawn: bool,
 }
 
@@ -470,13 +509,6 @@ pub(crate) fn shown(
             drawn: false,
             base: m.base.clone(),
         }));
-        let Some(over) = doc
-            .boolean(*id)
-            .and_then(|b| b.result.as_ref())
-            .map(|r| r.fill_over)
-        else {
-            continue;
-        };
         let sized: Vec<(Option<Aabb>, f64)> = m
             .shapes
             .iter()
@@ -519,24 +551,25 @@ pub(crate) fn shown(
                 .map(|(i, _, p)| (*i, *p))
                 .collect();
             if s.hole {
-                out.met[first + n].drawn = !over
-                    || own
-                        .iter()
-                        .any(|(i, _)| fill_of(*i).is_some_and(|f| f.painted().is_some()));
+                out.met[first + n].drawn = true;
                 for (i, _) in own {
                     let key = regions[i].key.clone();
                     out.holes.insert(key.clone(), id.get());
-                    if !over || fill_of(i).is_some_and(|f| f.painted().is_some()) {
-                        out.faces.insert(key);
-                    } else {
-                        out.covered.insert(key, id.get());
-                    }
+                    out.faces.insert(key);
                 }
                 continue;
             }
             out.crossing
                 .push(own.iter().map(|(i, _)| regions[*i].key.clone()).collect());
-            // Crossing: a fill of its own is one it has outside the result.
+            // Crossing: a fill of its own is one that was set on it, read
+            // outside the result. Without one set, what its pieces outside
+            // inherit is a fill the join hid, which mustn't surface inside.
+            let set = doc.region_fills.iter().any(|(k, f)| {
+                f.painted().is_some() && k.bounds.iter().any(|b| s.curves.contains(b))
+            });
+            if !set {
+                continue;
+            }
             let Some(fill) = own
                 .iter()
                 .filter(|(_, p)| !inside(&m.base, *p))

@@ -729,3 +729,167 @@ fn a_hole_flush_with_the_outline_leaves_no_line_out_or_doubled() {
         }
     }
 }
+
+/// A circle drawn across what a Subtract took away, which had a fill before
+/// the join, shows none of it: it has no fill of its own.
+#[test]
+fn a_hidden_fill_never_surfaces_on_a_circle_without_one() {
+    for follow in [true, false] {
+        let mut s = Sketcher::new(Document::new());
+        let l = Document::default_layer();
+        rect(&mut s, l, [0.0, 0.0, 100.0, 100.0]);
+        rect(&mut s, l, [60.0, 60.0, 160.0, 160.0]);
+        for p in [(150.0, 150.0), (80.0, 80.0)] {
+            let k = face(&s, l, p);
+            fill(&mut s, k, BLUE);
+        }
+        let both = face(&s, l, (80.0, 80.0));
+        let boolean = Boolean {
+            op: BoolOp::Subtract,
+            targets: vec![face(&s, l, (10.0, 10.0)), both.clone()],
+            tools: vec![face(&s, l, (150.0, 150.0)), both],
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        };
+        let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+        s.apply(&Command::SetBooleanFollow { id, on: follow })
+            .unwrap();
+        // Half on the joined shape, half on what was taken away.
+        circle(&mut s, l, (60.0, 80.0), 10.0);
+        let j = Joined { s, id, layer: l };
+        let m = model(&j);
+        for p in [(54.0, 76.0), (54.0, 84.0), (66.0, 76.0), (66.0, 84.0)] {
+            assert_eq!(painted(&m, p), None, "{follow} {p:?}");
+            let shown = j.s.regions().iter().enumerate().filter(|(_, r)| {
+                r.contains(Vec2::new(p.0, p.1))
+                    && !locus_doc::boolean::replaced(j.s.document(), j.s.regions())
+                        .regions
+                        .contains(&r.key)
+            });
+            for (i, _) in shown {
+                let fill = j.s.region_fills()[i].as_ref();
+                assert_eq!(fill.and_then(RegionFill::painted), None, "{follow} {p:?}");
+            }
+        }
+    }
+}
+
+/// The outlines of every layer, all but the hatch (which is at 45°), in no
+/// particular order or direction: the order stage sequences them round the
+/// hatch.
+fn outlines_of(m: &ExportModel) -> Vec<Vec<String>> {
+    m.layers
+        .iter()
+        .map(|l| {
+            let mut lines: Vec<String> = l
+                .paths
+                .iter()
+                .flat_map(|q| &q.segs)
+                .filter_map(|s| {
+                    let (a, b) = (s.start(), s.end());
+                    let upright_or_level = (a.x - b.x).abs() < 1e-6 || (a.y - b.y).abs() < 1e-6;
+                    let mut ends = [format!("{a:?}"), format!("{b:?}")];
+                    ends.sort();
+                    upright_or_level.then(|| ends.join(" "))
+                })
+                .collect();
+            lines.sort();
+            lines
+        })
+        .collect()
+}
+
+/// A box on a 10 mm grid, so that sides often run along one another.
+fn grid_box() -> impl proptest::strategy::Strategy<Value = [f64; 4]> {
+    use proptest::prelude::*;
+    (0..6, 0..6, 1..4, 1..4)
+        .prop_map(|(x, y, w, h)| [x, y, x + w, y + h].map(|v| f64::from(v) * 10.0))
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// Ticking **Fill over holes** never changes an outline on any layer,
+    /// with the hole picked with the shape or drawn later, filled or not.
+    #[test]
+    fn the_box_never_changes_an_outline(
+        a in grid_box(), b in grid_box(), c in grid_box(), d in grid_box(),
+        op in 0usize..3, layer in 0usize..4,
+        first in proptest::bool::ANY, follow in proptest::bool::ANY,
+        filled in proptest::bool::ANY,
+    ) {
+        let op = [BoolOp::Union, BoolOp::Subtract, BoolOp::Intersect][op];
+        let operation = [
+            Operation::Cut(Default::default()),
+            Operation::Draw,
+            Operation::Score,
+            Operation::Engrave(EngraveParams {
+                hatch_spacing: 1.0,
+                hatch_angle: 45.0,
+                mode: EngraveMode::LineFill,
+                ..Default::default()
+            }),
+        ][layer]
+            ;
+        proptest::prop_assume!(a != b);
+        let mut s = Sketcher::new(Document::new());
+        let l = s
+            .apply(&Command::AddLayer { name: "Art".to_owned(), colour: [0, 0, 0], operation })
+            .unwrap()
+            .layers[0];
+        rect(&mut s, l, a);
+        rect(&mut s, l, b);
+        if first {
+            rect(&mut s, l, c);
+        }
+        let inside = |s: &Sketcher, [x0, y0, x1, y1]: [f64; 4]| -> Vec<RegionKey> {
+            s.regions()
+                .iter()
+                .filter(|r| {
+                    locus_doc::region_fill::interior_point(r)
+                        .is_some_and(|p| p.x > x0 && p.x < x1 && p.y > y0 && p.y < y1)
+                })
+                .map(|r| r.key.clone())
+                .collect()
+        };
+        let boolean = Boolean {
+            op,
+            targets: inside(&s, a),
+            tools: inside(&s, b),
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        };
+        let Ok(applied) = s.apply(&Command::AddBoolean { boolean }) else {
+            return Ok(());
+        };
+        let id = applied.booleans[0];
+        if s.apply(&Command::SetBooleanFollow { id, on: follow }).is_err() {
+            return Ok(());
+        }
+        if !first {
+            rect(&mut s, l, c);
+        }
+        rect(&mut s, l, d);
+        if filled {
+            for key in inside(&s, c) {
+                if result_of(s.document(), &key).is_none() {
+                    fill(&mut s, key, RED);
+                }
+            }
+        }
+        let mut j = Joined { s, id, layer: l };
+        let off = outlines_of(&model(&j));
+        fill_over(&mut j, true);
+        proptest::prop_assert_eq!(outlines_of(&model(&j)), off);
+    }
+}

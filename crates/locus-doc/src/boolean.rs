@@ -110,12 +110,16 @@ pub struct BooleanResult {
 pub const FILL_OVER: bool = false;
 
 /// Files before v55 (#870): a following boolean covered what was drawn inside
-/// it, so it loads ticked; any other loads unticked.
+/// it, so it loads ticked. Not one with a hole picked with a shape, which was
+/// empty: one box can't keep both, and it loads unticked like any other.
 pub(crate) fn migrate_fill_over(doc: &mut Document) {
     for b in doc.booleans.values_mut() {
-        if b.follow.is_some()
-            && let Some(r) = &mut b.result
-        {
+        let covered = b.follow.as_ref().is_some_and(|f| {
+            f.sources().all(
+                |s| !matches!(s, crate::follow::Source::Shape { holes, .. } if !holes.is_empty()),
+            )
+        });
+        if covered && let Some(r) = &mut b.result {
             r.fill_over = true;
         }
     }
@@ -373,8 +377,8 @@ pub(crate) fn add_results(
                     .map(|r| r.to_area().loops)
             });
             if let Ok(mut area) = found {
-                if let (Some(m), Some(r)) = (met.get(&id), &b.result) {
-                    area = crate::holes::applied(area, m, r.fill_over);
+                if let Some(m) = met.get(&id) {
+                    area = crate::holes::applied(area, m);
                 }
                 added.extend(result_regions(id, &area));
             }
@@ -576,7 +580,7 @@ fn replaced_where(
             sources.entry(k.clone()).or_insert(id.get());
         }
     }
-    // Shapes that weren't picked stay themselves, or are covered (#870).
+    // Shapes that weren't picked stay themselves (#870).
     let shown = crate::holes::shown(doc, regions, {
         let fills = crate::region_fill::resolve_stored(doc, regions);
         move |i| fills.get(i).cloned().flatten()
@@ -586,11 +590,6 @@ fn replaced_where(
         let result = doc.boolean(id).and_then(|b| b.result.as_ref());
         want(id) && result.is_some_and(|r| !r.keep_sources)
     };
-    for (k, id) in &shown.covered {
-        if replaces(id) {
-            sources.entry(k.clone()).or_insert(*id);
-        }
-    }
     sources.retain(|k, _| !shown.faces.contains(k));
     if sources.is_empty() {
         return Replaced {

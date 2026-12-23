@@ -247,6 +247,13 @@ pub fn knocked_out(
 ) -> Vec<Option<Area>> {
     let mut by_layer: std::collections::BTreeMap<LayerId, Vec<&Region>> =
         std::collections::BTreeMap::new();
+    // A result that fills over its holes is painted, and knocks out, as
+    // though it had none (#870).
+    let covering = crate::holes::covering(doc, regions);
+    let covered = |r: &Region| {
+        let i = regions.binary_search_by(|o| o.key.cmp(&r.key)).ok()?;
+        covering.get(&i)
+    };
     regions
         .iter()
         .zip(fills)
@@ -259,6 +266,17 @@ pub fn knocked_out(
                 .or_insert_with(|| knockouts(doc, layer, regions));
             let b = r.outer.bbox()?;
             let mut left: Option<Area> = cut.get(i).cloned().flatten();
+            if let Some(all) = covering.get(&i) {
+                left = Some(match left {
+                    // Less the letters cut out of it, as before.
+                    Some(c) => locus_region::boolean(
+                        all,
+                        &locus_region::boolean(&area(r), &c, BoolOp::Subtract),
+                        BoolOp::Subtract,
+                    ),
+                    None => all.clone(),
+                });
+            }
             for k in outs.iter() {
                 let apart = k.outer.bbox().is_none_or(|c| {
                     c.max.x <= b.min.x
@@ -270,7 +288,8 @@ pub fn knocked_out(
                     continue;
                 }
                 let from = left.take().unwrap_or_else(|| area(r));
-                left = Some(locus_region::boolean(&from, &area(k), BoolOp::Subtract));
+                let out = covered(k).cloned().unwrap_or_else(|| area(k));
+                left = Some(locus_region::boolean(&from, &out, BoolOp::Subtract));
             }
             left
         })
