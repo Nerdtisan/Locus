@@ -22,21 +22,22 @@ impl AppState {
         let mut select: Option<Vec<EntityId>> = None;
         let mut action: Option<Command> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for (&id, c) in doc.constraints() {
-                ui.horizontal(|ui| {
-                    let text = constrain::describe(doc, c, settings.units);
-                    let text = if flagged.contains(&id) {
-                        egui::RichText::new(text).color(red)
-                    } else {
-                        egui::RichText::new(text)
-                    };
-                    if ui.selectable_label(false, text).clicked() {
-                        select = Some(c.references());
-                    }
-                    if let Some(d) = c.dimension() {
-                        if c.has_stroke_edge(doc) {
-                            let mut edge = d.edge;
-                            crate::theme::FitsWindow::fits(
+            crate::theme::follow_focus_in(ui, |ui| {
+                for (&id, c) in doc.constraints() {
+                    ui.horizontal(|ui| {
+                        let text = constrain::describe(doc, c, settings.units);
+                        let text = if flagged.contains(&id) {
+                            egui::RichText::new(text).color(red)
+                        } else {
+                            egui::RichText::new(text)
+                        };
+                        if ui.selectable_label(false, text).clicked() {
+                            select = Some(c.references());
+                        }
+                        if let Some(d) = c.dimension() {
+                            if c.has_stroke_edge(doc) {
+                                let mut edge = d.edge;
+                                crate::theme::FitsWindow::fits(
                                 egui::ComboBox::from_id_salt(("dim-edge", id)),
                                 ui,
                             )
@@ -51,23 +52,24 @@ impl AppState {
                             .on_hover_text(
                                 "Measure to the centreline or to the edge of the pen line / cut",
                             );
-                            if edge != d.edge {
-                                action = Some(Command::SetDimensionEdge { id, edge });
+                                if edge != d.edge {
+                                    action = Some(Command::SetDimensionEdge { id, edge });
+                                }
+                            }
+                            let mut driven = d.driven;
+                            if crate::theme::checkbox(ui, &mut driven, "driven")
+                                .on_hover_text("Measured instead of enforced")
+                                .changed()
+                            {
+                                action = Some(Command::SetDriven { id, driven });
                             }
                         }
-                        let mut driven = d.driven;
-                        if crate::theme::checkbox(ui, &mut driven, "driven")
-                            .on_hover_text("Measured instead of enforced")
-                            .changed()
-                        {
-                            action = Some(Command::SetDriven { id, driven });
+                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                            action = Some(Command::RemoveConstraint { id });
                         }
-                    }
-                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
-                        action = Some(Command::RemoveConstraint { id });
-                    }
-                });
-            }
+                    });
+                }
+            })
         });
         if let Some(ids) = select {
             self.selection.items.set_all(ids);

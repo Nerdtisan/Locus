@@ -238,6 +238,7 @@ impl AppState {
             .accesskit_node_builder(resp.id, |n| n.set_description(summary));
         // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
         // keyboard focus (#642), so its keys work.
+        crate::theme::no_focus_ring(ui.ctx(), resp.id);
         if std::mem::take(&mut self.view.focus_canvas) || resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
@@ -270,6 +271,11 @@ impl AppState {
             self.view.camera.fit(lo, hi, rect);
         }
         self.view.fit_size = rect.size();
+        if rect.width() > 10.0
+            && let Some(b) = self.view.reveal.take()
+        {
+            self.view.camera.reveal(b.min, b.max, rect);
+        }
 
         // Touch: a second finger turns the sequence into a pinch/pan gesture
         // and keeps every tool out of it (#250, epic #30).
@@ -620,7 +626,8 @@ impl AppState {
             });
         // The Delete key that asked for this mustn't answer it, so only
         // from the next frame on.
-        let frame = ui.ctx().cumulative_frame_nr();
+        // By the main window's count: this one may have been closed (#847).
+        let frame = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
         let id = egui::Id::unique("delete-prompt-asked");
         let asked = ui.data_mut(|d| {
             let seen = d.get_temp::<(u64, u64)>(id);

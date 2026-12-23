@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 98af182cf9f9fd0d26e7f55812d5768584d33c56bc5775a1dd4391001cd1efad # shrinks to first = [([Line(Line { a: Vec2 { x: 1.0, y: 8.0 }, b: Vec2 { x: 2.0, y: 8.0 } }), Line(Line { a: Vec2 { x: 2.0, y: 8.0 }, b: Vec2 { x: 2.0, y: 9.0 } }), Line(Line { a: Vec2 { x: 2.0, y: 9.0 }, b: Vec2 { x: 1.0, y: 9.0 } }), Line(Line { a: Vec2 { x: 1.0, y: 9.0 }, b: Vec2 { x: 1.0, y: 8.0 } })], 8, 0), ([Circle(Circle { center: Vec2 { x: 2.000002, y: 11.0 }, radius: 4.0 })], 8, 294101441), ([Circle(Circle { center: Vec2 { x: 2.0, y: 9.0 }, radius: 2.0 })], 8, 0)], steps = [[([Line(Line { a: Vec2 { x: 0.0, y: 0.0 }, b: Vec2 { x: 0.0, y: 0.0 } })], 0, 0)]]

@@ -11,6 +11,10 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
 - The same support is built into the macOS app. It has not been tried with VoiceOver.
 - The right-click menu opens from the keyboard (Shift+F10 or the Menu key).
 - The font list in the Text dialog works from the keyboard, including resizing it.
+- Whatever has the keyboard focus has a **2 px ring** in the focus colour, the same in every
+  pane, the toolbar, the view bar and the windows. The pane it is in keeps a thin outline, and
+  Tab **scrolls** to a control that is out of sight. The drawing area shows the pane outline
+  instead of a ring. With nothing focused, the pane keys start from the drawing.
 - Ctrl+F6 and Ctrl+Shift+F6 move the keyboard focus to the next and previous pane. Each pane
   is named, and Tab goes on into it.
   While a pane has the focus, plain letter keys (such as tool shortcuts) go to the pane;
@@ -30,6 +34,22 @@ claim to meet it.** The work is tracked in [#642](https://github.com/Nerdtisan/L
   what the drawing area selects. The drawing area itself carries a one-sentence
   description ("12 objects, 3 closed regions, fully constrained, 240 mm by 160 mm"), and the
   status bar says what is selected in words. **No screen reader has been tried on any of this.**
+- **Ctrl+Shift+L** (View ▸ Go to Objects list, also in Search) goes straight to the Objects
+  list from the drawing or any pane, showing the Browser and opening the section if need be. A
+  shape half drawn stays as it is, and **Esc** in the list goes back to the drawing without
+  cancelling it. It does nothing while a message is open. In a browser the chord may be taken by
+  the browser (Edge's paste and go) or by an extension (a password manager's autofill); use the menu or Search.
+- The Objects list is **one Tab stop**. Tab goes to the row you were last on, else the selected one,
+  else the first; Tab and Shift+Tab leave it. Inside it, Up and Down, Page Up and Page Down, Home and
+  End go through every object, scrolling as they go, and don't move the drawing. Enter or Space selects
+  the row; with Ctrl or Shift it adds or removes it. Moving alone selects nothing. Delete or Backspace deletes what is selected, as in
+  the drawing area, also right after clicking a row; it never deletes a row that is only current. If the row you were
+  on is deleted or scrolled away, no other row takes its place until you press an arrow. Layer headings
+  are text, not controls; each row's name ends with its layer. The list tells the system its size, each
+  row's place in it and the current row. **Tested by automated tests only: not yet with a screen reader,
+  so what is spoken is unknown.** A screen reader's own browse or object navigation still finds only the
+  rows on screen: use the keys above. The macOS support we use doesn't pass on the list's size, so
+  VoiceOver is not expected to say it.
 - The status bar's message line is a polite live region, and the things you do through the
   keyboard say what happened there: **undo and redo** ("Undid Delete. 2 more to undo"), **save**
   and **export** ("Saved", "Exported SVG"), and problems the app reports. A dialog that

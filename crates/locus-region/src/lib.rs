@@ -14,12 +14,14 @@
 
 mod arrange;
 pub mod boolean;
+mod kept;
 pub mod offset;
 pub mod region;
 pub mod seg;
 
 pub use arrange::SNAP;
 pub use boolean::{BoolOp, boolean, union_all};
+pub use kept::Kept;
 pub use offset::{Join, offset, offset_open};
 pub use region::{Curve, Region, RegionKey, Shape, detect};
 pub use seg::{Area, Edge, Loop, Seg};

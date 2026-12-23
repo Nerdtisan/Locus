@@ -85,6 +85,12 @@ impl BedView {
         self.rect
     }
 
+    /// Where the bed was last drawn.
+    #[cfg(test)]
+    pub(crate) fn rect(&self) -> Option<Rect> {
+        self.rect
+    }
+
     /// The bed is drawn in `rect` now: a view zoomed in a rectangle of
     /// another size keeps its zoom percentage, so making the window smaller
     /// doesn't cut the bed off (#559).
@@ -736,7 +742,7 @@ impl MachinePanel {
                 &tip,
             );
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {
                     ui.weak("No machine profile set: choose the machine above to see its bed and place the job on it.");
@@ -770,7 +776,7 @@ impl MachinePanel {
             }
             ui.separator();
             legend_ui(ui, app, profile.as_ref());
-        });
+        }));
         manage
     }
 }

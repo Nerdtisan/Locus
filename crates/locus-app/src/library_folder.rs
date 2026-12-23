@@ -197,6 +197,15 @@ fn synced_name(dir: &Path) -> String {
 }
 
 impl LibraryFolder {
+    #[cfg(test)]
+    pub(crate) fn ask_for_test(&mut self) {
+        self.asking = Some(Asking {
+            dir: PathBuf::new(),
+            theirs: Library::default(),
+            left_out: None,
+        });
+    }
+
     /// Takes up the chosen folder, if there is one. Locus's copy is in use
     /// already; the folder is looked at in the background.
     pub fn start(settings: &Settings, state: &LibraryState, ctx: Option<egui::Context>) -> Self {

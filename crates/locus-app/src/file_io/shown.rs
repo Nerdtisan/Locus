@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the Export window shows of a prepared export, kept with it (#837).
+
+use std::cell::OnceCell;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use locus_doc::Document;
+use locus_export::prepare::Prepared;
+use locus_export::{GradientsAs, MachineProfile};
+
+use super::{ExtraChecks, ExtraFinding};
+use crate::views::canvas::{MachinePath, machine_paths};
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the preview's paths were made on this thread.
+    pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The gradient option a format takes: SVG, PDF and PNG take the user's
+/// (#649); the rest write gradients as they always did.
+pub(super) fn gradients_for(format: &str, gradients: GradientsAs) -> GradientsAs {
+    if matches!(format, "svg" | "pdf" | "png") {
+        gradients
+    } else {
+        GradientsAs::Gradient
+    }
+}
+
+/// Everything a prepared export is made from. The document is a copy, so
+/// any edit, undo, AI change or other file shows as a difference; no
+/// revision counter has to be kept in step. The one copy is shared by the
+/// worker that prepares it and the result it comes back with.
+#[derive(Debug, Clone)]
+pub(super) struct Inputs {
+    pub(super) doc: Arc<Document>,
+    pub(super) fix: bool,
+    pub(super) profile: Option<MachineProfile>,
+    /// What the format makes of the gradient option. Preparing sees nothing
+    /// else of the format, so one result serves SVG, PDF and PNG.
+    pub(super) gradients: GradientsAs,
+    /// The validator plugins' checks; reloaded ones are others.
+    pub(super) checks: Option<ExtraChecks>,
+}
+
+impl Inputs {
+    /// Would preparing from these options make the same as preparing with
+    /// what is chosen now? The drawing is compared apart.
+    pub(super) fn same_options(
+        &self,
+        fix: bool,
+        profile: Option<&MachineProfile>,
+        gradients: GradientsAs,
+        checks: Option<&ExtraChecks>,
+    ) -> bool {
+        let same_checks = match (&self.checks, checks) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+            (None, None) => true,
+            _ => false,
+        };
+        self.fix == fix
+            && self.gradients == gradients
+            && self.profile.as_ref() == profile
+            && same_checks
+    }
+
+    /// Prepare, check and, where there is a bed to show them on, make the
+    /// preview's paths. Runs on the worker.
+    pub(super) fn make(self) -> Shown {
+        #[cfg(test)]
+        super::PREPARED.set(super::PREPARED.get() + 1);
+        let prepared =
+            locus_export::prepare_with(&self.doc, self.fix, self.profile.as_ref(), self.gradients);
+        let extra = self
+            .checks
+            .as_ref()
+            .map(|c| (c.0)(&prepared.model))
+            .unwrap_or_default();
+        let bed = self.profile.as_ref().is_some_and(|p| p.bed.is_some());
+        let shown = Shown {
+            prepared: Arc::new(prepared),
+            extra,
+            paths: OnceCell::new(),
+            from: Some(self),
+        };
+        if bed {
+            shown.paths();
+        }
+        shown
+    }
+}
+
+/// A prepared export, the validator plugins' findings on it (#234) and the
+/// placement preview's paths.
+///
+/// The paths depend on the model alone (the bed, the placement and the view
+/// are applied as they are drawn), and there is no `DerefMut`: the model
+/// can only change by replacing all of this, which drops the paths.
+#[derive(Debug, Clone)]
+pub(super) struct Shown {
+    /// Shared with the worker that writes it, so it is never copied.
+    prepared: Arc<Prepared>,
+    pub(super) extra: Vec<ExtraFinding>,
+    paths: OnceCell<Arc<Vec<MachinePath>>>,
+    /// `None` for a model that is not simply what these would make.
+    pub(super) from: Option<Inputs>,
+}
+
+impl Shown {
+    pub(super) fn prepared(&self) -> Arc<Prepared> {
+        self.prepared.clone()
+    }
+
+    pub(super) fn paths(&self) -> &Arc<Vec<MachinePath>> {
+        self.paths.get_or_init(|| {
+            #[cfg(test)]
+            BUILT.set(BUILT.get() + 1);
+            Arc::new(machine_paths(&self.prepared.model))
+        })
+    }
+}
+
+impl Deref for Shown {
+    type Target = Prepared;
+
+    fn deref(&self) -> &Prepared {
+        &self.prepared
+    }
+}
+
+/// For tests that fake a finding; it drops what a replacement would.
+#[cfg(test)]
+impl std::ops::DerefMut for Shown {
+    fn deref_mut(&mut self) -> &mut Prepared {
+        self.paths = OnceCell::new();
+        Arc::make_mut(&mut self.prepared)
+    }
+}

@@ -61,32 +61,34 @@ impl HistoryView {
             .auto_shrink([false, true])
             .max_height(ui.available_height() - 24.0)
             .show(ui, |ui| {
-                // Row 0 is the document before the first step.
-                let rows = std::iter::once("Start").chain(h.steps.iter().map(String::as_str));
-                for (step, label) in rows.enumerate() {
-                    let later = step > h.current;
-                    let text = if later {
-                        egui::RichText::new(label).weak()
-                    } else {
-                        egui::RichText::new(label)
-                    };
-                    let r = ui
-                        .add(egui::Button::selectable(step == h.current, text).truncate())
-                        .on_hover_text(if later {
-                            "Redo to here (dropped when you change the document)"
+                crate::theme::follow_focus_in(ui, |ui| {
+                    // Row 0 is the document before the first step.
+                    let rows = std::iter::once("Start").chain(h.steps.iter().map(String::as_str));
+                    for (step, label) in rows.enumerate() {
+                        let later = step > h.current;
+                        let text = if later {
+                            egui::RichText::new(label).weak()
                         } else {
-                            "Go back to here"
-                        });
-                    // The arrow keys' row shows as highlighted.
-                    let r = if step == focus && self.focus.is_some() {
-                        r.highlight()
-                    } else {
-                        r
-                    };
-                    if r.clicked() {
-                        jump = Some(step);
+                            egui::RichText::new(label)
+                        };
+                        let r = ui
+                            .add(egui::Button::selectable(step == h.current, text).truncate())
+                            .on_hover_text(if later {
+                                "Redo to here (dropped when you change the document)"
+                            } else {
+                                "Go back to here"
+                            });
+                        // The arrow keys' row shows as highlighted.
+                        let r = if step == focus && self.focus.is_some() {
+                            r.highlight()
+                        } else {
+                            r
+                        };
+                        if r.clicked() {
+                            jump = Some(step);
+                        }
                     }
-                }
+                })
             });
         // Arrow keys and Enter, while the pointer is over the pane.
         if ui.ui_contains_pointer() && !ui.ctx().egui_wants_keyboard_input() {

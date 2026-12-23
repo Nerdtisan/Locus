@@ -10,7 +10,7 @@
 use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
-use crate::pipeline::{ExportModel, GradientsAs, Reach, collect};
+use crate::pipeline::{ExportModel, GradientsAs, Reach};
 use crate::profile::{MachineKind, MachineProfile};
 use crate::validate::{Issue, IssueKind, Report, Severity, validate_for};
 use locus_doc::Document;
@@ -30,6 +30,10 @@ pub struct Prepared {
     /// Gradient fills in the document, before any became lines: SVG, PDF
     /// and PNG ask "Gradients as" when there are any (#649).
     pub gradients: usize,
+    /// The regions this export searched the whole drawing for, when it
+    /// needed any. A caller that keeps regions between edits compares them
+    /// with these (#811).
+    pub searched: Option<std::sync::Arc<Vec<locus_region::Region>>>,
 }
 
 impl Prepared {
@@ -72,7 +76,7 @@ pub fn prepare_with(
     profile: Option<&MachineProfile>,
     gradients: GradientsAs,
 ) -> Prepared {
-    let mut model = collect(doc);
+    let (mut model, searched) = crate::pipeline::collect_searched(doc);
     if let Some(p) = profile {
         p.apply(&mut model);
     }
@@ -114,6 +118,9 @@ pub fn prepare_with(
         model.translate(offset);
         model.frame = Some(bed.rect());
     }
+    // Once for the check and the bed preview, after everything that moves
+    // or reshapes a curve.
+    model.make_pieces();
     // Validate before ordering: the order stage only permutes and re-starts paths.
     let mut report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
     // Never silent (#620): a gradient too dense to hatch says so.
@@ -148,6 +155,7 @@ pub fn prepare_with(
         report,
         unhatched,
         gradients: gradient_fills,
+        searched: searched.map(std::sync::Arc::new),
     }
 }
 
@@ -166,6 +174,55 @@ pub fn placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #811: an export that needs regions searches the whole drawing itself
+    /// and hands them on, whatever a caller has kept; one that needs none
+    /// doesn't search.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_export_searches_the_whole_drawing_for_its_regions() {
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{Command, Editor, Fill, Geom};
+        use locus_geom::Vec2;
+        let mut ed = Editor::new(Document::new());
+        let l = Document::default_layer();
+        let add = |ed: &mut Editor, geom| {
+            ed.apply(&Command::AddEntity {
+                layer: l,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(
+            &mut ed,
+            Geom::Point {
+                pos: Vec2::new(0.0, 0.0),
+            },
+        );
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 10.0,
+            },
+        );
+        assert!(prepare(ed.document(), false).searched.is_none());
+        let regions = locus_doc::regions::regions(ed.document());
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![regions[0].key.clone()],
+            fill: Some(RegionFill {
+                fill: Fill::Colour([1, 2, 3]),
+                opacity: 1.0,
+                gradient: None,
+            }),
+        })
+        .unwrap();
+        let prepared = prepare(ed.document(), false);
+        assert_eq!(prepared.searched.as_deref(), Some(&regions));
+    }
 
     /// #809: errors stop an export only while nobody chose to ignore them.
     #[test]

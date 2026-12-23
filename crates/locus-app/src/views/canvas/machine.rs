@@ -16,7 +16,6 @@ use crate::state::AppState;
 use egui::{Painter, Pos2, Rect, Stroke};
 use locus_doc::StrokeStyles;
 use locus_doc::{Compensation, Document, LineStyle, Operation, OperationKind};
-use locus_export::pipeline::path_chain;
 use locus_export::{ExportModel, MachineProfile};
 use locus_geom::{EXPORT_TOL, Vec2};
 use locus_stroke::Chain;
@@ -85,7 +84,7 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
         for p in &layer.paths {
             // In travel order: a Bézier's clockwise arcs drawn backwards made
             // the line double back on itself (#574).
-            let chain = path_chain(p);
+            let chain = model.chain(p);
             let points = points_of(&chain);
             if points.len() < 2 {
                 continue;
@@ -160,7 +159,7 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
         // faint like the fill and never thinned, so the area always shows
         // (#531).
         for p in &layer.edges {
-            let chain = path_chain(p);
+            let chain = model.chain(p);
             let points = points_of(&chain);
             if points.len() >= 2 {
                 out.push(MachinePath {

@@ -547,6 +547,7 @@ impl App {
                     self.state
                         .open_marking_by_keys(ctx.pointer_latest_pos(), now);
                 }
+                Shell::GoToObjects => self.go_to_objects(ctx),
                 Shell::NextPane => self.cycle_pane(ctx, true),
                 Shell::PrevPane => self.cycle_pane(ctx, false),
                 Shell::ToolSearch => {
@@ -557,6 +558,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// "Go to Objects list" (#842): the Browser comes to view wherever it
+    /// is (closed, behind another tab, or in its own window). Nothing about
+    /// the drawing or the tool changes.
+    fn go_to_objects(&mut self, ctx: &egui::Context) {
+        if !self.is_shown(Tab::Browser) {
+            self.toggle_tab(Tab::Browser);
+        }
+        if self.windows.iter().any(|w| w.saved.tab == Tab::Browser) {
+            crate::dialog::ask_front(ctx, pane_window(Tab::Browser));
+        } else if let Some(path) = self.dock.find_tab(&Tab::Browser)
+            && self.dock.set_active_tab(path).is_ok()
+        {
+            self.dock.set_focused_node_and_surface(path.node_path());
+        }
+        self.state.view.go_to_objects = true;
     }
 
     /// Ctrl+F6: the keyboard focus goes to the next (or previous) docked
@@ -589,7 +607,13 @@ impl App {
                         .position(|(p, _)| p.node_path() == node && p.tab == tab)
                 })
             });
-        let next = match (at, forward) {
+        // With nothing focused the person is at the drawing (#847).
+        let drawing = ctx
+            .memory(|m| m.focused())
+            .is_none()
+            .then(|| panes.iter().position(|(_, t)| *t == Tab::Canvas))
+            .flatten();
+        let next = match (drawing.or(at), forward) {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
             (None, true) => 0,
@@ -1136,71 +1160,7 @@ fn pane_stop_id(tab: Tab) -> egui::Id {
 }
 
 impl Viewer<'_> {
-    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
-    /// here, a screen reader says which pane it is in, and the pane shows
-    /// an outline while it has the keyboard focus. Tab then enters the pane.
-    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
-        let id = pane_stop_id(tab);
-        let area = ui.max_rect();
-        let r = ui.interact(
-            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
-            id,
-            egui::Sense::focusable_noninteractive(),
-        );
-        r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
-        });
-        if self.state.view.focus_pane == Some(tab) {
-            self.state.view.focus_pane = None;
-            if tab == Tab::Canvas {
-                // The drawing area takes the focus itself: only a focused
-                // canvas gets the arrow, nudge and zoom keys.
-                self.state.view.focus_canvas = true;
-            } else {
-                r.request_focus();
-            }
-        }
-        let canvas_has = tab == Tab::Canvas
-            && self
-                .state
-                .view
-                .canvas_id
-                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
-        if r.has_focus() || canvas_has {
-            // On a layer of its own: the canvas paints over its own pane.
-            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
-            ui.ctx()
-                .layer_painter(layer)
-                .with_clip_rect(area)
-                .rect_stroke(
-                    area.shrink(1.0),
-                    0.0,
-                    ui.visuals().selection.stroke,
-                    egui::StrokeKind::Inside,
-                );
-        }
-    }
-}
-
-impl TabViewer for Viewer<'_> {
-    type Tab = Tab;
-
-    /// One stable id per pane, from which egui_dock keeps each tab's state
-    /// (mandatory since egui_dock 0.21).
-    fn id(&mut self, tab: &mut Tab) -> egui::Id {
-        egui::Id::unique(("locus-tab", *tab))
-    }
-
-    /// The mockup's pane headers (#360): small, spaced, muted capitals.
-    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
-        egui::RichText::new(tab.title().to_uppercase())
-            .size(10.5)
-            .strong()
-            .into()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        self.pane_stop(ui, *tab);
+    fn pane_body(&mut self, ui: &mut egui::Ui, tab: Tab) {
         match tab {
             Tab::Canvas => {
                 self.state.canvas_ui(ui, self.settings, self.status);
@@ -1244,6 +1204,89 @@ impl TabViewer for Viewer<'_> {
                 }
             }
         }
+    }
+
+    /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
+    /// here, a screen reader says which pane it is in, and the pane shows
+    /// an outline while it has the keyboard focus. Tab then enters the pane.
+    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
+        let id = pane_stop_id(tab);
+        let area = ui.max_rect();
+        let r = ui.interact(
+            egui::Rect::from_min_size(area.min, egui::vec2(1.0, 1.0)),
+            id,
+            egui::Sense::focusable_noninteractive(),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Group, true, format!("{} pane", tab.title()))
+        });
+        if self.state.view.focus_pane == Some(tab) {
+            self.state.view.focus_pane = None;
+            if tab == Tab::Canvas {
+                // The drawing area takes the focus itself: only a focused
+                // canvas gets the arrow, nudge and zoom keys.
+                self.state.view.focus_canvas = true;
+            } else {
+                r.request_focus();
+            }
+        }
+        let canvas_has = tab == Tab::Canvas
+            && self
+                .state
+                .view
+                .canvas_id
+                .is_some_and(|c| ui.memory(|m| m.has_focus(c)));
+        // The outline stays, thinner, while the focus is on something in
+        // the pane (#847).
+        let keys = crate::theme::by_keyboard(ui.ctx());
+        let inside = ui
+            .memory(|m| m.focused())
+            .filter(|_| keys)
+            .is_some_and(|f| {
+                f != id
+                    && ui.ctx().read_response(f).is_some_and(|w| {
+                        w.layer_id == ui.layer_id() && ui.clip_rect().contains(w.rect.center())
+                    })
+            });
+        let own = r.has_focus() || canvas_has;
+        if (own || inside) && crate::theme::window_in_use(ui.ctx()) {
+            let mut stroke = ui.visuals().selection.stroke;
+            stroke.width = if own { crate::theme::FOCUS_RING } else { 1.0 };
+            let shown = ui.clip_rect();
+            // On a layer of its own: the canvas paints over its own pane.
+            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
+            ui.ctx()
+                .layer_painter(layer)
+                .with_clip_rect(shown)
+                .rect_stroke(shown.shrink(1.0), 0.0, stroke, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = Tab;
+
+    /// One stable id per pane, from which egui_dock keeps each tab's state
+    /// (mandatory since egui_dock 0.21).
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(("locus-tab", *tab))
+    }
+
+    /// The mockup's pane headers (#360): small, spaced, muted capitals.
+    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        egui::RichText::new(tab.title().to_uppercase())
+            .size(10.5)
+            .strong()
+            .into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        // The dock's `Ui` for a pane doesn't take on the window's (#844).
+        if crate::dialog::question_is_new(ui.ctx()) {
+            ui.disable();
+        }
+        self.pane_stop(ui, *tab);
+        crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -1330,7 +1373,7 @@ impl eframe::App for App {
         self.registry.sync_plugins(self.plugins.plugin_actions());
         // A short dialog is modal: the app behind it takes no keys (#642).
         crate::dialog::hold_keys(ui.ctx());
-        if !crate::dialog::modal_open(ui.ctx()) {
+        if !crate::dialog::modal_open(ui.ctx()) && self.state.view.profile_offer.is_none() {
             self.shortcuts(ui.ctx());
         }
         self.files
@@ -1346,6 +1389,8 @@ impl eframe::App for App {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.update(ui.ctx(), &mut self.state);
+        // A question that opens on this pass: nothing behind it acts (#844).
+        crate::dialog::block_a_new_question(ui, self.state.view.profile_offer.is_some());
         let tk = crate::theme::tokens(ui);
         egui::Panel::top("menu")
             .frame(crate::theme::bar(ui, tk.panel_2))
@@ -1462,11 +1507,13 @@ impl eframe::App for App {
         }
         // A save or export finished: said in the status bar's live region.
         if let Some(n) = self.files.take_done() {
-            self.state.say(n);
+            self.state.say_finished(n);
         }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::dialog::return_from_system_dialog(&ctx, crate::owner::opened());
         crate::dialog::return_focus(&ctx, self.focused);
         if focused && !self.focused {
             self.recheck = true;
@@ -2446,6 +2493,409 @@ mod clicks {
         }
     }
 
+    /// #844: a click that was waiting while Locus was busy reaches nothing
+    /// once a question is asked, however soon after.
+    #[test]
+    fn a_click_that_arrives_as_a_question_opens_selects_nothing() {
+        // `asked`: no question; asked as the click arrives; a frame before.
+        for asked in [None, Some(0), Some(1)] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            for _ in 0..3 {
+                rig.frame(vec![Event::PointerMoved(p)]);
+            }
+            if let Some(before) = asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+                for _ in 0..before {
+                    rig.frame(Vec::new());
+                }
+            }
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![button(true), button(false)]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let selected = rig.app.state.selected().len();
+            assert_eq!(selected, usize::from(asked.is_none()), "{asked:?}");
+        }
+    }
+
+    /// #844: nor does a key that was waiting.
+    #[test]
+    fn a_key_that_arrives_as_a_question_opens_deletes_nothing() {
+        for asked in [false, true] {
+            let mut rig = Rig::new();
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(0.0, 0.0),
+                    },
+                });
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect);
+            rig.click(p);
+            assert_eq!(rig.app.state.selected().len(), 1);
+            if asked {
+                let settings = &mut rig.app.settings;
+                assert!(
+                    rig.app
+                        .state
+                        .choose_profile(Some("lightburn".into()), settings)
+                );
+            }
+            rig.frame(vec![Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            let left = rig.app.state.document().entities().len();
+            assert_eq!(left, usize::from(asked), "asked: {asked}");
+        }
+    }
+
+    /// #844: a question opened while the user was in a window of its own
+    /// brings that window back however it is answered, and takes nothing
+    /// from another program.
+    #[test]
+    fn a_window_covered_by_a_question_comes_back() {
+        use std::{cell::Cell, rc::Rc};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Update,
+            Keep,
+            Escape,
+            Enter,
+            /// The greyed window was clicked while the question was open.
+            Greyed,
+            /// The answer opens a window of its own.
+            Opens,
+            /// A second question follows the first.
+            Chain,
+            /// Answered after the user left for another program.
+            Away,
+            /// The window was closed while the question was open.
+            Closed,
+            /// The user was in the main window, not the Export one.
+            FromMain,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Window {
+            Export,
+            Preferences,
+            Pane,
+        }
+        let all = [
+            Then::Update,
+            Then::Keep,
+            Then::Escape,
+            Then::Enter,
+            Then::Greyed,
+            Then::Opens,
+            Then::Chain,
+            Then::Away,
+            Then::Closed,
+            Then::FromMain,
+        ];
+        let windows = [Window::Export, Window::Preferences, Window::Pane];
+        for (window, then) in windows.into_iter().flat_map(|w| all.map(|t| (w, t))) {
+            let mut rig = Rig::new();
+            rig.ctx.set_embed_viewports(false);
+            let start = match window {
+                Window::Export => "Export ",
+                Window::Preferences => "Preferences",
+                Window::Pane => "Inspector",
+            };
+            // The window under test, when drawn: its id, and has it focus?
+            let export: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
+            let in_export = Rc::new(Cell::new(false));
+            let (seen, has_focus) = (export.clone(), in_export.clone());
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let title = window.builder.title.clone().unwrap_or_default();
+                let is_export = title.starts_with(start);
+                if is_export {
+                    seen.set(Some(id));
+                }
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    focused: is_export && has_focus.get(),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+            });
+            match window {
+                Window::Export => rig.app.state.view.shell.push(crate::app::Shell::Export),
+                Window::Preferences => rig.app.preferences.open(),
+                Window::Pane => rig.app.undock(
+                    crate::layout::Tab::Inspector,
+                    Pos2::ZERO,
+                    vec2(300.0, 300.0),
+                ),
+            }
+            for _ in 0..4 {
+                rig.frame(vec![]);
+            }
+            let id = export.get().unwrap_or_else(|| panic!("{window:?}"));
+            // The user works in it, then a machine is picked there.
+            rig.focused = then == Then::FromMain;
+            in_export.set(then != Then::FromMain);
+            for _ in 0..2 {
+                rig.frame(vec![]);
+            }
+            let settings = &mut rig.app.settings;
+            assert!(
+                rig.app
+                    .state
+                    .choose_profile(Some("lightburn".into()), settings)
+            );
+            rig.frame(vec![]);
+            assert!(rig.app.state.view.profile_offer.is_some());
+            // The question brings the main window to the front.
+            rig.focused = true;
+            in_export.set(false);
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+
+            let mut second = rig.app.state.view.profile_offer.clone();
+            let mut asked = 0;
+            let mut count = |out: egui::FullOutput| {
+                if let Some(w) = out.viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
+            };
+            let button = |rig: &Rig, label: &str| {
+                rig.find_like(label)
+                    .first()
+                    .unwrap_or_else(|| panic!("no {label} button"))
+                    .1
+                    .center()
+            };
+            let press = |p, pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            if then == Then::Greyed {
+                in_export.set(true);
+                rig.focused = false;
+                count(rig.frame(vec![]));
+                in_export.set(false);
+                rig.focused = true;
+                for _ in 0..3 {
+                    count(rig.frame(vec![]));
+                }
+            }
+            let key = |key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            match then {
+                Then::Update
+                | Then::Keep
+                | Then::FromMain
+                | Then::Greyed
+                | Then::Opens
+                | Then::Chain => {
+                    let label = if then == Then::Update {
+                        "Update 1"
+                    } else {
+                        "Keep as they are"
+                    };
+                    let p = button(&rig, label);
+                    count(rig.frame(vec![Event::PointerMoved(p)]));
+                    count(rig.frame(vec![press(p, true)]));
+                    count(rig.frame(vec![press(p, false)]));
+                    if then == Then::Opens {
+                        rig.app.state.view.shell.push(crate::app::Shell::Profiles);
+                    }
+                    if then == Then::Chain {
+                        // The second question opens as the first closes.
+                        assert!(rig.app.state.view.profile_offer.is_none());
+                        rig.app.state.view.profile_offer = second.take();
+                        for _ in 0..3 {
+                            count(rig.frame(vec![]));
+                        }
+                        assert_eq!(asked, 0, "{window:?}: not between the two");
+                        let p = button(&rig, "Keep as they are");
+                        let mut after = |out: egui::FullOutput| {
+                            if let Some(w) = out.viewport_output.get(&id) {
+                                asked += w
+                                    .commands
+                                    .iter()
+                                    .filter(|c| **c == egui::ViewportCommand::Focus)
+                                    .count();
+                            }
+                        };
+                        after(rig.frame(vec![Event::PointerMoved(p)]));
+                        after(rig.frame(vec![press(p, true)]));
+                        after(rig.frame(vec![press(p, false)]));
+                    }
+                }
+                Then::Escape => count(rig.frame(vec![key(egui::Key::Escape)])),
+                Then::Enter => count(rig.frame(vec![key(egui::Key::Enter)])),
+                Then::Away => {
+                    rig.focused = false;
+                    count(rig.frame(vec![]));
+                    rig.app.state.view.profile_offer = None;
+                }
+                Then::Closed => {
+                    match window {
+                        Window::Export => rig.app.files.close_export(),
+                        Window::Preferences => rig.app.preferences.close_window(),
+                        Window::Pane => rig.app.windows.clear(),
+                    }
+                    rig.app.state.view.profile_offer = None;
+                }
+            }
+            for _ in 0..4 {
+                if let Some(w) = rig.frame(vec![]).viewport_output.get(&id) {
+                    asked += w
+                        .commands
+                        .iter()
+                        .filter(|c| **c == egui::ViewportCommand::Focus)
+                        .count();
+                }
+            }
+            assert!(
+                rig.app.state.view.profile_offer.is_none(),
+                "{window:?} {then:?}: answered"
+            );
+            let back = !matches!(
+                then,
+                Then::Opens | Then::Away | Then::Closed | Then::FromMain
+            );
+            assert_eq!(asked, usize::from(back), "{window:?} {then:?}");
+        }
+    }
+
+    /// The ribbon's EXPORT button, with the Export window in OS windows of
+    /// its own: it opens one, raises the one already open, and still works
+    /// after an export has been written and the focus has come back.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_export_button_opens_and_raises_the_window() {
+        use std::{cell::Cell, rc::Rc};
+        let mut rig = Rig::new();
+        rig.ctx.set_embed_viewports(false);
+        let shown: Rc<Cell<Option<egui::ViewportId>>> = Rc::default();
+        let seen = shown.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+            let id = window.ids.this;
+            seen.set(Some(id));
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                focused: false,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+        });
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        let button = rig
+            .find(egui::Role::Button, "EXPORT")
+            .first()
+            .copied()
+            .expect("the button")
+            .center();
+        rig.click(button);
+        let id = shown.get().expect("opened");
+
+        // Open, and behind the main window.
+        let press = |pressed| Event::PointerButton {
+            pos: button,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut raised = 0;
+        for events in [
+            vec![Event::PointerMoved(button)],
+            vec![press(true)],
+            vec![press(false)],
+            vec![],
+            vec![],
+        ] {
+            if let Some(w) = rig.frame(events).viewport_output.get(&id) {
+                raised += w
+                    .commands
+                    .iter()
+                    .filter(|c| **c == egui::ViewportCommand::Focus)
+                    .count();
+            }
+        }
+        assert_eq!(raised, 1, "brought to the front");
+
+        // Closed, a PNG written, then a click that arrives whole, in the
+        // frame the focus comes back.
+        rig.app.files.close_export();
+        rig.app.state.view.shell.push(crate::app::Shell::ExportPng);
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        rig.app.files.close_export();
+        rig.focused = false;
+        rig.frame(vec![Event::PointerGone]);
+        rig.focused = true;
+        shown.set(None);
+        rig.frame(vec![Event::PointerMoved(button), press(true), press(false)]);
+        for _ in 0..4 {
+            rig.frame(vec![]);
+        }
+        assert!(shown.get().is_some(), "opened again");
+    }
+
     /// #767: dropdowns on a small screen.
     mod small_windows {
         use super::*;
@@ -3045,6 +3495,1479 @@ mod clicks {
         cam.to_screen(Vec2::new(50.0, 0.0), rect)
     }
 
+    /// #847: every window and short message, opened and closed by each way
+    /// there is, three times over. One thing remembered from the last
+    /// opening is enough to leave the keyboard nowhere.
+    mod every_window {
+        use super::*;
+        use crate::actions::Shell;
+        use egui::{Key, ViewportId};
+        use std::{cell::RefCell, rc::Rc};
+
+        /// What the window system does: keys go to the window with the
+        /// focus, a new window takes it, and `Focus` moves it. A window
+        /// that closes leaves it with nobody.
+        #[derive(Default)]
+        struct Host {
+            focus: Option<ViewportId>,
+            /// This frame's own windows: id, title, the focused control.
+            drawn: Vec<(ViewportId, String, Option<String>)>,
+            before: Vec<ViewportId>,
+            keys: Vec<Event>,
+            close: Option<ViewportId>,
+        }
+
+        struct Desk {
+            rig: Rig,
+            host: Rc<RefCell<Host>>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum By {
+            Esc,
+            Cancel,
+            CloseButton,
+        }
+
+        /// A window of its own, by the start of its title, or a message over
+        /// the main window.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Window(&'static str),
+            Message,
+        }
+
+        struct Case {
+            name: &'static str,
+            kind: Kind,
+            /// The button that leaves without doing anything.
+            cancel: Option<&'static str>,
+            open: fn(&mut Desk),
+        }
+
+        impl Desk {
+            fn new() -> Self {
+                let mut rig = Rig::new();
+                rig.ctx.enable_accesskit();
+                rig.ctx.set_embed_viewports(false);
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: "Layer 2".to_owned(),
+                    colour: [200, 60, 40],
+                    operation: locus_doc::Operation::Draw,
+                });
+                let host = Rc::new(RefCell::new(Host {
+                    focus: Some(ViewportId::ROOT),
+                    ..Host::default()
+                }));
+                let shared = host.clone();
+                egui::Context::set_immediate_viewport_renderer(move |ctx, child| {
+                    let id = child.ids.this;
+                    let title = child.builder.title.clone().unwrap_or_default();
+                    let mut show = child.viewport_ui_cb;
+                    let mut info = egui::ViewportInfo::default();
+                    let (focused, events) = {
+                        let mut h = shared.borrow_mut();
+                        if !h.before.contains(&id) {
+                            h.focus = Some(id);
+                        }
+                        let focused = h.focus == Some(id);
+                        if h.close == Some(id) {
+                            h.close = None;
+                            info.events.push(egui::ViewportEvent::Close);
+                        }
+                        let events = if focused {
+                            std::mem::take(&mut h.keys)
+                        } else {
+                            Vec::new()
+                        };
+                        (focused, events)
+                    };
+                    let input = egui::RawInput {
+                        viewport_id: id,
+                        viewports: std::iter::once((id, info)).collect(),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 700.0))),
+                        focused,
+                        events,
+                        ..Default::default()
+                    };
+                    let mut has = None;
+                    let out = ctx
+                        .run_ui(input, |ui| {
+                            show(ui);
+                            has = ui.memory(|m| m.focused());
+                        })
+                        .cleared();
+                    let label = out.platform_output.accesskit_update.as_ref().and_then(|u| {
+                        let node = u.nodes.iter().find(|(i, _)| *i == u.focus)?;
+                        node.1.label().or(node.1.value()).map(str::to_owned)
+                    });
+                    let has = has.map(|_| label.unwrap_or_default());
+                    shared.borrow_mut().drawn.push((id, title, has));
+                });
+                let mut desk = Self { rig, host };
+                desk.frames(8);
+                desk
+            }
+
+            fn step(&mut self) {
+                let events = {
+                    let mut h = self.host.borrow_mut();
+                    self.rig.focused = h.focus == Some(ViewportId::ROOT);
+                    h.drawn.clear();
+                    if self.rig.focused {
+                        std::mem::take(&mut h.keys)
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let out = self.rig.frame(events);
+                let mut h = self.host.borrow_mut();
+                for (id, w) in &out.viewport_output {
+                    if w.commands.contains(&egui::ViewportCommand::Focus) {
+                        h.focus = Some(*id);
+                    }
+                }
+                let now: Vec<ViewportId> = h.drawn.iter().map(|d| d.0).collect();
+                if let Some(f) = h.focus
+                    && f != ViewportId::ROOT
+                    && !now.contains(&f)
+                {
+                    h.focus = None;
+                }
+                h.before = now;
+            }
+
+            fn frames(&mut self, n: usize) {
+                for _ in 0..n {
+                    self.step();
+                }
+            }
+
+            fn key(&mut self, key: Key, modifiers: Modifiers) {
+                self.host
+                    .borrow_mut()
+                    .keys
+                    .extend([true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }));
+                self.frames(3);
+            }
+
+            /// As a menu chosen with the keyboard does.
+            fn ask(&mut self, what: Shell) {
+                self.key(Key::F9, Modifiers::NONE);
+                self.rig.app.state.view.shell.push(what);
+            }
+
+            fn window(&self, title: &str) -> Option<(ViewportId, Option<String>)> {
+                let h = self.host.borrow();
+                let found = h.drawn.iter().find(|d| d.1.starts_with(title));
+                found.map(|d| (d.0, d.2.clone()))
+            }
+
+            fn is_open(&self, kind: Kind) -> bool {
+                match kind {
+                    Kind::Window(title) => self.window(title).is_some(),
+                    Kind::Message => crate::dialog::modal_open(&self.rig.ctx),
+                }
+            }
+
+            /// The control the keyboard is on in the window under test.
+            fn holds(&self, kind: Kind) -> Result<String, &'static str> {
+                match kind {
+                    Kind::Window(title) => {
+                        let (id, has) = self.window(title).ok_or("not open")?;
+                        if self.host.borrow().focus != Some(id) {
+                            return Err("the window has not got the focus");
+                        }
+                        has.ok_or("nothing in it has the keyboard")
+                    }
+                    Kind::Message => {
+                        if !self.is_open(kind) {
+                            return Err("not open");
+                        }
+                        if self.host.borrow().focus != Some(ViewportId::ROOT) {
+                            return Err("the main window has not got the focus");
+                        }
+                        let id = self.rig.ctx.memory(|m| m.focused());
+                        let r = id.and_then(|id| self.rig.ctx.read_response(id));
+                        match r {
+                            Some(r) if r.layer_id.order == egui::Order::Foreground => {
+                                Ok(format!("{:?}", r.id))
+                            }
+                            _ => Err("nothing in it has the keyboard"),
+                        }
+                    }
+                }
+            }
+
+            fn open(&mut self, case: &Case) {
+                (case.open)(self);
+                // Long enough for a first export to be prepared and shown.
+                self.frames(20);
+            }
+
+            fn close(&mut self, case: &Case, by: By) -> Result<(), &'static str> {
+                match by {
+                    By::Esc => self.key(Key::Escape, Modifiers::NONE),
+                    By::Cancel => {
+                        let want = case.cancel.unwrap_or_default();
+                        let mut found = false;
+                        for _ in 0..80 {
+                            let on = match case.kind {
+                                Kind::Window(t) => self.window(t).and_then(|w| w.1),
+                                Kind::Message => {
+                                    let id = self.rig.ctx.memory(|m| m.focused());
+                                    id.and_then(|id| {
+                                        self.rig.ctx.viewport(|v| {
+                                            v.prev_pass.widgets.info(id)?.label.clone()
+                                        })
+                                    })
+                                }
+                            };
+                            if on.as_deref() == Some(want) {
+                                found = true;
+                                break;
+                            }
+                            self.key(Key::Tab, Modifiers::NONE);
+                        }
+                        if !found {
+                            return Err("Tab never reaches its cancel button");
+                        }
+                        self.key(Key::Enter, Modifiers::NONE);
+                    }
+                    By::CloseButton => {
+                        let Kind::Window(title) = case.kind else {
+                            return Ok(());
+                        };
+                        self.host.borrow_mut().close = self.window(title).map(|w| w.0);
+                        self.frames(1);
+                    }
+                }
+                self.frames(8);
+                if self.is_open(case.kind) {
+                    return Err("still open");
+                }
+                Ok(())
+            }
+
+            /// The main window has the focus, and Tab moves in it.
+            fn back(&mut self) -> Result<(), &'static str> {
+                if self.host.borrow().focus != Some(ViewportId::ROOT) {
+                    return Err("the main window did not get the focus back");
+                }
+                self.key(Key::Tab, Modifiers::NONE);
+                let id = self.rig.ctx.memory(|m| m.focused());
+                if id.and_then(|id| self.rig.ctx.read_response(id)).is_none() {
+                    return Err("Tab does nothing in the main window");
+                }
+                Ok(())
+            }
+        }
+
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let image = image::GrayImage::new(width, height);
+            if let Err(e) = image.write_to(&mut out, image::ImageFormat::Png) {
+                panic!("{e}");
+            }
+            out.into_inner()
+        }
+
+        fn cases() -> Vec<Case> {
+            use Kind::{Message, Window};
+            let case = |name, kind, cancel, open| Case {
+                name,
+                kind,
+                cancel,
+                open,
+            };
+            vec![
+                case("Export", Window("Export "), Some("Cancel"), |d| {
+                    d.key(Key::E, Modifiers::COMMAND)
+                }),
+                case("Export PNG", Window("Export "), Some("Cancel"), |d| {
+                    d.ask(Shell::ExportPng)
+                }),
+                case("Preferences", Window("Preferences"), None, |d| {
+                    d.key(Key::Comma, Modifiers::COMMAND)
+                }),
+                case("Machine profiles", Window("Machine profiles"), None, |d| {
+                    d.ask(Shell::Profiles)
+                }),
+                case("MCP server", Window("MCP server"), None, |d| {
+                    d.ask(Shell::Mcp)
+                }),
+                case("Plugin manager", Window("Plugin manager"), None, |d| {
+                    d.ask(Shell::PluginManager)
+                }),
+                case(
+                    "Plugin README",
+                    Window("Example: README"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.plugins.readme_for_test();
+                    },
+                ),
+                case("Auto trace", Window("Auto trace"), Some("Cancel"), |d| {
+                    if d.rig.app.state.document().images().is_empty() {
+                        let app = &mut d.rig.app;
+                        app.files.image_for_test(&mut app.state, png(8, 8));
+                        d.frames(6);
+                        d.key(Key::Enter, Modifiers::NONE);
+                    }
+                    d.ask(Shell::AutoTrace);
+                }),
+                case(
+                    "Export library",
+                    Window("Export library"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.library_io.open_export();
+                    },
+                ),
+                case(
+                    "Import library",
+                    Window("Import library"),
+                    Some("Close"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        let text = locus_export::library::write(
+                            &locus_export::library::Library::default(),
+                        );
+                        let app = &mut d.rig.app;
+                        let why = app
+                            .library_io
+                            .start_import("x.locuslib", &text, &app.settings);
+                        assert_eq!(why, None);
+                    },
+                ),
+                case(
+                    "A library is there already",
+                    Window("A library is there already"),
+                    Some("Cancel"),
+                    |d| {
+                        d.key(Key::F9, Modifiers::NONE);
+                        d.rig.app.library_folder.ask_for_test();
+                    },
+                ),
+                case("Error", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_error_for_test("It went wrong.");
+                }),
+                case("Restored", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_notice_for_test(true);
+                }),
+                case("Reference imported", Message, Some("OK"), |d| {
+                    d.rig.app.files.set_notice_for_test(false);
+                }),
+                case("Large image", Message, Some("Cancel"), |d| {
+                    let app = &mut d.rig.app;
+                    app.files.image_for_test(&mut app.state, png(20_000, 4));
+                }),
+                case("Unsaved changes", Message, Some("Cancel"), |d| {
+                    d.rig.app.files.ask_unsaved_for_test();
+                }),
+                case("Delete layer", Message, Some("Cancel"), |d| {
+                    let layer = d.rig.app.state.active_layer();
+                    let Ok(plan) = d.rig.app.state.document().layer_deletion(layer) else {
+                        panic!("no plan")
+                    };
+                    d.rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+                }),
+                case(
+                    "Update layers for the machine",
+                    Message,
+                    Some("Keep as they are"),
+                    |d| {
+                        let app = &mut d.rig.app;
+                        app.state.choose_profile(None, &app.settings);
+                        d.frames(3);
+                        let app = &mut d.rig.app;
+                        app.state
+                            .choose_profile(Some("lightburn".into()), &app.settings);
+                    },
+                ),
+                case("Turn on the MCP server", Message, Some("Cancel"), |d| {
+                    d.rig.app.mcp.ask_enable_for_test();
+                }),
+                case("Plugins message", Message, Some("OK"), |d| {
+                    d.rig.app.plugins.say_for_test();
+                }),
+            ]
+        }
+
+        /// #847: the order of the note the fault was found with, with no
+        /// window left open: Tab, the Objects list and Esc, then Export
+        /// opened and closed twice, then a PNG from the search box.
+        #[test]
+        fn the_test_notes_order_takes_the_keyboard() {
+            use crate::file_io::work::test_hooks;
+            test_hooks::THREADED.set(true);
+            fn run(desk: &mut Desk, n: usize) {
+                for _ in 0..n {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    desk.step();
+                }
+            }
+            fn add(desk: &mut Desk, geom: locus_doc::Geom) {
+                let _ = desk.rig.app.state.apply(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                });
+                run(desk, 3);
+            }
+            let point = |x| locus_doc::Geom::Point {
+                pos: locus_geom::Vec2::new(x, x),
+            };
+            let mut bad = Vec::new();
+            // Done before the first pass, during it, and much later.
+            for release in [None, Some(0), Some(1), Some(40)] {
+                // Passes left before each Esc, and whether something is drawn
+                // between the last Esc and the PNG.
+                for (pause, drawn) in [(40, false), (40, true), (1, false), (1, true)] {
+                    let mut desk = Desk::new();
+                    desk.key(Key::Tab, Modifiers::NONE);
+                    add(&mut desk, point(0.0));
+                    add(
+                        &mut desk,
+                        locus_doc::Geom::Circle {
+                            center: locus_doc::EntityId::new(3),
+                            radius: 222.0,
+                        },
+                    );
+                    desk.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+                    desk.key(Key::Escape, Modifiers::NONE);
+                    test_hooks::QUICK_DONE.set(true);
+                    for turn in 0..2 {
+                        desk.key(Key::E, Modifiers::COMMAND);
+                        run(&mut desk, pause);
+                        assert!(desk.window("Export ").is_some(), "Ctrl+E {turn}");
+                        desk.key(Key::Escape, Modifiers::NONE);
+                        run(&mut desk, 8);
+                        assert!(desk.window("Export ").is_none(), "Esc {turn}");
+                    }
+                    if drawn {
+                        add(&mut desk, point(-300.0));
+                        run(&mut desk, 40);
+                    }
+                    desk.host
+                        .borrow_mut()
+                        .keys
+                        .push(Event::PointerMoved(pos2(700.0, 400.0)));
+                    run(&mut desk, 2);
+                    desk.key(Key::S, Modifiers::NONE);
+                    desk.host
+                        .borrow_mut()
+                        .keys
+                        .push(Event::Text("export png".to_owned()));
+                    run(&mut desk, 2);
+                    test_hooks::QUICK_DONE.set(release.is_none());
+                    let go = release.map(|_| {
+                        let (go, wait) = std::sync::mpsc::channel();
+                        test_hooks::HOLD.set(Some(wait));
+                        go
+                    });
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    if let (Some(go), Some(n)) = (go, release) {
+                        desk.frames(n);
+                        drop(go);
+                    }
+                    run(&mut desk, 60);
+                    // The PNG was made afresh, not reused.
+                    assert!(test_hooks::HOLD.take().is_none(), "{release:?}");
+                    let has = desk.holds(Kind::Window("Export "));
+                    if has.as_deref() != Ok("Export\u{2026}") {
+                        bad.push(format!("{release:?} {pause} {drawn}: {has:?}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// An Export window left open behind the main one does not hear the
+        /// main window's Esc: it stays open, with the keyboard where it was
+        /// when brought back.
+        #[test]
+        fn esc_in_the_main_window_leaves_export_open() {
+            let mut desk = Desk::new();
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(8);
+            desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+            desk.key(Key::Escape, Modifiers::NONE);
+            desk.frames(8);
+            let id = desk.window("Export ").map(|w| w.0);
+            assert!(id.is_some(), "still open");
+            desk.host.borrow_mut().focus = id;
+            desk.frames(3);
+            assert_eq!(
+                desk.holds(Kind::Window("Export ")).as_deref(),
+                Ok("Export\u{2026}")
+            );
+        }
+
+        /// #847: each format's Export window, however it is asked for, has
+        /// the keyboard on Export… whether it was made afresh or reused,
+        /// however long preparing took, and whether the window was closed or
+        /// still open behind the main one. The drawing is the size the fault
+        /// was found on, a circle 444 mm across, and the work runs on a real
+        /// thread.
+        #[test]
+        fn every_export_takes_the_keyboard() {
+            use crate::file_io::work::test_hooks;
+            test_hooks::THREADED.set(true);
+            #[derive(Clone, Copy, Debug)]
+            enum Route {
+                CtrlE,
+                Search,
+                Menu,
+            }
+            fn add(desk: &mut Desk, geom: locus_doc::Geom) {
+                let _ = desk.rig.app.state.apply(&locus_doc::Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                });
+                desk.frames(3);
+            }
+            fn point(x: f64) -> locus_doc::Geom {
+                locus_doc::Geom::Point {
+                    pos: locus_geom::Vec2::new(x, x),
+                }
+            }
+            fn ask(desk: &mut Desk, route: Route, png: bool, turn: u8) {
+                // As after clicking back on the drawing.
+                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                match route {
+                    Route::CtrlE => desk.key(Key::E, Modifiers::COMMAND),
+                    Route::Menu => desk.ask(if png { Shell::ExportPng } else { Shell::Export }),
+                    Route::Search => {
+                        let at = pos2(700.0 + f32::from(turn), 400.0);
+                        desk.host.borrow_mut().keys.push(Event::PointerMoved(at));
+                        desk.frames(2);
+                        desk.key(Key::S, Modifiers::NONE);
+                        let words = if png { "export png" } else { "export\u{2026}" };
+                        desk.host
+                            .borrow_mut()
+                            .keys
+                            .push(Event::Text(words.to_owned()));
+                        desk.frames(2);
+                        desk.key(Key::Enter, Modifiers::NONE);
+                    }
+                }
+            }
+            // Ctrl+E has no PNG of its own.
+            let windows = [
+                (Route::CtrlE, "generic-svg"),
+                (Route::CtrlE, "generic-dxf"),
+                (Route::Search, "generic-svg"),
+                (Route::Search, "generic-dxf"),
+                (Route::Search, "png"),
+                (Route::Menu, "generic-svg"),
+                (Route::Menu, "generic-dxf"),
+                (Route::Menu, "png"),
+            ];
+            let mut bad = Vec::new();
+            for (route, format) in windows {
+                let png = format == "png";
+                // Done before the first pass, during it, and much later.
+                for release in [None, Some(0), Some(40)] {
+                    for left_open in [false, true] {
+                        let mut desk = Desk::new();
+                        add(&mut desk, point(0.0));
+                        add(
+                            &mut desk,
+                            locus_doc::Geom::Circle {
+                                center: locus_doc::EntityId::new(3),
+                                radius: 222.0,
+                            },
+                        );
+                        if !png {
+                            let app = &mut desk.rig.app;
+                            assert!(
+                                app.state
+                                    .choose_profile(Some(format.to_owned()), &app.settings)
+                            );
+                        }
+                        let turns = ["first", "changed", "reused", "changed again"];
+                        for (turn, what) in (0..).zip(turns) {
+                            if what.starts_with("changed") {
+                                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                                add(&mut desk, point(-300.0 - f64::from(turn)));
+                                // Drawing takes a moment: a window still
+                                // open prepares again behind the main one.
+                                for _ in 0..40 {
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                    desk.step();
+                                }
+                            }
+                            test_hooks::QUICK_DONE.set(release.is_none());
+                            let go = release.map(|_| {
+                                let (go, wait) = std::sync::mpsc::channel();
+                                test_hooks::HOLD.set(Some(wait));
+                                go
+                            });
+                            ask(&mut desk, route, png, turn);
+                            if let (Some(go), Some(n)) = (go, release) {
+                                desk.frames(n);
+                                drop(go);
+                            }
+                            for _ in 0..40 {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                desk.step();
+                            }
+                            test_hooks::HOLD.take();
+                            let kind = Kind::Window("Export ");
+                            let has = desk.holds(kind);
+                            if has.as_deref() != Ok("Export\u{2026}") {
+                                bad.push(format!(
+                                    "{route:?} {format} {release:?} open {left_open} {what}: \
+                                     {has:?}"
+                                ));
+                            }
+                            if !left_open {
+                                desk.host.borrow_mut().focus = desk.window("Export ").map(|w| w.0);
+                                desk.key(Key::Escape, Modifiers::NONE);
+                                desk.frames(8);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{} failed: {:#?}", bad.len(), bad);
+        }
+
+        #[test]
+        fn takes_the_keyboard_every_time_and_gives_it_back() {
+            let mut faults = Vec::new();
+            for case in cases() {
+                let mut desk = Desk::new();
+                let mut ways = vec![By::Esc];
+                if case.cancel.is_some() {
+                    ways.push(By::Cancel);
+                }
+                if matches!(case.kind, Kind::Window(_)) {
+                    ways.push(By::CloseButton);
+                }
+                let mut fault = |what: String| {
+                    let line = format!("{}: {what}", case.name);
+                    if !faults.contains(&line) {
+                        faults.push(line);
+                    }
+                };
+                for round in 0..3 {
+                    for by in &ways {
+                        desk.open(&case);
+                        if let Err(e) = desk.holds(case.kind) {
+                            fault(format!("opening before {by:?}: {e} (round {round})"));
+                        }
+                        if let Err(e) = desk.close(&case, *by) {
+                            fault(format!("{by:?}: {e} (round {round})"));
+                            desk = Desk::new();
+                            continue;
+                        }
+                        if let Err(e) = desk.back() {
+                            fault(format!("after {by:?}: {e} (round {round})"));
+                        }
+                    }
+                }
+                // Straight after it closed, with no frame between.
+                desk = Desk::new();
+                desk.open(&case);
+                desk.key(Key::Escape, Modifiers::NONE);
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    fault(format!("straight after: {e}"));
+                }
+                let _ = desk.close(&case, By::Esc);
+                // A system dialog in between.
+                let _ = crate::owner::file_dialog();
+                desk.host.borrow_mut().focus = None;
+                desk.frames(4);
+                desk.host.borrow_mut().focus = Some(ViewportId::ROOT);
+                desk.frames(4);
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    fault(format!("after a system dialog: {e}"));
+                }
+            }
+            // One kind of window straight after another, in one run.
+            let mut desk = Desk::new();
+            for case in cases() {
+                desk.open(&case);
+                if let Err(e) = desk.holds(case.kind) {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                }
+                if let Err(e) = desk.close(&case, By::Esc) {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                    desk = Desk::new();
+                } else if let Err(e) = desk.back() {
+                    faults.push(format!("{}: after the others: {e}", case.name));
+                }
+            }
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+    }
+
+    /// #847: every Tab stop, in every pane, shows where the keyboard is.
+    mod focus_is_seen {
+        use super::*;
+        use crate::layout::Tab;
+        use egui::Key;
+
+        /// The shapes the last frame drew in the focus colour, with the part
+        /// of the window each was allowed to paint.
+        fn rings(out: &egui::FullOutput, colour: egui::Color32) -> Vec<(Rect, Rect)> {
+            fn walk(
+                s: &egui::Shape,
+                clip: Rect,
+                colour: egui::Color32,
+                to: &mut Vec<(Rect, Rect)>,
+            ) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, colour, to)),
+                    egui::Shape::Rect(r) if r.stroke.color == colour && r.stroke.width >= 2.0 => {
+                        to.push((r.rect, clip));
+                    }
+                    _ => {}
+                }
+            }
+            let mut to = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, c.clip_rect, colour, &mut to);
+            }
+            to
+        }
+
+        /// A frame without the boxes the rig paints over widgets to record
+        /// their names, for reading colours. The names come back after.
+        fn clean_frame(rig: &mut Rig) -> egui::FullOutput {
+            let boxes = |ctx: &egui::Context, on: bool| {
+                ctx.all_styles_mut(|s| {
+                    s.debug.show_interactive_widgets = on;
+                    s.debug.warn_if_rect_changes_id = on && cfg!(debug_assertions);
+                });
+            };
+            boxes(&rig.ctx, false);
+            // The second: a warning is about the frame before.
+            rig.frame(Vec::new());
+            let out = rig.frame(Vec::new());
+            boxes(&rig.ctx, true);
+            rig.frame(Vec::new());
+            out
+        }
+
+        /// The colour the rectangles of a frame leave at `p`. Words and
+        /// icons are not looked at: a ring is compared with fills and edges.
+        /// Nor is a pane's own outline, in the ring's colour round the whole
+        /// of the ring: it is a focus mark itself.
+        fn colour_at(
+            out: &egui::FullOutput,
+            base: egui::Color32,
+            p: Pos2,
+            (colour, ring): (egui::Color32, Rect),
+        ) -> egui::Color32 {
+            fn over(top: egui::Color32, under: egui::Color32) -> egui::Color32 {
+                let keep = f32::from(255 - top.a()) / 255.0;
+                let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * keep).round() as u8;
+                egui::Color32::from_rgb(
+                    mix(top.r(), under.r()),
+                    mix(top.g(), under.g()),
+                    mix(top.b(), under.b()),
+                )
+            }
+            fn walk(s: &egui::Shape, p: Pos2, pane: (egui::Color32, Rect), at: &mut egui::Color32) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, p, pane, at)),
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == pane.0
+                            && r.rect.width() > pane.1.width() + 4.0
+                            && r.rect.expand(1.0).contains_rect(pane.1) => {}
+                    egui::Shape::Rect(r) => {
+                        if r.rect.contains(p) {
+                            *at = over(r.fill, *at);
+                        }
+                        let w = r.stroke.width;
+                        let (out, within) = match r.stroke_kind {
+                            egui::StrokeKind::Inside => (r.rect, r.rect.shrink(w)),
+                            egui::StrokeKind::Outside => (r.rect.expand(w), r.rect),
+                            egui::StrokeKind::Middle => {
+                                (r.rect.expand(w / 2.0), r.rect.shrink(w / 2.0))
+                            }
+                        };
+                        if w > 0.0 && out.contains(p) && !within.contains(p) {
+                            *at = over(r.stroke.color, *at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut at = base;
+            for c in &out.shapes {
+                if c.clip_rect.contains(p) {
+                    walk(&c.shape, p, (colour, ring), &mut at);
+                }
+            }
+            at
+        }
+
+        /// WCAG 2 contrast of two opaque colours.
+        fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+            let light = |c: egui::Color32| {
+                let lin = |v: u8| {
+                    let v = f32::from(v) / 255.0;
+                    if v <= 0.040_45 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+            };
+            let (a, b) = (light(a), light(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        /// Does the ring stand out from what is just inside and just outside
+        /// it, on every side (3:1, WCAG 1.4.11)? `ring` is the edge its
+        /// stroke starts from; `inner` and `outer` are how far outward of it to look.
+        fn hidden(
+            rig: &Rig,
+            out: &egui::FullOutput,
+            ring: Rect,
+            (inner, outer): (f32, f32),
+        ) -> Option<String> {
+            let visuals = rig.ctx.global_style().visuals.clone();
+            let (colour, base) = (visuals.selection.stroke.color, visuals.panel_fill);
+            let c = ring.center();
+            for (side, at, away) in [
+                ("left", pos2(ring.left(), c.y), vec2(-1.0, 0.0)),
+                ("right", pos2(ring.right(), c.y), vec2(1.0, 0.0)),
+                ("top", pos2(c.x, ring.top()), vec2(0.0, -1.0)),
+                ("bottom", pos2(c.x, ring.bottom()), vec2(0.0, 1.0)),
+            ] {
+                for (where_, step) in [("inside", inner), ("outside", outer)] {
+                    let p = at + away * step;
+                    if !rig.ctx.content_rect().contains(p) {
+                        continue;
+                    }
+                    let ratio = contrast(colour, colour_at(out, base, p, (colour, ring)));
+                    if ratio < 3.0 {
+                        return Some(format!("ring {ratio:.2}:1 {where_} its {side} edge"));
+                    }
+                }
+            }
+            None
+        }
+
+        fn name(rig: &Rig, id: egui::Id) -> String {
+            rig.ctx.viewport(|v| {
+                let at = v.prev_pass.widgets.get(id).map(|w| w.rect);
+                let what = v
+                    .prev_pass
+                    .widgets
+                    .info(id)
+                    .map(|i| format!("{:?} {:?}", i.role, i.label.clone().unwrap_or_default()));
+                format!("{} at {at:?}", what.unwrap_or_else(|| "unnamed".to_owned()))
+            })
+        }
+
+        /// What is wrong with the stop the keyboard is on, if anything.
+        fn fault(rig: &mut Rig, id: egui::Id) -> Option<String> {
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let rings = rings(&out, colour);
+            if Some(id) == rig.app.state.view.canvas_id {
+                let pane = rig.app.state.view.rect;
+                let outlined = rings.iter().any(|(r, _)| r.expand(4.0).contains_rect(pane));
+                return (!outlined).then(|| "the drawing has no outline".to_owned());
+            }
+            let Some(w) = rig.ctx.read_response(id) else {
+                return Some("no widget".to_owned());
+            };
+            if name(rig, id).contains("\"Objects list\"") {
+                // Its own outline, and no second one.
+                let round = rings
+                    .iter()
+                    .filter(|(r, _)| r.expand(6.0).contains_rect(w.rect))
+                    .filter(|(r, _)| w.rect.expand(6.0).contains_rect(*r))
+                    .count();
+                return (round != 1).then(|| format!("{round} outlines round the list"));
+            }
+            if !w.interact_rect.is_positive() {
+                return Some("out of view".to_owned());
+            }
+            if w.rect.width() <= 2.0 {
+                // A pane's own stop: the outline round the pane.
+                let outlined = rings
+                    .iter()
+                    .any(|(r, _)| r.expand(4.0).contains(w.rect.min) && r.width() > 50.0);
+                return (!outlined).then(|| "the pane has no outline".to_owned());
+            }
+            let round = w.rect.expand(crate::theme::FOCUS_GAP);
+            let ringed = rings.iter().find(|(r, clip)| {
+                (r.min - round.min).length() < 1.0
+                    && (r.max - round.max).length() < 1.0
+                    && clip.intersect(*r).is_positive()
+            });
+            let Some((ring, _)) = ringed else {
+                return Some("nothing drawn".to_owned());
+            };
+            let ring = *ring;
+            // A widget under a form window: the window hides its ring.
+            if rig.ctx.layer_id_at(w.rect.center()) != Some(w.layer_id) {
+                return None;
+            }
+            let clean = clean_frame(rig);
+            hidden(rig, &clean, ring, (-0.5, crate::theme::FOCUS_RING + 0.5))
+        }
+
+        /// Tab round the whole window; every stop that shows nothing.
+        fn walk(rig: &mut Rig) -> (std::collections::HashSet<egui::Id>, Vec<String>) {
+            let mut seen = std::collections::HashSet::new();
+            let mut faults = Vec::new();
+            for _ in 0..800 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                for _ in 0..20 {
+                    rig.frame(Vec::new());
+                }
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if !seen.insert(id) {
+                    break;
+                }
+                if let Some(f) = fault(rig, id) {
+                    faults.push(format!("{}: {f}", name(rig, id)));
+                }
+            }
+            (seen, faults)
+        }
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..10 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn drawn(layers: usize) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            for i in 1..layers {
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: format!("Layer {}", i + 1),
+                    colour: [200, 60, 40],
+                    operation: locus_doc::Operation::Draw,
+                });
+            }
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            settle(&mut rig);
+            rig
+        }
+
+        fn check(rig: &mut Rig, what: &str, at_least: usize) {
+            let (seen, faults) = walk(rig);
+            let stops = seen.len();
+            assert!(stops >= at_least, "{what}: only {stops} stops");
+            assert!(
+                faults.is_empty(),
+                "{what}: {} of {stops} stops show nothing:\n{}",
+                faults.len(),
+                faults.join("\n")
+            );
+        }
+
+        #[test]
+        fn every_stop_of_the_standard_window_in_both_themes() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    settle(&mut rig);
+                    check(&mut rig, &format!("{theme:?} high {high}"), 80);
+                }
+            }
+        }
+
+        #[test]
+        fn every_stop_with_many_layers_is_scrolled_into_view() {
+            check(&mut drawn(24), "24 layers", 200);
+        }
+
+        #[test]
+        fn every_stop_of_every_pane() {
+            for tab in [
+                Tab::Constraints,
+                Tab::Parameters,
+                Tab::Shortcuts,
+                Tab::History,
+                Tab::Brushes,
+                Tab::Colours,
+                Tab::MachinePreview,
+            ] {
+                let mut rig = drawn(2);
+                rig.app.toggle_tab(tab);
+                settle(&mut rig);
+                check(&mut rig, tab.title(), 40);
+            }
+        }
+
+        #[test]
+        fn every_stop_with_the_panes_moved() {
+            let mut rig = drawn(2);
+            let Some(at) = rig.app.dock.find_tab(&Tab::Browser) else {
+                panic!("no Browser")
+            };
+            rig.app.dock.remove_tab(at);
+            let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                panic!("no Inspector")
+            };
+            let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                panic!("no leaf")
+            };
+            leaf.append_tab(Tab::Browser);
+            settle(&mut rig);
+            check(&mut rig, "Browser over the Inspector", 60);
+        }
+
+        #[test]
+        fn every_stop_with_drawing_tools_and_a_selection() {
+            for tool in [Tool::Line, Tool::Paint] {
+                let mut rig = drawn(2);
+                rig.app.state.set_tool(tool);
+                settle(&mut rig);
+                check(&mut rig, &format!("{tool:?}"), 40);
+            }
+            let mut rig = Rig::with_a_selected_line();
+            settle(&mut rig);
+            check(&mut rig, "a selected line", 60);
+        }
+
+        #[test]
+        fn every_stop_of_the_form_windows() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    form_windows(theme, high);
+                }
+            }
+        }
+
+        fn form_windows(theme: egui::Theme, high: bool) {
+            use crate::actions::Shell;
+            let themed = || {
+                let mut rig = drawn(2);
+                rig.ctx.set_theme(theme);
+                crate::theme::set_high_contrast(&rig.ctx, high);
+                settle(&mut rig);
+                rig
+            };
+            let (without, _) = walk(&mut themed());
+            for what in [
+                Shell::Preferences,
+                Shell::Export,
+                Shell::Profiles,
+                Shell::PluginManager,
+                Shell::Mcp,
+            ] {
+                let mut rig = themed();
+                rig.app.state.view.shell.push(what);
+                settle(&mut rig);
+                let (seen, faults) = walk(&mut rig);
+                let own = seen.difference(&without).count();
+                assert!(own > 0, "{what:?}: Tab never got into the window");
+                assert!(
+                    faults.is_empty(),
+                    "{what:?} {theme:?} high {high}:\n{}",
+                    faults.join("\n")
+                );
+            }
+        }
+
+        #[test]
+        fn a_dialog_and_after_it() {
+            let mut rig = drawn(2);
+            let layer = rig.app.state.active_layer();
+            let Ok(plan) = rig.app.state.document().layer_deletion(layer) else {
+                panic!("no plan")
+            };
+            rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+            settle(&mut rig);
+            assert!(crate::dialog::modal_open(&rig.ctx));
+            check(&mut rig, "Delete layer", 1);
+            rig.key(Key::Escape, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(!crate::dialog::modal_open(&rig.ctx));
+            check(&mut rig, "after the dialog", 80);
+        }
+
+        #[test]
+        fn every_stop_with_the_objects_list_open() {
+            let mut rig = drawn(2);
+            rig.open_objects();
+            check(&mut rig, "Objects open", 80);
+        }
+
+        /// The cursor's row in the Objects list, selected and so filled.
+        #[test]
+        fn the_objects_row_mark_stands_out_from_its_fill() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    rig.open_objects();
+                    rig.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+                    settle(&mut rig);
+                    rig.key(Key::Enter, Modifiers::NONE);
+                    settle(&mut rig);
+                    let out = clean_frame(&mut rig);
+                    let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+                    // Within the list, which has the keyboard.
+                    let list = rig
+                        .ctx
+                        .memory(|m| m.focused())
+                        .and_then(|id| rig.ctx.read_response(id));
+                    let Some(list) = list else {
+                        panic!("the list has no keyboard")
+                    };
+                    let marks: Vec<Rect> = rings(&out, colour)
+                        .into_iter()
+                        .map(|(r, _)| r)
+                        .filter(|r| list.rect.contains_rect(*r) && r.height() < 30.0)
+                        .collect();
+                    let [mark] = marks[..] else {
+                        panic!("{theme:?} {high}: {} row marks", marks.len())
+                    };
+                    let ring = crate::theme::FOCUS_RING;
+                    assert_eq!(
+                        hidden(&rig, &out, mark, (-(ring + 0.5), 0.5)),
+                        None,
+                        "{theme:?} high {high}"
+                    );
+                }
+            }
+        }
+
+        /// Tab until the stop that `want` takes.
+        fn tab_until(rig: &mut Rig, want: impl Fn(&str, Rect) -> bool) -> egui::Id {
+            for _ in 0..300 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(rig);
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if let Some(r) = rig.ctx.read_response(id)
+                    && want(&name(rig, id), r.rect)
+                {
+                    return id;
+                }
+            }
+            panic!("never reached");
+        }
+
+        /// The button Export opens on is filled with the ring's own colour:
+        /// without a gap the two read as one, slightly bigger, button.
+        #[test]
+        fn the_export_buttons_ring_stands_out_from_its_fill() {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                for high in [false, true] {
+                    let mut rig = drawn(2);
+                    rig.ctx.set_theme(theme);
+                    crate::theme::set_high_contrast(&rig.ctx, high);
+                    rig.app.state.view.shell.push(crate::actions::Shell::Export);
+                    settle(&mut rig);
+                    let export = tab_until(&mut rig, |s, _| s.contains("Export…"));
+                    assert_eq!(fault(&mut rig, export), None, "{theme:?} high {high}");
+                }
+            }
+        }
+
+        /// The rings in the next frame.
+        fn count(rig: &mut Rig) -> usize {
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            rings(&out, colour).len()
+        }
+
+        #[test]
+        fn a_click_draws_no_ring_and_the_next_tab_does() {
+            let mut rig = drawn(2);
+            let before = count(&mut rig);
+            for like in ["Sketch grid", "Merge overlaps"] {
+                let Some((_, r)) = rig.find_like(like).first().cloned() else {
+                    panic!("no {like}")
+                };
+                rig.click(r.center());
+                settle(&mut rig);
+                assert_eq!(count(&mut rig), before, "after clicking {like}");
+            }
+            // A number box keeps the focus after a click.
+            let boxes = rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter(|w| {
+                        v.prev_pass
+                            .widgets
+                            .info(w.id)
+                            .is_some_and(|i| i.role == egui::accesskit::Role::SpinButton)
+                    })
+                    .map(|w| w.rect.center())
+                    .collect::<Vec<_>>()
+            });
+            let Some(at) = boxes.first() else {
+                panic!("no number box")
+            };
+            rig.click(*at);
+            settle(&mut rig);
+            assert!(rig.ctx.memory(|m| m.focused()).is_some());
+            assert_eq!(count(&mut rig), before, "after clicking a number box");
+            rig.key(Key::Tab, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(count(&mut rig) > before, "no ring after Tab");
+        }
+
+        /// Tab about while something is open over the window: every stop on
+        /// a layer above the panels has its ring.
+        fn over_the_window(rig: &mut Rig, what: &str) {
+            let mut above = 0;
+            let mut faults = Vec::new();
+            for _ in 0..200 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(rig);
+                let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                let Some(w) = rig.ctx.read_response(id) else {
+                    continue;
+                };
+                if w.layer_id.order == egui::Order::Foreground {
+                    above += 1;
+                    if let Some(f) = fault(rig, id) {
+                        faults.push(format!("{}: {f}", name(rig, id)));
+                    }
+                }
+            }
+            assert!(above > 0, "{what}: Tab never got into it");
+            assert!(faults.is_empty(), "{what}:\n{}", faults.join("\n"));
+        }
+
+        #[test]
+        fn every_stop_in_a_menu_and_a_drop_down() {
+            for like in ["View", "None"] {
+                let mut rig = drawn(2);
+                let Some((_, r)) = rig.find_like(like).first().cloned() else {
+                    panic!("no {like}")
+                };
+                rig.click(r.center());
+                settle(&mut rig);
+                over_the_window(&mut rig, like);
+            }
+        }
+
+        #[test]
+        fn the_wheel_scrolls_away_from_the_focus_and_stays() {
+            let mut rig = drawn(24);
+            let mut low = None;
+            for _ in 0..500 {
+                rig.key(Key::Tab, Modifiers::NONE);
+                settle(&mut rig);
+                let id = rig.ctx.memory(|m| m.focused());
+                if let Some(id) = id
+                    && name(&rig, id).contains("Layer 24")
+                {
+                    low = Some(id);
+                    break;
+                }
+            }
+            let Some(id) = low else {
+                panic!("never reached Layer 24")
+            };
+            let top = |rig: &Rig| rig.ctx.read_response(id).map(|w| w.rect.top());
+            let was = top(&rig);
+            let Some(r) = rig.ctx.read_response(id).map(|w| w.rect) else {
+                panic!("gone")
+            };
+            rig.frame(vec![Event::PointerMoved(r.center())]);
+            rig.frame(vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 300.0),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            }]);
+            for _ in 0..40 {
+                rig.frame(Vec::new());
+            }
+            let moved = top(&rig);
+            assert!(moved > was, "the wheel did not scroll: {was:?} {moved:?}");
+            settle(&mut rig);
+            assert_eq!(top(&rig), moved, "it scrolled back");
+        }
+
+        /// A system dialog is the main window's: the window it was opened
+        /// from takes the focus back when it closes (#844).
+        #[test]
+        fn a_window_takes_the_focus_back_after_its_file_dialog() {
+            use std::{cell::Cell, rc::Rc};
+            let mut rig = drawn(1);
+            rig.ctx.set_embed_viewports(false);
+            let pick = Rc::new(Cell::new(false));
+            let now = pick.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    // The window the person is in.
+                    focused: true,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+                // As a button in this window would.
+                if now.take() {
+                    crate::owner::count();
+                }
+            });
+            rig.key(Key::Comma, Modifiers::COMMAND);
+            rig.focused = false;
+            let asked = |out: &egui::FullOutput| {
+                out.viewport_output.iter().any(|(id, v)| {
+                    *id != egui::ViewportId::ROOT
+                        && v.commands.contains(&egui::ViewportCommand::Focus)
+                })
+            };
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(!asked(&rig.frame(Vec::new())), "nothing asks while idle");
+            pick.set(true);
+            assert!(asked(&rig.frame(Vec::new())), "its window is brought back");
+            assert!(!asked(&rig.frame(Vec::new())), "once");
+        }
+
+        /// Each window keeps its own focused widget: only the one in use
+        /// shows a ring, and it is back after a question (#844).
+        #[test]
+        fn a_ring_in_the_window_in_use_only_and_back_after_a_message() {
+            use std::{cell::Cell, rc::Rc};
+            let mut rig = drawn(1);
+            rig.ctx.set_embed_viewports(false);
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let has_focus = Rc::new(Cell::new(false));
+            let in_window = Rc::new(Cell::new(0_usize));
+            let keys: Rc<std::cell::RefCell<Vec<Event>>> = Rc::default();
+            let (focus, count, sent) = (has_focus.clone(), in_window.clone(), keys.clone());
+            egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                    focused: focus.get(),
+                    events: sent.borrow_mut().drain(..).collect(),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+                count.set(rings(&out, colour).len());
+            });
+            let key = |key, pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            // Something in the main window has the focus, then Preferences.
+            for _ in 0..3 {
+                rig.key(Key::Tab, Modifiers::NONE);
+            }
+            settle(&mut rig);
+            let main_rings = |rig: &mut Rig| rings(&rig.frame(Vec::new()), colour).len();
+            assert_eq!(main_rings(&mut rig), 1, "the main window's ring");
+            rig.app.preferences.open();
+            rig.focused = false;
+            has_focus.set(true);
+            settle(&mut rig);
+            for _ in 0..3 {
+                keys.borrow_mut()
+                    .extend([key(Key::Tab, true), key(Key::Tab, false)]);
+                settle(&mut rig);
+            }
+            assert_eq!(in_window.get(), 1, "Preferences has the ring");
+            assert_eq!(main_rings(&mut rig), 0, "and the main window none");
+
+            let settings = &mut rig.app.settings;
+            assert!(
+                rig.app
+                    .state
+                    .choose_profile(Some("lightburn".into()), settings)
+            );
+            // The question brings the main window forward; a click that was
+            // waiting is dropped and doesn't turn the ring off.
+            rig.focused = true;
+            has_focus.set(false);
+            rig.frame(vec![Event::PointerButton {
+                pos: Pos2::new(5.0, 500.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }]);
+            settle(&mut rig);
+            assert_eq!(in_window.get(), 0, "no ring behind the question");
+            assert_eq!(main_rings(&mut rig), 1, "one ring, on the question");
+            rig.key(Key::Enter, Modifiers::NONE);
+            settle(&mut rig);
+            assert!(rig.app.state.view.profile_offer.is_none(), "answered");
+            rig.focused = false;
+            has_focus.set(true);
+            settle(&mut rig);
+            assert_eq!(in_window.get(), 1, "the ring is back in Preferences");
+            assert_eq!(main_rings(&mut rig), 0);
+        }
+
+        #[test]
+        fn the_pane_cycle_starts_at_the_drawing_when_nothing_has_the_focus() {
+            let mut rig = drawn(2);
+            rig.ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+            settle(&mut rig);
+            rig.key(Key::F6, Modifiers::CTRL | Modifiers::SHIFT);
+            settle(&mut rig);
+            let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                panic!("nothing focused")
+            };
+            assert!(
+                name(&rig, id).contains("Browser pane"),
+                "{}",
+                name(&rig, id)
+            );
+        }
+    }
+
     fn lines(rig: &Rig) -> usize {
         rig.app
             .state
@@ -3344,12 +5267,596 @@ mod clicks {
         rig
     }
 
+    /// #842: the Objects list from the keyboard, where only the rows in view
+    /// exist.
+    mod objects_list_keys {
+        use super::*;
+        use crate::layout::Tab;
+        use egui::{Key, accesskit};
+        use locus_doc::EntityId;
+
+        const LIST: &str = "Objects list";
+
+        /// `n` points, the Objects list open and nothing selected.
+        fn rig_with_points(n: i32) -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            let layer = rig.app.state.active_layer();
+            let commands = (0..n)
+                .map(|i| locus_doc::Command::AddEntity {
+                    layer,
+                    construction: false,
+                    style: Default::default(),
+                    geom: locus_doc::Geom::Point {
+                        pos: Vec2::new(f64::from(i % 100), f64::from(i / 100)),
+                    },
+                })
+                .collect();
+            let cmd = locus_doc::Command::Compound {
+                label: "Many points".to_owned(),
+                commands,
+            };
+            assert!(rig.app.state.apply(&cmd).is_ok());
+            rig.app.state.rebuild();
+            rig.open_objects();
+            rig.ctx.enable_accesskit();
+            rig
+        }
+
+        /// Two lines, the Objects list closed, as a file just opened.
+        fn drawn() -> Rig {
+            let mut rig = Rig::new();
+            rig.app.state.load(locus_doc::Document::new());
+            rig.app.state.set_tool(Tool::Line);
+            for p in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+                rig.app
+                    .state
+                    .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            rig.app.state.set_tool(Tool::Select);
+            rig.app.state.rebuild();
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            rig
+        }
+
+        fn click_empty_canvas(rig: &mut Rig) {
+            let r = rig.app.state.view.rect;
+            rig.click(pos2(r.center().x, r.bottom() - 80.0));
+        }
+
+        fn go(rig: &mut Rig) {
+            rig.key(Key::L, Modifiers::COMMAND | Modifiers::SHIFT);
+            for _ in 0..30 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn on_list(rig: &Rig) -> bool {
+            let focused = rig.ctx.memory(|m| m.focused());
+            focused.is_some_and(|f| {
+                rig.ctx
+                    .viewport(|v| v.prev_pass.widgets.info(f).and_then(|i| i.label.clone()))
+                    .as_deref()
+                    == Some("Objects list")
+            })
+        }
+
+        /// A click on the drawing gives it the keyboard back after Tab, so
+        /// its letter keys work (#847).
+        #[test]
+        fn a_click_on_the_drawing_takes_the_keyboard_back() {
+            for tabs in 1..60 {
+                let mut rig = drawn();
+                click_empty_canvas(&mut rig);
+                for _ in 0..tabs {
+                    rig.key(Key::Tab, Modifiers::NONE);
+                }
+                let was = rig.focused();
+                click_empty_canvas(&mut rig);
+                assert_eq!(rig.focused(), "Drawing", "after {tabs} Tabs, on {was:?}");
+                rig.key(Key::L, Modifiers::NONE);
+                assert_eq!(
+                    rig.app.state.tool(),
+                    Tool::Line,
+                    "after {tabs} Tabs, on {was:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn go_to_objects_works_from_the_drawing_and_from_a_control() {
+            let mut rig = drawn();
+            click_empty_canvas(&mut rig);
+            go(&mut rig);
+            assert!(on_list(&rig));
+            rig.key(Key::Tab, Modifiers::NONE);
+            assert!(!on_list(&rig));
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_shows_a_browser_that_is_closed_or_behind() {
+            for behind in [false, true] {
+                let mut rig = drawn();
+                let Some(at) = rig.app.dock.find_tab(&Tab::Browser) else {
+                    panic!("no a Browser")
+                };
+                rig.app.dock.remove_tab(at);
+                if behind {
+                    let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                        panic!("no an Inspector")
+                    };
+                    let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                        panic!("no a leaf")
+                    };
+                    leaf.append_tab(Tab::Browser);
+                    leaf.active = egui_dock::TabIndex(0);
+                }
+                for _ in 0..6 {
+                    rig.frame(Vec::new());
+                }
+                go(&mut rig);
+                assert!(on_list(&rig), "behind: {behind}");
+            }
+        }
+
+        #[test]
+        fn go_to_objects_reaches_a_floated_browser() {
+            let mut rig = drawn();
+            rig.app
+                .undock(Tab::Browser, pos2(100.0, 100.0), vec2(300.0, 500.0));
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+        }
+
+        #[test]
+        fn go_to_objects_opens_the_sections_and_scrolls_to_the_list() {
+            let mut rig = drawn();
+            for i in 0..24 {
+                let _ = rig.app.state.apply(&locus_doc::Command::AddLayer {
+                    name: format!("More {i}"),
+                    colour: [0, 0, 0],
+                    operation: locus_doc::Operation::Draw,
+                });
+            }
+            rig.app.state.rebuild();
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            go(&mut rig);
+            assert!(on_list(&rig));
+            let Some(id) = rig.ctx.memory(|m| m.focused()) else {
+                panic!("no focus")
+            };
+            let seen = rig
+                .ctx
+                .viewport(|v| v.prev_pass.widgets.get(id).map(|w| w.interact_rect));
+            assert!(seen.is_some_and(|r| r.height() > 40.0), "{seen:?}");
+        }
+
+        #[test]
+        fn a_short_lists_outline_stays_on_the_list() {
+            let mut rig = drawn();
+            go(&mut rig);
+            assert!(on_list(&rig));
+            let out = rig.frame(Vec::new());
+            let colour = rig.ctx.global_style().visuals.selection.stroke.color;
+            let id = rig.ctx.memory(|m| m.focused());
+            let Some(list) = id.and_then(|id| rig.ctx.read_response(id)).map(|r| r.rect) else {
+                panic!("no list")
+            };
+            // Outlines that start where the list does; the pane has its own.
+            let tallest = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == colour && (r.rect.top() - list.top()).abs() < 6.0 =>
+                    {
+                        Some(r.rect.height())
+                    }
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max);
+            assert!(tallest > 0.0, "no outline");
+            assert!(
+                tallest <= list.height() + 6.0,
+                "outline {tallest}, list {list:?}"
+            );
+        }
+
+        #[test]
+        fn esc_in_the_list_goes_back_to_the_drawing_and_keeps_the_shape() {
+            let mut rig = drawn();
+            rig.app.state.set_tool(Tool::Line);
+            rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(Vec2::new(5.0, 5.0))),
+                None,
+                Units::Mm,
+            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.app.state.is_drawing());
+            go(&mut rig);
+            assert!(on_list(&rig) && rig.app.state.is_drawing());
+            rig.key(Key::Escape, Modifiers::NONE);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(
+                rig.ctx.memory(|m| m.focused()),
+                rig.app.state.view.canvas_id
+            );
+            assert!(rig.app.state.is_drawing(), "the shape is still being drawn");
+        }
+
+        #[test]
+        fn go_to_objects_waits_while_a_message_is_open() {
+            let mut rig = drawn();
+            let layer = rig.app.state.active_layer();
+            let Ok(plan) = rig.app.state.document().layer_deletion(layer) else {
+                panic!("no plan")
+            };
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            rig.app.panes.browser.layers.dialog_for_test(layer, plan);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            assert!(crate::dialog::modal_open(&rig.ctx));
+            go(&mut rig);
+            assert!(!on_list(&rig));
+        }
+
+        fn ids(rig: &Rig) -> Vec<EntityId> {
+            crate::views::objects::objects(&rig.app.state)
+        }
+
+        fn selected(rig: &Rig) -> Vec<EntityId> {
+            rig.app.state.selection.items.iter().collect()
+        }
+
+        /// What a screen reader is told about the list: its size, and the
+        /// place, selection and name of the row it is pointed at.
+        type Cursor = (usize, Option<(usize, bool, String)>);
+
+        fn cursor(rig: &mut Rig) -> Cursor {
+            let out = rig.frame(Vec::new());
+            let Some(update) = out.platform_output.accesskit_update else {
+                panic!("no tree")
+            };
+            let nodes: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+            let Some(list) = nodes.values().find(|n| n.label() == Some(LIST)) else {
+                panic!("no list node")
+            };
+            assert_eq!(list.role(), accesskit::Role::ListBox);
+            let row = list.active_descendant().map(|id| {
+                let row = &nodes[&id];
+                assert_eq!(row.role(), accesskit::Role::ListBoxOption);
+                let mut inside = list.children().to_vec();
+                let mut i = 0;
+                while let Some(child) = inside.get(i) {
+                    let more = nodes.get(child).map(|n| n.children().to_vec());
+                    inside.extend(more.unwrap_or_default());
+                    i += 1;
+                }
+                assert!(inside.contains(&id), "the row is in the list");
+                (
+                    row.position_in_set().unwrap_or(usize::MAX),
+                    row.is_selected() == Some(true),
+                    row.label().unwrap_or_default().to_owned(),
+                )
+            });
+            (list.size_of_set().unwrap_or(0), row)
+        }
+
+        fn at(rig: &mut Rig) -> Option<usize> {
+            cursor(rig).1.map(|r| r.0)
+        }
+
+        fn press(rig: &mut Rig, key: Key) {
+            rig.key(key, Modifiers::NONE);
+        }
+
+        /// Tab from wherever the focus is until it is on the list.
+        fn tab_to_list(rig: &mut Rig) {
+            for _ in 0..200 {
+                press(rig, Key::Tab);
+                if rig.focused() == LIST {
+                    return;
+                }
+            }
+            panic!("Tab never reached the list");
+        }
+
+        #[test]
+        fn the_arrows_walk_all_two_thousand_rows() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            let (size, row) = cursor(&mut rig);
+            assert_eq!(size, 2000);
+            let Some((0, false, name)) = row else {
+                panic!("not on the first row: {row:?}")
+            };
+            assert!(name.starts_with("Point "), "{name}");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1));
+            press(&mut rig, Key::PageDown);
+            let page = at(&mut rig).unwrap_or(0) - 1;
+            assert!((5..20).contains(&page), "a page of {page}");
+            press(&mut rig, Key::PageUp);
+            assert_eq!(at(&mut rig), Some(1));
+            press(&mut rig, Key::End);
+            assert_eq!(at(&mut rig), Some(1999));
+            let last = format!("Point {},", ids(&rig)[1999]);
+            assert_eq!(rig.find_like(&last).len(), 1, "scrolled to the last row");
+            let built = rig.find_like("Point ").len();
+            assert!(built < 40, "{built} rows built");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1999), "stops at the end");
+            press(&mut rig, Key::Home);
+            assert_eq!(at(&mut rig), Some(0));
+            press(&mut rig, Key::ArrowUp);
+            assert_eq!(at(&mut rig), Some(0), "stops at the start");
+            for i in 1..60 {
+                press(&mut rig, Key::ArrowDown);
+                assert_eq!(at(&mut rig), Some(i), "row by row past the view");
+            }
+            assert!(selected(&rig).is_empty(), "moving selects nothing");
+        }
+
+        #[test]
+        fn enter_and_space_select_as_the_mouse_does() {
+            let mut rig = rig_with_points(30);
+            let ids = ids(&rig);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Enter);
+            assert_eq!(selected(&rig), [ids[1]]);
+            assert!(cursor(&mut rig).1.is_some_and(|r| r.1), "said selected");
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Space);
+            assert_eq!(selected(&rig), [ids[2]], "plain picks the one");
+            press(&mut rig, Key::ArrowDown);
+            rig.key(Key::Enter, Modifiers::SHIFT);
+            assert_eq!(selected(&rig).len(), 2, "Shift adds");
+            press(&mut rig, Key::ArrowDown);
+            rig.key(Key::Space, Modifiers::COMMAND);
+            assert_eq!(selected(&rig).len(), 3, "Ctrl adds");
+            rig.key(Key::Space, Modifiers::COMMAND);
+            assert_eq!(selected(&rig).len(), 2, "and takes away");
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(4));
+        }
+
+        #[test]
+        fn tab_treats_the_list_as_one_stop_and_does_not_trap() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::End);
+            press(&mut rig, Key::Tab);
+            let after = rig.focused();
+            assert_ne!(after, LIST, "Tab leaves");
+            assert!(!after.starts_with("Point "), "past the rows: {after}");
+            rig.key(Key::Tab, Modifiers::SHIFT);
+            assert_eq!(rig.focused(), LIST, "Shift+Tab comes back");
+            assert_eq!(at(&mut rig), Some(1999), "to the row left");
+            rig.key(Key::Tab, Modifiers::SHIFT);
+            let before = rig.focused();
+            assert_ne!(before, LIST, "Shift+Tab leaves the other way");
+            assert_ne!(before, after);
+            assert!(!before.starts_with("Point "), "{before}");
+            press(&mut rig, Key::Tab);
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(1999));
+        }
+
+        fn click_row(rig: &mut Rig, id: EntityId) {
+            let rect = rig.find_like(&format!("Point {id},"))[0].1;
+            rig.click(rect.center());
+        }
+
+        /// Delete acts on the selection from the list as on the canvas,
+        /// after Enter or a mouse click on a row, as one undo step.
+        #[test]
+        fn delete_from_the_list_deletes_the_selection() {
+            for key in [Key::Delete, Key::Backspace] {
+                let mut rig = rig_with_points(30);
+                let all = ids(&rig);
+                tab_to_list(&mut rig);
+                press(&mut rig, Key::ArrowDown);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig), all, "a row that is only current stays");
+                press(&mut rig, Key::Enter);
+                press(&mut rig, key);
+                assert_eq!(ids(&rig).len(), 29, "{key:?} after Enter");
+                assert!(!ids(&rig).contains(&all[1]));
+                assert_eq!(rig.focused(), LIST);
+                rig.app.state.undo();
+                rig.app.state.rebuild();
+                assert_eq!(ids(&rig), all, "one undo step");
+            }
+        }
+
+        #[test]
+        fn delete_after_a_click_on_a_row_deletes_it() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            assert_eq!(selected(&rig), [all[2]]);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig).len(), 29);
+            assert!(!ids(&rig).contains(&all[2]));
+        }
+
+        /// A click somewhere else ends the list's claim on Delete.
+        #[test]
+        fn delete_after_leaving_the_list_is_as_before() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            click_row(&mut rig, all[2]);
+            let heading = rig.find_like("Objects, ")[0].1;
+            rig.click(pos2(heading.center().x, 5.0));
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
+        #[test]
+        fn delete_from_the_list_leaves_a_locked_layer_alone() {
+            let mut rig = rig_with_points(5);
+            let all = ids(&rig);
+            let layer = rig.app.state.active_layer();
+            let lock = locus_doc::Command::SetLayerLocked {
+                id: layer,
+                locked: true,
+            };
+            assert!(rig.app.state.apply(&lock).is_ok());
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::Enter);
+            press(&mut rig, Key::Delete);
+            assert_eq!(ids(&rig), all);
+        }
+
+        #[test]
+        fn tabbing_in_starts_at_the_first_selected_row() {
+            let mut rig = rig_with_points(2000);
+            let id = ids(&rig)[1200];
+            rig.app.state.selection.items.set_all([id]);
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            assert_eq!(at(&mut rig), Some(1200));
+        }
+
+        /// The arrows are the list's while it has the focus: they neither
+        /// move the selection nor pan the drawing.
+        #[test]
+        fn the_list_keys_do_not_move_the_drawing() {
+            let mut rig = rig_with_points(30);
+            let id = ids(&rig)[0];
+            rig.app.state.selection.items.set_all([id]);
+            rig.app.state.rebuild();
+            tab_to_list(&mut rig);
+            let view = format!("{:?}", rig.app.state.view.camera);
+            let undo = rig.app.state.undo_label().map(str::to_owned);
+            for key in [
+                Key::ArrowDown,
+                Key::ArrowUp,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Key::Home,
+                Key::End,
+                Key::PageUp,
+                Key::PageDown,
+            ] {
+                press(&mut rig, key);
+                assert_eq!(rig.focused(), LIST, "{key:?} kept the focus");
+            }
+            assert_eq!(format!("{:?}", rig.app.state.view.camera), view);
+            assert_eq!(rig.app.state.undo_label().map(str::to_owned), undo);
+            assert_eq!(selected(&rig), [id]);
+        }
+
+        #[test]
+        fn a_deleted_row_leaves_the_cursor_on_nothing() {
+            let mut rig = rig_with_points(30);
+            let before = ids(&rig);
+            tab_to_list(&mut rig);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::ArrowDown);
+            press(&mut rig, Key::Enter);
+            rig.app.state.delete_selection();
+            rig.app.state.rebuild();
+            press(&mut rig, Key::F24);
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(cursor(&mut rig), (29, None), "not on another object");
+            press(&mut rig, Key::Enter);
+            assert!(selected(&rig).is_empty(), "Enter picks nothing");
+            press(&mut rig, Key::ArrowDown);
+            let name = cursor(&mut rig).1.map(|r| r.2).unwrap_or_default();
+            assert!(
+                name.starts_with(&format!("Point {},", before[3])),
+                "carries on from the same place: {name}"
+            );
+            // Undo brings the object back without moving the cursor to it.
+            rig.app.state.undo();
+            rig.app.state.rebuild();
+            press(&mut rig, Key::F24);
+            let name = cursor(&mut rig).1.map(|r| r.2).unwrap_or_default();
+            assert!(name.starts_with(&format!("Point {},", before[3])), "{name}");
+        }
+
+        #[test]
+        fn a_row_scrolled_away_by_the_wheel_keeps_the_focus_in_the_list() {
+            let mut rig = rig_with_points(2000);
+            tab_to_list(&mut rig);
+            let first = format!("Point {},", ids(&rig)[0]);
+            let over = rig.find_like(&first)[0].1.center();
+            rig.frame(vec![
+                Event::PointerMoved(over),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -3000.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Wheel,
+                },
+            ]);
+            for _ in 0..60 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.find_like(&first).is_empty(), "scrolled away");
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(cursor(&mut rig), (2000, None), "no other row instead");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(at(&mut rig), Some(1), "and the arrows bring it back");
+        }
+
+        #[test]
+        fn a_screen_reader_focus_on_a_row_moves_the_cursor_there() {
+            let mut rig = rig_with_points(30);
+            let name = format!("Point {},", ids(&rig)[4]);
+            let out = rig.frame(Vec::new());
+            let Some(update) = out.platform_output.accesskit_update else {
+                panic!("no tree")
+            };
+            let Some((row, _)) = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(&name)))
+            else {
+                panic!("no row")
+            };
+            rig.frame(vec![Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: *row,
+                    data: None,
+                },
+            )]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(rig.focused(), LIST);
+            assert_eq!(at(&mut rig), Some(4));
+        }
+    }
+
     /// #642 stage 5: the Browser's Objects list names every object once
     /// (not the end points that belong to them), grouped under the layer.
     #[test]
     fn the_objects_list_names_each_object() {
         let rig = rig_with_a_line_and_a_circle();
-        let rows = rig.find(egui::Role::ListItem, "");
+        let rows = rig.find(egui::Role::ListBoxOption, "");
         assert!(rows.is_empty(), "unlabelled rows: {rows:?}");
         let lines = rig.find_like("Line ");
         let circles = rig.find_like("Circle ");
@@ -3427,7 +5934,7 @@ mod clicks {
         let (nodes, _) = tree_after(&mut rig, 4);
         let rows: Vec<_> = nodes
             .iter()
-            .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+            .filter(|n| n.role() == egui::accesskit::Role::ListBoxOption)
             .collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
         for r in &rows {
@@ -3441,7 +5948,7 @@ mod clicks {
         assert!(
             nodes
                 .iter()
-                .filter(|n| n.role() == egui::accesskit::Role::ListItem)
+                .filter(|n| n.role() == egui::accesskit::Role::ListBoxOption)
                 .all(|r| r.is_selected() == Some(false))
         );
     }
