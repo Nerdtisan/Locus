@@ -28,8 +28,8 @@ pub struct Options {
     /// M5 design §2.4). Off, the cursor never lands on existing geometry.
     pub geometry: bool,
     /// With `geometry`: snap onto lines and curves too (on the curve, a
-    /// midpoint, an intersection, an extension; View ▸ Snap to curves,
-    /// #647). Off, only points and the origin snap.
+    /// midpoint, an intersection; View ▸ Snap to curves, #647), and line up
+    /// on a line's extension. Off, only points and the origin snap.
     pub curves: bool,
     /// Snap free picks to this grid step in mm (Snap to grid). Geometry
     /// wins where both apply, as in Fusion.
@@ -152,13 +152,15 @@ pub fn infer(
         pick.on_curve = Some(curve);
         return pick;
     }
-    // Inference along an existing line: its extension (#357).
+    // Inference along an existing line: its extension (#357). It lines the
+    // pick up and never ties it (SPEC §6.2, #859): the extension has no
+    // length limit, so the tie would land on lines far away, and a later
+    // drag would move them.
     if opts.geometry
         && curve_snap
-        && let Some((line, pos, from)) = extension(items, cursor, opts.tol)
+        && let Some((pos, from)) = extension(items, cursor, opts.tol)
     {
         pick.pos = pos;
-        pick.on_curve = Some(line);
         pick.guide = Some((from, pos));
         return pick;
     }
@@ -296,9 +298,9 @@ fn tangent_point(items: &[Item], from: Vec2, p: Vec2, tol: f64) -> Option<(Entit
 
 /// A point on a line's extension beyond its ends near `p` (#357): the
 /// point, and the end the dashed guide starts from.
-fn extension(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2, Vec2)> {
+fn extension(items: &[Item], p: Vec2, tol: f64) -> Option<(Vec2, Vec2)> {
     curves(items)
-        .filter_map(|(id, s)| {
+        .filter_map(|(_, s)| {
             let Shape::Line(l) = s else { return None };
             let len = l.length();
             let u = (l.b - l.a).normalized(1e-12)?;
@@ -306,9 +308,9 @@ fn extension(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2, Vec2)
             let q = l.a + u * t;
             let beyond = t < -tol || t > len + tol;
             let from = if t < 0.0 { l.a } else { l.b };
-            (beyond && q.distance(p) <= tol).then_some((id, q, from))
+            (beyond && q.distance(p) <= tol).then_some((q, from))
         })
-        .min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)))
+        .min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)))
 }
 
 /// From `from` towards `to`, parallel to an existing line if close in
@@ -622,11 +624,16 @@ mod tests {
         );
         assert_eq!(p.line, Some(LineHint::TangentTo(EntityId::new(1))));
         assert!(p.pos.distance(touch) < 1e-9);
-        // Along a line's extension, with a guide from its end.
+        // Along a line's extension, with a guide from its end, and no tie
+        // to the line (#859), with Snap to grid on or off.
         let items = [line_item(1, v(0.0, 0.0), v(10.0, 0.0))];
-        let p = infer(&items, ON, Tool::Point, None, true, v(25.0, 0.6));
-        assert_eq!(p.on_curve, Some(EntityId::new(1)));
-        assert_eq!(p.guide, Some((v(10.0, 0.0), v(25.0, 0.0))));
+        for grid in [None, Some(10.0)] {
+            let opts = Options { grid, ..ON };
+            let p = infer(&items, opts, Tool::Point, None, true, v(25.0, 0.6));
+            assert_eq!((p.on_curve, p.point), (None, None), "{grid:?}");
+            assert_eq!(p.guide, Some((v(10.0, 0.0), v(25.0, 0.0))));
+            assert_eq!(p.pos, v(25.0, 0.0), "lined up, not rounded");
+        }
         // Parallel to an existing diagonal.
         let items = [line_item(1, v(0.0, 0.0), v(10.0, 10.0))];
         let p = infer(
