@@ -1452,7 +1452,8 @@ impl AppState {
                 {
                     self.selection.items.set_all([id]);
                 }
-                _ => self.view.rubber = resp.interact_pointer_pos(),
+                // The box starts at the press too (#873).
+                _ => self.view.rubber = press_pos(ui, resp),
             }
         }
         let boxing = self.view.rubber.is_some();
@@ -1643,6 +1644,34 @@ mod chain_tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// A selection box starts where the button went down, however far the
+    /// pointer had got when the drag was recognised (#873).
+    #[test]
+    fn a_selection_box_starts_at_the_press() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.view.camera.pt_per_mm = 10.0;
+        c.set_tool(Tool::Bezier);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)] {
+            let pick = c.designate(Vec2::new(x, y), true);
+            c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        frame(&mut c, &ctx, 0.0, Vec::new());
+        // Just outside the top left and well past the bottom right.
+        let at = |p| c.view.camera.to_screen(p, c.view.rect);
+        let a = at(Vec2::new(0.0, 10.0)) + vec2(-8.0, -8.0);
+        let b = at(Vec2::new(20.0, 0.0)) + vec2(30.0, 30.0);
+        frame(&mut c, &ctx, 0.10, vec![Event::PointerMoved(a)]);
+        frame(&mut c, &ctx, 0.12, vec![press(a, true)]);
+        // One quick movement, the whole way.
+        frame(&mut c, &ctx, 0.14, vec![Event::PointerMoved(b)]);
+        frame(&mut c, &ctx, 0.16, vec![press(b, false)]);
+        // Three curves and their four points.
+        assert_eq!(c.selection.items.len(), 7, "{:?}", c.selection.items);
     }
 
     /// Double-clicking a curve selects its chain (design §3.1, #220).
