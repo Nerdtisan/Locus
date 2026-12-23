@@ -49,6 +49,11 @@ pub struct AppState {
     pub(crate) tools: ToolState,
 }
 
+/// Said when an export finds kept regions that its own search does not
+/// (#811, ADR 0025).
+const REGIONS_CORRECTED: &str =
+    "Some closed areas were out of date and have been corrected. Check your fills.";
+
 impl Default for AppState {
     /// On the demo sketch: the fixture tests draw and constrain against.
     /// The app itself opens on [`AppState::untitled`].
@@ -1077,22 +1082,35 @@ impl AppState {
     }
 
     /// An export makes its own full search: hold the kept regions to it
-    /// (#811).
-    pub(crate) fn check_regions(&self, full: &[locus_region::Region]) {
-        self.doc.sketcher.check_regions(full);
+    /// (#811). True when they differ; the next frame puts them right.
+    pub(crate) fn check_regions(&self, full: &[locus_region::Region]) -> bool {
+        self.doc.sketcher.check_regions(full)
     }
 
     /// Report kept regions found different from a full search, and search
     /// again where an export found them so (ADR 0025).
     fn mind_region_mismatches(&mut self) {
         let count = self.doc.sketcher.region_mismatches();
+        if self.doc.sketcher.heal_regions() {
+            self.rebuild();
+        }
         if count > self.doc.mismatches_told {
             // Counts only: nothing of the drawing is logged.
             tracing::error!(count, "kept regions differed from a full search");
             self.doc.mismatches_told = count;
+            self.doc.correction_untold = true;
+            self.say(REGIONS_CORRECTED.to_owned());
         }
-        if self.doc.sketcher.heal_regions() {
-            self.rebuild();
+    }
+
+    /// Say that a save or an export finished. A correction made since the
+    /// last such news is said again after it, so that this doesn't replace
+    /// it before it is read.
+    pub(crate) fn say_finished(&mut self, news: String) {
+        if std::mem::take(&mut self.doc.correction_untold) {
+            self.say(format!("{news}. {REGIONS_CORRECTED}"));
+        } else {
+            self.say(news);
         }
     }
 
@@ -1776,6 +1794,59 @@ mod tests {
     use crate::views::properties::describe;
     use crate::views::recipes::RecipesView;
     use locus_doc::RecipeKind;
+
+    /// #811: kept regions that an export's own search does not agree with
+    /// are put right, and the user is told, also after "Exported".
+    #[test]
+    fn a_region_mismatch_is_corrected_and_said() {
+        let mut c = AppState::default();
+        let ctx = egui::Context::default();
+        let frame = |c: &mut AppState| {
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| c.drive_regions(ui.ctx()))
+                .cleared();
+        };
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, geom| {
+            c.apply_reporting(&locus_doc::Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style: Default::default(),
+            });
+            c.document().entities().iter().map(|(id, _)| id).max()
+        };
+        let pos = Vec2::new(500.0, 500.0);
+        let center = add(&mut c, locus_doc::Geom::Point { pos });
+        if let Some(center) = center {
+            add(
+                &mut c,
+                locus_doc::Geom::Circle {
+                    center,
+                    radius: 10.0,
+                },
+            );
+        }
+        let mut full = locus_doc::regions::regions(c.document());
+        assert!(!c.check_regions(&full));
+        frame(&mut c);
+        assert_ne!(c.hint(), REGIONS_CORRECTED);
+
+        // Forced: the export's search has one area fewer than what is kept.
+        assert!(full.pop().is_some());
+        assert!(c.check_regions(&full));
+        frame(&mut c);
+        assert_eq!(c.hint(), REGIONS_CORRECTED);
+        assert_eq!(
+            c.doc.sketcher.regions(),
+            locus_doc::regions::regions(c.document())
+        );
+        c.say_finished("Exported SVG".to_owned());
+        assert_eq!(c.hint(), format!("Exported SVG. {REGIONS_CORRECTED}"));
+        // Once: the next news stands alone.
+        c.say_finished("Saved".to_owned());
+        assert_eq!(c.hint(), "Saved");
+    }
 
     /// SELECT ▸ Select layer (#386) selects what is on the active layer
     /// and nothing else.

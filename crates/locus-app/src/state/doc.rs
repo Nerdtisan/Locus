@@ -59,6 +59,8 @@ pub struct DocState {
     pub(crate) regions_followup: bool,
     /// The region mismatches already logged (#811).
     pub(crate) mismatches_told: u64,
+    /// Regions were corrected, and no save or export has been said since.
+    pub(crate) correction_untold: bool,
     /// When the pointer last moved or was down since that stroke, for the
     /// pause the regions wait for.
     pub(crate) defer_since: Option<f64>,
@@ -84,6 +86,7 @@ impl Default for DocState {
             scene_stamp: 0,
             regions_followup: false,
             mismatches_told: 0,
+            correction_untold: false,
             defer_since: None,
             paint_accepts_stale_regions: std::cell::Cell::new(false),
             stroke_mesh: Default::default(),

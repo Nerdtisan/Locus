@@ -170,8 +170,8 @@ fn a_curve_moved_from_a_cut_layer_to_its_cutter_cuts_it_anew() {
     .unwrap();
     rect(&mut s, base, 0.0, 0.0, 10.0, 10.0);
     let ring = circle(&mut s, base, 10.0, 5.0, 3.0);
-    // The knife's own curve comes after the ring, so that the two layers'
-    // curves together read the same once the ring is the knife's.
+    // The knife has a curve already, so the layer is divided before the
+    // move; the two layers' curves together read the same after it.
     circle(&mut s, knife, 50.0, 50.0, 3.0);
     same(&s);
     s.apply(&Command::MoveToLayer {

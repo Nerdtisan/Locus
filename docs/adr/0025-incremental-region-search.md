@@ -146,7 +146,7 @@ Option C: keep the groups of each layer, compare curves to find what changed, an
 - **The full search is the oracle.** `detect` stays as it is and is what the incremental result is compared with: `==` on `Vec<Region>`, so loops, holes, keys and order, bit for bit.
 - **Property tests** (`proptest`, already a dev-dependency): in `locus-region`, addition after addition of lines, arcs, circles and rectangles, including touching, coincident, nested, near-`SNAP` and short pieces, with new entities anywhere in the order (256 cases by default; run once by hand with 300,000). In `locus-doc`, editing sessions through real commands: shapes added, moved between layers, made construction, a layer's operation, visibility and cutters changed, undo and redo (48 cases by default, or `PROPTEST_CASES`; run once by hand with 20,000). Compared after every step. Stage 2 adds move, reshape and delete.
 - **Named cases:** hole gained and lost; areas joined and split; a shape around everything; a line across everything; equal centroids; coincident edges from two entities; a cut layer; text on the layer; several layers in one command.
-- **Debug builds** also run the full search on layers of up to 20,000 curves and compare. On a mismatch nothing panics: the full result is used, that layer's cache is dropped, and a counter on the `Sketcher` goes up. The app logs the count with `tracing::error!` (no geometry, ids or names); tests require zero. The app installs no log subscriber today, so that line is not written anywhere: a mismatch in a built app is put right silently.
+- **Debug builds** also run the full search on layers of up to 20,000 curves and compare. On a mismatch nothing panics: the full result is used, that layer's cache is dropped, and a counter on the `Sketcher` goes up. The app logs the count with `tracing::error!` (no geometry, ids or names); tests require zero. The app installs no log subscriber today, so that line is not written anywhere: the notice below is what a person sees.
 
 ## Exports never use kept areas
 
@@ -154,11 +154,22 @@ What reaches a machine does not depend on this code. An export that needs areas 
 
 The cost is the comparison alone: **4 ms at 219,473 curves, 13 ms at 696,132** (Linux). On desktop it is made when the background worker's result is taken in. The web build prepares without a worker and makes the same comparison; it was not timed there.
 
-Kept areas do reach the document itself: boolean results and fills are carried across an edit with them. Those are written as they are made, so the comparison can only find a wrong area at the next export; it does not undo what was already written.
+On a mismatch the app says so in the status bar: "Some closed areas were out of date and have been corrected. Check your fills." It says it again after the "Exported" message that follows. MCP export compares too, and the app says the same.
+
+### A wrong area carried before an export
+
+A fill and a boolean remember their areas by key. An edit that reshapes areas moves those keys to the areas now in their place, and that uses the kept areas. If they were wrong then, a person would see, right after the edit:
+
+- a fill gone from its area, or on a neighbouring one;
+- a boolean whose result lost or gained a part, or that reports a source it can no longer find.
+
+The changed keys are part of that edit's undo step, so Undo brings them back; after that they are saved and exported as they stand. The comparison at an export corrects the areas but not keys already moved, which is why the notice asks to check the fills.
+
+**Comparing on save too is not cheap, and is not built.** A save searches nothing, so it would add a whole full search: about 0.55 s at 219,473 curves and 2.6 to 2.9 s at 696,132 (Linux; 0.85 s was measured on Windows for the smaller), plus the 4 to 13 ms comparison, on every save of a drawing with fills or booleans. On desktop it could run on a copy of the drawing on a worker, as export preparing does: no pause, one extra copy and one busy core while it runs. The web build has no worker, so there it would be a pause. It would report a fault sooner, and undo would still be the only way back for a key already moved.
 
 ## Consequences
 
 - `locus-region` gains the grouped, repeatable search as pure code; `locus-doc`'s `RegionCache` holds its state. No new dependency, no threads, no `unsafe`, `wasm32` unaffected.
 - A first search (open, show a layer) costs about what it does today.
-- A new way for areas to be wrong, only after an edit. In release builds the program notices only when it next prepares an export. Reopening the file rebuilds the areas, but not a boolean result or a fill already carried to the wrong place.
+- A new way for areas to be wrong, only after an edit. In release builds the program notices only when it next prepares an export, and then says so. Reopening the file rebuilds the areas, but not a boolean result or a fill already carried to the wrong place.
 - Revisit if drawings that are one big group turn out to be common, or if the cut layers' full search is felt.
