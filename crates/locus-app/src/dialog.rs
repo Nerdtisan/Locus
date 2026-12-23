@@ -384,6 +384,16 @@ pub(crate) fn closes(ui: &Ui) -> bool {
     keys(ui, Confirm::Primary, false) == Some(Answer::Cancel)
 }
 
+fn hand_key() -> Id {
+    Id::unique("locus.dialog.hand-over")
+}
+
+/// The next [`footer`] takes the keyboard to the button the dialog would have
+/// opened on: for a window that had to wait before it could say which (#844).
+pub(crate) fn hand_to_footer(ui: &Ui) {
+    ui.data_mut(|d| d.insert_temp(hand_key(), true));
+}
+
 /// A dialog's buttons, at the right: `cancel`, then `confirm`, filled with
 /// the accent when it is the safe primary action. `ok` is `Err(why)` while it
 /// can't run yet, shown on hover. Reads [`keys`] too.
@@ -397,6 +407,7 @@ pub(crate) fn footer(
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
+    let handed = ui.data_mut(|d| d.remove_temp::<bool>(hand_key())) == Some(true);
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -418,7 +429,7 @@ pub(crate) fn footer(
         // The safe button has the keyboard when the dialog opens, unless a
         // field already took it (#642). A destructive confirm is not it.
         let safe_confirm = kind == Confirm::Primary && ok.is_ok();
-        if opens && safe_confirm && ui.memory(|m| m.focused()).is_none() {
+        if safe_confirm && (handed || opens && ui.memory(|m| m.focused()).is_none()) {
             r.request_focus();
         }
         match ok {
@@ -430,7 +441,7 @@ pub(crate) fn footer(
         }
         if !cancel.is_empty() {
             let c = ui.button(cancel);
-            if opens && !safe_confirm && ui.memory(|m| m.focused()).is_none() {
+            if !safe_confirm && (handed || opens && ui.memory(|m| m.focused()).is_none()) {
                 c.request_focus();
             }
             if c.clicked() {

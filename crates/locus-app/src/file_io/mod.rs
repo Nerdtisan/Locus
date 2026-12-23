@@ -12,6 +12,7 @@ mod background;
 mod deferred;
 mod profiles;
 mod shown;
+mod wait;
 #[cfg(target_arch = "wasm32")]
 mod web;
 mod work;
@@ -1218,9 +1219,9 @@ impl FileIo {
                 } else {
                     Ok(())
                 };
-                if busy {
-                    self.background.waiting(ui);
-                }
+                panel
+                    .wait
+                    .show(ui, &mut self.background, busy, ready.is_ok());
                 let kind = crate::dialog::Confirm::Primary;
                 let answer = crate::dialog::footer(ui, "Export…", "Cancel", kind, ready);
                 match answer {
@@ -1502,6 +1503,8 @@ struct ExportPanel {
     /// unticked: every new window starts so, and it goes back to `None` when
     /// the format or the errors change, since the user agreed to those only.
     accepted: Option<Accepted>,
+    /// The line above the buttons, where the keyboard waits.
+    wait: wait::Line,
 }
 
 /// What an "Export anyway" tick agreed to: the format and the errors.
@@ -3158,19 +3161,35 @@ mod tests {
         assert_eq!(saved().len(), 1);
     }
 
-    #[test]
-    fn the_keyboard_stays_put_while_an_export_is_prepared_and_written() {
-        use std::{cell::RefCell, rc::Rc};
-        /// The focused control's name, and the keys still to be pressed.
-        type Window = Rc<RefCell<(String, Vec<egui::Event>)>>;
-        let mut t = Threaded::rectangle();
-        t.canvas.apply_reporting(&point_command(200.0));
+    // ── #844: where the keyboard is while an export is prepared ────────────
+
+    /// The Export window in a window of its own, as on desktop.
+    #[derive(Default)]
+    struct OwnWindow {
+        /// The focused control's name.
+        focus: String,
+        /// What it has said politely, one entry a change.
+        said: Vec<String>,
+        /// Keys for its next frame.
+        keys: Vec<egui::Event>,
+        /// Its clock: what is said waits on it.
+        time: f64,
+    }
+
+    type Own = std::rc::Rc<std::cell::RefCell<OwnWindow>>;
+
+    fn own_window(t: &Threaded) -> Own {
         t.ctx.set_embed_viewports(false);
-        let window = Window::default();
-        let shared = window.clone();
+        let own = Own::default();
+        let shared = own.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, child| {
             let id = child.ids.this;
             let mut show = child.viewport_ui_cb;
+            let (time, events) = {
+                let mut own = shared.borrow_mut();
+                own.time += 0.1;
+                (own.time, std::mem::take(&mut own.keys))
+            };
             let input = egui::RawInput {
                 viewport_id: id,
                 viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
@@ -3178,56 +3197,192 @@ mod tests {
                     egui::Pos2::ZERO,
                     egui::vec2(640.0, 700.0),
                 )),
+                time: Some(time),
                 focused: true,
-                events: std::mem::take(&mut shared.borrow_mut().1),
+                events,
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| show(ui)).cleared();
-            if let Some(u) = &out.platform_output.accesskit_update {
-                let focused = u.nodes.iter().find(|(i, _)| *i == u.focus);
-                let name = focused.and_then(|(_, n)| n.label().or(n.value()));
-                name.unwrap_or_default()
-                    .clone_into(&mut shared.borrow_mut().0);
+            let Some(u) = &out.platform_output.accesskit_update else {
+                return;
+            };
+            let mut own = shared.borrow_mut();
+            let focused = u.nodes.iter().find(|(i, _)| *i == u.focus);
+            let name = focused.and_then(|(_, n)| n.label().or(n.value()));
+            name.unwrap_or_default().clone_into(&mut own.focus);
+            let polite = u
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite));
+            for text in polite.filter_map(|(_, n)| n.value()) {
+                if own.said.last().is_none_or(|l| l != text) {
+                    own.said.push(text.to_owned());
+                }
             }
         });
-        let press = |t: &mut Threaded, key| {
-            let events = [true, false].map(|pressed| egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            });
-            window.borrow_mut().1.extend(events);
-            t.frames(3);
-        };
-        let tab_to = |t: &mut Threaded, name: &str| {
-            for _ in 0..12 {
-                if window.borrow().0 == name {
-                    return;
-                }
-                press(t, egui::Key::Tab);
-            }
-            panic!("Tab never reaches {name}");
-        };
+        own
+    }
 
+    fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn press_in(t: &mut Threaded, own: &Own, key: egui::Key) {
+        own.borrow_mut()
+            .keys
+            .extend([true, false].map(|p| key_event(key, p)));
+        t.frames(3);
+    }
+
+    #[track_caller]
+    fn tab_to(t: &mut Threaded, own: &Own, name: &str) {
+        for _ in 0..12 {
+            if own.borrow().focus == name {
+                return;
+            }
+            press_in(t, own, egui::Key::Tab);
+        }
+        panic!("Tab never reaches {name}");
+    }
+
+    /// An open Export window still preparing, and what lets it finish.
+    fn preparing() -> (Threaded, Own, std::sync::mpsc::Sender<()>) {
+        let mut t = Threaded::rectangle();
+        t.canvas.apply_reporting(&point_command(200.0));
+        let own = own_window(&t);
         let go = Threaded::hold();
         t.open();
         t.frames(8);
-        tab_to(&mut t, "Manage…");
+        (t, own, go)
+    }
+
+    fn ready(t: &mut Threaded, go: std::sync::mpsc::Sender<()>) {
         drop(go);
         t.finish();
         t.frames(4);
-        assert_eq!(window.borrow().0, "Manage…", "prepared: still there");
+    }
 
-        tab_to(&mut t, "Export…");
+    #[test]
+    fn a_slow_prepare_waits_on_its_line_then_hands_over_to_export() {
+        let (mut t, own, go) = preparing();
+        assert_eq!(own.borrow().focus, background::PREPARING);
+        press_in(&mut t, &own, egui::Key::Enter);
+        assert!(t.files.export.is_some(), "Enter closes nothing");
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Export…");
+        assert!(saved().is_empty(), "the early Enter does not count");
+        assert_eq!(
+            own.borrow().said,
+            [background::PREPARING, "Ready to export"]
+        );
+    }
+
+    #[test]
+    fn an_enter_still_down_when_ready_does_not_export() {
+        let (mut t, own, go) = preparing();
+        own.borrow_mut()
+            .keys
+            .push(key_event(egui::Key::Enter, true));
+        t.frames(1);
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Ready to export");
+        own.borrow_mut()
+            .keys
+            .push(key_event(egui::Key::Enter, false));
+        t.frames(4);
+        assert_eq!(own.borrow().focus, "Export…");
+        assert!(saved().is_empty());
+    }
+
+    #[test]
+    fn moving_before_it_is_ready_keeps_the_keyboard_where_it_is() {
+        let (mut t, own, go) = preparing();
+        tab_to(&mut t, &own, "Manage…");
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Manage…");
+
+        let (mut t, own, go) = preparing();
+        own.borrow_mut().keys.push(egui::Event::PointerButton {
+            pos: egui::pos2(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        t.frames(1);
+        ready(&mut t, go);
+        assert_ne!(own.borrow().focus, "Export…", "a click stops the hand-over");
+    }
+
+    #[test]
+    fn a_later_prepare_does_not_move_the_keyboard_again() {
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        tab_to(&mut t, &own, "Manage…");
         let go = Threaded::hold();
-        press(&mut t, egui::Key::Enter);
+        t.files.export.as_mut().expect("open").fixed = true;
         t.frames(8);
-        tab_to(&mut t, "Cancel");
+        ready(&mut t, go);
+        assert_eq!(own.borrow().focus, "Manage…");
+    }
+
+    #[test]
+    fn a_quick_prepare_opens_on_export_and_says_nothing() {
+        let mut t = Threaded::rectangle();
+        work::test_hooks::THREADED.set(false);
+        t.canvas.apply_reporting(&point_command(200.0));
+        let own = own_window(&t);
+        t.open();
+        t.frames(8);
+        assert_eq!(own.borrow().focus, "Export…");
+        assert!(own.borrow().said.is_empty(), "{:?}", own.borrow().said);
+    }
+
+    #[test]
+    fn esc_still_closes_while_preparing() {
+        let (mut t, own, _go) = preparing();
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(t.files.export.is_none());
+    }
+
+    #[test]
+    fn the_keyboard_is_not_lost_while_an_export_is_written() {
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let go = Threaded::hold();
+        press_in(&mut t, &own, egui::Key::Enter);
+        t.frames(8);
+        press_in(&mut t, &own, egui::Key::Enter);
+        assert!(t.files.export.is_some(), "a second Enter cancels nothing");
+        tab_to(&mut t, &own, "Cancel");
+        ready(&mut t, go);
+        assert!(t.files.export.is_none(), "written, so the window closes");
+    }
+
+    #[test]
+    fn enter_does_not_cancel_an_export_that_has_no_window() {
+        let mut t = Threaded::rectangle();
+        t.canvas.apply_reporting(&point_command(200.0));
+        let go = Threaded::hold();
+        t.export("svg");
+        t.frames(8);
+        let focused = |t: &Threaded| {
+            let id = t.ctx.memory(|m| m.focused())?.accesskit_id();
+            let (_, n) = t.nodes.iter().find(|(i, _)| *i == id)?;
+            n.label().or(n.value()).map(str::to_owned)
+        };
+        assert_eq!(focused(&t).as_deref(), Some(background::PREPARING));
+        t.frame_with(vec![key_event(egui::Key::Enter, true)]);
+        t.frames(2);
+        assert!(t.files.background.order().is_some(), "still wanted");
         drop(go);
         t.finish();
-        assert!(t.files.export.is_none(), "written, so the window closes");
+        assert_eq!(saved().len(), 1);
     }
 
     #[test]
