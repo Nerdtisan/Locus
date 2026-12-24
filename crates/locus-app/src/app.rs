@@ -501,6 +501,19 @@ impl App {
     /// Carry out what registry actions asked of the shell this frame.
     fn shell_requests(&mut self, ctx: &egui::Context) {
         for req in std::mem::take(&mut self.state.view.shell) {
+            // These open a window next pass: its keys are its own from now.
+            if matches!(
+                req,
+                Shell::Export
+                    | Shell::ExportPng
+                    | Shell::Profiles
+                    | Shell::PluginManager
+                    | Shell::AutoTrace
+                    | Shell::Mcp
+                    | Shell::Preferences
+            ) {
+                crate::dialog::window_coming(ctx);
+            }
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
                 Shell::ResetLayout => {
@@ -1341,7 +1354,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::owner::remember(frame);
-        // Before anything reads the keys: an open list takes Esc (#854).
+        // Before anything reads the keys: they are a new window's until it
+        // has the keyboard (#854).
+        crate::dialog::hold_for_new_window(ui.ctx());
+        // An open list takes Esc (#854).
         crate::theme::esc_shuts_popups(ui.ctx());
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
@@ -3520,6 +3536,12 @@ mod clicks {
             close: Option<ViewportId>,
             /// The main window's focused control.
             root: String,
+            /// Windows is slow to give a new window the focus: nothing moves
+            /// it while this is set.
+            slow: bool,
+            /// As winit on Windows: bringing the main window over another
+            /// sends it an Alt press (`force_window_active`).
+            alt: bool,
         }
 
         struct Desk {
@@ -3572,7 +3594,7 @@ mod clicks {
                     let mut info = egui::ViewportInfo::default();
                     let (focused, events) = {
                         let mut h = shared.borrow_mut();
-                        if !h.before.contains(&id) {
+                        if !h.slow && !h.before.contains(&id) {
                             h.focus = Some(id);
                         }
                         let focused = h.focus == Some(id);
@@ -3633,7 +3655,16 @@ mod clicks {
                     name.unwrap_or_default().clone_into(&mut h.root);
                 }
                 for (id, w) in &out.viewport_output {
-                    if w.commands.contains(&egui::ViewportCommand::Focus) {
+                    if !h.slow && w.commands.contains(&egui::ViewportCommand::Focus) {
+                        if h.alt && *id == ViewportId::ROOT && h.focus != Some(*id) {
+                            h.keys.extend([true, false].map(|pressed| Event::Key {
+                                key: Key::AltRight,
+                                physical_key: None,
+                                pressed,
+                                repeat: false,
+                                modifiers: Modifiers::NONE,
+                            }));
+                        }
                         h.focus = Some(*id);
                     }
                 }
@@ -4036,12 +4067,12 @@ mod clicks {
                     assert!(desk.is_open(Kind::Message), "{machine}: asked");
                     match answer {
                         "Esc" => desk.key(Key::Escape, Modifiers::NONE),
-                        // "Update" has the keyboard as it opens.
-                        "update" => desk.key(Key::Enter, Modifiers::NONE),
-                        _ => {
+                        // "Keep as they are" has the keyboard as it opens.
+                        "update" => {
                             desk.key(Key::Tab, Modifiers::NONE);
                             desk.key(Key::Enter, Modifiers::NONE);
                         }
+                        _ => desk.key(Key::Enter, Modifiers::NONE),
                     }
                     desk.frames(12);
                     assert!(!desk.is_open(Kind::Message), "{machine} {answer}");
@@ -4057,6 +4088,284 @@ mod clicks {
                 }
             }
             assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: the layers question opens on "Keep as they are", with the
+        /// ring, and no early key changes a layer: Enter and Esc keep, and
+        /// Tab with the keyboard nowhere lands on Keep, not Update.
+        #[test]
+        fn the_layers_question_never_updates_by_an_early_key() {
+            const KEEP: &str = "Keep as they are";
+            let export = Kind::Window("Export ");
+            for case in ["Enter", "Esc", "lost, Tab, Enter"] {
+                let mut desk = Desk::new();
+                desk.key(Key::E, Modifiers::COMMAND);
+                desk.frames(12);
+                let on =
+                    |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+                tab_until(&mut desk, "Machine", on("Generic SVG"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                desk.frames(8);
+                assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                assert!(crate::theme::by_keyboard(&desk.rig.ctx), "{case}");
+                match case {
+                    "Esc" => desk.key(Key::Escape, Modifiers::NONE),
+                    "Enter" => desk.key(Key::Enter, Modifiers::NONE),
+                    _ => {
+                        desk.rig.ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                        // In the same frame: a frame later the question has
+                        // taken the keyboard back.
+                        desk.key(Key::Tab, Modifiers::NONE);
+                        assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                        desk.key(Key::Enter, Modifiers::NONE);
+                    }
+                }
+                desk.frames(8);
+                assert!(!desk.is_open(Kind::Message), "{case}");
+                let layers = desk.rig.app.state.document().layers();
+                assert!(
+                    layers.values().all(|l| l.operation.kind().name() == "Draw"),
+                    "{case}"
+                );
+            }
+        }
+
+        /// #854: the first time a question opens over another window, the
+        /// Alt press Windows' focus change sends it isn't the person acting:
+        /// "Keep as they are" still takes the keyboard.
+        #[test]
+        fn a_first_question_from_another_window_takes_the_keyboard() {
+            const KEEP: &str = "Keep as they are";
+            let export = Kind::Window("Export ");
+            let mut desk = Desk::new();
+            desk.host.borrow_mut().alt = true;
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            let on = |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+            tab_until(&mut desk, "Machine", on("Generic SVG"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(8);
+            let held = desk.holds(Kind::Message);
+            assert!(held.is_ok(), "{held:?}");
+            assert_eq!(desk.host.borrow().root, KEEP);
+        }
+
+        /// What Ctrl+E then Esc at once must leave alone.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Held {
+            Selection,
+            HalfLine,
+        }
+
+        fn draw_click(desk: &mut Desk, x: f64, y: f64) {
+            use crate::{tool::ToolEvent, tools::Pick};
+            let p = locus_geom::Vec2::new(x, y);
+            desk.rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+
+        /// The pointer over the drawing, and something there to lose.
+        fn something_to_lose(desk: &mut Desk, held: Held) {
+            use crate::tools::Tool;
+            desk.rig.app.state.set_tool(Tool::Line);
+            draw_click(desk, 0.0, 0.0);
+            if held == Held::Selection {
+                draw_click(desk, 50.0, 0.0);
+                desk.rig.app.state.set_tool(Tool::Select);
+                desk.rig.app.state.select_all();
+            }
+            desk.host
+                .borrow_mut()
+                .keys
+                .push(Event::PointerMoved(egui::pos2(500.0, 400.0)));
+            desk.frames(4);
+        }
+
+        /// The selection is still picked, or the line can still be ended.
+        fn still_there(desk: &mut Desk, held: Held) -> bool {
+            use crate::tools::Tool;
+            if held == Held::Selection {
+                return !desk.rig.app.state.selection.items.is_empty();
+            }
+            let before = desk.rig.app.state.document().entities().len();
+            draw_click(desk, 70.0, 30.0);
+            desk.rig.app.state.tool() == Tool::Line
+                && desk.rig.app.state.document().entities().len() > before
+        }
+
+        fn pressed(keys: &[(Key, Modifiers)]) -> Vec<Event> {
+            keys.iter()
+                .flat_map(|&(key, modifiers)| {
+                    [true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                })
+                .collect()
+        }
+
+        /// #854: Esc pressed before Export has the focus still belongs to
+        /// Export. It shuts it, and the selection or the half-drawn line
+        /// stays.
+        #[test]
+        fn esc_before_export_has_the_focus_shuts_export_only() {
+            let export = Kind::Window("Export ");
+            let mut bad = Vec::new();
+            for held in [Held::Selection, Held::HalfLine] {
+                // The same frame as Ctrl+E, the next one, and a few later.
+                for after in [0, 1, 4] {
+                    let mut desk = Desk::new();
+                    something_to_lose(&mut desk, held);
+                    desk.host.borrow_mut().slow = true;
+                    let mut first = pressed(&[(Key::E, Modifiers::COMMAND)]);
+                    if after == 0 {
+                        first.extend(pressed(&[(Key::Escape, Modifiers::NONE)]));
+                    }
+                    desk.host.borrow_mut().keys.extend(first);
+                    desk.step();
+                    if after > 0 {
+                        desk.frames(after - 1);
+                        desk.host
+                            .borrow_mut()
+                            .keys
+                            .extend(pressed(&[(Key::Escape, Modifiers::NONE)]));
+                    }
+                    desk.frames(8);
+                    let open = desk.is_open(export);
+                    let kept = still_there(&mut desk, held);
+                    if open || !kept {
+                        bad.push(format!("{held:?} {after}: open {open}, kept {kept}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: the same gap, for the other windows asked for by name.
+        #[test]
+        fn esc_before_any_asked_for_window_has_the_focus_is_that_windows() {
+            let mut bad = Vec::new();
+            let asked = [
+                ("Export ", Shell::ExportPng),
+                ("Preferences", Shell::Preferences),
+                ("Machine profiles", Shell::Profiles),
+            ];
+            for (title, shell) in asked {
+                let mut desk = Desk::new();
+                something_to_lose(&mut desk, Held::Selection);
+                desk.host.borrow_mut().slow = true;
+                desk.ask(shell);
+                desk.frames(2);
+                assert!(desk.is_open(Kind::Window(title)), "{title}: opened");
+                desk.key(Key::Escape, Modifiers::NONE);
+                desk.frames(8);
+                let open = desk.is_open(Kind::Window(title));
+                let kept = still_there(&mut desk, Held::Selection);
+                if open || !kept {
+                    bad.push(format!("{title}: open {open}, kept {kept}"));
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: a window that never opens holds nothing back.
+        #[test]
+        fn a_window_that_does_not_open_leaves_the_keys_alone() {
+            let mut desk = Desk::new();
+            something_to_lose(&mut desk, Held::Selection);
+            let lines = desk.rig.app.state.document().entities().len();
+            // No reference image to trace.
+            desk.ask(Shell::AutoTrace);
+            desk.frames(3);
+            assert!(!desk.is_open(Kind::Window("Auto trace")));
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert!(desk.rig.app.state.document().entities().len() < lines);
+        }
+
+        /// #854: nothing typed in that gap reaches the drawing, Delete least
+        /// of all; and the wait ends by itself if the window never takes the
+        /// focus.
+        #[test]
+        fn keys_are_held_only_until_the_new_window_has_the_focus() {
+            let mut desk = Desk::new();
+            something_to_lose(&mut desk, Held::Selection);
+            let lines = desk.rig.app.state.document().entities().len();
+            desk.host.borrow_mut().slow = true;
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.document().entities().len(), lines);
+            // Over three seconds: Windows was never going to give the focus.
+            desk.frames(200);
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert!(desk.rig.app.state.document().entities().len() < lines);
+        }
+
+        /// #854: Ctrl+E is a key press, so Export opened with it shows the
+        /// ring even if the mouse was used last.
+        #[test]
+        fn ctrl_e_after_the_mouse_shows_the_ring() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .extend([true, false].map(|pressed| Event::PointerButton {
+                    pos: egui::pos2(400.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }));
+            desk.frames(4);
+            assert!(!crate::theme::by_keyboard(&desk.rig.ctx), "the mouse");
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            assert!(desk.is_open(Kind::Window("Export ")));
+            assert!(crate::theme::by_keyboard(&desk.rig.ctx));
+        }
+
+        /// #854: an "Update" answered by mistake is undone by one Ctrl+Z,
+        /// which the owner's test note says.
+        #[test]
+        fn one_undo_puts_the_layers_back_after_update() {
+            let export = Kind::Window("Export ");
+            let mut desk = Desk::new();
+            let kinds = |desk: &Desk| -> Vec<&'static str> {
+                let layers = desk.rig.app.state.document().layers();
+                layers.values().map(|l| l.operation.kind().name()).collect()
+            };
+            let before = kinds(&desk);
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            let on = |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+            tab_until(&mut desk, "Machine", on("Generic SVG"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(8);
+            desk.key(Key::Tab, Modifiers::NONE);
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(12);
+            assert!(kinds(&desk).iter().all(|k| *k == "Cut"));
+            assert_ne!(kinds(&desk), before);
+            desk.key(Key::Escape, Modifiers::NONE);
+            desk.frames(8);
+            assert!(!desk.is_open(export), "Export shut");
+            desk.key(Key::Z, Modifiers::COMMAND);
+            desk.frames(8);
+            assert_eq!(kinds(&desk), before);
         }
 
         /// #854: a pick from a layer's operation chip with the keyboard

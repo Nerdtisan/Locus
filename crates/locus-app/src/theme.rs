@@ -393,6 +393,11 @@ fn previous_key(ctx: &egui::Context) -> egui::Id {
     keyboard_key().with(ctx.viewport_id())
 }
 
+/// A shortcut that moves the keyboard somewhere new was pressed (#854).
+pub(crate) fn key_used(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(keyboard_key(), true));
+}
+
 /// This pass's presses reached nothing (a question opened over them, #844):
 /// they don't count as the last thing used either.
 pub(crate) fn input_dropped(ctx: &egui::Context) {
