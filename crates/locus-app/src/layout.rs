@@ -28,6 +28,7 @@
 //! opens with its own layout. Stored layouts are untrusted input: nothing
 //! here panics on them, and window geometry is bounded (CLAUDE.md).
 
+use crate::pane_places::{self, Place, Resize, Side};
 use egui_dock::{DockState, NodeIndex};
 use serde::{Deserialize, Serialize};
 
@@ -98,44 +99,52 @@ impl Tab {
         }
     }
 
+    /// The side of the sketch a pane is at home on.
+    fn side(self) -> Side {
+        match self {
+            Tab::Browser | Tab::Parameters | Tab::History => Side::Left,
+            _ => Side::Right,
+        }
+    }
+
     /// Where a pane goes back into the dock, best first: the first place
     /// whose anchor is docked wins (design §2, the mockup). Panes stack
     /// rather than tab, so the pane already there stays visible.
-    fn homes(self) -> &'static [Place] {
+    fn homes(self) -> &'static [Home] {
         match self {
             Tab::Canvas => &[],
-            Tab::Browser => &[Place::Above(Tab::Parameters), Place::LeftOfCanvas],
-            Tab::Parameters => &[Place::Below(Tab::Browser), Place::LeftOfCanvas],
-            Tab::Palette => &[Place::Above(Tab::Inspector), Place::RightOfCanvas],
-            Tab::Inspector => &[Place::Below(Tab::Palette), Place::RightOfCanvas],
-            Tab::Constraints => &[Place::Below(Tab::Inspector), Place::RightOfCanvas],
+            Tab::Browser => &[Home::Above(Tab::Parameters), Home::LeftOfCanvas],
+            Tab::Parameters => &[Home::Below(Tab::Browser), Home::LeftOfCanvas],
+            Tab::Palette => &[Home::Above(Tab::Inspector), Home::RightOfCanvas],
+            Tab::Inspector => &[Home::Below(Tab::Palette), Home::RightOfCanvas],
+            Tab::Constraints => &[Home::Below(Tab::Inspector), Home::RightOfCanvas],
             // Under the Inspector's column, where the mockup docks it (§5.1).
             Tab::Shortcuts => &[
-                Place::Below(Tab::Constraints),
-                Place::Below(Tab::Inspector),
-                Place::RightOfCanvas,
+                Home::Below(Tab::Constraints),
+                Home::Below(Tab::Inspector),
+                Home::RightOfCanvas,
             ],
             // Beside the sketch, so the bed gets room at a useful size.
-            Tab::MachinePreview => &[Place::RightOfCanvas],
+            Tab::MachinePreview => &[Home::RightOfCanvas],
             // With the styles it sets (design §2).
             Tab::Brushes | Tab::Colours => &[
-                Place::Below(Tab::Inspector),
-                Place::Below(Tab::Palette),
-                Place::RightOfCanvas,
+                Home::Below(Tab::Inspector),
+                Home::Below(Tab::Palette),
+                Home::RightOfCanvas,
             ],
             // Under the Browser, as Fusion keeps its timeline near the tree.
             Tab::History => &[
-                Place::Below(Tab::Parameters),
-                Place::Below(Tab::Browser),
-                Place::LeftOfCanvas,
+                Home::Below(Tab::Parameters),
+                Home::Below(Tab::Browser),
+                Home::LeftOfCanvas,
             ],
         }
     }
 }
 
-/// A place in the dock, relative to a docked pane or to the canvas.
+/// A home in the dock, relative to a docked pane or to the canvas.
 #[derive(Clone, Copy, Debug)]
-enum Place {
+enum Home {
     Above(Tab),
     Below(Tab),
     LeftOfCanvas,
@@ -225,6 +234,10 @@ struct Saved {
     dock: DockState<Tab>,
     #[serde(default)]
     windows: Vec<Window>,
+    /// Where each pane last was docked (#854); read one by one, so one that
+    /// can't be read costs only itself.
+    #[serde(default)]
+    places: Vec<serde_json::Value>,
 }
 
 /// v2 as #294 wrote it; its windows were always empty.
@@ -245,6 +258,7 @@ struct Version {
 pub struct Layout {
     pub dock: DockState<Tab>,
     pub windows: Vec<Window>,
+    pub places: Vec<Place>,
 }
 
 impl Layout {
@@ -252,12 +266,15 @@ impl Layout {
         Self {
             dock,
             windows: Vec::new(),
+            places: Vec::new(),
         }
     }
 }
 
 /// The left column's share of the window.
 const LEFT_SHARE: f32 = 0.19;
+/// The right column's, as the default arrangement leaves it.
+const RIGHT_SHARE: f32 = (1.0 - LEFT_SHARE) * 0.27;
 
 /// The mockup's arrangement (#327, design §2): Browser | canvas | Sketch
 /// palette over Inspector. Parameters, Constraints and Shortcuts are panes
@@ -343,6 +360,12 @@ fn parse(json: &str, version: u32) -> Result<Layout, Unparsed> {
         Ok(s) if s.version == version && has_canvas(&s.dock) => {
             let mut dock = s.dock;
             let mut windows = Vec::new();
+            let places: Vec<Place> = s
+                .places
+                .into_iter()
+                .take(2 * Tab::PANES.len())
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .collect();
             for w in s.windows {
                 let tab = w.tab;
                 // A pane in both places, twice, or with unusable
@@ -351,11 +374,17 @@ fn parse(json: &str, version: u32) -> Result<Layout, Unparsed> {
                     dock.find_tab(&tab).is_some() || windows.iter().any(|o: &Window| o.tab == tab);
                 match w.sanitized() {
                     Some(w) if !dup => windows.push(w),
-                    _ if !dup => redock(&mut dock, tab),
+                    _ if !dup => {
+                        redock(&mut dock, tab, &places);
+                    }
                     _ => {}
                 }
             }
-            Ok(Layout { dock, windows })
+            Ok(Layout {
+                dock,
+                windows,
+                places,
+            })
         }
         _ => match serde_json::from_str::<Version>(json) {
             Ok(v) if v.version > VERSION => Err(Unparsed::Newer),
@@ -418,44 +447,69 @@ fn migrate(old: &DockState<v2::Tab>) -> Option<DockState<Tab>> {
     if !has_canvas(&dock) {
         return None;
     }
-    redock(&mut dock, Tab::Palette);
+    redock(&mut dock, Tab::Palette, &[]);
     Some(dock)
 }
 
-/// Put `tab` back in the dock at the first of its homes that exists:
-/// above or below a docked pane, or beside the canvas. No-op if docked.
-pub fn redock(dock: &mut DockState<Tab>, tab: Tab) {
+/// Put `tab` back where it was (#854). A pane that never was docked, or
+/// whose place has gone, takes the first of its homes that is on its own
+/// side: above or below a docked pane, or a column of the window. No-op if
+/// docked. Returns the size to give it once laid out, when it went back to
+/// its old place.
+pub fn redock(dock: &mut DockState<Tab>, tab: Tab, places: &[Place]) -> Option<Resize> {
     if tab == Tab::Canvas || dock.find_tab(&tab).is_some() {
-        return;
+        return None;
     }
-    for place in tab.homes() {
-        let anchor = match *place {
-            Place::Above(t) | Place::Below(t) => t,
-            Place::LeftOfCanvas | Place::RightOfCanvas => Tab::Canvas,
+    if let Some(was) = places.iter().find(|p| p.tab == tab)
+        && pane_places::restore(dock, was)
+    {
+        return Some(Resize::restored(was));
+    }
+    for home in tab.homes() {
+        let anchor = match *home {
+            Home::Above(t) | Home::Below(t) => t,
+            Home::LeftOfCanvas | Home::RightOfCanvas => Tab::Canvas,
         };
         let Some(at) = dock.find_tab(&anchor) else {
             continue;
         };
+        let before = dock.clone();
         let tree = &mut dock[at.surface];
-        match *place {
-            Place::Above(_) => tree.split_above(at.node, 0.36, vec![tab]),
-            Place::Below(_) => tree.split_below(at.node, 0.6, vec![tab]),
+        match *home {
+            Home::Above(_) => tree.split_above(at.node, 0.36, vec![tab]),
+            Home::Below(_) => tree.split_below(at.node, 0.6, vec![tab]),
             // A column of the whole window, as at the start: a share of
-            // the canvas's own would be narrower each time (#854).
-            Place::LeftOfCanvas => tree.split_left(NodeIndex::root(), LEFT_SHARE, vec![tab]),
-            Place::RightOfCanvas => tree.split_right(at.node, 0.8, vec![tab]),
+            // the canvas's own would be narrower each time.
+            Home::LeftOfCanvas => tree.split_left(NodeIndex::root(), LEFT_SHARE, vec![tab]),
+            // Beside the sketch, so the bed gets room at a useful size.
+            Home::RightOfCanvas if tab == Tab::MachinePreview => {
+                tree.split_right(at.node, 0.8, vec![tab])
+            }
+            Home::RightOfCanvas => {
+                tree.split_right(NodeIndex::root(), 1.0 - RIGHT_SHARE, vec![tab])
+            }
         };
-        return;
+        // The pane it goes with has been moved to the other side.
+        if pane_places::of_canvas(dock, tab).is_some_and(|side| side != tab.side()) {
+            *dock = before;
+            continue;
+        }
+        return None;
     }
     dock.push_to_first_leaf(tab);
+    None
 }
 
 /// The v4 value to store.
-pub fn save(dock: &DockState<Tab>, windows: &[Window]) -> Option<String> {
+pub fn save(dock: &DockState<Tab>, windows: &[Window], places: &[Place]) -> Option<String> {
     let saved = Saved {
         version: VERSION,
         dock: dock.clone(),
         windows: windows.to_vec(),
+        places: places
+            .iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect(),
     };
     serde_json::to_string(&saved).ok()
 }
@@ -521,7 +575,7 @@ mod tests {
     }
 
     fn v3_of(dock: &DockState<Tab>, windows: &[Window]) -> String {
-        save(dock, windows)
+        save(dock, windows, &[])
             .unwrap()
             .replace("\"version\":4", "\"version\":3")
     }
@@ -640,7 +694,7 @@ mod tests {
             size: [400.0, 600.0],
             monitor: Some("1920x1080".into()),
         };
-        let json = save(&dock, std::slice::from_ref(&w)).unwrap();
+        let json = save(&dock, std::slice::from_ref(&w), &[]).unwrap();
         assert!(json.contains("\"version\":4"));
         let v3 = v3_of(&v3_default_dock(), &[]);
         let l = load(
@@ -690,6 +744,7 @@ mod tests {
                     monitor: None,
                 },
             ],
+            &[],
         )
         .unwrap();
         // JSON has no NaN: serde writes null, which must not break loading.
@@ -737,7 +792,7 @@ mod tests {
         use v2::Tab as O;
         let v1 = serde_json::to_string(&DockState::new(vec![O::Layers])).unwrap();
         assert!(has_canvas(&load(None, None, None, Some(&v1)).dock));
-        let v4 = save(&DockState::new(vec![Tab::Browser]), &[]).unwrap();
+        let v4 = save(&DockState::new(vec![Tab::Browser]), &[], &[]).unwrap();
         assert!(has_canvas(&load(Some(&v4), None, None, None).dock));
         let v3 = v3_of(&DockState::new(vec![Tab::Browser]), &[]);
         assert!(has_canvas(&load(None, Some(&v3), None, None).dock));
@@ -745,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_newer_version_falls_back_to_the_default() {
-        let json = save(&DockState::new(vec![Tab::Canvas]), &[])
+        let json = save(&DockState::new(vec![Tab::Canvas]), &[], &[])
             .unwrap()
             .replace("\"version\":4", "\"version\":9");
         let d = load(Some(&json), None, None, Some(&v1_default())).dock;
@@ -756,7 +811,12 @@ mod tests {
     /// it still loads.
     #[test]
     fn a_layout_with_unset_rectangles_still_loads() {
-        let json = save(&DockState::new(vec![Tab::Canvas, Tab::Parameters]), &[]).unwrap();
+        let json = save(
+            &DockState::new(vec![Tab::Canvas, Tab::Parameters]),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(json.contains("null"));
         assert_eq!(
             tabs(&load(Some(&json), None, None, None).dock),
@@ -770,24 +830,24 @@ mod tests {
     fn redock_stacks_panes_at_their_home() {
         let mut d = default_layout();
         let inspector = node(&d, Tab::Inspector);
-        redock(&mut d, Tab::Shortcuts);
+        redock(&mut d, Tab::Shortcuts, &[]);
         // Below the Inspector, in its own stack.
         assert_eq!(node(&d, Tab::Inspector), inspector.left());
         assert_eq!(node(&d, Tab::Shortcuts), inspector.right());
         let browser = node(&d, Tab::Browser);
-        redock(&mut d, Tab::Parameters);
+        redock(&mut d, Tab::Parameters, &[]);
         assert_eq!(node(&d, Tab::Parameters), browser.right());
         // Palette closed and reopened: above the Inspector again.
         let mut d = default_layout();
         d.remove_tab(d.find_tab(&Tab::Palette).unwrap());
-        redock(&mut d, Tab::Palette);
+        redock(&mut d, Tab::Palette, &[]);
         let i = node(&d, Tab::Inspector);
         assert_eq!(node(&d, Tab::Palette), i.parent().unwrap().left());
         // With nothing to anchor to, beside the canvas; never twice.
         let mut lone = DockState::new(vec![Tab::Canvas]);
-        redock(&mut lone, Tab::Browser);
-        redock(&mut lone, Tab::Browser);
-        redock(&mut lone, Tab::Canvas);
+        redock(&mut lone, Tab::Browser, &[]);
+        redock(&mut lone, Tab::Browser, &[]);
+        redock(&mut lone, Tab::Canvas, &[]);
         assert_eq!(sorted(tabs(&lone)), vec![Tab::Canvas, Tab::Browser]);
         assert_eq!(node(&lone, Tab::Browser), NodeIndex::root().left());
     }

@@ -31,6 +31,7 @@ mod os_fonts;
 mod oval;
 #[cfg(not(target_arch = "wasm32"))]
 mod owner;
+mod pane_places;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_job;
 mod plugin_ui;
