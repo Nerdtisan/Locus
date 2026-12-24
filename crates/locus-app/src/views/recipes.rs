@@ -158,34 +158,42 @@ impl RecipesView {
                 *n += 1;
                 // A global id, so the Timeline's Edit can open the row (#446).
                 let id = egui::Id::unique(("browser-recipe", *rid));
-                egui::collapsing_header::CollapsingState::load_with_default_open(
+                let (toggle, ..) =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        false,
+                    )
+                    .show_header(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (slot, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        let c = ui.visuals().text_color();
+                        icons::paint(ui.painter(), slot, icons::recipe(&r.kind), "", c);
+                        let row = ui
+                            .selectable_label(false, format!("{} {n}", r.kind.name()))
+                            .on_hover_text(
+                                "Click to select its geometry; right-click for the marking menu",
+                            );
+                        if row.clicked() {
+                            select = Some(geometry(r));
+                        }
+                        if row.secondary_clicked() {
+                            select = Some(geometry(r));
+                            marking = row.interact_pointer_pos();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(detail(r, units));
+                        });
+                    })
+                    .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
+                let open = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     false,
                 )
-                .show_header(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let (slot, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    let c = ui.visuals().text_color();
-                    icons::paint(ui.painter(), slot, icons::recipe(&r.kind), "", c);
-                    let row = ui
-                        .selectable_label(false, format!("{} {n}", r.kind.name()))
-                        .on_hover_text(
-                            "Click to select its geometry; right-click for the marking menu",
-                        );
-                    if row.clicked() {
-                        select = Some(geometry(r));
-                    }
-                    if row.secondary_clicked() {
-                        select = Some(geometry(r));
-                        marking = row.interact_pointer_pos();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(detail(r, units));
-                    });
-                })
-                .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
+                .is_open();
+                crate::theme::name_fold(toggle, &format!("{} {n} settings", r.kind.name()), open);
             }
         }
         if let Some(ids) = select {

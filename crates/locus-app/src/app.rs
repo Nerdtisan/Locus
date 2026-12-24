@@ -1532,7 +1532,17 @@ impl eframe::App for App {
         let focused = crate::dialog::app_focused(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::dialog::return_from_system_dialog(&ctx, crate::owner::opened());
-        crate::dialog::return_focus(&ctx, self.focused);
+        // Closed with the keyboard on nothing: it is the drawing's again,
+        // so its keys work with no click (#854).
+        // A message's own button still has it for this frame, though gone.
+        if crate::dialog::return_focus(&ctx, self.focused)
+            && ctx
+                .memory(|m| m.focused())
+                .is_none_or(|f| !ctx.viewport(|v| v.this_pass.widgets.contains(f)))
+        {
+            self.state.view.focus_canvas = true;
+            ctx.request_repaint();
+        }
         if focused && !self.focused {
             self.recheck = true;
             ctx.request_repaint();
@@ -1543,6 +1553,7 @@ impl eframe::App for App {
         if !self.state.view.shell.is_empty() {
             ctx.request_repaint();
         }
+        crate::theme::note_focus(ui.ctx());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3048,6 +3059,82 @@ mod clicks {
             }
         }
 
+        /// #854: the entry with the ring is never left outside its list,
+        /// however the keyboard got there, in every drop-down.
+        #[test]
+        fn the_ringed_entry_of_a_drop_down_is_in_view() {
+            let keys = [
+                ("Tab", egui::Key::Tab, Modifiers::NONE),
+                ("Shift+Tab", egui::Key::Tab, Modifiers::SHIFT),
+                ("Down", egui::Key::ArrowDown, Modifiers::NONE),
+                ("Up", egui::Key::ArrowUp, Modifiers::NONE),
+            ];
+            let mut faults = Vec::new();
+            let mut walked = 0;
+            for size in [vec2(1456.0, 819.0), vec2(1100.0, 320.0)] {
+                for export in [false, true] {
+                    for nth in 0.. {
+                        let mut rig = sized(size);
+                        if export {
+                            rig.app.state.view.shell.push(crate::app::Shell::Export);
+                            for _ in 0..30 {
+                                rig.frame(Vec::new());
+                            }
+                        }
+                        let combos: Vec<Rect> = rig.ctx.viewport(|v| {
+                            v.prev_pass
+                                .widgets
+                                .layer_ids()
+                                .flat_map(|l| v.prev_pass.widgets.get_layer(l))
+                                .filter(|w| {
+                                    v.prev_pass
+                                        .widgets
+                                        .info(w.id)
+                                        .is_some_and(|i| i.role == egui::Role::ComboBox)
+                                })
+                                .filter(|w| w.interact_rect.height() > 8.0)
+                                .map(|w| w.interact_rect)
+                                .collect()
+                        });
+                        let Some(at) = combos.get(nth) else {
+                            break;
+                        };
+                        rig.click(at.center());
+                        if popups(&rig).is_empty() {
+                            continue;
+                        }
+                        walked += 1;
+                        for (name, key, modifiers) in keys {
+                            for press in 0..24 {
+                                rig.key(key, modifiers);
+                                for _ in 0..30 {
+                                    rig.frame(Vec::new());
+                                }
+                                let r = rig
+                                    .ctx
+                                    .memory(|m| m.focused())
+                                    .and_then(|f| rig.ctx.read_response(f));
+                                if let Some(r) = r
+                                    && r.layer_id.order == egui::Order::Foreground
+                                    && r.interact_rect.height() < r.rect.height() - 0.5
+                                {
+                                    faults.push(format!(
+                                        "{size:?} export {export} list {nth} {name} \
+                                         {press}: {} of {}",
+                                        r.interact_rect.height(),
+                                        r.rect.height()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(walked > 3, "only {walked} lists opened");
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
         #[test]
         fn the_keyboard_reaches_the_last_entry() {
             let mut rig = sized(vec2(1100.0, 320.0));
@@ -4158,6 +4245,26 @@ mod clicks {
             assert_eq!(desk.host.borrow().root, KEEP);
         }
 
+        /// #854: a half-drawn line is dropped by Esc when the drawing has the
+        /// keyboard, wherever the pointer is.
+        #[test]
+        fn esc_drops_a_half_line_with_the_pointer_off_the_drawing() {
+            for away in [
+                Event::PointerMoved(egui::pos2(60.0, 400.0)),
+                Event::PointerGone,
+            ] {
+                let mut desk = Desk::new();
+                something_to_lose(&mut desk, Held::HalfLine);
+                desk.host.borrow_mut().keys.push(away.clone());
+                desk.frames(4);
+                assert!(desk.rig.app.state.is_drawing(), "{away:?}");
+                assert_eq!(desk.rig.focused(), "Drawing", "{away:?}");
+                desk.key(Key::Escape, Modifiers::NONE);
+                assert!(!desk.rig.app.state.is_drawing(), "{away:?}");
+                assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Line);
+            }
+        }
+
         /// What Ctrl+E then Esc at once must leave alone.
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Held {
@@ -4553,6 +4660,64 @@ mod clicks {
                 }
             }
             assert!(bad.is_empty(), "{} failed: {:#?}", bad.len(), bad);
+        }
+
+        /// #854: a window closed, however it was closed, leaves the drawing
+        /// with the keyboard: a tool's letter works with no click, and with
+        /// no pointer on the drawing (the window that covered it took it).
+        #[test]
+        fn a_letter_works_as_soon_as_a_window_has_closed() {
+            let mut faults = Vec::new();
+            for case in cases() {
+                let mut ways = vec![By::Esc];
+                if case.cancel.is_some() {
+                    ways.push(By::Cancel);
+                }
+                if matches!(case.kind, Kind::Window(_)) {
+                    ways.push(By::CloseButton);
+                }
+                for by in ways {
+                    let mut desk = Desk::new();
+                    desk.open(&case);
+                    if let Err(e) = desk.close(&case, by) {
+                        faults.push(format!("{} {by:?}: {e}", case.name));
+                        continue;
+                    }
+                    let has = desk.rig.ctx.memory(|m| m.focused());
+                    if has.is_none() || has != desk.rig.app.state.view.canvas_id {
+                        faults.push(format!(
+                            "{} {by:?}: the drawing has not got the keyboard",
+                            case.name
+                        ));
+                    }
+                    desk.key(Key::L, Modifiers::NONE);
+                    if desk.rig.app.state.tool() != crate::tools::Tool::Line {
+                        faults.push(format!("{} {by:?}: L did nothing", case.name));
+                    }
+                }
+            }
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
+        /// #854: the same at the start, with the pointer off the drawing
+        /// (on the title bar, say) and nothing clicked yet. An open menu
+        /// keeps its keys.
+        #[test]
+        fn a_letter_works_with_the_keyboard_on_nothing() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .push(Event::PointerMoved(pos2(700.0, 2.0)));
+            desk.frames(2);
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Line);
+            desk.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
+            let view = desk.rig.find(egui::accesskit::Role::Button, "View");
+            desk.rig.click(view[0].center());
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
         }
 
         #[test]
@@ -6906,6 +7071,314 @@ mod clicks {
         assert!(!egui::Popup::is_any_open(&rig.ctx), "the menu is shut");
         assert!(rig.app.state.selection.items.iter().next().is_some());
         assert_eq!(rig.focused(), "View");
+    }
+
+    fn openers(rig: &Rig) -> Vec<(egui::Role, Rect)> {
+        let mut found: Vec<(egui::Role, Rect)> = rig
+            .find(egui::Role::Button, "View")
+            .into_iter()
+            .map(|r| (egui::Role::Button, r))
+            .collect();
+        rig.ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            found.extend(
+                widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter(|w| w.enabled && w.interact_rect.height() > 8.0)
+                    .filter_map(|w| Some((widgets.info(w.id)?.role, w.interact_rect)))
+                    .filter(|(role, _)| {
+                        matches!(role, egui::Role::ComboBox | egui::Role::ColorWell)
+                    }),
+            );
+        });
+        found
+    }
+    fn in_pop_up(rig: &Rig) -> bool {
+        rig.ctx
+            .memory(|m| m.focused())
+            .and_then(|id| rig.ctx.read_response(id))
+            .is_some_and(|r| r.layer_id.order == egui::Order::Foreground)
+    }
+    fn ready_with_a_line() -> Rig {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        rig
+    }
+
+    /// #854: Tab with a menu, list or colour pop-up open goes into it, however
+    /// it was opened. With nothing in it focused, egui started at the menu bar.
+    #[test]
+    fn tab_goes_into_an_open_pop_up() {
+        let found = openers(&ready_with_a_line());
+        for role in [
+            egui::Role::Button,
+            egui::Role::ComboBox,
+            egui::Role::ColorWell,
+        ] {
+            assert!(found.iter().any(|(r, _)| *r == role), "{role:?}: {found:?}");
+        }
+        let mut bad = Vec::new();
+        for (role, rect) in found {
+            for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+                let mut rig = ready_with_a_line();
+                rig.click(rect.center());
+                assert!(egui::Popup::is_any_open(&rig.ctx), "{role:?} {rect:?}");
+                rig.key(egui::Key::Tab, modifiers);
+                if !egui::Popup::is_any_open(&rig.ctx) || !in_pop_up(&rig) {
+                    bad.push((role, rect.min, modifiers.shift, rig.focused()));
+                }
+            }
+        }
+        // A menu opened from its button with the keyboard.
+        let mut rig = ready_with_a_line();
+        for _ in 0..40 {
+            if rig.focused() == "View" {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        if !in_pop_up(&rig) {
+            bad.push((egui::Role::Button, Pos2::ZERO, false, rig.focused()));
+        }
+        assert!(bad.is_empty(), "Tab left the pop-up: {bad:#?}");
+    }
+
+    /// #854: once in a pop-up, Tab and Shift+Tab go round it, Esc shuts it
+    /// and the keyboard is where it was, and the drawing keeps its selection.
+    #[test]
+    fn tab_stays_round_an_open_pop_up_until_esc() {
+        for role in [
+            egui::Role::Button,
+            egui::Role::ComboBox,
+            egui::Role::ColorWell,
+        ] {
+            for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+                let mut rig = ready_with_a_line();
+                let rect = openers(&rig)
+                    .into_iter()
+                    .find(|(r, _)| *r == role)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_else(|| panic!("no {role:?}"));
+                rig.click(rect.center());
+                let was = rig.ctx.memory(|m| m.focused());
+                let mut seen = Vec::new();
+                for n in 0..45 {
+                    rig.key(egui::Key::Tab, modifiers);
+                    assert!(egui::Popup::is_any_open(&rig.ctx), "{role:?} {n}");
+                    assert!(in_pop_up(&rig), "{role:?} {modifiers:?}: left at {n}");
+                    seen.push(rig.ctx.memory(|m| m.focused()));
+                }
+                // Round, not stuck on the end.
+                let round = seen.iter().skip(1).filter(|id| **id == seen[0]).count();
+                assert!(round >= 1, "{role:?} {modifiers:?}: never came round");
+                assert!(seen.windows(2).any(|w| w[0] != w[1]), "{role:?}: stuck");
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+                rig.frame(Vec::new());
+                assert!(
+                    !egui::Popup::is_any_open(&rig.ctx),
+                    "{role:?}: Esc shuts it"
+                );
+                assert_eq!(rig.ctx.memory(|m| m.focused()), was, "{role:?}");
+                assert!(rig.app.state.selection.items.iter().next().is_some());
+            }
+        }
+    }
+
+    /// #854: a text box in a pop-up still takes typing once Tab reaches it.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_text_box_in_a_pop_up_takes_typing() {
+        let mut rig = ready_with_a_line();
+        let rect = openers(&rig)
+            .into_iter()
+            .find(|(r, _)| *r == egui::Role::ColorWell)
+            .map(|(_, rect)| rect)
+            .expect("a swatch");
+        rig.click(rect.center());
+        let hex = |rig: &Rig| {
+            rig.ctx.memory(|m| m.focused()).is_some_and(|id| {
+                rig.ctx.viewport(|v| {
+                    v.prev_pass
+                        .widgets
+                        .info(id)
+                        .is_some_and(|i| i.role == egui::Role::TextInput)
+                })
+            })
+        };
+        for _ in 0..12 {
+            if hex(&rig) {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert!(hex(&rig), "Tab reaches the hex box");
+        rig.key(egui::Key::A, Modifiers::COMMAND);
+        rig.frame(vec![Event::Text("12ab34".to_owned())]);
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        // The swatch's own value, as a screen reader hears it.
+        let shown = rig.ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            widgets
+                .layers()
+                .flat_map(|(_, w)| w.iter())
+                .filter(|w| w.interact_rect.center().distance(rect.center()) < 2.0)
+                .find_map(|w| widgets.info(w.id)?.current_text_value.clone())
+        });
+        assert_eq!(shown.as_deref(), Some("#12ab34"));
+    }
+
+    /// #642: the arrow that opens a pattern's or mirror's settings has a name.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_recipe_row_names_its_arrow() {
+        let mut rig = Rig::with_a_selected_line();
+        let line = rig.app.state.selection.items.iter().next().expect("a line");
+        rig.app.state.set_tool(Tool::Line);
+        for p in [Vec2::new(0.0, 20.0), Vec2::new(100.0, 50.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.select_all();
+        let axis = rig
+            .app
+            .state
+            .selection
+            .items
+            .iter()
+            .find(|id| *id != line && rig.app.state.document().line(*id).is_some())
+            .expect("a second line");
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::AddRecipe {
+                kind: locus_doc::RecipeKind::Mirror { axis },
+                sources: vec![line],
+            });
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.find(egui::Role::Button, "Mirror 1 settings").len(), 1);
+    }
+
+    /// #854: Esc does the same with the pointer off the drawing as over
+    /// it, whatever the tool.
+    #[test]
+    fn esc_does_the_same_with_the_pointer_off_the_drawing() {
+        use crate::modify_tool::Modify;
+        #[derive(Clone, Copy, Debug)]
+        enum Armed {
+            Draw(Tool),
+            Change(Modify),
+            Pan,
+        }
+        let all = Tool::DRAWING
+            .into_iter()
+            .chain([Tool::Select, Tool::Measure, Tool::Paint])
+            .map(Armed::Draw)
+            .chain(Modify::ALL.into_iter().map(Armed::Change))
+            .chain([Armed::Pan]);
+        // After Esc: the tool, whether it pans, and what stays selected.
+        let run = |armed: Armed, clicked: bool, away: Option<Event>| {
+            let mut rig = Rig::with_a_selected_line();
+            let over = rig.app.state.view.rect.center() + egui::vec2(60.0, 80.0);
+            if clicked {
+                rig.click(over);
+                rig.app.state.select_all();
+            }
+            match armed {
+                Armed::Draw(tool) => rig.app.state.set_tool(tool),
+                Armed::Change(m) => rig.app.state.set_modify(m),
+                Armed::Pan => rig.app.state.view.pan_mode = true,
+            }
+            rig.frame(vec![Event::PointerMoved(over)]);
+            rig.frame(Vec::new());
+            rig.frame(vec![away.unwrap_or(Event::PointerMoved(over))]);
+            rig.frame(Vec::new());
+            rig.key(egui::Key::Escape, Modifiers::NONE);
+            rig.frame(Vec::new());
+            let s = &rig.app.state;
+            (
+                s.tool(),
+                s.modify(),
+                s.view.pan_mode,
+                s.selection.items.iter().count(),
+            )
+        };
+        let mut wrong = Vec::new();
+        for armed in all {
+            for clicked in [true, false] {
+                let want = run(armed, clicked, None);
+                // Over the drawing Esc leaves the tool.
+                assert_eq!(
+                    (want.0, want.1, want.2),
+                    (Tool::Select, None, false),
+                    "{armed:?}"
+                );
+                for away in [
+                    Event::PointerMoved(egui::pos2(60.0, 400.0)),
+                    Event::PointerGone,
+                ] {
+                    let got = run(armed, clicked, Some(away.clone()));
+                    if got != want {
+                        wrong.push(format!(
+                            "{armed:?} clicked={clicked} {away:?}: {got:?}, over the drawing {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #854: Esc in a field is the field's, not the tool's.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn esc_in_a_field_leaves_the_tool_alone() {
+        let mut rig = Rig::with_a_selected_line();
+        let drawing = rig.app.state.view.rect;
+        rig.app
+            .state
+            .set_modify(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move,
+            ));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let field = rig
+            .ctx
+            .viewport(|v| {
+                let widgets = &v.prev_pass.widgets;
+                widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .find(|w| {
+                        !drawing.contains(w.interact_rect.center())
+                            && widgets.info(w.id).is_some_and(|i| {
+                                matches!(i.role, egui::Role::TextInput | egui::Role::SpinButton)
+                            })
+                    })
+                    .map(|w| w.interact_rect.center())
+            })
+            .expect("a field outside the drawing");
+        rig.click(field);
+        assert_ne!(rig.focused(), "Drawing");
+        rig.frame(vec![Event::PointerGone]);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.modify(),
+            Some(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move
+            ))
+        );
     }
 
     /// Draws one window's frame as eframe's renderer does: take the new

@@ -1218,6 +1218,7 @@ fn layer_list(
                             }
                         }
                     }
+                    crate::theme::tab_into(ui);
                 })
                 .response
                 .on_hover_ui(|ui| {

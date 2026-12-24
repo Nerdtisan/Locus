@@ -117,26 +117,18 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        use egui::{Key, Modifiers};
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                if self.tools.mirror.picking && self.tools.mirror.axis.is_some() {
-                    self.tools.mirror.picking = false;
-                } else {
-                    self.set_tool(crate::tools::Tool::Select);
-                }
-                return;
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            if self.tools.mirror.picking && self.tools.mirror.axis.is_some() {
+                self.tools.mirror.picking = false;
+            } else {
+                self.set_tool(crate::tools::Tool::Select);
             }
-            if enter {
-                self.mirror_ok();
-                return;
-            }
+            return;
+        }
+        if enter {
+            self.mirror_ok();
+            return;
         }
         if self.tools.mirror.picking {
             let tol = self.view.tol_pt / self.view.camera.pt_per_mm;

@@ -481,23 +481,16 @@ impl AppState {
             self.tools.pattern.cancel_pick();
             return;
         }
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                if !self.tools.pattern.cancel_pick() {
-                    self.set_tool(crate::tools::Tool::Select);
-                }
-                return;
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            if !self.tools.pattern.cancel_pick() {
+                self.set_tool(crate::tools::Tool::Select);
             }
-            if enter {
-                self.pattern_ok(circular, units);
-                return;
-            }
+            return;
+        }
+        if enter {
+            self.pattern_ok(circular, units);
+            return;
         }
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let world = |p: Pos2| self.view.camera.to_world(p, rect);

@@ -1270,13 +1270,14 @@ impl FileIo {
                         ui.disable();
                     }
                     ui.separator();
+                    // One state for every format's window, remembered.
+                    let fold = egui::Id::unique("locus.export.placement");
                     let header = egui::collapsing_header::CollapsingState::load_with_default_open(
                         ui.ctx(),
-                        // One state for every format's window, remembered.
-                        egui::Id::unique("locus.export.placement"),
+                        fold,
                         true,
                     );
-                    let _ = header
+                    let (toggle, ..) = header
                         .show_header(ui, |ui| ui.label("Placement on the bed"))
                         .body_unindented(|ui| {
                             let room = ui.available_height();
@@ -1307,6 +1308,13 @@ impl FileIo {
                                     );
                                 }));
                         });
+                    let open = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        fold,
+                        true,
+                    )
+                    .is_open();
+                    crate::theme::name_fold(toggle, "Placement on the bed", open);
                 }
             });
         if let Some(ids) = select {
@@ -3405,6 +3413,17 @@ mod tests {
         press_in(&mut t, &own, egui::Key::Tab);
         assert_ne!(own.borrow().focus, current, "a row has the keyboard");
         (t, own, current)
+    }
+
+    /// #642: the arrow that folds the placement has a name.
+    #[test]
+    fn the_placement_arrow_has_a_name() {
+        let (mut t, own, _) = machine_list_open();
+        press_in(&mut t, &own, egui::Key::Enter);
+        t.frames(8);
+        t.canvas.view.profile_offer = None;
+        t.frames(8);
+        tab_to(&mut t, &own, "Placement on the bed");
     }
 
     /// #854: a row picked with the keyboard shuts the list, as a click does,

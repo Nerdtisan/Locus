@@ -36,6 +36,19 @@ pub(crate) fn takes_keys(ctx: &egui::Context, on_canvas: bool) -> bool {
             && ctx.memory(|m| m.focused()).is_none())
 }
 
+/// The dialog tool's Esc and Enter this frame, consumed. Esc also reaches
+/// it wherever the pointer is, while the drawing has the keyboard (#854).
+pub(crate) fn esc_enter(ctx: &egui::Context, on_canvas: bool, esc_here: bool) -> (bool, bool) {
+    use egui::{Key, Modifiers};
+    let both = takes_keys(ctx, on_canvas);
+    ctx.input_mut(|i| {
+        (
+            (both || esc_here) && i.consume_key(Modifiers::NONE, Key::Escape),
+            both && i.consume_key(Modifiers::NONE, Key::Enter),
+        )
+    })
+}
+
 /// What a dialog shows in its header.
 pub(crate) struct Header<'a> {
     /// The ribbon action whose icon heads the dialog (`views::icons`).
