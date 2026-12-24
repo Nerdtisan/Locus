@@ -122,7 +122,7 @@ pub struct Scene {
     pub bounds: Option<Aabb>,
     /// Curves a boolean's result replaces (#602): drawn dimmed and dashed,
     /// with no stroke. Set by `AppState::rebuild` from the sketch's regions.
-    pub replaced: locus_doc::boolean::Replaced,
+    pub replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
     /// Booleans' results (#602), stroked in their own style.
     pub results: Vec<ResultStroke>,
     /// Objects whose outline is hidden (#698): no stroke, and their sketch
@@ -483,7 +483,7 @@ impl Scene {
             items,
             annots,
             bounds,
-            replaced: locus_doc::boolean::Replaced::default(),
+            replaced: std::sync::Arc::default(),
             results: Vec::new(),
             unstroked: doc
                 .entities()
@@ -495,12 +495,18 @@ impl Scene {
     }
 
     /// Marks what booleans' results replace and adds the results' strokes
-    /// (#602), from the sketch's `regions`.
-    pub fn add_results(&mut self, doc: &Document, regions: &[locus_region::Region]) {
+    /// (#602), from the sketch's `regions` and what they replace
+    /// ([`locus_doc::Sketcher::replaced`]).
+    pub fn add_results(
+        &mut self,
+        doc: &Document,
+        regions: &[locus_region::Region],
+        replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
+    ) {
         if !doc.booleans().values().any(|b| b.result.is_some()) {
             return;
         }
-        self.replaced = locus_doc::boolean::replaced(doc, regions);
+        self.replaced = replaced;
         for r in regions {
             let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
                 continue;

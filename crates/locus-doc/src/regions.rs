@@ -376,24 +376,35 @@ pub fn key_layer(doc: &Document, key: &locus_region::RegionKey) -> Option<crate:
 /// letters (#538) over the shapes' regions, which they may lie on.
 #[must_use]
 pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
+    let replaced = if doc.booleans().values().any(|b| b.result.is_some()) {
+        crate::boolean::replaced(doc, regions)
+    } else {
+        crate::boolean::Replaced::default()
+    };
+    paint_order_with(doc, regions, &replaced)
+}
+
+/// [`paint_order`] with [`crate::boolean::replaced`] of the same document and
+/// regions already worked out.
+#[must_use]
+pub fn paint_order_with(
+    doc: &Document,
+    regions: &[Region],
+    replaced: &crate::boolean::Replaced,
+) -> Vec<usize> {
+    let shown: std::collections::BTreeSet<&locus_region::RegionKey> = replaced
+        .pieces
+        .list
+        .iter()
+        .filter(|p| p.own())
+        .flat_map(|p| &p.faces)
+        .collect();
     let rank: std::collections::HashMap<crate::LayerId, usize> = doc
         .layer_order()
         .into_iter()
         .enumerate()
         .map(|(i, l)| (l, i))
         .collect();
-    let shown: std::collections::BTreeSet<locus_region::RegionKey> =
-        if doc.booleans().values().any(|b| b.result.is_some()) {
-            crate::boolean::replaced(doc, regions)
-                .pieces
-                .list
-                .into_iter()
-                .filter(|p| p.own())
-                .flat_map(|p| p.faces)
-                .collect()
-        } else {
-            Default::default()
-        };
     let mut order: Vec<usize> = (0..regions.len()).collect();
     order.sort_by_key(|i| {
         let r = &regions[*i];

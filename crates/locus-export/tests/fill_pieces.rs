@@ -7,8 +7,8 @@
 use locus_doc::boolean::{BooleanResult, result_of};
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{
-    Boolean, BooleanId, Command, Document, EngraveMode, EngraveParams, EntityId, Geom, LayerId,
-    Operation, Sketcher, regions::regions,
+    Boolean, BooleanId, Command, Constraint, Dimension, Document, EngraveMode, EngraveParams,
+    EntityId, Geom, LayerId, Operation, Sketcher, regions::regions,
 };
 use locus_export::{ExportModel, Shape, prepare};
 use locus_geom::Vec2;
@@ -209,7 +209,10 @@ fn painted(m: &ExportModel, p: (f64, f64)) -> Option<[u8; 3]> {
 /// The face a click at `p` takes on the canvas: the smallest there that
 /// isn't hidden under a result.
 fn clicked(s: &Sketcher, p: (f64, f64)) -> RegionKey {
-    let replaced = locus_doc::boolean::replaced(s.document(), s.regions());
+    clicked_in(s, &s.replaced(), p)
+}
+
+fn clicked_in(s: &Sketcher, replaced: &locus_doc::boolean::Replaced, p: (f64, f64)) -> RegionKey {
     s.regions()
         .iter()
         .filter(|r| r.contains(Vec2::new(p.0, p.1)))
@@ -245,20 +248,39 @@ fn name(c: Option<[u8; 3]>) -> &'static str {
 
 /// What the canvas and the export show at `p`.
 fn seen(j: &Joined, p: (f64, f64)) -> String {
-    let key = clicked(&j.s, p);
+    seen_in(j, &j.s.replaced(), &model(j), p)
+}
+
+/// [`seen`], for many points of one drawing.
+fn seen_in(
+    j: &Joined,
+    replaced: &locus_doc::boolean::Replaced,
+    exported: &ExportModel,
+    p: (f64, f64),
+) -> String {
+    let key = clicked_in(&j.s, replaced, p);
     let i = j.s.regions().iter().position(|r| r.key == key).unwrap();
     let mut canvas = j.s.region_fills()[i].as_ref().and_then(RegionFill::painted);
     // An uncoloured face paints nothing, so the result under it shows.
     if canvas.is_none() {
+        let at = Vec2::new(p.0, p.1);
         canvas =
             j.s.regions()
                 .iter()
                 .zip(j.s.region_fills())
-                .filter(|(r, _)| result_of(j.s.document(), &r.key).is_some())
-                .filter(|(r, _)| r.contains(Vec2::new(p.0, p.1)))
-                .find_map(|(_, f)| f.as_ref().and_then(RegionFill::painted));
+                .zip(j.s.knocked_out())
+                .filter(|((r, _), _)| result_of(j.s.document(), &r.key).is_some())
+                // What is painted of a result: over its holes too, when
+                // **Fill over holes** is ticked.
+                .filter(|((r, _), painted)| {
+                    painted.as_ref().map_or_else(
+                        || r.contains(at),
+                        |a| a.loops.iter().map(|l| l.winding(at)).sum::<i32>() != 0,
+                    )
+                })
+                .find_map(|((_, f), _)| f.as_ref().and_then(RegionFill::painted));
     }
-    let export = painted(&model(j), p);
+    let export = painted(exported, p);
     if canvas == export {
         name(export).to_owned()
     } else {
@@ -700,4 +722,387 @@ fn a_dragged_circle_keeps_its_colour_without_a_joined_shape() {
     s.undo().unwrap();
     s.undo().unwrap();
     assert_eq!(s.document().region_fills(), &stored);
+}
+
+/// What the sketcher keeps of the pieces is what a fresh working-out gives.
+fn kept_is_fresh(s: &Sketcher, when: &str) {
+    let kept = s.replaced();
+    let fresh = locus_doc::boolean::replaced(s.document(), s.regions());
+    let facts = |r: &locus_doc::boolean::Replaced| {
+        format!(
+            "{:?} {:?} {:?} {:?}",
+            r.regions,
+            r.curves,
+            r.sources,
+            r.pieces.list.iter().map(|p| &p.faces).collect::<Vec<_>>()
+        )
+    };
+    assert_eq!(facts(&kept), facts(&fresh), "{when}");
+}
+
+/// The grouping worked out once an edit is never that of another drawing.
+#[test]
+fn the_kept_pieces_never_outlive_their_drawing() {
+    let mut j = joined(true, Operation::Draw);
+    kept_is_fresh(&j.s, "joined");
+    let c = ring(&mut j, CORNER);
+    kept_is_fresh(&j.s, "a circle drawn");
+    click(&mut j, (CORNER.0 + 4.3, CORNER.1 + 2.1), RED);
+    kept_is_fresh(&j.s, "coloured");
+    j.s.begin_drag(c).unwrap();
+    j.s.drag_to(Vec2::new(DISC.0, DISC.1)).unwrap();
+    kept_is_fresh(&j.s, "mid-drag");
+    j.s.end_drag().unwrap();
+    kept_is_fresh(&j.s, "dragged");
+    j.s.undo().unwrap();
+    kept_is_fresh(&j.s, "undone");
+    j.s.redo().unwrap();
+    kept_is_fresh(&j.s, "redone");
+    // Another file: the same ids, other lines.
+    j.s = Sketcher::new(joined(false, Operation::Draw).s.document().clone());
+    kept_is_fresh(&j.s, "another file");
+}
+
+/// The ways one shape can be edited.
+const EDITS: &[&str] = &[
+    "move",
+    "turn",
+    "resize whole",
+    "drag corner",
+    "drag side",
+    "change dimension",
+];
+
+/// A rectangle drawn from (-50, 10) to (-10, 50), clear of the joined shape,
+/// its corners anticlockwise from the bottom left.
+fn box_outside(j: &mut Joined) -> [EntityId; 4] {
+    let p = [(-50.0, 10.0), (-10.0, 10.0), (-10.0, 50.0), (-50.0, 50.0)]
+        .map(|(x, y)| point(&mut j.s, j.layer, x, y));
+    for i in 0..4 {
+        let line = Geom::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        };
+        add_on(&mut j.s, j.layer, line);
+    }
+    p
+}
+
+fn place(j: &mut Joined, points: &[EntityId], to: &[(f64, f64)]) {
+    let commands = points
+        .iter()
+        .zip(to)
+        .map(|(&id, &(x, y))| Command::ModifyEntity {
+            id,
+            geom: Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        })
+        .collect();
+    j.s.apply(&Command::Compound {
+        label: "Place".to_owned(),
+        commands,
+    })
+    .unwrap();
+}
+
+/// Edit the box so that it reaches into the joined shape.
+fn reshape(j: &mut Joined, p: [EntityId; 4], edit: &str) {
+    match edit {
+        "move" => {
+            j.s.begin_drag_with(p[0], &p[1..]).unwrap();
+            j.s.drag_to(Vec2::new(-20.0, 10.0)).unwrap();
+            j.s.end_drag().unwrap();
+        }
+        "turn" => place(
+            j,
+            &p,
+            &[(10.0, -10.0), (10.0, 30.0), (-30.0, 30.0), (-30.0, -10.0)],
+        ),
+        "resize whole" => place(
+            j,
+            &p,
+            &[(-70.0, -10.0), (10.0, -10.0), (10.0, 70.0), (-70.0, 70.0)],
+        ),
+        "drag corner" => drag(j, p[2], (30.0, 80.0)),
+        "drag side" => {
+            j.s.begin_drag_with(p[1], &p[2..3]).unwrap();
+            j.s.drag_to(Vec2::new(30.0, 10.0)).unwrap();
+            j.s.end_drag().unwrap();
+        }
+        _ => {
+            let id =
+                j.s.apply(&Command::AddConstraint {
+                    constraint: Constraint::Distance {
+                        a: p[0],
+                        b: p[1],
+                        dim: Dimension::driving(40.0),
+                    },
+                })
+                .unwrap()
+                .constraints[0];
+            j.s.apply(&Command::SetDimension { id, value: 90.0 })
+                .unwrap();
+        }
+    }
+}
+
+/// What shows at a point inside the box's four corners, outside the joined
+/// shape and in it.
+fn box_shows(j: &Joined, corners: [EntityId; 4]) -> [String; 2] {
+    let at = corners.map(|p| j.s.document().point_pos(p).unwrap());
+    let inside = |p: Vec2| {
+        (0..4).all(|i| {
+            let (a, b) = (at[i], at[(i + 1) % 4]);
+            (b - a).cross(p - a) > 0.5
+        })
+    };
+    let find = |want_in: bool| {
+        (-70..40)
+            .flat_map(|x| (-20..90).map(move |y| (f64::from(x) + 0.37, f64::from(y) + 0.41)))
+            .find(|&(x, y)| inside(Vec2::new(x, y)) && (x > 0.0 && y > 0.0) == want_in)
+    };
+    [false, true].map(|want| find(want).map_or_else(|| "-".to_owned(), |p| seen(j, p)))
+}
+
+#[test]
+fn an_edited_shape_keeps_its_colour_in_every_new_piece() {
+    let mut got = Vec::new();
+    for &edit in EDITS {
+        for follow in [true, false] {
+            let mut j = joined(follow, Operation::Draw);
+            let p = box_outside(&mut j);
+            click(&mut j, (-30.0, 30.0), RED);
+            let was = j.s.document().region_fills().clone();
+            reshape(&mut j, p, edit);
+            got.push((edit, follow, box_shows(&j, p)));
+            while j.s.document().region_fills() != &was {
+                j.s.undo().unwrap();
+            }
+        }
+    }
+    let red = || name(Some(RED)).to_owned();
+    let want: Vec<_> = EDITS
+        .iter()
+        .flat_map(|&e| [true, false].map(|f| (e, f, [red(), red()])))
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A shape stretched or grown until the joined shape's lines cut it into
+/// more pieces than it had.
+#[test]
+fn a_shape_cut_into_more_pieces_keeps_its_colour_in_all() {
+    for follow in [true, false] {
+        // Out across both arms: outside on the left, inside, outside again.
+        let mut j = joined(follow, Operation::Draw);
+        let p = box_outside(&mut j);
+        click(&mut j, (-30.0, 30.0), RED);
+        j.s.begin_drag_with(p[1], &p[2..3]).unwrap();
+        j.s.drag_to(Vec2::new(200.0, 10.0)).unwrap();
+        j.s.end_drag().unwrap();
+        for at in [(-30.0, 30.0), (50.0, 30.0), (180.0, 30.0)] {
+            assert_eq!(seen(&j, at), "red", "stretched, follow {follow}, {at:?}");
+        }
+        // Right round the whole of the joined shape.
+        j.s.undo().unwrap();
+        place(
+            &mut j,
+            &p,
+            &[
+                (-50.0, -40.0),
+                (190.0, -40.0),
+                (190.0, 190.0),
+                (-50.0, 190.0),
+            ],
+        );
+        // Its lines no longer cross the joined shape, which keeps its own
+        // fill inside it.
+        assert_eq!(seen(&j, (-30.0, 30.0)), "red", "around, follow {follow}");
+        assert_eq!(seen(&j, (30.0, 30.0)), "yellow", "within, follow {follow}");
+
+        // A circle made bigger.
+        let mut j = joined(follow, Operation::Draw);
+        let c = circle(&mut j.s, j.layer, (-15.0, 30.0), 10.0);
+        click(&mut j, (-15.0, 30.0), RED);
+        let ring =
+            j.s.document()
+                .entities()
+                .iter()
+                .find(|(_, e)| matches!(e.geom, Geom::Circle { center, .. } if center == c))
+                .map(|(id, _)| id)
+                .unwrap();
+        j.s.apply(&Command::ModifyEntity {
+            id: ring,
+            geom: Geom::Circle {
+                center: c,
+                radius: 30.0,
+            },
+        })
+        .unwrap();
+        for at in [(-30.0, 30.0), (10.0, 30.0)] {
+            assert_eq!(seen(&j, at), "red", "grown, follow {follow}, {at:?}");
+        }
+    }
+}
+
+/// Two colours, one each side of the outline, through the same edits.
+#[test]
+fn an_edited_shape_keeps_each_sides_colour() {
+    let mut got = Vec::new();
+    for &edit in EDITS {
+        let mut j = joined(true, Operation::Draw);
+        let p = box_outside(&mut j);
+        // Across the outline to begin with, so that each side can be coloured.
+        place(
+            &mut j,
+            &p,
+            &[(-20.0, 10.0), (20.0, 10.0), (20.0, 50.0), (-20.0, 50.0)],
+        );
+        click(&mut j, (-10.0, 30.0), RED);
+        click(&mut j, (10.0, 30.0), BLUE);
+        match edit {
+            "move" => {
+                j.s.begin_drag_with(p[0], &p[1..]).unwrap();
+                j.s.drag_to(Vec2::new(-20.0, 30.0)).unwrap();
+                j.s.end_drag().unwrap();
+            }
+            "turn" => place(
+                &mut j,
+                &p,
+                &[(20.0, 50.0), (-20.0, 50.0), (-20.0, 10.0), (20.0, 10.0)],
+            ),
+            "resize whole" => place(
+                &mut j,
+                &p,
+                &[(-40.0, -10.0), (40.0, -10.0), (40.0, 70.0), (-40.0, 70.0)],
+            ),
+            "drag corner" => drag(&mut j, p[2], (50.0, 80.0)),
+            "drag side" => {
+                j.s.begin_drag_with(p[1], &p[2..3]).unwrap();
+                j.s.drag_to(Vec2::new(50.0, 10.0)).unwrap();
+                j.s.end_drag().unwrap();
+            }
+            _ => reshape(&mut j, p, edit),
+        }
+        got.push((edit, box_shows(&j, p)));
+    }
+    // Turned half round, each side's colour goes with it to the other side.
+    let want: Vec<_> = EDITS
+        .iter()
+        .map(|&e| {
+            let [out, within] = if e == "turn" {
+                [BLUE, RED]
+            } else {
+                [RED, BLUE]
+            };
+            (
+                e,
+                [name(Some(out)).to_owned(), name(Some(within)).to_owned()],
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// Canvas and export agree all over, and no line is written twice.
+fn agreed(j: &Joined) -> Result<(), String> {
+    let (replaced, exported) = (j.s.replaced(), model(j));
+    for x in 0..24 {
+        for y in 0..24 {
+            // Off the round numbers the shapes are drawn on.
+            let p = (-38.3 + 8.71 * f64::from(x), -36.9 + 8.63 * f64::from(y));
+            if !j
+                .s
+                .regions()
+                .iter()
+                .any(|r| r.contains(Vec2::new(p.0, p.1)))
+            {
+                continue;
+            }
+            let seen = seen_in(j, &replaced, &exported, p);
+            if seen.contains('/') {
+                return Err(format!("{seen} at {p:?}"));
+            }
+        }
+    }
+    let twice = locus_export::validate::validate(&exported)
+        .issues
+        .iter()
+        .filter(|i| i.message.contains("double cut"))
+        .count();
+    if twice > 0 {
+        return Err(format!("{twice} lines twice"));
+    }
+    Ok(())
+}
+
+const PLACES: [(f64, f64); 6] = [SIDE, CORNER, DISC, ALONE, (60.0, 30.0), (100.0, 100.0)];
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(48),
+        ..proptest::test_runner::Config::default()
+    })]
+
+    /// Pieces coloured one by one, with a shape dragged and lines added, on
+    /// any setting: each keeps its colour, the canvas and the export agree,
+    /// no line is written twice, and Undo gives back the colours exactly.
+    #[test]
+    fn pieces_keep_their_colours(
+        at in 0usize..6, to in 0usize..6, across in 0usize..3,
+        clicks in proptest::collection::vec((0usize..6, proptest::bool::ANY), 1..5),
+        follow in proptest::bool::ANY, over in proptest::bool::ANY,
+    ) {
+        let mut j = joined(follow, Operation::Draw);
+        let c = ring(&mut j, PLACES[at]);
+        if across == 1 {
+            line(&mut j, (-10.0, 30.0), (30.0, -10.0));
+        } else if across == 2 {
+            line(&mut j, (-20.0, 33.7), (120.0, 61.3));
+        }
+        fill_over(&mut j, over);
+        let before = j.s.document().region_fills().clone();
+        let mut given: Vec<(RegionKey, (f64, f64), [u8; 3])> = Vec::new();
+        let mut steps = 0;
+        let spots = [(4.3, 2.1), (-4.1, 3.7), (-3.9, -4.2), (4.4, -3.1), (-20.0, 20.0), (15.0, 1.3)];
+        for &(spot, red) in &clicks {
+            let (dx, dy) = spots[spot];
+            let p = (PLACES[at].0 + dx, PLACES[at].1 + dy);
+            if !j.s.regions().iter().any(|r| r.contains(Vec2::new(p.0, p.1))) {
+                continue;
+            }
+            let key = clicked(&j.s, p);
+            let colour = if red { RED } else { BLUE };
+            // A later click in the same piece takes the place of an earlier.
+            let pieces = j.s.replaced();
+            let piece = |k: &RegionKey| pieces.pieces.of(k).map(|p| p.faces.clone());
+            let same = |k: &RegionKey| *k == key || piece(k).is_some() && piece(k) == piece(&key);
+            given.retain(|(k, ..)| !same(k));
+            let was = j.s.document().region_fills().clone();
+            click(&mut j, p, colour);
+            // Choosing the colour a face has records no step.
+            steps += usize::from(*j.s.document().region_fills() != was);
+            given.push((key, p, colour));
+        }
+        for (_, p, colour) in &given {
+            proptest::prop_assert_eq!(seen(&j, *p), name(Some(*colour)), "at {:?}", p);
+        }
+        proptest::prop_assert_eq!(agreed(&j), Ok(()));
+
+        let coloured = j.s.document().region_fills().clone();
+        if to != at {
+            drag(&mut j, c, PLACES[to]);
+            proptest::prop_assert_eq!(agreed(&j), Ok(()), "dragged");
+            j.s.undo().unwrap();
+            proptest::prop_assert_eq!(j.s.document().region_fills(), &coloured);
+            j.s.redo().unwrap();
+            proptest::prop_assert_eq!(agreed(&j), Ok(()), "redone");
+            j.s.undo().unwrap();
+        }
+        for _ in 0..steps {
+            j.s.undo().unwrap();
+        }
+        proptest::prop_assert_eq!(j.s.document().region_fills(), &before);
+    }
 }

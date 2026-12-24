@@ -4,10 +4,11 @@
 //! Which lines cross it may change, so its faces are matched by where they
 //! are **in the shape's own frame**, not by the curves in their keys.
 
+use crate::boolean::Replaced;
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::{EntityId, LayerId};
-use crate::region_fill::{RegionFill, interior_point, resolve};
+use crate::region_fill::{RegionFill, interior_point, resolve_with};
 use crate::regions::{layer_of, region_curves_of};
 use locus_geom::Vec2;
 use locus_region::{Region, RegionKey};
@@ -77,6 +78,17 @@ fn outline(doc: &Document, curves: &BTreeSet<u64>) -> Vec<Region> {
 
 fn holds(shape: &[Region], p: Vec2) -> bool {
     shape.iter().any(|r| r.contains(p))
+}
+
+/// Whether `face` is inside `shape`; most are nowhere near it, which their
+/// boxes say at once.
+fn within(face: &Region, shape: &[Region]) -> bool {
+    let Some(b) = face.outer.bbox() else {
+        return false;
+    };
+    shape.iter().filter_map(|r| r.outer.bbox()).any(|s| {
+        b.min.x <= s.max.x && s.min.x <= b.max.x && b.min.y <= s.max.y && s.min.y <= b.max.y
+    }) && interior_point(face).is_some_and(|p| holds(shape, p))
 }
 
 /// The points that place a shape: its curves' own, and two on each circle's
@@ -171,9 +183,9 @@ fn crossed<'a>(
 ) -> Vec<&'a [u64]> {
     let mut out: Vec<&[u64]> = faces
         .iter()
+        .filter(|r| within(r, shape))
         .filter(|r| crate::boolean::result_of(doc, &r.key).is_none())
         .filter(|r| layer_of(doc, r) == Some(layer))
-        .filter(|r| interior_point(r).is_some_and(|p| holds(shape, p)))
         .map(|r| r.key.bounds.as_slice())
         .collect();
     out.sort_unstable();
@@ -187,22 +199,36 @@ fn crossed<'a>(
 pub(crate) fn carry(
     doc: &Document,
     old: impl FnOnce() -> Document,
-    before: &[Region],
-    now: &[Region],
+    (before, was_replaced): (&[Region], &Replaced),
+    (now, replaced): (&[Region], &Replaced),
     changed: &BTreeSet<u64>,
 ) -> Vec<(RegionKey, Option<RegionFill>)> {
     let mut out = BTreeMap::new();
     if doc.region_fills().is_empty() {
         return Vec::new();
     }
+    // Only a shape given a colour has one to keep. Looked for first: the
+    // drawing as it was costs more to make than a plain edit does.
+    if changed.iter().all(|&c| drawn(doc, c).is_none()) {
+        return Vec::new();
+    }
+    let mut moved = shapes(doc, changed);
+    moved.retain(|shape| {
+        doc.region_fills().keys().any(|k| {
+            crate::boolean::result_of(doc, k).is_none()
+                && k.bounds.iter().any(|b| shape.curves.contains(b))
+        })
+    });
+    if moved.is_empty() {
+        return Vec::new();
+    }
     let old = old();
-    let shown = resolve(&old, before);
+    let shown = resolve_with(&old, before, was_replaced);
     let is_face = |d: &Document, r: &Region| {
         crate::boolean::result_of(d, &r.key).is_none() && !crate::text_regions::is_text(d, r)
     };
-    let moved = shapes(doc, changed);
-    let pieces = crate::boolean::replaced(doc, now).pieces;
-    let hidden: BTreeSet<EntityId> = crate::boolean::replaced(&old, before).sources;
+    let pieces = &replaced.pieces;
+    let hidden = &was_replaced.sources;
     for shape in &moved {
         // A joined shape's own sources have no colours of their own.
         if shape
@@ -235,8 +261,8 @@ pub(crate) fn carry(
         let votes: Vec<(&Region, Option<RegionFill>)> = before
             .iter()
             .enumerate()
+            .filter(|(_, r)| within(r, &was))
             .filter(|(_, r)| is_face(&old, r) && layer_of(&old, r) == Some(shape.layer))
-            .filter(|(_, r)| interior_point(r).is_some_and(|p| holds(&was, p)))
             .map(|(i, r)| (r, shown.get(i).cloned().flatten().filter(given)))
             .collect();
         if votes.iter().all(|(_, f)| f.is_none()) {
@@ -248,10 +274,10 @@ pub(crate) fn carry(
         // The shape's new faces, a piece at a time.
         let mut done: BTreeSet<&RegionKey> = BTreeSet::new();
         for r in now {
-            if !is_face(doc, r)
+            if !within(r, &is)
+                || !is_face(doc, r)
                 || layer_of(doc, r) != Some(shape.layer)
                 || done.contains(&r.key)
-                || !interior_point(r).is_some_and(|p| holds(&is, p))
             {
                 continue;
             }

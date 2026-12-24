@@ -143,6 +143,9 @@ pub struct Derived {
     /// [`crate::regions::paint_order`] of the regions.
     pub(crate) order: Vec<usize>,
     pub(crate) results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+    /// [`crate::boolean::replaced`] of these regions: thrown away with them,
+    /// so it can't outlive the drawing it was made from.
+    pub(crate) replaced: std::sync::Arc<crate::boolean::Replaced>,
 }
 
 impl Derived {
@@ -290,7 +293,7 @@ impl Sketcher {
         if !fills_regions(cmd) || doc.booleans().values().all(|b| b.result.is_none()) {
             return Cow::Borrowed(cmd);
         }
-        Cow::Owned(widened(doc, self.regions(), cmd))
+        Cow::Owned(widened(doc, &self.replaced().pieces, cmd))
     }
 
     /// Set (or clear) what re-runs modifier plugins when their sources
@@ -688,7 +691,11 @@ impl Sketcher {
     fn refresh_carrying(&mut self) {
         // What was before the edit (nothing, if it was never worked out:
         // an edit settles first, so only a deferred one leaves none).
-        let before = self.derived.take().map(|d| d.regions).unwrap_or_default();
+        let (before, was_replaced) = self
+            .derived
+            .take()
+            .map(|d| (d.regions, d.replaced))
+            .unwrap_or_default();
         let places = self.places.clone();
         self.refresh();
         let edited = self.editor.step_entities();
@@ -710,7 +717,7 @@ impl Sketcher {
             }
         }
         if self.editor.document().booleans().is_empty() {
-            self.keep_shape_colours(&before, &curves);
+            self.keep_shape_colours((&before, &was_replaced), &curves);
             return;
         }
         let doc = self.editor.document();
@@ -749,30 +756,44 @@ impl Sketcher {
             self.editor.fills_into_last(fills);
             self.refresh();
         }
-        self.keep_shape_colours(&before, &curves);
+        self.keep_shape_colours((&before, &was_replaced), &curves);
     }
 
     /// Moved shapes keep their colours, whichever lines cross them now
     /// (#886, [`crate::moved`]).
     fn keep_shape_colours(
         &mut self,
-        before: &[locus_region::Region],
+        before: (&[locus_region::Region], &crate::boolean::Replaced),
         curves: &std::collections::BTreeSet<u64>,
     ) {
         if curves.is_empty() || self.editor.document().region_fills().is_empty() {
             return;
         }
+        let now = self.fresh();
         let kept = crate::moved::carry(
             self.editor.document(),
             || self.editor.before_step(),
             before,
-            self.fresh().regions(),
+            (&now.regions, &now.replaced),
             curves,
         );
         if !kept.is_empty() {
             self.editor.fills_into_last(kept);
-            self.refresh();
+            self.refresh_fills();
         }
+    }
+
+    /// [`Self::refresh`] after only fills changed: the lines, the regions and
+    /// what booleans replace of them are as they were.
+    fn refresh_fills(&mut self) {
+        let Some(mut d) = self.derived.take() else {
+            self.refresh();
+            return;
+        };
+        let doc = self.editor.document();
+        d.fills = crate::region_fill::resolve_with(doc, &d.regions, &d.replaced);
+        d.knocked = crate::layer_links::knocked_out(doc, &d.regions, &d.fills, &d.cut);
+        let _ = self.derived.set(d);
     }
 
     /// Solve state and followed outlines: what every edit brings up to date.
@@ -807,10 +828,11 @@ impl Sketcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::regions::regions_following(doc, &self.outlines, &mut pieces)
         };
-        let fills = crate::region_fill::resolve(doc, &regions);
+        let replaced = std::sync::Arc::new(replaced_of(doc, &regions));
+        let fills = crate::region_fill::resolve_with(doc, &regions, &replaced);
         let cut = crate::text_regions::cut_out(doc, &regions);
         let knocked = crate::layer_links::knocked_out(doc, &regions, &fills, &cut);
-        let order = crate::regions::paint_order(doc, &regions);
+        let order = crate::regions::paint_order_with(doc, &regions, &replaced);
         let results = doc
             .booleans()
             .iter()
@@ -824,6 +846,7 @@ impl Sketcher {
             })
             .collect();
         Derived {
+            replaced,
             regions,
             fills,
             knocked,
@@ -969,6 +992,18 @@ impl Sketcher {
         &self.fresh().regions
     }
 
+    /// What the booleans' results replace of the sketch as it is
+    /// ([`crate::boolean::replaced`]), worked out with the regions. During a
+    /// drag the regions wait but the lines move, so it is worked out afresh.
+    #[must_use]
+    pub fn replaced(&self) -> std::sync::Arc<crate::boolean::Replaced> {
+        let d = self.fresh();
+        if self.drag.is_some() {
+            return std::sync::Arc::new(replaced_of(self.document(), &d.regions));
+        }
+        d.replaced.clone()
+    }
+
     /// The whole shapes the regions are parts of (#706), worked out now.
     #[must_use]
     pub fn shapes(&self) -> crate::shapes::Shapes {
@@ -1011,6 +1046,17 @@ impl Sketcher {
     }
 }
 
+fn replaced_of(
+    doc: &crate::Document,
+    regions: &[locus_region::Region],
+) -> crate::boolean::Replaced {
+    if doc.booleans().values().any(|b| b.result.is_some()) {
+        crate::boolean::replaced(doc, regions)
+    } else {
+        crate::boolean::Replaced::default()
+    }
+}
+
 fn fills_regions(cmd: &Command) -> bool {
     match cmd {
         Command::SetRegionFill { .. } => true,
@@ -1023,7 +1069,7 @@ fn fills_regions(cmd: &Command) -> bool {
 /// the faces that keep the piece's colour.
 fn whole_pieces(
     doc: &crate::Document,
-    regions: &[locus_region::Region],
+    pieces: &crate::pieces::Pieces,
     keys: &[locus_region::RegionKey],
 ) -> Vec<locus_region::RegionKey> {
     if keys
@@ -1032,7 +1078,6 @@ fn whole_pieces(
     {
         return keys.to_vec();
     }
-    let pieces = crate::boolean::replaced(doc, regions).pieces;
     let mut out = Vec::new();
     for k in keys {
         match pieces.of(k).filter(|p| p.own()) {
@@ -1045,18 +1090,18 @@ fn whole_pieces(
     out
 }
 
-fn widened(doc: &crate::Document, regions: &[locus_region::Region], cmd: &Command) -> Command {
+fn widened(doc: &crate::Document, pieces: &crate::pieces::Pieces, cmd: &Command) -> Command {
     match cmd {
         Command::SetRegionFill {
             regions: keys,
             fill,
         } => Command::SetRegionFill {
-            regions: whole_pieces(doc, regions, keys),
+            regions: whole_pieces(doc, pieces, keys),
             fill: fill.clone(),
         },
         Command::Compound { label, commands } => Command::Compound {
             label: label.clone(),
-            commands: commands.iter().map(|c| widened(doc, regions, c)).collect(),
+            commands: commands.iter().map(|c| widened(doc, pieces, c)).collect(),
         },
         other => other.clone(),
     }

@@ -1114,7 +1114,7 @@ mod tests {
         // The lengths, in mm, painted solid in the plain colour.
         let solid = |s: &Sketcher| {
             let mut scene = Scene::build(s.document(), &BTreeSet::new(), &BTreeSet::new());
-            scene.add_results(s.document(), s.regions());
+            scene.add_results(s.document(), s.regions(), s.replaced());
             let ctx = egui::Context::default();
             let view = View {
                 center: Vec2::new(45.0, 45.0),

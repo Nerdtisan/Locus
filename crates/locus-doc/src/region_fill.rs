@@ -286,6 +286,28 @@ type Split = (
 /// One entry per region, in the order of `regions`.
 #[must_use]
 pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<RegionFill>> {
+    let replaced = std::cell::OnceCell::new();
+    resolve_from(doc, regions, || {
+        replaced.get_or_init(|| crate::boolean::replaced(doc, regions))
+    })
+}
+
+/// [`resolve`] with [`crate::boolean::replaced`] of the same document and
+/// regions already worked out.
+#[must_use]
+pub fn resolve_with(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: &crate::boolean::Replaced,
+) -> Vec<Option<RegionFill>> {
+    resolve_from(doc, regions, || replaced)
+}
+
+fn resolve_from<'a>(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: impl FnOnce() -> &'a crate::boolean::Replaced,
+) -> Vec<Option<RegionFill>> {
     // Pieces only matter to fills of faces, not to a joined shape's own.
     let faces = doc
         .region_fills
@@ -294,7 +316,7 @@ pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<R
     if !faces || doc.booleans().values().all(|b| b.result.is_none()) {
         return resolve_stored(doc, regions);
     }
-    let replaced = crate::boolean::replaced(doc, regions);
+    let replaced = replaced();
     let mut fills = resolve_stored(doc, regions);
     // A fill the join hid stays hidden: it isn't passed on to a piece.
     let hidden = |k: &RegionKey| {

@@ -11,7 +11,7 @@ use crate::entity::Geom;
 use crate::ids::{BooleanId, EntityId, LayerId};
 use crate::region_fill::interior_point;
 use crate::regions::region_curves_of;
-use locus_geom::{Aabb, Vec2};
+use locus_geom::{Aabb, Line, Vec2};
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey, Seg, Shape};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -294,9 +294,9 @@ fn on_layer(
         .collect();
     let faces: Vec<&Region> = regions
         .iter()
+        .filter(|r| loop_box(&r.outer).is_some_and(|x| reach.iter().any(|y| overlap(x, *y))))
         .filter(mine)
         .filter(|r| result_of(doc, &r.key).is_none() && !crate::text_regions::is_text(doc, r))
-        .filter(|r| loop_box(&r.outer).is_some_and(|x| reach.iter().any(|y| overlap(x, *y))))
         .collect();
     // Only an edge of a line the join hides, in all or part, can part two
     // faces without being seen.
@@ -311,7 +311,7 @@ fn on_layer(
                 .map(move |e| (i, e.seg))
         })
         .collect();
-    let Some(around) = hidden.iter().map(|(_, s)| s.bbox()).reduce(Aabb::union) else {
+    if hidden.is_empty() {
         return classify(
             doc,
             replaced,
@@ -320,7 +320,10 @@ fn on_layer(
             (0..faces.len()).collect(),
             out,
         );
-    };
+    }
+    // Only what reaches a hidden edge can part faces there or draw over it.
+    let by_hidden = Grid::new(hidden.iter().map(|(_, s)| (s.bbox(), ())).collect());
+    let close = |x: Aabb| by_hidden.near(x).next().is_some();
     let ids: BTreeSet<u64> = doc
         .entities()
         .iter()
@@ -329,6 +332,17 @@ fn on_layer(
                 && !e.construction
                 && !matches!(e.geom, Geom::Point { .. } | Geom::Text { .. })
                 && !replaced.curves.contains(id)
+                && match e.geom {
+                    // Read off its ends: there may be a great many lines.
+                    Geom::Line { start, end } => doc
+                        .point_pos(start)
+                        .zip(doc.point_pos(end))
+                        .map(|(a, b)| Shape::Line(Line { a, b })),
+                    Geom::Circle { .. } => doc.circle(*id).map(Shape::Circle),
+                    Geom::Arc { .. } => doc.arc(*id).map(Shape::Arc),
+                    _ => None,
+                }
+                .is_none_or(|s| close(Drawn::Curve(*id, s).bbox()))
         })
         .map(|(id, _)| id.get())
         .collect();
@@ -346,7 +360,7 @@ fn on_layer(
         drawn
             .into_iter()
             .map(|d| (d.bbox(), d))
-            .filter(|(x, _)| overlap(*x, around))
+            .filter(|(x, _)| close(*x))
             .collect(),
     );
     let lines = Grid::new(
@@ -354,7 +368,7 @@ fn on_layer(
             .iter()
             .enumerate()
             .flat_map(|(i, r)| edges(r).map(move |s| (s.bbox(), (i, *s))))
-            .filter(|(x, _)| overlap(*x, around))
+            .filter(|(x, _)| close(*x))
             .collect(),
     );
     // Where an edge can change from drawn to hidden, or pass to another
@@ -379,7 +393,13 @@ fn on_layer(
             at
         }
     }));
-    let stops = Grid::new(stops.into_iter().map(|c| (dot(c), c)).collect());
+    let stops = Grid::new(
+        stops
+            .into_iter()
+            .map(|c| (dot(c), c))
+            .filter(|(x, _)| close(*x))
+            .collect(),
+    );
 
     let mut parent: Vec<usize> = (0..faces.len()).collect();
     for &(i, seg) in &hidden {

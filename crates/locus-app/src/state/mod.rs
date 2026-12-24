@@ -1028,9 +1028,11 @@ impl AppState {
         let waiting = self.doc.sketcher.regions_pending();
         self.doc.regions_followup = waiting;
         if !waiting {
-            self.doc
-                .scene
-                .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+            self.doc.scene.add_results(
+                self.doc.sketcher.document(),
+                self.doc.sketcher.regions(),
+                self.doc.sketcher.replaced(),
+            );
         }
         let scene = &self.doc.scene;
         self.selection
@@ -1119,9 +1121,11 @@ impl AppState {
         self.doc.regions_followup = false;
         self.doc.defer_since = None;
         self.doc.scene_stamp += 1;
-        self.doc
-            .scene
-            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        self.doc.scene.add_results(
+            self.doc.sketcher.document(),
+            self.doc.sketcher.regions(),
+            self.doc.sketcher.replaced(),
+        );
         self.retain_regions();
     }
 
