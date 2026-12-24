@@ -3488,6 +3488,36 @@ mod clicks {
         assert!(rig.app.state.drawing_style().line.brush.is_some());
     }
 
+    /// #854: a Browser closed and opened again is as wide as it was at the
+    /// start, so the layers' names still show.
+    #[test]
+    fn a_reopened_browser_is_as_wide_as_it_started() {
+        for size in [vec2(1280.0, 800.0), vec2(1920.0, 1080.0)] {
+            let mut rig = Rig::new();
+            rig.size = size;
+            let width = |rig: &mut Rig| {
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                let dock = &rig.app.dock;
+                let at = dock.find_tab(&crate::layout::Tab::Browser);
+                at.and_then(|at| dock[at.surface][at.node].rect())
+                    .map_or(0.0, |r| r.width())
+            };
+            let first = width(&mut rig);
+            for round in 0..3 {
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                assert_eq!(width(&mut rig), 0.0, "closed");
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                let again = width(&mut rig);
+                assert!(
+                    (again - first).abs() < 2.0,
+                    "{size:?} round {round}: {again} after {first}"
+                );
+            }
+        }
+    }
+
     impl Rig {
         fn key(&mut self, key: egui::Key, modifiers: Modifiers) {
             for pressed in [true, false] {
