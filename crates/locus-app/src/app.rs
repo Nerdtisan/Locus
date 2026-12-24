@@ -6706,6 +6706,55 @@ mod clicks {
         assert!(crate::dialog::modal_open(&rig.ctx));
     }
 
+    /// A heading of the Browser opens and shuts on a click on its words, not
+    /// only on the arrow beside them.
+    #[test]
+    fn a_click_on_a_heading_of_the_browser_opens_and_shuts_it() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.ctx.enable_accesskit();
+        let folds = |rig: &mut Rig| {
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..8 {
+                out = rig.frame(Vec::new());
+            }
+            let Some(tree) = out.platform_output.accesskit_update else {
+                panic!("no AccessKit tree");
+            };
+            tree.nodes
+                .into_iter()
+                .filter_map(|(_, n)| Some((n.label()?.to_owned(), n.is_expanded()?)))
+                .collect::<Vec<_>>()
+        };
+        let open = |folds: &[(String, bool)], title: &str| {
+            let found = folds.iter().find(|f| f.0.split(',').next() == Some(title));
+            let Some(found) = found else {
+                panic!("no fold {title} in {folds:?}");
+            };
+            found.1
+        };
+        // The one that holds the rest goes last.
+        for title in [
+            "Constraints",
+            "Regions",
+            "Objects",
+            "Layers",
+            "Parameters",
+            "Recipes",
+            "Untitled",
+        ] {
+            let before = open(&folds(&mut rig), title);
+            for want in [!before, before] {
+                // The words in the Browser, the leftmost of that name.
+                let words = rig.find(egui::Role::Label, title);
+                let Some(words) = words.iter().min_by(|a, b| a.min.x.total_cmp(&b.min.x)) else {
+                    panic!("no words {title}");
+                };
+                rig.click(words.center());
+                assert_eq!(open(&folds(&mut rig), title), want, "{title}");
+            }
+        }
+    }
+
     /// #642: the list is closed by default (it gets long quickly). Picking in
     /// the drawing does not open it; opened, it shows the selected row, and
     /// its heading carries the count and the open or closed state for a
