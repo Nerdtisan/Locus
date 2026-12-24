@@ -20,7 +20,7 @@ use crate::region_fill::{RegionFill, interior_point};
 use crate::regions::region_curves_of;
 use crate::shapes::{Outline, outlines};
 use locus_geom::{Aabb, Vec2};
-use locus_region::{Area, BoolOp, Curve, Region, RegionKey, SNAP, boolean, detect};
+use locus_region::{Area, BoolOp, Curve, Region, RegionKey, SNAP, boolean, crossings, detect};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -275,94 +275,125 @@ enum Lies {
     Across,
 }
 
-/// An edge as straight pieces.
-fn chords(seg: &locus_region::Seg) -> Vec<(Vec2, Vec2)> {
-    let mut at = vec![seg.at(0.0)];
-    seg.flatten_into(SNAP, &mut at);
-    at.windows(2).map(|w| (w[0], w[1])).collect()
+/// Some edges of an area, by left side, so that an edge need only look at
+/// those level with it: a traced outline has thousands.
+struct Edges<'a> {
+    by_left: Vec<(Aabb, &'a locus_region::Seg)>,
+    widest: f64,
 }
 
-/// Whether two straight pieces cross clean through one another.
-fn crosses((a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)) -> bool {
-    let clear = |u: Vec2, v: Vec2, p: Vec2, q: Vec2| {
-        let along = v - u;
-        let side = |x: Vec2| along.cross(x - u) / along.length();
-        let (s, t) = (side(p), side(q));
-        s.abs() > SNAP && t.abs() > SNAP && (s > 0.0) != (t > 0.0)
+impl<'a> Edges<'a> {
+    /// Those of `area` that come near `around`.
+    fn of(area: &'a Area, around: Aabb) -> Self {
+        let mut by_left: Vec<(Aabb, &locus_region::Seg)> = area
+            .edges()
+            .map(|e| (e.seg.bbox(), &e.seg))
+            .filter(|(x, _)| !apart(*x, around))
+            .collect();
+        by_left.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+        let widest = by_left
+            .iter()
+            .map(|(x, _)| x.max.x - x.min.x)
+            .fold(0.0, f64::max);
+        Self { by_left, widest }
+    }
+
+    fn near(&self, x: Aabb) -> Vec<&'a locus_region::Seg> {
+        let from = self
+            .by_left
+            .partition_point(|(y, _)| y.min.x < x.min.x - self.widest - SNAP);
+        self.by_left[from..]
+            .iter()
+            .take_while(|(y, _)| y.min.x <= x.max.x + SNAP)
+            .filter(|(y, _)| !apart(x, *y))
+            .map(|(_, s)| *s)
+            .collect()
+    }
+}
+
+/// Where to test along an edge that `close` edges come near: between each two
+/// places where it meets one of them, since it can change sides nowhere else.
+fn samples(seg: &locus_region::Seg, close: &[&locus_region::Seg]) -> Vec<f64> {
+    let mut stops = vec![0.0, 1.0];
+    for s in close {
+        // Crossings and touches, then the ends of a stretch run along.
+        let ends = [s.at(0.0), s.at(1.0)];
+        for p in crossings(seg, s)
+            .into_iter()
+            .chain(ends.into_iter().filter(|p| seg.distance(*p) <= SNAP))
+        {
+            stops.push(seg.param_of(p).clamp(0.0, 1.0));
+        }
+    }
+    stops.sort_by(f64::total_cmp);
+    std::iter::once(0.0)
+        .chain(stops.windows(2).map(|w| f64::midpoint(w[0], w[1])))
+        .collect()
+}
+
+/// Which sides of `of` the outline `loops` goes: (inside, outside). Running
+/// along `of`'s outline is neither. Stops as soon as both are known.
+fn walk(loops: &[locus_region::Loop], of: &Area, edges: &Edges) -> (bool, bool) {
+    let Some(within) = bbox(of) else {
+        return (false, true);
     };
-    clear(a, b, c, d) && clear(c, d, a, b)
+    let (mut inside, mut outside) = (false, false);
+    for l in loops {
+        // Testing a point costs a pass over `of`. Along a loop that stays
+        // clear of its edges the side cannot change, so one test serves.
+        let mut known = false;
+        for e in &l.edges {
+            let close = edges.near(e.seg.bbox());
+            if !close.is_empty() {
+                known = false;
+            } else if known {
+                continue;
+            }
+            for t in samples(&e.seg, &close) {
+                let p = e.seg.at(t);
+                if close.iter().any(|s| s.distance(p) <= SNAP) {
+                    continue;
+                }
+                if !apart(within, Aabb { min: p, max: p }) && of.contains(p) {
+                    inside = true;
+                } else {
+                    outside = true;
+                }
+                if inside && outside {
+                    return (true, true);
+                }
+                if close.is_empty() {
+                    known = true;
+                    break;
+                }
+            }
+        }
+    }
+    (inside, outside)
 }
 
 /// How `a` lies against `b`. No boolean unless their outlines run along one
 /// another throughout: one traced outline can have thousands of edges, and a
-/// boolean with it takes a third of a second.
+/// boolean with it takes a third of a second. Unlike the booleans, it can
+/// call an overlap a few millionths of a mm² `Across`.
 fn lies(a: &Area, b: &Area) -> Lies {
-    let Some(around) = bbox(a) else {
+    let (Some(around), Some(beyond)) = (bbox(a), bbox(b)) else {
         return Lies::Outside;
     };
-    let near: Vec<(Aabb, &locus_region::Seg)> = b
-        .edges()
-        .map(|e| (e.seg.bbox(), &e.seg))
-        .filter(|(x, _)| !apart(*x, around))
-        .collect();
-    let (mut inside, mut outside) = (false, false);
-    for e in a.edges() {
-        let x = e.seg.bbox();
-        let close: Vec<&locus_region::Seg> = near
-            .iter()
-            .filter(|(y, _)| !apart(x, *y))
-            .map(|(_, s)| *s)
-            .collect();
-        if !close.is_empty() {
-            let mine = chords(&e.seg);
-            let through = close.iter().any(|s| {
-                chords(s)
-                    .iter()
-                    .any(|&c| mine.iter().any(|&m| crosses(m, c)))
-            });
-            if through {
-                return Lies::Across;
-            }
-        }
-        // An arc can cross at the very points a line is sampled at.
-        let samples = match e.seg {
-            locus_region::Seg::Line { .. } => 2,
-            locus_region::Seg::Arc { .. } => 16,
-        };
-        for k in 0..samples {
-            let p = e.seg.at(f64::from(k) / f64::from(samples));
-            if close.iter().any(|s| s.distance(p) <= SNAP) {
-                continue;
-            }
-            if b.contains(p) {
-                inside = true;
-            } else {
-                outside = true;
-            }
-            if inside && outside {
-                return Lies::Across;
-            }
-        }
-    }
-    // A loop of `b` within `a` leaves `a` only partly in or out of `b`.
-    let held = b
-        .loops
-        .iter()
-        .flat_map(|l| l.edges.first())
-        .map(|e| e.seg.at(0.5))
-        .any(|p| {
-            !apart(around, Aabb { min: p, max: p })
-                && a.contains(p)
-                && !a.edges().any(|e| e.seg.distance(p) <= SNAP)
-        });
-    match (inside, outside) {
-        _ if held => Lies::Across,
-        (true, _) => Lies::Within,
-        (_, true) => Lies::Outside,
+    let mine = walk(&a.loops, b, &Edges::of(b, around));
+    // Whether `b`'s outline goes inside `a`: an `a` with its own outline all
+    // on one side can still hold some of `b`'s, a hole or a notch.
+    let enters = || walk(&b.loops, a, &Edges::of(a, beyond)).0;
+    match mine {
+        (true, true) => Lies::Across,
+        (true, false) if enters() => Lies::Across,
+        (true, false) => Lies::Within,
+        (false, true) if enters() => Lies::Across,
+        (false, true) => Lies::Outside,
         // All along `b`'s outline.
-        _ if nothing(&boolean(a, b, BoolOp::Subtract), a) => Lies::Within,
-        _ if nothing(&boolean(a, b, BoolOp::Intersect), a) => Lies::Outside,
-        _ => Lies::Across,
+        (false, false) if nothing(&boolean(a, b, BoolOp::Subtract), a) => Lies::Within,
+        (false, false) if nothing(&boolean(a, b, BoolOp::Intersect), a) => Lies::Outside,
+        (false, false) => Lies::Across,
     }
 }
 
@@ -796,4 +827,89 @@ pub(crate) fn whole_shapes(
     let mut seen = BTreeSet::new();
     out.retain(|k| seen.insert(k.clone()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use locus_geom::{Circle, Line};
+    use locus_region::Shape;
+    use proptest::prelude::*;
+
+    /// [`lies`] as two booleans tell it: the meaning it must keep.
+    fn by_booleans(a: &Area, b: &Area) -> Lies {
+        if nothing(&boolean(a, b, BoolOp::Subtract), a) {
+            Lies::Within
+        } else if nothing(&boolean(a, b, BoolOp::Intersect), a) {
+            Lies::Outside
+        } else {
+            Lies::Across
+        }
+    }
+
+    /// The faces of shapes on a coarse grid, so that they often touch, share
+    /// sides or meet at corners. A shape within another gives a face with a
+    /// hole.
+    fn face() -> impl Strategy<Value = Area> {
+        let at = || (0..9i32, 0..9i32).prop_map(|(x, y)| Vec2::new(f64::from(x), f64::from(y)));
+        let shape = prop_oneof![
+            (at(), at()).prop_map(|(a, b)| {
+                let c = [a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)];
+                sides(&c)
+            }),
+            (at(), at(), at()).prop_map(|(a, b, c)| sides(&[a, b, c])),
+            (at(), 1..5i32).prop_map(|(c, r)| vec![Shape::Circle(Circle {
+                center: c,
+                radius: f64::from(r),
+            })]),
+        ];
+        (
+            prop::collection::vec(shape, 1..3),
+            any::<prop::sample::Index>(),
+        )
+            .prop_filter_map("no face", |(shapes, pick)| {
+                let curves: Vec<Curve> = shapes
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(n, shape)| Curve {
+                        key: n as u64,
+                        shape,
+                    })
+                    .collect();
+                let faces = detect(&curves);
+                (!faces.is_empty()).then(|| {
+                    let f = &faces[pick.index(faces.len())];
+                    Area {
+                        loops: std::iter::once(f.outer.clone())
+                            .chain(f.holes.iter().cloned())
+                            .collect(),
+                    }
+                })
+            })
+    }
+
+    fn sides(corners: &[Vec2]) -> Vec<Shape> {
+        (0..corners.len())
+            .map(|i| (corners[i], corners[(i + 1) % corners.len()]))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| Shape::Line(Line { a, b }))
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn lies_agrees_with_the_booleans(a in face(), b in face()) {
+            // An overlap or an overhang too thin for a boolean to count is
+            // the one place the two may differ: a point can still be in it.
+            let sliver = |op| {
+                let left = boolean(&a, &b, op).area();
+                left > 0.0 && nothing(&boolean(&a, &b, op), &a)
+            };
+            prop_assume!(!sliver(BoolOp::Subtract) && !sliver(BoolOp::Intersect));
+            prop_assert_eq!(lies(&a, &b), by_booleans(&a, &b));
+        }
+    }
 }
