@@ -1150,6 +1150,7 @@ pub fn pick_one<R>(
     let shown = combo.show_ui(ui, |ui| {
         let r = content(ui);
         tab_into(ui);
+        follow_focus(ui);
         let asked = ui.input(|i| {
             i.events
                 .iter()
@@ -1471,6 +1472,7 @@ fn picker_scheme(ui: &mut Ui, srgb: &mut [u8; 3]) -> bool {
                     }
                 }
             });
+            follow_focus(ui);
         });
     clicked
 }
@@ -1861,6 +1863,83 @@ mod tests {
             egui::Popup::is_any_open(&ctx),
             "stays open, as the wheel does"
         );
+    }
+
+    /// #854: a long scheme scrolls, and the colour with the ring is never
+    /// left outside it.
+    #[test]
+    fn the_ringed_colour_of_a_long_scheme_is_in_view() {
+        let ctx = egui::Context::default();
+        let scheme = LibScheme {
+            uid: 2,
+            name: "Long".to_owned(),
+            colours: (0..80)
+                .map(|i| LibColour {
+                    name: String::new(),
+                    rgb: [i, 0, 0],
+                })
+                .collect(),
+        };
+        let mut srgb = [0, 0, 0];
+        let mut clock = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            clock += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800.0, 800.0),
+                )),
+                time: Some(clock),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    set_picker_scheme(ui.ctx(), Some(&scheme));
+                    swatch(ui, &mut srgb);
+                })
+                .cleared();
+        };
+        let press = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(16.0, 16.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(16.0, 16.0)), press(true)]);
+        frame(vec![press(false)]);
+        frame(vec![]);
+        let tiles: Vec<egui::Id> = (0..80usize)
+            .map(|i| egui::Id::unique(("locus.picker.tile", i)))
+            .collect();
+        let mut seen = 0;
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            for press_nr in 0..100 {
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }]);
+                }
+                for _ in 0..30 {
+                    frame(vec![]);
+                }
+                let focused = ctx.memory(|m| m.focused());
+                if let Some(id) = focused.filter(|id| tiles.contains(id)) {
+                    seen += 1;
+                    let r = ctx.read_response(id).map(|r| (r.interact_rect, r.rect));
+                    assert!(
+                        r.is_some_and(|(shown, all)| shown.height() >= all.height() - 0.5),
+                        "{modifiers:?} {press_nr}: {r:?}"
+                    );
+                }
+            }
+        }
+        assert!(seen > 80, "only {seen} stops on a colour");
     }
 
     #[test]

@@ -3059,6 +3059,81 @@ mod clicks {
             }
         }
 
+        /// #854: the entry with the ring is never left outside its list,
+        /// however the keyboard got there, in every drop-down.
+        #[test]
+        fn the_ringed_entry_of_a_drop_down_is_in_view() {
+            let keys = [
+                ("Tab", egui::Key::Tab, Modifiers::NONE),
+                ("Shift+Tab", egui::Key::Tab, Modifiers::SHIFT),
+                ("Down", egui::Key::ArrowDown, Modifiers::NONE),
+                ("Up", egui::Key::ArrowUp, Modifiers::NONE),
+            ];
+            let mut faults = Vec::new();
+            let mut walked = 0;
+            for size in [vec2(1456.0, 819.0), vec2(1100.0, 320.0)] {
+                for export in [false, true] {
+                    for nth in 0.. {
+                        let mut rig = sized(size);
+                        if export {
+                            rig.app.state.view.shell.push(crate::app::Shell::Export);
+                            for _ in 0..30 {
+                                rig.frame(Vec::new());
+                            }
+                        }
+                        let combos: Vec<Rect> = rig.ctx.viewport(|v| {
+                            v.prev_pass
+                                .widgets
+                                .layer_ids()
+                                .flat_map(|l| v.prev_pass.widgets.get_layer(l))
+                                .filter(|w| {
+                                    v.prev_pass.widgets.info(w.id).is_some_and(|i| {
+                                        i.role == egui::Role::ComboBox
+                                    })
+                                })
+                                .filter(|w| w.interact_rect.height() > 8.0)
+                                .map(|w| w.interact_rect)
+                                .collect()
+                        });
+                        let Some(at) = combos.get(nth) else {
+                            break;
+                        };
+                        rig.click(at.center());
+                        if popups(&rig).is_empty() {
+                            continue;
+                        }
+                        walked += 1;
+                        for (name, key, modifiers) in keys {
+                            for press in 0..24 {
+                                rig.key(key, modifiers);
+                                for _ in 0..30 {
+                                    rig.frame(Vec::new());
+                                }
+                                let r = rig
+                                    .ctx
+                                    .memory(|m| m.focused())
+                                    .and_then(|f| rig.ctx.read_response(f));
+                                if let Some(r) = r
+                                    && r.layer_id.order == egui::Order::Foreground
+                                    && r.interact_rect.height() < r.rect.height() - 0.5
+                                {
+                                    faults.push(format!(
+                                        "{size:?} export {export} list {nth} {name} \
+                                         {press}: {} of {}",
+                                        r.interact_rect.height(),
+                                        r.rect.height()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(walked > 3, "only {walked} lists opened");
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
         #[test]
         fn the_keyboard_reaches_the_last_entry() {
             let mut rig = sized(vec2(1100.0, 320.0));
