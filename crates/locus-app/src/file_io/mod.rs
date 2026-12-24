@@ -128,6 +128,18 @@ enum Action {
     Quit,
 }
 
+/// What an export made with no window left out (#889), for the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    /// The line shown: it has to fit the status bar.
+    pub(crate) short: String,
+    /// The layer it names, which may be shortened to make it fit.
+    pub(crate) name: Option<String>,
+    /// Every layer, with its areas and what to do: the hover text and what a
+    /// screen reader reads.
+    pub(crate) full: String,
+}
+
 #[derive(Debug)]
 pub struct FileIo {
     /// Where the open document was loaded from / last saved to (desktop).
@@ -144,6 +156,8 @@ pub struct FileIo {
     /// What a save or export just did, for the status bar's live region:
     /// taken by the app once (#642).
     done: Option<String>,
+    /// What that export left out (#889), taken with it.
+    left_out: Option<LeftOut>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
     /// Said with the next reference import's result: an animated GIF or
@@ -230,6 +244,7 @@ impl FileIo {
             error: None,
             notice: None,
             done: None,
+            left_out: None,
             reference_notice: None,
             import_note: None,
             reference_kind: Insert::Any,
@@ -363,6 +378,11 @@ impl FileIo {
     /// What a save or export just did, once, to be said in the status bar.
     pub fn take_done(&mut self) -> Option<String> {
         self.done.take()
+    }
+
+    /// What the export just said by [`Self::take_done`] left out.
+    pub(crate) fn take_left_out(&mut self) -> Option<LeftOut> {
+        self.left_out.take()
     }
 
     /// The app bar's Save (#324): as File ▸ Save.
@@ -1660,6 +1680,39 @@ fn lost_fill_notes(
         .collect()
 }
 
+/// What [`lost_fills_said`] says, cut down to fit the status bar.
+fn left_out(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+) -> Option<LeftOut> {
+    let said = lost_fills_said(format, model, keep, true);
+    if said.is_empty() {
+        return None;
+    }
+    let full = said.join(" ");
+    let lost = model.lost_fills(keep);
+    let one = match lost.as_slice() {
+        [(id, _)] => model.layers.iter().find(|l| l.id == *id),
+        _ => None,
+    };
+    let (short, name) = match one {
+        Some(l) => (
+            format!(
+                "Colour left out: {} is {}, not Draw.",
+                l.name,
+                l.operation.kind().name()
+            ),
+            Some(l.name.clone()),
+        ),
+        None => (
+            format!("Colour left out on {} layers that aren't Draw.", lost.len()),
+            None,
+        ),
+    };
+    Some(LeftOut { short, name, full })
+}
+
 /// The sentences of [`lost_fill_notes`], also said after an export made with
 /// no window (#889): `written`, the file exists, so it doesn't rather than
 /// won't.
@@ -2951,14 +3004,14 @@ mod tests {
 
     /// Export `format` with no window, as File ▸ Export does, and return
     /// the news. `None` if a window opened or nothing was written.
-    fn quick_export(format: &str, canvas: &AppState) -> Option<String> {
+    fn quick_export(format: &str, canvas: &AppState) -> Option<(String, Option<LeftOut>)> {
         let ctx = egui::Context::default();
         let settings = Settings::default();
         let mut files = FileIo::new(&ctx, None);
         files.begin_export(format, canvas, &settings);
         for _ in 0..1000 {
             if let Some(news) = files.take_done() {
-                return Some(news);
+                return Some((news, files.take_left_out()));
             }
             files.advance(canvas, &settings);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3010,8 +3063,14 @@ mod tests {
         let mut canvas = AppState::untitled();
         let layer = Document::default_layer();
         coloured_circle(&mut canvas, layer, 10.0);
+        // What was said: the news, the short line and the full one.
+        let said = |format: &str, canvas: &AppState| {
+            let (news, left) = quick_export(format, canvas).unwrap();
+            assert_eq!(news, format!("Exported {}", format.to_uppercase()));
+            left.map(|l| (l.short, l.full))
+        };
         // Draw keeps its colour: nothing to add.
-        assert_eq!(quick_export("svg", &canvas).unwrap(), "Exported SVG");
+        assert_eq!(said("svg", &canvas), None);
         let cut = LayerProps {
             operation: Some(OperationKind::Cut.default_operation()),
             ..Default::default()
@@ -3020,15 +3079,16 @@ mod tests {
             id: layer,
             props: cut.clone(),
         });
-        let lost = "1 coloured area on Layer 1 doesn't have its colour in the file, because \
-                    the layer is Cut. To export a colour, change the layer to Draw.";
+        let one = (
+            "Colour left out: Layer 1 is Cut, not Draw.".to_owned(),
+            "1 coloured area on Layer 1 doesn't have its colour in the file, because the \
+             layer is Cut. To export a colour, change the layer to Draw."
+                .to_owned(),
+        );
         for format in ["svg", "pdf"] {
-            assert_eq!(
-                quick_export(format, &canvas).unwrap(),
-                format!("Exported {}. {lost}", format.to_uppercase())
-            );
+            assert_eq!(said(format, &canvas), Some(one.clone()));
         }
-        assert_eq!(quick_export("dxf", &canvas).unwrap(), "Exported DXF");
+        assert_eq!(said("dxf", &canvas), None);
 
         // A second layer, Draw: only the Cut one is named.
         canvas.apply_reporting(&Command::AddLayer {
@@ -3038,10 +3098,15 @@ mod tests {
         });
         let second = *canvas.document().layer_order().last().unwrap();
         coloured_circle(&mut canvas, second, 40.0);
-        assert_eq!(
-            quick_export("svg", &canvas).unwrap(),
-            format!("Exported SVG. {lost}")
-        );
+        assert_eq!(said("svg", &canvas), Some(one.clone()));
+        // Both Cut: they are counted, not named.
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: second,
+            props: cut,
+        });
+        let both = said("svg", &canvas).unwrap();
+        assert_eq!(both.0, "Colour left out on 2 layers that aren't Draw.");
+        assert!(both.1.contains("on Layer 1 ") && both.1.contains("on Second "));
         // Left out of the export: not counted.
         canvas.apply_reporting(&Command::SetLayerProps {
             id: layer,
@@ -3050,7 +3115,10 @@ mod tests {
                 ..Default::default()
             },
         });
-        assert_eq!(quick_export("svg", &canvas).unwrap(), "Exported SVG");
+        assert_eq!(
+            said("svg", &canvas).unwrap().0,
+            "Colour left out: Second is Cut, not Draw."
+        );
     }
 
     fn hpgl() -> DeferredFormat {

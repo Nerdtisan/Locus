@@ -1144,9 +1144,18 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.state.touch_modifiers_ui(ui);
-                    let hint = self.state.hint();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let hint = self.state.fitted_hint(ui.available_width(), |s| {
+                        ui.painter()
+                            .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                    });
+                    let full = self.state.full_hint();
                     let label = ui.add(
-                        egui::Label::new(egui::RichText::new(hint.as_str()).strong()).truncate(),
+                        egui::Label::new(egui::RichText::new(hint).strong())
+                            .truncate()
+                            .show_tooltip_when_elided(false),
                     );
                     // A polite live region: a screen reader says what changed
                     // ("Point 3 of 8: ...") without moving the focus (#642).
@@ -1154,12 +1163,12 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     // space in its accessible name only, so the name
                     // changes and is announced again (#642).
                     let name = if self.state.doc.said % 2 == 1 {
-                        format!("{} ", self.state.hint())
+                        format!("{full} ")
                     } else {
-                        self.state.hint()
+                        full.clone()
                     };
                     crate::theme::say_live(ui.ctx(), label.id, name, egui::accesskit::Live::Polite);
-                    label.on_hover_text(hint);
+                    label.on_hover_text(full);
                 });
             });
         });
@@ -1574,7 +1583,10 @@ impl eframe::App for App {
         }
         // A save or export finished: said in the status bar's live region.
         if let Some(n) = self.files.take_done() {
-            self.state.say_finished(n);
+            match self.files.take_left_out() {
+                Some(left) => self.state.say_left_out(&n, left),
+                None => self.state.say_finished(n),
+            }
         }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
@@ -2442,6 +2454,61 @@ mod clicks {
     use crate::tools::{Pick, Tool};
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     use locus_geom::Vec2;
+
+    /// #889: the line for colour left out of an export is whole at the
+    /// default width, with a long layer name and with many layers.
+    #[test]
+    fn colour_left_out_fits_the_status_bar() {
+        fn walk(s: &egui::Shape, out: &mut Vec<(bool, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("Exported") => {
+                    out.push((t.galley.elided, t.galley.job.text.clone()));
+                }
+                _ => {}
+            }
+        }
+        let long = "An uncommonly long layer name "
+            .repeat(3)
+            .trim_end()
+            .to_owned();
+        let wide = "W".repeat(60);
+        let named = |name: &str| crate::file_io::LeftOut {
+            short: format!("Colour left out: {name} is Engrave, not Draw."),
+            name: Some(name.to_owned()),
+            full: format!("All about {name}."),
+        };
+        let counted = |n: usize| crate::file_io::LeftOut {
+            short: format!("Colour left out on {n} layers that aren't Draw."),
+            name: None,
+            full: "All about them.".to_owned(),
+        };
+        for (left, ends) in [
+            (named("Layer 1"), "Layer 1 is Engrave, not Draw."),
+            (named(&long), "… is Engrave, not Draw."),
+            (named(&wide), "… is Engrave, not Draw."),
+            (counted(12), "12 layers that aren't Draw."),
+        ] {
+            let mut rig = Rig::new();
+            rig.size = vec2(1280.0, 800.0);
+            for _ in 0..3 {
+                rig.frame(vec![Event::PointerMoved(pos2(500.0, 400.0))]);
+            }
+            let full = left.full.clone();
+            rig.app.state.say_left_out("Exported SVG", left);
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                seen.clear();
+                for c in rig.frame(Vec::new()).shapes {
+                    walk(&c.shape, &mut seen);
+                }
+            }
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let (elided, text) = &seen[0];
+            assert!(!elided && text.ends_with(ends), "{elided} {text}");
+            assert_eq!(rig.app.state.full_hint(), format!("Exported SVG. {full}"));
+        }
+    }
 
     struct Rig {
         app: App,

@@ -444,12 +444,7 @@ impl FileIo {
 
     fn say_lost_fills(&mut self, order: &Order, shown: &Shown) {
         let keep = order.selection.as_ref();
-        let said = super::lost_fills_said(&order.format, &shown.model, keep, true);
-        if !said.is_empty()
-            && let Some(done) = &mut self.done
-        {
-            *done = format!("{done}. {}", said.join(" "));
-        }
+        self.left_out = super::left_out(&order.format, &shown.model, keep);
     }
 
     /// The order is finished with, and so is the window it came from.
