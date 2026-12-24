@@ -709,10 +709,11 @@ impl Sketcher {
                 self.refresh();
             }
         }
-        let doc = self.editor.document();
-        if doc.booleans().is_empty() {
+        if self.editor.document().booleans().is_empty() {
+            self.keep_shape_colours(&before, &curves);
             return;
         }
+        let doc = self.editor.document();
         let mut moves = crate::boolean::carry(doc, self.fresh().regions(), |k| {
             let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
             Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
@@ -746,6 +747,30 @@ impl Sketcher {
         );
         if !fills.is_empty() {
             self.editor.fills_into_last(fills);
+            self.refresh();
+        }
+        self.keep_shape_colours(&before, &curves);
+    }
+
+    /// Moved shapes keep their colours, whichever lines cross them now
+    /// (#886, [`crate::moved`]).
+    fn keep_shape_colours(
+        &mut self,
+        before: &[locus_region::Region],
+        curves: &std::collections::BTreeSet<u64>,
+    ) {
+        if curves.is_empty() || self.editor.document().region_fills().is_empty() {
+            return;
+        }
+        let kept = crate::moved::carry(
+            self.editor.document(),
+            || self.editor.before_step(),
+            before,
+            self.fresh().regions(),
+            curves,
+        );
+        if !kept.is_empty() {
+            self.editor.fills_into_last(kept);
             self.refresh();
         }
     }
@@ -1001,6 +1026,12 @@ fn whole_pieces(
     regions: &[locus_region::Region],
     keys: &[locus_region::RegionKey],
 ) -> Vec<locus_region::RegionKey> {
+    if keys
+        .iter()
+        .all(|k| crate::boolean::result_of(doc, k).is_some())
+    {
+        return keys.to_vec();
+    }
     let pieces = crate::boolean::replaced(doc, regions).pieces;
     let mut out = Vec::new();
     for k in keys {

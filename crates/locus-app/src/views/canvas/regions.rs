@@ -3664,6 +3664,7 @@ mod tests {
     }
 
     /// The two rectangles joined, with a circle across its left side.
+    #[allow(clippy::unwrap_used)]
     fn joined_with_circle() -> (AppState, BooleanId) {
         let mut c = two_rectangles();
         let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();

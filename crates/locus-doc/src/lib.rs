@@ -34,6 +34,7 @@ pub mod image;
 pub mod joins;
 pub mod layer_links;
 pub mod modify;
+mod moved;
 pub mod offset;
 pub mod operation;
 pub mod params;

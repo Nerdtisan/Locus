@@ -118,34 +118,85 @@ fn merged(faces: &[&Region]) -> Option<Region> {
     })
 }
 
-/// Boxes by left side, to find those near a point or another box.
-struct ByLeft<T> {
+/// Boxes in a grid of cells, to find those near a point or another box. A
+/// few large ones are kept apart, or they would fill cell after cell.
+struct Grid<T> {
     items: Vec<(Aabb, T)>,
-    widest: f64,
+    large: Vec<usize>,
+    cells: HashMap<(i64, i64), Vec<usize>>,
+    cell: f64,
 }
 
-impl<T> ByLeft<T> {
-    fn new(mut items: Vec<(Aabb, T)>) -> Self {
-        items.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
-        let widest = items
-            .iter()
-            .map(|(x, _)| x.max.x - x.min.x)
-            .fold(0.0, f64::max);
-        Self { items, widest }
+impl<T> Grid<T> {
+    fn new(items: Vec<(Aabb, T)>) -> Self {
+        let size = |x: &Aabb| (x.max.x - x.min.x).max(x.max.y - x.min.y);
+        let mut sizes: Vec<f64> = items.iter().map(|(x, _)| size(x)).collect();
+        sizes.sort_by(f64::total_cmp);
+        let cell = (2.0 * sizes.get(sizes.len() * 9 / 10).copied().unwrap_or(0.0)).max(1.0);
+        let mut grid = Self {
+            large: Vec::new(),
+            cells: HashMap::new(),
+            cell,
+            items,
+        };
+        for (i, (x, _)) in grid.items.iter().enumerate() {
+            if size(x) > 2.0 * grid.cell {
+                grid.large.push(i);
+                continue;
+            }
+            let (from, to) = span(*x, grid.cell);
+            for cx in from.0..=to.0 {
+                for cy in from.1..=to.1 {
+                    grid.cells.entry((cx, cy)).or_default().push(i);
+                }
+            }
+        }
+        grid
     }
 
-    fn near(&self, x: Aabb) -> impl Iterator<Item = &T> {
-        let from = self
-            .items
-            .partition_point(|(y, _)| y.min.x < x.min.x - self.widest - ON);
-        self.items[from..]
-            .iter()
-            .take_while(move |(y, _)| y.min.x <= x.max.x + ON)
-            .filter(move |(y, _)| {
-                y.max.x + ON >= x.min.x && y.min.y <= x.max.y + ON && x.min.y <= y.max.y + ON
-            })
-            .map(|(_, t)| t)
+    fn items(&self) -> impl Iterator<Item = &T> {
+        self.items.iter().map(|(_, t)| t)
     }
+
+    /// Those whose boxes reach `x`; one may come up more than once.
+    fn near(&self, x: Aabb) -> Box<dyn Iterator<Item = &T> + '_> {
+        let (from, to) = span(x, self.cell);
+        let many = (to.0 - from.0 + 1).saturating_mul(to.1 - from.1 + 1);
+        let found: Box<dyn Iterator<Item = usize> + '_> = if usize::try_from(many)
+            .is_ok_and(|n| n <= self.items.len())
+        {
+            let cells = (from.0..=to.0).flat_map(move |cx| (from.1..=to.1).map(move |cy| (cx, cy)));
+            let small = cells.filter_map(|c| self.cells.get(&c)).flatten();
+            Box::new(small.chain(&self.large).copied())
+        } else {
+            Box::new(0..self.items.len())
+        };
+        Box::new(found.filter_map(move |i| {
+            let (y, t) = &self.items[i];
+            overlap(*y, x).then_some(t)
+        }))
+    }
+}
+
+/// The first and last cell `x` reaches.
+#[allow(clippy::cast_possible_truncation)]
+fn span(x: Aabb, cell: f64) -> ((i64, i64), (i64, i64)) {
+    let at = |v: f64| (v / cell).floor() as i64;
+    (
+        (at(x.min.x - ON), at(x.min.y - ON)),
+        (at(x.max.x + ON), at(x.max.y + ON)),
+    )
+}
+
+fn overlap(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x + ON
+        && b.min.x <= a.max.x + ON
+        && a.min.y <= b.max.y + ON
+        && b.min.y <= a.max.y + ON
+}
+
+fn loop_box(l: &Loop) -> Option<Aabb> {
+    l.edges.iter().map(|e| e.seg.bbox()).reduce(Aabb::union)
 }
 
 fn dot(p: Vec2) -> Aabb {
@@ -230,16 +281,46 @@ fn on_layer(
     out: &mut Pieces,
 ) {
     let mine = |r: &&Region| crate::regions::layer_of(doc, r) == Some(layer);
-    let faces: Vec<&Region> = regions
-        .iter()
-        .filter(mine)
-        .filter(|r| result_of(doc, &r.key).is_none() && !crate::text_regions::is_text(doc, r))
-        .collect();
     let results: Vec<(BooleanId, &Region)> = regions
         .iter()
         .filter(mine)
         .filter_map(|r| Some((result_of(doc, &r.key)?, r)))
         .collect();
+    let holes = replaced.met.iter().filter(|m| m.drawn);
+    let reach: Vec<Aabb> = results
+        .iter()
+        .filter_map(|(_, r)| loop_box(&r.outer))
+        .chain(holes.flat_map(|m| m.area.loops.iter().filter_map(loop_box)))
+        .collect();
+    let faces: Vec<&Region> = regions
+        .iter()
+        .filter(mine)
+        .filter(|r| result_of(doc, &r.key).is_none() && !crate::text_regions::is_text(doc, r))
+        .filter(|r| loop_box(&r.outer).is_some_and(|x| reach.iter().any(|y| overlap(x, *y))))
+        .collect();
+    // Only an edge of a line the join hides, in all or part, can part two
+    // faces without being seen.
+    let hidden: Vec<(usize, Seg)> = faces
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| {
+            let loops = std::iter::once(&r.outer).chain(&r.holes);
+            loops
+                .flat_map(|l| &l.edges)
+                .filter(|e| replaced.curves.contains(&EntityId::new(e.source)))
+                .map(move |e| (i, e.seg))
+        })
+        .collect();
+    let Some(around) = hidden.iter().map(|(_, s)| s.bbox()).reduce(Aabb::union) else {
+        return classify(
+            doc,
+            replaced,
+            &faces,
+            &results,
+            (0..faces.len()).collect(),
+            out,
+        );
+    };
     let ids: BTreeSet<u64> = doc
         .entities()
         .iter()
@@ -261,19 +342,26 @@ fn on_layer(
                 .map(|s| Drawn::Outline(*s)),
         )
         .collect();
-    let drawn = ByLeft::new(drawn.into_iter().map(|d| (d.bbox(), d)).collect());
-    let lines = ByLeft::new(
+    let drawn = Grid::new(
+        drawn
+            .into_iter()
+            .map(|d| (d.bbox(), d))
+            .filter(|(x, _)| overlap(*x, around))
+            .collect(),
+    );
+    let lines = Grid::new(
         faces
             .iter()
             .enumerate()
             .flat_map(|(i, r)| edges(r).map(move |s| (s.bbox(), (i, *s))))
+            .filter(|(x, _)| overlap(*x, around))
             .collect(),
     );
     // Where an edge can change from drawn to hidden, or pass to another
     // neighbour: the ends of everything.
     let ends = |s: &Seg| [s.at(0.0), s.at(1.0)];
-    let mut stops: Vec<Vec2> = lines.items.iter().flat_map(|(_, (_, s))| ends(s)).collect();
-    stops.extend(drawn.items.iter().flat_map(|(_, d)| match d {
+    let mut stops: Vec<Vec2> = lines.items().flat_map(|(_, s)| ends(s)).collect();
+    stops.extend(drawn.items().flat_map(|d| match d {
         Drawn::Outline(s) => ends(s).to_vec(),
         Drawn::Curve(id, shape) => {
             let mut at: Vec<Vec2> = match shape {
@@ -291,53 +379,87 @@ fn on_layer(
             at
         }
     }));
-    stops.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let stops = Grid::new(stops.into_iter().map(|c| (dot(c), c)).collect());
 
     let mut parent: Vec<usize> = (0..faces.len()).collect();
-    for (i, r) in faces.iter().enumerate() {
-        for seg in edges(r) {
-            let near = seg.bbox();
-            let from = stops.partition_point(|c| c.x < near.min.x - ON);
-            let mut at: Vec<f64> = stops[from..]
-                .iter()
-                .take_while(|c| c.x <= near.max.x + ON)
-                .filter(|&&c| seg.distance(c) <= ON)
-                .map(|&c| seg.param_of(c).clamp(0.0, 1.0))
-                .chain([0.0, 1.0])
-                .collect();
-            at.sort_by(f64::total_cmp);
-            for w in at.windows(2) {
-                let p = seg.at(f64::midpoint(w[0], w[1]));
-                if seg.at(w[0]).distance(p) <= ON || drawn.near(dot(p)).any(|d| d.at(replaced, p)) {
-                    continue;
-                }
-                for &(j, ref other) in lines.near(dot(p)) {
-                    if j != i && other.distance(p) <= ON {
-                        let (a, b) = (root(&mut parent, i), root(&mut parent, j));
-                        parent[a.max(b)] = a.min(b);
-                    }
+    for &(i, seg) in &hidden {
+        let mut at: Vec<f64> = stops
+            .near(seg.bbox())
+            .filter(|&&c| seg.distance(c) <= ON)
+            .map(|&c| seg.param_of(c).clamp(0.0, 1.0))
+            .chain([0.0, 1.0])
+            .collect();
+        at.sort_by(f64::total_cmp);
+        for w in at.windows(2) {
+            let p = seg.at(f64::midpoint(w[0], w[1]));
+            if seg.at(w[0]).distance(p) <= ON || drawn.near(dot(p)).any(|d| d.at(replaced, p)) {
+                continue;
+            }
+            for &(j, ref other) in lines.near(dot(p)) {
+                if j != i && other.distance(p) <= ON {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
                 }
             }
         }
     }
 
+    let roots = (0..faces.len()).map(|i| root(&mut parent, i)).collect();
+    classify(doc, replaced, &faces, &results, roots, out);
+}
+
+/// The pieces the faces fall into, `roots[i]` naming that of `faces[i]`, and
+/// what each is to the joined shapes.
+fn classify(
+    doc: &Document,
+    replaced: &Replaced,
+    faces: &[&Region],
+    results: &[(BooleanId, &Region)],
+    roots: Vec<usize>,
+    out: &mut Pieces,
+) {
     let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..faces.len() {
-        grouped.entry(root(&mut parent, i)).or_default().push(i);
+    for (i, root) in roots.into_iter().enumerate() {
+        grouped.entry(root).or_default().push(i);
     }
+    let shapes = Grid::new(
+        replaced
+            .met
+            .iter()
+            .flat_map(|m| {
+                let loops = m.area.loops.iter();
+                loops.filter_map(move |l| Some((loop_box(l)?, (m.boolean, m.drawn, l))))
+            })
+            .collect(),
+    );
+    // Only a result that replaces its sources has a body. Its holes are found
+    // by where they are: there may be as many as there are shapes.
+    let results: Vec<(&(BooleanId, &Region), Grid<&Loop>)> = results
+        .iter()
+        .filter(|(id, _)| {
+            let result = doc.boolean(*id).and_then(|b| b.result.as_ref());
+            result.is_some_and(|x| !x.keep_sources)
+        })
+        .map(|r| {
+            let holes = r.1.holes.iter();
+            (
+                r,
+                Grid::new(holes.filter_map(|h| Some((loop_box(h)?, h))).collect()),
+            )
+        })
+        .collect();
     let first_of_layer = out.list.len();
     // Each result's plain pieces: in it, and in no shape that wasn't picked.
     let mut plain: HashMap<&RegionKey, Vec<(usize, BooleanId)>> = HashMap::new();
     for group in grouped.into_values() {
         let first = faces[group[0]];
         let at = interior_point(first);
-        // Only a result that replaces its sources has a body.
         let under = at.and_then(|p| {
-            results.iter().find(|(id, r)| {
-                let result = doc.boolean(*id).and_then(|b| b.result.as_ref());
-                result.is_some_and(|x| !x.keep_sources) && r.contains(p)
+            results.iter().find(|(r, holes)| {
+                r.1.outer.winding(p) != 0 && holes.near(dot(p)).all(|h| h.winding(p) == 0)
             })
         });
+        let under = under.map(|(r, _)| r);
         let marked: Vec<RegionKey> = group
             .iter()
             .map(|&i| faces[i])
@@ -351,10 +473,9 @@ fn on_layer(
             .collect();
         let n = out.list.len();
         if let (Some((id, r)), Some(p)) = (under, at) {
-            let in_shape = replaced
-                .met
-                .iter()
-                .any(|m| m.boolean == *id && m.area.loops.iter().any(|l| l.winding(p) != 0));
+            let in_shape = shapes
+                .near(dot(p))
+                .any(|&(b, _, l)| b == *id && l.winding(p) != 0);
             if !in_shape {
                 plain.entry(&r.key).or_default().push((n, *id));
             }
@@ -363,10 +484,9 @@ fn on_layer(
             out.of.insert(faces[i].key.clone(), n);
         }
         let in_hole = at.is_some_and(|p| {
-            replaced
-                .met
-                .iter()
-                .any(|m| m.drawn && m.area.loops.iter().any(|l| l.winding(p) != 0))
+            shapes
+                .near(dot(p))
+                .any(|&(_, hole, l)| hole && l.winding(p) != 0)
         });
         out.list.push(Piece {
             faces: group.iter().map(|&i| faces[i].key.clone()).collect(),
@@ -389,10 +509,11 @@ fn on_layer(
     }
     for piece in &mut out.list[first_of_layer..] {
         if piece.faces.len() > 1 && piece.own() {
-            let own: Vec<&Region> = faces
+            let own: Vec<&Region> = piece
+                .faces
                 .iter()
-                .filter(|r| piece.faces.contains(&r.key))
-                .copied()
+                .filter_map(|k| faces.binary_search_by(|r| r.key.cmp(k)).ok())
+                .map(|i| faces[i])
                 .collect();
             piece.shape = merged(&own);
         }

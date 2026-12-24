@@ -268,7 +268,7 @@ fn seen(j: &Joined, p: (f64, f64)) -> String {
 
 /// Runs `act` for every Follow and Fill over holes setting, and compares
 /// what is at each point.
-fn pieces(act: impl Fn(&mut Joined), want: &[((f64, f64), Option<[u8; 3]>)]) {
+fn pieces(act: impl Fn(&mut Joined), want: &[Want]) {
     let mut wrong = Vec::new();
     for follow in [true, false] {
         for &over in OVERS {
@@ -302,6 +302,9 @@ fn ring(j: &mut Joined, at: (f64, f64)) -> EntityId {
 }
 
 /// A point of the joined shape away from everything.
+/// A point and the colour it should show.
+type Want = ((f64, f64), Option<[u8; 3]>);
+
 const BODY: (f64, f64) = (10.0, 80.0);
 /// Across the joined shape's left side.
 const SIDE: (f64, f64) = (0.0, 30.0);
@@ -402,7 +405,7 @@ fn c7_line_across_a_crossing_circle() {
     );
 }
 
-fn corner_want(out: [u8; 3], inside: [u8; 3]) -> [((f64, f64), Option<[u8; 3]>); 4] {
+fn corner_want(out: [u8; 3], inside: [u8; 3]) -> [Want; 4] {
     [
         (CORNER_OUT, Some(out)),
         (CORNER_IN[0], Some(inside)),
@@ -517,7 +520,7 @@ fn drag(j: &mut Joined, point: EntityId, to: (f64, f64)) {
 }
 
 /// A square with no joined shape, and what `act` draws and colours on it.
-fn plain(act: impl Fn(&mut Sketcher, LayerId), want: &[((f64, f64), Option<[u8; 3]>)]) {
+fn plain(act: impl Fn(&mut Sketcher, LayerId), want: &[Want]) {
     let mut s = Sketcher::new(Document::new());
     let l = Document::default_layer();
     rect(&mut s, l, [0.0, 0.0, 100.0, 100.0]);
@@ -610,7 +613,7 @@ fn a_line_across_the_body_leaves_the_joined_shape_one() {
         Operation::Engrave(Default::default()),
     ] {
         for follow in [true, false] {
-            let mut j = joined(follow, operation.clone());
+            let mut j = joined(follow, operation);
             let (before, area) = (drawn(&j), results(&j));
             let key = RegionKey {
                 bounds: vec![j.id.get()],
@@ -664,4 +667,37 @@ fn a_piece_is_painted_as_one_with_one_gradient() {
         let uv = frame.to_frame(at(p));
         assert!((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y));
     }
+}
+
+/// #886: a filled circle dragged so that other lines cross it keeps its
+/// colour, joined shape or none, and Undo gives back the earlier fill.
+#[test]
+fn a_dragged_circle_keeps_its_colour_without_a_joined_shape() {
+    const AT: (f64, f64) = (80.0, 80.0);
+    let mut s = Sketcher::new(Document::new());
+    let layer = Document::default_layer();
+    rect(&mut s, layer, [0.0, 0.0, 100.0, 100.0]);
+    rect(&mut s, layer, [60.0, 60.0, 160.0, 160.0]);
+    let c = circle(&mut s, layer, AT, 25.0);
+    let key = clicked(&s, (88.0, 86.0));
+    fill(&mut s, key, RED);
+    let red = |s: &Sketcher, at: (f64, f64)| {
+        s.regions()
+            .iter()
+            .zip(s.region_fills())
+            .filter(|(r, _)| r.contains(Vec2::new(at.0, at.1)))
+            .any(|(_, f)| f.as_ref().and_then(RegionFill::painted) == Some(RED))
+    };
+    let stored = s.document().region_fills().clone();
+    let (one, two) = ((60.0, 100.0), (100.0, 30.0));
+    for to in [one, two] {
+        s.begin_drag(c).unwrap();
+        s.drag_to(Vec2::new(to.0, to.1)).unwrap();
+        s.end_drag().unwrap();
+        // The piece that overlaps the old red one most is red.
+        assert!(red(&s, (to.0 + 8.0, to.1 + 6.0)), "{to:?}");
+    }
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(s.document().region_fills(), &stored);
 }

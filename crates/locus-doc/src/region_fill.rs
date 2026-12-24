@@ -286,7 +286,12 @@ type Split = (
 /// One entry per region, in the order of `regions`.
 #[must_use]
 pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<RegionFill>> {
-    if doc.region_fills.is_empty() || doc.booleans().values().all(|b| b.result.is_none()) {
+    // Pieces only matter to fills of faces, not to a joined shape's own.
+    let faces = doc
+        .region_fills
+        .keys()
+        .any(|k| crate::boolean::result_of(doc, k).is_none());
+    if !faces || doc.booleans().values().all(|b| b.result.is_none()) {
         return resolve_stored(doc, regions);
     }
     let replaced = crate::boolean::replaced(doc, regions);
