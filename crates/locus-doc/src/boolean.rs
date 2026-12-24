@@ -646,7 +646,7 @@ fn replaced_where(
         for k in &p.faces {
             if p.body {
                 replaced.regions.insert(k.clone());
-            } else if !p.marked.is_empty() {
+            } else if p.own() {
                 replaced.regions.remove(k);
             }
         }

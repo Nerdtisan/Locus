@@ -31,6 +31,19 @@ pub struct Piece {
     /// The joined shape's own body: its colour is the result's, and a click
     /// takes the result.
     pub body: bool,
+    /// It lies in a result, or in a hole of one. Elsewhere faces are as they
+    /// always are: a source cut away stays hidden.
+    pub under: bool,
+    /// The result whose body it is, or is a part of where lines split it.
+    pub part_of: Option<BooleanId>,
+}
+
+impl Piece {
+    /// Whether it is coloured and clicked as one, apart from the result.
+    #[must_use]
+    pub fn own(&self) -> bool {
+        self.under && !self.body && !self.marked.is_empty()
+    }
 }
 
 /// The pieces of the layers with a joined shape.
@@ -256,7 +269,7 @@ fn on_layer(
         grouped.entry(root(&mut parent, i)).or_default().push(i);
     }
     // Each result's plain pieces: in it, and in no shape that wasn't picked.
-    let mut plain: HashMap<&RegionKey, Vec<usize>> = HashMap::new();
+    let mut plain: HashMap<&RegionKey, Vec<(usize, BooleanId)>> = HashMap::new();
     for group in grouped.into_values() {
         let first = faces[group[0]];
         let at = interior_point(first);
@@ -285,22 +298,33 @@ fn on_layer(
                 .iter()
                 .any(|m| m.boolean == *id && m.area.loops.iter().any(|l| l.winding(p) != 0));
             if !in_shape {
-                plain.entry(&r.key).or_default().push(n);
+                plain.entry(&r.key).or_default().push((n, *id));
             }
         }
         for &i in &group {
             out.of.insert(faces[i].key.clone(), n);
         }
+        let in_hole = at.is_some_and(|p| {
+            replaced
+                .met
+                .iter()
+                .any(|m| m.drawn && m.area.loops.iter().any(|l| l.winding(p) != 0))
+        });
         out.list.push(Piece {
             faces: group.iter().map(|&i| faces[i].key.clone()).collect(),
             marked,
             body: false,
+            under: under.is_some() || in_hole,
+            part_of: None,
         });
     }
     // One plain piece is the body; lines that split it make pieces of their
     // own.
-    for pieces in plain.into_values() {
-        if let [n] = pieces[..] {
+    for parts in plain.into_values() {
+        for &(n, id) in &parts {
+            out.list[n].part_of = Some(id);
+        }
+        if let [(n, _)] = parts[..] {
             out.list[n].body = true;
         }
     }

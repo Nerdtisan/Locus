@@ -581,9 +581,23 @@ fn quarters(j: &Joined) -> [Seen; 4] {
 }
 
 const ALL_RED: [Seen; 4] = [(Some(RED), Some(RED)); 4];
+/// The piece outside the squares red, and nothing else.
+const OUTSIDE_RED: [Seen; 4] = [
+    (Some(RED), Some(RED)),
+    (None, Some(YELLOW)),
+    (None, Some(YELLOW)),
+    (None, Some(YELLOW)),
+];
+/// The piece inside red: the three quarters the hidden lines part.
+const INSIDE_RED: [Seen; 4] = [
+    (None, None),
+    (Some(RED), Some(RED)),
+    (Some(RED), Some(RED)),
+    (Some(RED), Some(RED)),
+];
 
 #[test]
-fn a_red_circle_on_an_inside_corner_is_red_all_over() {
+fn a_circle_on_an_inside_corner_is_two_pieces() {
     let mut wrong = Vec::new();
     for follow in [true, false] {
         for over in [false, true] {
@@ -606,7 +620,7 @@ fn a_red_circle_on_an_inside_corner_is_red_all_over() {
             if quarters(&j) != ALL_RED {
                 wrong.push(format!("redo, follow {follow}, over {over}"));
             }
-            // Drawn across, then filled with one click on any piece.
+            // Drawn across, a click colours the piece it lands on.
             for at in QUARTERS {
                 let mut j = joined(follow, Operation::Draw);
                 fill_over(&mut j, over);
@@ -614,7 +628,12 @@ fn a_red_circle_on_an_inside_corner_is_red_all_over() {
                 let k = clicked(&j.s, at);
                 fill(&mut j.s, k, RED);
                 let got = quarters(&j);
-                if got != ALL_RED {
+                let want = if at == OUTSIDE_QUARTER {
+                    OUTSIDE_RED
+                } else {
+                    INSIDE_RED
+                };
+                if got != want {
                     wrong.push(format!(
                         "click {at:?}, follow {follow}, over {over}: {got:?}"
                     ));
@@ -636,7 +655,7 @@ fn a_red_circle_on_an_inside_corner_is_red_all_over() {
 /// The same when the squares had fills of their own before the join, which
 /// their pieces under the circle still carry.
 #[test]
-fn hidden_source_fills_dont_show_through_a_filled_circle() {
+fn hidden_source_fills_dont_show_through_a_circle() {
     for follow in [true, false] {
         let mut s = Sketcher::new(Document::new());
         let l = Document::default_layer();
@@ -673,7 +692,11 @@ fn hidden_source_fills_dont_show_through_a_filled_circle() {
         circle(&mut s, l, CORNER, 10.0);
         let k = clicked(&s, OUTSIDE_QUARTER);
         fill(&mut s, k, RED);
-        assert_eq!(quarters(&Joined { s, id, layer: l }), ALL_RED, "{follow}");
+        assert_eq!(
+            quarters(&Joined { s, id, layer: l }),
+            OUTSIDE_RED,
+            "{follow}"
+        );
     }
 }
 
@@ -994,6 +1017,18 @@ fn red_wrong(j: &Joined, (centre, r): (Vec2, f64)) -> Option<String> {
     None
 }
 
+/// Colour every piece of a circle red, a click at a time.
+fn redden(j: &mut Joined, (centre, r): (Vec2, f64)) {
+    for i in 0..8 {
+        let a = (f64::from(i) + 0.4) / 4.0 * std::f64::consts::PI;
+        for share in [0.3, 0.85] {
+            let p = centre + Vec2::new(a.cos(), a.sin()) * (r * share);
+            let key = clicked(&j.s, (p.x, p.y));
+            fill(&mut j.s, key, RED);
+        }
+    }
+}
+
 fn drag(j: &mut Joined, point: EntityId, to: (f64, f64)) {
     j.s.begin_drag(point).unwrap();
     j.s.drag_to(Vec2::new(to.0, to.1)).unwrap();
@@ -1030,7 +1065,7 @@ proptest::proptest! {
     fn a_circle_keeps_its_lines_and_its_fill(
         from in 0usize..10, via in proptest::option::of(0usize..10),
         to in proptest::option::of(0usize..10), r in 0usize..3,
-        piece in 0usize..4, filled in proptest::bool::weighted(0.8),
+        filled in proptest::bool::weighted(0.8),
         fill_last in proptest::bool::ANY,
         off_first in proptest::bool::ANY, off_after in proptest::bool::ANY,
         back_on in proptest::bool::ANY, over in proptest::bool::ANY,
@@ -1039,11 +1074,7 @@ proptest::proptest! {
         let mut j = joined(!off_first, Operation::Draw);
         let mut at = PLACES[from];
         let c = circle(&mut j.s, j.layer, at, r);
-        let click = |j: &mut Joined, at: (f64, f64)| {
-            let d = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][piece];
-            let key = clicked(&j.s, (at.0 + d.0 * r / 3.0, at.1 + d.1 * r / 4.0));
-            fill(&mut j.s, key, RED);
-        };
+        let click = |j: &mut Joined, at: (f64, f64)| redden(j, (Vec2::new(at.0, at.1), r));
         if filled && !fill_last {
             click(&mut j, at);
         }
@@ -1076,8 +1107,8 @@ proptest::proptest! {
                             .is_some_and(|p| p.distance(Vec2::new(at.0, at.1)) < r)
                     })
                     .all(|g| {
-                        let stored = j.s.document().region_fills().get(&g.key);
-                        stored.and_then(RegionFill::painted) == Some(RED)
+                        let n = j.s.regions().iter().position(|x| x.key == g.key).unwrap();
+                        j.s.region_fills()[n].as_ref().and_then(RegionFill::painted) == Some(RED)
                     }));
         let disc = (Vec2::new(at.0, at.1), r);
         proptest::prop_assert_eq!(lines_wrong(&model(&j), disc), None);
@@ -1116,8 +1147,7 @@ fn a_circle_where_two_sides_run_together_writes_no_line_twice() {
             drag(&mut j, p, (60.0, y));
         }
         circle(&mut j.s, j.layer, (60.0, 100.0), 10.0);
-        let k = clicked(&j.s, (55.0, 105.0));
-        fill(&mut j.s, k, RED);
+        redden(&mut j, (Vec2::new(60.0, 100.0), 10.0));
         let twice = locus_export::validate::validate(&model(&j))
             .issues
             .iter()

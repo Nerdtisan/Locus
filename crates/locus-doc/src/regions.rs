@@ -388,7 +388,7 @@ pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
                 .pieces
                 .list
                 .into_iter()
-                .filter(|p| !p.body)
+                .filter(|p| p.own())
                 .flat_map(|p| p.faces)
                 .collect()
         } else {

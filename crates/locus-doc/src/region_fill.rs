@@ -290,23 +290,29 @@ pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<R
         return resolve_stored(doc, regions);
     }
     let replaced = crate::boolean::replaced(doc, regions);
+    let mut fills = resolve_stored(doc, regions);
     // A fill the join hid stays hidden: it isn't passed on to a piece.
     let hidden = |k: &RegionKey| {
         k.bounds
             .iter()
             .all(|&b| replaced.sources.contains(&crate::EntityId::new(b)))
     };
-    let mut fills = resolve_without(doc, regions, &hidden);
+    let passed = resolve_without(doc, regions, &hidden);
     let at = |k: &RegionKey| regions.binary_search_by(|r| r.key.cmp(k)).ok();
-    for piece in replaced.pieces.list.iter().filter(|p| !p.body) {
+    for piece in replaced.pieces.list.iter().filter(|p| p.own()) {
         // One colour a piece: one chosen for it, else one it came to by an
         // edit.
-        let marked: Vec<usize> = piece.marked.iter().filter_map(at).collect();
         let colour = piece
             .marked
             .iter()
             .find_map(|k| doc.region_fills.get(k).cloned())
-            .or_else(|| marked.iter().find_map(|&i| fills[i].clone()));
+            .or_else(|| {
+                piece
+                    .marked
+                    .iter()
+                    .filter_map(at)
+                    .find_map(|i| passed[i].clone())
+            });
         for i in piece.faces.iter().filter_map(at) {
             fills[i].clone_from(&colour);
         }

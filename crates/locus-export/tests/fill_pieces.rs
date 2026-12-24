@@ -247,7 +247,17 @@ fn name(c: Option<[u8; 3]>) -> &'static str {
 fn seen(j: &Joined, p: (f64, f64)) -> String {
     let key = clicked(&j.s, p);
     let i = j.s.regions().iter().position(|r| r.key == key).unwrap();
-    let canvas = j.s.region_fills()[i].as_ref().and_then(RegionFill::painted);
+    let mut canvas = j.s.region_fills()[i].as_ref().and_then(RegionFill::painted);
+    // An uncoloured face paints nothing, so the result under it shows.
+    if canvas.is_none() {
+        canvas =
+            j.s.regions()
+                .iter()
+                .zip(j.s.region_fills())
+                .filter(|(r, _)| result_of(j.s.document(), &r.key).is_some())
+                .filter(|(r, _)| r.contains(Vec2::new(p.0, p.1)))
+                .find_map(|(_, f)| f.as_ref().and_then(RegionFill::painted));
+    }
     let export = painted(&model(j), p);
     if canvas == export {
         name(export).to_owned()
@@ -569,4 +579,61 @@ fn p3_plain_square_with_a_line_across_its_inner_circle() {
         },
         &[((25.0, 30.0), Some(RED)), ((35.0, 30.0), Some(BLUE))],
     );
+}
+
+/// The export's total line length.
+fn drawn(j: &Joined) -> f64 {
+    model(j)
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .flat_map(|p| &p.segs)
+        .map(|s| s.start().distance(s.end()))
+        .sum()
+}
+
+fn results(j: &Joined) -> Vec<f64> {
+    j.s.regions()
+        .iter()
+        .filter(|r| result_of(j.s.document(), &r.key).is_some())
+        .map(locus_region::Region::area)
+        .collect()
+}
+
+/// A line across the body parts its colour, not the shape: the joined shape
+/// is still one, its outline as it was, whatever the layer does with it.
+#[test]
+fn a_line_across_the_body_leaves_the_joined_shape_one() {
+    for operation in [
+        Operation::Draw,
+        Operation::Cut(Default::default()),
+        Operation::Engrave(Default::default()),
+    ] {
+        for follow in [true, false] {
+            let mut j = joined(follow, operation.clone());
+            let (before, area) = (drawn(&j), results(&j));
+            let key = RegionKey {
+                bounds: vec![j.id.get()],
+                index: 0,
+            };
+            line(&mut j, (-10.0, 30.0), (30.0, -10.0));
+            assert_eq!(results(&j), area, "{operation:?} {follow}");
+            let added = drawn(&j) - before;
+            assert!(
+                (added - 40.0 * std::f64::consts::SQRT_2).abs() < 1e-6,
+                "{operation:?} {follow}: {added}"
+            );
+            assert!(j.s.regions().iter().any(|r| r.key == key));
+            assert_eq!(
+                painted(&model(&j), (5.0, 5.0)),
+                painted(&model(&j), (BODY.0, BODY.1))
+            );
+            assert_eq!(
+                j.s.document()
+                    .boolean(j.id)
+                    .is_some_and(|b| b.follow.is_some()),
+                follow
+            );
+        }
+    }
 }

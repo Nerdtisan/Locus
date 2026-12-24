@@ -1004,7 +1004,7 @@ fn whole_pieces(
     let pieces = crate::boolean::replaced(doc, regions).pieces;
     let mut out = Vec::new();
     for k in keys {
-        match pieces.of(k).filter(|p| !p.body && !p.marked.is_empty()) {
+        match pieces.of(k).filter(|p| p.own()) {
             Some(p) => out.extend(p.marked.iter().cloned()),
             None => out.push(k.clone()),
         }

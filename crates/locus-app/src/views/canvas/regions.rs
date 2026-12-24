@@ -834,7 +834,7 @@ impl AppState {
     /// faces (#870); not the joined shape's own body.
     fn piece(&self, k: &RegionKey) -> Option<&locus_doc::pieces::Piece> {
         let pieces = &self.doc.scene.replaced.pieces;
-        pieces.of(k).filter(|p| !p.body && !p.marked.is_empty())
+        pieces.of(k).filter(|p| p.own())
     }
 
     /// The one key a piece goes by, so a click anywhere on it is the same
@@ -842,6 +842,26 @@ impl AppState {
     pub(crate) fn piece_key(&self, k: &RegionKey) -> RegionKey {
         self.piece(k)
             .map_or_else(|| k.clone(), |p| p.marked[0].clone())
+    }
+
+    /// The whole of a joined shape, as its row in Regions selects it: the
+    /// result's areas and every part lines split its body into (#870).
+    pub(crate) fn body_keys(&self, id: BooleanId) -> BTreeSet<RegionKey> {
+        let doc = self.doc.sketcher.document();
+        let results = self
+            .regions()
+            .iter()
+            .filter(|r| locus_doc::boolean::result_of(doc, &r.key) == Some(id))
+            .map(|r| r.key.clone());
+        let parts = &self.doc.scene.replaced.pieces.list;
+        results
+            .chain(
+                parts
+                    .iter()
+                    .filter(|p| p.part_of == Some(id) && p.own())
+                    .map(|p| p.marked[0].clone()),
+            )
+            .collect()
     }
 
     /// The outline of the whole of what `k` names: its piece, else itself.
@@ -2000,6 +2020,17 @@ impl AppState {
                 let focused = self.selection.regions.focus == Some(id);
                 if ui.selectable_label(focused, label).clicked() {
                     self.selection.regions.focus = if focused { None } else { Some(id) };
+                    // The row selects the joined shape too, so it can be
+                    // coloured where shapes lie over it (#870).
+                    let body = if focused {
+                        BTreeSet::new()
+                    } else {
+                        self.body_keys(id)
+                    };
+                    if !body.is_empty() {
+                        self.selection.items.clear();
+                        self.selection.regions.selected = body;
+                    }
                 }
                 if ui.small_button("Edit").clicked() {
                     want = Some((id, false));
@@ -2380,8 +2411,12 @@ mod tests {
         }
         // Every pick is what a click on it would choose.
         let rs: Vec<_> = c.regions().to_vec();
-        let live = rs.iter().filter(|r| !replaced.contains(&r.key)).count();
-        assert_eq!(n, live, "each once");
+        let live: BTreeSet<RegionKey> = rs
+            .iter()
+            .filter(|r| !replaced.contains(&r.key))
+            .map(|r| c.piece_key(&r.key))
+            .collect();
+        assert_eq!(n, live.len(), "each once");
     }
 
     /// Headless frames of the Regions panel.
@@ -3580,55 +3615,121 @@ mod tests {
         assert!(!over(&c));
     }
 
-    /// #870: a circle drawn across a joined shape is filled whole by one
-    /// click on either side of the outline.
+    /// The clicks and the colour, through the calls the app makes: the
+    /// canvas's pick, the selection, and the Properties fill on what is
+    /// selected.
+    fn tap_fill(c: &mut AppState, p: (f64, f64), colour: [u8; 3]) {
+        let hit = c.region_at(Vec2::new(p.0, p.1));
+        c.selection.regions.click(hit.as_ref(), Mods::default());
+        fill_selected(c, colour);
+    }
+
+    fn fill_selected(c: &mut AppState, colour: [u8; 3]) {
+        let regions = c.selection.regions.selected.iter().cloned().collect();
+        c.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(locus_doc::region_fill::RegionFill::colour(colour)),
+        });
+        c.rebuild();
+    }
+
+    /// What shows at `p`: the face's colour, else the result's under it.
+    fn colour_at(c: &AppState, p: (f64, f64)) -> Option<[u8; 3]> {
+        let w = Vec2::new(p.0, p.1);
+        let painted = |k: &RegionKey| c.resolved_fill(k).and_then(|f| f.painted());
+        c.region_at(w).and_then(|k| painted(&k)).or_else(|| {
+            let doc = c.doc.sketcher.document();
+            let mut under = c
+                .regions()
+                .iter()
+                .filter(|r| locus_doc::boolean::result_of(doc, &r.key).is_some() && r.contains(w));
+            under.find_map(|r| painted(&r.key))
+        })
+    }
+
+    /// The two rectangles joined, with a circle across its left side.
+    fn joined_with_circle() -> (AppState, BooleanId) {
+        let mut c = two_rectangles();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+        c.selection.regions.selected.insert(a);
+        c.start_combine(BoolOp::Union);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        let layer = c.doc.active_layer;
+        let add = |c: &mut AppState, geom| {
+            c.doc
+                .sketcher
+                .apply(&Command::AddEntity {
+                    layer,
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let pos = Vec2::new(0.0, 15.0);
+        let center = add(&mut c, locus_doc::Geom::Point { pos });
+        add(
+            &mut c,
+            locus_doc::Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        );
+        c.rebuild();
+        let id = *c.doc.sketcher.document().booleans().keys().next().unwrap();
+        (c, id)
+    }
+
+    /// #870: a circle across a joined shape is two pieces, each coloured by
+    /// its own click, and a click on the body takes the joined shape.
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn a_click_on_either_side_fills_the_whole_crossing_circle() {
-        for inside in [true, false] {
-            let mut c = two_rectangles();
-            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
-            let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
-            c.selection.regions.selected.insert(a);
-            c.start_combine(BoolOp::Union);
-            c.combine_click(Some(b));
-            c.finish_combine();
-            let layer = c.doc.active_layer;
-            let add = |c: &mut AppState, geom| {
-                c.doc
-                    .sketcher
-                    .apply(&Command::AddEntity {
-                        layer,
-                        construction: false,
-                        style: Default::default(),
-                        geom,
-                    })
-                    .unwrap()
-                    .entities[0]
-            };
-            let pos = Vec2::new(0.0, 15.0);
-            let center = add(&mut c, locus_doc::Geom::Point { pos });
-            add(
-                &mut c,
-                locus_doc::Geom::Circle {
-                    center,
-                    radius: 5.0,
-                },
-            );
-            c.rebuild();
-            let (left, right) = (Vec2::new(-3.0, 15.0), Vec2::new(3.0, 15.0));
-            let clicked = c.region_at(if inside { right } else { left }).unwrap();
-            c.apply_reporting(&Command::SetRegionFill {
-                regions: vec![clicked],
-                fill: Some(locus_doc::region_fill::RegionFill::colour([255, 0, 0])),
-            });
-            c.rebuild();
-            for p in [left, right] {
-                let k = c.region_at(p).unwrap();
-                let fill = c.resolved_fill(&k).and_then(|f| f.painted());
-                assert_eq!(fill, Some([255, 0, 0]), "clicked inside {inside}, at {p:?}");
-            }
+    fn each_side_of_a_crossing_circle_takes_its_own_colour() {
+        const RED: [u8; 3] = [255, 0, 0];
+        const BLUE: [u8; 3] = [0, 0, 255];
+        const GREEN: [u8; 3] = [0, 200, 0];
+        let (left, right, body) = ((-3.0, 15.0), (3.0, 15.0), (30.0, 15.0));
+        let (mut c, _) = joined_with_circle();
+        tap_fill(&mut c, body, GREEN);
+        tap_fill(&mut c, right, RED);
+        assert_eq!(colour_at(&c, left), None);
+        assert_eq!(colour_at(&c, right), Some(RED));
+        tap_fill(&mut c, left, BLUE);
+        assert_eq!(colour_at(&c, left), Some(BLUE));
+        assert_eq!(colour_at(&c, right), Some(RED));
+        assert_eq!(colour_at(&c, body), Some(GREEN));
+    }
+
+    /// #870: the joined shape's row in Regions colours every part of its
+    /// body, split or not.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_row_colours_every_part_of_a_split_body() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        const RED: [u8; 3] = [255, 0, 0];
+        const GREEN: [u8; 3] = [0, 200, 0];
+        let (near, far) = ((5.0, 5.0), (30.0, 25.0));
+        let (mut c, id) = joined_with_circle();
+        // A line that cuts the body's near corner off.
+        c.set_tool(Tool::Line);
+        for p in [(-10.0, 25.0), (25.0, -10.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
         }
+        c.set_tool(Tool::Select);
+        c.rebuild();
+        tap_fill(&mut c, near, RED);
+        assert_eq!(colour_at(&c, near), Some(RED));
+        assert_eq!(colour_at(&c, far), None);
+        c.selection.regions.selected = c.body_keys(id);
+        fill_selected(&mut c, GREEN);
+        assert_eq!(colour_at(&c, near), Some(GREEN));
+        assert_eq!(colour_at(&c, far), Some(GREEN));
     }
 
     /// #706 Single areas: picks are exactly what is clicked, as before, and
