@@ -493,11 +493,14 @@ pub(crate) fn keys(ui: &Ui, kind: Confirm, can: bool) -> Option<Answer> {
     if ui.memory(|m| m.focused()).is_some() {
         return None;
     }
+    // #857: a number box gives up the keyboard on Enter and leaves the key
+    // behind. Whoever held it when this pass began had it for their own.
+    let held = crate::theme::held_before_keys(ui.ctx());
     ui.input_mut(|i| {
         if i.consume_key(Modifiers::NONE, Key::Escape) {
             return Some(Answer::Cancel);
         }
-        if !i.consume_key(Modifiers::NONE, Key::Enter) {
+        if !i.consume_key(Modifiers::NONE, Key::Enter) || held {
             return None;
         }
         match kind {
@@ -1311,6 +1314,75 @@ mod tests {
             centred(main, Vec2::new(200.0, 100.0)),
             Pos2::new(500.0, 400.0)
         );
+    }
+
+    /// #857: Enter in a number box applies the number and no more; the next
+    /// one, with nothing holding the keyboard, confirms.
+    #[test]
+    fn enter_in_a_number_box_only_applies_it() {
+        let ctx = Context::default();
+        let mut dpi = 96.0_f64;
+        let mut field = None;
+        let mut frame = |events: Vec<egui::Event>, focus: Option<Id>| {
+            let mut answer = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    Dialog::new("Export").resizable(false).show(ui.ctx(), |ui| {
+                        if let Some(id) = focus {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        field = Some(ui.add(egui::DragValue::new(&mut dpi)).id);
+                        answer = footer(ui, "Export", "Cancel", Confirm::Primary, Ok(()));
+                    });
+                })
+                .cleared();
+            (answer, field, dpi)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let up = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut id = None;
+        for _ in 0..3 {
+            id = frame(Vec::new(), None).1;
+        }
+        // A click first: until the person has moved, the footer keeps the
+        // keyboard on its button (#847).
+        let click = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![click(true)], None);
+        frame(vec![click(false)], None);
+        frame(Vec::new(), id);
+        frame(Vec::new(), None);
+        frame(vec![egui::Event::Text("300".to_owned())], None);
+        let (answer, _, value) = frame(vec![key(Key::Enter)], None);
+        assert_eq!(answer, None, "Enter in the box exported");
+        assert_eq!(value, 300.0, "the number was applied");
+        frame(vec![up(Key::Enter)], None);
+        let (answer, ..) = frame(vec![key(Key::Enter)], None);
+        assert_eq!(answer, Some(Answer::Confirm), "the next Enter exports");
     }
 
     /// #361: a resizable dialog without a size opens roomy, not 360 × 160;
