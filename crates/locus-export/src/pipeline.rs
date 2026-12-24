@@ -784,6 +784,8 @@ pub struct ExportModel {
     pub layers: Vec<ExportLayer>,
     /// Region fills (#451), written before any stroke so no fill hides a line.
     pub fills: Vec<ExportFill>,
+    /// Coloured areas no writer gets (#889): see [`ExportModel::lost_fills`].
+    pub lost: Vec<LostFill>,
     /// Overrides the bounds the writers place the drawing in. Per-layer export
     /// (#291) sets it to the whole design's bounds, so every layer's file has
     /// the same origin and canvas and the files line up when re-imported.
@@ -914,9 +916,16 @@ impl ExportModel {
             })
             .cloned()
             .collect();
+        let lost = self
+            .lost
+            .iter()
+            .filter(|f| f.entities.iter().all(&kept))
+            .cloned()
+            .collect();
         ExportModel {
             layers,
             fills,
+            lost,
             frame: None,
             results: self.results.clone(),
             pieces: self.pieces.clone(),
@@ -927,6 +936,23 @@ impl ExportModel {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The coloured areas of exported layers that the file won't have
+    /// (#889), counted by layer in file order: their layer isn't a Draw
+    /// layer, so SPEC §7 writes no fill. `keep`: an export of those entities.
+    #[must_use]
+    pub fn lost_fills(
+        &self,
+        keep: Option<&std::collections::BTreeSet<EntityId>>,
+    ) -> Vec<(LayerId, usize)> {
+        let part = keep.map(|k| self.only(k));
+        let lost = &part.as_ref().unwrap_or(self).lost;
+        self.layers
+            .iter()
+            .map(|l| (l.id, lost.iter().filter(|f| f.layer == l.id).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     /// Nothing to write: no paths, and no fills (a fill whose outline is
@@ -1441,13 +1467,17 @@ fn collect_by(
         })
         .collect();
     let mut too_dense = Vec::new();
+    let mut lost = Vec::new();
     let fills = collect_fills(
         doc,
         &mut layers,
         drawn,
         regions,
         &replaced,
-        &mut too_dense,
+        &mut Unwritten {
+            too_dense: &mut too_dense,
+            lost: &mut lost,
+        },
         searched,
     );
     for l in &mut layers {
@@ -1456,6 +1486,7 @@ fn collect_by(
     ExportModel {
         layers,
         fills,
+        lost,
         too_dense,
         results,
         ..Default::default()
@@ -1519,8 +1550,7 @@ fn fill_reach(layer: &mut ExportLayer, fills: &[ExportFill]) {
         to.extend(f.paths.iter().flat_map(|p| &p.segs).map(|s| s.entity));
     }
     // An Engrave layer engraves a gradient's hatch, unless it keeps to lines.
-    if matches!(layer.operation, Operation::Engrave(p) if p.mode != locus_doc::EngraveMode::Line && p.hatch_spacing > 0.0)
-    {
+    if engraves_hatch(&layer.operation) {
         lines.extend(
             layer
                 .gradient_areas
@@ -2049,6 +2079,28 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
     })
 }
 
+/// A coloured area whose colour no writer gets (#889).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LostFill {
+    pub layer: LayerId,
+    /// The entities its outline is drawn from.
+    pub entities: Vec<EntityId>,
+}
+
+/// What [`collect_fills`] finds it can't write.
+struct Unwritten<'a> {
+    too_dense: &'a mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    lost: &'a mut Vec<LostFill>,
+}
+
+/// Does a layer of this operation engrave a gradient's hatch lines (#436)?
+/// An Engrave layer that isn't outline only.
+#[must_use]
+pub fn engraves_hatch(op: &Operation) -> bool {
+    matches!(op, Operation::Engrave(p)
+        if p.mode != locus_doc::EngraveMode::Line && p.hatch_spacing > 0.0)
+}
+
 /// The document's region fills (#451) on exported Draw layers. Machine
 /// layers write no fills: their software reads every path as a cut, and
 /// fills stay visual (SPEC §7). Regions are per layer and resolved by the
@@ -2062,7 +2114,7 @@ fn collect_fills(
     drawn: Option<&Drawn<'_>>,
     built: Option<&[locus_region::Region]>,
     replaced: &locus_doc::boolean::Replaced,
-    too_dense: &mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    unwritten: &mut Unwritten<'_>,
     searched: &OnceCell<Vec<locus_region::Region>>,
 ) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
@@ -2138,30 +2190,45 @@ fn collect_fills(
                             .map(|e| EntityId::new(e.source))
                             .collect();
                         ents.dedup();
-                        too_dense.push((layer, ents, e));
+                        unwritten.too_dense.push((layer, ents, e));
                     }
                     // Too dense: no lines, and an Engrave layer leaves the
                     // region out, as reported (#620).
                     Some(h.unwrap_or_default())
                 });
-            if matches!(l.operation, Operation::Engrave(_)) {
-                if let Some(hatch) = hatch {
-                    l.gradient_areas.push(crate::gradient_hatch::GradientArea {
-                        loops: area.loops,
-                        hatch,
-                    });
-                }
-                return None;
-            }
-            if !l.uses_object_style() {
-                return None;
-            }
             let mut paths: Vec<ExportPath> = area.loops.iter().filter_map(loop_path).collect();
             // A result's fill goes with the result (#602), as its paths do.
             if let Some(id) = locus_doc::boolean::result_of(doc, &r.key) {
                 for s in paths.iter_mut().flat_map(|p| &mut p.segs) {
                     s.entity = EntityId::new(id.get());
                 }
+            }
+            let lose = |unwritten: &mut Unwritten<'_>, paths: &[ExportPath]| {
+                if !paths.is_empty() {
+                    unwritten.lost.push(LostFill {
+                        layer,
+                        entities: paths.iter().flat_map(ExportPath::entities).collect(),
+                    });
+                }
+            };
+            if matches!(l.operation, Operation::Engrave(_)) {
+                let engraved =
+                    engraves_hatch(&l.operation) && hatch.as_ref().is_some_and(|h| !h.is_empty());
+                if let Some(hatch) = hatch {
+                    l.gradient_areas.push(crate::gradient_hatch::GradientArea {
+                        loops: area.loops,
+                        hatch,
+                    });
+                }
+                // An engraved gradient is in the file, as its lines.
+                if !engraved {
+                    lose(unwritten, &paths);
+                }
+                return None;
+            }
+            if !l.uses_object_style() {
+                lose(unwritten, &paths);
+                return None;
             }
             if paths.is_empty() {
                 return None; // all knocked out

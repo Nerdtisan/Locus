@@ -1162,6 +1162,19 @@ impl FileIo {
                                     }
                                 }));
                     });
+                    // A note, not a finding: colours the file won't have (#889).
+                    ui.scope(|ui| {
+                        let keep: Option<std::collections::BTreeSet<_>> = (panel.format == "png"
+                            && self.png_selection)
+                            .then(|| canvas.selected().into_iter().collect());
+                        for note in lost_fill_notes(&panel.format, &shown.model, keep.as_ref()) {
+                            ui.add(
+                                egui::Label::new(note)
+                                    .wrap()
+                                    .sense(egui::Sense::focusable_noninteractive()),
+                            );
+                        }
+                    });
                     let errors = shown.report.counts().errors
                         + shown.extra.iter().filter(|f| f.error).count();
                     ui.scope(|ui| {
@@ -1633,6 +1646,36 @@ fn prepare_as(
 ) -> Prepared {
     let mode = shown::gradients_for(format, gradients);
     locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// One line for each layer whose coloured areas the file won't have (#889).
+fn lost_fill_notes(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+) -> Vec<String> {
+    // DXF and HPGL hold lines only, so Draw wouldn't keep a colour there.
+    if !matches!(format, "svg" | "pdf" | "png") {
+        return Vec::new();
+    }
+    model
+        .lost_fills(keep)
+        .into_iter()
+        .filter_map(|(id, n)| {
+            let l = model.layers.iter().find(|l| l.id == id)?;
+            let (areas, their) = if n == 1 {
+                ("coloured area", "its colour")
+            } else {
+                ("coloured areas", "their colours")
+            };
+            Some(format!(
+                "Note: {n} {areas} on {} won't have {their} in the file, because the layer is \
+                 {}. To export a colour, change the layer to Draw.",
+                l.name,
+                l.operation.kind().name()
+            ))
+        })
+        .collect()
 }
 
 /// "Gradients as" in the export dialog (#649): true when the choice changed.
@@ -2580,6 +2623,85 @@ mod tests {
         }
         assert_eq!(PREPARED.get() - before, 1);
         made!();
+    }
+
+    /// #889: the Export window says how many coloured areas, on which
+    /// layer, a file won't have; its labels can be reached and read.
+    #[test]
+    fn the_export_window_notes_colours_the_file_will_not_have() {
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{LayerProps, OperationKind};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = AppState::untitled();
+        let layer = Document::default_layer();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(10.0, 10.0),
+            },
+        });
+        let center = canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        });
+        let regions = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+        let name = canvas.document().layer(layer).unwrap().name.clone();
+        let props = LayerProps {
+            operation: Some(OperationKind::Cut.default_operation()),
+            ..Default::default()
+        };
+        canvas.apply_reporting(&Command::SetLayerProps { id: layer, props });
+        let expected = format!(
+            "Note: 1 coloured area on {name} won't have its colour in the file, because the \
+             layer is Cut. To export a colour, change the layer to Draw."
+        );
+        let model = locus_export::collect(canvas.document());
+        for format in ["svg", "pdf", "png"] {
+            assert_eq!(
+                lost_fill_notes(format, &model, None),
+                vec![expected.clone()]
+            );
+        }
+        for format in ["dxf", "hpgl"] {
+            assert!(lost_fill_notes(format, &model, None).is_empty());
+        }
+        let settings = Settings::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.open_export(&canvas, &settings);
+        let mut w = Preview {
+            ctx,
+            files,
+            canvas,
+            settings,
+            nodes: Vec::new(),
+        };
+        w.settle();
+        w.settle();
+        assert!(
+            w.nodes.iter().any(|(_, n)| {
+                n.value() == Some(expected.as_str()) || n.label() == Some(expected.as_str())
+            }),
+            "the note is read out"
+        );
     }
 
     /// #837: the bed preview's paths are kept with the prepared model, and
