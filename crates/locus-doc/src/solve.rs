@@ -283,8 +283,8 @@ impl Sketcher {
         Ok(out)
     }
 
-    /// `cmd` with each region fill in it given to the whole of a shape that
-    /// crosses a joined shape ([`crate::holes::whole_shapes`], #870).
+    /// `cmd` with each region fill in it given to the whole of the piece
+    /// ([`crate::pieces`], #870).
     fn fill_whole_shapes<'a>(&self, cmd: &'a Command) -> Cow<'a, Command> {
         let doc = self.editor.document();
         if !fills_regions(cmd) || doc.booleans().values().all(|b| b.result.is_none()) {
@@ -994,13 +994,33 @@ fn fills_regions(cmd: &Command) -> bool {
     }
 }
 
+/// `keys`, each face of a piece that isn't a joined shape's body given as
+/// the faces that keep the piece's colour.
+fn whole_pieces(
+    doc: &crate::Document,
+    regions: &[locus_region::Region],
+    keys: &[locus_region::RegionKey],
+) -> Vec<locus_region::RegionKey> {
+    let pieces = crate::boolean::replaced(doc, regions).pieces;
+    let mut out = Vec::new();
+    for k in keys {
+        match pieces.of(k).filter(|p| !p.body && !p.marked.is_empty()) {
+            Some(p) => out.extend(p.marked.iter().cloned()),
+            None => out.push(k.clone()),
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|k| seen.insert(k.clone()));
+    out
+}
+
 fn widened(doc: &crate::Document, regions: &[locus_region::Region], cmd: &Command) -> Command {
     match cmd {
         Command::SetRegionFill {
             regions: keys,
             fill,
         } => Command::SetRegionFill {
-            regions: crate::holes::whole_shapes(doc, regions, keys),
+            regions: whole_pieces(doc, regions, keys),
             fill: fill.clone(),
         },
         Command::Compound { label, commands } => Command::Compound {

@@ -813,7 +813,8 @@ impl AppState {
         // picking sources for a boolean.
         let picking = self.selection.regions.combine.is_some();
         let replaced = &self.doc.scene.replaced;
-        self.regions()
+        let face = self
+            .regions()
             .iter()
             .filter(|r| r.contains(w))
             .min_by(|a, b| {
@@ -824,7 +825,41 @@ impl AppState {
                     .then(off(a).cmp(&off(b)))
                     .then(a.area().abs().total_cmp(&b.area().abs()))
             })
-            .map(|r| r.key.clone())
+            .map(|r| r.key.clone())?;
+        // Picking a boolean's sources takes the face itself.
+        Some(if picking { face } else { self.piece_key(&face) })
+    }
+
+    /// The piece `k` is a face of, where lines a joined shape hides part
+    /// faces (#870); not the joined shape's own body.
+    fn piece(&self, k: &RegionKey) -> Option<&locus_doc::pieces::Piece> {
+        let pieces = &self.doc.scene.replaced.pieces;
+        pieces.of(k).filter(|p| !p.body && !p.marked.is_empty())
+    }
+
+    /// The one key a piece goes by, so a click anywhere on it is the same
+    /// click.
+    pub(crate) fn piece_key(&self, k: &RegionKey) -> RegionKey {
+        self.piece(k)
+            .map_or_else(|| k.clone(), |p| p.marked[0].clone())
+    }
+
+    /// The outline of the whole of what `k` names: its piece, else itself.
+    pub(crate) fn piece_loops(&self, k: &RegionKey) -> Vec<Loop> {
+        match self.piece(k) {
+            Some(p) if p.faces.len() > 1 => {
+                let faces = Area {
+                    loops: p
+                        .faces
+                        .iter()
+                        .filter_map(|f| self.region(f))
+                        .flat_map(region_loops)
+                        .collect(),
+                };
+                locus_region::boolean(&faces, &Area::default(), BoolOp::Union).loops
+            }
+            _ => self.region(k).map(region_loops).unwrap_or_default(),
+        }
     }
 
     /// A region's fill as resolved for the canvas, Inspector and export
@@ -1064,7 +1099,17 @@ impl AppState {
     /// applies straight away; a lone one waits for more, as subtract and
     /// intersect wait for tools.
     pub(crate) fn start_combine(&mut self, op: BoolOp) {
-        let from = self.selection.regions.selected.clone();
+        // All of each selected piece's faces, so a shape is taken whole.
+        let from: BTreeSet<RegionKey> = self
+            .selection
+            .regions
+            .selected
+            .iter()
+            .flat_map(|k| match self.piece(k) {
+                Some(p) => p.faces.clone(),
+                None => vec![k.clone()],
+            })
+            .collect();
         if from.is_empty() {
             self.doc.notice = Some("Select one or more regions first".to_owned());
             return;
@@ -1749,14 +1794,21 @@ impl AppState {
             let mut loops: Vec<&Loop> = Vec::new();
             for k in &self.selection.regions.selected {
                 let Some(r) = self.region(k) else { continue };
+                let piece = self.piece(k).filter(|p| p.faces.len() > 1);
                 if self.fill_shown(k) {
                     let s = Stroke::new(3.0, t.selected);
-                    outline(painter, view, rect, &region_loops(r), s);
+                    outline(painter, view, rect, &self.piece_loops(k), s);
                 } else if let Some(mesh) = &mut mesh {
-                    loops.clear();
-                    loops.push(&r.outer);
-                    loops.extend(r.holes.iter());
-                    fill_into(mesh, view, rect, &loops, &mut scratch, &|_| shaded, false);
+                    let faces: Vec<&Region> = match piece {
+                        Some(p) => p.faces.iter().filter_map(|f| self.region(f)).collect(),
+                        None => vec![r],
+                    };
+                    for r in faces {
+                        loops.clear();
+                        loops.push(&r.outer);
+                        loops.extend(r.holes.iter());
+                        fill_into(mesh, view, rect, &loops, &mut scratch, &|_| shaded, false);
+                    }
                 }
             }
             let shade = match (kept, mesh) {
@@ -1779,8 +1831,16 @@ impl AppState {
             && !(self.selection.regions.selected.contains(k) && self.fill_shown(k))
         {
             // All a click would take (#706).
-            for k in &self.combine_pick(k) {
-                shade(k, with_alpha(t.hover, 50));
+            if self.selection.regions.combine.is_none() && self.piece(k).is_some() {
+                // A piece is outlined, filled or not: it may show the joined
+                // shape's colour and still be coloured on its own (#870).
+                let loops = self.piece_loops(k);
+                fill(painter, view, rect, &loops, with_alpha(t.hover, 50));
+                outline(painter, view, rect, &loops, Stroke::new(2.0, t.hover));
+            } else {
+                for k in &self.combine_pick(k) {
+                    shade(k, with_alpha(t.hover, 50));
+                }
             }
         }
     }
@@ -2092,7 +2152,10 @@ impl AppState {
                 .regions
                 .selected
                 .iter()
-                .filter_map(|k| self.region(k))
+                .flat_map(|k| match self.piece(k) {
+                    Some(p) => p.faces.iter().filter_map(|f| self.region(f)).collect(),
+                    None => self.region(k).into_iter().collect::<Vec<_>>(),
+                })
                 .map(Region::area)
                 .sum();
             *self.selection.regions.area.borrow_mut() = Some((sig, a));

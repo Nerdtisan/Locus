@@ -1332,7 +1332,7 @@ impl AppState {
                 on.is_some_and(|l| !doc.layer(l).is_some_and(|l| l.locked))
                     && (!layer || on == Some(active))
             })
-            .map(|r| r.key.clone())
+            .map(|r| self.piece_key(&r.key))
             .collect();
         let n = picked.len();
         self.selection.items.clear();

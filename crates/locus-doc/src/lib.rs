@@ -40,6 +40,7 @@ pub mod params;
 mod path_pattern;
 pub mod path_text;
 pub mod pattern;
+pub mod pieces;
 pub mod recipe;
 pub mod reference;
 pub mod region_fill;

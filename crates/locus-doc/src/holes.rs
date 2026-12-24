@@ -9,14 +9,14 @@
 //! own lines. [`crate::boolean::BooleanResult::fill_over`] only widens what is
 //! painted, engraved and knocks out to cover it ([`covering`]), so no line
 //! depends on that box. Either way its own fill shows. An unpicked shape that **crosses** the base is covered
-//! inside it, unless it has a fill of its own, which then shows all over it.
+//! inside it. Colours belong to pieces ([`crate::pieces`]).
 
 use crate::boolean::{Boolean, result_of};
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::follow::Source;
 use crate::ids::{BooleanId, EntityId, LayerId};
-use crate::region_fill::{RegionFill, interior_point};
+use crate::region_fill::interior_point;
 use crate::regions::region_curves_of;
 use crate::shapes::{Outline, outlines};
 use locus_geom::{Aabb, Vec2};
@@ -641,19 +641,9 @@ pub fn covering(doc: &Document, regions: &[Region]) -> BTreeMap<usize, Area> {
 /// What the unpicked shapes mean for the areas of `regions`.
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
-    /// Faces that stay their own although they lie among a boolean's sources.
-    pub(crate) faces: BTreeSet<RegionKey>,
-    /// Faces that show the fill their shape has outside the result.
-    pub(crate) fills: BTreeMap<RegionKey, RegionFill>,
     /// Every face of a hole, and that boolean: the lines around it are cut
     /// as though it were one of the sources.
     pub(crate) holes: BTreeMap<RegionKey, u64>,
-    /// Every face of each shape that crosses a result, inside and out: they
-    /// take one fill.
-    pub(crate) crossing: Vec<BTreeSet<RegionKey>>,
-    /// The faces of each hole that lines cross: hidden ones split it, and it
-    /// is still one shape to fill.
-    pub(crate) split: Vec<BTreeSet<RegionKey>>,
     /// The unpicked shapes a result holds or crosses.
     pub(crate) met: Vec<Across>,
 }
@@ -711,13 +701,9 @@ impl Across {
     }
 }
 
-/// Which faces show themselves over the booleans' results. `fill_of` is the
-/// fill stored for a face.
-pub(crate) fn shown(
-    doc: &Document,
-    regions: &[Region],
-    fill_of: impl Fn(usize) -> Option<RegionFill>,
-) -> Shown {
+/// The holes and crossing shapes of the booleans' results, and the faces of
+/// the holes.
+pub(crate) fn shown(doc: &Document, regions: &[Region]) -> Shown {
     let mut out = Shown::default();
     if doc.booleans().values().all(|b| b.result.is_none()) {
         return out;
@@ -800,103 +786,12 @@ pub(crate) fn shown(
                 .collect();
             if s.hole {
                 out.met[first + n].drawn = true;
-                if own.len() > 1 {
-                    // Less the faces of shapes drawn inside it, which are
-                    // theirs.
-                    let size = s.area.area();
-                    let nested: Vec<&Unpicked> = m
-                        .shapes
-                        .iter()
-                        .filter(|o| {
-                            bbox(&o.area).zip(around).is_some_and(|(b, a)| holds(a, b))
-                                && o.area.area() < size
-                                && lies(&o.area, &s.area) == Lies::Within
-                        })
-                        .collect();
-                    let mine: Vec<usize> = own
-                        .iter()
-                        .filter(|(_, p)| !nested.iter().any(|w| inside(&w.area, *p)))
-                        .map(|(i, _)| *i)
-                        .collect();
-                    // A piece a drag left without the fill takes it from
-                    // the others.
-                    let fill = mine
-                        .iter()
-                        .find_map(|&i| fill_of(i).filter(|f| f.painted().is_some()));
-                    if let Some(fill) = fill {
-                        for &i in &mine {
-                            if !doc.region_fills.contains_key(&regions[i].key) {
-                                out.fills.insert(regions[i].key.clone(), fill.clone());
-                            }
-                        }
-                    }
-                    out.split
-                        .push(mine.iter().map(|&i| regions[i].key.clone()).collect());
-                }
                 for (i, _) in own {
-                    let key = regions[i].key.clone();
-                    out.holes.insert(key.clone(), id.get());
-                    out.faces.insert(key);
-                }
-                continue;
-            }
-            out.crossing
-                .push(own.iter().map(|(i, _)| regions[*i].key.clone()).collect());
-            // Crossing: a fill of its own is one that was set on it, read
-            // outside the result. Without one set, what its pieces outside
-            // inherit is a fill the join hid, which mustn't surface inside.
-            let set = doc.region_fills.iter().any(|(k, f)| {
-                f.painted().is_some() && k.bounds.iter().any(|b| s.curves.contains(b))
-            });
-            if !set {
-                continue;
-            }
-            let Some(fill) = own
-                .iter()
-                .filter(|(_, p)| !inside(&m.base, *p))
-                .find_map(|(i, _)| fill_of(*i).filter(|f| f.painted().is_some()))
-            else {
-                continue;
-            };
-            for (i, p) in own {
-                if inside(&m.base, p) {
-                    out.faces.insert(regions[i].key.clone());
-                    // A fill set on the face itself stays.
-                    if !doc.region_fills.contains_key(&regions[i].key) {
-                        out.fills.insert(regions[i].key.clone(), fill.clone());
-                    }
+                    out.holes.insert(regions[i].key.clone(), id.get());
                 }
             }
         }
     }
-    out
-}
-
-/// `keys`, with the other faces of any shape across a joined shape, or hole in
-/// one, that one of them is a face of: its fill is the whole shape's (#870),
-/// whichever piece was clicked. A face two such shapes share stays itself.
-pub(crate) fn whole_shapes(
-    doc: &Document,
-    regions: &[Region],
-    keys: &[RegionKey],
-) -> Vec<RegionKey> {
-    let fills = crate::region_fill::resolve_stored(doc, regions);
-    let shown = shown(doc, regions, |i| fills.get(i).cloned().flatten());
-    let shapes: Vec<BTreeSet<RegionKey>> = shown.crossing.into_iter().chain(shown.split).collect();
-    let mut out = keys.to_vec();
-    for k in keys {
-        let mut of = shapes.iter().filter(|faces| faces.contains(k));
-        if let (Some(faces), None) = (of.next(), of.next()) {
-            out.extend(
-                faces
-                    .iter()
-                    .filter(|f| shapes.iter().filter(|s| s.contains(*f)).count() == 1)
-                    .cloned(),
-            );
-        }
-    }
-    let mut seen = BTreeSet::new();
-    out.retain(|k| seen.insert(k.clone()));
     out
 }
 

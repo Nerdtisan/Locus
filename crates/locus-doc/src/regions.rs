@@ -382,12 +382,18 @@ pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
         .enumerate()
         .map(|(i, l)| (l, i))
         .collect();
-    let shown = if doc.booleans().values().any(|b| b.result.is_some()) {
-        let fills = crate::region_fill::resolve_stored(doc, regions);
-        crate::holes::shown(doc, regions, |i| fills.get(i).cloned().flatten()).faces
-    } else {
-        Default::default()
-    };
+    let shown: std::collections::BTreeSet<locus_region::RegionKey> =
+        if doc.booleans().values().any(|b| b.result.is_some()) {
+            crate::boolean::replaced(doc, regions)
+                .pieces
+                .list
+                .into_iter()
+                .filter(|p| !p.body)
+                .flat_map(|p| p.faces)
+                .collect()
+        } else {
+            Default::default()
+        };
     let mut order: Vec<usize> = (0..regions.len()).collect();
     order.sort_by_key(|i| {
         let r = &regions[*i];

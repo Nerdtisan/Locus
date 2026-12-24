@@ -469,9 +469,8 @@ pub struct Replaced {
     pub projected: usize,
     /// The unpicked shapes a result holds or crosses (#870).
     pub met: Vec<crate::holes::Across>,
-    /// Faces under a result that a click still takes: those of a shape across
-    /// it that has no fill yet, so it can be given one from either side.
-    pub pickable: BTreeSet<RegionKey>,
+    /// What visible lines close off where lines are hidden (#870).
+    pub pieces: crate::pieces::Pieces,
     /// Where each result's drawn shapes turn, by x: found once, as a traced
     /// drawing has thousands and every loop of a result asks.
     corners: std::sync::OnceLock<BTreeMap<BooleanId, Vec<Vec2>>>,
@@ -552,7 +551,7 @@ impl Replaced {
     /// Whether a click passes over region `key` to the result on it.
     #[must_use]
     pub fn hides(&self, key: &RegionKey) -> bool {
-        self.regions.contains(key) && !self.pickable.contains(key)
+        self.regions.contains(key)
     }
 
     #[must_use]
@@ -596,10 +595,7 @@ fn replaced_where(
         }
     }
     // Shapes that weren't picked stay themselves (#870).
-    let shown = crate::holes::shown(doc, regions, {
-        let fills = crate::region_fill::resolve_stored(doc, regions);
-        move |i| fills.get(i).cloned().flatten()
-    });
+    let shown = crate::holes::shown(doc, regions);
     let replaces = |id: &u64| {
         let id = BooleanId::new(*id);
         let result = doc.boolean(id).and_then(|b| b.result.as_ref());
@@ -609,12 +605,12 @@ fn replaced_where(
     // fill changes what is cut; a hole that stays itself then keeps all of
     // its own.
     let mut cutting = sources.clone();
-    sources.retain(|k, _| !shown.faces.contains(k));
     for (k, id) in &shown.holes {
         if replaces(id) {
             cutting.entry(k.clone()).or_insert(*id);
         }
     }
+    sources.retain(|k, _| !shown.holes.contains_key(k));
     if cutting.is_empty() {
         return Replaced {
             met: shown.met,
@@ -631,7 +627,7 @@ fn replaced_where(
         sources: cut.sources,
         projected: cut.projected,
         met: shown.met,
-        pickable: shown.crossing.into_iter().flatten().collect(),
+        pieces: Default::default(),
     };
     for e in replaced
         .met
@@ -643,6 +639,19 @@ fn replaced_where(
         replaced.kept.remove(e);
         replaced.sources.remove(e);
     }
+    // A click and a colour go by piece: the body's faces give way to the
+    // result, and every other piece's stay their own.
+    let pieces = crate::pieces::of(doc, regions, &replaced);
+    for p in &pieces.list {
+        for k in &p.faces {
+            if p.body {
+                replaced.regions.insert(k.clone());
+            } else if !p.marked.is_empty() {
+                replaced.regions.remove(k);
+            }
+        }
+    }
+    replaced.pieces = pieces;
     replaced
 }
 
