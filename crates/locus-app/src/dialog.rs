@@ -189,6 +189,7 @@ impl<'open> Dialog<'open> {
         let new = opening(ctx, ViewportId(id));
         note_moved(ctx, id, new || self.front);
         let shown = w.show(ctx, |ui| {
+            crate::theme::esc_shuts_popups(ui.ctx());
             let held = ui.memory(|m| m.focused()).is_some();
             let r = add(ui);
             take_keyboard(ui, held);
@@ -249,6 +250,7 @@ impl<'open> Dialog<'open> {
             });
             ui.label(RichText::new(title.as_str()).strong());
             ui.add_space(2.0);
+            crate::theme::esc_shuts_popups(ui.ctx());
             add(ui)
         });
         ctx.data_mut(|d| {
@@ -317,6 +319,7 @@ impl<'open> Dialog<'open> {
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
                 let held = ui.memory(|m| m.focused()).is_some();
+                crate::theme::esc_shuts_popups(ui.ctx());
                 let r = add.take().map(|f| f(ui));
                 take_keyboard(ui, held);
                 (r, ui.min_rect())

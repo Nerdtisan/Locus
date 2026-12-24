@@ -340,9 +340,11 @@ impl AppState {
                         .iter()
                         .find(|(l, _)| Some(*l) == t.source)
                         .map_or("—", |(_, n)| n.as_str());
-                    crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-source"), ui)
-                        .selected_text(name)
-                        .show_ui(ui, |ui| {
+                    crate::theme::pick_one(
+crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-source"), ui)
+                        .selected_text(name),
+ui,
+|ui| {
                             for (l, n) in &images {
                                 ui.selectable_value(&mut t.source, Some(*l), n);
                             }
@@ -436,9 +438,11 @@ impl AppState {
                                 )
                             }
                         };
-                        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-output"), ui)
-                            .selected_text(name)
-                            .show_ui(ui, |ui| {
+                        crate::theme::pick_one(
+crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-output"), ui)
+                            .selected_text(name),
+ui,
+|ui| {
                                 ui.selectable_value(
                                     &mut t.output,
                                     Some(Output::NewLayer),

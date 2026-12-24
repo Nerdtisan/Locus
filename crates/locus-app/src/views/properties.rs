@@ -303,16 +303,19 @@ impl AppState {
         }
         let mut blend = l.blend;
         row(ui, "Blending", |ui| {
-            let combo = crate::theme::FitsWindow::fits(
-                egui::ComboBox::from_id_salt(("layer-blend", id)),
+            let combo = crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(
+                    egui::ComboBox::from_id_salt(("layer-blend", id)),
+                    ui,
+                )
+                .selected_text(blend.name()),
                 ui,
+                |ui| {
+                    for m in locus_doc::BlendMode::ALL {
+                        ui.selectable_value(&mut blend, m, m.name());
+                    }
+                },
             )
-            .selected_text(blend.name())
-            .show_ui(ui, |ui| {
-                for m in locus_doc::BlendMode::ALL {
-                    ui.selectable_value(&mut blend, m, m.name());
-                }
-            })
             .response
             .on_hover_text(
                 "How the layer combines with those under it. Visual only: machines ignore it",
@@ -1200,6 +1203,8 @@ fn layer_list(
                 0 => "None".to_owned(),
                 n => count(n, "layer", "layers"),
             };
+            // Several picks: it stays open.
+            #[allow(clippy::disallowed_methods)]
             let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(id), ui)
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

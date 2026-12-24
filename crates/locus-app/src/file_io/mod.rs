@@ -964,40 +964,26 @@ impl FileIo {
 
     /// Desktop: the files of a per-layer export, into one folder.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) {
-        let Some(dir) = crate::owner::file_dialog()
-            .set_title("Export each layer to a folder")
-            .pick_folder()
-        else {
-            return;
+    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) -> bool {
+        let Some(dir) = layers_folder() else {
+            return false;
         };
         let existing: Vec<&str> = files
             .iter()
             .filter(|(n, _)| dir.join(n).exists())
             .map(|(n, _)| n.as_str())
             .collect();
-        if !existing.is_empty() {
-            let answer = crate::owner::message_dialog()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Replace existing files?")
-                .set_description(format!(
-                    "{} of these files already exist in that folder and will be replaced:\n{}",
-                    existing.len(),
-                    existing.join("\n")
-                ))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if answer != rfd::MessageDialogResult::Yes {
-                return;
-            }
+        if !existing.is_empty() && !replace_files(&existing) {
+            return false;
         }
         for (name, bytes) in files {
             if let Err(msg) = write_atomic(&dir.join(name), bytes) {
                 self.error = Some(msg);
-                return;
+                return false;
             }
         }
         self.done = Some(format!("Exported {} files", files.len()));
+        true
     }
 
     /// The bytes the window's Export… would write now.
@@ -1060,6 +1046,15 @@ impl FileIo {
         let mut act = None;
         let mut picked_error: Option<String> = None;
         let mut select: Option<Vec<EntityId>> = None;
+        // After a pick here, once any question about the layers is answered,
+        // this window comes back with the keyboard on Machine (#854). A new
+        // format gives it a new title, so it is a new window.
+        let back = panel.to_machine
+            && canvas.view.profile_offer.is_none()
+            && !crate::dialog::modal_open(ctx);
+        if back {
+            self.export_front = true;
+        }
         let available = self.exporters.get(&panel.format).is_some();
         let fixable = shown.as_ref().is_some_and(|s| {
             s.report.issues.iter().any(|i| {
@@ -1094,6 +1089,7 @@ impl FileIo {
                         &self.exporters,
                         &mut picked_error,
                         &mut self.profiles,
+                        back,
                     );
                 }
                 if let Some(shown) = &shown {
@@ -1521,6 +1517,9 @@ struct ExportPanel {
     profile: Option<MachineProfile>,
     /// Show the profile picker (the "For a machine…" entry).
     picker: bool,
+    /// A machine was picked here: the keyboard goes to the Machine box once
+    /// nothing is in the way (#854).
+    to_machine: bool,
     /// Write one file per layer instead of one file (#291).
     per_layer: bool,
     /// The errors the user ticked "Export anyway" for (#809). `None` while
@@ -1730,23 +1729,32 @@ fn profile_picker(
     exporters: &locus_export::Registry,
     error: &mut Option<String>,
     manager: &mut profiles::Manager,
+    back: bool,
 ) {
     let all = profiles::all(settings);
     let mut chosen: Option<String> = None;
+    // The question a pick can ask has been answered (#854).
+    let back = back && std::mem::take(&mut panel.to_machine);
     ui.horizontal(|ui| {
         ui.label("Machine");
         let current = panel.profile.as_ref().map_or("None", |p| p.name.as_str());
-        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
-            .selected_text(current.to_owned())
-            .width(320.0)
-            .show_ui(ui, |ui| {
+        let list = crate::theme::pick_one(
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
+                .selected_text(current.to_owned())
+                .width(320.0),
+            ui,
+            |ui| {
                 for p in &all {
                     let on = panel.profile.as_ref().is_some_and(|q| q.id == p.id);
                     if ui.selectable_label(on, &p.name).clicked() {
                         chosen = Some(p.id.clone());
                     }
                 }
-            });
+            },
+        );
+        if back {
+            list.response.request_focus();
+        }
     });
     if let Some(p) = &panel.profile {
         // Rounded: an inch bed is 304.8 mm, not 304.79999999999995.
@@ -1794,7 +1802,41 @@ fn profile_picker(
         }
         panel.format.clone_from(&p.format);
         panel.profile = Some(p);
+        panel.to_machine = true;
+        ui.ctx().request_repaint();
     }
+}
+
+/// The folder a per-layer export goes into.
+#[cfg(not(target_arch = "wasm32"))]
+fn layers_folder() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = background::FOLDER.with_borrow(|f| f.as_ref().map(|f| f.0.clone())) {
+        return Some(dir);
+    }
+    crate::owner::file_dialog()
+        .set_title("Export each layer to a folder")
+        .pick_folder()
+}
+
+/// Asks before files in that folder are replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_files(existing: &[&str]) -> bool {
+    #[cfg(test)]
+    if let Some((_, answer)) = background::FOLDER.take() {
+        return answer;
+    }
+    let answer = crate::owner::message_dialog()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace existing files?")
+        .set_description(format!(
+            "{} of these files already exist in that folder and will be replaced:\n{}",
+            existing.len(),
+            existing.join("\n")
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3200,6 +3242,8 @@ mod tests {
         blur: bool,
         /// Its clock: what is said waits on it.
         time: f64,
+        /// A list, menu or colour pop-up is open in it.
+        popup: bool,
         /// The web page's copy of it.
         mirror: locus_web_a11y::mirror::Mirror,
         /// Its tree's words, and whose they are.
@@ -3239,6 +3283,7 @@ mod tests {
                         ui.memory_mut(|m| m.surrender_focus(id));
                     }
                     show(ui);
+                    shared.borrow_mut().popup = egui::Popup::is_any_open(ui.ctx());
                 })
                 .cleared();
             let Some(u) = &out.platform_output.accesskit_update else {
@@ -3332,6 +3377,117 @@ mod tests {
         drop(go);
         t.finish();
         t.frames(4);
+    }
+
+    /// The Export window ready, its Machine list open and the keyboard on
+    /// the list's first other row. Returns what the list's button reads.
+    fn machine_list_open() -> (Threaded, Own, String) {
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let current = t.files.export.as_ref().unwrap().profile.as_ref();
+        let current = current.map_or("None", |p| p.name.as_str()).to_owned();
+        tab_to(&mut t, &own, &current);
+        press_in(&mut t, &own, egui::Key::Enter);
+        assert!(own.borrow().popup, "Enter opens the list");
+        press_in(&mut t, &own, egui::Key::Tab);
+        assert_ne!(own.borrow().focus, current, "a row has the keyboard");
+        (t, own, current)
+    }
+
+    /// #854: a row picked with the keyboard shuts the list, as a click does,
+    /// and the keyboard is back on the list's button.
+    #[test]
+    fn a_machine_picked_with_the_keyboard_shuts_the_list() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let (mut t, own, _) = machine_list_open();
+            let picked = own.borrow().focus.clone();
+            press_in(&mut t, &own, key);
+            t.frames(4);
+            assert!(!own.borrow().popup, "{key:?}: the list is shut");
+            assert_eq!(own.borrow().focus, picked, "{key:?}: on the button");
+        }
+    }
+
+    /// #854: one Esc does one thing: the open list first, then the window.
+    #[test]
+    fn esc_shuts_the_machine_list_before_the_window() {
+        let (mut t, own, current) = machine_list_open();
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(!own.borrow().popup, "the list is shut");
+        assert!(t.files.export.is_some(), "the window is still open");
+        assert_eq!(own.borrow().focus, current, "on the list's button");
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(t.files.export.is_none(), "the next Esc closes the window");
+    }
+
+    /// #854: cancelling the save window goes back to Export, its settings
+    /// kept and the keyboard on Export…; saving then closes it.
+    #[test]
+    fn a_cancelled_save_goes_back_to_export() {
+        for per_layer in [false, true] {
+            let (mut t, own, go) = preparing();
+            ready(&mut t, go);
+            t.files.export.as_mut().unwrap().per_layer = per_layer;
+            tab_to(&mut t, &own, "Export…");
+            background::CANCEL.set(true);
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            assert!(!background::CANCEL.get(), "the save window was asked for");
+            assert!(background::SAVED.take().is_empty());
+            let panel = t.files.export.as_ref().expect("still open");
+            assert_eq!(panel.per_layer, per_layer);
+            assert_eq!(own.borrow().focus, "Export…");
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            assert!(!background::SAVED.take().is_empty(), "saved this time");
+            assert!(t.files.export.is_none(), "and closed");
+        }
+    }
+
+    /// #854: No to "Replace existing files?" leaves the files as they are
+    /// and goes back to Export, the keyboard on Export….
+    #[test]
+    fn answering_no_to_replacing_files_goes_back_to_export() {
+        let dir = std::env::temp_dir().join(format!("locus-app-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let entries = std::fs::read_dir(&dir).unwrap();
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect()
+        };
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let export = |t: &mut Threaded, own: &Own, replace: bool| {
+            t.files.export.as_mut().unwrap().per_layer = true;
+            tab_to(t, own, "Export…");
+            background::FOLDER.set(Some((dir.clone(), replace)));
+            press_in(t, own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            background::FOLDER.take();
+        };
+        // Into an empty folder, to have files that are there already.
+        export(&mut t, &own, false);
+        assert!(!files().is_empty(), "written");
+        for (path, _) in files() {
+            std::fs::write(path, b"old").unwrap();
+        }
+        t.open();
+        t.frames(8);
+        t.finish();
+        t.frames(4);
+        export(&mut t, &own, false);
+        assert!(files().iter().all(|(_, b)| b == b"old"), "nothing replaced");
+        assert!(t.files.export.is_some(), "still open");
+        assert_eq!(own.borrow().focus, "Export…");
+        export(&mut t, &own, true);
+        assert!(files().iter().all(|(_, b)| b != b"old"), "replaced on Yes");
+        assert!(t.files.export.is_none(), "and closed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #847: a window closed and opened again is opening again, whether the
@@ -3879,7 +4035,10 @@ mod tests {
                 "Could not prepare the export."
             };
             assert_eq!(t.files.error.as_deref(), Some(said));
-            assert!(t.files.export.is_none(), "not asked again and again");
+            // Not asked again and again: preparing closes the window. A
+            // failed write leaves it, settings and all (#854).
+            assert_eq!(t.files.export.is_some(), writing);
+            assert!(!t.files.busy());
             assert_eq!(saved(), []);
             assert_eq!(t.canvas.document(), &drawing);
         }

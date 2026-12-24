@@ -296,9 +296,11 @@ impl Mcp {
                     .saved
                     .network_bind
                     .map_or_else(|| "choose…".to_owned(), |a| a.to_string());
-                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("mcp-bind"), ui)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
+                crate::theme::pick_one(
+                    crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("mcp-bind"), ui)
+                        .selected_text(shown),
+                    ui,
+                    |ui| {
                         for a in &addrs {
                             ui.selectable_value(
                                 &mut self.saved.network_bind,
@@ -306,7 +308,8 @@ impl Mcp {
                                 a.to_string(),
                             );
                         }
-                    });
+                    },
+                );
             });
             if addrs.is_empty() {
                 ui.weak("This computer has no private network address.");
