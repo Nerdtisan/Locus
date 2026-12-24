@@ -1543,6 +1543,7 @@ impl eframe::App for App {
         if !self.state.view.shell.is_empty() {
             ctx.request_repaint();
         }
+        crate::theme::note_focus(ui.ctx());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7122,6 +7123,118 @@ mod clicks {
             rig.frame(Vec::new());
         }
         assert_eq!(rig.find(egui::Role::Button, "Mirror 1 settings").len(), 1);
+    }
+
+    /// #854: Esc does the same with the pointer off the drawing as over
+    /// it, whatever the tool.
+    #[test]
+    fn esc_does_the_same_with_the_pointer_off_the_drawing() {
+        use crate::modify_tool::Modify;
+        #[derive(Clone, Copy, Debug)]
+        enum Armed {
+            Draw(Tool),
+            Change(Modify),
+            Pan,
+        }
+        let all = Tool::DRAWING
+            .into_iter()
+            .chain([Tool::Select, Tool::Measure, Tool::Paint])
+            .map(Armed::Draw)
+            .chain(Modify::ALL.into_iter().map(Armed::Change))
+            .chain([Armed::Pan]);
+        // After Esc: the tool, whether it pans, and what stays selected.
+        let run = |armed: Armed, clicked: bool, away: Option<Event>| {
+            let mut rig = Rig::with_a_selected_line();
+            let over = rig.app.state.view.rect.center() + egui::vec2(60.0, 80.0);
+            if clicked {
+                rig.click(over);
+                rig.app.state.select_all();
+            }
+            match armed {
+                Armed::Draw(tool) => rig.app.state.set_tool(tool),
+                Armed::Change(m) => rig.app.state.set_modify(m),
+                Armed::Pan => rig.app.state.view.pan_mode = true,
+            }
+            rig.frame(vec![Event::PointerMoved(over)]);
+            rig.frame(Vec::new());
+            rig.frame(vec![away.unwrap_or(Event::PointerMoved(over))]);
+            rig.frame(Vec::new());
+            rig.key(egui::Key::Escape, Modifiers::NONE);
+            rig.frame(Vec::new());
+            let s = &rig.app.state;
+            (
+                s.tool(),
+                s.modify(),
+                s.view.pan_mode,
+                s.selection.items.iter().count(),
+            )
+        };
+        let mut wrong = Vec::new();
+        for armed in all {
+            for clicked in [true, false] {
+                let want = run(armed, clicked, None);
+                // Over the drawing Esc leaves the tool.
+                assert_eq!(
+                    (want.0, want.1, want.2),
+                    (Tool::Select, None, false),
+                    "{armed:?}"
+                );
+                for away in [
+                    Event::PointerMoved(egui::pos2(60.0, 400.0)),
+                    Event::PointerGone,
+                ] {
+                    let got = run(armed, clicked, Some(away.clone()));
+                    if got != want {
+                        wrong.push(format!(
+                            "{armed:?} clicked={clicked} {away:?}: {got:?}, over the drawing {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #854: Esc in a field is the field's, not the tool's.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn esc_in_a_field_leaves_the_tool_alone() {
+        let mut rig = Rig::with_a_selected_line();
+        let drawing = rig.app.state.view.rect;
+        rig.app
+            .state
+            .set_modify(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move,
+            ));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let field = rig
+            .ctx
+            .viewport(|v| {
+                let widgets = &v.prev_pass.widgets;
+                widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .find(|w| {
+                        !drawing.contains(w.interact_rect.center())
+                            && widgets.info(w.id).is_some_and(|i| {
+                                matches!(i.role, egui::Role::TextInput | egui::Role::SpinButton)
+                            })
+                    })
+                    .map(|w| w.interact_rect.center())
+            })
+            .expect("a field outside the drawing");
+        rig.click(field);
+        assert_ne!(rig.focused(), "Drawing");
+        rig.frame(vec![Event::PointerGone]);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.modify(),
+            Some(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move
+            ))
+        );
     }
 
     /// Draws one window's frame as eframe's renderer does: take the new

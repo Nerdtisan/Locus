@@ -152,22 +152,14 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        use egui::{Key, Modifiers};
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                self.set_tool(crate::tools::Tool::Select);
-                return;
-            }
-            if enter {
-                self.path_pattern_ok(units);
-                return;
-            }
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            self.set_tool(crate::tools::Tool::Select);
+            return;
+        }
+        if enter {
+            self.path_pattern_ok(units);
+            return;
         }
         if self.tools.path_pattern.objects {
             self.tools.path_pattern.hover.clear();

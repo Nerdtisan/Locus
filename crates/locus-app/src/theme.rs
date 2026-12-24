@@ -1291,6 +1291,25 @@ pub fn esc_shuts_popups(ctx: &egui::Context) {
     }
 }
 
+fn last_focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("locus.focus.last", ctx.viewport_id()))
+}
+
+/// Called at the end of a frame: who has the keyboard, for the next one's
+/// [`last_focus`]. egui takes the focus on Esc before anything runs, so
+/// the frame that reads the key can't ask.
+pub fn note_focus(ctx: &egui::Context) {
+    let key = last_focus_id(ctx);
+    let focused = ctx.memory(|m| m.focused());
+    ctx.data_mut(|d| d.insert_temp(key, focused));
+}
+
+/// Who had the keyboard when the last frame ended.
+pub fn last_focus(ctx: &egui::Context) -> Option<egui::Id> {
+    let key = last_focus_id(ctx);
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten()
+}
+
 /// The modifier keys held when the pointer was released this frame, else
 /// the ones held now. `i.modifiers` is the state at the END of the frame, so
 /// a quick click (key down, press, release and key up in one frame) reads as
