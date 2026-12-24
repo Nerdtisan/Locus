@@ -1856,8 +1856,8 @@ impl Registry {
         // For the letters only; Delete still wants the drawing (#842). The
         // Browser takes no letters either, so from there they pass (#854).
         let pass = crate::dialog::pass_nr(ctx);
-        let browser = cx.state.view.browser_focus.is_some_and(|p| p + 1 >= pass)
-            && !ctx.text_edit_focused();
+        let browser =
+            cx.state.view.browser_focus.is_some_and(|p| p + 1 >= pass) && !ctx.text_edit_focused();
         let nowhere = (ctx.memory(|m| m.focused()).is_none() || browser)
             && !egui::Popup::is_any_open(ctx)
             && !crate::dialog::modal_open(ctx)

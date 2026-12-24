@@ -6317,7 +6317,11 @@ mod clicks {
                             .is_some_and(|pane| pane.contains(r.rect.center()))
                     });
                 // The dock's own tab and close buttons sit above the pane.
-                if !in_browser || rig.ctx.text_edit_focused() || rig.focused().contains("tab") || rig.focused() == "BROWSER" {
+                if !in_browser
+                    || rig.ctx.text_edit_focused()
+                    || rig.focused().contains("tab")
+                    || rig.focused() == "BROWSER"
+                {
                     continue;
                 }
                 rig.app.state.set_tool(Tool::Select);
