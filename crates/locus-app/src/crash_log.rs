@@ -159,6 +159,15 @@ pub fn build() -> String {
     )
 }
 
+/// Note a failure that isn't a panic, such as a window that couldn't be
+/// made. The message is static, so it holds nothing of the user's.
+#[cfg(windows)]
+pub fn note(dir: Option<PathBuf>, message: &'static str) {
+    if let Some(d) = dir {
+        write_entry(&d, &entry(&build(), None, Some(message), &[]));
+    }
+}
+
 /// Write what a panic gives to the log in `dir`.
 fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
