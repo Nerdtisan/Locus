@@ -660,6 +660,11 @@ pub struct Across {
     pub base: Area,
     /// A hole: it draws its own lines, so nothing else draws along them.
     pub drawn: bool,
+    /// The edges of [`Self::area`] by left side, and the widest of them:
+    /// every edge of a result asks which run past it, and a traced shape has
+    /// thousands.
+    by_left: Vec<(Aabb, locus_region::Edge)>,
+    widest: f64,
 }
 
 impl Across {
@@ -671,9 +676,18 @@ impl Across {
         replaced: &crate::boolean::Replaced,
         p: Vec2,
     ) -> bool {
-        self.drawn
-            && !apart(self.bbox, Aabb { min: p, max: p })
-            && self.area.edges().any(|edge| {
+        let at = Aabb { min: p, max: p };
+        if !self.drawn || apart(self.bbox, at) {
+            return false;
+        }
+        let from = self
+            .by_left
+            .partition_point(|(x, _)| x.min.x < p.x - self.widest - SNAP);
+        self.by_left[from..]
+            .iter()
+            .take_while(|(x, _)| x.min.x <= p.x + SNAP)
+            .filter(|(x, _)| !apart(*x, at))
+            .any(|(_, edge)| {
                 let e = EntityId::new(edge.source);
                 edge.seg.distance(p) <= SNAP
                     && !replaced.curves.contains(&e)
@@ -726,17 +740,28 @@ pub(crate) fn shown(
         .collect();
     for (id, m) in all.iter().filter(|(id, _)| live.contains(id)) {
         let first = out.met.len();
-        out.met.extend(m.shapes.iter().map(|s| Across {
-            boolean: *id,
-            layer: m.layer,
-            entities: s.curves.iter().map(|&c| EntityId::new(c)).collect(),
-            area: s.area.clone(),
-            bbox: bbox(&s.area).unwrap_or(Aabb {
-                min: Vec2::ZERO,
-                max: Vec2::ZERO,
-            }),
-            drawn: false,
-            base: m.base.clone(),
+        out.met.extend(m.shapes.iter().map(|s| {
+            let mut by_left: Vec<(Aabb, locus_region::Edge)> =
+                s.area.edges().map(|e| (e.seg.bbox(), *e)).collect();
+            by_left.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+            let widest = by_left
+                .iter()
+                .map(|(x, _)| x.max.x - x.min.x)
+                .fold(0.0, f64::max);
+            Across {
+                by_left,
+                widest,
+                boolean: *id,
+                layer: m.layer,
+                entities: s.curves.iter().map(|&c| EntityId::new(c)).collect(),
+                area: s.area.clone(),
+                bbox: bbox(&s.area).unwrap_or(Aabb {
+                    min: Vec2::ZERO,
+                    max: Vec2::ZERO,
+                }),
+                drawn: false,
+                base: m.base.clone(),
+            }
         }));
         // Faces by where they are, so each shape looks only at its own.
         let mut across: Vec<(usize, LayerId, Vec2)> = faces.clone();

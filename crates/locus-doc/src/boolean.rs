@@ -502,17 +502,22 @@ impl Replaced {
     /// is that shape's to draw ([`Self::along_unpicked`]).
     #[must_use]
     pub fn split_at_unpicked(&self, id: BooleanId, l: &locus_region::Loop) -> locus_region::Loop {
-        let corners: Vec<Vec2> = self
+        let mut corners: Vec<Vec2> = self
             .met
             .iter()
             .filter(|m| m.boolean == id && m.drawn)
             .flat_map(|m| &m.area.loops)
             .flat_map(|l| l.edges.iter().map(|e| e.seg.at(0.0)))
             .collect();
+        // By x: a traced drawing has thousands of corners and as many edges.
+        corners.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut edges = Vec::with_capacity(l.edges.len());
         for e in &l.edges {
-            let mut at: Vec<f64> = corners
+            let near = e.seg.bbox();
+            let from = corners.partition_point(|c| c.x < near.min.x - EXPORT_TOL);
+            let mut at: Vec<f64> = corners[from..]
                 .iter()
+                .take_while(|c| c.x <= near.max.x + EXPORT_TOL)
                 .filter(|&&c| {
                     e.seg.distance(c) <= EXPORT_TOL
                         && c.distance(e.seg.at(0.0)) > EXPORT_TOL
