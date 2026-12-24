@@ -1853,15 +1853,18 @@ impl Registry {
             && cx.state.accepts_keys();
         // With the keyboard on nothing and no list or message open, the
         // person is at the drawing too (#847): at the start, or after Esc.
-        // For the letters only; Delete still wants the drawing (#842).
-        let nowhere = ctx.memory(|m| m.focused()).is_none()
+        // For the letters only; Delete still wants the drawing (#842). The
+        // Browser takes no letters either, so from there they pass (#854).
+        let pass = crate::dialog::pass_nr(ctx);
+        let browser = cx.state.view.browser_focus.is_some_and(|p| p + 1 >= pass)
+            && !ctx.text_edit_focused();
+        let nowhere = (ctx.memory(|m| m.focused()).is_none() || browser)
             && !egui::Popup::is_any_open(ctx)
             && !crate::dialog::modal_open(ctx)
             && cx.state.accepts_keys();
         let select_mode = cx.state.tool() == Tool::Select && cx.state.modify().is_none();
         // Delete also belongs to the Objects list while it is the thing in
         // use (#842): it deletes the selection, as on the canvas.
-        let pass = crate::dialog::pass_nr(ctx);
         let from_list =
             cx.state.view.list_delete.is_some_and(|p| p + 1 >= pass) && cx.state.accepts_keys();
         for &(sc, i) in &self.keys {
@@ -1875,6 +1878,7 @@ impl Registry {
                 KeyScope::CanvasSelect => free && select_mode,
             };
             let reaches = !on_a_control
+                || (letter && nowhere && browser)
                 || sc.modifiers.command
                 || sc.modifiers.ctrl
                 || matches!(

@@ -21,6 +21,9 @@ pub struct ViewState {
     /// The last pass in which Delete belonged to the Objects list: it had
     /// the focus, or one of its rows was the last thing clicked (#842).
     pub(crate) list_delete: Option<u64>,
+    /// The pass in which the Browser last held the keyboard. Nothing there
+    /// takes letters, so they go on to the drawing's shortcuts (#854).
+    pub(crate) browser_focus: Option<u64>,
     /// The canvas's spoken summary of the drawing, with the scene stamp and
     /// units it was made for (#642 stage 5): rebuilt only when they change.
     pub(crate) summary: (u64, Option<crate::settings::Units>, String),
@@ -142,6 +145,7 @@ impl Default for ViewState {
             point_walk: Vec::new(),
             canvas_id: None,
             list_delete: None,
+            browser_focus: None,
             summary: (0, None, String::new()),
             focus_canvas: false,
             go_to_objects: false,
