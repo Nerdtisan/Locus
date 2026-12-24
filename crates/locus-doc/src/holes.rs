@@ -21,7 +21,10 @@ use crate::regions::region_curves_of;
 use crate::shapes::{Outline, outlines};
 use locus_geom::{Aabb, Vec2};
 use locus_region::{Area, BoolOp, Curve, Region, RegionKey, SNAP, boolean, detect};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 /// A curve that can bound a region: where it is, roughly, and where it ends.
 struct Entry {
@@ -30,10 +33,17 @@ struct Entry {
     ends: Vec<(i64, i64)>,
 }
 
+/// A layer's curves, and a digest of them: what the shapes on it depend on.
+#[derive(Default)]
+struct Layer {
+    curves: Vec<Entry>,
+    digest: DefaultHasher,
+}
+
 /// Each layer's curves, found without building any of them: fitting every
 /// Bezier of a traced drawing here would take a second (#811).
-fn index(doc: &Document) -> BTreeMap<LayerId, Vec<Entry>> {
-    let mut out: BTreeMap<LayerId, Vec<Entry>> = BTreeMap::new();
+fn index(doc: &Document) -> BTreeMap<LayerId, Layer> {
+    let mut out: BTreeMap<LayerId, Layer> = BTreeMap::new();
     let node = |p: Vec2| {
         let n = |v: f64| (v / (4.0 * SNAP)).round() as i64;
         (n(p.x), n(p.y))
@@ -67,7 +77,18 @@ fn index(doc: &Document) -> BTreeMap<LayerId, Vec<Entry>> {
         else {
             continue;
         };
-        out.entry(e.layer).or_default().push(Entry {
+        let layer = out.entry(e.layer).or_default();
+        let digest = &mut layer.digest;
+        id.get().hash(digest);
+        std::mem::discriminant(&e.geom).hash(digest);
+        if let Geom::Circle { radius, .. } = e.geom {
+            radius.to_bits().hash(digest);
+        }
+        for p in &at {
+            p.x.to_bits().hash(digest);
+            p.y.to_bits().hash(digest);
+        }
+        layer.curves.push(Entry {
             id: id.get(),
             bbox,
             ends: ends.into_iter().map(node).collect(),
@@ -140,6 +161,8 @@ fn outlines_near(
 
 /// One unpicked shape that a boolean's base holds or crosses.
 pub(crate) struct Unpicked {
+    /// For a crossing shape, the others wholly within it, by index.
+    pub(crate) within: Vec<usize>,
     pub(crate) curves: BTreeSet<u64>,
     /// Everything within its outline.
     pub(crate) area: Area,
@@ -151,7 +174,7 @@ pub(crate) struct Unpicked {
 pub(crate) struct Met {
     pub(crate) layer: LayerId,
     pub(crate) base: Area,
-    pub(crate) shapes: Vec<Unpicked>,
+    pub(crate) shapes: Arc<Vec<Unpicked>>,
 }
 
 /// The curves `b` was made from; `None` when the file didn't keep them.
@@ -243,6 +266,215 @@ fn nothing(a: &Area, around: &Area) -> bool {
     a.area() <= SNAP * length
 }
 
+/// Where one area lies against another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lies {
+    /// All inside, touching the outline included.
+    Within,
+    Outside,
+    Across,
+}
+
+/// An edge as straight pieces.
+fn chords(seg: &locus_region::Seg) -> Vec<(Vec2, Vec2)> {
+    let mut at = vec![seg.at(0.0)];
+    seg.flatten_into(SNAP, &mut at);
+    at.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Whether two straight pieces cross clean through one another.
+fn crosses((a, b): (Vec2, Vec2), (c, d): (Vec2, Vec2)) -> bool {
+    let clear = |u: Vec2, v: Vec2, p: Vec2, q: Vec2| {
+        let along = v - u;
+        let side = |x: Vec2| along.cross(x - u) / along.length();
+        let (s, t) = (side(p), side(q));
+        s.abs() > SNAP && t.abs() > SNAP && (s > 0.0) != (t > 0.0)
+    };
+    clear(a, b, c, d) && clear(c, d, a, b)
+}
+
+/// How `a` lies against `b`. No boolean unless their outlines run along one
+/// another throughout: one traced outline can have thousands of edges, and a
+/// boolean with it takes a third of a second.
+fn lies(a: &Area, b: &Area) -> Lies {
+    let Some(around) = bbox(a) else {
+        return Lies::Outside;
+    };
+    let near: Vec<(Aabb, &locus_region::Seg)> = b
+        .edges()
+        .map(|e| (e.seg.bbox(), &e.seg))
+        .filter(|(x, _)| !apart(*x, around))
+        .collect();
+    let (mut inside, mut outside) = (false, false);
+    for e in a.edges() {
+        let x = e.seg.bbox();
+        let close: Vec<&locus_region::Seg> = near
+            .iter()
+            .filter(|(y, _)| !apart(x, *y))
+            .map(|(_, s)| *s)
+            .collect();
+        if !close.is_empty() {
+            let mine = chords(&e.seg);
+            let through = close.iter().any(|s| {
+                chords(s)
+                    .iter()
+                    .any(|&c| mine.iter().any(|&m| crosses(m, c)))
+            });
+            if through {
+                return Lies::Across;
+            }
+        }
+        // An arc can cross at the very points a line is sampled at.
+        let samples = match e.seg {
+            locus_region::Seg::Line { .. } => 2,
+            locus_region::Seg::Arc { .. } => 16,
+        };
+        for k in 0..samples {
+            let p = e.seg.at(f64::from(k) / f64::from(samples));
+            if close.iter().any(|s| s.distance(p) <= SNAP) {
+                continue;
+            }
+            if b.contains(p) {
+                inside = true;
+            } else {
+                outside = true;
+            }
+            if inside && outside {
+                return Lies::Across;
+            }
+        }
+    }
+    // A loop of `b` within `a` leaves `a` only partly in or out of `b`.
+    let held = b
+        .loops
+        .iter()
+        .flat_map(|l| l.edges.first())
+        .map(|e| e.seg.at(0.5))
+        .any(|p| {
+            !apart(around, Aabb { min: p, max: p })
+                && a.contains(p)
+                && !a.edges().any(|e| e.seg.distance(p) <= SNAP)
+        });
+    match (inside, outside) {
+        _ if held => Lies::Across,
+        (true, _) => Lies::Within,
+        (_, true) => Lies::Outside,
+        // All along `b`'s outline.
+        _ if nothing(&boolean(a, b, BoolOp::Subtract), a) => Lies::Within,
+        _ if nothing(&boolean(a, b, BoolOp::Intersect), a) => Lies::Outside,
+        _ => Lies::Across,
+    }
+}
+
+/// What [`unpicked`] depends on.
+fn key(layer: &Layer, picked: &BTreeSet<u64>, base: &Area) -> u64 {
+    let mut h = layer.digest.clone();
+    picked.hash(&mut h);
+    for e in base.edges() {
+        for t in [0.0, 0.5] {
+            let p = e.seg.at(t);
+            p.x.to_bits().hash(&mut h);
+            p.y.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// One edit asks for the same shapes several times over (the areas, the fills
+/// and the lines), and on a traced drawing working them out takes a second:
+/// the last few are kept, by [`key`].
+fn remembered(key: u64, make: impl FnOnce() -> Vec<Unpicked>) -> Arc<Vec<Unpicked>> {
+    thread_local! {
+        static KEPT: RefCell<Vec<(u64, Arc<Vec<Unpicked>>)>> = const { RefCell::new(Vec::new()) };
+    }
+    const MOST: usize = 8;
+    if let Some(found) = KEPT.with_borrow(|k| {
+        k.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| Arc::clone(v))
+    }) {
+        return found;
+    }
+    let made = Arc::new(make());
+    KEPT.with_borrow_mut(|k| {
+        if k.len() >= MOST {
+            k.remove(0);
+        }
+        k.push((key, Arc::clone(&made)));
+    });
+    made
+}
+
+/// The closed shapes of `layer` that weren't picked and that `base` holds or
+/// crosses.
+fn unpicked(
+    doc: &Document,
+    layer: &[Entry],
+    around: Aabb,
+    picked: &BTreeSet<u64>,
+    base: &Area,
+) -> Vec<Unpicked> {
+    let all = outlines_near(doc, layer, around, picked);
+    // A copy lying exactly on a picked shape is that shape drawn twice,
+    // not a shape of its own.
+    let picks: Vec<Area> = all
+        .iter()
+        .filter(|o| o.ids.is_subset(picked))
+        .map(|o| Area {
+            loops: filled_outlines(&o.faces),
+        })
+        .collect();
+    let copy = |area: &Area| {
+        picks.iter().any(|p| {
+            (p.area() - area.area()).abs() <= SNAP * area.area().sqrt()
+                && nothing(&boolean(area, p, BoolOp::Subtract), area)
+        })
+    };
+    let mut shapes: Vec<Unpicked> = all
+        .iter()
+        .filter(|o| o.ids.is_disjoint(picked))
+        .filter_map(|o| {
+            let area = Area {
+                loops: filled_outlines(&o.faces),
+            };
+            if apart(bbox(&area)?, around) || copy(&area) {
+                return None;
+            }
+            let hole = match lies(&area, base) {
+                Lies::Within => true,
+                Lies::Across => false,
+                Lies::Outside => return None,
+            };
+            Some(Unpicked {
+                within: Vec::new(),
+                curves: o.ids.clone(),
+                area,
+                hole,
+            })
+        })
+        .collect();
+    let sized: Vec<(Option<Aabb>, f64)> = shapes
+        .iter()
+        .map(|s| (bbox(&s.area), s.area.area()))
+        .collect();
+    for n in 0..shapes.len() {
+        // A hole's needn't be known: what is within one is a hole too.
+        if shapes[n].hole {
+            continue;
+        }
+        let around = sized[n].0;
+        shapes[n].within = (0..shapes.len())
+            .filter(|&o| {
+                o != n
+                    && sized[o].0.zip(around).is_some_and(|(b, a)| holds(a, b))
+                    && sized[o].1 < sized[n].1
+                    && lies(&shapes[o].area, &shapes[n].area) == Lies::Within
+            })
+            .collect();
+    }
+    shapes
+}
+
 /// For each boolean with a result whose picks are known: its base and the
 /// unpicked shapes on its layer that the base holds or crosses.
 pub(crate) fn met(
@@ -278,43 +510,9 @@ pub(crate) fn met(
         let Some(entries) = entries.get(&layer) else {
             continue;
         };
-        let all = outlines_near(doc, entries, around, &picked);
-        // A copy lying exactly on a picked shape is that shape drawn twice,
-        // not a shape of its own.
-        let picks: Vec<Area> = all
-            .iter()
-            .filter(|o| o.ids.is_subset(&picked))
-            .map(|o| Area {
-                loops: filled_outlines(&o.faces),
-            })
-            .collect();
-        let copy = |area: &Area| {
-            picks.iter().any(|p| {
-                (p.area() - area.area()).abs() <= SNAP * area.area().sqrt()
-                    && nothing(&boolean(area, p, BoolOp::Subtract), area)
-            })
-        };
-        let shapes = all
-            .iter()
-            .filter(|o| o.ids.is_disjoint(&picked))
-            .filter_map(|o| {
-                let area = Area {
-                    loops: filled_outlines(&o.faces),
-                };
-                if apart(bbox(&area)?, around) || copy(&area) {
-                    return None;
-                }
-                let hole = nothing(&boolean(&area, &base, BoolOp::Subtract), &area);
-                if !hole && nothing(&boolean(&area, &base, BoolOp::Intersect), &area) {
-                    return None;
-                }
-                Some(Unpicked {
-                    curves: o.ids.clone(),
-                    area,
-                    hole,
-                })
-            })
-            .collect();
+        let shapes = remembered(key(entries, &picked, &base), || {
+            unpicked(doc, &entries.curves, around, &picked, &base)
+        });
         out.insert(
             *id,
             Met {
@@ -390,7 +588,7 @@ pub fn covering(doc: &Document, regions: &[Region]) -> BTreeMap<usize, Area> {
             s.hole
                 && (alone
                     || around.zip(bbox(&s.area)).is_some_and(|(a, b)| holds(a, b))
-                        && !nothing(&boolean(&s.area, &outer, BoolOp::Intersect), &s.area))
+                        && lies(&s.area, &outer) != Lies::Outside)
         }));
         if !holes.loops.is_empty() {
             let area = regions[i].to_area();
@@ -477,7 +675,7 @@ pub(crate) fn shown(
     }
     let boxes: Vec<Aabb> = all
         .values()
-        .flat_map(|m| &m.shapes)
+        .flat_map(|m| m.shapes.iter())
         .filter_map(|s| bbox(&s.area))
         .collect();
     let faces: Vec<(usize, LayerId, Vec2)> = regions
@@ -509,33 +707,15 @@ pub(crate) fn shown(
             drawn: false,
             base: m.base.clone(),
         }));
-        let sized: Vec<(Option<Aabb>, f64)> = m
-            .shapes
-            .iter()
-            .map(|s| (bbox(&s.area), s.area.area()))
-            .collect();
         // Faces by where they are, so each shape looks only at its own.
         let mut across: Vec<(usize, LayerId, Vec2)> = faces.clone();
         across.sort_by(|a, b| a.2.x.total_cmp(&b.2.x));
         for (n, s) in m.shapes.iter().enumerate() {
             let inside = |a: &Area, p| a.loops.iter().any(|l| l.winding(p) != 0);
             let around = bbox(&s.area);
-            // Its own faces: not those of a shape wholly within it.
-            let within: Vec<&Unpicked> = m
-                .shapes
-                .iter()
-                .enumerate()
-                .filter(|(o, other)| {
-                    *o != n
-                        && sized[*o].0.zip(around).is_some_and(|(b, a)| holds(a, b))
-                        && sized[*o].1 < sized[n].1
-                        && nothing(
-                            &boolean(&other.area, &s.area, BoolOp::Subtract),
-                            &other.area,
-                        )
-                })
-                .map(|(_, other)| other)
-                .collect();
+            // A crossing shape's own faces are not those of a shape wholly
+            // within it.
+            let within: Vec<&Unpicked> = s.within.iter().map(|&o| &m.shapes[o]).collect();
             let from = around.map_or(across.len(), |a| {
                 across.partition_point(|(_, _, p)| p.x < a.min.x - SNAP)
             });
