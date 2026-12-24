@@ -1851,6 +1851,13 @@ impl Registry {
         // the pointer is: a keyboard-only user has no pointer on it.
         let canvas_free = (over_canvas || canvas_focused(ctx, cx.state.view.canvas_id))
             && cx.state.accepts_keys();
+        // With the keyboard on nothing and no list or message open, the
+        // person is at the drawing too (#847): at the start, or after Esc.
+        // For the letters only; Delete still wants the drawing (#842).
+        let nowhere = ctx.memory(|m| m.focused()).is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && !crate::dialog::modal_open(ctx)
+            && cx.state.accepts_keys();
         let select_mode = cx.state.tool() == Tool::Select && cx.state.modify().is_none();
         // Delete also belongs to the Objects list while it is the thing in
         // use (#842): it deletes the selection, as on the canvas.
@@ -1859,10 +1866,13 @@ impl Registry {
             cx.state.view.list_delete.is_some_and(|p| p + 1 >= pass) && cx.state.accepts_keys();
         for &(sc, i) in &self.keys {
             let a = &self.actions[i];
+            let name = sc.logical_key.name();
+            let letter = name.len() == 1 && name.bytes().all(|b| b.is_ascii_alphabetic());
+            let free = canvas_free || (letter && nowhere);
             let live = match a.scope {
                 KeyScope::Global => true,
-                KeyScope::Canvas => canvas_free,
-                KeyScope::CanvasSelect => canvas_free && select_mode,
+                KeyScope::Canvas => free,
+                KeyScope::CanvasSelect => free && select_mode,
             };
             let reaches = !on_a_control
                 || sc.modifiers.command

@@ -1532,7 +1532,17 @@ impl eframe::App for App {
         let focused = crate::dialog::app_focused(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::dialog::return_from_system_dialog(&ctx, crate::owner::opened());
-        crate::dialog::return_focus(&ctx, self.focused);
+        // Closed with the keyboard on nothing: it is the drawing's again,
+        // so its keys work with no click (#854).
+        // A message's own button still has it for this frame, though gone.
+        if crate::dialog::return_focus(&ctx, self.focused)
+            && ctx
+                .memory(|m| m.focused())
+                .is_none_or(|f| !ctx.viewport(|v| v.this_pass.widgets.contains(f)))
+        {
+            self.state.view.focus_canvas = true;
+            ctx.request_repaint();
+        }
         if focused && !self.focused {
             self.recheck = true;
             ctx.request_repaint();
@@ -3047,6 +3057,82 @@ mod clicks {
                     "{label}: {shown:?}"
                 );
             }
+        }
+
+        /// #854: the entry with the ring is never left outside its list,
+        /// however the keyboard got there, in every drop-down.
+        #[test]
+        fn the_ringed_entry_of_a_drop_down_is_in_view() {
+            let keys = [
+                ("Tab", egui::Key::Tab, Modifiers::NONE),
+                ("Shift+Tab", egui::Key::Tab, Modifiers::SHIFT),
+                ("Down", egui::Key::ArrowDown, Modifiers::NONE),
+                ("Up", egui::Key::ArrowUp, Modifiers::NONE),
+            ];
+            let mut faults = Vec::new();
+            let mut walked = 0;
+            for size in [vec2(1456.0, 819.0), vec2(1100.0, 320.0)] {
+                for export in [false, true] {
+                    for nth in 0.. {
+                        let mut rig = sized(size);
+                        if export {
+                            rig.app.state.view.shell.push(crate::app::Shell::Export);
+                            for _ in 0..30 {
+                                rig.frame(Vec::new());
+                            }
+                        }
+                        let combos: Vec<Rect> = rig.ctx.viewport(|v| {
+                            v.prev_pass
+                                .widgets
+                                .layer_ids()
+                                .flat_map(|l| v.prev_pass.widgets.get_layer(l))
+                                .filter(|w| {
+                                    v.prev_pass
+                                        .widgets
+                                        .info(w.id)
+                                        .is_some_and(|i| i.role == egui::Role::ComboBox)
+                                })
+                                .filter(|w| w.interact_rect.height() > 8.0)
+                                .map(|w| w.interact_rect)
+                                .collect()
+                        });
+                        let Some(at) = combos.get(nth) else {
+                            break;
+                        };
+                        rig.click(at.center());
+                        if popups(&rig).is_empty() {
+                            continue;
+                        }
+                        walked += 1;
+                        for (name, key, modifiers) in keys {
+                            for press in 0..24 {
+                                rig.key(key, modifiers);
+                                for _ in 0..30 {
+                                    rig.frame(Vec::new());
+                                }
+                                let r = rig
+                                    .ctx
+                                    .memory(|m| m.focused())
+                                    .and_then(|f| rig.ctx.read_response(f));
+                                if let Some(r) = r
+                                    && r.layer_id.order == egui::Order::Foreground
+                                    && r.interact_rect.height() < r.rect.height() - 0.5
+                                {
+                                    faults.push(format!(
+                                        "{size:?} export {export} list {nth} {name} \
+                                         {press}: {} of {}",
+                                        r.interact_rect.height(),
+                                        r.rect.height()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(walked > 3, "only {walked} lists opened");
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
         }
 
         #[test]
@@ -4574,6 +4660,64 @@ mod clicks {
                 }
             }
             assert!(bad.is_empty(), "{} failed: {:#?}", bad.len(), bad);
+        }
+
+        /// #854: a window closed, however it was closed, leaves the drawing
+        /// with the keyboard: a tool's letter works with no click, and with
+        /// no pointer on the drawing (the window that covered it took it).
+        #[test]
+        fn a_letter_works_as_soon_as_a_window_has_closed() {
+            let mut faults = Vec::new();
+            for case in cases() {
+                let mut ways = vec![By::Esc];
+                if case.cancel.is_some() {
+                    ways.push(By::Cancel);
+                }
+                if matches!(case.kind, Kind::Window(_)) {
+                    ways.push(By::CloseButton);
+                }
+                for by in ways {
+                    let mut desk = Desk::new();
+                    desk.open(&case);
+                    if let Err(e) = desk.close(&case, by) {
+                        faults.push(format!("{} {by:?}: {e}", case.name));
+                        continue;
+                    }
+                    let has = desk.rig.ctx.memory(|m| m.focused());
+                    if has.is_none() || has != desk.rig.app.state.view.canvas_id {
+                        faults.push(format!(
+                            "{} {by:?}: the drawing has not got the keyboard",
+                            case.name
+                        ));
+                    }
+                    desk.key(Key::L, Modifiers::NONE);
+                    if desk.rig.app.state.tool() != crate::tools::Tool::Line {
+                        faults.push(format!("{} {by:?}: L did nothing", case.name));
+                    }
+                }
+            }
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
+        /// #854: the same at the start, with the pointer off the drawing
+        /// (on the title bar, say) and nothing clicked yet. An open menu
+        /// keeps its keys.
+        #[test]
+        fn a_letter_works_with_the_keyboard_on_nothing() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .push(Event::PointerMoved(pos2(700.0, 2.0)));
+            desk.frames(2);
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Line);
+            desk.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
+            let view = desk.rig.find(egui::accesskit::Role::Button, "View");
+            desk.rig.click(view[0].center());
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
         }
 
         #[test]
