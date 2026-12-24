@@ -472,6 +472,9 @@ pub struct Replaced {
     /// Faces under a result that a click still takes: those of a shape across
     /// it that has no fill yet, so it can be given one from either side.
     pub pickable: BTreeSet<RegionKey>,
+    /// Where each result's drawn shapes turn, by x: found once, as a traced
+    /// drawing has thousands and every loop of a result asks.
+    corners: std::sync::OnceLock<BTreeMap<BooleanId, Vec<Vec2>>>,
 }
 
 impl Replaced {
@@ -502,15 +505,22 @@ impl Replaced {
     /// is that shape's to draw ([`Self::along_unpicked`]).
     #[must_use]
     pub fn split_at_unpicked(&self, id: BooleanId, l: &locus_region::Loop) -> locus_region::Loop {
-        let mut corners: Vec<Vec2> = self
-            .met
-            .iter()
-            .filter(|m| m.boolean == id && m.drawn)
-            .flat_map(|m| &m.area.loops)
-            .flat_map(|l| l.edges.iter().map(|e| e.seg.at(0.0)))
-            .collect();
-        // By x: a traced drawing has thousands of corners and as many edges.
-        corners.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let all = self.corners.get_or_init(|| {
+            let mut all: BTreeMap<BooleanId, Vec<Vec2>> = BTreeMap::new();
+            for m in self.met.iter().filter(|m| m.drawn) {
+                all.entry(m.boolean).or_default().extend(
+                    m.area
+                        .loops
+                        .iter()
+                        .flat_map(|l| l.edges.iter().map(|e| e.seg.at(0.0))),
+                );
+            }
+            for corners in all.values_mut() {
+                corners.sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
+            all
+        });
+        let corners = all.get(&id).map_or(&[][..], Vec::as_slice);
         let mut edges = Vec::with_capacity(l.edges.len());
         for e in &l.edges {
             let near = e.seg.bbox();
@@ -612,6 +622,7 @@ fn replaced_where(
     }
     let cut = crate::cut_lines::cut(doc, regions, &cutting);
     let mut replaced = Replaced {
+        corners: Default::default(),
         regions: sources.into_keys().collect(),
         curves: cut.whole,
         kept: cut.kept,
