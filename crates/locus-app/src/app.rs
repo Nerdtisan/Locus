@@ -3537,6 +3537,46 @@ mod clicks {
         }
     }
 
+    /// #874: a command window counts curves as curves, not their end points
+    /// too; points alone are called points.
+    #[test]
+    fn a_command_window_does_not_count_points_as_curves() {
+        use crate::modify_tool::{Modify, TransformMode};
+        let mut rig = Rig::with_a_selected_line();
+        let mut says = |rig: &mut Rig, tool: Modify| {
+            rig.app.state.set_modify(tool);
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..3 {
+                out = rig.frame(Vec::new());
+            }
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .filter(|t| {
+                    let mut words = t.split(' ');
+                    words.next().is_some_and(|n| n.parse::<usize>().is_ok())
+                        && matches!(words.next(), Some("curve" | "curves" | "point" | "points"))
+                })
+                .collect::<Vec<_>>()
+        };
+        for tool in [Modify::Transform(TransformMode::Move), Modify::Mirror] {
+            assert_eq!(says(&mut rig, tool), ["1 curve"], "{tool:?}");
+        }
+        let doc = rig.app.state.document();
+        let points: Vec<_> = doc
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| doc.point_pos(*id).is_some())
+            .collect();
+        rig.app.state.selection.items.set_all(points);
+        let tool = Modify::Transform(TransformMode::Move);
+        assert_eq!(says(&mut rig, tool), ["2 points"]);
+    }
+
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
     /// panes, each named, and round again; plain F6 still fits the view.
     #[test]
