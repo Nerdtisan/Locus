@@ -4571,6 +4571,72 @@ mod clicks {
             }
         }
 
+        /// #855: a window closes over a still pointer, the position is said
+        /// again (reenter.rs), and Esc leaves no line open, whether the line
+        /// was begun before the window or by the click after it.
+        #[test]
+        fn esc_after_the_position_is_said_again_leaves_no_line_open() {
+            let at = egui::pos2(500.0, 400.0);
+            let button = egui::pos2(60.0, 60.0);
+            let send = |desk: &mut Desk, events: Vec<Event>| {
+                desk.host.borrow_mut().keys.extend(events);
+                desk.frames(3);
+            };
+            let press = |p: egui::Pos2, pressed: bool| Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let windows = [
+                (Key::E, "Export "),
+                (Key::Comma, "Preferences"),
+            ];
+            let mut bad = Vec::new();
+            for (key, title) in windows {
+                // A line begun before the window, or by the click after it;
+                // Esc alone, or with the pointer off to a button that frame.
+                for (before, moved_off) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let case = format!("{title} before {before}, moved off {moved_off}");
+                    let mut desk = Desk::new();
+                    desk.rig.app.state.set_tool(crate::tools::Tool::Line);
+                    send(&mut desk, vec![Event::PointerMoved(at)]);
+                    if before {
+                        send(&mut desk, vec![press(at, true)]);
+                        send(&mut desk, vec![press(at, false)]);
+                        assert!(desk.rig.app.state.is_drawing(), "{case}: begun");
+                    }
+                    desk.key(key, Modifiers::COMMAND);
+                    send(&mut desk, vec![Event::PointerGone]);
+                    desk.frames(8);
+                    assert!(desk.window(title).is_some(), "{case}: opened");
+                    desk.key(Key::Escape, Modifiers::NONE);
+                    desk.frames(8);
+                    assert!(desk.window(title).is_none(), "{case}: shut");
+                    // What reenter.rs sends.
+                    send(&mut desk, vec![Event::PointerMoved(at)]);
+                    if !before {
+                        send(&mut desk, vec![press(at, true)]);
+                        send(&mut desk, vec![press(at, false)]);
+                        assert!(desk.rig.app.state.is_drawing(), "{case}: clicked");
+                    }
+                    let mut events = pressed(&[(Key::Escape, Modifiers::NONE)]);
+                    if moved_off {
+                        events.push(Event::PointerMoved(button));
+                        events.push(press(button, true));
+                        events.push(press(button, false));
+                    }
+                    send(&mut desk, events);
+                    if desk.rig.app.state.is_drawing() {
+                        bad.push(format!("{case}: focus {:?}", desk.rig.focused()));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
         /// What Ctrl+E then Esc at once must leave alone.
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Held {
