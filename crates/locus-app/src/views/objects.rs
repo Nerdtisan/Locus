@@ -372,6 +372,10 @@ impl ObjectsView {
             }
         }
         self.had_focus = focused.then_some(pass);
+        if focused {
+            // The list's id has no widget of its own for the pane to find.
+            state.view.browser_focus = Some(pass);
+        }
 
         // The canvas (or ] / [) changed the selection: show the first
         // selected object, unless it is already in view (#642 stage 5).

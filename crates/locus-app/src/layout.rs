@@ -256,6 +256,9 @@ impl Layout {
     }
 }
 
+/// The left column's share of the window.
+const LEFT_SHARE: f32 = 0.19;
+
 /// The mockup's arrangement (#327, design §2): Browser | canvas | Sketch
 /// palette over Inspector. Parameters, Constraints and Shortcuts are panes
 /// the user opens from View ▸ Panes (Shortcuts with ?).
@@ -264,7 +267,7 @@ pub fn default_layout() -> DockState<Tab> {
     let tree = dock.main_surface_mut();
     // Each fraction is the share of the left or upper part.
     // The mockup's columns (#360): 238 | canvas | 276 of 1280 px.
-    let [canvas, _browser] = tree.split_left(NodeIndex::root(), 0.19, vec![Tab::Browser]);
+    let [canvas, _browser] = tree.split_left(NodeIndex::root(), LEFT_SHARE, vec![Tab::Browser]);
     let [_canvas, right] = tree.split_right(canvas, 0.73, vec![Tab::Palette]);
     tree.split_below(right, 0.36, vec![Tab::Inspector]);
     dock
@@ -437,7 +440,9 @@ pub fn redock(dock: &mut DockState<Tab>, tab: Tab) {
         match *place {
             Place::Above(_) => tree.split_above(at.node, 0.36, vec![tab]),
             Place::Below(_) => tree.split_below(at.node, 0.6, vec![tab]),
-            Place::LeftOfCanvas => tree.split_left(at.node, 0.18, vec![tab]),
+            // A column of the whole window, as at the start: a share of
+            // the canvas's own would be narrower each time (#854).
+            Place::LeftOfCanvas => tree.split_left(NodeIndex::root(), LEFT_SHARE, vec![tab]),
             Place::RightOfCanvas => tree.split_right(at.node, 0.8, vec![tab]),
         };
         return;

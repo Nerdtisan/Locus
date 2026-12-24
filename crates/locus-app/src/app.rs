@@ -1300,6 +1300,16 @@ impl TabViewer for Viewer<'_> {
         }
         self.pane_stop(ui, *tab);
         crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
+        if *tab == Tab::Browser {
+            let pane = (ui.layer_id(), ui.max_rect());
+            let held = ui.memory(|m| m.focused());
+            if held
+                .and_then(|f| ui.ctx().read_response(f))
+                .is_some_and(|r| r.layer_id == pane.0 && pane.1.contains(r.rect.center()))
+            {
+                self.state.view.browser_focus = Some(crate::dialog::pass_nr(ui.ctx()));
+            }
+        }
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -3486,6 +3496,36 @@ mod clicks {
         assert!(combos.iter().any(|t| t == "None"), "{combos:?}");
         rig.app.state.redo();
         assert!(rig.app.state.drawing_style().line.brush.is_some());
+    }
+
+    /// #854: a Browser closed and opened again is as wide as it was at the
+    /// start, so the layers' names still show.
+    #[test]
+    fn a_reopened_browser_is_as_wide_as_it_started() {
+        for size in [vec2(1280.0, 800.0), vec2(1920.0, 1080.0)] {
+            let mut rig = Rig::new();
+            rig.size = size;
+            let width = |rig: &mut Rig| {
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                let dock = &rig.app.dock;
+                let at = dock.find_tab(&crate::layout::Tab::Browser);
+                at.and_then(|at| dock[at.surface][at.node].rect())
+                    .map_or(0.0, |r| r.width())
+            };
+            let first = width(&mut rig);
+            for round in 0..3 {
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                assert_eq!(width(&mut rig), 0.0, "closed");
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                let again = width(&mut rig);
+                assert!(
+                    (again - first).abs() < 2.0,
+                    "{size:?} round {round}: {again} after {first}"
+                );
+            }
+        }
     }
 
     impl Rig {
@@ -6277,6 +6317,74 @@ mod clicks {
         fn click_row(rig: &mut Rig, id: EntityId) {
             let rect = rig.find_like(&format!("Point {id},"))[0].1;
             rig.click(rect.center());
+        }
+
+        /// #854: a list of the Browser uses no letters, so a tool's letter
+        /// works with the keyboard on it, after a click on a row too. The
+        /// list's own keys stay with it.
+        #[test]
+        fn a_tool_letter_works_from_the_browser() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            // A click on a row takes no focus, and the letter works.
+            click_row(&mut rig, all[2]);
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Line);
+
+            // With the keyboard on the list it works too.
+            rig.app.state.set_tool(Tool::Select);
+            tab_to_list(&mut rig);
+            let list = rig.ctx.memory(|m| m.focused());
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Line);
+            let now = |rig: &Rig| rig.ctx.memory(|m| m.focused());
+            assert_eq!(now(&rig), list, "the list keeps the keyboard");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(now(&rig), list, "and its arrows");
+
+            // Every other stop of the Browser that isn't a text box.
+            let mut tried = 0;
+            let mut rig = rig_with_points(3);
+            for _ in 0..80 {
+                press(&mut rig, Key::Tab);
+                let in_browser = rig
+                    .ctx
+                    .memory(|m| m.focused())
+                    .and_then(|f| rig.ctx.read_response(f))
+                    .is_some_and(|r| {
+                        let at = rig.app.dock.find_tab(&crate::layout::Tab::Browser);
+                        at.and_then(|at| rig.app.dock[at.surface][at.node].rect())
+                            .is_some_and(|pane| pane.contains(r.rect.center()))
+                    });
+                // The dock's own tab and close buttons sit above the pane.
+                if !in_browser
+                    || rig.ctx.text_edit_focused()
+                    || rig.focused().contains("tab")
+                    || rig.focused() == "BROWSER"
+                {
+                    continue;
+                }
+                rig.app.state.set_tool(Tool::Select);
+                let on = rig.focused();
+                press(&mut rig, Key::L);
+                assert_eq!(rig.app.state.tool(), Tool::Line, "on {on:?}");
+                tried += 1;
+            }
+            assert!(tried > 5, "only {tried} stops tried");
+        }
+
+        /// A name being typed keeps its letters.
+        #[test]
+        fn a_letter_typed_in_a_layers_name_stays_in_it() {
+            let mut rig = rig_with_points(3);
+            let layer = rig.app.state.active_layer();
+            rig.app.panes.browser.layers.rename_for_test(layer);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.ctx.text_edit_focused(), "not editing");
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Select);
         }
 
         /// Delete acts on the selection from the list as on the canvas,

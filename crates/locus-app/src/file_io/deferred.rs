@@ -6,6 +6,7 @@
 //! The window treats one like any other format (errors, Export anyway, machine
 //! profiles). Export keeps the prepared drawing as a job, which the plugin
 //! host takes, so editing while the plugin runs doesn't change the file.
+//! The window stays until the plugin answers (#854).
 
 // Only the web build has such plugins; the desktop build tests this.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -56,11 +57,35 @@ pub(super) struct Deferred {
     waiting: Option<ExportModel>,
     /// The format being written; one at a time.
     running: Option<Format>,
+    /// The Export window is waiting for the running job.
+    window: bool,
+    /// Cancel was pressed: drop what the running job writes.
+    cancelled: bool,
 }
 
 impl Deferred {
     pub(super) fn is(&self, format: &str) -> bool {
         self.ids.contains(format)
+    }
+
+    /// The open window is the one being written.
+    pub(super) fn writing_window(&self) -> bool {
+        self.window
+    }
+
+    /// The job just started is the window's, which waits for it.
+    pub(super) fn keep_window(&mut self) {
+        self.window = self.running.is_some();
+    }
+
+    /// The window was cancelled, and with it the file it waited for.
+    pub(super) fn cancel_window(&mut self) {
+        self.cancelled |= std::mem::take(&mut self.window);
+    }
+
+    /// The window shows something else now; the job still finishes.
+    pub(super) fn leave_window(&mut self) {
+        self.window = false;
     }
 
     /// `format` can't start: another export is still being written.
@@ -142,6 +167,17 @@ impl super::FileIo {
     ) -> Option<(String, Vec<u8>, String)> {
         let format = self.deferred.running.take()?;
         self.deferred.waiting = None;
+        let window = std::mem::take(&mut self.deferred.window);
+        if std::mem::take(&mut self.deferred.cancelled) {
+            return None;
+        }
+        // As the desktop's write: done with the window once there is a
+        // file, back to it when there is none (#854).
+        if window && result.is_ok() {
+            self.close_window();
+        } else if window {
+            self.export_front = true;
+        }
         match result {
             Ok(bytes) => {
                 let stem = self.name.as_deref().map_or("untitled", super::strip_ext);
