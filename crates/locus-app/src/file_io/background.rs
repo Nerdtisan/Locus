@@ -322,6 +322,7 @@ impl FileIo {
 
     /// Cancel, or the Export window closed.
     pub(super) fn close_window(&mut self) {
+        self.deferred.cancel_window();
         self.export = None;
         self.background.abandon();
     }
@@ -498,10 +499,13 @@ impl FileIo {
             }
         }
         if self.deferred.is(&format) {
-            self.filled(&order);
+            self.background.abandon();
             match order.selection {
                 Some(keep) => self.start_job(&format, &shown.model.only(&keep)),
                 None => self.start_job(&format, &shown.model),
+            }
+            if !order.ask_first {
+                self.deferred.keep_window();
             }
             return false;
         }

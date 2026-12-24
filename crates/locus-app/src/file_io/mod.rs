@@ -921,6 +921,7 @@ impl FileIo {
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
         let per_layer = self.export_each_layer;
         self.background.abandon();
+        self.deferred.leave_window();
         self.background.forget_changed(canvas, true);
         // A PNG always asks for its resolution and background first (#332).
         // With the Export window already open, that window becomes this
@@ -1026,7 +1027,8 @@ impl FileIo {
         };
         // What is shown, if it is what would be prepared now.
         let shown = self.kept_for(settings, &format, fixed, profile.as_ref());
-        let ordered = self.background.order().is_some_and(|o| !o.ask_first);
+        let ordered =
+            self.background.order().is_some_and(|o| !o.ask_first) || self.deferred.writing_window();
         let busy = ordered || shown.is_none();
         if !busy {
             self.background.quiet();
@@ -2875,7 +2877,7 @@ mod tests {
             settings.export_gradients,
         );
         press(&ctx, &mut files, &mut canvas, "Export…");
-        assert!(files.export.is_none(), "the window closes");
+        assert!(files.export.is_some(), "the window waits");
 
         // Edited while the plugin works: the job keeps what was agreed to.
         canvas.apply_reporting(&locus_doc::Command::AddEntity {
@@ -2905,6 +2907,56 @@ mod tests {
         files.start_job("hpgl", &expected.model);
         assert!(files.finish_job(Err("it hung".to_owned())).is_none());
         assert_eq!(files.error.as_deref(), Some("Export failed: it hung."));
+    }
+
+    /// #854: the window stays, and says it is working, until the plugin
+    /// answers or fails, as it does while the desktop writes. Cancel drops
+    /// the file.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_window_waits_for_a_background_format() {
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = open_line_on_a_cut_layer();
+        let mut files = FileIo::new(&ctx, None);
+        files.set_deferred_formats(vec![hpgl()]);
+        let asked = |files: &mut FileIo, canvas: &mut AppState| {
+            files.export_as("hpgl", canvas, &settings);
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = export_frame(&ctx, files, canvas, Vec::new());
+            }
+            let anyway = nodes
+                .iter()
+                .filter_map(|(_, n)| n.label())
+                .find(|l| l.starts_with("Export anyway"))
+                .expect("Export anyway")
+                .to_owned();
+            press(&ctx, files, canvas, &anyway);
+            let nodes = press(&ctx, files, canvas, "Export…");
+            files.take_job().expect("a job");
+            nodes
+        };
+
+        let nodes = asked(&mut files, &mut canvas);
+        assert!(files.export.is_some(), "open while the plugin works");
+        let export = named(&nodes, "Export…").expect("Export");
+        assert!(export.1.is_disabled());
+        assert!(files.finish_job(Err("it hung".to_owned())).is_none());
+        assert!(files.export.is_some(), "stays after a failure");
+        files.error = None;
+
+        press(&ctx, &mut files, &mut canvas, "Export…");
+        files.take_job().expect("asked again");
+        assert!(files.finish_job(Ok(vec![1])).is_some());
+        assert!(files.export.is_none(), "closes with the file");
+
+        asked(&mut files, &mut canvas);
+        press(&ctx, &mut files, &mut canvas, "Cancel");
+        assert!(files.export.is_none());
+        assert!(files.finish_job(Ok(vec![1])).is_none(), "no file");
+        assert_eq!(files.error, None);
     }
 
     /// #827: a removed plugin's format goes, also from a window open on it,
