@@ -4588,10 +4588,7 @@ mod clicks {
                 pressed,
                 modifiers: Modifiers::NONE,
             };
-            let windows = [
-                (Key::E, "Export "),
-                (Key::Comma, "Preferences"),
-            ];
+            let windows = [(Key::E, "Export "), (Key::Comma, "Preferences")];
             let mut bad = Vec::new();
             for (key, title) in windows {
                 // A line begun before the window, or by the click after it;
