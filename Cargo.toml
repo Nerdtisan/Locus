@@ -51,6 +51,10 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 egui = "0.38"
 egui_dock = { version = "0.23", features = ["serde"] }
+# The window library under eframe, named only for locus-app on Windows (#855,
+# owner-approved). It must stay the one eframe uses: a test in
+# crates/locus-app/src/reenter.rs fails if the build has two.
+winit = { version = "0.30", default-features = false }
 serde_json = "1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 wasm-bindgen = "0.2"

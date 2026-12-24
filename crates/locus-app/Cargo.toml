@@ -51,6 +51,8 @@ locus-mcp = { path = "../locus-mcp" }
 # holds. Linux asks fontconfig through `fc-list`.
 [target.'cfg(windows)'.dependencies]
 dwrote = { version = "0.11", default-features = false }
+# The handler around eframe's, for the pointer position winit leaves out (#855).
+winit.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-text = "22"
