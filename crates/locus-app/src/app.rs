@@ -83,6 +83,10 @@ pub struct App {
     windows: Vec<PaneWindow>,
     /// A dock tab being dragged, and where the pointer last was (#285).
     tab_drag: Option<(Tab, Option<egui::Pos2>)>,
+    /// Where each pane last was docked (#854).
+    places: Vec<crate::pane_places::Place>,
+    /// Panes just put back or dragged, to be sized once laid out.
+    resize: Vec<crate::pane_places::Resize>,
     /// Where the last tab drag ended, for placing its window.
     last_drop: Option<egui::Pos2>,
     /// Every command the UI offers (#294, design §7.1).
@@ -196,6 +200,8 @@ impl App {
             dock: layout.dock,
             windows: layout.windows.into_iter().map(PaneWindow::new).collect(),
             tab_drag: None,
+            places: layout.places,
+            resize: Vec::new(),
             last_drop: None,
             registry,
             toolbar: Toolbar::default(),
@@ -361,8 +367,14 @@ impl App {
         } else if let Some(i) = self.windows.iter().position(|w| w.saved.tab == tab) {
             self.windows.remove(i);
         } else {
-            layout::redock(&mut self.dock, tab);
+            self.redock(tab);
         }
+    }
+
+    /// Put a pane back in the dock, where it was if it can be (#854).
+    fn redock(&mut self, tab: Tab) {
+        self.resize
+            .extend(layout::redock(&mut self.dock, tab, &self.places));
     }
 
     /// Move a docked pane into its own window at `pos` (desktop points).
@@ -493,7 +505,7 @@ impl App {
         }
         for i in back.into_iter().rev() {
             let w = windows.remove(i);
-            layout::redock(&mut self.dock, w.saved.tab);
+            self.redock(w.saved.tab);
         }
         self.windows = windows;
     }
@@ -519,6 +531,8 @@ impl App {
                 Shell::ResetLayout => {
                     self.dock = default_layout();
                     self.windows.clear();
+                    self.places.clear();
+                    self.resize.clear();
                 }
                 Shell::ShowPane(tab) => {
                     if !self.is_shown(tab) {
@@ -642,7 +656,30 @@ impl App {
     /// Every pane window back into the dock.
     fn dock_all(&mut self) {
         for w in std::mem::take(&mut self.windows) {
-            layout::redock(&mut self.dock, w.saved.tab);
+            self.redock(w.saved.tab);
+        }
+    }
+
+    /// After the dock has been drawn: note where each pane is, and give one
+    /// just dragged into a column of its own the width it had (#854).
+    /// `shape` is the arrangement it was drawn with.
+    fn note_places(&mut self, ctx: &egui::Context, shape: &[(u8, Vec<Tab>)]) {
+        if crate::pane_places::shape(&self.dock) != shape {
+            // Moved while it was drawn: the sizes are of what was there.
+            let released = ctx.input(|i| i.pointer.any_released());
+            if let Some((tab, _)) = self.tab_drag.filter(|_| released) {
+                let was = self.places.iter().find(|p| p.tab == tab);
+                self.resize
+                    .extend(was.map(crate::pane_places::Resize::dragged));
+            }
+            ctx.request_repaint();
+        } else if !self.resize.is_empty() {
+            for resize in std::mem::take(&mut self.resize) {
+                resize.apply(&mut self.dock);
+            }
+            ctx.request_repaint();
+        } else {
+            crate::pane_places::note(&self.dock, &mut self.places);
         }
     }
 
@@ -719,7 +756,7 @@ impl App {
                     self.last_drop.unwrap_or(egui::pos2(120.0, 120.0)) - GRAB + origin + step
                 };
                 if tab == Tab::Canvas {
-                    layout::redock(&mut self.dock, tab);
+                    self.redock(tab);
                 } else {
                     self.undock(tab, pos, size);
                 }
@@ -1485,6 +1522,7 @@ impl eframe::App for App {
                     .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
             });
         }
+        let shape = crate::pane_places::shape(&self.dock);
         DockArea::new(&mut self.dock)
             .style(dock_style(ui.style(), &tk))
             .show_leaf_collapse_buttons(false)
@@ -1492,6 +1530,7 @@ impl eframe::App for App {
         let undock = std::mem::take(&mut viewer.undock);
         let dragged = viewer.dragged;
         let ctx = ui.ctx().clone();
+        self.note_places(&ctx, &shape);
         let origin = ctx
             .input(|i| i.viewport().inner_rect)
             .map_or(egui::Vec2::ZERO, |r| r.min.to_vec2());
@@ -1588,7 +1627,7 @@ impl eframe::App for App {
         self.mcp.save(storage);
         // v1 to v3 are left in place for older builds (design §7.4).
         let windows: Vec<_> = self.windows.iter().map(|w| w.saved.clone()).collect();
-        if let Some(json) = layout::save(&self.dock, &windows) {
+        if let Some(json) = layout::save(&self.dock, &windows, &self.places) {
             storage.set_string(layout::LAYOUT_V4_KEY, json);
         }
     }
@@ -3618,6 +3657,190 @@ mod clicks {
         let said = says(&mut rig, tool);
         assert!(!said.is_empty());
         assert!(said.iter().all(|t| t == "2 points"), "{said:?}");
+    }
+
+    /// #854: where the panes are, for the tests below.
+    mod pane_places {
+        use super::*;
+        use crate::layout::Tab;
+        use egui_dock::{DockState, NodeIndex};
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        /// A rig with a made-up arrangement of panes.
+        fn arranged(dock: DockState<Tab>) -> Rig {
+            let mut rig = Rig::new();
+            settle(&mut rig);
+            rig.app.dock = dock;
+            settle(&mut rig);
+            rig
+        }
+
+        /// A wide Browser alone on the left, and a right column of the
+        /// palette, the Inspector with Parameters behind it, and Colours.
+        fn parameters_on_the_right() -> DockState<Tab> {
+            let mut dock = DockState::new(vec![Tab::Canvas]);
+            let tree = dock.main_surface_mut();
+            let [canvas, _] = tree.split_left(NodeIndex::root(), 0.42, vec![Tab::Browser]);
+            let [_, right] = tree.split_right(canvas, 0.7, vec![Tab::Palette]);
+            let [_, mid] = tree.split_below(right, 0.3, vec![Tab::Inspector, Tab::Parameters]);
+            tree.split_below(mid, 0.6, vec![Tab::Colours]);
+            dock
+        }
+
+        fn rect(rig: &Rig, tab: Tab) -> Rect {
+            let Some(at) = rig.app.dock.find_tab(&tab) else {
+                panic!("{tab:?} is not docked");
+            };
+            let Ok(leaf) = rig.app.dock.leaf(at.node_path()) else {
+                panic!("{tab:?} is in no leaf");
+            };
+            leaf.rect
+        }
+
+        fn reopen(rig: &mut Rig, tab: Tab) {
+            rig.app.toggle_tab(tab);
+            settle(rig);
+            assert!(!rig.app.is_shown(tab), "{tab:?} did not close");
+            rig.app.toggle_tab(tab);
+            settle(rig);
+        }
+
+        fn same(a: Rect, b: Rect) -> bool {
+            (a.min - b.min).length() < 4.0 && (a.max - b.max).length() < 4.0
+        }
+
+        #[test]
+        fn a_pane_alone_in_its_column_reopens_where_it_was() {
+            let mut rig = arranged(parameters_on_the_right());
+            let was = rect(&rig, Tab::Browser);
+            reopen(&mut rig, Tab::Browser);
+            let now = rect(&rig, Tab::Browser);
+            assert!(same(was, now), "{was:?} then {now:?}");
+        }
+
+        #[test]
+        fn a_pane_reopens_at_its_height_among_its_neighbours() {
+            let mut dock = parameters_on_the_right();
+            let tree = dock.main_surface_mut();
+            let Some((palette, _)) = tree.find_tab(&Tab::Palette) else {
+                panic!("no palette");
+            };
+            assert_eq!(palette.0 % 2, 1, "the upper half of its column");
+            let mut rig = arranged(dock);
+            for tab in [Tab::Palette, Tab::Colours, Tab::Inspector] {
+                let was = rect(&rig, tab);
+                reopen(&mut rig, tab);
+                let now = rect(&rig, tab);
+                assert!(same(was, now), "{tab:?}: {was:?} then {now:?}");
+            }
+        }
+
+        #[test]
+        fn a_pane_tabbed_with_others_reopens_among_them() {
+            let mut rig = arranged(parameters_on_the_right());
+            reopen(&mut rig, Tab::Parameters);
+            let (a, b) = (rect(&rig, Tab::Parameters), rect(&rig, Tab::Inspector));
+            assert!(same(a, b), "{a:?} and {b:?}");
+        }
+
+        #[test]
+        fn a_pane_whose_place_has_gone_takes_its_own_side() {
+            let mut rig = arranged(parameters_on_the_right());
+            rig.app.toggle_tab(Tab::Palette);
+            settle(&mut rig);
+            rig.app.toggle_tab(Tab::Inspector);
+            rig.app.toggle_tab(Tab::Parameters);
+            rig.app.toggle_tab(Tab::Colours);
+            settle(&mut rig);
+            rig.app.toggle_tab(Tab::Palette);
+            settle(&mut rig);
+            let (pane, sketch) = (rect(&rig, Tab::Palette), rect(&rig, Tab::Canvas));
+            assert!(pane.min.x > sketch.center().x, "{pane:?}, {sketch:?}");
+            let share =
+                pane.width() / (sketch.width() + pane.width() + rect(&rig, Tab::Browser).width());
+            assert!((0.18..0.26).contains(&share), "{share}");
+        }
+
+        #[test]
+        fn a_closed_pane_returns_to_its_place_after_a_restart() {
+            let mut rig = arranged(parameters_on_the_right());
+            let was = rect(&rig, Tab::Browser);
+            rig.app.toggle_tab(Tab::Browser);
+            settle(&mut rig);
+            let Some(saved) = crate::layout::save(&rig.app.dock, &[], &rig.app.places) else {
+                panic!("the layout can't be saved");
+            };
+            let loaded = crate::layout::load(Some(&saved), None, None, None);
+            let mut next = arranged(loaded.dock);
+            next.app.places = loaded.places;
+            next.app.toggle_tab(Tab::Browser);
+            settle(&mut next);
+            let now = rect(&next, Tab::Browser);
+            assert!(same(was, now), "{was:?} then {now:?}");
+        }
+
+        #[test]
+        fn a_place_that_cannot_be_read_costs_only_itself() {
+            let mut rig = arranged(parameters_on_the_right());
+            let Some(saved) = crate::layout::save(&rig.app.dock, &[], &rig.app.places) else {
+                panic!("the layout can't be saved");
+            };
+            let count = rig.app.places.len();
+            settle(&mut rig);
+            let broken = saved.replacen("\"index\":", "\"index\":-", 1);
+            assert_ne!(broken, saved);
+            let loaded = crate::layout::load(Some(&broken), None, None, None);
+            assert_eq!(loaded.places.len(), count - 1);
+            assert!(loaded.dock.find_tab(&Tab::Colours).is_some());
+        }
+
+        #[test]
+        fn a_pane_dragged_to_the_other_side_keeps_its_width() {
+            let mut dock = DockState::new(vec![Tab::Canvas]);
+            let tree = dock.main_surface_mut();
+            tree.split_left(NodeIndex::root(), 0.19, vec![Tab::Browser]);
+            let mut rig = arranged(dock);
+            let was = rect(&rig, Tab::Browser).width();
+            let tabs = rig.find_like("BROWSER");
+            let Some(from) = tabs.first().map(|t| t.1.center()) else {
+                panic!("no tab button");
+            };
+            let sketch = rect(&rig, Tab::Canvas);
+            // egui_dock's "drop to the right" button, beside the middle one.
+            let to = sketch.center() + vec2(110.0, 0.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![button(from, true)]);
+            for step in 1..=10 {
+                let at = from + (to - from) * (step as f32 / 10.0);
+                rig.frame(vec![Event::PointerMoved(at)]);
+            }
+            for _ in 0..20 {
+                rig.frame(vec![Event::PointerMoved(to)]);
+            }
+            rig.frame(vec![button(to, false)]);
+            settle(&mut rig);
+            let now = rect(&rig, Tab::Browser);
+            assert!(
+                now.min.x > rect(&rig, Tab::Canvas).min.x,
+                "the drag did not move it: {now:?}"
+            );
+            assert!(
+                (now.width() - was).abs() < 4.0,
+                "{was} then {}",
+                now.width()
+            );
+        }
     }
 
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
