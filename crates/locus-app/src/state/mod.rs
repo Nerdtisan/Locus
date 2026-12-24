@@ -1108,6 +1108,7 @@ impl AppState {
     /// it before it is read.
     pub(crate) fn say_finished(&mut self, news: String) {
         if std::mem::take(&mut self.doc.correction_untold) {
+            let news = news.trim_end_matches('.');
             self.say(format!("{news}. {REGIONS_CORRECTED}"));
         } else {
             self.say(news);
@@ -1843,6 +1844,13 @@ mod tests {
         );
         c.say_finished("Exported SVG".to_owned());
         assert_eq!(c.hint(), format!("Exported SVG. {REGIONS_CORRECTED}"));
+        // News that is already a sentence (#889) gets one full stop.
+        c.doc.correction_untold = true;
+        c.say_finished("Exported SVG. Change the layer to Draw.".to_owned());
+        assert_eq!(
+            c.hint(),
+            format!("Exported SVG. Change the layer to Draw. {REGIONS_CORRECTED}")
+        );
         // Once: the next news stands alone.
         c.say_finished("Saved".to_owned());
         assert_eq!(c.hint(), "Saved");

@@ -1654,6 +1654,21 @@ fn lost_fill_notes(
     model: &locus_export::ExportModel,
     keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
 ) -> Vec<String> {
+    lost_fills_said(format, model, keep, false)
+        .into_iter()
+        .map(|said| format!("Note: {said}"))
+        .collect()
+}
+
+/// The sentences of [`lost_fill_notes`], also said after an export made with
+/// no window (#889): `written`, the file exists, so it doesn't rather than
+/// won't.
+fn lost_fills_said(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+    written: bool,
+) -> Vec<String> {
     // DXF and HPGL hold lines only, so Draw wouldn't keep a colour there.
     if !matches!(format, "svg" | "pdf" | "png") {
         return Vec::new();
@@ -1668,9 +1683,14 @@ fn lost_fill_notes(
             } else {
                 ("coloured areas", "their colours")
             };
+            let have = match (written, n) {
+                (false, _) => "won't have",
+                (true, 1) => "doesn't have",
+                (true, _) => "don't have",
+            };
             Some(format!(
-                "Note: {n} {areas} on {} won't have {their} in the file, because the layer is \
-                 {}. To export a colour, change the layer to Draw.",
+                "{n} {areas} on {} {have} {their} in the file, because the layer is {}. To \
+                 export a colour, change the layer to Draw.",
                 l.name,
                 l.operation.kind().name()
             ))
@@ -2927,6 +2947,110 @@ mod tests {
             files.begin_export(format, &canvas, &settings);
             assert!(files.export.as_ref().is_some_and(|p| p.accepted.is_none()));
         }
+    }
+
+    /// Export `format` with no window, as File ▸ Export does, and return
+    /// the news. `None` if a window opened or nothing was written.
+    fn quick_export(format: &str, canvas: &AppState) -> Option<String> {
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.begin_export(format, canvas, &settings);
+        for _ in 0..1000 {
+            if let Some(news) = files.take_done() {
+                return Some(news);
+            }
+            files.advance(canvas, &settings);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// A red-filled circle on `layer`, at `x`.
+    #[allow(clippy::unwrap_used)]
+    fn coloured_circle(canvas: &mut AppState, layer: locus_doc::LayerId, x: f64) {
+        use locus_doc::region_fill::RegionFill;
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(x, 10.0),
+            },
+        });
+        let center = canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        });
+        let regions = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+    }
+
+    /// #889: an export that never showed the window's note says it after the
+    /// news, for what was really in the file.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_quick_export_says_which_colours_the_file_does_not_have() {
+        use locus_doc::{LayerProps, OperationKind};
+        let mut canvas = AppState::untitled();
+        let layer = Document::default_layer();
+        coloured_circle(&mut canvas, layer, 10.0);
+        // Draw keeps its colour: nothing to add.
+        assert_eq!(quick_export("svg", &canvas).unwrap(), "Exported SVG");
+        let cut = LayerProps {
+            operation: Some(OperationKind::Cut.default_operation()),
+            ..Default::default()
+        };
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: cut.clone(),
+        });
+        let lost = "1 coloured area on Layer 1 doesn't have its colour in the file, because \
+                    the layer is Cut. To export a colour, change the layer to Draw.";
+        for format in ["svg", "pdf"] {
+            assert_eq!(
+                quick_export(format, &canvas).unwrap(),
+                format!("Exported {}. {lost}", format.to_uppercase())
+            );
+        }
+        assert_eq!(quick_export("dxf", &canvas).unwrap(), "Exported DXF");
+
+        // A second layer, Draw: only the Cut one is named.
+        canvas.apply_reporting(&Command::AddLayer {
+            name: "Second".to_owned(),
+            colour: [0, 0, 0],
+            operation: locus_doc::Operation::Draw,
+        });
+        let second = *canvas.document().layer_order().last().unwrap();
+        coloured_circle(&mut canvas, second, 40.0);
+        assert_eq!(
+            quick_export("svg", &canvas).unwrap(),
+            format!("Exported SVG. {lost}")
+        );
+        // Left out of the export: not counted.
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                export_enabled: Some(false),
+                ..Default::default()
+            },
+        });
+        assert_eq!(quick_export("svg", &canvas).unwrap(), "Exported SVG");
     }
 
     fn hpgl() -> DeferredFormat {
