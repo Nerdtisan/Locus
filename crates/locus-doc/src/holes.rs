@@ -343,7 +343,16 @@ fn walk(loops: &[locus_region::Loop], of: &Area, edges: &Edges) -> (bool, bool) 
         // clear of its edges the side cannot change, so one test serves.
         let mut known = false;
         for e in &l.edges {
-            let close = edges.near(e.seg.bbox());
+            let x = e.seg.bbox();
+            // Clear of all of `of`, so outside it: most of a long outline.
+            if apart(x, within) {
+                outside = true;
+                if inside {
+                    return (true, true);
+                }
+                continue;
+            }
+            let close = edges.near(x);
             if !close.is_empty() {
                 known = false;
             } else if known {
