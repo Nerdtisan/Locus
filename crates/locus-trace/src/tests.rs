@@ -335,3 +335,193 @@ fn s5_benchmark() {
         }
     }
 }
+
+/// #858: choosing colours, and the outer edge.
+mod choosing {
+    use super::*;
+
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [220, 20, 20, 255];
+    const BLUE: [u8; 4] = [20, 20, 220, 255];
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+    fn image(f: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        (0..60)
+            .flat_map(|y| (0..60).map(move |x| (x, y)))
+            .flat_map(|(x, y)| f(x, y))
+            .collect()
+    }
+
+    fn inside(x: u32, y: u32, from: u32, to: u32) -> bool {
+        (from..to).contains(&x) && (from..to).contains(&y)
+    }
+
+    /// White page, a red square with a white square in its middle.
+    fn ring(x: u32, y: u32) -> [u8; 4] {
+        if inside(x, y, 10, 50) && !inside(x, y, 20, 40) {
+            RED
+        } else {
+            WHITE
+        }
+    }
+
+    /// Red and blue blocks side by side on white.
+    fn touching(x: u32, y: u32) -> [u8; 4] {
+        match (inside(x, y, 10, 50), x < 30) {
+            (true, true) => RED,
+            (true, false) => BLUE,
+            _ => WHITE,
+        }
+    }
+
+    fn palette(rgba: &[u8], count: u8) -> Palette {
+        find_colours(
+            60,
+            60,
+            rgba,
+            count,
+            &Limits::default(),
+            &mut Budget::new(u64::MAX),
+        )
+        .unwrap()
+    }
+
+    fn traced(p: &Palette, off: Option<u16>, outer: Option<Outer>) -> Traced {
+        let params = Params {
+            mode: Mode::Colours { count: 3 },
+            off,
+            outer,
+            ..Params::default()
+        };
+        trace_palette(p, &params, &Limits::default(), &mut Budget::new(u64::MAX)).unwrap()
+    }
+
+    fn bit(p: &Palette, rgb: [u8; 4]) -> u16 {
+        let near = |c: [u8; 3]| (0..3).all(|i| c[i].abs_diff(rgb[i]) < 10);
+        1 << p.found().iter().find(|f| near(f.colour)).unwrap().number
+    }
+
+    #[test]
+    fn the_white_page_starts_left_out_and_nothing_else_does() {
+        let p = palette(&image(touching), 3);
+        assert_eq!(p.found().len(), 3);
+        assert_eq!(p.background(), bit(&p, WHITE));
+        assert_eq!(traced(&p, None, None).groups.len(), 2);
+        // White in the middle of a red page is not the background.
+        let p = palette(
+            &image(|x, y| if inside(x, y, 20, 40) { WHITE } else { RED }),
+            2,
+        );
+        assert_eq!(p.background(), 0);
+    }
+
+    #[test]
+    fn an_unticked_colour_adds_nothing_and_the_others_stay_as_they_were() {
+        let p = palette(&image(touching), 3);
+        let all = traced(&p, Some(0), None);
+        let without = traced(&p, Some(bit(&p, RED)), None);
+        assert_eq!(without.groups.len(), all.groups.len() - 1);
+        for g in &without.groups {
+            assert!(all.groups.contains(g), "{:?}", g.colour);
+        }
+        assert!(traced(&p, Some(u16::MAX), None).groups.is_empty());
+    }
+
+    #[test]
+    fn finding_first_traces_an_opaque_picture_as_before() {
+        let rgba = image(touching);
+        let params = Params {
+            mode: Mode::Colours { count: 3 },
+            ..Params::default()
+        };
+        let before = trace(
+            60,
+            60,
+            &rgba,
+            &params,
+            &Limits::default(),
+            &mut Budget::new(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(traced(&palette(&rgba, 3), Some(0), None), before);
+    }
+
+    #[test]
+    fn white_inside_a_shape_can_be_ticked_back() {
+        let p = palette(&image(ring), 2);
+        let red_only = traced(&p, None, None);
+        assert_eq!(red_only.groups.len(), 1);
+        assert_eq!(red_only.groups[0].paths.len(), 2, "outside and hole");
+        assert_eq!(traced(&p, Some(0), None).groups.len(), 2);
+    }
+
+    #[test]
+    fn the_outer_edge_of_a_ring_is_one_path() {
+        let p = palette(&image(ring), 2);
+        for outer in [Outer::Each, Outer::Around] {
+            let t = traced(&p, None, Some(outer));
+            assert_eq!(t.groups.len(), 1, "{outer:?}");
+            assert_eq!(t.groups[0].paths.len(), 1, "{outer:?}");
+        }
+        // And in a one-colour mode.
+        let params = Params {
+            outer: Some(Outer::Each),
+            ..Params::default()
+        };
+        let t = trace(
+            60,
+            60,
+            &image(ring),
+            &params,
+            &Limits::default(),
+            &mut Budget::new(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(t.groups[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn touching_colours_have_one_edge_around_and_one_each() {
+        let p = palette(&image(touching), 3);
+        let each = traced(&p, None, Some(Outer::Each));
+        assert_eq!(each.groups.len(), 2);
+        assert!(each.groups.iter().all(|g| g.paths.len() == 1));
+        let around = traced(&p, None, Some(Outer::Around));
+        assert_eq!(around.groups.len(), 1);
+        assert_eq!(around.groups[0].colour, [0, 0, 0]);
+        assert_eq!(around.groups[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn see_through_pixels_are_no_colour() {
+        let p = palette(
+            &image(|x, y| if inside(x, y, 10, 50) { RED } else { CLEAR }),
+            2,
+        );
+        assert!(
+            p.found().iter().all(|f| f.colour[1] < 100),
+            "{:?}",
+            p.found()
+        );
+        assert_eq!(p.background(), 0);
+        assert_eq!(traced(&p, None, None).segments(), 4);
+        let empty = palette(&image(|_, _| CLEAR), 4);
+        assert!(empty.found().is_empty());
+        assert!(traced(&empty, None, Some(Outer::Around)).groups.is_empty());
+    }
+
+    #[test]
+    fn the_search_and_the_outlines_keep_to_the_budget_and_stop_when_told() {
+        let rgba = image(ring);
+        let short = find_colours(60, 60, &rgba, 2, &Limits::default(), &mut Budget::new(100));
+        assert_eq!(short.unwrap_err(), TraceError::Budget);
+        let p = palette(&rgba, 2);
+        let params = Params {
+            mode: Mode::Colours { count: 2 },
+            outer: Some(Outer::Around),
+            ..Params::default()
+        };
+        let short = trace_palette(&p, &params, &Limits::default(), &mut Budget::new(100));
+        assert_eq!(short.unwrap_err(), TraceError::Budget);
+    }
+}

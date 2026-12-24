@@ -20,7 +20,10 @@ use egui::{Color32, Stroke};
 use locus_doc::reference::{ImportShape, ShapeGroup, ShapeTarget, shapes_command};
 use locus_doc::{LayerId, Operation, RefImage};
 use locus_geom::Vec2;
-use locus_trace::{Budget, CurveParams, Limits, Mode, Params, Seg, TraceError, Traced};
+use locus_trace::{
+    Budget, CurveParams, Limits, Mode, Outer, Palette, Params, Seg, TraceError, Traced,
+};
+use std::sync::Arc;
 
 /// The mode picker's choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +48,13 @@ pub(crate) struct Settings {
     pub tolerance: f64,
     /// Joining smooth curves, as Potrace's `opttolerance`, px (#505).
     pub simplify: f64,
+    /// Find colours was pressed: list them, to tick and untick (#858).
+    pub choose: bool,
+    /// Colours left out; `None`: the background found (#858).
+    pub off: Option<u16>,
+    /// Outer edge only, and for Colours round what (#858).
+    pub outer: bool,
+    pub outer_kind: Outer,
 }
 
 impl Default for Settings {
@@ -57,11 +67,27 @@ impl Default for Settings {
             corners: 1.0,
             tolerance: 0.5,
             simplify: 0.2,
+            choose: false,
+            off: None,
+            outer: false,
+            outer_kind: Outer::Each,
         }
     }
 }
 
 impl Settings {
+    /// Are the colours found first and chosen from? Outer edge finds them
+    /// too: with the page traced as a colour, its edge would be the
+    /// picture's frame.
+    fn chooses(&self) -> bool {
+        self.kind == Kind::Colours && (self.choose || self.outer)
+    }
+
+    /// One new layer for each colour, not one layer for the lot.
+    pub(crate) fn layer_per_colour(&self) -> bool {
+        self.kind == Kind::Colours && !(self.outer && self.outer_kind == Outer::Around)
+    }
+
     pub(crate) fn params(&self) -> Params {
         Params {
             mode: match self.kind {
@@ -78,6 +104,11 @@ impl Settings {
                 simplify: self.simplify.clamp(0.0, 5.0),
             },
             tolerance: self.tolerance.clamp(0.1, 10.0),
+            off: self.off,
+            outer: (self.outer && self.kind != Kind::Centreline).then(|| match self.kind {
+                Kind::Colours => self.outer_kind,
+                _ => Outer::Each,
+            }),
             // The image's own pixel size is set where the trace starts.
             ..Params::default()
         }
@@ -96,11 +127,18 @@ enum Job {
     #[cfg(not(target_arch = "wasm32"))]
     Running {
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        rx: std::sync::mpsc::Receiver<Result<Traced, String>>,
+        rx: std::sync::mpsc::Receiver<Ran>,
     },
     Done(Traced),
     Failed(String),
 }
+
+/// A finished job: the trace, and the colours it found.
+type Ran = (Result<Traced, String>, Option<Arc<Palette>>);
+
+/// What a search for colours depends on: the reference, its picture and how
+/// many were asked for.
+type Searched = (LayerId, usize, u8);
 
 /// The open dialog's state (never part of the document, SPEC §11).
 #[derive(Default)]
@@ -114,6 +152,12 @@ pub struct TraceUi {
     /// What the current job was started for.
     started: Option<(LayerId, Settings, Vec2)>,
     job: Option<Job>,
+    /// The colours last found, so ticking one never searches again (#858).
+    palette: Option<(Searched, Arc<Palette>)>,
+    /// What the job now running or last run would have searched for.
+    searching: Option<Searched>,
+    /// Ticks were thrown away by a new number of colours: say so.
+    reset: bool,
 }
 
 impl std::fmt::Debug for TraceUi {
@@ -133,6 +177,30 @@ impl TraceUi {
         }
         self.job = None;
         self.started = None;
+    }
+
+    /// The colours found for what the dialog now asks.
+    fn found(&self) -> Option<&Palette> {
+        let (key, palette) = self.palette.as_ref()?;
+        (self.settings.chooses() && Some(*key) == self.searching).then(|| &**palette)
+    }
+
+    /// Are there colours to tick, and none ticked?
+    fn none_ticked(&self) -> bool {
+        self.found().is_some_and(|p| {
+            let off = self.settings.off.unwrap_or_else(|| p.background());
+            !p.found().is_empty() && p.found().iter().all(|f| off & (1 << f.number) != 0)
+        })
+    }
+
+    fn take(&mut self, (result, palette): Ran) {
+        if let (Some(palette), Some(key)) = (palette, self.searching) {
+            self.palette = Some((key, palette));
+        }
+        self.job = Some(match result {
+            Ok(t) => Job::Done(t),
+            Err(e) => Job::Failed(e),
+        });
     }
 
     /// The finished trace, if it matches the dialog.
@@ -162,6 +230,47 @@ fn run(bytes: &[u8], params: &Params, cancel: &mut dyn FnMut() -> bool) -> Resul
     })
 }
 
+/// As [`run`], with the colours chosen from: `cached` when the search has
+/// been done, else searched now and given back.
+fn run_chosen(
+    bytes: &[u8],
+    params: &Params,
+    cached: Option<Arc<Palette>>,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Ran {
+    let limits = Limits::default();
+    let mut budget = Budget::new(locus_trace::DEFAULT_STEPS).with_cancel(cancel);
+    let said = |e: TraceError| match e {
+        TraceError::Cancelled => "Cancelled".to_owned(),
+        e => e.to_string(),
+    };
+    let palette = match cached {
+        Some(p) => p,
+        None => {
+            let Mode::Colours { count } = params.mode else {
+                return (Err("Colours are chosen in Colours mode".to_owned()), None);
+            };
+            let img = match locus_import::raster::decode(bytes) {
+                Ok(img) => img,
+                Err(e) => return (Err(e.to_string()), None),
+            };
+            match locus_trace::find_colours(
+                img.width,
+                img.height,
+                &img.pixels,
+                count,
+                &limits,
+                &mut budget,
+            ) {
+                Ok(p) => Arc::new(p),
+                Err(e) => return (Err(said(e)), None),
+            }
+        }
+    };
+    let traced = locus_trace::trace_palette(&palette, params, &limits, &mut budget).map_err(said);
+    (traced, Some(palette))
+}
+
 /// A traced piece on the page, mm.
 fn to_shape(img: &RefImage, s: &Seg) -> ImportShape {
     let w = |p: Vec2| img.pixel_to_world(p);
@@ -176,12 +285,12 @@ fn to_shape(img: &RefImage, s: &Seg) -> ImportShape {
     }
 }
 
-/// The groups Trace commits: one per colour in Colours mode, else one on
-/// `output`.
+/// The groups Trace commits: one new layer per colour, or else what was
+/// traced on `output`.
 pub(crate) fn groups(
     img: &RefImage,
     traced: &Traced,
-    kind: Kind,
+    layer_per_colour: bool,
     output: Output,
 ) -> Vec<ShapeGroup> {
     traced
@@ -194,8 +303,8 @@ pub(crate) fn groups(
                 .flat_map(|p| &p.segments)
                 .map(|s| to_shape(img, s))
                 .collect();
-            let target = match (kind, output) {
-                (Kind::Colours, _) => ShapeTarget::NewLayer {
+            let target = match (layer_per_colour, output) {
+                (true, _) => ShapeTarget::NewLayer {
                     name: format!(
                         "Trace #{:02x}{:02x}{:02x}",
                         g.colour[0], g.colour[1], g.colour[2]
@@ -203,8 +312,8 @@ pub(crate) fn groups(
                     colour: g.colour,
                     operation: Operation::Draw,
                 },
-                (_, Output::Layer(l)) => ShapeTarget::Layer(l),
-                (_, Output::NewLayer) => ShapeTarget::NewLayer {
+                (false, Output::Layer(l)) => ShapeTarget::Layer(l),
+                (false, Output::NewLayer) => ShapeTarget::NewLayer {
                     name: "Trace".to_owned(),
                     colour: [0, 0, 0],
                     operation: Operation::Draw,
@@ -228,6 +337,11 @@ impl AppState {
                 self.tools.trace.source = Some(l);
                 self.tools.trace.front = true;
                 self.tools.trace.cancel();
+                // The ticks were for the picture they were made on.
+                self.tools.trace.settings.choose = false;
+                self.tools.trace.settings.off = None;
+                self.tools.trace.palette = None;
+                self.tools.trace.reset = false;
             }
             None => {
                 self.doc.notice = Some("Insert an image reference first, then trace it".to_owned());
@@ -259,6 +373,16 @@ impl AppState {
             let mut params = want.1.params();
             params.pixel_mm = want.2;
             self.tools.trace.started = Some(want);
+            let chooses = want.1.chooses();
+            let key = (source, img.data.as_ptr() as usize, want.1.colours);
+            self.tools.trace.searching = Some(key);
+            let cached = self
+                .tools
+                .trace
+                .palette
+                .as_ref()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, p)| p.clone());
             #[cfg(not(target_arch = "wasm32"))]
             {
                 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,7 +394,11 @@ impl AppState {
                     .name("locus-trace".to_owned())
                     .spawn(move || {
                         let mut stop = || flag.load(Ordering::Relaxed);
-                        let result = run(&img.data, &params, &mut stop);
+                        let result = if chooses {
+                            run_chosen(&img.data, &params, cached, &mut stop)
+                        } else {
+                            (run(&img.data, &params, &mut stop), None)
+                        };
                         let _ = tx.send(result);
                         ctx.request_repaint();
                     });
@@ -283,20 +411,19 @@ impl AppState {
             {
                 let _ = ctx;
                 let mut never = || false;
-                self.tools.trace.job = Some(match run(&img.data, &params, &mut never) {
-                    Ok(t) => Job::Done(t),
-                    Err(e) => Job::Failed(e),
-                });
+                let ran = if chooses {
+                    run_chosen(&img.data, &params, cached, &mut never)
+                } else {
+                    (run(&img.data, &params, &mut never), None)
+                };
+                self.tools.trace.take(ran);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(Job::Running { rx, .. }) = &self.tools.trace.job
             && let Ok(result) = rx.try_recv()
         {
-            self.tools.trace.job = Some(match result {
-                Ok(t) => Job::Done(t),
-                Err(e) => Job::Failed(e),
-            });
+            self.tools.trace.take(result);
         }
     }
 
@@ -325,6 +452,9 @@ impl AppState {
             .source
             .and_then(|l| doc.image(l))
             .map(|img| img.placement.pixel());
+        // The settings scroll in a window as tall as the main one allows;
+        // the status and the buttons stay below them.
+        let tallest = (ctx.content_rect().height() - 190.0).max(120.0);
         let t = &mut self.tools.trace;
         let mut open = true;
         let mut answer = None;
@@ -334,6 +464,11 @@ impl AppState {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(tallest)
+                    .min_scrolled_height(tallest)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
                 use crate::views::canvas::dialog::row;
                 row(ui, "Source", |ui| {
                     let name = images
@@ -370,16 +505,11 @@ ui,
                         t.settings.kind = k;
                     }
                 });
+                if t.settings.kind == Kind::Colours {
+                    colour_rows(ui, t);
+                }
                 let s = &mut t.settings;
-                if s.kind == Kind::Colours {
-                    row(ui, "Colours", |ui| {
-                        ui.add(egui::Slider::new(
-                            &mut s.colours,
-                            2..=locus_trace::MAX_COLOURS as u8,
-                        ))
-                        .on_hover_text("Each colour goes on its own new layer")
-                    });
-                } else {
+                if s.kind != Kind::Colours {
                     row(ui, "Threshold", |ui| {
                         let mut auto = s.level.is_none();
                         crate::theme::checkbox(ui, &mut auto, "Auto (Otsu)");
@@ -426,7 +556,27 @@ ui,
                         )
                     });
                 }
-                if s.kind != Kind::Colours {
+                if s.kind != Kind::Centreline {
+                    row(ui, "Outer edge", |ui| {
+                        crate::theme::checkbox(ui, &mut s.outer, "Outer edge only")
+                            .on_hover_text("Trace each shape's outside and fill its holes")
+                    });
+                    if s.outer && s.kind == Kind::Colours {
+                        row(ui, "Edge around", |ui| {
+                            if let Some(o) = crate::theme::segmented(
+                                ui,
+                                s.outer_kind,
+                                &[
+                                    (Outer::Each, "Each colour"),
+                                    (Outer::Around, "Everything"),
+                                ],
+                            ) {
+                                s.outer_kind = o;
+                            }
+                        });
+                    }
+                }
+                if !t.settings.layer_per_colour() {
                     row(ui, "Output layer", |ui| {
                         let current = t.output.unwrap_or(Output::NewLayer);
                         let name = match current {
@@ -454,6 +604,7 @@ ui,
                             });
                     });
                 }
+                    }));
                 ui.separator();
                 let status = match &t.job {
                     None => "Starting…".to_owned(),
@@ -479,7 +630,11 @@ ui,
                     }
                 };
                 ui.label(status);
+                if t.none_ticked() {
+                    ui.label("Tick at least one colour");
+                }
                 let ready = match &t.job {
+                    _ if t.none_ticked() => Err("Tick at least one colour"),
                     Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
                     Some(Job::Done(_)) => Err("Nothing to add: change the settings"),
                     Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
@@ -506,7 +661,7 @@ ui,
             return;
         };
         let out = t.output.unwrap_or(Output::NewLayer);
-        let gs = groups(img, traced, t.settings.kind, out);
+        let gs = groups(img, traced, t.settings.layer_per_colour(), out);
         let skipped: usize = gs
             .iter()
             .map(|g| locus_doc::reference::refused(&g.shapes))
@@ -538,7 +693,7 @@ ui,
         };
         let s = |p: Vec2| frame.view.to_screen(img.pixel_to_world(p), frame.rect);
         for g in &traced.groups {
-            let c = if t.settings.kind == Kind::Colours {
+            let c = if t.settings.layer_per_colour() {
                 Color32::from_rgb(g.colour[0], g.colour[1], g.colour[2])
             } else {
                 frame.pal.selected
@@ -552,6 +707,75 @@ ui,
                 frame.painter.add(egui::Shape::line(pts, stroke));
             }
         }
+    }
+}
+
+/// The number of colours, and once found, the colours to tick (#858).
+fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
+    use crate::views::canvas::dialog::row;
+    let s = &mut t.settings;
+    let before = s.colours;
+    row(ui, "Colours", |ui| {
+        ui.add(egui::Slider::new(
+            &mut s.colours,
+            2..=locus_trace::MAX_COLOURS as u8,
+        ))
+        .on_hover_text(if s.layer_per_colour() {
+            "Each colour goes on its own new layer"
+        } else {
+            "How many colours to tell apart"
+        })
+    });
+    if s.colours != before && s.off.take().is_some() {
+        t.reset = true;
+    }
+    if !s.chooses() {
+        if ui
+            .button("Find colours")
+            .on_hover_text("List the picture's colours, to leave some out")
+            .clicked()
+        {
+            s.choose = true;
+        }
+        return;
+    }
+    if t.reset {
+        ui.weak("The ticks were reset for the new number of colours");
+    }
+    let Some(palette) = t
+        .palette
+        .as_ref()
+        .filter(|(key, _)| Some(*key) == t.searching && key.2 == t.settings.colours)
+        .map(|(_, p)| p.clone())
+    else {
+        ui.weak("Finding colours…");
+        return;
+    };
+    let mut off = t.settings.off.unwrap_or_else(|| palette.background());
+    for (i, f) in palette.found().iter().enumerate() {
+        ui.horizontal(|ui| {
+            let [r, g, b] = f.colour;
+            let side = ui.spacing().interact_size.y * 0.8;
+            let (swatch, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(swatch, 2.0, Color32::from_rgb(r, g, b));
+            ui.painter().rect_stroke(
+                swatch,
+                2.0,
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            let bit = 1 << f.number;
+            let mut on = off & bit == 0;
+            let name = format!("{} #{r:02x}{g:02x}{b:02x}", i + 1);
+            if crate::theme::checkbox(ui, &mut on, name).changed() {
+                off ^= bit;
+                t.settings.off = Some(off);
+                // The list stays if Outer edge only, which showed it, goes.
+                t.settings.choose = true;
+                t.reset = false;
+            }
+        });
     }
 }
 
@@ -639,7 +863,7 @@ mod tests {
         let mut never = || false;
         let traced = run(&img.data, &Settings::default().params(), &mut never).unwrap();
         assert_eq!(traced.segments(), 4);
-        let gs = groups(&img, &traced, Kind::Threshold, Output::NewLayer);
+        let gs = groups(&img, &traced, false, Output::NewLayer);
         let cmd = shapes_command(c.document(), "Auto trace", &gs).unwrap();
         let before = c.document().entities().len();
         c.apply(&cmd).unwrap();
@@ -698,7 +922,7 @@ mod tests {
                     params.curve.alpha_max = 4.0 / 3.0;
                 }
                 let traced = run(&img.data, &params, &mut || false).unwrap();
-                let gs = groups(&img, &traced, Kind::Threshold, Output::NewLayer);
+                let gs = groups(&img, &traced, false, Output::NewLayer);
                 assert_eq!(locus_doc::reference::refused(&gs[0].shapes), 0);
                 let cmd = shapes_command(c.document(), "Auto trace", &gs).unwrap();
                 c.apply(&cmd)
@@ -743,11 +967,241 @@ mod tests {
             },
             svg: None,
         };
-        let gs = groups(&img, &traced, Kind::Colours, Output::NewLayer);
+        let gs = groups(&img, &traced, true, Output::NewLayer);
         assert_eq!(gs.len(), 2);
         assert!(
             matches!(&gs[0].target, ShapeTarget::NewLayer { name, .. } if name == "Trace #c80000")
         );
         assert_eq!(group_digits(1284), "1 284");
+    }
+
+    /// The window in an egui context of its own, driven by the keyboard and
+    /// read as a screen reader reads it (#858).
+    struct Window {
+        app: AppState,
+        ctx: egui::Context,
+        /// Name, whether it has the keyboard, whether it is disabled.
+        nodes: Vec<(String, bool, bool)>,
+        time: f64,
+        height: f32,
+        /// The lowest edge of the Trace button.
+        trace_bottom: f64,
+    }
+
+    impl Window {
+        fn new(png: &[u8]) -> Self {
+            let mut app = AppState::default();
+            app.load(locus_doc::Document::new());
+            let (cmd, _) =
+                locus_import::reference_command_at(app.document(), "p.png", png, Vec2::ZERO)
+                    .unwrap();
+            app.apply(&cmd).unwrap();
+            app.open_trace(None);
+            app.tools.trace.settings.kind = Kind::Colours;
+            app.tools.trace.settings.colours = 3;
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut w = Self {
+                app,
+                ctx,
+                nodes: Vec::new(),
+                time: 0.0,
+                height: 700.0,
+                trace_bottom: 0.0,
+            };
+            w.settle();
+            w
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, self.height),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let out = self.ctx.run_ui(input, |ui| app.trace_dialog(ui.ctx()));
+            let out = crate::testutil::Cleared::cleared(out);
+            if let Some(u) = out.platform_output.accesskit_update {
+                if let Some(b) = u
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("Trace"))
+                    .and_then(|(_, n)| n.bounds())
+                {
+                    self.trace_bottom = b.y1;
+                }
+                self.nodes = u
+                    .nodes
+                    .iter()
+                    .filter_map(|(id, n)| {
+                        let name = n.label().or(n.value())?.to_owned();
+                        Some((name, *id == u.focus, n.is_disabled()))
+                    })
+                    .collect();
+            }
+        }
+
+        /// Frames until the trace under way is in.
+        fn settle(&mut self) {
+            for _ in 0..1000 {
+                self.frame(Vec::new());
+                self.frame(Vec::new());
+                let t = &self.app.tools.trace;
+                // Closed, or the job in.
+                let done = matches!(t.job, Some(Job::Done(_) | Job::Failed(_)));
+                if done || t.source.is_none() {
+                    self.frame(Vec::new());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the trace never finished");
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.settle();
+        }
+
+        /// Tab to the control named `name` and press Space on it.
+        fn press(&mut self, name: &str) {
+            for _ in 0..60 {
+                if self.nodes.iter().any(|n| n.1 && n.0 == name) {
+                    self.key(egui::Key::Space);
+                    return;
+                }
+                self.key(egui::Key::Tab);
+            }
+            panic!("never reached {name}: {:?}", self.nodes);
+        }
+
+        fn ticks(&self) -> Vec<String> {
+            self.nodes
+                .iter()
+                .filter(|n| n.0.contains(" #"))
+                .map(|n| n.0.clone())
+                .collect()
+        }
+
+        fn layers(&self) -> usize {
+            self.app.tools.trace.done().unwrap().groups.len()
+        }
+    }
+
+    /// Red and blue blocks side by side on white.
+    fn blocks_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(60, 60, |x, y| {
+            let inside = (10..50).contains(&x) && (10..50).contains(&y);
+            image::Rgba(match (inside, x < 30) {
+                (true, true) => [220, 20, 20, 255],
+                (true, false) => [20, 20, 220, 255],
+                _ => [255, 255, 255, 255],
+            })
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn colours_are_chosen_and_the_outer_edge_taken_from_the_keyboard() {
+        let mut w = Window::new(&blocks_png());
+        assert_eq!(w.layers(), 3, "as before, until the colours are found");
+        assert!(w.ticks().is_empty());
+        w.press("Find colours");
+        let ticks = w.ticks();
+        assert_eq!(ticks.len(), 3, "{ticks:?}");
+        assert_eq!(w.layers(), 2, "the white page is left out");
+        let searched = w.app.tools.trace.palette.clone().unwrap().1;
+        let red = ticks
+            .iter()
+            .find(|n| n.ends_with("#dc1414"))
+            .unwrap()
+            .clone();
+        let blue = ticks
+            .iter()
+            .find(|n| n.ends_with("#1414dc"))
+            .unwrap()
+            .clone();
+        w.press(&red);
+        assert_eq!(w.layers(), 1);
+        w.press(&blue);
+        assert_eq!(w.layers(), 0);
+        assert!(w.nodes.iter().any(|n| n.0 == "Tick at least one colour"));
+        assert!(w.nodes.iter().any(|n| n.0 == "Trace" && n.2), "disabled");
+        assert!(
+            Arc::ptr_eq(&searched, &w.app.tools.trace.palette.as_ref().unwrap().1),
+            "ticking never searches again"
+        );
+        w.press(&red);
+        w.press(&blue);
+        w.press("Outer edge only");
+        w.press("Everything");
+        assert_eq!(w.layers(), 1);
+        // Another number of colours: the ticks go back, and it says so.
+        w.press(&red);
+        // The slider comes after the last mode; it has no name of its own.
+        for _ in 0..60 {
+            if w.nodes.iter().any(|n| n.1 && n.0 == "Centreline") {
+                break;
+            }
+            w.key(egui::Key::Tab);
+        }
+        w.key(egui::Key::Tab);
+        w.key(egui::Key::ArrowRight);
+        assert_eq!(w.app.tools.trace.settings.colours, 4, "{:?}", w.nodes);
+        assert_eq!(w.app.tools.trace.settings.off, None);
+        assert!(
+            w.nodes
+                .iter()
+                .any(|n| n.0.starts_with("The ticks were reset"))
+        );
+        w.press("Trace");
+        let doc = w.app.document();
+        let names: Vec<_> = doc
+            .layer_order()
+            .into_iter()
+            .filter_map(|l| doc.layer(l).map(|l| l.name.clone()))
+            .collect();
+        assert!(names.iter().any(|n| n == "Trace"), "{names:?}");
+        assert_eq!(w.app.undo_label(), Some("Auto trace"));
+    }
+    #[test]
+    fn a_long_list_of_colours_scrolls_and_trace_stays_in_view() {
+        let png = {
+            let img = image::RgbaImage::from_fn(160, 160, |x, y| {
+                let i = (x / 40 + 4 * (y / 40)) as u8;
+                image::Rgba([(i % 4) * 80, (i / 4) * 80, 40, 255])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let mut w = Window::new(&png);
+        w.height = 420.0;
+        w.app.tools.trace.settings.colours = 16;
+        w.app.tools.trace.settings.choose = true;
+        w.settle();
+        w.settle();
+        assert!(w.ticks().len() > 8, "{:?}", w.ticks());
+        assert!(
+            w.trace_bottom > 0.0 && w.trace_bottom <= 420.0,
+            "Trace ends at {}",
+            w.trace_bottom
+        );
     }
 }
