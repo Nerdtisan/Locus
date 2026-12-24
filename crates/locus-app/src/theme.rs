@@ -1907,7 +1907,10 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         frame(vec![]);
-        frame(vec![egui::Event::PointerMoved(egui::pos2(16.0, 16.0)), press(true)]);
+        frame(vec![
+            egui::Event::PointerMoved(egui::pos2(16.0, 16.0)),
+            press(true),
+        ]);
         frame(vec![press(false)]);
         frame(vec![]);
         let tiles: Vec<egui::Id> = (0..80usize)

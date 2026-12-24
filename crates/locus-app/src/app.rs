@@ -3087,9 +3087,10 @@ mod clicks {
                                 .layer_ids()
                                 .flat_map(|l| v.prev_pass.widgets.get_layer(l))
                                 .filter(|w| {
-                                    v.prev_pass.widgets.info(w.id).is_some_and(|i| {
-                                        i.role == egui::Role::ComboBox
-                                    })
+                                    v.prev_pass
+                                        .widgets
+                                        .info(w.id)
+                                        .is_some_and(|i| i.role == egui::Role::ComboBox)
                                 })
                                 .filter(|w| w.interact_rect.height() > 8.0)
                                 .map(|w| w.interact_rect)
