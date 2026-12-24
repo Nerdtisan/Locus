@@ -3583,7 +3583,7 @@ mod clicks {
     fn a_command_window_does_not_count_points_as_curves() {
         use crate::modify_tool::{Modify, TransformMode};
         let mut rig = Rig::with_a_selected_line();
-        let mut says = |rig: &mut Rig, tool: Modify| {
+        let says = |rig: &mut Rig, tool: Modify| {
             rig.app.state.set_modify(tool);
             let mut out = rig.frame(Vec::new());
             for _ in 0..3 {
@@ -3614,7 +3614,10 @@ mod clicks {
             .collect();
         rig.app.state.selection.items.set_all(points);
         let tool = Modify::Transform(TransformMode::Move);
-        assert_eq!(says(&mut rig, tool), ["2 points"]);
+        // The Inspector says it too.
+        let said = says(&mut rig, tool);
+        assert!(!said.is_empty());
+        assert!(said.iter().all(|t| t == "2 points"), "{said:?}");
     }
 
     /// #642: Ctrl+F6 and Ctrl+Shift+F6 walk the keyboard focus through the
