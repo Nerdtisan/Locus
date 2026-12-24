@@ -719,7 +719,7 @@ impl AppState {
         let cam = self.view.camera;
         let ctx = ui.ctx();
         // Esc cancels a drag, then leaves the tool.
-        if resp.hovered() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if self.view.esc_here && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.tools.width.drag.take().is_some() {
                 self.tools.width.live = None;
             } else {

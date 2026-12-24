@@ -1071,6 +1071,7 @@ pub fn menu_body<R>(ui: &mut Ui, room: f32, content: impl FnOnce(&mut Ui) -> R) 
         .min_scrolled_height(room)
         .show(ui, |ui| {
             let r = content(ui);
+            tab_into(ui);
             follow_focus(ui);
             r
         })
@@ -1148,6 +1149,8 @@ pub fn pick_one<R>(
     #[allow(clippy::disallowed_methods)] // wrapped here, once
     let shown = combo.show_ui(ui, |ui| {
         let r = content(ui);
+        tab_into(ui);
+        follow_focus(ui);
         let asked = ui.input(|i| {
             i.events
                 .iter()
@@ -1187,13 +1190,96 @@ pub fn pick_one<R>(
     shown
 }
 
+fn before_keys(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("locus.popup.before", ctx.viewport_id()))
+}
+
+/// Tab with a menu, list or colour pop-up open stays with it (#854): into it
+/// from outside, and round from one end to the other; Shift+Tab the other way.
+/// Esc leaves. A pop-up opened with the mouse has nothing focused in it, and
+/// egui's Tab starts at the top of the window, in the menu bar. Called at the
+/// end of a pop-up's content.
+pub fn tab_into(ui: &Ui) {
+    let ctx = ui.ctx();
+    let layer = ui.layer_id();
+    // egui moves Shift+Tab a frame late, and keeps a Tab nothing took for the
+    // next frame: a move made here is made again then.
+    let again = tab_again(ctx);
+    if let Some((for_layer, to)) = ctx.data(|d| d.get_temp::<(egui::LayerId, egui::Id)>(again))
+        && for_layer == layer
+    {
+        ctx.data_mut(|d| d.remove::<(egui::LayerId, egui::Id)>(again));
+        ctx.memory_mut(|m| m.request_focus(to));
+    }
+    let Some(back) = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some(modifiers.shift),
+            _ => None,
+        })
+    }) else {
+        return;
+    };
+    let entries: Vec<egui::Id> = ctx.viewport(|v| {
+        v.this_pass
+            .widgets
+            .get_layer(layer)
+            .filter(|w| w.enabled && w.sense.senses_click() && w.sense.is_focusable())
+            .map(|w| w.id)
+            .collect()
+    });
+    let (Some(&first), Some(&last)) = (entries.first(), entries.last()) else {
+        return;
+    };
+    let (start, end) = if back { (last, first) } else { (first, last) };
+    // Pop-ups, a submenu among them, are the only foreground layers that take
+    // the keyboard.
+    let in_pop_up = |id: Option<egui::Id>| {
+        id.and_then(|id| ctx.read_response(id))
+            .is_some_and(|r| r.layer_id.order == egui::Order::Foreground)
+    };
+    let kept = before_keys(ctx);
+    let before = ctx.data(|d| d.get_temp::<Option<egui::Id>>(kept)).flatten();
+    let wrap = before == Some(end);
+    let enter = !in_pop_up(before) && !in_pop_up(ctx.memory(|m| m.focused()));
+    if wrap || enter {
+        ctx.memory_mut(|m| m.request_focus(start));
+        ctx.data_mut(|d| d.insert_temp(again, (layer, start)));
+        ctx.request_repaint();
+    }
+}
+
+fn tab_again(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("locus.popup.tab", ctx.viewport_id()))
+}
+
+/// A fold arrow's name, and whether what it folds is open (#642).
+pub fn name_fold(toggle: Response, name: &str, open: bool) -> Response {
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let toggle = named(toggle, name);
+    toggle
+        .ctx
+        .accesskit_node_builder(toggle.id, |n| n.set_expanded(open));
+    toggle
+}
+
 /// One Esc does one thing (#854): with a list, menu or colour pop-up open,
 /// Esc shuts it and goes no further, and the keyboard goes back to what
 /// opened it. Called before anything in a viewport reads the keys: egui's
 /// own pop-ups leave the key for the window behind them.
 pub fn esc_shuts_popups(ctx: &egui::Context) {
+    // Where the keyboard was before this frame's keys moved it, for `tab_into`.
+    let before = ctx.memory(|m| m.focused());
+    let kept = before_keys(ctx);
+    ctx.data_mut(|d| d.insert_temp(kept, before));
     let key = egui::Id::unique(("locus.popup.opener", ctx.viewport_id()));
     if !egui::Popup::is_any_open(ctx) {
+        let again = tab_again(ctx);
+        ctx.data_mut(|d| d.remove::<(egui::LayerId, egui::Id)>(again));
         let focused = ctx.memory(|m| m.focused());
         ctx.data_mut(|d| d.insert_temp(key, focused));
         return;
@@ -1204,6 +1290,25 @@ pub fn esc_shuts_popups(ctx: &egui::Context) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
+}
+
+fn last_focus_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique(("locus.focus.last", ctx.viewport_id()))
+}
+
+/// Called at the end of a frame: who has the keyboard, for the next one's
+/// [`last_focus`]. egui takes the focus on Esc before anything runs, so
+/// the frame that reads the key can't ask.
+pub fn note_focus(ctx: &egui::Context) {
+    let key = last_focus_id(ctx);
+    let focused = ctx.memory(|m| m.focused());
+    ctx.data_mut(|d| d.insert_temp(key, focused));
+}
+
+/// Who had the keyboard when the last frame ended.
+pub fn last_focus(ctx: &egui::Context) -> Option<egui::Id> {
+    let key = last_focus_id(ctx);
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten()
 }
 
 /// The modifier keys held when the pointer was released this frame, else
@@ -1367,6 +1472,7 @@ fn picker_scheme(ui: &mut Ui, srgb: &mut [u8; 3]) -> bool {
                     }
                 }
             });
+            follow_focus(ui);
         });
     clicked
 }
@@ -1500,6 +1606,7 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
             if picker_scheme(ui, srgb) {
                 resp.mark_changed();
             }
+            tab_into(ui);
         });
     if ui.is_rect_visible(rect) {
         let t = tokens(ui);
@@ -1756,6 +1863,86 @@ mod tests {
             egui::Popup::is_any_open(&ctx),
             "stays open, as the wheel does"
         );
+    }
+
+    /// #854: a long scheme scrolls, and the colour with the ring is never
+    /// left outside it.
+    #[test]
+    fn the_ringed_colour_of_a_long_scheme_is_in_view() {
+        let ctx = egui::Context::default();
+        let scheme = LibScheme {
+            uid: 2,
+            name: "Long".to_owned(),
+            colours: (0..80)
+                .map(|i| LibColour {
+                    name: String::new(),
+                    rgb: [i, 0, 0],
+                })
+                .collect(),
+        };
+        let mut srgb = [0, 0, 0];
+        let mut clock = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            clock += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(800.0, 800.0),
+                )),
+                time: Some(clock),
+                events,
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    set_picker_scheme(ui.ctx(), Some(&scheme));
+                    swatch(ui, &mut srgb);
+                })
+                .cleared();
+        };
+        let press = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(16.0, 16.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![
+            egui::Event::PointerMoved(egui::pos2(16.0, 16.0)),
+            press(true),
+        ]);
+        frame(vec![press(false)]);
+        frame(vec![]);
+        let tiles: Vec<egui::Id> = (0..80usize)
+            .map(|i| egui::Id::unique(("locus.picker.tile", i)))
+            .collect();
+        let mut seen = 0;
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            for press_nr in 0..100 {
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }]);
+                }
+                for _ in 0..30 {
+                    frame(vec![]);
+                }
+                let focused = ctx.memory(|m| m.focused());
+                if let Some(id) = focused.filter(|id| tiles.contains(id)) {
+                    seen += 1;
+                    let r = ctx.read_response(id).map(|r| (r.interact_rect, r.rect));
+                    assert!(
+                        r.is_some_and(|(shown, all)| shown.height() >= all.height() - 0.5),
+                        "{modifiers:?} {press_nr}: {r:?}"
+                    );
+                }
+            }
+        }
+        assert!(seen > 80, "only {seen} stops on a colour");
     }
 
     #[test]

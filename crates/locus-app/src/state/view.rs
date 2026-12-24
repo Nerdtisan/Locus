@@ -56,6 +56,8 @@ pub struct ViewState {
     /// The canvas rectangle and whether the pointer was over it, last frame.
     pub(crate) rect: egui::Rect,
     pub(crate) pointer_over: bool,
+    /// Whether Esc reaches the drawing this frame (#854).
+    pub(crate) esc_here: bool,
     /// Machine preview on, and its polylines (#176).
     pub(crate) machine_on: bool,
     pub(crate) machine: Vec<MachinePath>,
@@ -155,6 +157,7 @@ impl Default for ViewState {
             close_pt: None,
             rect: egui::Rect::NOTHING,
             pointer_over: false,
+            esc_here: false,
             machine_on: false,
             machine: Vec::new(),
             machine_notes: Vec::new(),

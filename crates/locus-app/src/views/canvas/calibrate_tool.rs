@@ -151,29 +151,21 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        use egui::{Key, Modifiers};
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                let d = &mut self.tools.calibrate;
-                if d.a.is_some() {
-                    // Esc first clears the picks, then leaves.
-                    let layer = d.layer;
-                    d.begin(layer);
-                } else {
-                    self.set_tool(crate::tools::Tool::Select);
-                }
-                return;
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            let d = &mut self.tools.calibrate;
+            if d.a.is_some() {
+                // Esc first clears the picks, then leaves.
+                let layer = d.layer;
+                d.begin(layer);
+            } else {
+                self.set_tool(crate::tools::Tool::Select);
             }
-            if enter {
-                self.calibrate_ok(units);
-                return;
-            }
+            return;
+        }
+        if enter {
+            self.calibrate_ok(units);
+            return;
         }
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let only = self.tools.calibrate.a.and(self.tools.calibrate.layer);

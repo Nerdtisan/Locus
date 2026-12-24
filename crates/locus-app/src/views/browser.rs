@@ -94,16 +94,13 @@ fn section(
             })
             .body(body);
     // Its name, and whether it is open or closed, for a screen reader (#642).
-    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
-    let named = crate::theme::named(toggle, &spoken);
+    let state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    let named = crate::theme::name_fold(toggle, &spoken, state.is_open());
     if take_focus {
         named.request_focus();
         named.scroll_to_me(None);
     }
-    let state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
-    ui.ctx()
-        .accesskit_node_builder(named.id, |n| n.set_expanded(state.is_open()));
     add
 }
 
@@ -197,8 +194,10 @@ impl BrowserView {
                         |ui| state.constraints_ui(ui, settings),
                     );
                 });
-        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, doc_name));
-        crate::theme::named(toggle, doc_name);
+        let open =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
+                .is_open();
+        crate::theme::name_fold(toggle, doc_name, open);
         ui.add_space(6.0);
         ui.weak(
             "Layers hold operation settings only. Style (colour, pen, fill) lives on each object.",

@@ -348,7 +348,7 @@ impl AppState {
                 });
             }
             // Esc leaves Pan, as it leaves any tool.
-            if self.view.pointer_over && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.view.pan_mode = false;
             }
         }
@@ -363,6 +363,7 @@ impl AppState {
             self.abandon_pointer_action();
         }
         self.view.pointer_over = resp.hovered();
+        self.view.esc_here = esc_here(ui.ctx(), &resp);
         self.view.rect = rect;
         self.keep_tab_for_fields(ui, &resp);
         self.canvas_keys(ui, &resp, settings.units);
@@ -811,7 +812,13 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.hovered() || !self.tools.typed.is_empty() {
+        // A half-drawn shape is also finished or dropped by a drawing that has
+        // the keyboard, wherever the pointer is (#854).
+        if resp.hovered()
+            || (resp.has_focus() && self.is_drawing())
+            || (self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+            || !self.tools.typed.is_empty()
+        {
             self.tool_keys(ui, settings.units);
         }
         if self.tool() == Tool::Bezier {
@@ -883,20 +890,19 @@ impl AppState {
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let at = resp.hover_pos().map(|p| self.view.camera.to_world(p, rect));
         self.selection.hover = at.and_then(|w| hit::pick_curve(&self.doc.scene.items, w, tol));
+        // Esc drops a picked corner or offset first, then leaves the tool.
+        if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !self.corner_esc() && !self.offset_esc() {
+                self.tool_event(ToolEvent::Esc, None, units);
+            }
+            return;
+        }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(if self.selection.hover.is_some() {
                 egui::CursorIcon::PointingHand
             } else {
                 egui::CursorIcon::Default
             });
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                // Esc drops a picked corner or offset first, then leaves
-                // the tool.
-                if !self.corner_esc() && !self.offset_esc() {
-                    self.tool_event(ToolEvent::Esc, None, units);
-                }
-                return;
-            }
             if (self.tools.corner_pick.is_some() || self.tools.corner_edit.is_some())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
@@ -975,9 +981,15 @@ impl AppState {
                         tab: drawing,
                         horizontal_arrows: true,
                         vertical_arrows: true,
-                        // Esc clears the selection first (egui would drop
-                        // the focus instead), and lets go once it is empty.
-                        escape: self.selection.items.iter().next().is_some(),
+                        // Esc is the tool's or the selection's first (egui
+                        // would drop the focus instead), and lets go once
+                        // there is neither.
+                        escape: drawing
+                            || self.tool() != Tool::Select
+                            || self.modify().is_some()
+                            || self.view.pan_mode
+                            || self.selection.regions.combine.is_some()
+                            || self.selection.items.iter().next().is_some(),
                     },
                 );
             });
@@ -1565,22 +1577,35 @@ impl AppState {
             self.view.rubber = None;
         }
 
-        if resp.hovered() {
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if esc && self.selection.regions.combine.is_some() {
+        if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.selection.regions.combine.is_some() {
                 self.cancel_combine();
-            } else if esc && self.close_text_dialog() {
+            } else if self.close_text_dialog() {
                 // Esc closes the Text dialog first.
-            } else if esc {
+            } else {
                 self.doc.refusal = None;
                 self.clear_selection();
             }
-            if enter && self.selection.regions.combine.is_some() {
-                self.finish_combine();
-            }
+        }
+        if resp.hovered()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && self.selection.regions.combine.is_some()
+        {
+            self.finish_combine();
         }
     }
+}
+
+/// Does Esc reach the drawing this frame (#854)? With the pointer over it,
+/// or wherever the pointer is when the drawing had the keyboard, or nothing
+/// did. Read from the last frame: Esc takes the focus from a field, and that
+/// press is the field's.
+fn esc_here(ctx: &egui::Context, drawing: &egui::Response) -> bool {
+    drawing.hovered()
+        || match crate::theme::last_focus(ctx) {
+            Some(id) => id == drawing.id,
+            None => ctx.memory(|m| m.top_modal_layer().is_none()),
+        }
 }
 
 /// Where the primary press that this frame's click or drag belongs to
