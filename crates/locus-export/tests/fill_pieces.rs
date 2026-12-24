@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(dead_code)]
+//! Every piece keeps its own colour (#870, second round, SPEC §6.3): a
+//! piece is what visible lines close off, and a click colours it alone.
+
+use locus_doc::boolean::{BooleanResult, result_of};
+use locus_doc::region_fill::RegionFill;
+use locus_doc::{
+    Boolean, BooleanId, Command, Document, EngraveMode, EngraveParams, EntityId, Geom, LayerId,
+    Operation, Sketcher, regions::regions,
+};
+use locus_export::{ExportModel, Shape, prepare};
+use locus_geom::Vec2;
+use locus_region::{BoolOp, RegionKey};
+
+const YELLOW: [u8; 3] = [255, 220, 0];
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+fn add_on(s: &mut Sketcher, layer: LayerId, geom: Geom) -> EntityId {
+    s.apply(&Command::AddEntity {
+        layer,
+        construction: false,
+        style: Default::default(),
+        geom,
+    })
+    .unwrap()
+    .entities[0]
+}
+
+fn point(s: &mut Sketcher, layer: LayerId, x: f64, y: f64) -> EntityId {
+    add_on(
+        s,
+        layer,
+        Geom::Point {
+            pos: Vec2::new(x, y),
+        },
+    )
+}
+
+fn rect(s: &mut Sketcher, layer: LayerId, [x0, y0, x1, y1]: [f64; 4]) {
+    let p = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| point(s, layer, x, y));
+    for i in 0..4 {
+        add_on(
+            s,
+            layer,
+            Geom::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            },
+        );
+    }
+}
+
+/// The circle's centre point.
+fn circle(s: &mut Sketcher, layer: LayerId, (x, y): (f64, f64), radius: f64) -> EntityId {
+    let center = point(s, layer, x, y);
+    add_on(s, layer, Geom::Circle { center, radius });
+    center
+}
+
+fn face(s: &Sketcher, layer: LayerId, p: (f64, f64)) -> RegionKey {
+    regions(s.document())
+        .into_iter()
+        .filter(|r| {
+            result_of(s.document(), &r.key).is_none()
+                && locus_doc::regions::layer_of(s.document(), r) == Some(layer)
+                && r.contains(Vec2::new(p.0, p.1))
+        })
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .unwrap()
+        .key
+}
+
+fn fill(s: &mut Sketcher, key: RegionKey, colour: [u8; 3]) {
+    s.apply(&Command::SetRegionFill {
+        regions: vec![key],
+        fill: Some(RegionFill::colour(colour)),
+    })
+    .unwrap();
+}
+
+struct Joined {
+    s: Sketcher,
+    id: BooleanId,
+    layer: LayerId,
+}
+
+fn engrave() -> Operation {
+    Operation::Engrave(EngraveParams {
+        hatch_spacing: 1.0,
+        hatch_angle: 0.0,
+        mode: EngraveMode::Fill,
+        ..Default::default()
+    })
+}
+
+/// Two overlapping 100 mm squares joined, filled yellow, on a layer doing
+/// `operation`.
+fn joined(follow: bool, operation: Operation) -> Joined {
+    let mut s = Sketcher::new(Document::new());
+    let layer = s
+        .apply(&Command::AddLayer {
+            name: "Art".to_owned(),
+            colour: [0, 0, 0],
+            operation,
+        })
+        .unwrap()
+        .layers[0];
+    rect(&mut s, layer, [0.0, 0.0, 100.0, 100.0]);
+    rect(&mut s, layer, [60.0, 60.0, 160.0, 160.0]);
+    let both = face(&s, layer, (80.0, 80.0));
+    let boolean = Boolean {
+        op: BoolOp::Union,
+        targets: vec![face(&s, layer, (10.0, 10.0)), both.clone()],
+        tools: vec![face(&s, layer, (150.0, 150.0)), both],
+        result: Some(BooleanResult {
+            style: Default::default(),
+            keep_sources: false,
+            fill_over: false,
+        }),
+        follow: None,
+        picked: None,
+    };
+    let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+    s.apply(&Command::SetBooleanFollow { id, on: follow })
+        .unwrap();
+    let key = RegionKey {
+        bounds: vec![id.get()],
+        index: 0,
+    };
+    fill(&mut s, key, YELLOW);
+    Joined { s, id, layer }
+}
+
+fn fill_over(j: &mut Joined, on: bool) {
+    let mut result =
+        j.s.document()
+            .boolean(j.id)
+            .unwrap()
+            .result
+            .clone()
+            .unwrap();
+    result.fill_over = on;
+    j.s.apply(&Command::SetBooleanResult {
+        id: j.id,
+        result: Some(result),
+    })
+    .unwrap();
+}
+
+fn model(j: &Joined) -> ExportModel {
+    prepare(j.s.document(), false).model
+}
+
+fn polyline(shape: &Shape) -> Vec<Vec2> {
+    let n = 256;
+    match shape {
+        Shape::Line(l) => vec![l.a, l.b],
+        Shape::Circle(c) => (0..=n)
+            .map(|i| {
+                let a = f64::from(i) / f64::from(n) * std::f64::consts::TAU;
+                c.center + Vec2::new(a.cos(), a.sin()) * c.radius
+            })
+            .collect(),
+        Shape::Arc(a) => {
+            let c = a.center;
+            let from = (a.start - c).y.atan2((a.start - c).x);
+            let to = (a.end - c).y.atan2((a.end - c).x);
+            let sweep = (to - from).rem_euclid(std::f64::consts::TAU);
+            let r = (a.start - c).length();
+            (0..=n)
+                .map(|i| {
+                    let t = from + sweep * f64::from(i) / f64::from(n);
+                    c + Vec2::new(t.cos(), t.sin()) * r
+                })
+                .collect()
+        }
+        Shape::Cubic(_) => unreachable!("no Béziers here"),
+    }
+}
+
+/// The colour on top at `p`, by the even-odd rule the writers use.
+fn painted(m: &ExportModel, p: (f64, f64)) -> Option<[u8; 3]> {
+    let inside = |shape: &Shape| {
+        polyline(shape)
+            .windows(2)
+            .filter(|w| {
+                (w[0].y > p.1) != (w[1].y > p.1)
+                    && p.0 < w[0].x + (p.1 - w[0].y) / (w[1].y - w[0].y) * (w[1].x - w[0].x)
+            })
+            .count()
+    };
+    m.fills
+        .iter()
+        .rfind(|f| {
+            f.paths
+                .iter()
+                .flat_map(|q| &q.segs)
+                .map(|s| inside(&s.shape))
+                .sum::<usize>()
+                % 2
+                == 1
+        })
+        .map(|f| f.colour)
+}
+
+/// The face a click at `p` takes on the canvas: the smallest there that
+/// isn't hidden under a result.
+fn clicked(s: &Sketcher, p: (f64, f64)) -> RegionKey {
+    let replaced = locus_doc::boolean::replaced(s.document(), s.regions());
+    s.regions()
+        .iter()
+        .filter(|r| r.contains(Vec2::new(p.0, p.1)))
+        .min_by(|a, b| {
+            let under = |r: &locus_region::Region| replaced.hides(&r.key);
+            under(a)
+                .cmp(&under(b))
+                .then(a.area().abs().total_cmp(&b.area().abs()))
+        })
+        .unwrap()
+        .key
+        .clone()
+}
+
+/// **Fill over holes** off and on.
+const OVERS: &[bool] = &[false, true];
+
+/// A click on the face at `p`, choosing `colour`.
+fn click(j: &mut Joined, p: (f64, f64), colour: [u8; 3]) {
+    let k = clicked(&j.s, p);
+    fill(&mut j.s, k, colour);
+}
+
+fn name(c: Option<[u8; 3]>) -> &'static str {
+    match c {
+        Some(RED) => "red",
+        Some(BLUE) => "blue",
+        Some(YELLOW) => "yellow",
+        Some(_) => "other",
+        None => "none",
+    }
+}
+
+/// What the canvas and the export show at `p`.
+fn seen(j: &Joined, p: (f64, f64)) -> String {
+    let key = clicked(&j.s, p);
+    let i = j.s.regions().iter().position(|r| r.key == key).unwrap();
+    let canvas = j.s.region_fills()[i].as_ref().and_then(RegionFill::painted);
+    let export = painted(&model(j), p);
+    if canvas == export {
+        name(export).to_owned()
+    } else {
+        format!("canvas {} / export {}", name(canvas), name(export))
+    }
+}
+
+/// Runs `act` for every Follow and Fill over holes setting, and compares
+/// what is at each point.
+fn pieces(act: impl Fn(&mut Joined), want: &[((f64, f64), Option<[u8; 3]>)]) {
+    let mut wrong = Vec::new();
+    for follow in [true, false] {
+        for &over in OVERS {
+            let mut j = joined(follow, Operation::Draw);
+            fill_over(&mut j, over);
+            act(&mut j);
+            // The joined shape's body keeps its own colour throughout.
+            let want: Vec<_> = want.iter().copied().chain([(BODY, Some(YELLOW))]).collect();
+            let got: Vec<String> = want.iter().map(|&(p, _)| seen(&j, p)).collect();
+            let expected: Vec<&str> = want.iter().map(|&(_, c)| name(c)).collect();
+            if got != expected {
+                wrong.push(format!(
+                    "SEEN follow {follow} over {over}: {got:?} want {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+fn line(j: &mut Joined, a: (f64, f64), b: (f64, f64)) {
+    let (s, l) = (&mut j.s, j.layer);
+    let start = point(s, l, a.0, a.1);
+    let end = point(s, l, b.0, b.1);
+    add_on(s, l, Geom::Line { start, end });
+}
+
+/// A circle of radius 10 on the joined shape's layer.
+fn ring(j: &mut Joined, at: (f64, f64)) -> EntityId {
+    circle(&mut j.s, j.layer, at, 10.0)
+}
+
+/// A point of the joined shape away from everything.
+const BODY: (f64, f64) = (10.0, 80.0);
+/// Across the joined shape's left side.
+const SIDE: (f64, f64) = (0.0, 30.0);
+const SIDE_IN: (f64, f64) = (5.0, 30.0);
+const SIDE_OUT: (f64, f64) = (-5.0, 30.0);
+/// Clear of the joined shape.
+const ALONE: (f64, f64) = (-40.0, 30.0);
+/// An inside corner, where the two squares' sides cross.
+const CORNER: (f64, f64) = (100.0, 60.0);
+const CORNER_OUT: (f64, f64) = (104.0, 56.0);
+const CORNER_IN: [(f64, f64); 3] = [(96.0, 56.0), (96.0, 64.0), (104.0, 64.0)];
+const DISC: (f64, f64) = (30.0, 30.0);
+
+#[test]
+fn c1_crossing_circle_inside_coloured_first() {
+    pieces(
+        |j| {
+            ring(j, SIDE);
+            click(j, SIDE_IN, RED);
+            click(j, SIDE_OUT, BLUE);
+        },
+        &[(SIDE_IN, Some(RED)), (SIDE_OUT, Some(BLUE))],
+    );
+}
+
+#[test]
+fn c2_crossing_circle_outside_coloured_first() {
+    pieces(
+        |j| {
+            ring(j, SIDE);
+            click(j, SIDE_OUT, BLUE);
+            click(j, SIDE_IN, RED);
+        },
+        &[(SIDE_IN, Some(RED)), (SIDE_OUT, Some(BLUE))],
+    );
+}
+
+#[test]
+fn c3_crossing_circle_one_half_only() {
+    pieces(
+        |j| {
+            ring(j, SIDE);
+            click(j, SIDE_OUT, BLUE);
+        },
+        &[(SIDE_IN, Some(YELLOW)), (SIDE_OUT, Some(BLUE))],
+    );
+}
+
+#[test]
+fn c4_line_across_a_circle_on_its_own() {
+    pieces(
+        |j| {
+            ring(j, ALONE);
+            line(j, (-40.0, 10.0), (-40.0, 50.0));
+            click(j, (-45.0, 30.0), RED);
+            click(j, (-35.0, 30.0), BLUE);
+        },
+        &[((-45.0, 30.0), Some(RED)), ((-35.0, 30.0), Some(BLUE))],
+    );
+}
+
+#[test]
+fn c5_line_drawn_across_a_filled_circle_then_one_half_changed() {
+    pieces(
+        |j| {
+            ring(j, ALONE);
+            click(j, ALONE, RED);
+            line(j, (-40.0, 10.0), (-40.0, 50.0));
+            click(j, (-35.0, 30.0), BLUE);
+        },
+        &[((-45.0, 30.0), Some(RED)), ((-35.0, 30.0), Some(BLUE))],
+    );
+}
+
+#[test]
+fn c6_line_across_a_hole() {
+    pieces(
+        |j| {
+            ring(j, DISC);
+            line(j, (30.0, 15.0), (30.0, 45.0));
+            click(j, (25.0, 30.0), RED);
+            click(j, (35.0, 30.0), BLUE);
+        },
+        &[((25.0, 30.0), Some(RED)), ((35.0, 30.0), Some(BLUE))],
+    );
+}
+
+#[test]
+fn c7_line_across_a_crossing_circle() {
+    pieces(
+        |j| {
+            ring(j, SIDE);
+            line(j, (-20.0, 30.0), (20.0, 30.0));
+            click(j, (5.0, 35.0), RED);
+            click(j, (5.0, 25.0), BLUE);
+        },
+        &[((5.0, 35.0), Some(RED)), ((5.0, 25.0), Some(BLUE))],
+    );
+}
+
+fn corner_want(out: [u8; 3], inside: [u8; 3]) -> [((f64, f64), Option<[u8; 3]>); 4] {
+    [
+        (CORNER_OUT, Some(out)),
+        (CORNER_IN[0], Some(inside)),
+        (CORNER_IN[1], Some(inside)),
+        (CORNER_IN[2], Some(inside)),
+    ]
+}
+
+#[test]
+fn c8_corner_circle_is_two_pieces_inside_first() {
+    pieces(
+        |j| {
+            ring(j, CORNER);
+            click(j, CORNER_IN[1], RED);
+            click(j, CORNER_OUT, BLUE);
+        },
+        &corner_want(BLUE, RED),
+    );
+}
+
+#[test]
+fn c9_corner_circle_is_two_pieces_outside_first() {
+    pieces(
+        |j| {
+            ring(j, CORNER);
+            click(j, CORNER_OUT, BLUE);
+            click(j, CORNER_IN[1], RED);
+        },
+        &corner_want(BLUE, RED),
+    );
+}
+
+#[test]
+fn d1_owner_corner_circle_moved_there_then_one_piece_changed() {
+    pieces(
+        |j| {
+            let c = ring(j, DISC);
+            click(j, DISC, RED);
+            drag(j, c, CORNER);
+            click(j, CORNER_OUT, BLUE);
+        },
+        &corner_want(BLUE, RED),
+    );
+}
+
+#[test]
+fn d2_owner_red_hole_and_a_circle_on_another_layer() {
+    pieces(
+        |j| {
+            ring(j, DISC);
+            click(j, DISC, RED);
+            let other = add_layer(&mut j.s);
+            circle(&mut j.s, other, (130.0, 60.0), 20.0);
+            let k = face(&j.s, other, (140.0, 50.0));
+            fill(&mut j.s, k, BLUE);
+        },
+        &[(DISC, Some(RED))],
+    );
+}
+
+#[test]
+fn d3_owner_circle_on_a_side_with_a_line_along_it() {
+    pieces(
+        |j| {
+            ring(j, (30.0, 0.0));
+            line(j, (22.0, 0.0), (38.0, 0.0));
+            click(j, (30.0, 5.0), RED);
+            click(j, (30.0, -5.0), BLUE);
+        },
+        &[((30.0, 5.0), Some(RED)), ((30.0, -5.0), Some(BLUE))],
+    );
+}
+
+#[test]
+fn e1_filled_circle_moved_across_the_side_keeps_its_colour() {
+    pieces(
+        |j| {
+            let c = ring(j, DISC);
+            click(j, DISC, RED);
+            drag(j, c, SIDE);
+        },
+        &[(SIDE_IN, Some(RED)), (SIDE_OUT, Some(RED))],
+    );
+}
+
+#[test]
+fn e2_filled_circle_moved_right_off_the_joined_shape_keeps_its_colour() {
+    pieces(
+        |j| {
+            let c = ring(j, DISC);
+            click(j, DISC, RED);
+            drag(j, c, ALONE);
+        },
+        &[(ALONE, Some(RED))],
+    );
+}
+
+fn add_layer(s: &mut Sketcher) -> LayerId {
+    s.apply(&Command::AddLayer {
+        name: "Second".to_owned(),
+        colour: [0, 0, 0],
+        operation: Operation::Draw,
+    })
+    .unwrap()
+    .layers[0]
+}
+
+fn drag(j: &mut Joined, point: EntityId, to: (f64, f64)) {
+    j.s.begin_drag(point).unwrap();
+    j.s.drag_to(Vec2::new(to.0, to.1)).unwrap();
+    j.s.end_drag().unwrap();
+}
+
+/// A square with no joined shape, and what `act` draws and colours on it.
+fn plain(act: impl Fn(&mut Sketcher, LayerId), want: &[((f64, f64), Option<[u8; 3]>)]) {
+    let mut s = Sketcher::new(Document::new());
+    let l = Document::default_layer();
+    rect(&mut s, l, [0.0, 0.0, 100.0, 100.0]);
+    act(&mut s, l);
+    let m = prepare(s.document(), false).model;
+    let got: Vec<&str> = want.iter().map(|&(p, _)| name(painted(&m, p))).collect();
+    let expected: Vec<&str> = want.iter().map(|&(_, c)| name(c)).collect();
+    assert_eq!(got, expected, "\nSEEN {got:?} want {expected:?}");
+}
+
+fn tap(s: &mut Sketcher, p: (f64, f64), colour: [u8; 3]) {
+    let k = clicked(s, p);
+    fill(s, k, colour);
+}
+
+#[test]
+fn p1_plain_square_and_crossing_circle_three_colours() {
+    plain(
+        |s, l| {
+            circle(s, l, SIDE, 10.0);
+            tap(s, BODY, YELLOW);
+            tap(s, SIDE_IN, RED);
+            tap(s, SIDE_OUT, BLUE);
+        },
+        &[
+            (SIDE_IN, Some(RED)),
+            (SIDE_OUT, Some(BLUE)),
+            (BODY, Some(YELLOW)),
+        ],
+    );
+}
+
+#[test]
+fn p2_plain_square_filled_circle_drawn_across_it_one_half_coloured() {
+    plain(
+        |s, l| {
+            tap(s, BODY, YELLOW);
+            circle(s, l, SIDE, 10.0);
+            tap(s, SIDE_OUT, BLUE);
+        },
+        &[
+            (SIDE_IN, Some(YELLOW)),
+            (SIDE_OUT, Some(BLUE)),
+            (BODY, Some(YELLOW)),
+        ],
+    );
+}
+
+#[test]
+fn p3_plain_square_with_a_line_across_its_inner_circle() {
+    plain(
+        |s, l| {
+            circle(s, l, DISC, 10.0);
+            let a = point(s, l, 30.0, 15.0);
+            let b = point(s, l, 30.0, 45.0);
+            add_on(s, l, Geom::Line { start: a, end: b });
+            tap(s, (25.0, 30.0), RED);
+            tap(s, (35.0, 30.0), BLUE);
+        },
+        &[((25.0, 30.0), Some(RED)), ((35.0, 30.0), Some(BLUE))],
+    );
+}
