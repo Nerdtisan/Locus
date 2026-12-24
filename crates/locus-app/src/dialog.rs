@@ -1105,7 +1105,7 @@ fn note_dialog(ctx: &Context) {
 /// was behind, and someone who can't see the screen would lose their place
 /// (#642). The widget that had the keyboard keeps it: it is the main
 /// window's own state.
-pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
+pub(crate) fn return_focus(ctx: &Context, was_focused: bool) -> bool {
     ctx.data_mut(|d| d.insert_temp(Id::unique(APP_WAS_FOCUSED), was_focused));
     // A modal that has just closed gives the keyboard back to what had it.
     ctx.data_mut(|d| d.remove::<bool>(Id::unique(WAITING)));
@@ -1120,8 +1120,8 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
         .data_mut(|d| d.remove_temp::<Vec<ViewportId>>(Id::unique(DRAWN)))
         .unwrap_or_default();
     bring_back(ctx, modals, before_modals, was_focused, drawn);
-    if before_modals > 0
-        && modals == 0
+    let answered = before_modals > 0 && modals == 0;
+    if answered
         && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
     {
         ctx.memory_mut(|m| m.request_focus(b));
@@ -1135,6 +1135,7 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     if last > 0 && now == 0 && was_focused {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }
+    answered || now < last
 }
 
 /// Once a frame, from [`return_focus`]: when the last question has closed,
