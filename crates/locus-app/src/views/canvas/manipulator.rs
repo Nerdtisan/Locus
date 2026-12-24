@@ -558,10 +558,9 @@ impl AppState {
                 dialog::row(ui, "Objects", |ui| {
                     let text = if reference.is_some() {
                         "Reference".to_owned()
-                    } else if selected == 0 {
-                        "Select geometry".to_owned()
                     } else {
-                        dialog::count(selected, "curve", "curves")
+                        let doc = self.doc.sketcher.document();
+                        dialog::objects(doc, self.selection.items.iter())
                     };
                     clear = dialog::selection(ui, &text, has_target, !has_target).1;
                 });

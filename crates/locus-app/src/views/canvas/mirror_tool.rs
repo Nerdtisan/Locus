@@ -220,7 +220,9 @@ impl AppState {
 
     /// The Mirror command dialog.
     pub(crate) fn mirror_dialog(&mut self, ui: &egui::Ui, rect: Rect) {
-        let selected = self.mirror_sources().len();
+        let sources = self.mirror_sources();
+        let selected = sources.len();
+        let objects = super::dialog::objects(self.doc.sketcher.document(), sources);
         let error = self.mirror_command().err();
         let (mut ok, mut cancel) = (false, false);
         let mut clear = false;
@@ -234,11 +236,7 @@ impl AppState {
                 use super::dialog::{row, selection};
                 let d = &mut self.tools.mirror;
                 row(ui, "Objects", |ui| {
-                    let text = if selected == 0 {
-                        "Select geometry".to_owned()
-                    } else {
-                        super::dialog::count(selected, "curve", "curves")
-                    };
+                    let text = objects.clone();
                     let (pick, x) = selection(ui, &text, selected > 0, !d.picking);
                     if pick {
                         d.picking = false;

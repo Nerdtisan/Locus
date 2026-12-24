@@ -60,6 +60,7 @@ fn section(
 ) -> bool {
     let id = ui.make_persistent_id(("browser", key));
     let mut add = false;
+    let mut fold = false;
     // The Objects heading is read with its count, as it is seen.
     let spoken = match &badge {
         Badge::Count(n) if key == OBJECTS_KEY => format!("{title}, {n}"),
@@ -68,7 +69,7 @@ fn section(
     let (toggle, ..) =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
             .show_header(ui, |ui| {
-                ui.label(title);
+                fold = heading(ui, title);
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| match badge {
@@ -93,6 +94,9 @@ fn section(
                 );
             })
             .body(body);
+    if fold {
+        flip(ui, id, open);
+    }
     // Its name, and whether it is open or closed, for a screen reader (#642).
     let state =
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
@@ -113,10 +117,11 @@ impl BrowserView {
         if go {
             open_now(ui.ctx(), root);
         }
+        let mut fold = false;
         let (toggle, ..) =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
                 .show_header(ui, |ui| {
-                    ui.strong(doc_name);
+                    fold = heading(ui, egui::RichText::new(doc_name).strong());
                 })
                 .body(|ui| {
                     let add = section(
@@ -194,6 +199,9 @@ impl BrowserView {
                         |ui| state.constraints_ui(ui, settings),
                     );
                 });
+        if fold {
+            flip(ui, root, true);
+        }
         let open =
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), root, true)
                 .is_open();
@@ -203,6 +211,23 @@ impl BrowserView {
             "Layers hold operation settings only. Style (colour, pen, fill) lives on each object.",
         );
     }
+}
+
+/// A heading's words. A click on them opens or shuts what is under them, as
+/// the arrow does; true when clicked. The arrow stays the keyboard's stop.
+fn heading(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> bool {
+    let words = egui::Label::new(text)
+        .selectable(false)
+        .sense(egui::Sense::CLICK);
+    ui.add(words).clicked()
+}
+
+/// Open a section that is shut, or shut one that is open.
+fn flip(ui: &Ui, id: egui::Id, open: bool) {
+    let mut s =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    s.toggle(ui);
+    s.store(ui.ctx());
 }
 
 /// Open a collapsing section at once.
