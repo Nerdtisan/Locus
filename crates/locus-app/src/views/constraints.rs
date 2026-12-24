@@ -37,13 +37,15 @@ impl AppState {
                         if let Some(d) = c.dimension() {
                             if c.has_stroke_edge(doc) {
                                 let mut edge = d.edge;
-                                crate::theme::FitsWindow::fits(
+                                crate::theme::pick_one(
+crate::theme::FitsWindow::fits(
                                 egui::ComboBox::from_id_salt(("dim-edge", id)),
                                 ui,
                             )
                             .selected_text(edge.name())
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
+                            .width(96.0),
+ui,
+|ui| {
                                 for e in Edge::ALL {
                                     ui.selectable_value(&mut edge, e, e.name());
                                 }

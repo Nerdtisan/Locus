@@ -247,20 +247,32 @@ thread_local! {
     /// have no save dialog.
     pub(super) static SAVED: std::cell::RefCell<Vec<(String, Vec<u8>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The next save window is cancelled.
+    pub(super) static CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A per-layer export is really written, into this folder, with this
+    /// answer to "Replace existing files?".
+    pub(super) static FOLDER: std::cell::RefCell<Option<(std::path::PathBuf, bool)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-fn intercepted(written: &Written) -> bool {
+fn intercepted(written: &Written) -> Option<bool> {
+    if CANCEL.take() {
+        return Some(false);
+    }
+    if matches!(written, Written::Layers(_)) && FOLDER.with_borrow(Option::is_some) {
+        return None;
+    }
     SAVED.with_borrow_mut(|saved| match written {
         Written::One(done) => saved.push((done.extension.clone(), done.bytes.clone())),
         Written::Layers(files) => saved.extend(files.iter().cloned()),
     });
-    true
+    Some(true)
 }
 
 #[cfg(not(any(test, target_arch = "wasm32")))]
-fn intercepted(_: &Written) -> bool {
-    false
+fn intercepted(_: &Written) -> Option<bool> {
+    None
 }
 
 #[cfg(test)]
@@ -391,15 +403,28 @@ impl FileIo {
                 match (done, order) {
                     (Poll::Done(result), Some(order)) if of_this => {
                         self.background.worker = None;
-                        self.filled(&order);
-                        match result {
+                        self.background.abandon();
+                        let saved = match result {
                             Ok(written) => self.save_export(&order.format, written),
-                            Err(msg) => self.error = Some(msg),
+                            Err(msg) => {
+                                self.error = Some(msg);
+                                false
+                            }
+                        };
+                        // Saved, the window is done with. Cancelled or
+                        // failed, it comes back as it was (#854).
+                        if !order.ask_first {
+                            if saved {
+                                self.export = None;
+                            } else {
+                                self.export_front = true;
+                            }
                         }
                     }
                     (Poll::Died, Some(order)) => {
-                        self.filled(&order);
+                        self.background.abandon();
                         self.error = Some("Could not write the export.".to_owned());
+                        self.export_front = !order.ask_first;
                     }
                     _ => {}
                 }
@@ -522,6 +547,7 @@ impl FileIo {
             drawn: Default::default(),
             profile,
             picker,
+            to_machine: false,
             per_layer,
             accepted: None,
             wait: Default::default(),
@@ -555,7 +581,7 @@ impl FileIo {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn save_export(&mut self, format: &str, written: Written) {
+    fn save_export(&mut self, format: &str, written: Written) -> bool {
         use super::web::Web;
         let stem = self.name.as_deref().map_or("untitled", strip_ext);
         match written {
@@ -578,16 +604,20 @@ impl FileIo {
                         files.len()
                     ));
                 }
-                Err(e) => self.error = Some(format!("Export failed: {e}.")),
+                Err(e) => {
+                    self.error = Some(format!("Export failed: {e}."));
+                    return false;
+                }
             },
         }
+        true
     }
 
     /// Desktop: pick where, ask before replacing files, write each atomically.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_export(&mut self, format: &str, written: Written) {
-        if intercepted(&written) {
-            return;
+    fn save_export(&mut self, format: &str, written: Written) -> bool {
+        if let Some(saved) = intercepted(&written) {
+            return saved;
         }
         match written {
             Written::One(done) => {
@@ -598,12 +628,16 @@ impl FileIo {
                     &done.extension,
                     &filter,
                 ) else {
-                    return;
+                    return false;
                 };
                 match super::write_atomic(&path, &done.bytes) {
                     Ok(()) => self.done = Some(format!("Exported {}", format.to_uppercase())),
-                    Err(msg) => self.error = Some(msg),
+                    Err(msg) => {
+                        self.error = Some(msg);
+                        return false;
+                    }
                 }
+                true
             }
             Written::Layers(files) => self.save_layers(&files),
         }
