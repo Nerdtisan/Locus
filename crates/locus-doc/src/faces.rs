@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use locus_geom::{Aabb, EXPORT_TOL, Vec2};
-use locus_region::{Region, RegionKey};
+use locus_region::{BoolOp, Region, RegionKey, boolean};
 
 use crate::boolean::{Boolean, Picked, PickedArea, result_of};
 use crate::cut_lines::{bbox, detect_by_layer, picked_area, place, sides, touch};
@@ -443,29 +443,63 @@ fn picks_after(
         &keys,
     );
     let area = |a: &PickedArea| match went.get(&a.key) {
-        Some(Went::To(to)) => is
-            .iter()
-            .find(|r| r.key == *to)
-            .map_or_else(|| a.clone(), |r| picked_area(doc, r)),
-        Some(Went::Unsure(_)) => PickedArea {
+        Some(Went::To(to)) => vec![
+            is.iter()
+                .find(|r| r.key == *to)
+                .map_or_else(|| a.clone(), |r| picked_area(doc, r)),
+        ],
+        Some(Went::Unsure(_)) => vec![PickedArea {
             key: RegionKey {
                 bounds: a.key.bounds.clone(),
                 index: BROKEN,
             },
             left: a.left.clone(),
-        },
+        }],
         // Mirrored in place: the number stays, the sides may not.
-        None => is
-            .iter()
-            .find(|r| r.key == a.key)
-            .map_or_else(|| a.clone(), |r| picked_area(doc, r)),
+        None => match is.iter().find(|r| r.key == a.key) {
+            Some(r) => vec![picked_area(doc, r)],
+            None => standing_in(doc, &was, &is, a),
+        },
+    };
+    let side = |areas: &[PickedArea]| {
+        let mut out: Vec<PickedArea> = Vec::new();
+        for n in areas.iter().flat_map(area) {
+            if !out.iter().any(|o| o.key == n.key) {
+                out.push(n);
+            }
+        }
+        out
     };
     let next = Picked {
         removes: p.removes.clone(),
-        targets: p.targets.iter().map(area).collect(),
-        tools: p.tools.iter().map(area).collect(),
+        targets: side(&p.targets),
+        tools: side(&p.tools),
     };
     (next != *p).then_some(next)
+}
+
+/// The picks in place of one whose curves no longer bound a face: two sides
+/// dragged to run together take one another's part in a face (#870). Every
+/// face now more than half inside the old one, or the old pick when none is.
+fn standing_in(doc: &Document, was: &[Region], is: &[Region], a: &PickedArea) -> Vec<PickedArea> {
+    let Some(old) = was.iter().find(|r| r.key == a.key) else {
+        return vec![a.clone()];
+    };
+    let layer = crate::regions::layer_of(doc, old);
+    let old = old.to_area();
+    let found: Vec<PickedArea> = is
+        .iter()
+        .filter(|r| {
+            crate::regions::layer_of(doc, r) == layer
+                && boolean(&r.to_area(), &old, BoolOp::Intersect).area() > 0.5 * r.area().abs()
+        })
+        .map(|r| picked_area(doc, r))
+        .collect();
+    if found.is_empty() {
+        vec![a.clone()]
+    } else {
+        found
+    }
 }
 
 /// The sources of booleans that don't follow their shapes, found again from

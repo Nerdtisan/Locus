@@ -814,7 +814,7 @@ fn grid_box() -> impl proptest::strategy::Strategy<Value = [f64; 4]> {
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
-    /// Ticking **Fill over holes** never changes an outline on any layer,
+    /// Neither a fill nor ticking **Fill over holes** changes an outline on any layer,
     /// with the hole picked with the shape or drawn later, filled or not.
     #[test]
     fn the_box_never_changes_an_outline(
@@ -880,16 +880,294 @@ proptest::proptest! {
             rect(&mut s, l, c);
         }
         rect(&mut s, l, d);
+        let mut j = Joined { s, id, layer: l };
+        let unfilled = outlines_of(&model(&j));
         if filled {
-            for key in inside(&s, c) {
-                if result_of(s.document(), &key).is_none() {
-                    fill(&mut s, key, RED);
+            for key in inside(&j.s, c) {
+                if result_of(j.s.document(), &key).is_none() {
+                    fill(&mut j.s, key, RED);
                 }
             }
         }
-        let mut j = Joined { s, id, layer: l };
         let off = outlines_of(&model(&j));
+        // Nor does a fill: what is cut is the same filled or not.
+        proptest::prop_assert_eq!(&off, &unfilled);
         fill_over(&mut j, true);
         proptest::prop_assert_eq!(outlines_of(&model(&j)), off);
+    }
+}
+
+/// The outline of [`joined`]'s two squares, as one.
+const UNION: [(f64, f64); 8] = [
+    (0.0, 0.0),
+    (100.0, 0.0),
+    (100.0, 60.0),
+    (160.0, 60.0),
+    (160.0, 160.0),
+    (60.0, 160.0),
+    (60.0, 100.0),
+    (0.0, 100.0),
+];
+
+fn off_line(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let d = b - a;
+    let t = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0.0, 1.0);
+    p.distance(a.lerp(b, t))
+}
+
+/// What is wrong with the lines of `m`, where they should be the outline of
+/// the joined squares and the circle, each once: a line twice, one missing or
+/// one that shouldn't be there.
+fn lines_wrong(m: &ExportModel, circle: (Vec2, f64)) -> Option<String> {
+    let twice = locus_export::validate::validate(m)
+        .issues
+        .iter()
+        .filter(|i| i.message.contains("double cut"))
+        .count();
+    if twice > 0 {
+        return Some(format!("{twice} lines twice"));
+    }
+    let drawn: Vec<(Vec2, Vec2)> = m
+        .layers
+        .iter()
+        .flat_map(|l| &l.paths)
+        .flat_map(|q| &q.segs)
+        .flat_map(|s| {
+            let line = polyline(&s.shape);
+            line.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
+        })
+        .collect();
+    let outline: Vec<(Vec2, Vec2)> = (0..UNION.len())
+        .map(|i| {
+            let (a, b) = (UNION[i], UNION[(i + 1) % UNION.len()]);
+            (Vec2::new(a.0, a.1), Vec2::new(b.0, b.1))
+        })
+        .collect();
+    let (centre, r) = circle;
+    let round = |i: u32| {
+        let a = f64::from(i) / 180.0 * std::f64::consts::PI;
+        centre + Vec2::new(a.cos(), a.sin()) * r
+    };
+    let near = |p: Vec2, of: &[(Vec2, Vec2)]| of.iter().any(|&(a, b)| off_line(p, a, b) < 0.05);
+    let along = |(a, b): (Vec2, Vec2)| {
+        let n = (a.distance(b)).ceil() as u32 + 1;
+        (0..n).map(move |i| a.lerp(b, (f64::from(i) + 0.5) / f64::from(n)))
+    };
+    if let Some(p) = outline
+        .iter()
+        .flat_map(|&e| along(e))
+        .chain((0..360).map(round))
+        .find(|&p| !near(p, &drawn))
+    {
+        return Some(format!("no line at {p:?}"));
+    }
+    drawn
+        .iter()
+        .flat_map(|&e| along(e))
+        .find(|&p| !near(p, &outline) && (p.distance(centre) - r).abs() > 0.05)
+        .map(|p| format!("a line at {p:?}"))
+}
+
+/// Where the circle of radius `r` at `centre` is not all red, or red spills
+/// out of it, on the canvas and in the export.
+fn red_wrong(j: &Joined, (centre, r): (Vec2, f64)) -> Option<String> {
+    let m = model(j);
+    for i in 0..8 {
+        let a = (f64::from(i) + 0.4) / 4.0 * std::f64::consts::PI;
+        for (share, red) in [(0.3, true), (0.85, true), (1.2, false)] {
+            let p = centre + Vec2::new(a.cos(), a.sin()) * (r * share);
+            let seen = painted(&m, (p.x, p.y));
+            if (seen == Some(RED)) != red {
+                return Some(format!("export {seen:?} at {p:?}"));
+            }
+            if !red {
+                continue;
+            }
+            let key = clicked(&j.s, (p.x, p.y));
+            let n = j.s.regions().iter().position(|g| g.key == key).unwrap();
+            let canvas = j.s.region_fills()[n].as_ref().and_then(RegionFill::painted);
+            if canvas != Some(RED) {
+                return Some(format!("canvas {canvas:?} at {p:?}"));
+            }
+        }
+    }
+    None
+}
+
+fn drag(j: &mut Joined, point: EntityId, to: (f64, f64)) {
+    j.s.begin_drag(point).unwrap();
+    j.s.drag_to(Vec2::new(to.0, to.1)).unwrap();
+    j.s.end_drag().unwrap();
+}
+
+fn follow(j: &mut Joined, on: bool) {
+    j.s.apply(&Command::SetBooleanFollow { id: j.id, on })
+        .unwrap();
+}
+
+/// Where circles go: corners, crossings of a side, inside and outside.
+const PLACES: [(f64, f64); 10] = [
+    (60.0, 100.0),
+    (100.0, 60.0),
+    (0.0, 0.0),
+    (0.0, 50.0),
+    (100.0, 30.0),
+    (60.0, 130.0),
+    (80.0, 80.0),
+    (30.0, 30.0),
+    (-50.0, 50.0),
+    (130.0, 30.0),
+];
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+    /// A circle on a corner or across a side of a joined shape, drawn there
+    /// or dragged there, filled on any piece: no line twice, none missing,
+    /// and its fill all over it, whatever **Follow shapes** and **Fill over
+    /// holes** are then set to.
+    #[test]
+    fn a_circle_keeps_its_lines_and_its_fill(
+        from in 0usize..10, via in proptest::option::of(0usize..10),
+        to in proptest::option::of(0usize..10), r in 0usize..3,
+        piece in 0usize..4, filled in proptest::bool::weighted(0.8),
+        fill_last in proptest::bool::ANY,
+        off_first in proptest::bool::ANY, off_after in proptest::bool::ANY,
+        back_on in proptest::bool::ANY, over in proptest::bool::ANY,
+    ) {
+        let r = [7.5, 12.5, 25.0][r];
+        let mut j = joined(!off_first, Operation::Draw);
+        let mut at = PLACES[from];
+        let c = circle(&mut j.s, j.layer, at, r);
+        let click = |j: &mut Joined, at: (f64, f64)| {
+            let d = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][piece];
+            let key = clicked(&j.s, (at.0 + d.0 * r / 3.0, at.1 + d.1 * r / 4.0));
+            fill(&mut j.s, key, RED);
+        };
+        if filled && !fill_last {
+            click(&mut j, at);
+        }
+        for stop in [via, to].into_iter().flatten() {
+            at = PLACES[stop];
+            drag(&mut j, c, at);
+        }
+        if filled && fill_last {
+            // Off the circle, the click would fill the joined shape.
+            click(&mut j, at);
+        }
+        if off_after && !off_first {
+            follow(&mut j, false);
+        }
+        if back_on && (off_after || off_first) {
+            follow(&mut j, true);
+        }
+        fill_over(&mut j, over);
+        // A drag that changes which lines cross a shape can drop the fill
+        // from some or all of it, joined or not (#515): filled before one,
+        // only a circle that still has it on every piece is judged.
+        let dragged = via.is_some() || to.is_some();
+        let filled = filled
+            && (fill_last
+                || !dragged
+                || j.s.regions()
+                    .iter()
+                    .filter(|g| {
+                        locus_doc::region_fill::interior_point(g)
+                            .is_some_and(|p| p.distance(Vec2::new(at.0, at.1)) < r)
+                    })
+                    .all(|g| {
+                        let stored = j.s.document().region_fills().get(&g.key);
+                        stored.and_then(RegionFill::painted) == Some(RED)
+                    }));
+        let disc = (Vec2::new(at.0, at.1), r);
+        proptest::prop_assert_eq!(lines_wrong(&model(&j), disc), None);
+        if filled {
+            proptest::prop_assert_eq!(red_wrong(&j, disc), None);
+        }
+        // Another edit works the sources out again.
+        circle(&mut j.s, j.layer, (300.0, 300.0), 5.0);
+        if filled {
+            proptest::prop_assert_eq!(red_wrong(&j, disc), None);
+        }
+    }
+}
+
+fn point_at(s: &Sketcher, p: (f64, f64)) -> EntityId {
+    s.document()
+        .entities()
+        .iter()
+        .find(|(id, _)| {
+            s.document()
+                .point_pos(*id)
+                .is_some_and(|at| at.distance(Vec2::new(p.0, p.1)) < 1e-6)
+        })
+        .map(|(id, _)| id)
+        .unwrap()
+}
+
+/// The owner's drawing: a square's side dragged onto the other's, so the two
+/// run along one another at the corner the circle is on.
+#[test]
+fn a_circle_where_two_sides_run_together_writes_no_line_twice() {
+    for on in [true, false] {
+        let mut j = joined(on, Operation::Draw);
+        for y in [0.0, 100.0] {
+            let p = point_at(&j.s, (0.0, y));
+            drag(&mut j, p, (60.0, y));
+        }
+        circle(&mut j.s, j.layer, (60.0, 100.0), 10.0);
+        let k = clicked(&j.s, (55.0, 105.0));
+        fill(&mut j.s, k, RED);
+        let twice = locus_export::validate::validate(&model(&j))
+            .issues
+            .iter()
+            .filter(|i| i.message.contains("double cut"))
+            .count();
+        assert_eq!(twice, 0, "follow {on}");
+        assert_eq!(red_wrong(&j, (Vec2::new(60.0, 100.0), 10.0)), None);
+    }
+}
+
+/// A circle left on a side that then moves away stays itself: its inner half
+/// was a source, and the whole circle must not take that half's place.
+#[test]
+fn a_circle_left_behind_by_a_side_is_not_joined() {
+    for off_first in [true, false] {
+        let mut j = joined(!off_first, Operation::Draw);
+        let c = circle(&mut j.s, j.layer, DISC, 10.0);
+        let k = clicked(&j.s, DISC);
+        fill(&mut j.s, k, RED);
+        if !off_first {
+            follow(&mut j, false);
+        }
+        drag(&mut j, c, (0.2, 50.0));
+        for y in [0.0, 100.0] {
+            let p = point_at(&j.s, (0.0, y));
+            drag(&mut j, p, (60.0, y));
+        }
+        assert_eq!(
+            red_wrong(&j, (Vec2::new(0.2, 50.0), 10.0)),
+            None,
+            "off first {off_first}"
+        );
+    }
+}
+
+/// Turning **Follow shapes** off and on again takes in no circle drawn since:
+/// followed, it would no longer be cut. And one that hidden lines split takes
+/// its fill all over.
+#[test]
+fn following_again_leaves_a_circle_its_line_and_its_fill() {
+    for from in [(80.0, 80.0), (60.0, 100.0)] {
+        let mut j = joined(true, Operation::Draw);
+        let c = circle(&mut j.s, j.layer, from, 25.0);
+        drag(&mut j, c, (80.0, 80.0));
+        let disc = (Vec2::new(80.0, 80.0), 25.0);
+        follow(&mut j, false);
+        follow(&mut j, true);
+        assert_eq!(lines_wrong(&model(&j), disc), None, "{from:?}");
+        let k = clicked(&j.s, (90.0, 90.0));
+        fill(&mut j.s, k, RED);
+        assert_eq!(red_wrong(&j, disc), None, "{from:?}");
     }
 }

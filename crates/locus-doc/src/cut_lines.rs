@@ -574,6 +574,43 @@ pub(crate) fn picks(doc: &Document, b: &Boolean) -> Picked {
     }
 }
 
+/// What a boolean that followed `f` keeps as its picks once it stops (#870):
+/// the faces its shapes' own curves make. A shape drawn across them was never
+/// picked, so no pick may name it. `None` when a source is no shape.
+pub(crate) fn followed_picks(doc: &Document, f: &Follow) -> Option<[Vec<PickedArea>; 2]> {
+    let mut named = BTreeSet::new();
+    for s in f.sources() {
+        match s {
+            Source::Shape { outline, holes } => {
+                named.extend(outline.iter().chain(holes.iter().flatten()).copied());
+            }
+            Source::Region(_) => return None,
+        }
+    }
+    let faces = detect_by_layer(doc, &named);
+    let inside = |ids: &[u64], p: Vec2| {
+        detect_by_layer(doc, &ids.iter().copied().collect())
+            .iter()
+            .any(|r| r.outer.winding(p) != 0)
+    };
+    Some([&f.targets, &f.tools].map(|side| {
+        faces
+            .iter()
+            .filter(|r| {
+                interior_point(r).is_some_and(|p| {
+                    side.iter().any(|s| match s {
+                        Source::Shape { outline, holes } => {
+                            inside(outline, p) && !holes.iter().any(|h| inside(h, p))
+                        }
+                        Source::Region(_) => false,
+                    })
+                })
+            })
+            .map(|r| picked_area(doc, r))
+            .collect()
+    }))
+}
+
 /// The face of `others` where `face` is, on its layer.
 fn same_face(doc: &Document, face: &Region, others: &[Region]) -> Option<PickedArea> {
     let layer = crate::regions::layer_of(doc, face);

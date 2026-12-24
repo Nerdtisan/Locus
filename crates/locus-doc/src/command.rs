@@ -1624,8 +1624,11 @@ fn exec(
                     let mut cache = crate::regions::RegionCache::default();
                     let regions = crate::regions::regions_with(doc, &mut cache);
                     let shapes = crate::shapes::Shapes::find(doc, &regions, cache.curves());
-                    let f = crate::follow::of(doc, &regions, &shapes, &before)
+                    let mut f = crate::follow::of(doc, &regions, &shapes, &before)
                         .map_err(|e| DocError::Invalid(e.to_string()))?;
+                    if let Some(p) = &before.picked {
+                        crate::follow::without_later(&mut f, p);
+                    }
                     Some(f)
                 } else {
                     None
@@ -1650,6 +1653,10 @@ fn exec(
                         removes.extend(&picked.removes);
                     }
                     picked.removes = removes.into_iter().collect();
+                    if let Some([targets, tools]) = crate::cut_lines::followed_picks(doc, f) {
+                        picked.targets = targets;
+                        picked.tools = tools;
+                    }
                     after.picked = Some(picked);
                 }
                 let p = Patch::Boolean {

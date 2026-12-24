@@ -605,20 +605,21 @@ fn replaced_where(
         let result = doc.boolean(id).and_then(|b| b.result.as_ref());
         want(id) && result.is_some_and(|r| !r.keep_sources)
     };
-    sources.retain(|k, _| !shown.faces.contains(k));
-    if sources.is_empty() {
-        return Replaced {
-            met: shown.met,
-            ..Replaced::default()
-        };
-    }
-    // The lines are cut as though every hole were covered; a hole that stays
-    // itself then keeps all of its own.
+    // The lines are cut as though every source and hole were covered, so no
+    // fill changes what is cut; a hole that stays itself then keeps all of
+    // its own.
     let mut cutting = sources.clone();
+    sources.retain(|k, _| !shown.faces.contains(k));
     for (k, id) in &shown.holes {
         if replaces(id) {
             cutting.entry(k.clone()).or_insert(*id);
         }
+    }
+    if cutting.is_empty() {
+        return Replaced {
+            met: shown.met,
+            ..Replaced::default()
+        };
     }
     let cut = crate::cut_lines::cut(doc, regions, &cutting);
     let mut replaced = Replaced {
@@ -724,23 +725,36 @@ pub(crate) fn carry(
     if moved.is_empty() {
         return Vec::new();
     }
-    let remap = |keys: &[RegionKey]| -> Vec<RegionKey> {
+    // A face made of nothing a boolean was picked from is a shape drawn
+    // since, not where its source went (#870). A side left with nothing
+    // stays as it was.
+    let remap = |keys: &[RegionKey], own: &BTreeSet<u64>| -> Vec<RegionKey> {
         let mut out: Vec<RegionKey> = Vec::new();
         for k in keys {
             for n in moved.get(k).map_or_else(|| vec![k.clone()], Clone::clone) {
-                if !out.contains(&n) {
+                let foreign =
+                    n != *k && !own.is_empty() && !n.bounds.iter().any(|c| own.contains(c));
+                if !foreign && !out.contains(&n) {
                     out.push(n);
                 }
             }
         }
-        out
+        if out.is_empty() { keys.to_vec() } else { out }
     };
     doc.booleans
         .iter()
         .filter(|(_, b)| b.follow.is_none())
         .filter_map(|(id, b)| {
-            let targets = remap(&b.targets);
-            let tools = remap(&b.tools);
+            let own: BTreeSet<u64> = b.picked.as_ref().map_or_else(BTreeSet::new, |p| {
+                p.targets
+                    .iter()
+                    .chain(&p.tools)
+                    .flat_map(|a| a.key.bounds.iter().copied())
+                    .chain(p.removes.iter().copied())
+                    .collect()
+            });
+            let targets = remap(&b.targets, &own);
+            let tools = remap(&b.tools, &own);
             (targets != b.targets || tools != b.tools).then(|| {
                 (
                     *id,
