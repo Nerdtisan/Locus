@@ -70,7 +70,7 @@ impl Default for Settings {
             choose: false,
             off: None,
             outer: false,
-            outer_kind: Outer::Each,
+            outer_kind: Outer::Around,
         }
     }
 }
@@ -1149,7 +1149,11 @@ mod tests {
         );
         w.press(&red);
         w.press(&blue);
+        // Starts on one edge round everything.
         w.press("Outer edge only");
+        assert_eq!(w.layers(), 1);
+        w.press("Each colour");
+        assert_eq!(w.layers(), 2);
         w.press("Everything");
         assert_eq!(w.layers(), 1);
         // Another number of colours: the ticks go back, and it says so.

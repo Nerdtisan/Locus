@@ -304,7 +304,7 @@ AUTO TRACE                                                  [×]
 
 - **Preview:** it refreshes after each change, cancelling any trace still running. A status line shows progress; there is no time limit in core (§3), only a step budget.
 - **Choosing colours (#858):** **Find colours** lists the picture's colours, each ticked or not; only ticked colours are traced. A near-white colour that is most of the picture's edge starts unticked. A new number of colours resets the ticks, and the dialog says so. Unticking never searches the colours again.
-- **Outer edge only (#858):** holes are filled before outlining, after speckles are dropped. In Colours mode it is **Each colour** (one new layer each) or **Everything** (one edge round them all, black, on the chosen output layer). Not for Centreline.
+- **Outer edge only (#858):** holes are filled before outlining, after speckles are dropped. In Colours mode it is **Each colour** (one new layer each) or **Everything** (one edge round them all, black, on the chosen output layer), which it starts on. Not for Centreline.
 - **Bounds:** above the entity limit, Trace is disabled with "Too many curves (240 000 > 200 000): raise smoothing or speckle size".
 - **Trace** is one `TraceImage` step. The result is ordinary geometry at the reference's scale. **Colours** mode puts each colour on its own new layer.
 - **Esc** cancels the dialog. Tracing never changes the reference.
