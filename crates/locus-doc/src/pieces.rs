@@ -12,7 +12,7 @@ use crate::ids::{BooleanId, EntityId, LayerId};
 use crate::region_fill::interior_point;
 use crate::regions::region_curves_of;
 use locus_geom::{Aabb, Vec2};
-use locus_region::{Region, RegionKey, Seg, Shape};
+use locus_region::{Area, BoolOp, Loop, Region, RegionKey, Seg, Shape};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How near a point must be to a line to lie on it. Coarser than [`locus_region::SNAP`]:
@@ -36,6 +36,9 @@ pub struct Piece {
     pub under: bool,
     /// The result whose body it is, or is a part of where lines split it.
     pub part_of: Option<BooleanId>,
+    /// Its faces as one area, where it is coloured as one and has more than
+    /// one: it is painted so, and a gradient runs across the whole.
+    pub shape: Option<Region>,
 }
 
 impl Piece {
@@ -59,6 +62,60 @@ impl Pieces {
     pub fn of(&self, face: &RegionKey) -> Option<&Piece> {
         self.of.get(face).map(|&i| &self.list[i])
     }
+
+    /// What is painted for `regions[i]`, and what knockouts leave of it:
+    /// itself, or, for the first face of a piece, the whole piece. `None`
+    /// for the piece's other faces.
+    #[must_use]
+    pub fn painted<'a>(
+        &'a self,
+        regions: &'a [Region],
+        i: usize,
+        knocked: &[Option<Area>],
+    ) -> Option<(&'a Region, Option<Area>)> {
+        let r = &regions[i];
+        let left = |i: usize| knocked.get(i).and_then(Option::as_ref);
+        let whole = self.of(&r.key).and_then(|p| Some((p, p.shape.as_ref()?)));
+        let Some((piece, shape)) = whole else {
+            return Some((r, left(i).cloned()));
+        };
+        if piece.faces.first() != Some(&r.key) {
+            return None;
+        }
+        let faces: Vec<usize> = piece
+            .faces
+            .iter()
+            .filter_map(|k| regions.binary_search_by(|o| o.key.cmp(k)).ok())
+            .collect();
+        let cut = faces.iter().any(|&i| left(i).is_some()).then(|| {
+            let loops = faces.iter().flat_map(|&i| match left(i) {
+                Some(a) => a.loops.clone(),
+                None => loops_of(&regions[i]),
+            });
+            union(loops.collect())
+        });
+        Some((shape, cut))
+    }
+}
+
+fn loops_of(r: &Region) -> Vec<Loop> {
+    std::iter::once(&r.outer).chain(&r.holes).cloned().collect()
+}
+
+fn union(loops: Vec<Loop>) -> Area {
+    locus_region::boolean(&Area { loops }, &Area::default(), BoolOp::Union)
+}
+
+/// `faces`, which share their edges, as one region.
+fn merged(faces: &[&Region]) -> Option<Region> {
+    let mut loops = union(faces.iter().flat_map(|r| loops_of(r)).collect()).loops;
+    let size = |l: &Loop| l.area().abs();
+    let outer = (0..loops.len()).max_by(|&a, &b| size(&loops[a]).total_cmp(&size(&loops[b])))?;
+    Some(Region {
+        key: faces.first()?.key.clone(),
+        outer: loops.remove(outer),
+        holes: loops,
+    })
 }
 
 /// Boxes by left side, to find those near a point or another box.
@@ -268,6 +325,7 @@ fn on_layer(
     for i in 0..faces.len() {
         grouped.entry(root(&mut parent, i)).or_default().push(i);
     }
+    let first_of_layer = out.list.len();
     // Each result's plain pieces: in it, and in no shape that wasn't picked.
     let mut plain: HashMap<&RegionKey, Vec<(usize, BooleanId)>> = HashMap::new();
     for group in grouped.into_values() {
@@ -316,6 +374,7 @@ fn on_layer(
             body: false,
             under: under.is_some() || in_hole,
             part_of: None,
+            shape: None,
         });
     }
     // One plain piece is the body; lines that split it make pieces of their
@@ -326,6 +385,16 @@ fn on_layer(
         }
         if let [(n, _)] = parts[..] {
             out.list[n].body = true;
+        }
+    }
+    for piece in &mut out.list[first_of_layer..] {
+        if piece.faces.len() > 1 && piece.own() {
+            let own: Vec<&Region> = faces
+                .iter()
+                .filter(|r| piece.faces.contains(&r.key))
+                .copied()
+                .collect();
+            piece.shape = merged(&own);
         }
     }
 }

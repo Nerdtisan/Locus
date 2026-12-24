@@ -905,8 +905,14 @@ impl AppState {
     )> {
         let f = self.resolved_fill(&r.key)?;
         f.painted()?;
+        // A piece has one gradient across all of it (#870).
+        let key = self.piece_key(&r.key);
+        let r = self
+            .piece(&r.key)
+            .and_then(|p| p.shape.as_ref())
+            .unwrap_or(r);
         // While a handle is dragged, the gradient it makes (#436).
-        let g = match self.gradient_preview(&r.key) {
+        let g = match self.gradient_preview(&key) {
             Some(g) => g.clone(),
             None => *f.gradient?,
         };
@@ -1652,21 +1658,31 @@ impl AppState {
             let doc = self.doc.sketcher.document();
             let filled = self.region_paint_order();
             let knocked = self.knocked_out_regions();
+            let pieces = &self.doc.scene.replaced.pieces;
             for &i in filled {
-                let r = &self.regions()[i];
                 // A boolean's sources aren't painted (#602): its result is.
-                if self.doc.scene.replaced.regions.contains(&r.key) {
+                if self
+                    .doc
+                    .scene
+                    .replaced
+                    .regions
+                    .contains(&self.regions()[i].key)
+                {
                     continue;
                 }
+                // A piece is painted once, whole (#870).
+                let Some((r, left)) = pieces.painted(self.regions(), i, knocked) else {
+                    continue;
+                };
                 if !hidden.is_empty()
                     && locus_doc::regions::layer_of(doc, r).is_some_and(|l| hidden.contains(&l))
                 {
                     continue;
                 }
                 // What knockouts leave of it (#459).
-                let loops = match knocked.get(i) {
-                    Some(Some(a)) => a.loops.clone(),
-                    _ => region_loops(r),
+                let loops = match left {
+                    Some(a) => a.loops,
+                    None => region_loops(r),
                 };
                 // A gradient (#436), sampled per piece of each span.
                 if let Some((g, frame, opacity)) = self.region_gradient(r) {

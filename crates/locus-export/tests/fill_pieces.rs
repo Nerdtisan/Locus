@@ -637,3 +637,31 @@ fn a_line_across_the_body_leaves_the_joined_shape_one() {
         }
     }
 }
+
+/// A piece of several faces is one fill, and its gradient runs across it.
+#[test]
+fn a_piece_is_painted_as_one_with_one_gradient() {
+    let mut j = joined(true, Operation::Draw);
+    let at = |p: (f64, f64)| Vec2::new(p.0, p.1);
+    // A circle on the inside corner: the lines through it are hidden, so
+    // its inner part is one piece of several faces.
+    ring(&mut j, CORNER);
+    let key = clicked(&j.s, CORNER_IN[0]);
+    let mut fill = RegionFill::colour([255, 0, 0]);
+    fill.gradient = Some(Box::new(locus_doc::gradient::Gradient::linear_from([
+        255, 0, 0,
+    ])));
+    j.s.apply(&Command::SetRegionFill {
+        regions: vec![key],
+        fill: Some(fill),
+    })
+    .unwrap();
+    let m = model(&j);
+    let over: Vec<_> = m.fills.iter().filter(|f| f.gradient.is_some()).collect();
+    assert_eq!(over.len(), 1);
+    let frame = over[0].gradient.as_ref().unwrap().1;
+    for p in CORNER_IN {
+        let uv = frame.to_frame(at(p));
+        assert!((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y));
+    }
+}

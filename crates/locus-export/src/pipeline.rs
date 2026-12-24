@@ -2132,7 +2132,7 @@ fn collect_fills(
         Some(d) => d.fills.to_vec(),
         None => locus_doc::region_fill::resolve(doc, regions),
     };
-    let mut knocked = match drawn {
+    let knocked = match drawn {
         Some(d) => d.knocked.to_vec(),
         None => {
             let cut = locus_doc::text_regions::cut_out(doc, regions);
@@ -2144,20 +2144,19 @@ fn collect_fills(
     locus_doc::regions::paint_order(doc, regions)
         .into_iter()
         .filter_map(|i| {
-            let r = &regions[i];
             // A boolean's sources aren't painted (#602).
-            if replaced.regions.contains(&r.key) {
+            if replaced.regions.contains(&regions[i].key) {
                 return None;
             }
+            // A piece is painted once, whole (#870).
+            let (r, left) = replaced.pieces.painted(regions, i, &knocked)?;
             let fill = fills[i].take()?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, r)?;
             let l = layers.iter_mut().find(|l| l.id == layer)?;
             // What knockouts leave of it (#459); its frame stays the whole
             // region's.
-            let area = knocked[i]
-                .take()
-                .unwrap_or_else(|| crate::gradient_hatch::area_of(r));
+            let area = left.unwrap_or_else(|| crate::gradient_hatch::area_of(r));
             let hatch = fill
                 .gradient
                 .as_deref()
