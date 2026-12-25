@@ -3,7 +3,7 @@
 //! (#858): [`find_colours`] does the search, [`trace_palette`] the outlines.
 
 use crate::bitmap::{self, Pixels};
-use crate::{Budget, Limits, Mode, Outlines, Params, TraceError, Traced, finish};
+use crate::{Budget, Filters, Limits, Mode, Outlines, Params, TraceError, Traced, finish, prepare};
 
 /// The label of a see-through pixel: no colour's.
 const NONE: u8 = u8::MAX;
@@ -50,8 +50,8 @@ impl Palette {
     }
 }
 
-/// Find `count` colours in an RGBA8 image. See-through pixels are none of
-/// them.
+/// Find `count` colours in an RGBA8 image, after `filters`. See-through
+/// pixels are none of them.
 ///
 /// # Errors
 /// [`TraceError`]: bad input, the budget exceeded, or cancelled.
@@ -60,10 +60,11 @@ pub fn find_colours(
     height: u32,
     rgba: &[u8],
     count: u8,
+    filters: Filters,
     limits: &Limits,
     budget: &mut Budget,
 ) -> Result<Palette, TraceError> {
-    let px = Pixels::from_rgba(width, height, rgba, limits.max_pixels, budget)?;
+    let px = prepare(width, height, rgba, filters, limits, budget)?;
     let (w, h) = (px.width, px.height);
     let solid: Vec<[u8; 3]> = px
         .rgb

@@ -20,12 +20,16 @@ mod centreline;
 mod curve;
 mod decompose;
 mod doubles;
+mod filter;
 mod palette;
+mod picture;
 
 pub use bitmap::{Bitmap, otsu};
 pub use curve::CurveParams;
 pub use decompose::{LatticePath, decompose};
+pub use filter::{Filters, MAX_RADIUS, apply as apply_filters};
 pub use palette::{Found, Palette, find_colours, trace_palette};
+pub use picture::{MAX_PICTURE_SIDE, Picture, dark_picture, fill_picture};
 
 use locus_geom::Vec2;
 
@@ -165,6 +169,9 @@ pub struct Params {
     pub off: Option<u16>,
     /// Not for Centreline.
     pub outer: Option<Outer>,
+    /// Run over the picture before the mode. [`trace_palette`] doesn't
+    /// read them: [`find_colours`] was given its own.
+    pub filters: Filters,
 }
 
 impl Default for Params {
@@ -177,6 +184,7 @@ impl Default for Params {
             pixel_mm: Vec2::new(1.0, 1.0),
             off: None,
             outer: None,
+            filters: Filters::default(),
         }
     }
 }
@@ -253,7 +261,7 @@ pub fn trace(
     limits: &Limits,
     budget: &mut Budget,
 ) -> Result<Traced, TraceError> {
-    let px = bitmap::Pixels::from_rgba(width, height, rgba, limits.max_pixels, budget)?;
+    let px = prepare(width, height, rgba, params.filters, limits, budget)?;
     let (w, h) = (px.width, px.height);
     let mut out = Outlines::new(params, px.factor);
     let mut groups = Vec::new();
@@ -305,6 +313,23 @@ pub fn trace(
         }
     }
     finish(groups, px.factor, out.doubled, limits)
+}
+
+/// The picture as it is traced: shrunk to the limit, then filtered.
+pub(crate) fn prepare(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    filters: Filters,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<bitmap::Pixels, TraceError> {
+    let mut px = bitmap::Pixels::from_rgba(width, height, rgba, limits.max_pixels, budget)?;
+    if filters != Filters::default() {
+        let filters = filters.shrunk(px.factor);
+        filter::apply(px.width, px.height, &mut px.rgb, filters, budget)?;
+    }
+    Ok(px)
 }
 
 /// Makes the outlines of one bitmap after another.

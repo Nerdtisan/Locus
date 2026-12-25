@@ -380,6 +380,7 @@ mod choosing {
             60,
             rgba,
             count,
+            Filters::default(),
             &Limits::default(),
             &mut Budget::new(u64::MAX),
         )
@@ -513,7 +514,9 @@ mod choosing {
     #[test]
     fn the_search_and_the_outlines_keep_to_the_budget_and_stop_when_told() {
         let rgba = image(ring);
-        let short = find_colours(60, 60, &rgba, 2, &Limits::default(), &mut Budget::new(100));
+        let off = Filters::default();
+        let limits = Limits::default();
+        let short = find_colours(60, 60, &rgba, 2, off, &limits, &mut Budget::new(100));
         assert_eq!(short.unwrap_err(), TraceError::Budget);
         let p = palette(&rgba, 2);
         let params = Params {
@@ -523,5 +526,57 @@ mod choosing {
         };
         let short = trace_palette(&p, &params, &Limits::default(), &mut Budget::new(100));
         assert_eq!(short.unwrap_err(), TraceError::Budget);
+    }
+
+    /// A low pass takes noise out, and a high pass finds a square on paper
+    /// that gets darker across the picture.
+    #[test]
+    fn filters_clean_the_picture_before_it_is_traced() {
+        let run = |rgba: &[u8], filters: Filters| {
+            let params = Params {
+                speckle: 0,
+                filters,
+                ..Params::default()
+            };
+            let limits = Limits::default();
+            let mut budget = Budget::new(u64::MAX);
+            trace(60, 60, rgba, &params, &limits, &mut budget).unwrap()
+        };
+        // Single dark dots, scattered over the white page.
+        let noisy = image(|x, y| {
+            if inside(x, y, 20, 40) || (x % 9 == 4 && y % 9 == 4 && !inside(x, y, 15, 45)) {
+                [0, 0, 0, 255]
+            } else {
+                WHITE
+            }
+        });
+        let low = Filters {
+            low: Some(3),
+            high: None,
+        };
+        assert!(run(&noisy, Filters::default()).groups[0].paths.len() > 10);
+        assert_eq!(run(&noisy, low).groups[0].paths.len(), 1);
+        // Paper from light to dark: one level takes the dark side for ink.
+        let shaded = image(|x, y| {
+            let paper = 240 - (x * 3) as u8;
+            let v = if inside(x, y, 6, 14) { paper - 60 } else { paper };
+            [v, v, v, 255]
+        });
+        let high = Filters {
+            low: None,
+            high: Some(12),
+        };
+        let span = |t: &Traced| {
+            t.groups[0]
+                .paths
+                .iter()
+                .flat_map(|p| &p.segments)
+                .map(|s| s.at(0.0).x)
+                .fold(0.0, f64::max)
+        };
+        assert!(span(&run(&shaded, Filters::default())) > 40.0);
+        let found = run(&shaded, high);
+        assert_eq!(found.groups[0].paths.len(), 1);
+        assert!(span(&found) < 16.0, "{}", span(&found));
     }
 }

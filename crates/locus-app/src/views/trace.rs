@@ -4,7 +4,8 @@
 //! (`locus-trace`).
 //!
 //! Insert ▸ Auto trace… (or the reference's Inspector) opens a dialog with
-//! the mode, threshold, colours, speckles, corners, simplify and tolerance. Every
+//! the mode, threshold, colours, filters, speckles, corners, simplify and
+//! tolerance, and an outline or solid preview (#858). Every
 //! change starts a new trace in the background (a worker thread on the
 //! desktop, cancelling the one still running; inline on the web, where
 //! there are no threads), and the result is drawn over the reference as a
@@ -21,7 +22,8 @@ use locus_doc::reference::{ImportShape, ShapeGroup, ShapeTarget, shapes_command}
 use locus_doc::{LayerId, Operation, RefImage};
 use locus_geom::Vec2;
 use locus_trace::{
-    Budget, CurveParams, Limits, Mode, Outer, Palette, Params, Seg, TraceError, Traced,
+    Budget, CurveParams, Filters, Limits, MAX_RADIUS, Mode, Outer, Palette, Params, Picture, Seg,
+    TraceError, Traced,
 };
 use std::sync::Arc;
 
@@ -55,6 +57,13 @@ pub(crate) struct Settings {
     /// Outer edge only, and for Colours round what (#858).
     pub outer: bool,
     pub outer_kind: Outer,
+    /// Blur and even out the light first, each with a radius in pixels.
+    pub low: bool,
+    pub low_radius: u8,
+    pub high: bool,
+    pub high_radius: u8,
+    /// Preview the areas filled, not just their outlines.
+    pub solid: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +80,11 @@ impl Default for Settings {
             off: None,
             outer: false,
             outer_kind: Outer::Around,
+            low: false,
+            low_radius: 2,
+            high: false,
+            high_radius: 20,
+            solid: false,
         }
     }
 }
@@ -86,6 +100,14 @@ impl Settings {
     /// One new layer for each colour, not one layer for the lot.
     pub(crate) fn layer_per_colour(&self) -> bool {
         self.kind == Kind::Colours && !(self.outer && self.outer_kind == Outer::Around)
+    }
+
+    fn filters(&self) -> Filters {
+        let radius = |r: u8| r.clamp(1, MAX_RADIUS);
+        Filters {
+            low: self.low.then(|| radius(self.low_radius)),
+            high: self.high.then(|| radius(self.high_radius)),
+        }
     }
 
     pub(crate) fn params(&self) -> Params {
@@ -109,6 +131,7 @@ impl Settings {
                 Kind::Colours => self.outer_kind,
                 _ => Outer::Each,
             }),
+            filters: self.filters(),
             // The image's own pixel size is set where the trace starts.
             ..Params::default()
         }
@@ -133,12 +156,16 @@ enum Job {
     Failed(String),
 }
 
-/// A finished job: the trace, and the colours it found.
-type Ran = (Result<Traced, String>, Option<Arc<Palette>>);
+/// A finished job: the trace, the colours it found and the solid preview.
+type Ran = (
+    Result<Traced, String>,
+    Option<Arc<Palette>>,
+    Option<Picture>,
+);
 
-/// What a search for colours depends on: the reference, its picture and how
-/// many were asked for.
-type Searched = (LayerId, usize, u8);
+/// What a search for colours depends on: the reference, its picture, how
+/// many were asked for and the filters run first.
+type Searched = (LayerId, usize, u8, Filters);
 
 /// The open dialog's state (never part of the document, SPEC §11).
 #[derive(Default)]
@@ -156,8 +183,12 @@ pub struct TraceUi {
     palette: Option<(Searched, Arc<Palette>)>,
     /// What the job now running or last run would have searched for.
     searching: Option<Searched>,
-    /// Ticks were thrown away by a new number of colours: say so.
-    reset: bool,
+    /// Why the ticks were thrown away, to say so.
+    reset: Option<&'static str>,
+    /// The solid preview, until it is made into a texture.
+    picture: Option<Picture>,
+    /// The solid preview, and how much of the source it covers.
+    texture: Option<(egui::TextureHandle, Vec2)>,
 }
 
 impl std::fmt::Debug for TraceUi {
@@ -177,6 +208,8 @@ impl TraceUi {
         }
         self.job = None;
         self.started = None;
+        self.picture = None;
+        self.texture = None;
     }
 
     /// The colours found for what the dialog now asks.
@@ -193,7 +226,9 @@ impl TraceUi {
         })
     }
 
-    fn take(&mut self, (result, palette): Ran) {
+    fn take(&mut self, (result, palette, picture): Ran) {
+        self.picture = picture;
+        self.texture = None;
         if let (Some(palette), Some(key)) = (palette, self.searching) {
             self.palette = Some((key, palette));
         }
@@ -248,27 +283,81 @@ fn run_chosen(
         Some(p) => p,
         None => {
             let Mode::Colours { count } = params.mode else {
-                return (Err("Colours are chosen in Colours mode".to_owned()), None);
+                return (
+                    Err("Colours are chosen in Colours mode".to_owned()),
+                    None,
+                    None,
+                );
             };
             let img = match locus_import::raster::decode(bytes) {
                 Ok(img) => img,
-                Err(e) => return (Err(e.to_string()), None),
+                Err(e) => return (Err(e.to_string()), None, None),
             };
             match locus_trace::find_colours(
                 img.width,
                 img.height,
                 &img.pixels,
                 count,
+                params.filters,
                 &limits,
                 &mut budget,
             ) {
                 Ok(p) => Arc::new(p),
-                Err(e) => return (Err(said(e)), None),
+                Err(e) => return (Err(said(e)), None, None),
             }
         }
     };
     let traced = locus_trace::trace_palette(&palette, params, &limits, &mut budget).map_err(said);
-    (traced, Some(palette))
+    (traced, Some(palette), None)
+}
+
+/// The solid preview of `traced`: its areas filled, or for Centreline the
+/// dark area its lines come from. `None` if it can't be made, which leaves
+/// the outlines.
+fn picture_of(
+    img: &RefImage,
+    settings: Settings,
+    traced: &Traced,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Option<Picture> {
+    // Its own allowance: a good trace is never lost to its preview.
+    let mut budget = Budget::new(locus_trace::DEFAULT_STEPS).with_cancel(cancel);
+    if settings.kind == Kind::Centreline {
+        let px = locus_import::raster::decode(&img.data).ok()?;
+        return locus_trace::dark_picture(
+            px.width,
+            px.height,
+            &px.pixels,
+            settings.level,
+            settings.filters(),
+            &Limits::default(),
+            &mut budget,
+        )
+        .ok();
+    }
+    // One white picture, tinted as it is drawn, unless each colour is its own.
+    let tint = (!settings.layer_per_colour()).then_some([255; 3]);
+    locus_trace::fill_picture(traced, img.width_px, img.height_px, tint, &mut budget).ok()
+}
+
+/// One job: the trace, then the solid preview if asked for.
+fn work(
+    img: &RefImage,
+    settings: Settings,
+    params: &Params,
+    cached: Option<Arc<Palette>>,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Ran {
+    let (result, palette, _) = if settings.chooses() {
+        run_chosen(&img.data, params, cached, cancel)
+    } else {
+        (run(&img.data, params, cancel), None, None)
+    };
+    let picture = match &result {
+        Ok(traced) if settings.solid => picture_of(img, settings, traced, cancel),
+        _ => None,
+    };
+    (result, palette, picture)
 }
 
 /// A traced piece on the page, mm.
@@ -341,7 +430,7 @@ impl AppState {
                 self.tools.trace.settings.choose = false;
                 self.tools.trace.settings.off = None;
                 self.tools.trace.palette = None;
-                self.tools.trace.reset = false;
+                self.tools.trace.reset = None;
             }
             None => {
                 self.doc.notice = Some("Insert an image reference first, then trace it".to_owned());
@@ -373,8 +462,13 @@ impl AppState {
             let mut params = want.1.params();
             params.pixel_mm = want.2;
             self.tools.trace.started = Some(want);
-            let chooses = want.1.chooses();
-            let key = (source, img.data.as_ptr() as usize, want.1.colours);
+            let settings = want.1;
+            let key = (
+                source,
+                img.data.as_ptr() as usize,
+                settings.colours,
+                settings.filters(),
+            );
             self.tools.trace.searching = Some(key);
             let cached = self
                 .tools
@@ -394,11 +488,7 @@ impl AppState {
                     .name("locus-trace".to_owned())
                     .spawn(move || {
                         let mut stop = || flag.load(Ordering::Relaxed);
-                        let result = if chooses {
-                            run_chosen(&img.data, &params, cached, &mut stop)
-                        } else {
-                            (run(&img.data, &params, &mut stop), None)
-                        };
+                        let result = work(&img, settings, &params, cached, &mut stop);
                         let _ = tx.send(result);
                         ctx.request_repaint();
                     });
@@ -411,11 +501,7 @@ impl AppState {
             {
                 let _ = ctx;
                 let mut never = || false;
-                let ran = if chooses {
-                    run_chosen(&img.data, &params, cached, &mut never)
-                } else {
-                    (run(&img.data, &params, &mut never), None)
-                };
+                let ran = work(&img, settings, &params, cached, &mut never);
                 self.tools.trace.take(ran);
             }
         }
@@ -424,6 +510,13 @@ impl AppState {
             && let Ok(result) = rx.try_recv()
         {
             self.tools.trace.take(result);
+        }
+        if let Some(p) = self.tools.trace.picture.take() {
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], p.rgba.as_slice());
+            let texture = ctx.load_texture("locus-trace", image, egui::TextureOptions::LINEAR);
+            self.tools.trace.texture = Some((texture, p.covers));
+            ctx.request_repaint();
         }
     }
 
@@ -505,6 +598,7 @@ ui,
                         t.settings.kind = k;
                     }
                 });
+                let filtered = t.settings.filters();
                 if t.settings.kind == Kind::Colours {
                     colour_rows(ui, t);
                 }
@@ -521,6 +615,18 @@ ui,
                         r
                     });
                 }
+                filter_row(
+                    ui,
+                    ("Low pass", "Blur first"),
+                    "Blurs the picture first, so noise and grain drop out",
+                    (&mut s.low, &mut s.low_radius),
+                );
+                filter_row(
+                    ui,
+                    ("High pass", "Even out light"),
+                    "Takes away shadows and uneven light. A solid area much wider than the radius goes hollow. It does little in Edges mode",
+                    (&mut s.high, &mut s.high_radius),
+                );
                 row(ui, "Speckles <", |ui| {
                     ui.add(
                         egui::DragValue::new(&mut s.speckle)
@@ -603,6 +709,19 @@ ui,
                                 }
                             });
                     });
+                }
+                row(ui, "Preview", |ui| {
+                    if let Some(solid) = crate::theme::segmented(
+                        ui,
+                        t.settings.solid,
+                        &[(false, "Outline"), (true, "Solid")],
+                    ) {
+                        t.settings.solid = solid;
+                    }
+                });
+                // Other filters find other colours.
+                if t.settings.filters() != filtered && t.settings.off.take().is_some() {
+                    t.reset = Some("The ticks were reset because the filters changed");
                 }
                     }));
                 ui.separator();
@@ -692,6 +811,29 @@ ui,
             return;
         };
         let s = |p: Vec2| frame.view.to_screen(img.pixel_to_world(p), frame.rect);
+        if let Some((texture, covers)) = &t.texture {
+            let centreline = t.settings.kind == Kind::Centreline;
+            // The other pictures are white or already in their colours.
+            let tint = if centreline || t.settings.layer_per_colour() {
+                Color32::WHITE
+            } else {
+                frame.pal.selected
+            };
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: s(Vec2::new(covers.x * u, covers.y * v)),
+                    uv: egui::pos2(u as f32, v as f32),
+                    color: tint,
+                });
+            }
+            mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+            frame.painter.add(egui::Shape::mesh(mesh));
+            // Centreline makes lines, not areas: they go on top.
+            if !centreline {
+                return;
+            }
+        }
         for g in &traced.groups {
             let c = if t.settings.layer_per_colour() {
                 Color32::from_rgb(g.colour[0], g.colour[1], g.colour[2])
@@ -727,7 +869,7 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
         })
     });
     if s.colours != before && s.off.take().is_some() {
-        t.reset = true;
+        t.reset = Some("The ticks were reset for the new number of colours");
     }
     if !s.chooses() {
         if ui
@@ -739,13 +881,17 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
         }
         return;
     }
-    if t.reset {
-        ui.weak("The ticks were reset for the new number of colours");
+    if let Some(why) = t.reset {
+        ui.weak(why);
     }
     let Some(palette) = t
         .palette
         .as_ref()
-        .filter(|(key, _)| Some(*key) == t.searching && key.2 == t.settings.colours)
+        .filter(|(key, _)| {
+            Some(*key) == t.searching
+                && key.2 == t.settings.colours
+                && key.3 == t.settings.filters()
+        })
         .map(|(_, p)| p.clone())
     else {
         ui.weak("Finding colours…");
@@ -773,10 +919,32 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
                 t.settings.off = Some(off);
                 // The list stays if Outer edge only, which showed it, goes.
                 t.settings.choose = true;
-                t.reset = false;
+                t.reset = None;
             }
         });
     }
+}
+
+/// One filter: a tick box, and its radius.
+fn filter_row(
+    ui: &mut egui::Ui,
+    (label, tick): (&str, &str),
+    hover: &str,
+    (on, radius): (&mut bool, &mut u8),
+) {
+    crate::views::canvas::dialog::row(ui, label, |ui| {
+        crate::theme::checkbox(ui, on, tick).on_hover_text(hover);
+        let r = ui
+            .add_enabled(
+                *on,
+                egui::DragValue::new(radius)
+                    .range(1..=MAX_RADIUS)
+                    .suffix(" px"),
+            )
+            .on_disabled_hover_text("Tick the box to set it");
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_label(format!("{label} radius")));
+    });
 }
 
 /// `1284` as "1 284".
@@ -1184,6 +1352,43 @@ mod tests {
         assert!(names.iter().any(|n| n == "Trace"), "{names:?}");
         assert_eq!(w.app.undo_label(), Some("Auto trace"));
     }
+    /// #858: the filters and the solid preview, from the keyboard.
+    #[test]
+    fn filters_and_the_solid_preview_work_from_the_keyboard() {
+        let mut w = Window::new(&blocks_png());
+        assert!(w.app.tools.trace.texture.is_none());
+        w.press("Solid");
+        let (texture, covers) = w.app.tools.trace.texture.clone().unwrap();
+        assert_eq!(texture.size(), [480, 480]);
+        assert_eq!(covers, Vec2::new(60.0, 60.0));
+        w.press("Find colours");
+        let red = w
+            .ticks()
+            .into_iter()
+            .find(|n| n.ends_with("#dc1414"))
+            .unwrap();
+        w.press(&red);
+        let searched = w.app.tools.trace.palette.clone().unwrap().1;
+        w.press("Blur first");
+        assert_eq!(w.app.tools.trace.settings.params().filters.low, Some(2));
+        assert_eq!(w.app.tools.trace.settings.off, None);
+        assert!(
+            w.nodes
+                .iter()
+                .any(|n| n.0 == "The ticks were reset because the filters changed"),
+            "{:?}",
+            w.nodes
+        );
+        assert!(
+            !Arc::ptr_eq(&searched, &w.app.tools.trace.palette.as_ref().unwrap().1),
+            "a filter finds the colours again"
+        );
+        w.press("Even out light");
+        assert_eq!(w.app.tools.trace.settings.params().filters.high, Some(20));
+        w.press("Outline");
+        assert!(w.app.tools.trace.texture.is_none());
+    }
+
     #[test]
     fn a_long_list_of_colours_scrolls_and_trace_stays_in_view() {
         let png = {
