@@ -450,6 +450,7 @@ impl AppState {
         let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
         let unstroked = &self.doc.scene.unstroked;
+        let hidden_sources = &self.doc.scene.hidden_sources;
         let (flag_constraints, flag_entities) = self.flagged();
         self.draw_regions(&painter, rect, dark);
         self.draw_bed(&painter, rect, dark, settings);
@@ -469,6 +470,9 @@ impl AppState {
                 && item.handle.is_none()
                 && matches!(item.shape, crate::scene::Shape::Point(_))
             {
+                Emphasis::Hidden
+            } else if !display.hidden_outlines && hidden_sources.contains(&item.id) {
+                // Gone with the joined outline they made (#878).
                 Emphasis::Hidden
             } else if replaced.curves.contains(&item.id) || replaced.kept.contains_key(&item.id) {
                 Emphasis::Replaced
@@ -1659,6 +1663,150 @@ mod chain_tests {
         let _ = ctx
             .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
             .cleared();
+    }
+
+    /// #878: while a joined shape's outline is hidden, the source lines it
+    /// replaced follow Show hidden outlines; hovered or selected they show,
+    /// as any hidden outline does (#698).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_hidden_joined_outline_takes_its_source_lines_with_it() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_geom::Vec2;
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame(&mut c, &ctx, 0.0, Vec::new());
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for (x, y) in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let click = ToolEvent::Click(Pick::free(Vec2::new(x, y)));
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(50.0, 40.0)).unwrap();
+        c.selection.regions.selected.insert(a);
+        c.start_combine(locus_region::BoolOp::Union);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        c.selection.regions.selected.clear();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let line = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| c.document().line(*id).is_some());
+        let line = line.map(|(id, _)| id).unwrap();
+        let mut t = 1.0;
+        // The canvas takes its display flags from the settings each frame.
+        let mut drawn = |c: &mut AppState, hidden: bool| {
+            t += 0.02;
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(800.0, 600.0),
+                )),
+                time: Some(t),
+                ..RawInput::default()
+            };
+            let mut settings = Settings::default();
+            settings.display.hidden_outlines = hidden;
+            let mut status = Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+            c.view.drawn
+        };
+        let all = drawn(&mut c, true);
+        assert_eq!(drawn(&mut c, false), all, "the outline shows");
+        c.apply_result_style(
+            &[id],
+            locus_doc::StylePatch {
+                stroke_on: Some(false),
+                ..locus_doc::StylePatch::default()
+            },
+        );
+        assert_eq!(drawn(&mut c, true), all, "faint");
+        assert_eq!(drawn(&mut c, false), all - 8, "no source line");
+        c.selection.items.set_all([line]);
+        assert_eq!(drawn(&mut c, false), all - 7, "selected");
+        c.selection.items.clear();
+        // Still picked where it lies, so it can be hovered and selected.
+        let at = c.document().line(line).unwrap().eval(0.1);
+        assert_eq!(hit::pick(&c.doc.scene.items, at, c.pick_tol()), Some(line));
+        // Keep sources: they are painted and drawn again.
+        let mut result = c.document().boolean(id).unwrap().result.clone().unwrap();
+        result.keep_sources = true;
+        assert!(c.apply_reporting(&locus_doc::Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        }));
+        c.rebuild();
+        c.selection.hover = None;
+        assert_eq!(drawn(&mut c, false), all, "kept sources");
+    }
+
+    /// #878: a line two joined shapes share stays while either outline shows.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_source_of_a_shown_joined_shape_stays() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_geom::Vec2;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let click = |c: &mut AppState, x: f64, y: f64| {
+            let click = ToolEvent::Click(Pick::free(Vec2::new(x, y)));
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        };
+        c.set_tool(Tool::RectCorner);
+        for (x, y) in [
+            (0.0, 0.0),
+            (40.0, 20.0),
+            (-10.0, 5.0),
+            (10.0, 15.0),
+            (30.0, 5.0),
+            (50.0, 15.0),
+        ] {
+            click(&mut c, x, y);
+        }
+        c.set_tool(Tool::Line);
+        click(&mut c, 20.0, 0.0);
+        click(&mut c, 20.0, 20.0);
+        c.set_tool(Tool::Select);
+        c.set_single_areas(true);
+        // Each end of the split rectangle with the whole of its square.
+        for (keep, add) in [
+            ((15.0, 2.0), [(5.0, 10.0), (-5.0, 10.0)]),
+            ((25.0, 2.0), [(35.0, 10.0), (45.0, 10.0)]),
+        ] {
+            c.selection.regions.selected.clear();
+            let k = c.region_at(Vec2::new(keep.0, keep.1)).unwrap();
+            c.selection.regions.selected.insert(k);
+            c.start_combine(locus_region::BoolOp::Union);
+            for (x, y) in add {
+                let k = c.region_at(Vec2::new(x, y)).unwrap();
+                c.combine_click(Some(k));
+            }
+            c.finish_combine();
+        }
+        let ids: Vec<_> = c.document().booleans().keys().copied().collect();
+        assert_eq!(ids.len(), 2);
+        let at = |c: &AppState, x: f64, y: f64| {
+            hit::pick_curve(&c.doc.scene.items, Vec2::new(x, y), 0.01).unwrap()
+        };
+        // The rectangle's left side, the shared middle line.
+        let (left, middle) = (at(&c, 0.0, 2.0), at(&c, 20.0, 10.0));
+        let off = locus_doc::StylePatch {
+            stroke_on: Some(false),
+            ..locus_doc::StylePatch::default()
+        };
+        c.apply_result_style(&ids[..1], off.clone());
+        assert!(c.doc.scene.hidden_sources.contains(&left));
+        assert!(!c.doc.scene.hidden_sources.contains(&middle));
+        c.apply_result_style(&ids[1..], off);
+        assert!(c.doc.scene.hidden_sources.contains(&middle));
     }
 
     fn press(p: egui::Pos2, pressed: bool) -> Event {

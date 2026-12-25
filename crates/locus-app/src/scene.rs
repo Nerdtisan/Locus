@@ -128,6 +128,9 @@ pub struct Scene {
     /// Objects whose outline is hidden (#698): no stroke, and their sketch
     /// line is a faint guide.
     pub unstroked: HashSet<EntityId>,
+    /// Source lines of joined shapes whose outlines are all hidden (#878):
+    /// drawn as hidden outlines are.
+    pub hidden_sources: HashSet<EntityId>,
 }
 
 /// A boolean's result as the stroke preview draws it (#602): its loops on
@@ -485,6 +488,7 @@ impl Scene {
             bounds,
             replaced: std::sync::Arc::default(),
             results: Vec::new(),
+            hidden_sources: HashSet::new(),
             unstroked: doc
                 .entities()
                 .iter()
@@ -507,6 +511,7 @@ impl Scene {
             return;
         }
         self.replaced = replaced;
+        self.hidden_sources = hidden_sources(doc, regions, &self.replaced);
         for r in regions {
             let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
                 continue;
@@ -541,6 +546,47 @@ impl Scene {
             });
         }
     }
+}
+
+/// The curves [`Scene::hidden_sources`] holds: those `replaced` whole that
+/// bound a source of a joined shape with a hidden outline, and of none whose
+/// outline shows.
+fn hidden_sources(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: &locus_doc::boolean::Replaced,
+) -> HashSet<EntityId> {
+    let live: HashSet<_> = regions
+        .iter()
+        .filter_map(|r| locus_doc::boolean::result_of(doc, &r.key))
+        .collect();
+    let (mut hidden, mut shown) = (HashSet::new(), HashSet::new());
+    for (id, b) in doc.booleans() {
+        let Some(res) = b
+            .result
+            .as_ref()
+            .filter(|r| !r.keep_sources && live.contains(id))
+        else {
+            continue;
+        };
+        let of = if doc.resolved(res.style.clone()).stroke_off {
+            &mut hidden
+        } else {
+            &mut shown
+        };
+        // A source that is another result is keyed by that boolean, whose
+        // own sources speak for it.
+        of.extend(
+            b.targets
+                .iter()
+                .chain(&b.tools)
+                .filter(|k| locus_doc::boolean::result_of(doc, k).is_none())
+                .flat_map(|k| &k.bounds)
+                .map(|&e| EntityId::new(e)),
+        );
+    }
+    hidden.retain(|e| !shown.contains(e) && replaced.curves.contains(e));
+    hidden
 }
 
 impl From<locus_doc::boolean::Stretch> for Shape {
