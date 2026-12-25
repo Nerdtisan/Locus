@@ -105,7 +105,7 @@ impl Settings {
             },
             tolerance: self.tolerance.clamp(0.1, 10.0),
             off: self.off,
-            outer: (self.outer && self.kind != Kind::Centreline).then(|| match self.kind {
+            outer: (self.outer && self.kind != Kind::Centreline).then_some(match self.kind {
                 Kind::Colours => self.outer_kind,
                 _ => Outer::Each,
             }),
