@@ -373,7 +373,7 @@ fn is_hatched(g: &Gradient) -> bool {
 
 fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut GradientPatch) {
     let rotate = same(gs.iter().map(|g| g.rotate_with_shape));
-    ui.horizontal(|ui| {
+    crate::theme::whole_controls(ui, |ui| {
         let mut r = rotate.unwrap_or(false);
         if crate::theme::checkbox(ui, &mut r, "Rotate with shape")
             .on_hover_text(
@@ -495,7 +495,7 @@ fn gradient_rows(ui: &mut Ui, gs: &[&Gradient], g: &Gradient, out: &mut Gradient
     let mut next = g.clone();
     let mut remove = None;
     for (i, s) in next.stops.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             let sw = crate::theme::swatch(ui, &mut s.colour);
             crate::theme::named(sw, &format!("Stop {} colour", i + 1));
             let mut pos = s.pos * 100.0;
@@ -927,7 +927,7 @@ pub(crate) fn expand_row(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Ex
     let id = egui::Id::unique("locus.gradient.bands");
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(DEFAULT_BANDS);
     let mut out = None;
-    ui.horizontal(|ui| {
+    crate::theme::whole_controls(ui, |ui| {
         if ui
             .button("Expand to bands")
             .on_hover_text("Replace the gradient with plain curves and solid fills")
@@ -1578,6 +1578,38 @@ mod tests {
         assert!(s.rename_gradient(0, " C ") && s.rename_gradient(0, "C"));
         assert_eq!(s.library.gradients[0].name, "C");
         assert!(s.library.gradients[0].with_type);
+    }
+
+    /// #892: in the narrowest pane the gradient's rows wrap whole.
+    #[test]
+    fn rows_wrap_whole_controls_in_a_narrow_pane() {
+        use crate::testutil::{assert_whole, narrow_texts};
+        let mut g = red();
+        g.machine = HATCH;
+        insert_stop(&mut g, 0.5);
+        let shown = [Some(RegionFill {
+            gradient: Some(Box::new(g)),
+            ..RegionFill::colour([200, 0, 0])
+        })];
+        let texts = narrow_texts(|ui| {
+            fields(ui, &shown, [0; 3]);
+            expand_row(ui, &shown);
+        });
+        assert_whole(
+            &texts,
+            &[
+                "Rotate with shape",
+                "Reverse",
+                "✕",
+                "Expand to bands",
+                "Expand to hatch",
+            ],
+        );
+        let over: Vec<_> = texts
+            .iter()
+            .filter(|t| t.1 > crate::testutil::NARROWEST)
+            .collect();
+        assert!(over.is_empty(), "cut off: {over:?}");
     }
 
     /// Held edits build up; Reverse twice is nothing; solid drops the rest.

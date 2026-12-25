@@ -322,14 +322,18 @@ impl<'open> Dialog<'open> {
                 block_behind_modal(ui);
                 let held = ui.memory(|m| m.focused()).is_some();
                 crate::theme::esc_shuts_popups(ui.ctx());
-                let r = add.take().map(|f| f(ui));
+                // In a scope of its own: the panel's rect is never smaller
+                // than the window, so only this tells how tall the content
+                // is now, and the window can shrink (#898).
+                let shown = ui.scope(|ui| add.take().map(|f| f(ui)));
                 take_keyboard(ui, held);
-                (r, ui.min_rect())
+                let used = vec2(ui.min_rect().right(), shown.response.rect.bottom());
+                (shown.inner, used)
             });
             let (r, used) = inner.inner;
             // A fixed-size dialog fits its content, as an egui::Window would.
             if fit {
-                let want = (used.max.to_vec2() + Vec2::splat(MARGIN)).max(MIN_SIZE);
+                let want = (used + Vec2::splat(MARGIN)).max(MIN_SIZE);
                 let have = ui.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                 if have.is_some_and(|h| (h - want).length() > 1.0) {
                     ui.ctx().send_viewport_cmd_to(
@@ -2021,5 +2025,73 @@ mod tests {
             let near = &text[i..(i + call.len() + 140).min(text.len())];
             assert!(near.contains(".short()"), "{file}: {call} is not .short()");
         }
+    }
+}
+
+#[cfg(test)]
+mod fits_content {
+    use super::*;
+    use crate::testutil::Cleared as _;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Does what a window system would with a pass's resize requests.
+    fn resize(out: &egui::FullOutput, size: &Cell<Vec2>) {
+        for c in out.viewport_output.values().flat_map(|v| &v.commands) {
+            if let ViewportCommand::InnerSize(want) = c {
+                size.set(*want);
+            }
+        }
+    }
+
+    /// #898: a fixed-size window gets shorter when its content does.
+    #[test]
+    fn a_window_shrinks_again() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let size = Rc::new(Cell::new(vec2(360.0, 160.0)));
+        let window = Rc::clone(&size);
+        Context::set_immediate_viewport_renderer(move |ctx, child| {
+            let id = child.ids.this;
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, window.get());
+            let info = egui::ViewportInfo {
+                inner_rect: Some(rect),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, info)).collect(),
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut show = child.viewport_ui_cb;
+            let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+            resize(&out, &window);
+        });
+        let height = |rows: usize| {
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let out = ctx
+                    .run_ui(input, |ui| {
+                        Dialog::new("Fits").resizable(false).show(ui.ctx(), |ui| {
+                            for n in 0..rows {
+                                ui.label(format!("Row {n}"));
+                            }
+                            ui.separator();
+                        });
+                    })
+                    .cleared();
+                resize(&out, &size);
+            }
+            size.get().y
+        };
+        let few = height(3);
+        let many = height(20);
+        assert!(many > few + 200.0, "{few} {many}");
+        let again = height(3);
+        assert!((again - few).abs() <= 1.0, "{few} {many} {again}");
     }
 }

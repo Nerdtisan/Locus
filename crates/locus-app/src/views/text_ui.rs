@@ -488,7 +488,7 @@ fn regions_row(ui: &mut egui::Ui, s: &mut TextSettings, cat: &FontCatalog) -> bo
     let mut changed = r.changed();
     // Over the shapes behind, or cut out of them (#564).
     if s.regions && !single {
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             ui.label("Shapes behind");
             let pick = crate::theme::segmented(
                 ui,
@@ -688,7 +688,7 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
         );
     });
     // Resize: drag the grip under the list, or ⤢ Taller.
-    ui.horizontal(|ui| {
+    crate::theme::whole_controls(ui, |ui| {
         let (grip, r) = ui.allocate_exact_size(egui::vec2(60.0, 10.0), egui::Sense::drag());
         // A Tab stop (#642): it shows the focus and Up / Down resize.
         if r.has_focus() {
@@ -760,7 +760,7 @@ fn font_picker(ui: &mut egui::Ui, s: &mut TextSettings, cat: &mut FontCatalog) -
     });
     if let Some(name) = keys.asking(ui) {
         ui.label(format!("Remove {name}? This can't be undone."));
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             let cancel = ui.button("Cancel");
             if cancel.clicked() {
                 keys.ask(ui, None);
@@ -1207,6 +1207,8 @@ mod font_list_keys {
         s: TextSettings,
         cat: FontCatalog,
         list: Option<egui::Id>,
+        width: f32,
+        texts: Vec<(String, f32, usize)>,
     }
 
     impl Rig {
@@ -1227,6 +1229,8 @@ mod font_list_keys {
                 s,
                 cat,
                 list: None,
+                width: 600.0,
+                texts: Vec::new(),
             };
             rig.frame(Vec::new());
             rig
@@ -1234,12 +1238,12 @@ mod font_list_keys {
 
         fn frame(&mut self, events: Vec<Event>) {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 800.0))),
                 events,
                 ..Default::default()
             };
             let (s, cat, list) = (&mut self.s, &mut self.cat, &mut self.list);
-            let _ = self
+            let out = self
                 .ctx
                 .run_ui(input, |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
@@ -1248,6 +1252,7 @@ mod font_list_keys {
                     });
                 })
                 .cleared();
+            self.texts = crate::testutil::texts_of(&out.shapes);
         }
 
         fn key(&mut self, key: Key) {
@@ -1306,6 +1311,22 @@ mod font_list_keys {
             self.frame(Vec::new());
             self.frame(Vec::new());
         }
+    }
+
+    /// #892: the buttons under the list, and the remove question's, wrap
+    /// whole in the narrowest pane.
+    #[test]
+    fn buttons_wrap_whole_in_a_narrow_pane() {
+        use crate::testutil::{NARROWEST, assert_whole};
+        let mut rig = Rig::new();
+        rig.cat.kind = FontKind::Custom;
+        // The panel's own margins come off the pane.
+        rig.width = NARROWEST;
+        rig.frame(Vec::new());
+        rig.focus_list();
+        assert_whole(&rig.texts, &["↕ Taller", "Add font…", "Remove font"]);
+        rig.press("Remove font");
+        assert_whole(&rig.texts, &["Cancel", "Remove"]);
     }
 
     #[test]
