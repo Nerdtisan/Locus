@@ -23,6 +23,18 @@ pub struct Refusal {
     pub(crate) without: Option<crate::views::canvas::MoveWithout>,
 }
 
+/// A notice with a longer form for the hover text and a screen reader (#889).
+#[derive(Debug, Clone)]
+pub(crate) struct Brief {
+    /// The notice it belongs to; any other has none.
+    pub(crate) shown: String,
+    /// The part of it that must not be cut off.
+    pub(crate) lead: String,
+    /// The layer name in that part, shortened when there's no room.
+    pub(crate) name: Option<String>,
+    pub(crate) full: String,
+}
+
 pub struct DocState {
     /// Every document change goes through `Sketcher::apply` (SPEC §11): the
     /// command and the re-solve are one undo step.
@@ -61,6 +73,8 @@ pub struct DocState {
     pub(crate) mismatches_told: u64,
     /// Regions were corrected, and no save or export has been said since.
     pub(crate) correction_untold: bool,
+    /// The long form of the notice, while it is the one shown.
+    pub(crate) brief: Option<Brief>,
     /// When the pointer last moved or was down since that stroke, for the
     /// pause the regions wait for.
     pub(crate) defer_since: Option<f64>,
@@ -87,6 +101,7 @@ impl Default for DocState {
             regions_followup: false,
             mismatches_told: 0,
             correction_untold: false,
+            brief: None,
             defer_since: None,
             paint_accepts_stale_regions: std::cell::Cell::new(false),
             stroke_mesh: Default::default(),
