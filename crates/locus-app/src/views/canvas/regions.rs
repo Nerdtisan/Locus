@@ -146,6 +146,14 @@ fn empty_reason(op: BoolOp) -> &'static str {
     }
 }
 
+/// A row whose controls move to the next line whole, never squeezed.
+fn whole_controls(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        add(ui);
+    });
+}
+
 /// The Follow shapes switch (#708).
 const FOLLOW_TIP: &str = "On: the result follows the shapes you picked, even when you pull \
     them apart.\n\
@@ -1942,7 +1950,7 @@ impl AppState {
             {
                 self.swap_combine();
             }
-            ui.horizontal(|ui| {
+            whole_controls(ui, |ui| {
                 let apply = ui.add_enabled(blocker.is_none(), egui::Button::new("Apply  ⏎"));
                 if let Some(why) = &blocker {
                     apply.on_disabled_hover_text(why);
@@ -1954,7 +1962,7 @@ impl AppState {
                 }
             });
         } else {
-            ui.horizontal(|ui| {
+            whole_controls(ui, |ui| {
                 for op in [BoolOp::Union, BoolOp::Subtract, BoolOp::Intersect] {
                     let tip = match op {
                         BoolOp::Union => "Merge the selected regions into one outline",
@@ -2032,7 +2040,7 @@ impl AppState {
         let mut follow = None;
         let mut over = None;
         for (id, label, err, swap, shape, follows) in rows {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let focused = self.selection.regions.focus == Some(id);
                 if ui.selectable_label(focused, label).clicked() {
                     self.selection.regions.focus = if focused { None } else { Some(id) };
@@ -2048,6 +2056,7 @@ impl AppState {
                         self.selection.regions.selected = body;
                     }
                 }
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if ui.small_button("Edit").clicked() {
                     want = Some((id, false));
                 }
@@ -2055,15 +2064,15 @@ impl AppState {
                     want = Some((id, true));
                 }
             });
-            ui.horizontal_wrapped(|ui| {
+            whole_controls(ui, |ui| {
                 ui.add_space(12.0);
                 let why = unfollowable.get(&id);
                 let mut on = follows;
-                let switch = ui
-                    .add_enabled_ui(why.is_none(), |ui| {
-                        crate::theme::checkbox(ui, &mut on, "Follow shapes")
-                    })
-                    .inner;
+                // Not add_enabled_ui: a nested ui doesn't wrap with the row.
+                let switch = ui.add_enabled(
+                    why.is_none(),
+                    crate::theme::Checkbox::new(&mut on, "Follow shapes"),
+                );
                 let switch = match why {
                     Some(why) => switch.on_disabled_hover_text(why.to_string()),
                     None => switch.on_hover_text(FOLLOW_TIP),
@@ -2094,10 +2103,10 @@ impl AppState {
                         }
                         let mut o = filled;
                         let holes = ui
-                            .add_enabled_ui(knows, |ui| {
-                                crate::theme::checkbox(ui, &mut o, "Fill over holes")
-                            })
-                            .inner
+                            .add_enabled(
+                                knows,
+                                crate::theme::Checkbox::new(&mut o, "Fill over holes"),
+                            )
                             .on_hover_text(FILL_OVER_TIP)
                             .on_disabled_hover_text(FILL_OVER_UNKNOWN);
                         if holes.changed() {
@@ -3512,6 +3521,83 @@ mod tests {
                 .join("|");
         }
         texts
+    }
+
+    /// #878: at the narrowest the Browser gets (the dock stops at 175 pt,
+    /// less its margins), every control of a boolean's rows is whole: none
+    /// runs past the edge or squeezes its text into a column.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn boolean_rows_wrap_whole_controls_in_a_narrow_browser() {
+        const WIDTH: f32 = 150.0;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(crate::tools::Tool::RectCorner);
+        for p in [(0.0, 0.0), (20.0, 20.0), (10.0, 10.0), (30.0, 30.0)] {
+            let at = crate::tools::Pick::free(Vec2::new(p.0, p.1));
+            let click = crate::tool::ToolEvent::Click(at);
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        }
+        c.set_tool(crate::tools::Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(25.0, 25.0)).unwrap();
+        let shown = |c: &mut AppState| {
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(WIDTH, 900.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let out = ctx.run_ui(input, |ui| c.regions_ui(ui)).cleared();
+                texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((
+                            t.galley.text().to_owned(),
+                            t.pos.x + t.galley.rect.right(),
+                            t.galley.rows.len(),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            texts
+        };
+        let whole = |c: &mut AppState, wanted: &[&str]| {
+            let texts = shown(c);
+            for w in wanted {
+                let (_, right, rows) = texts.iter().find(|t| t.0 == *w).unwrap_or_else(|| {
+                    panic!("no {w} in {texts:?}");
+                });
+                assert!(
+                    *right <= WIDTH && *rows == 1,
+                    "{w}: {right} pt, {rows} rows"
+                );
+            }
+        };
+        c.selection.regions.selected.insert(a);
+        whole(&mut c, &["Union", "Subtract", "Intersect"]);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(b));
+        whole(&mut c, &["Apply  ⏎", "Cancel  Esc"]);
+        c.finish_combine();
+        c.selection.regions.selected.clear();
+        whole(
+            &mut c,
+            &[
+                "Edit",
+                "Delete",
+                "Follow shapes",
+                "Keep sources",
+                "Fill over holes",
+                "Convert to shapes",
+            ],
+        );
     }
 
     /// #706: booleans take whole shapes, for all three operations, wherever
