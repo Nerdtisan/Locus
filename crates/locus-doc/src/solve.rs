@@ -769,14 +769,18 @@ impl Sketcher {
         if curves.is_empty() || self.editor.document().region_fills().is_empty() {
             return;
         }
-        let now = self.fresh();
+        // Held aside while the drawing is stepped back and forth to be read.
+        self.fresh();
+        let Some(now) = self.derived.take() else {
+            return;
+        };
         let kept = crate::moved::carry(
-            self.editor.document(),
-            || self.editor.before_step(),
+            &mut self.editor,
             before,
             (&now.regions, &now.replaced),
             curves,
         );
+        let _ = self.derived.set(now);
         if !kept.is_empty() {
             self.editor.fills_into_last(kept);
             self.refresh_fills();

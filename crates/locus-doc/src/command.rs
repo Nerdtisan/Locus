@@ -2982,6 +2982,22 @@ impl Editor {
         before
     }
 
+    /// Read the drawing as it was before the latest step, without copying it
+    /// (#886): the step is taken back, read, and put on again, as undo and
+    /// redo do. `read` gets a shared borrow, so it can't change what is put
+    /// back.
+    pub(crate) fn read_before_step<T>(&mut self, read: impl FnOnce(&Document) -> T) -> T {
+        let patches = self.undo.last().map_or(&[][..], |t| t.patches.as_slice());
+        for p in patches.iter().rev() {
+            p.set(&mut self.doc, false);
+        }
+        let out = read(&self.doc);
+        for p in patches {
+            p.set(&mut self.doc, true);
+        }
+        out
+    }
+
     /// Record everything that changed since `start` as **one** undo step.
     ///
     /// For an interaction (a drag, #71) whose frames were written with

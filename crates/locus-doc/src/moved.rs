@@ -5,6 +5,7 @@
 //! are **in the shape's own frame**, not by the curves in their keys.
 
 use crate::boolean::Replaced;
+use crate::command::Editor;
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::{EntityId, LayerId};
@@ -31,14 +32,14 @@ fn drawn(doc: &Document, id: u64) -> Option<&crate::Entity> {
 /// The shapes among `changed` curves: each with every curve joined to it by
 /// shared points.
 fn shapes(doc: &Document, changed: &BTreeSet<u64>) -> Vec<Moved> {
-    let mut at: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
+    // A sorted list of (point, curve): much cheaper to make than a map.
+    let mut at: Vec<(EntityId, u64)> = Vec::new();
     for (id, e) in doc.entities().iter() {
         if drawn(doc, id.get()).is_some() {
-            for p in e.geom.point_refs() {
-                at.entry(p).or_default().push(id.get());
-            }
+            at.extend(e.geom.point_refs().into_iter().map(|p| (p, id.get())));
         }
     }
+    at.sort_unstable();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for &start in changed {
@@ -53,7 +54,8 @@ fn shapes(doc: &Document, changed: &BTreeSet<u64>) -> Vec<Moved> {
         while let Some(id) = next.pop() {
             let Some(e) = drawn(doc, id) else { continue };
             for p in e.geom.point_refs() {
-                for &other in at.get(&p).into_iter().flatten() {
+                let from = at.partition_point(|a| a.0 < p);
+                for &(_, other) in at[from..].iter().take_while(|a| a.0 == p) {
                     if drawn(doc, other).is_some_and(|o| o.layer == first.layer)
                         && seen.insert(other)
                     {
@@ -192,18 +194,63 @@ fn crossed<'a>(
     out
 }
 
+/// What a moved shape showed before the edit.
+struct Was<'a> {
+    marks: Vec<Vec2>,
+    outline: Vec<Region>,
+    crossed: Vec<&'a [u64]>,
+    /// Its faces then, each with the colour it was given.
+    votes: Vec<(&'a Region, Option<RegionFill>)>,
+}
+
+/// Read `shape` in `old`, the drawing as it was.
+fn was<'a>(
+    old: &Document,
+    shape: &Moved,
+    before: &'a [Region],
+    shown: &[Option<RegionFill>],
+) -> Was<'a> {
+    let outline = outline(old, &shape.curves);
+    // What the shape showed, face by face: only colours it was given,
+    // not those of a shape it lies over.
+    let given = |f: &RegionFill| {
+        old.region_fills().iter().any(|(k, v)| {
+            v == f
+                && crate::boolean::result_of(old, k).is_none()
+                && k.bounds.iter().any(|b| shape.curves.contains(b))
+        })
+    };
+    let votes = before
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| within(r, &outline))
+        .filter(|(_, r)| {
+            crate::boolean::result_of(old, &r.key).is_none()
+                && !crate::text_regions::is_text(old, r)
+                && layer_of(old, r) == Some(shape.layer)
+        })
+        .map(|(i, r)| (r, shown.get(i).cloned().flatten().filter(given)))
+        .collect();
+    Was {
+        marks: marks(old, &shape.curves),
+        crossed: crossed(old, before, &outline, shape.layer),
+        outline,
+        votes,
+    }
+}
+
 /// The fills to write after an edit that changed `changed` curves, so that
 /// each shape it moved, and left crossed by other lines, keeps its colours.
 /// A shape reshaped, or crossed as before, is left to the other carrying. `before` and `now` are the drawing's
-/// regions either side of it, and `old` makes the drawing as it was.
+/// regions either side of it; the drawing as it was is read from `editor`.
 pub(crate) fn carry(
-    doc: &Document,
-    old: impl FnOnce() -> Document,
+    editor: &mut Editor,
     (before, was_replaced): (&[Region], &Replaced),
     (now, replaced): (&[Region], &Replaced),
     changed: &BTreeSet<u64>,
 ) -> Vec<(RegionKey, Option<RegionFill>)> {
     let mut out = BTreeMap::new();
+    let doc = editor.document();
     if doc.region_fills().is_empty() {
         return Vec::new();
     }
@@ -222,50 +269,40 @@ pub(crate) fn carry(
     if moved.is_empty() {
         return Vec::new();
     }
-    let old = old();
-    let shown = resolve_with(&old, before, was_replaced);
+    // A joined shape's own sources have no colours of their own.
+    let hidden = &was_replaced.sources;
+    moved.retain(|shape| {
+        !shape
+            .curves
+            .iter()
+            .all(|&c| hidden.contains(&EntityId::new(c)))
+    });
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    let olds: Vec<Was> = editor.read_before_step(|old| {
+        let shown = resolve_with(old, before, was_replaced);
+        moved
+            .iter()
+            .map(|shape| was(old, shape, before, &shown))
+            .collect()
+    });
+    let doc = editor.document();
     let is_face = |d: &Document, r: &Region| {
         crate::boolean::result_of(d, &r.key).is_none() && !crate::text_regions::is_text(d, r)
     };
     let pieces = &replaced.pieces;
-    let hidden = &was_replaced.sources;
-    for shape in &moved {
-        // A joined shape's own sources have no colours of their own.
-        if shape
-            .curves
-            .iter()
-            .all(|&c| hidden.contains(&EntityId::new(c)))
-        {
-            continue;
-        }
-        let (was, is) = (outline(&old, &shape.curves), outline(doc, &shape.curves));
-        let Some(back) = Back::similar(&marks(doc, &shape.curves), &marks(&old, &shape.curves))
-        else {
+    for (shape, was) in moved.iter().zip(&olds) {
+        let is = outline(doc, &shape.curves);
+        let Some(back) = Back::similar(&marks(doc, &shape.curves), &was.marks) else {
             continue;
         };
-        if was.is_empty()
+        let votes = &was.votes;
+        if was.outline.is_empty()
             || is.is_empty()
-            || crossed(&old, before, &was, shape.layer) == crossed(doc, now, &is, shape.layer)
+            || was.crossed == crossed(doc, now, &is, shape.layer)
+            || votes.iter().all(|(_, f)| f.is_none())
         {
-            continue;
-        }
-        // What the shape showed, face by face: only colours it was given,
-        // not those of a shape it lies over.
-        let given = |f: &RegionFill| {
-            old.region_fills().iter().any(|(k, v)| {
-                v == f
-                    && crate::boolean::result_of(&old, k).is_none()
-                    && k.bounds.iter().any(|b| shape.curves.contains(b))
-            })
-        };
-        let votes: Vec<(&Region, Option<RegionFill>)> = before
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| within(r, &was))
-            .filter(|(_, r)| is_face(&old, r) && layer_of(&old, r) == Some(shape.layer))
-            .map(|(i, r)| (r, shown.get(i).cloned().flatten().filter(given)))
-            .collect();
-        if votes.iter().all(|(_, f)| f.is_none()) {
             continue;
         }
         let one = votes.first().map(|v| v.1.clone()).unwrap_or_default();
@@ -294,7 +331,7 @@ pub(crate) fn carry(
             done.extend(faces.iter().map(|f| &f.key));
             let fill = match &one {
                 Some(f) => Some(f.clone()),
-                None => most(&faces, &back, &votes),
+                None => most(&faces, &back, votes),
             };
             let keys: Vec<&RegionKey> = match piece {
                 Some(p) => p.marked.iter().collect(),
