@@ -1158,6 +1158,11 @@ fn operation_editor(
 
 #[cfg(test)]
 impl LayersView {
+    pub(crate) fn rename_for_test(&mut self, id: LayerId) {
+        self.rename = Some((id, "Layer".to_owned()));
+    }
+
+    #[cfg(test)]
     pub(crate) fn expanded_for_test(&mut self, id: LayerId) {
         self.expanded = Some(id);
     }

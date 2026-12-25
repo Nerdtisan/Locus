@@ -756,6 +756,41 @@ impl AppState {
             .map(|f| pending.apply(f.clone(), fallback))
             .collect();
         let mut edit = region_fields(ui, &shown, fallback);
+        // #889: say when the colour beside Fill is for the screen only.
+        let mut notes: Vec<String> = Vec::new();
+        for (k, f) in keys.iter().zip(&shown) {
+            let Some(f) = f.as_ref().filter(|f| f.painted().is_some()) else {
+                continue;
+            };
+            let layer = self
+                .region(k)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|id| doc.layer(id));
+            let hatched = f.gradient.as_deref().is_some_and(|g| {
+                matches!(
+                    g.machine,
+                    locus_doc::gradient::GradientMachine::Hatch { .. }
+                )
+            });
+            if let Some(note) = layer.and_then(|l| screen_only_note(&l.operation, hatched))
+                && !notes.contains(&note)
+            {
+                notes.push(note);
+            }
+        }
+        // A scope is one widget however many notes it holds, so those after
+        // it keep their ids and the keyboard its place (#854).
+        ui.scope(|ui| {
+            for note in notes {
+                let text = egui::RichText::new(note).color(ui.visuals().warn_fg_color);
+                // Focusable, so the keyboard and a screen reader come to it.
+                ui.add(
+                    egui::Label::new(text)
+                        .wrap()
+                        .sense(egui::Sense::focusable_noninteractive()),
+                );
+            }
+        });
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
@@ -1058,6 +1093,30 @@ impl FillPatch {
             }
         }
     }
+}
+
+/// What to say beside Fill (#889): a layer that isn't a Draw layer writes no
+/// fill colour (SPEC §6.3, §7). `hatched`: the fill is a gradient with hatch
+/// settings, which an Engrave layer can engrave as lines.
+fn screen_only_note(op: &locus_doc::Operation, hatched: bool) -> Option<String> {
+    use locus_doc::Operation;
+    if matches!(op, Operation::Draw | Operation::Reference) {
+        return None;
+    }
+    let kind = op.kind().name();
+    let why = if hatched && locus_export::engraves_hatch(op) {
+        format!(
+            "because the layer is {kind}: a hatched gradient is engraved as lines, not as colour"
+        )
+    } else if matches!(op, Operation::Engrave(_)) {
+        format!("because the layer is {kind}: its own settings decide what is engraved")
+    } else {
+        format!("because the layer is {kind}")
+    };
+    Some(format!(
+        "This colour shows on screen only and isn't exported, {why}. \
+         To export it to SVG, PDF or PNG, change the layer to Draw."
+    ))
 }
 
 /// The region Fill fields: on/off, colour and opacity, "—" where the
@@ -2125,6 +2184,33 @@ mod tests {
         select(&mut c, &[]);
         c.apply_scheme_colour(rgb, true);
         assert_eq!(c.doc.current_style.stroke, locus_doc::Stroke::Colour(rgb));
+    }
+
+    /// #889: the line beside Fill, for each layer operation.
+    #[test]
+    fn the_screen_only_note_is_right_for_each_layer_operation() {
+        use locus_doc::OperationKind;
+        for kind in OperationKind::ALL {
+            let op = kind.default_operation();
+            for hatched in [false, true] {
+                let note = screen_only_note(&op, hatched);
+                if matches!(kind, OperationKind::Draw | OperationKind::Reference) {
+                    assert_eq!(note, None);
+                    continue;
+                }
+                let Some(note) = note else {
+                    panic!("no note for {}", kind.name());
+                };
+                assert!(note.contains("isn't exported"), "{note}");
+                assert!(note.contains(kind.name()), "{note}");
+                assert!(note.contains("change the layer to Draw"), "{note}");
+                assert_eq!(
+                    note.contains("engraved as lines"),
+                    hatched && kind == OperationKind::Engrave,
+                    "{note}"
+                );
+            }
+        }
     }
 
     /// #451, #388: a region's fill goes off and on keeping its colour; one

@@ -1190,6 +1190,15 @@ pub fn pick_one<R>(
     shown
 }
 
+/// Whether something had the keyboard when the window being drawn began, as
+/// [`esc_shuts_popups`] saw it.
+pub(crate) fn held_before_keys(ctx: &egui::Context) -> bool {
+    let kept = before_keys(ctx);
+    ctx.data(|d| d.get_temp::<Option<egui::Id>>(kept))
+        .flatten()
+        .is_some()
+}
+
 fn before_keys(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("locus.popup.before", ctx.viewport_id()))
 }
