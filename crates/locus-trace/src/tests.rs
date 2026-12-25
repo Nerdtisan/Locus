@@ -559,7 +559,11 @@ mod choosing {
         // Paper from light to dark: one level takes the dark side for ink.
         let shaded = image(|x, y| {
             let paper = 240 - (x * 3) as u8;
-            let v = if inside(x, y, 6, 14) { paper - 60 } else { paper };
+            let v = if inside(x, y, 6, 14) {
+                paper - 60
+            } else {
+                paper
+            };
             [v, v, v, 255]
         });
         let high = Filters {

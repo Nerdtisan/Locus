@@ -103,7 +103,7 @@ fn blur(
 ) -> Result<(), TraceError> {
     let r = usize::from(radius.clamp(1, MAX_RADIUS));
     let mut line = Vec::new();
-    for half in [(r + 2) / 3, (r + 1) / 3, r / 3] {
+    for half in [r.div_ceil(3), (r + 1) / 3, r / 3] {
         if half == 0 {
             continue;
         }
@@ -207,7 +207,10 @@ mod tests {
             Err(TraceError::BadImage)
         );
         let mut budget = Budget::new(10);
-        assert_eq!(apply(10, 10, &mut p, f, &mut budget), Err(TraceError::Budget));
+        assert_eq!(
+            apply(10, 10, &mut p, f, &mut budget),
+            Err(TraceError::Budget)
+        );
         let mut big = grey(400, 400, |_, _| 0);
         let mut stop = || true;
         let mut budget = Budget::new(u64::MAX).with_cancel(&mut stop);

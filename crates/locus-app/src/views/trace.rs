@@ -1359,7 +1359,7 @@ mod tests {
         assert!(w.app.tools.trace.texture.is_none());
         w.press("Solid");
         let (texture, covers) = w.app.tools.trace.texture.clone().unwrap();
-        assert_eq!(texture.size(), [480, 480]);
+        assert_eq!(texture.resolution(), [480, 480]);
         assert_eq!(covers, Vec2::new(60.0, 60.0));
         w.press("Find colours");
         let red = w

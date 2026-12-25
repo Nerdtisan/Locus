@@ -4,7 +4,7 @@
 
 use locus_geom::Vec2;
 
-use crate::{Budget, Filters, Limits, Seg, TraceError, TracedPath, Traced, bitmap, otsu, prepare};
+use crate::{Budget, Filters, Limits, Seg, TraceError, Traced, TracedPath, bitmap, otsu, prepare};
 
 /// The longest side of a picture, in its own pixels.
 pub const MAX_PICTURE_SIDE: u32 = 2048;
@@ -64,10 +64,10 @@ pub fn fill_picture(
                 continue;
             }
             xs.sort_by(f64::total_cmp);
-            for pair in xs.chunks_exact(2) {
+            for &[left, right] in xs.as_chunks::<2>().0 {
                 // The pixels whose centres are between the two crossings.
-                let from = (pair[0] - 0.5).ceil().clamp(0.0, w as f64) as usize;
-                let to = (pair[1] - 0.5).ceil().clamp(0.0, w as f64) as usize;
+                let from = (left - 0.5).ceil().clamp(0.0, w as f64) as usize;
+                let to = (right - 0.5).ceil().clamp(0.0, w as f64) as usize;
                 budget.spend(to.saturating_sub(from))?;
                 for x in from..to {
                     let i = (y * w + x) * 4;
