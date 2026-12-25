@@ -1187,9 +1187,11 @@ impl FileIo {
                         let keep: Option<std::collections::BTreeSet<_>> = (panel.format == "png"
                             && self.png_selection)
                             .then(|| canvas.selected().into_iter().collect());
+                        // #893: blue, so it stands out; "Note:" says it too.
+                        let blue = crate::theme::tokens(ui).accent;
                         for note in lost_fill_notes(&panel.format, &shown.model, keep.as_ref()) {
                             ui.add(
-                                egui::Label::new(note)
+                                egui::Label::new(egui::RichText::new(note).color(blue))
                                     .wrap()
                                     .sense(egui::Sense::focusable_noninteractive()),
                             );
@@ -2775,6 +2777,37 @@ mod tests {
             }),
             "the note is read out"
         );
+        // #893: drawn in the theme's blue.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = w
+            .ctx
+            .run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                w.files.export_panel(&ctx, &mut w.canvas, &mut w.settings);
+            })
+            .cleared();
+        let colours: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .collect();
+        let tokens = if w.ctx.global_style().visuals.dark_mode {
+            crate::theme::DARK
+        } else {
+            crate::theme::LIGHT
+        };
+        assert_eq!(colours, vec![tokens.accent]);
     }
 
     /// #837: the bed preview's paths are kept with the prepared model, and
