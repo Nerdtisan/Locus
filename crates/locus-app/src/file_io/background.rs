@@ -389,7 +389,9 @@ impl FileIo {
                 if matches!(done, Poll::Waiting) {
                     return false;
                 }
-                let ours = self.background.order.as_ref().is_some_and(|o| o.0 == *id);
+                let id = *id;
+                let of = Rc::clone(of);
+                let ours = self.background.order.as_ref().is_some_and(|o| o.0 == id);
                 // Edited while it was being written: the order stands, and is
                 // filled from the drawing as it is now.
                 let of_this = of
@@ -412,6 +414,11 @@ impl FileIo {
                                 false
                             }
                         };
+                        // No window showed the note on colours the file
+                        // doesn't have, so it follows the news (#889).
+                        if saved && order.ask_first {
+                            self.say_lost_fills(&order, &of);
+                        }
                         // Saved, the window is done with. Cancelled or
                         // failed, it comes back as it was (#854).
                         if !order.ask_first {
@@ -433,6 +440,11 @@ impl FileIo {
         }
         self.background.worker = None;
         true
+    }
+
+    fn say_lost_fills(&mut self, order: &Order, shown: &Shown) {
+        let keep = order.selection.as_ref();
+        self.left_out = super::left_out(&order.format, &shown.model, keep);
     }
 
     /// The order is finished with, and so is the window it came from.
@@ -620,7 +632,14 @@ impl FileIo {
     /// Desktop: pick where, ask before replacing files, write each atomically.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_export(&mut self, format: &str, written: Written) -> bool {
+        // Tests' stand-in for the save windows says the news they would.
         if let Some(saved) = intercepted(&written) {
+            if saved {
+                self.done = Some(match &written {
+                    Written::One(_) => format!("Exported {}", format.to_uppercase()),
+                    Written::Layers(files) => format!("Exported {} files", files.len()),
+                });
+            }
             return saved;
         }
         match written {
