@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
+# Only for the graphics library's errors in the crash log (#925).
+log = "0.4"
 ron = "0.12"
 locus-geom = { path = "crates/locus-geom" }
 locus-doc = { path = "crates/locus-doc" }

@@ -42,6 +42,8 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["Window", "Document", "HtmlCanvasElement", "MediaQueryList", "console"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The graphics library's errors, for the crash log (#925).
+log.workspace = true
 rfd.workspace = true
 # The MCP server is desktop-only too (SPEC §0, §16).
 locus-mcp = { path = "../locus-mcp" }

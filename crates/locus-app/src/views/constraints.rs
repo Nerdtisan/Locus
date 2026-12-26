@@ -21,57 +21,61 @@ impl AppState {
         let red = Palette::themed(ui.ctx(), ui.visuals().dark_mode).conflict;
         let mut select: Option<Vec<EntityId>> = None;
         let mut action: Option<Command> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            crate::theme::follow_focus_in(ui, |ui| {
-                for (&id, c) in doc.constraints() {
-                    ui.horizontal(|ui| {
-                        let text = constrain::describe(doc, c, settings.units);
-                        let text = if flagged.contains(&id) {
-                            egui::RichText::new(text).color(red)
-                        } else {
-                            egui::RichText::new(text)
-                        };
-                        if ui.selectable_label(false, text).clicked() {
-                            select = Some(c.references());
-                        }
-                        if let Some(d) = c.dimension() {
-                            if c.has_stroke_edge(doc) {
-                                let mut edge = d.edge;
-                                crate::theme::pick_one(
-crate::theme::FitsWindow::fits(
-                                egui::ComboBox::from_id_salt(("dim-edge", id)),
+        // No scroll area of its own: the pane or the Browser around it
+        // scrolls, and one inside them left a box one row high (#888).
+        crate::theme::follow_focus_in(ui, |ui| {
+            for (&id, c) in doc.constraints() {
+                // #888: the words wrap, and the controls go below them
+                // where the pane is too narrow for one line.
+                crate::theme::whole_controls(ui, |ui| {
+                    let text = constrain::describe(doc, c, settings.units);
+                    let text = if flagged.contains(&id) {
+                        egui::RichText::new(text).color(red)
+                    } else {
+                        egui::RichText::new(text)
+                    };
+                    let row = egui::Button::selectable(false, text).wrap();
+                    if ui.add(row).clicked() {
+                        select = Some(c.references());
+                    }
+                    if let Some(d) = c.dimension() {
+                        if c.has_stroke_edge(doc) {
+                            let mut edge = d.edge;
+                            crate::theme::pick_one(
+                                crate::theme::FitsWindow::fits(
+                                    egui::ComboBox::from_id_salt(("dim-edge", id)),
+                                    ui,
+                                )
+                                .selected_text(edge.name())
+                                .width(96.0),
                                 ui,
+                                |ui| {
+                                    for e in Edge::ALL {
+                                        ui.selectable_value(&mut edge, e, e.name());
+                                    }
+                                },
                             )
-                            .selected_text(edge.name())
-                            .width(96.0),
-ui,
-|ui| {
-                                for e in Edge::ALL {
-                                    ui.selectable_value(&mut edge, e, e.name());
-                                }
-                            })
                             .response
                             .on_hover_text(
                                 "Measure to the centreline or to the edge of the pen line / cut",
                             );
-                                if edge != d.edge {
-                                    action = Some(Command::SetDimensionEdge { id, edge });
-                                }
-                            }
-                            let mut driven = d.driven;
-                            if crate::theme::checkbox(ui, &mut driven, "driven")
-                                .on_hover_text("Measured instead of enforced")
-                                .changed()
-                            {
-                                action = Some(Command::SetDriven { id, driven });
+                            if edge != d.edge {
+                                action = Some(Command::SetDimensionEdge { id, edge });
                             }
                         }
-                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
-                            action = Some(Command::RemoveConstraint { id });
+                        let mut driven = d.driven;
+                        if crate::theme::checkbox(ui, &mut driven, "driven")
+                            .on_hover_text("Measured instead of enforced")
+                            .changed()
+                        {
+                            action = Some(Command::SetDriven { id, driven });
                         }
-                    });
-                }
-            })
+                    }
+                    if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                        action = Some(Command::RemoveConstraint { id });
+                    }
+                });
+            }
         });
         if let Some(ids) = select {
             self.selection.items.set_all(ids);

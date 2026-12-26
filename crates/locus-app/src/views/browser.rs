@@ -269,3 +269,299 @@ fn parameter_rows(ui: &mut Ui, state: &mut AppState) {
         state.view.shell.push(Shell::ShowPane(Tab::Parameters));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Cleared;
+    use locus_doc::{Command, LayerProps, RecipeKind};
+
+    /// A drawing with something long in every section.
+    fn full() -> AppState {
+        let mut c = AppState::default();
+        c.load(crate::demo::sketch());
+        let line = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Line { .. }))
+            .map(|(id, _)| id);
+        let Some(line) = line else {
+            panic!("the demo has a line");
+        };
+        assert!(c.apply_reporting(&Command::SetLayerProps {
+            id: c.active_layer(),
+            props: LayerProps {
+                name: Some("Engraved lettering".to_owned()),
+                ..LayerProps::default()
+            },
+        }));
+        assert!(c.apply_reporting(&Command::SetParameter {
+            name: "material_thickness".to_owned(),
+            expr: "3.175 + 0.25".to_owned(),
+        }));
+        assert!(c.apply_reporting(&Command::AddRecipe {
+            sources: vec![line],
+            kind: RecipeKind::Offset {
+                distance: 3.425,
+                sharp: false,
+                expr: Some("material_thickness + 0.125".to_owned()),
+            },
+        }));
+        assert!(c.apply_reporting(&Command::AddRecipe {
+            sources: vec![line],
+            kind: RecipeKind::Linear {
+                dir1: locus_doc::LinearDir {
+                    axis: locus_doc::Axis::X,
+                    count: "3".to_owned(),
+                    spacing: "material_thickness * 4".to_owned(),
+                    symmetric: false,
+                },
+                dir2: None,
+            },
+        }));
+        c
+    }
+
+    /// What a screen reader is told is on the pane: (left, right, top,
+    /// bottom, is it a control, its words).
+    type Node = (f64, f64, f64, f64, bool, String);
+
+    /// The Browser at `width`, every section open, as the dock shows it.
+    fn drawn(width: f32) -> (Vec<Node>, Vec<(String, f32)>) {
+        let mut state = full();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.animation_time = 0.0);
+        let mut view = BrowserView::default();
+        let settings = Settings::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 2000.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            ctx.run_ui(input, |ui| {
+                egui::ScrollArea::both()
+                    .auto_shrink(false)
+                    .show(ui, |ui| view.ui(ui, &mut state, &settings, "Untitled"));
+            })
+            .cleared()
+        };
+        let mut out = frame(Vec::new());
+        for heading in ["Regions", "Constraints"] {
+            let at = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == heading => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            });
+            let Some(at) = at else {
+                panic!("no {heading} heading");
+            };
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            out = frame(vec![egui::Event::PointerGone]);
+        }
+        // Each recipe's settings too.
+        for settings_of in ["Offset 1 settings", "Linear pattern 1 settings"] {
+            out = frame(Vec::new());
+            let nodes = out
+                .platform_output
+                .accesskit_update
+                .take()
+                .map_or_else(Vec::new, |t| t.nodes);
+            let at = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(settings_of))
+                .and_then(|(_, n)| n.bounds());
+            let Some(b) = at else {
+                let names: Vec<_> = nodes.iter().filter_map(|(_, n)| n.label()).collect();
+                panic!("no arrow for {settings_of}: {names:?}");
+            };
+            let at = egui::pos2((b.x0 + 4.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            frame(vec![egui::Event::PointerGone]);
+        }
+        for _ in 0..4 {
+            out = frame(Vec::new());
+        }
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let right = t.pos.x + t.galley.rect.right();
+                    // Words longer than their text box are clipped by it.
+                    let clip = c.clip_rect.right();
+                    let right = if clip < width - 1.0 {
+                        right.min(clip)
+                    } else {
+                        right
+                    };
+                    Some((t.galley.text().to_owned(), right))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(tree) = out.platform_output.accesskit_update else {
+            panic!("no AccessKit tree");
+        };
+        let nodes = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| {
+                use egui::accesskit::Role;
+                let control = matches!(
+                    n.role(),
+                    Role::Button | Role::CheckBox | Role::ComboBox | Role::ColorWell
+                );
+                if !control && n.role() != Role::Label {
+                    return None;
+                }
+                let b = n.bounds()?;
+                let name = n.label().or(n.value()).unwrap_or_default().to_owned();
+                Some((b.x0, b.x1, b.y0, b.y1, control, name))
+            })
+            .collect();
+        (nodes, texts)
+    }
+
+    /// #888: at the Browser's default width and at its narrowest, nothing in
+    /// any row runs off the pane or lies over its neighbour.
+    #[test]
+    fn every_row_of_the_browser_fits_the_pane() {
+        let mut wrong = Vec::new();
+        for width in [235.0, 150.0] {
+            let (nodes, texts) = drawn(width);
+            for (text, right) in &texts {
+                if *right > width + 0.5 {
+                    wrong.push(format!("{width}: text {text:?} ends at {right}"));
+                }
+            }
+            for n in &nodes {
+                if n.1 > f64::from(width) + 0.5 {
+                    wrong.push(format!("{width}: {:?} {}..{} y{}", n.5, n.0, n.1, n.2));
+                }
+                if n.4 && n.1 - n.0 < 8.0 {
+                    wrong.push(format!("{width}: {:?} is {} wide", n.5, n.1 - n.0));
+                }
+            }
+            for (i, a) in nodes.iter().enumerate() {
+                for b in &nodes[i + 1..] {
+                    let across = a.1.min(b.1) - a.0.max(b.0);
+                    let down = a.3.min(b.3) - a.2.max(b.2);
+                    if across > 1.0 && down > 1.0 {
+                        wrong.push(format!("{width}: {:?} lies over {:?}", a.5, b.5));
+                    }
+                }
+            }
+            let said = |w: &str| nodes.iter().any(|n| n.5.contains(w));
+            for w in [
+                "Engraved lettering",
+                "operation",
+                "count 1",
+                "Offset 1",
+                "Explode",
+                "Remove",
+                "diameter",
+            ] {
+                if !said(w) {
+                    wrong.push(format!("{width}: no {w:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// #888, #875: the name comes first. A layer that covers the ones below
+    /// keeps its whole name, its chips moving to the line below to make room.
+    #[test]
+    fn a_covering_layers_name_is_not_cut_by_its_chips() {
+        let mut state = AppState::default();
+        assert!(state.apply_reporting(&Command::SetLayerProps {
+            id: state.active_layer(),
+            props: LayerProps {
+                name: Some("Foreground artwork".to_owned()),
+                cover_below: Some(true),
+                ..LayerProps::default()
+            },
+        }));
+        let ctx = egui::Context::default();
+        let mut view = BrowserView::default();
+        let settings = Settings::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            shapes = ctx
+                .run_ui(input, |ui| view.ui(ui, &mut state, &settings, "Untitled"))
+                .cleared()
+                .shapes;
+        }
+        let find = |want: &str| {
+            shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == want => Some((t.pos.y, t.galley.elided)),
+                _ => None,
+            })
+        };
+        let (Some(name), Some(covers)) = (find("Foreground artwork"), find("covers")) else {
+            panic!("the row shows its name and its note");
+        };
+        assert!(!name.1, "the name is cut short");
+        assert!(covers.0 > name.0 + 8.0, "the note is on the line below");
+    }
+
+    /// #888: the constraint list is as tall as its rows. A scroll area of its
+    /// own left it one row high in a short Browser.
+    #[test]
+    fn the_constraint_list_does_not_scroll_inside_the_browser() {
+        let mut state = full();
+        let rows = state.document().constraints().len();
+        assert!(rows > 4, "{rows}");
+        let ctx = egui::Context::default();
+        let mut tall = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(235.0, 40.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    state.constraints_ui(ui, &Settings::default());
+                    tall = ui.min_rect().height();
+                })
+                .cleared();
+        }
+        assert!(tall > 16.0 * rows as f32, "{tall} for {rows} rows");
+    }
+}
