@@ -71,6 +71,54 @@ fn layer(s: &mut Sketcher, name: &str) -> LayerId {
     .layers[0]
 }
 
+#[test]
+fn moving_deleting_undo_and_redo_search_around_the_edit() {
+    let (mut s, l) = row();
+    let lines = rect(&mut s, l, 2.0, 2.0, 3.0, 3.0);
+    let filled = key_at(&s, 42.0, 2.0);
+    s.apply(&Command::SetRegionFill {
+        regions: vec![filled],
+        fill: Some(RegionFill {
+            fill: Fill::Colour([9, 9, 9]),
+            opacity: 1.0,
+            gradient: None,
+        }),
+    })
+    .unwrap();
+    let corner = match s.document().entity(lines[0]).map(|e| e.geom.clone()) {
+        Some(Geom::Line { start, .. }) => start,
+        _ => panic!("a line"),
+    };
+    let fill_stayed = |s: &Sketcher| {
+        let i = s
+            .regions()
+            .iter()
+            .position(|r| r.contains(Vec2::new(42.0, 2.0)));
+        assert!(s.region_fills()[i.unwrap()].is_some());
+    };
+    let around = |s: &mut Sketcher, what: &str, edit: &dyn Fn(&mut Sketcher)| {
+        let before = s.added_searches();
+        edit(s);
+        assert!(s.added_searches() > before, "{what}");
+        same(s);
+        fill_stayed(s);
+    };
+    around(&mut s, "a drag", &|s| {
+        s.begin_drag(corner).unwrap();
+        s.drag_to(Vec2::new(-3.0, -3.0)).unwrap();
+        s.end_drag().unwrap();
+    });
+    around(&mut s, "undo", &|s| {
+        s.undo().unwrap();
+    });
+    around(&mut s, "redo", &|s| {
+        s.redo().unwrap();
+    });
+    around(&mut s, "a delete", &|s| {
+        s.apply(&Command::DeleteEntity { id: lines[0] }).unwrap();
+    });
+}
+
 /// A row of squares and one layer.
 fn row() -> (Sketcher, LayerId) {
     let mut s = Sketcher::new(Document::new());
@@ -194,6 +242,12 @@ enum Edit {
     /// Layer n's regions are cut by layer m.
     CutBy(u8, u8),
     Construction(u8),
+    /// Move the n-th point (and so reshape what hangs on it).
+    MovePoint(u8, i8, i8),
+    /// Drag the n-th point, through the solver.
+    Drag(u8, i8, i8),
+    Radius(u8, u8),
+    Delete(u8),
     Undo,
     Redo,
 }
@@ -209,6 +263,10 @@ fn edit() -> impl Strategy<Value = Edit> {
         1 => (0..3u8).prop_map(Edit::Visible),
         1 => (0..3u8, 0..3u8).prop_map(|(a, b)| Edit::CutBy(a, b)),
         1 => any::<u8>().prop_map(Edit::Construction),
+        2 => (any::<u8>(), -4..5i8, -4..5i8).prop_map(|(n, x, y)| Edit::MovePoint(n, x, y)),
+        2 => (any::<u8>(), -4..5i8, -4..5i8).prop_map(|(n, x, y)| Edit::Drag(n, x, y)),
+        1 => (any::<u8>(), 1..6u8).prop_map(|(n, r)| Edit::Radius(n, r)),
+        2 => any::<u8>().prop_map(Edit::Delete),
         2 => Just(Edit::Undo),
         1 => Just(Edit::Redo),
     ]
@@ -229,6 +287,18 @@ fn run(s: &mut Sketcher, layers: &[LayerId], floor: usize, e: &Edit) {
         curves.get(usize::from(n) % curves.len().max(1)).copied()
     };
     let grid = |v: i8| f64::from(v) * 2.0;
+    let point_at = |s: &Sketcher, n: u8| {
+        let points: Vec<(EntityId, Vec2)> = s
+            .document()
+            .entities()
+            .iter()
+            .filter_map(|(id, e)| match e.geom {
+                Geom::Point { pos } => Some((id, pos)),
+                _ => None,
+            })
+            .collect();
+        points.get(usize::from(n) % points.len().max(1)).copied()
+    };
     // A command the document refuses changes nothing.
     match *e {
         Edit::Rect(l, x, y, w, h) => {
@@ -284,6 +354,41 @@ fn run(s: &mut Sketcher, layers: &[LayerId], floor: usize, e: &Edit) {
         Edit::Construction(n) => {
             if let Some(id) = nth(s, n) {
                 let _ = s.apply(&Command::ToggleConstruction { id });
+            }
+        }
+        Edit::MovePoint(n, x, y) => {
+            if let Some((id, at)) = point_at(s, n) {
+                let pos = at + Vec2::new(grid(x), grid(y));
+                let _ = s.apply(&Command::ModifyEntity {
+                    id,
+                    geom: Geom::Point { pos },
+                });
+            }
+        }
+        Edit::Drag(n, x, y) => {
+            if let Some((id, at)) = point_at(s, n)
+                && s.begin_drag(id).is_ok()
+            {
+                let _ = s.drag_to(at + Vec2::new(grid(x), grid(y)));
+                let _ = s.end_drag();
+            }
+        }
+        Edit::Radius(n, r) => {
+            let circle = nth(s, n).and_then(|id| match s.document().entity(id)?.geom {
+                Geom::Circle { center, .. } => Some((id, center)),
+                _ => None,
+            });
+            if let Some((id, center)) = circle {
+                let radius = f64::from(r) * 2.0;
+                let _ = s.apply(&Command::ModifyEntity {
+                    id,
+                    geom: Geom::Circle { center, radius },
+                });
+            }
+        }
+        Edit::Delete(n) => {
+            if let Some(id) = nth(s, n) {
+                let _ = s.apply(&Command::DeleteEntity { id });
             }
         }
         Edit::Undo => {

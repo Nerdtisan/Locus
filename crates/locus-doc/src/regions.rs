@@ -43,7 +43,7 @@ pub struct RegionCache {
     /// The layers searched for regions so far, for tests.
     #[cfg(test)]
     pub(crate) searched: Vec<crate::LayerId>,
-    /// How many of those were searched only around an addition.
+    /// How many of those were searched only around an edit.
     #[cfg(test)]
     pub(crate) added: u64,
 }
@@ -67,7 +67,7 @@ impl RegionCache {
     }
 
     /// The regions of `layer`'s `curves`, searched only around what was
-    /// added since `old` when that is enough (#811).
+    /// changed since `old` when that is enough (#811).
     fn search(
         &mut self,
         layer: crate::LayerId,
@@ -79,7 +79,7 @@ impl RegionCache {
             return locus_region::detect(curves);
         }
         let around = match (kept, old) {
-            (Some(k), Some((was, rs))) => k.add(&was, rs, curves),
+            (Some(k), Some((was, rs))) => k.update(&was, rs, curves),
             _ => None,
         };
         #[cfg(test)]
