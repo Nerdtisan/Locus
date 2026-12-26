@@ -562,6 +562,11 @@ impl AppState {
     pub fn fitted_hint(&self, width: f32, measure: impl Fn(&str) -> f32) -> String {
         let hint = self.hint();
         let Some(b) = self.brief() else {
+            // #891: too long for a half-width window; the hover text and a
+            // screen reader still get the whole of it.
+            if hint == crate::tools::Tool::Select.prompt(0) && measure(&hint) > width {
+                return "Click to select, drag to move or for a box".to_owned();
+            }
             return hint;
         };
         let Some(name) = b.name.as_deref().filter(|_| measure(&b.lead) > width) else {

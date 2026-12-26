@@ -2455,6 +2455,44 @@ mod clicks {
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     use locus_geom::Vec2;
 
+    /// #891: at half width the Select tool's line is a whole sentence.
+    #[test]
+    fn the_select_hint_is_whole_at_half_width() {
+        fn walk(s: &egui::Shape, out: &mut Vec<(bool, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("Click to select") => {
+                    out.push((t.galley.elided, t.galley.job.text.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut rig = Rig::new();
+        // Narrower than half of 2560 by what a "Custom data folder" or the
+        // MCP indicator takes from the line, which a test run has neither of.
+        rig.size = vec2(1100.0, 800.0);
+        rig.app.state.set_tool(Tool::Line);
+        for p in [(0.0, 0.0), (20.0, 7.0)] {
+            let at = Pick::free(Vec2::new(p.0, p.1));
+            let click = ToolEvent::Click(at);
+            rig.app.state.tool_event(click, None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.clear();
+            for c in rig
+                .frame(vec![Event::PointerMoved(pos2(500.0, 400.0))])
+                .shapes
+            {
+                walk(&c.shape, &mut seen);
+            }
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen[0].0, "cut short: {}", seen[0].1);
+        assert!(rig.app.state.full_hint().contains("Alt-drag"));
+    }
+
     /// #889: the line for colour left out of an export is whole at the
     /// default width, with a long layer name and with many layers.
     #[test]
