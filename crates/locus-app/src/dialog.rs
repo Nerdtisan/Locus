@@ -539,6 +539,19 @@ pub(crate) fn footer(
     kind: Confirm,
     ok: Result<(), &str>,
 ) -> Option<Answer> {
+    footer_beside(ui, "", confirm, cancel, kind, ok)
+}
+
+/// [`footer`] with `beside` at the left of the buttons' row (#906). Not for a
+/// destructive confirm, whose buttons are pushed across by hand.
+pub(crate) fn footer_beside(
+    ui: &mut Ui,
+    beside: &str,
+    confirm: &str,
+    cancel: &str,
+    kind: Confirm,
+    ok: Result<(), &str>,
+) -> Option<Answer> {
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
@@ -631,6 +644,11 @@ pub(crate) fn footer(
         ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             confirm_button(ui, &mut answer);
             cancel_button(ui, &mut answer);
+            if !beside.is_empty() {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(beside).wrap());
+                });
+            }
         });
     }
     answer

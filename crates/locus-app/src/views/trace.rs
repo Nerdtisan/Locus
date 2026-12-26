@@ -14,10 +14,10 @@
 //! scale, turn and pixel size), on the chosen layer, or one new layer per
 //! colour in Colours mode. Tracing never changes the reference.
 
-use crate::dialog::{Answer, Confirm, footer};
+use crate::dialog::{Answer, Confirm, footer_beside};
 use crate::render::Frame;
 use crate::state::AppState;
-use egui::{Color32, Stroke};
+use egui::{Align, Color32, Layout, RichText, Stroke, Ui, vec2};
 use locus_doc::reference::{ImportShape, ShapeGroup, ShapeTarget, shapes_command};
 use locus_doc::{LayerId, Operation, RefImage};
 use locus_geom::Vec2;
@@ -26,6 +26,14 @@ use locus_trace::{
     TraceError, Traced,
 };
 use std::sync::Arc;
+
+/// The window's settings are this wide (#906): 440 points with the margins.
+const WIDTH: f32 = 392.0;
+/// The margin inside the dialog's own, which makes 24.
+const MARGIN: i8 = 16;
+/// The column of labels, and the one of number boxes at the right.
+const LABEL: f32 = 128.0;
+const NUMBER: f32 = 64.0;
 
 /// The mode picker's choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,7 +555,7 @@ impl AppState {
             .map(|img| img.placement.pixel());
         // The settings scroll in a window as tall as the main one allows;
         // the status and the buttons stay below them.
-        let tallest = (ctx.content_rect().height() - 190.0).max(120.0);
+        let tallest = (ctx.content_rect().height() - 230.0).max(120.0);
         let t = &mut self.tools.trace;
         let mut open = true;
         let mut answer = None;
@@ -556,210 +564,56 @@ impl AppState {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_size([440.0, 560.0])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(tallest)
-                    .min_scrolled_height(tallest)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
-                use crate::views::canvas::dialog::row;
-                row(ui, "Source", |ui| {
-                    let name = images
-                        .iter()
-                        .find(|(l, _)| Some(*l) == t.source)
-                        .map_or("—", |(_, n)| n.as_str());
-                    crate::theme::pick_one(
-crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-source"), ui)
-                        .selected_text(name),
-ui,
-|ui| {
-                            for (l, n) in &images {
-                                ui.selectable_value(&mut t.source, Some(*l), n);
-                            }
-                        });
-                });
-                if let Some(px) = pixel {
-                    ui.weak(format!(
-                        "Calibrated: {:.3} × {:.3} mm/px",
-                        px.x, px.y
-                    ));
-                }
-                row(ui, "Mode", |ui| {
-                    if let Some(k) = crate::theme::segmented(
-                        ui,
-                        t.settings.kind,
-                        &[
-                            (Kind::Threshold, "Threshold"),
-                            (Kind::Edges, "Edges"),
-                            (Kind::Colours, "Colours"),
-                            (Kind::Centreline, "Centreline"),
-                        ],
-                    ) {
-                        t.settings.kind = k;
-                    }
-                });
-                let filtered = t.settings.filters();
-                if t.settings.kind == Kind::Colours {
-                    colour_rows(ui, t);
-                }
-                let s = &mut t.settings;
-                if s.kind != Kind::Colours {
-                    row(ui, "Threshold", |ui| {
-                        let mut auto = s.level.is_none();
-                        crate::theme::checkbox(ui, &mut auto, "Auto (Otsu)");
-                        let mut level = s.level.unwrap_or(128);
-                        let r = ui
-                            .add_enabled(!auto, egui::Slider::new(&mut level, 0..=255))
-                            .on_disabled_hover_text("Untick Auto (Otsu) to set it");
-                        s.level = if auto { None } else { Some(level) };
-                        r
-                    });
-                }
-                filter_row(
-                    ui,
-                    ("Low pass", "Blur first"),
-                    "Blurs the picture first, so noise and grain drop out",
-                    (&mut s.low, &mut s.low_radius),
-                );
-                filter_row(
-                    ui,
-                    ("High pass", "Even out light"),
-                    "Takes away shadows and uneven light. A solid area much wider than the radius goes hollow. It does little in Edges mode",
-                    (&mut s.high, &mut s.high_radius),
-                );
-                row(ui, "Speckles <", |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut s.speckle)
-                            .range(0..=10_000)
-                            .suffix(" px"),
-                    )
-                    .on_hover_text("Shapes this small are dropped")
-                });
-                if s.kind == Kind::Centreline {
-                    row(ui, "Tolerance", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut s.tolerance)
-                                .range(0.1..=10.0)
-                                .speed(0.05)
-                                .suffix(" px"),
-                        )
-                        .on_hover_text("How far a line may stray from the centre")
-                    });
-                } else {
-                    row(ui, "Corners", |ui| {
-                        ui.add(egui::Slider::new(&mut s.corners, 0.0..=1.33).fixed_decimals(2))
-                            .on_hover_text("Lower makes more corners; 0 gives straight lines only")
-                    });
-                    row(ui, "Simplify", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut s.simplify)
-                                .range(0.0..=5.0)
-                                .speed(0.05)
-                                .suffix(" px"),
-                        )
-                        .on_hover_text(
-                            "Joins smooth curves that stay within this distance: higher gives fewer, smoother curves; 0 keeps every curve",
-                        )
-                    });
-                }
-                if s.kind != Kind::Centreline {
-                    row(ui, "Outer edge", |ui| {
-                        crate::theme::checkbox(ui, &mut s.outer, "Outer edge only")
-                            .on_hover_text("Trace each shape's outside and fill its holes")
-                    });
-                    if s.outer && s.kind == Kind::Colours {
-                        row(ui, "Edge around", |ui| {
-                            if let Some(o) = crate::theme::segmented(
-                                ui,
-                                s.outer_kind,
-                                &[
-                                    (Outer::Each, "Each colour"),
-                                    (Outer::Around, "Everything"),
-                                ],
-                            ) {
-                                s.outer_kind = o;
-                            }
-                        });
-                    }
-                }
-                if !t.settings.layer_per_colour() {
-                    row(ui, "Output layer", |ui| {
-                        let current = t.output.unwrap_or(Output::NewLayer);
-                        let name = match current {
-                            Output::NewLayer => "New layer \"Trace\"".to_owned(),
-                            Output::Layer(l) => {
-                                drawing.iter().find(|(id, _)| *id == l).map_or_else(
-                                    || "New layer \"Trace\"".to_owned(),
-                                    |(_, n)| n.clone(),
-                                )
-                            }
-                        };
-                        crate::theme::pick_one(
-crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-output"), ui)
-                            .selected_text(name),
-ui,
-|ui| {
-                                ui.selectable_value(
-                                    &mut t.output,
-                                    Some(Output::NewLayer),
-                                    "New layer \"Trace\"",
-                                );
-                                for (l, n) in &drawing {
-                                    ui.selectable_value(&mut t.output, Some(Output::Layer(*l)), n);
+                egui::Frame::new().inner_margin(MARGIN).show(ui, |ui| {
+                    ui.set_width(WIDTH);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(tallest)
+                        .min_scrolled_height(tallest)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            crate::theme::follow_focus_in(ui, |ui| {
+                                let filtered = t.settings.filters();
+                                picture_group(ui, t, &images, pixel);
+                                clean_up_group(ui, &mut t.settings);
+                                shapes_group(ui, &mut t.settings);
+                                result_group(ui, t, &drawing);
+                                // Other filters find other colours.
+                                if t.settings.filters() != filtered
+                                    && t.settings.off.take().is_some()
+                                {
+                                    t.reset =
+                                        Some("The ticks were reset because the filters changed");
                                 }
                             });
-                    });
-                }
-                row(ui, "Preview", |ui| {
-                    if let Some(solid) = crate::theme::segmented(
-                        ui,
-                        t.settings.solid,
-                        &[(false, "Outline"), (true, "Solid")],
-                    ) {
-                        t.settings.solid = solid;
-                    }
-                });
-                // Other filters find other colours.
-                if t.settings.filters() != filtered && t.settings.off.take().is_some() {
-                    t.reset = Some("The ticks were reset because the filters changed");
-                }
-                    }));
-                ui.separator();
-                let status = match &t.job {
-                    None => "Starting…".to_owned(),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    Some(Job::Running { .. }) => "Tracing…".to_owned(),
-                    Some(Job::Failed(e)) => e.clone(),
-                    Some(Job::Done(tr)) => {
-                        let layers = tr.groups.len();
-                        let mut text = format!(
-                            "{} curves · {} layer{}",
-                            group_digits(tr.segments()),
-                            layers,
-                            if layers == 1 { "" } else { "s" }
-                        );
-                        if tr.doubled > 0 {
-                            // Only an image scaled to almost nothing (#810).
-                            text.push_str(&format!(
-                                "\n{} path(s) draw a line twice at this image size",
-                                group_digits(tr.doubled)
-                            ));
+                        });
+                    let status = match &t.job {
+                        _ if t.none_ticked() => "Tick at least one colour".to_owned(),
+                        None => "Starting…".to_owned(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        Some(Job::Running { .. }) => "Tracing…".to_owned(),
+                        Some(Job::Failed(e)) => e.clone(),
+                        Some(Job::Done(tr)) => {
+                            let layers = tr.groups.len();
+                            format!(
+                                "{} curves · {} layer{}",
+                                group_digits(tr.segments()),
+                                layers,
+                                if layers == 1 { "" } else { "s" }
+                            )
                         }
-                        text
-                    }
-                };
-                ui.label(status);
-                if t.none_ticked() {
-                    ui.label("Tick at least one colour");
-                }
-                let ready = match &t.job {
-                    _ if t.none_ticked() => Err("Tick at least one colour"),
-                    Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
-                    Some(Job::Done(_)) => Err("Nothing to add: change the settings"),
-                    Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
-                    _ => Err("Still tracing"),
-                };
-                answer = footer(ui, "Trace", "Cancel", Confirm::Primary, ready);
+                    };
+                    let ready = match &t.job {
+                        _ if t.none_ticked() => Err("Tick at least one colour"),
+                        Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
+                        Some(Job::Done(_)) => Err("Nothing to add: change the settings"),
+                        Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
+                        _ => Err("Still tracing"),
+                    };
+                    answer = footer_beside(ui, &status, "Trace", "Cancel", Confirm::Primary, ready);
+                });
             });
         if answer == Some(Answer::Confirm) {
             self.trace_commit();
@@ -852,37 +706,354 @@ ui,
     }
 }
 
+/// A group's bold heading, with a line between it and the one before.
+fn heading(ui: &mut Ui, title: &str) {
+    let r = ui.label(RichText::new(title).strong());
+    ui.ctx().accesskit_node_builder(r.id, |n| {
+        n.set_role(egui::accesskit::Role::Heading);
+        n.set_label(title);
+        n.set_level(2);
+    });
+}
+
+fn between_groups(ui: &mut Ui) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+}
+
+/// One part of a row, `width` wide.
+fn cell(ui: &mut Ui, width: f32, layout: Layout, add: impl FnOnce(&mut Ui)) {
+    let size = vec2(width, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.set_min_width(width);
+        add(ui);
+    });
+}
+
+fn label_cell(ui: &mut Ui, label: &str) {
+    cell(ui, LABEL, Layout::left_to_right(Align::Center), |ui| {
+        ui.weak(label);
+    });
+}
+
+/// A label, then `add` to the right-hand edge.
+fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        label_cell(ui, label);
+        add(ui);
+    });
+}
+
+/// A row with a number box in the column at the right: `first` in the label
+/// column, then `middle`, then `number`. Drawn in that order, as Tab goes.
+fn number_row(
+    ui: &mut Ui,
+    first: impl FnOnce(&mut Ui),
+    middle: impl FnOnce(&mut Ui),
+    number: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal(|ui| {
+        let left = Layout::left_to_right(Align::Center);
+        cell(ui, LABEL, left, first);
+        let wide = WIDTH - LABEL - NUMBER - 2.0 * ui.spacing().item_spacing.x;
+        cell(ui, wide, left, middle);
+        cell(ui, NUMBER, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().interact_size.x = NUMBER;
+            number(ui);
+        });
+    });
+}
+
+fn weak(text: &str) -> impl FnOnce(&mut Ui) {
+    move |ui| {
+        ui.weak(text);
+    }
+}
+
+/// Names a control whose label is only beside it, for a screen reader.
+fn named(r: egui::Response, name: &str) -> egui::Response {
+    r.ctx.accesskit_node_builder(r.id, |n| n.set_label(name));
+    r
+}
+
+/// A slider across the room it has, its number box being elsewhere.
+fn slider<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    name: &str,
+) -> egui::Response {
+    ui.spacing_mut().slider_width = ui.available_width();
+    named(
+        ui.add(egui::Slider::new(value, range).show_value(false)),
+        name,
+    )
+}
+
+/// The picture: which, how it is read, and that mode's own settings.
+fn picture_group(ui: &mut Ui, t: &mut TraceUi, images: &[(LayerId, String)], pixel: Option<Vec2>) {
+    heading(ui, "Picture");
+    row(ui, "Source", |ui| {
+        let name = images
+            .iter()
+            .find(|(l, _)| Some(*l) == t.source)
+            .map_or("—", |(_, n)| n.as_str());
+        let r = crate::theme::pick_one(
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-source"), ui)
+                .width(ui.available_width())
+                .selected_text(name),
+            ui,
+            |ui| {
+                for (l, n) in images {
+                    ui.selectable_value(&mut t.source, Some(*l), n);
+                }
+            },
+        )
+        .response;
+        if let Some(px) = pixel {
+            let said = format!("Calibrated: {:.3} × {:.3} mm/px", px.x, px.y);
+            r.ctx
+                .accesskit_node_builder(r.id, |n| n.set_description(said.as_str()));
+            r.on_hover_text(said);
+        }
+    });
+    row(ui, "Mode", |ui| {
+        if let Some(k) = crate::theme::segmented(
+            ui,
+            t.settings.kind,
+            &[
+                (Kind::Threshold, "Threshold"),
+                (Kind::Edges, "Edges"),
+                (Kind::Colours, "Colours"),
+                (Kind::Centreline, "Centreline"),
+            ],
+        ) {
+            t.settings.kind = k;
+        }
+    });
+    if t.settings.kind == Kind::Colours {
+        colour_rows(ui, t);
+        return;
+    }
+    let s = &mut t.settings;
+    let mut auto = s.level.is_none();
+    let mut level = s.level.unwrap_or(128);
+    let off = "Untick Auto to set it";
+    ui.horizontal(|ui| {
+        let left = Layout::left_to_right(Align::Center);
+        label_cell(ui, "Threshold");
+        let wide = WIDTH - LABEL - NUMBER - 2.0 * ui.spacing().item_spacing.x;
+        cell(ui, wide, left, |ui| {
+            crate::theme::checkbox(ui, &mut auto, "Auto")
+                .on_hover_text("Choose the level for this picture (Otsu's method)");
+            ui.add_enabled_ui(!auto, |ui| {
+                slider(ui, &mut level, 0..=255, "Threshold level")
+            })
+            .response
+            .on_disabled_hover_text(off);
+        });
+        cell(ui, NUMBER, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().interact_size.x = NUMBER;
+            let r = ui.add_enabled(!auto, egui::DragValue::new(&mut level).range(0..=255));
+            named(r, "Threshold level").on_disabled_hover_text(off);
+        });
+    });
+    s.level = if auto { None } else { Some(level) };
+}
+
+fn clean_up_group(ui: &mut Ui, s: &mut Settings) {
+    between_groups(ui);
+    heading(ui, "Clean up");
+    filter_row(
+        ui,
+        "Blur first",
+        "Blurs the picture first, so noise and grain drop out",
+        (&mut s.low, &mut s.low_radius),
+    );
+    filter_row(
+        ui,
+        "Even out light",
+        "Takes away shadows and uneven light. A solid area much wider than the radius goes hollow. It does little in Edges mode",
+        (&mut s.high, &mut s.high_radius),
+    );
+    number_row(
+        ui,
+        weak("Ignore smaller than"),
+        |_| {},
+        |ui| {
+            let r = ui.add(
+                egui::DragValue::new(&mut s.speckle)
+                    .range(0..=10_000)
+                    .suffix(" px"),
+            );
+            named(r, "Ignore smaller than").on_hover_text("Shapes this small are dropped");
+        },
+    );
+}
+
+fn shapes_group(ui: &mut Ui, s: &mut Settings) {
+    between_groups(ui);
+    heading(ui, "Shapes");
+    if s.kind == Kind::Centreline {
+        number_row(
+            ui,
+            weak("Tolerance"),
+            |_| {},
+            |ui| {
+                let r = ui.add(
+                    egui::DragValue::new(&mut s.tolerance)
+                        .range(0.1..=10.0)
+                        .speed(0.05)
+                        .suffix(" px"),
+                );
+                named(r, "Tolerance").on_hover_text("How far a line may stray from the centre");
+            },
+        );
+        return;
+    }
+    let corners = "Lower makes more corners; 0 gives straight lines only";
+    let mut value = s.corners;
+    ui.horizontal(|ui| {
+        let left = Layout::left_to_right(Align::Center);
+        label_cell(ui, "Corners");
+        let wide = WIDTH - LABEL - NUMBER - 2.0 * ui.spacing().item_spacing.x;
+        cell(ui, wide, left, |ui| {
+            slider(ui, &mut value, 0.0..=1.33, "Corners").on_hover_text(corners);
+        });
+        cell(ui, NUMBER, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().interact_size.x = NUMBER;
+            let r = ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(0.0..=1.33)
+                    .speed(0.01)
+                    .fixed_decimals(2),
+            );
+            named(r, "Corners").on_hover_text(corners);
+        });
+    });
+    s.corners = value;
+    number_row(
+        ui,
+        weak("Simplify"),
+        |_| {},
+        |ui| {
+            let r = ui.add(
+                egui::DragValue::new(&mut s.simplify)
+                    .range(0.0..=5.0)
+                    .speed(0.05)
+                    .suffix(" px"),
+            );
+            named(r, "Simplify").on_hover_text(
+            "Joins smooth curves that stay within this distance: higher gives fewer, smoother curves; 0 keeps every curve",
+        );
+        },
+    );
+    ui.horizontal(|ui| {
+        crate::theme::checkbox(ui, &mut s.outer, "Outer edge only")
+            .on_hover_text("Trace each shape's outside and fill its holes");
+    });
+    if s.outer && s.kind == Kind::Colours {
+        row(ui, "Edge around", |ui| {
+            if let Some(o) = crate::theme::segmented(
+                ui,
+                s.outer_kind,
+                &[(Outer::Each, "Each colour"), (Outer::Around, "Everything")],
+            ) {
+                s.outer_kind = o;
+            }
+        });
+    }
+}
+
+fn result_group(ui: &mut Ui, t: &mut TraceUi, drawing: &[(LayerId, String)]) {
+    between_groups(ui);
+    heading(ui, "Result");
+    if !t.settings.layer_per_colour() {
+        row(ui, "Output layer", |ui| {
+            let current = t.output.unwrap_or(Output::NewLayer);
+            let name = match current {
+                Output::NewLayer => "New layer \"Trace\"".to_owned(),
+                Output::Layer(l) => drawing
+                    .iter()
+                    .find(|(id, _)| *id == l)
+                    .map_or_else(|| "New layer \"Trace\"".to_owned(), |(_, n)| n.clone()),
+            };
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("trace-output"), ui)
+                    .width(ui.available_width())
+                    .selected_text(name),
+                ui,
+                |ui| {
+                    ui.selectable_value(
+                        &mut t.output,
+                        Some(Output::NewLayer),
+                        "New layer \"Trace\"",
+                    );
+                    for (l, n) in drawing {
+                        ui.selectable_value(&mut t.output, Some(Output::Layer(*l)), n);
+                    }
+                },
+            );
+        });
+    }
+    row(ui, "Preview", |ui| {
+        if let Some(solid) =
+            crate::theme::segmented(ui, t.settings.solid, &[(false, "Outline"), (true, "Solid")])
+        {
+            t.settings.solid = solid;
+        }
+    });
+    // Only an image scaled to almost nothing (#810).
+    if let Some(Job::Done(tr)) = &t.job
+        && tr.doubled > 0
+    {
+        ui.weak(format!(
+            "{} path(s) draw a line twice at this image size",
+            group_digits(tr.doubled)
+        ));
+    }
+}
+
 /// The number of colours, and once found, the colours to tick (#858).
-fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
-    use crate::views::canvas::dialog::row;
+fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     let s = &mut t.settings;
     let before = s.colours;
-    row(ui, "Colours", |ui| {
-        ui.add(egui::Slider::new(
-            &mut s.colours,
-            2..=locus_trace::MAX_COLOURS as u8,
-        ))
-        .on_hover_text(if s.layer_per_colour() {
-            "Each colour goes on its own new layer"
-        } else {
-            "How many colours to tell apart"
-        })
+    let hover = if s.layer_per_colour() {
+        "Each colour goes on its own new layer"
+    } else {
+        "How many colours to tell apart"
+    };
+    let range = 2..=locus_trace::MAX_COLOURS as u8;
+    let mut value = s.colours;
+    ui.horizontal(|ui| {
+        let left = Layout::left_to_right(Align::Center);
+        label_cell(ui, "Colours");
+        let wide = WIDTH - LABEL - NUMBER - 2.0 * ui.spacing().item_spacing.x;
+        cell(ui, wide, left, |ui| {
+            slider(ui, &mut value, range.clone(), "Number of colours").on_hover_text(hover);
+        });
+        cell(ui, NUMBER, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().interact_size.x = NUMBER;
+            let r = ui.add(egui::DragValue::new(&mut value).range(range.clone()));
+            named(r, "Number of colours").on_hover_text(hover);
+        });
     });
+    s.colours = value;
     if s.colours != before && s.off.take().is_some() {
         t.reset = Some("The ticks were reset for the new number of colours");
     }
     if !s.chooses() {
-        if ui
-            .button("Find colours")
-            .on_hover_text("List the picture's colours, to leave some out")
-            .clicked()
-        {
-            s.choose = true;
-        }
+        row(ui, "", |ui| {
+            if ui
+                .button("Find colours")
+                .on_hover_text("List the picture's colours, to leave some out")
+                .clicked()
+            {
+                s.choose = true;
+            }
+        });
         return;
-    }
-    if let Some(why) = t.reset {
-        ui.weak(why);
     }
     let Some(palette) = t
         .palette
@@ -894,15 +1065,15 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
         })
         .map(|(_, p)| p.clone())
     else {
-        ui.weak("Finding colours…");
+        row(ui, "", weak("Finding colours…"));
         return;
     };
     let mut off = t.settings.off.unwrap_or_else(|| palette.background());
     for (i, f) in palette.found().iter().enumerate() {
-        ui.horizontal(|ui| {
+        row(ui, "", |ui| {
             let [r, g, b] = f.colour;
             let side = ui.spacing().interact_size.y * 0.8;
-            let (swatch, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            let (swatch, _) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
             ui.painter()
                 .rect_filled(swatch, 2.0, Color32::from_rgb(r, g, b));
             ui.painter().rect_stroke(
@@ -923,28 +1094,35 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
             }
         });
     }
+    // Always here, so that saying something moves nothing below it (#906).
+    let said = if t.none_ticked() {
+        "Tick at least one colour"
+    } else {
+        t.reset.unwrap_or("")
+    };
+    row(ui, "", weak(said));
 }
 
-/// One filter: a tick box, and its radius.
-fn filter_row(
-    ui: &mut egui::Ui,
-    (label, tick): (&str, &str),
-    hover: &str,
-    (on, radius): (&mut bool, &mut u8),
-) {
-    crate::views::canvas::dialog::row(ui, label, |ui| {
-        crate::theme::checkbox(ui, on, tick).on_hover_text(hover);
-        let r = ui
-            .add_enabled(
+/// One filter: its tick box, and its radius.
+fn filter_row(ui: &mut Ui, tick: &str, hover: &str, (on, radius): (&mut bool, &mut u8)) {
+    let mut ticked = *on;
+    number_row(
+        ui,
+        |ui| {
+            crate::theme::checkbox(ui, &mut ticked, tick).on_hover_text(hover);
+        },
+        |_| {},
+        |ui| {
+            let r = ui.add_enabled(
                 *on,
                 egui::DragValue::new(radius)
                     .range(1..=MAX_RADIUS)
                     .suffix(" px"),
-            )
-            .on_disabled_hover_text("Tick the box to set it");
-        ui.ctx()
-            .accesskit_node_builder(r.id, |n| n.set_label(format!("{label} radius")));
-    });
+            );
+            named(r, &format!("{tick} radius")).on_disabled_hover_text("Tick the box to set it");
+        },
+    );
+    *on = ticked;
 }
 
 /// `1284` as "1 284".
@@ -1150,6 +1328,8 @@ mod tests {
         ctx: egui::Context,
         /// Name, whether it has the keyboard, whether it is disabled.
         nodes: Vec<(String, bool, bool)>,
+        /// The same nodes whole, for where they are.
+        tree: Vec<egui::accesskit::Node>,
         time: f64,
         height: f32,
         /// The lowest edge of the Trace button.
@@ -1173,6 +1353,7 @@ mod tests {
                 app,
                 ctx,
                 nodes: Vec::new(),
+                tree: Vec::new(),
                 time: 0.0,
                 height: 700.0,
                 trace_bottom: 0.0,
@@ -1204,6 +1385,7 @@ mod tests {
                 {
                     self.trace_bottom = b.y1;
                 }
+                self.tree = u.nodes.iter().map(|(_, n)| n.clone()).collect();
                 self.nodes = u
                     .nodes
                     .iter()
@@ -1268,6 +1450,101 @@ mod tests {
         fn layers(&self) -> usize {
             self.app.tools.trace.done().unwrap().groups.len()
         }
+    }
+
+    impl Window {
+        /// Where the node named `name` is.
+        fn bounds(&self, name: &str) -> egui::accesskit::Rect {
+            self.tree
+                .iter()
+                .find(|n| n.label().or(n.value()) == Some(name))
+                .and_then(egui::accesskit::Node::bounds)
+                .unwrap_or_else(|| panic!("no {name}: {:?}", self.nodes))
+        }
+    }
+
+    /// #906: the settings are in four headed groups, in every mode; their
+    /// number boxes are one column; and the count is on the buttons' row.
+    #[test]
+    fn the_settings_are_grouped_with_one_column_of_number_boxes() {
+        let mut w = Window::new(&blocks_png());
+        w.height = 900.0;
+        for kind in [
+            Kind::Threshold,
+            Kind::Edges,
+            Kind::Colours,
+            Kind::Centreline,
+        ] {
+            w.app.tools.trace.settings.kind = kind;
+            w.settle();
+            w.settle();
+            // The tree lists nodes in no order: top to bottom.
+            let mut headings: Vec<_> = w
+                .tree
+                .iter()
+                .filter(|n| n.role() == egui::accesskit::Role::Heading)
+                .filter_map(|n| Some((n.bounds()?.y0, n.label()?)))
+                .collect();
+            headings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let headings: Vec<_> = headings.into_iter().map(|h| h.1).collect();
+            assert_eq!(headings, ["Picture", "Clean up", "Shapes", "Result"]);
+            let boxes: Vec<_> = w
+                .tree
+                .iter()
+                .filter(|n| n.role() == egui::accesskit::Role::SpinButton)
+                .filter_map(egui::accesskit::Node::bounds)
+                .collect();
+            assert!(boxes.len() >= 4, "{kind:?}: {boxes:?}");
+            assert!(
+                boxes
+                    .iter()
+                    .all(|b| (b.x1 - boxes[0].x1).abs() < 1.0 && (b.x0 - boxes[0].x0).abs() < 1.0),
+                "{kind:?}: {boxes:?}"
+            );
+            let count = w
+                .nodes
+                .iter()
+                .find(|n| n.0.contains("curve"))
+                .unwrap()
+                .0
+                .clone();
+            let (count, trace) = (w.bounds(&count), w.bounds("Trace"));
+            assert!(
+                count.y0 < trace.y1 && count.y1 > trace.y0 && count.x1 < trace.x0,
+                "{kind:?}: {count:?} {trace:?}"
+            );
+        }
+        assert!(
+            w.tree.iter().any(|n| n
+                .description()
+                .is_some_and(|d| d.starts_with("Calibrated: "))),
+            "the source says its calibration"
+        );
+    }
+
+    /// #906: saying that nothing is ticked moves nothing below it.
+    #[test]
+    fn a_message_about_the_ticks_moves_no_button() {
+        let mut w = Window::new(&blocks_png());
+        w.height = 900.0;
+        w.press("Find colours");
+        let before = w.trace_bottom;
+        for tick in w.ticks() {
+            let off = w.app.tools.trace.palette.as_ref().is_some_and(|(_, p)| {
+                p.found()
+                    .iter()
+                    .any(|f| f.background && tick.ends_with("#ffffff"))
+            });
+            if !off {
+                w.press(&tick);
+            }
+        }
+        assert!(w.nodes.iter().any(|n| n.0 == "Tick at least one colour"));
+        assert!(
+            (w.trace_bottom - before).abs() < 1.0,
+            "{before} → {}",
+            w.trace_bottom
+        );
     }
 
     /// Red and blue blocks side by side on white.
