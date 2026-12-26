@@ -126,6 +126,11 @@ pub fn validate(model: &ExportModel) -> Report {
 /// warning, never blocking).
 #[must_use]
 pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
+    validate_counted(model, bed, crate::covered::covered_lines(model))
+}
+
+/// [`validate_for`] when the caller has already counted the covered lines.
+pub(crate) fn validate_counted(model: &ExportModel, bed: Option<&Bed>, covered: usize) -> Report {
     let mut issues = Vec::new();
     for layer in &model.layers {
         degenerate(layer, &mut issues);
@@ -183,27 +188,25 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
             outside_bed(layer, bed, &mut issues);
         }
     }
-    covered_lines(model, &mut issues);
+    covered_note(model, covered, &mut issues);
     Report { issues }
 }
 
-/// One note when a layer's fill covers lines below it (#875).
-fn covered_lines(model: &ExportModel, out: &mut Vec<Issue>) {
+/// One note when solid fills hide lines below them (#875): they are still
+/// written unless left out (#877), which the same test counts.
+fn covered_note(model: &ExportModel, n: usize, out: &mut Vec<Issue>) {
     let bands = model.bands();
-    let Some((_, lower)) = bands.split_last() else {
-        return;
-    };
-    let lines = |b: &crate::pipeline::Band<'_>| b.layers.iter().any(|l| !l.paths.is_empty());
-    let Some(at) = lower.iter().position(lines) else {
-        return;
-    };
-    if let Some(fill) = bands[at + 1].fills.first() {
+    let fill = bands.iter().skip(1).find_map(|b| b.fills.first());
+    if let (1.., Some(fill)) = (n, fill) {
         out.push(Issue {
             severity: Severity::Info,
             kind: IssueKind::CoveredLines,
             layer: fill.layer,
             entities: Vec::new(),
-            message: "Covered lines will still be drawn by a machine".to_owned(),
+            message: format!(
+                "{n} covered {} will still be drawn",
+                if n == 1 { "line" } else { "lines" }
+            ),
         });
     }
 }

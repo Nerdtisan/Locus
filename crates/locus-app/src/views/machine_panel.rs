@@ -743,6 +743,17 @@ impl MachinePanel {
             );
         });
         egui::ScrollArea::vertical().show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
+            if app.view.machine_updating {
+                let text = crate::views::canvas::UPDATING;
+                let label = ui.strong(text);
+                // Said without the focus moving (#642).
+                crate::theme::say_live(
+                    ui.ctx(),
+                    label.id,
+                    text.to_owned(),
+                    egui::accesskit::Live::Polite,
+                );
+            }
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {
                     ui.weak("No machine profile set: choose the machine above to see its bed and place the job on it.");
@@ -762,16 +773,20 @@ impl MachinePanel {
                     ));
                     let paths = app.view.machine.clone();
                     let offset = app.view.machine_offset;
-                    placement_ui(
-                        ui,
-                        &mut self.view,
-                        app,
-                        settings.units,
-                        &bed,
-                        &paths,
-                        offset,
-                        BedLayout::Under(ui.available_height().max(160.0) - 114.0),
-                    );
+                    // Centre and Fit work from the preview's paths, so
+                    // not while those are out of date (#932).
+                    ui.add_enabled_ui(!app.view.machine_updating, |ui| {
+                        placement_ui(
+                            ui,
+                            &mut self.view,
+                            app,
+                            settings.units,
+                            &bed,
+                            &paths,
+                            offset,
+                            BedLayout::Under(ui.available_height().max(160.0) - 114.0),
+                        );
+                    });
                 }
             }
             ui.separator();

@@ -238,6 +238,8 @@ impl App {
             state: {
                 let mut c = AppState::untitled();
                 c.install_fonts(&cc.egui_ctx);
+                // Prepared off the UI thread (#932).
+                c.view.preview_on_worker = true;
                 c
             },
             status: Status::default(),
@@ -1617,6 +1619,7 @@ impl eframe::App for App {
         self.tab_dropped_outside(&ctx, dragged, dock_rect, origin);
         self.promote_floating(&ctx);
         self.pane_windows(&ctx);
+        self.files.drive_preview(&mut self.state, &self.settings);
         // Its dialog is drawn here, in the main window, wherever the Browser
         // is (docked or floated), so a screen reader can read it (#642).
         self.panes
