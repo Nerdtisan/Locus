@@ -271,26 +271,34 @@ impl<'open> Dialog<'open> {
             None
         };
         // Fixed for as long as the window is open: a builder that changes
-        // makes egui resize (or move) the window every frame.
+        // makes egui resize (or move) the window every frame. However it was
+        // shut, opening it again works both out afresh (#912).
         let open_key = Id::unique(id).with("open-size");
+        let pos_key = Id::unique(id).with("pos");
+        let hidden = opening(ctx, id);
+        if hidden {
+            ctx.data_mut(|d| {
+                d.remove::<Pos2>(pos_key);
+                d.remove::<Vec2>(open_key);
+            });
+        }
         let default = self.initial_size();
         let size = ctx.data_mut(|d| {
             *d.get_temp_mut_or_insert_with(open_key, || {
                 opening_size(default, remembered).max(self.min_size)
             })
         });
-        // Centred on the main window when it first opens; remembered so
+        // Centred on the main window when it opens; remembered so
         // the builder doesn't change (which would move the window) while
         // the main window moves.
         let (main, frame) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         let pos = ctx.data_mut(|d| {
-            *d.get_temp_mut_or_insert_with(Id::unique(id).with("pos"), || {
+            *d.get_temp_mut_or_insert_with(pos_key, || {
                 main.map_or(Pos2::new(200.0, 200.0), |r| {
                     opening_place(r, frame.unwrap_or(r), size)
                 })
             })
         });
-        let hidden = opening(ctx, id);
         if self.front {
             ask_front(ctx, id);
             expect_window(ctx, id);
@@ -351,11 +359,6 @@ impl<'open> Dialog<'open> {
         });
         if closed && let Some(open) = self.open {
             *open = false;
-            // Re-centre next time it opens, at the size it was left.
-            ctx.data_mut(|d| {
-                d.remove::<Pos2>(Id::unique(id).with("pos"));
-                d.remove::<Vec2>(open_key);
-            });
         }
         out
     }
@@ -1444,6 +1447,90 @@ mod tests {
                 );
                 assert_eq!(later, at, "{what} at {scale}");
             }
+        }
+    }
+
+    /// #912: shut by the title bar's X, by Esc or by a button, it opens
+    /// next time where the main window is then, not where it was before.
+    #[test]
+    fn a_tool_window_reopens_where_the_main_window_is_now() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Way {
+            Button,
+            Esc,
+            TitleBar,
+        }
+        for way in [Way::Button, Way::Esc, Way::TitleBar] {
+            let ctx = Context::default();
+            ctx.set_embed_viewports(false);
+            let put = std::rc::Rc::new(std::cell::Cell::new(None));
+            let now = std::rc::Rc::new(std::cell::Cell::new(None));
+            let (seen, doing) = (put.clone(), now.clone());
+            Context::set_immediate_viewport_renderer(move |ctx, window| {
+                seen.set(window.builder.position);
+                let id = window.ids.this;
+                let mut show = window.viewport_ui_cb;
+                let mut info = egui::ViewportInfo::default();
+                let mut events = Vec::new();
+                match doing.get() {
+                    Some(Way::TitleBar) => info.events.push(egui::ViewportEvent::Close),
+                    Some(Way::Esc) => events.push(egui::Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }),
+                    _ => {}
+                }
+                let input = egui::RawInput {
+                    viewport_id: id,
+                    viewports: std::iter::once((id, info)).collect(),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+            });
+            // A frame of the main window, at `corner`.
+            let frame = |open: &mut bool, corner: Pos2| {
+                let rect = egui::Rect::from_min_size(corner, Vec2::new(1200.0, 900.0));
+                let info = egui::ViewportInfo {
+                    outer_rect: Some(rect),
+                    inner_rect: Some(rect),
+                    ..Default::default()
+                };
+                let input = egui::RawInput {
+                    viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+                    ..Default::default()
+                };
+                let _ = ctx
+                    .run_ui(input, |ui| {
+                        let mut shut = false;
+                        Dialog::new("Tool")
+                            .default_size(Vec2::new(400.0, 300.0))
+                            .open(open)
+                            .show(ui.ctx(), |ui| {
+                                shut = keys(ui, Confirm::Primary, true) == Some(Answer::Cancel)
+                                    || now.get() == Some(Way::Button);
+                            });
+                        if shut {
+                            *open = false;
+                        }
+                    })
+                    .cleared();
+                put.take()
+            };
+            let mut open = true;
+            let first = frame(&mut open, Pos2::new(600.0, 100.0));
+            assert_eq!(first, Some(Pos2::new(1000.0, 400.0)), "{way:?}");
+            now.set(Some(way));
+            frame(&mut open, Pos2::new(600.0, 100.0));
+            now.set(None);
+            assert!(!open, "{way:?} shuts it");
+            assert_eq!(frame(&mut open, Pos2::new(0.0, 500.0)), None, "{way:?}");
+            open = true;
+            let again = frame(&mut open, Pos2::new(0.0, 500.0));
+            assert_eq!(again, Some(Pos2::new(400.0, 800.0)), "{way:?}");
         }
     }
 
