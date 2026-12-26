@@ -5,7 +5,9 @@
 
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{Command, Document, Editor, Geom, LayerId, LayerProps, OperationKind, Style};
-use locus_export::{PngOptions, prepare, to_pdf_model, to_png_model, to_svg_model};
+use locus_export::{
+    IssueKind, PngOptions, prepare, to_pdf_model, to_png_model, to_svg_model, validate,
+};
 use locus_geom::Vec2;
 
 const L1: LayerId = Document::default_layer();
@@ -232,6 +234,25 @@ fn machine_lines_stay_on_top_in_export_order() {
         .collect();
     assert!(drawn.windows(2).all(|w| w[0] < w[1]), "{p}");
     assert_ne!(pixel(&ed, 20.0, 13.0), CYAN, "the engrave line");
+}
+
+/// Export checks say once that a machine draws covered lines too.
+#[test]
+fn the_checks_note_covered_lines_once() {
+    let notes = |ed: &Editor| {
+        let model = prepare(ed.document(), false).model;
+        let report = validate(&model);
+        report.of_kind(IssueKind::CoveredLines).count()
+    };
+    let (mut ed, top) = doc();
+    assert_eq!(notes(&ed), 0);
+    cover(&mut ed, top);
+    assert_eq!(notes(&ed), 1);
+    let upper = layer(&mut ed, OperationKind::Draw);
+    square(&mut ed, upper, 15.0, 25.0, Style::default());
+    fill(&mut ed, upper, [255, 0, 255]);
+    cover(&mut ed, upper);
+    assert_eq!(notes(&ed), 1, "no count: one note");
 }
 
 /// The cover may have no outline at all: its fill still goes out, and covers.

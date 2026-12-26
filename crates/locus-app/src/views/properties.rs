@@ -344,6 +344,23 @@ impl AppState {
         if blend != l.blend || (opacity - l.opacity).abs() > 1e-9 {
             self.apply_reporting(&Command::SetLayerBlend { id, blend, opacity });
         }
+        let mut cover = l.cover_below;
+        let ticked = row(ui, "Covering", |ui| {
+            crate::theme::checkbox(ui, &mut cover, "Cover layers below")
+                .on_hover_text(
+                    "Changes the picture only: covered lines are still in the drawing and a plotter still draws them",
+                )
+                .changed()
+        });
+        if ticked {
+            self.apply_reporting(&Command::SetLayerProps {
+                id,
+                props: locus_doc::LayerProps {
+                    cover_below: Some(cover),
+                    ..locus_doc::LayerProps::default()
+                },
+            });
+        }
     }
 
     /// The layers that cut this one's regions and knock out its fills, and
@@ -481,6 +498,11 @@ impl AppState {
             ui.label(&l.name);
         });
         row(ui, "Operation", |ui| ui.label(l.operation.kind().name()));
+        if l.cover_below && !l.covers_below() {
+            ui.label(
+                "Cover layers below is off while this is not a Draw layer. It comes back if you make it a Draw layer again.",
+            );
+        }
         let mut export = l.export_enabled;
         let toggled = row(ui, "Export", |ui| {
             crate::theme::checkbox(ui, &mut export, "Include in export").changed()
@@ -1413,6 +1435,51 @@ mod tests {
         let _ = frame(&mut state, vec![btn(false)]);
         assert_eq!(state.modify(), Some(crate::modify_tool::Modify::Calibrate));
         assert_eq!(state.tools.calibrate.layer, Some(layer));
+    }
+
+    /// #875: the tick box is there on a Draw layer under its name, ticking
+    /// is one undo step, and a layer that stops being Draw says so.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn a_draw_layer_can_cover_the_layers_below() {
+        use locus_doc::{Command, LayerProps, Operation};
+        let mut state = AppState::default();
+        state.load(locus_doc::Document::new());
+        let id = locus_doc::Document::default_layer();
+        state.view.browser_layer = Some(id);
+        let mut settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let said = |state: &mut AppState, settings: &mut Settings, text: &str| {
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    state.properties_ui(ui, settings);
+                })
+                .cleared();
+            let tree = out.platform_output.accesskit_update.expect("accesskit");
+            tree.nodes.iter().any(|(_, n)| {
+                n.label()
+                    .or_else(|| n.value())
+                    .is_some_and(|l| l.contains(text))
+            })
+        };
+        let _ = said(&mut state, &mut settings, "");
+        assert!(said(&mut state, &mut settings, "Cover layers below"));
+        let set = |props| Command::SetLayerProps { id, props };
+        assert!(state.apply_reporting(&set(LayerProps {
+            cover_below: Some(true),
+            ..LayerProps::default()
+        })));
+        assert_eq!(state.undo_label(), Some("Change layer"));
+        assert!(state.apply_reporting(&set(LayerProps {
+            operation: Some(Operation::Cut(Default::default())),
+            ..LayerProps::default()
+        })));
+        let notice = state.doc.notice.clone().expect("it says so");
+        assert!(notice.contains("no longer covers"), "{notice}");
+        assert!(said(&mut state, &mut settings, "Cover layers below is off"));
+        state.undo();
+        assert!(state.document().layer(id).unwrap().covers_below());
     }
 
     /// #468, #463: a typed size keeps the centre or the anchor corner,
