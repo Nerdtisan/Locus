@@ -268,6 +268,14 @@ impl App {
         app
     }
 
+    /// The recovery copy of unsaved work (#928), in the data folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_recovery(&mut self, ctx: &egui::Context) {
+        if let Some(data) = crate::data_dir::dir() {
+            self.files.start_recovery(ctx, &data);
+        }
+    }
+
     /// Opens the first command-line argument that names a `.locus` file, as
     /// the OS passes one on a file-association double-click (packaging #245).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1469,7 +1477,10 @@ impl eframe::App for App {
     /// when `ui` doesn't run (#819).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.files.close_requested(ctx, &self.state);
+        {
+            self.files.close_requested(ctx, &self.state);
+            self.files.recovery_tick(ctx, &mut self.state);
+        }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
     }
@@ -1686,6 +1697,7 @@ impl eframe::App for App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
+        self.files.finish_recovery(&self.state);
         self.library.save(&mut self.settings);
         self.library_folder
             .finish(&mut self.settings, &mut self.library);

@@ -11,6 +11,8 @@
 mod background;
 mod deferred;
 mod profiles;
+#[cfg(not(target_arch = "wasm32"))]
+mod recovery;
 mod shown;
 mod wait;
 #[cfg(target_arch = "wasm32")]
@@ -123,6 +125,9 @@ enum Action {
     Open(PathBuf),
     /// A built-in sample.
     Replace(Box<Document>),
+    /// A recovery copy left by a Locus that died (#928).
+    #[cfg(not(target_arch = "wasm32"))]
+    Recover(Box<recovery::Leftover>),
     /// Close the window (desktop only; the browser tab has no close request).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Quit,
@@ -196,6 +201,19 @@ pub struct FileIo {
     /// A library file picked for Import library… (#571): its name and
     /// text, untrusted, for the app to read.
     library_file: Option<(String, String)>,
+    /// This Locus's recovery copy (#928); `None` until the app starts it.
+    #[cfg(not(target_arch = "wasm32"))]
+    recorder: Option<recovery::Recorder>,
+    /// Copies left by an earlier run, while they are being offered.
+    #[cfg(not(target_arch = "wasm32"))]
+    offered: Vec<recovery::Leftover>,
+    /// Where recovered work was saved, so that Save starts there. Never
+    /// written to without the user choosing it in the dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    was_at: Option<PathBuf>,
+    /// The offer is new: bring it to the front.
+    #[cfg(not(target_arch = "wasm32"))]
+    offer_front: bool,
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
 }
@@ -265,6 +283,14 @@ impl FileIo {
             allow_close: false,
             last_title: String::new(),
             library_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            recorder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            offered: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_front: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            was_at: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::new(ctx),
         }
@@ -309,6 +335,146 @@ impl FileIo {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.pending = Some(Action::Quit);
             self.pending_front = true;
+        }
+    }
+
+    /// Start keeping a recovery copy in `data`, and offer what earlier runs
+    /// left (#928). The app calls this once; tests of other things don't.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_recovery(&mut self, ctx: &egui::Context, data: &Path) {
+        let folder = data.join(recovery::FOLDER);
+        self.offered = recovery::leftovers(&folder);
+        self.offer_front = !self.offered.is_empty();
+        let ctx = ctx.clone();
+        self.recorder = recovery::Recorder::start(folder, move || ctx.request_repaint());
+    }
+
+    /// Write the recovery copy when it is due. Called from `App::logic`, so
+    /// a minimised window is covered too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn recovery_tick(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        let Some(recorder) = self.recorder.as_mut() else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let holding = ctx.input(|i| i.pointer.any_down());
+        let seen = (canvas.doc.generation, canvas.doc.scene_stamp);
+        let (baseline, name) = (&self.baseline, &self.name);
+        let path = self.path.as_ref().or(self.was_at.as_ref());
+        let doc = canvas.document();
+        let (again, said) = recorder.tick(
+            now,
+            seen,
+            holding,
+            || doc != baseline,
+            || {
+                let about = recovery::About {
+                    name: name.clone(),
+                    path: path.cloned(),
+                    written: recovery::unix_now(),
+                };
+                (doc.clone(), about)
+            },
+        );
+        if let Some(again) = again {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(again));
+        }
+        if let Some(said) = said {
+            canvas.say(said);
+        }
+    }
+
+    /// Locus is closing normally: remove the copy, unless work is unsaved
+    /// and nobody chose to leave it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_recovery(&mut self, canvas: &AppState) {
+        let keep = !self.allow_close && self.dirty(canvas);
+        if let Some(recorder) = self.recorder.take() {
+            recorder.finish(keep);
+        }
+    }
+
+    /// The drawing is as saved, or its changes were discarded.
+    fn recovery_clean(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = self.recorder.as_mut() {
+            r.clean();
+        }
+    }
+
+    /// Open a left-over copy as unsaved work. One that can't be read is
+    /// kept, and said.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recover(&mut self, canvas: &mut AppState, left: recovery::Leftover) {
+        match read_document(&left.copy) {
+            Ok((doc, note)) => {
+                self.replace(canvas, doc, None, left.about.name);
+                self.was_at = left.about.path;
+                // Unsaved: the user says where it goes.
+                self.baseline = Document::new();
+                if let Some(r) = &self.recorder {
+                    r.retire(left.copy);
+                }
+                self.notice = note;
+            }
+            Err(msg) => {
+                self.error = Some(format!(
+                    "{msg} The recovery copy has been kept, and will be offered again."
+                ));
+            }
+        }
+    }
+
+    /// "Unsaved work found": each copy, to open or discard.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offer_dialog(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        if self.offered.is_empty() {
+            return;
+        }
+        let now = recovery::unix_now();
+        let (mut open, mut discard, mut later) = (None, None, false);
+        crate::dialog::Dialog::new("Unsaved work found")
+            .front(std::mem::take(&mut self.offer_front))
+            .short()
+            .show(ctx, |ui| {
+                ui.label("Locus closed before this work was saved.");
+                for (k, left) in self.offered.iter().enumerate() {
+                    ui.separator();
+                    let name = left.about.name.as_deref().unwrap_or("Never saved");
+                    ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+                    ui.weak(format!("Copied {}", recovery::ago(left.about.written, now)));
+                    if left.file_is_newer {
+                        ui.label("Your saved file is newer than this copy.");
+                    }
+                    ui.horizontal(|ui| {
+                        let b = ui.button("Open it");
+                        if crate::theme::named(b, &format!("Open {name}")).clicked() {
+                            open = Some(k);
+                        }
+                        let b = ui.button("Discard");
+                        if crate::theme::named(b, &format!("Discard {name}")).clicked() {
+                            discard = Some(k);
+                        }
+                    });
+                }
+                ui.separator();
+                // The safe button: nothing is opened or deleted.
+                let not_now = ui.button("Not now");
+                crate::dialog::focus_when_opens(ui, &not_now);
+                let kind = crate::dialog::Confirm::Destructive;
+                later = not_now.clicked() || crate::dialog::keys(ui, kind, false).is_some();
+            });
+        if let Some(k) = discard {
+            recovery::discard(&self.offered.remove(k).copy);
+        }
+        if later {
+            self.offered.clear();
+        }
+        if let Some(k) = open {
+            let left = self.offered.remove(k);
+            // The rest are offered next time.
+            self.offered.clear();
+            self.request(ctx, canvas, Action::Recover(Box::new(left)));
         }
     }
 
@@ -592,6 +758,8 @@ impl FileIo {
             Action::OpenDialog => self.begin_open(canvas),
             #[cfg(not(target_arch = "wasm32"))]
             Action::Open(path) => self.open_path(canvas, path),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Recover(left) => self.recover(canvas, *left),
             Action::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -614,6 +782,11 @@ impl FileIo {
         self.baseline = canvas.document().clone();
         self.path = path;
         self.name = name;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.was_at = None;
+        }
+        self.recovery_clean();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -911,7 +1084,8 @@ impl FileIo {
             (Some(p), false) => p.clone(),
             _ => {
                 let name = self.name.as_deref().unwrap_or("untitled.locus");
-                let Some(p) = pick_save(name, "locus", "Locus document") else {
+                let folder = self.was_at.as_deref().and_then(Path::parent);
+                let Some(p) = pick_save_in(folder, name, "locus", "Locus document") else {
                     return false;
                 };
                 p
@@ -924,6 +1098,8 @@ impl FileIo {
                 self.path = Some(path.clone());
                 self.remember(path);
                 self.done = Some("Saved".to_owned());
+                self.was_at = None;
+                self.recovery_clean();
                 true
             }
             Err(msg) => {
@@ -1463,6 +1639,8 @@ impl FileIo {
     fn dialogs(&mut self, ctx: &egui::Context, canvas: &mut AppState, settings: &mut Settings) {
         self.export_panel(ctx, canvas, settings);
         self.profile_manager(ctx, settings);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.offer_dialog(ctx, canvas);
         if self.pending.is_some() {
             let mut choice = None;
             crate::dialog::Dialog::new("Unsaved changes")
@@ -2051,7 +2229,17 @@ fn pick_open() -> Option<PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_save(name: &str, ext: &str, filter: &str) -> Option<PathBuf> {
-    let path = crate::owner::file_dialog()
+    pick_save_in(None, name, ext, filter)
+}
+
+/// [`pick_save`], with the dialog starting in `folder`.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_save_in(folder: Option<&Path>, name: &str, ext: &str, filter: &str) -> Option<PathBuf> {
+    let mut dialog = crate::owner::file_dialog();
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    let path = dialog
         .add_filter(filter, &[ext])
         .set_file_name(name)
         .save_file()?;
@@ -4618,5 +4806,190 @@ mod tests {
         canvas.load(Document::new());
         files.advance(&canvas, &settings);
         assert!(files.background.kept.is_none(), "another file");
+    }
+}
+
+/// #928: what an earlier run left is offered, and each answer does what it
+/// says.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod recovery_offer_tests {
+    use super::*;
+    use crate::testutil::Cleared as _;
+
+    struct Rig {
+        ctx: egui::Context,
+        files: FileIo,
+        canvas: AppState,
+        settings: Settings,
+        nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+        data: PathBuf,
+        time: f64,
+    }
+
+    impl Rig {
+        /// A start-up with one left-over copy of `sample.locus`.
+        fn new(tag: &str) -> Self {
+            let data =
+                std::env::temp_dir().join(format!("locus-offer-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data);
+            let folder = data.join(recovery::FOLDER);
+            std::fs::create_dir_all(&folder).unwrap();
+            let text = locus_doc::file::save(&crate::demo::sketch()).unwrap();
+            std::fs::write(folder.join("1.locus"), text).unwrap();
+            let about = recovery::About {
+                name: Some("sample.locus".to_owned()),
+                path: None,
+                written: recovery::unix_now(),
+            };
+            std::fs::write(
+                folder.join("1.json"),
+                serde_json::to_string(&about).unwrap(),
+            )
+            .unwrap();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut files = FileIo::new(&ctx, None);
+            files.start_recovery(&ctx, &data);
+            let mut rig = Self {
+                ctx,
+                files,
+                canvas: AppState::default(),
+                settings: Settings::default(),
+                nodes: Vec::new(),
+                data,
+                time: 0.0,
+            };
+            rig.frames(3);
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (files, canvas, settings) = (&mut self.files, &mut self.canvas, &mut self.settings);
+            let out = self
+                .ctx
+                .run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    files.recovery_tick(&ctx, canvas);
+                    files.update(&ctx, canvas, settings);
+                })
+                .cleared();
+            if let Some(u) = out.platform_output.accesskit_update {
+                self.nodes = u.nodes;
+            }
+        }
+
+        fn frames(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame(Vec::new());
+            }
+        }
+
+        fn has(&self, label: &str) -> bool {
+            self.nodes.iter().any(|(_, n)| n.label() == Some(label))
+        }
+
+        #[track_caller]
+        fn press(&mut self, label: &str) {
+            let id = self
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .map(|(id, _)| *id)
+                .expect(label);
+            self.frame(vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: id,
+                    data: None,
+                },
+            )]);
+            self.frames(3);
+        }
+
+        fn old(&self) -> PathBuf {
+            self.data.join(recovery::FOLDER).join("1.locus")
+        }
+
+        fn copies(&self) -> usize {
+            std::fs::read_dir(self.data.join(recovery::FOLDER))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|x| x == "locus"))
+                .count()
+        }
+
+        /// Close as `App::on_exit` does.
+        fn close(&mut self) {
+            self.files.finish_recovery(&self.canvas);
+        }
+    }
+
+    #[test]
+    fn not_now_keeps_the_copy() {
+        let mut r = Rig::new("later");
+        assert!(r.has("Open sample.locus") && r.has("Discard sample.locus"));
+        r.press("Not now");
+        assert!(!r.has("Not now"));
+        r.close();
+        assert!(r.old().exists(), "offered again next time");
+    }
+
+    #[test]
+    fn discard_deletes_it() {
+        let mut r = Rig::new("discard");
+        r.press("Discard sample.locus");
+        assert!(!r.old().exists());
+        assert!(!r.has("Not now"), "nothing left to offer");
+    }
+
+    /// Opened work is unsaved, keeps its name, and has a copy of its own
+    /// before the old one goes; closing with it still unsaved keeps that.
+    #[test]
+    fn an_opened_copy_is_unsaved_work() {
+        let mut r = Rig::new("open");
+        r.press("Open sample.locus");
+        assert!(r.canvas.document() == &crate::demo::sketch());
+        assert_eq!(r.files.doc_name(), "sample.locus");
+        assert!(r.files.dirty(&r.canvas));
+        assert!(r.old().exists(), "not before ours is written");
+        r.time += 6.0;
+        r.frames(2);
+        for _ in 0..500 {
+            if !r.old().exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!r.old().exists());
+        assert_eq!(r.copies(), 1);
+        r.close();
+        assert_eq!(r.copies(), 1, "unsaved, and nobody discarded it");
+    }
+
+    /// "Don't save" removes the copy.
+    #[test]
+    fn discarding_the_work_removes_the_copy() {
+        let mut r = Rig::new("dont");
+        r.press("Open sample.locus");
+        r.time += 6.0;
+        r.frames(2);
+        let ctx = r.ctx.clone();
+        r.files.request(&ctx, &mut r.canvas, Action::New);
+        r.frames(3);
+        r.press("Don't save");
+        r.close();
+        assert_eq!(r.copies(), 0);
     }
 }
