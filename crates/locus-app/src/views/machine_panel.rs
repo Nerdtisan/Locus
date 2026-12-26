@@ -743,16 +743,9 @@ impl MachinePanel {
             );
         });
         egui::ScrollArea::vertical().show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
-            if app.view.machine_updating {
-                let text = crate::views::canvas::UPDATING;
-                let label = ui.strong(text);
-                // Said without the focus moving (#642).
-                crate::theme::say_live(
-                    ui.ctx(),
-                    label.id,
-                    text.to_owned(),
-                    egui::accesskit::Live::Polite,
-                );
+            // Only where there is a bed to draw; the canvas announces it.
+            if app.view.machine_says && profile.as_ref().is_some_and(|p| p.bed.is_some()) {
+                ui.strong(crate::views::canvas::UPDATING);
             }
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {

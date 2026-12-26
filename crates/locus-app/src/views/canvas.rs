@@ -239,6 +239,7 @@ impl AppState {
         let summary = self.view.summary.2.clone();
         ui.ctx()
             .accesskit_node_builder(resp.id, |n| n.set_description(summary));
+        self.announce_machine(ui);
         // Ctrl+F6 arrived here, or the canvas was clicked: it holds the
         // keyboard focus (#642), so its keys work.
         crate::theme::no_focus_ring(ui.ctx(), resp.id);

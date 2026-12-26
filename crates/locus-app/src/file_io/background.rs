@@ -379,6 +379,7 @@ impl FileIo {
             background.stale_since = None;
             background.said_on = None;
             canvas.view.machine_updating = false;
+            canvas.view.machine_says = false;
             return;
         }
         let (now, pass) = (
@@ -394,6 +395,13 @@ impl FileIo {
         }
         if !canvas.view.machine_updating {
             canvas.view.machine_updating = true;
+            background.ctx.request_repaint();
+        }
+        // Nothing starts under a held button, so there is nothing to say
+        // until it is let go, unless a job is already running.
+        let says = !down || background.worker.is_some();
+        if canvas.view.machine_says != says {
+            canvas.view.machine_says = says;
             background.ctx.request_repaint();
         }
         // The web build works on the UI thread: only after a frame has been
