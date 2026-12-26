@@ -2627,7 +2627,9 @@ mod clicks {
             for _ in 0..8 {
                 out = rig.frame(Vec::new());
             }
-            let tree = out.platform_output.accesskit_update.expect("a tree");
+            let Some(tree) = out.platform_output.accesskit_update else {
+                panic!("no AccessKit tree");
+            };
             let mut bar: Vec<_> = tree
                 .nodes
                 .iter()
@@ -2653,7 +2655,7 @@ mod clicks {
                 );
             }
             assert!(
-                bar.last().unwrap().1 <= f64::from(width),
+                bar.iter().all(|n| n.1 <= f64::from(width)),
                 "{width}: {bar:?}"
             );
             for said in ["LOCUS", "Untitled", "Machine profile", "mm"] {

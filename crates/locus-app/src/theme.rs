@@ -2223,7 +2223,9 @@ mod tests {
                     });
                     out = Some(crate::testutil::Cleared::cleared(frame));
                 }
-                let out = out.unwrap();
+                let Some(out) = out else {
+                    panic!("no frame");
+                };
                 let rects: Vec<_> = out
                     .shapes
                     .iter()
@@ -2232,11 +2234,13 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                let edge = rects.iter().position(|r| r.1 == t.border).expect("an edge");
+                let edge = rects.iter().position(|r| r.1 == t.border);
                 let track = rects
                     .iter()
-                    .position(|r| r.1 == t.canvas && (r.0.height() - 8.0).abs() < 0.5)
-                    .expect("a track");
+                    .position(|r| r.1 == t.canvas && (r.0.height() - 8.0).abs() < 0.5);
+                let (Some(edge), Some(track)) = (edge, track) else {
+                    panic!("no edge or track in {rects:?}");
+                };
                 assert!(edge < track, "the edge is drawn over the track");
                 assert_eq!(rects[edge].0, rects[track].0.expand(t.stroke));
                 assert!((rects[track].0.left() - rect.left()).abs() < 1.0);
@@ -2252,8 +2256,10 @@ mod tests {
     #[test]
     fn every_slider_is_drawn_with_the_edge() {
         fn walk(dir: &std::path::Path, bare: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                panic!("cannot read {}", dir.display());
+            };
+            for path in entries.flatten().map(|e| e.path()) {
                 if path.is_dir() {
                     walk(&path, bare);
                     continue;
