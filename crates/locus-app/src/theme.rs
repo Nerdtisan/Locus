@@ -1469,6 +1469,32 @@ pub fn colour_tile(
     resp.on_hover_text(label)
 }
 
+/// Every slider in the app: egui's, with an edge round its track (#911). The
+/// track is filled in the field colour, which is all but the panel's in the
+/// light themes, and egui colours the track and the resting handle as one, so
+/// the edge is drawn behind the track and the handle keeps its colours.
+pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> Response {
+    let under = ui.painter().add(egui::Shape::Noop);
+    let response = ui.add(slider);
+    let t = tokens(ui);
+    let rail = egui::Rect::from_min_size(
+        egui::pos2(
+            response.rect.left(),
+            response.rect.center().y - ui.spacing().slider_rail_height / 2.0,
+        ),
+        vec2(ui.spacing().slider_width, ui.spacing().slider_rail_height),
+    );
+    ui.painter().set(
+        under,
+        egui::Shape::rect_filled(
+            rail.expand(t.stroke),
+            FIELD_RADIUS + t.stroke as u8,
+            t.border,
+        ),
+    );
+    response
+}
+
 /// The chosen scheme's colours, under a picker's wheel. A click copies the
 /// colour into `srgb`; true when one was clicked.
 fn picker_scheme(ui: &mut Ui, srgb: &mut [u8; 3]) -> bool {
@@ -2176,6 +2202,86 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// #911: the edge round a slider's track is seen on the panel, in all
+    /// four themes, and follows the track; the handle keeps its fill.
+    #[test]
+    fn a_slider_track_has_an_edge_in_every_theme() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for high in [false, true] {
+            set_high_contrast(&ctx, high);
+            for theme in [Theme::Light, Theme::Dark] {
+                ctx.set_theme(theme);
+                let mut value = 50.0;
+                let (mut rect, mut t) = (egui::Rect::NOTHING, LIGHT);
+                let mut out = None;
+                for _ in 0..2 {
+                    let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        t = tokens(ui);
+                        ui.spacing_mut().slider_width = 200.0;
+                        rect = slider(ui, egui::Slider::new(&mut value, 0.0..=100.0)).rect;
+                    });
+                    out = Some(crate::testutil::Cleared::cleared(frame));
+                }
+                let Some(out) = out else {
+                    panic!("no frame");
+                };
+                let rects: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) => Some((r.rect, r.fill)),
+                        _ => None,
+                    })
+                    .collect();
+                let edge = rects.iter().position(|r| r.1 == t.border);
+                let track = rects
+                    .iter()
+                    .position(|r| r.1 == t.canvas && (r.0.height() - 8.0).abs() < 0.5);
+                let (Some(edge), Some(track)) = (edge, track) else {
+                    panic!("no edge or track in {rects:?}");
+                };
+                assert!(edge < track, "the edge is drawn over the track");
+                assert_eq!(rects[edge].0, rects[track].0.expand(t.stroke));
+                assert!((rects[track].0.left() - rect.left()).abs() < 1.0);
+                let need = if high { 4.5 } else { 3.0 };
+                assert!(contrast(t.border, t.panel) >= need, "{theme:?} {high}");
+                let v = ctx.style_of(theme).visuals.clone();
+                assert_eq!(v.widgets.inactive.bg_fill, t.canvas, "the handle");
+            }
+        }
+    }
+
+    /// #911: a slider added straight to a `Ui` would have no edge.
+    #[test]
+    fn every_slider_is_drawn_with_the_edge() {
+        fn walk(dir: &std::path::Path, bare: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                panic!("cannot read {}", dir.display());
+            };
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    walk(&path, bare);
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let text: String = text.split_whitespace().collect();
+                let all = text.matches("egui::Slider::new(").count();
+                let wrapped = text.matches("slider(ui,egui::Slider::new(").count();
+                // The test above and these patterns.
+                if all != wrapped && !path.ends_with("theme.rs") {
+                    bare.push(path.display().to_string());
+                }
+            }
+        }
+        let mut bare = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut bare,
+        );
+        assert!(bare.is_empty(), "use theme::slider: {bare:?}");
     }
 
     /// The styles egui draws from the tokens keep the ratios: its derived
