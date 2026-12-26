@@ -589,7 +589,7 @@ impl AppState {
                                 }
                             });
                         });
-                    let status = match &t.job {
+                    let mut status = match &t.job {
                         _ if t.none_ticked() => "Tick at least one colour".to_owned(),
                         None => "Starting…".to_owned(),
                         #[cfg(not(target_arch = "wasm32"))]
@@ -605,6 +605,17 @@ impl AppState {
                             )
                         }
                     };
+                    // Only an image scaled to almost nothing (#810). Said here,
+                    // where a second line moves nothing (#906).
+                    if let Some(Job::Done(tr)) = &t.job
+                        && tr.doubled > 0
+                        && !t.none_ticked()
+                    {
+                        status += &format!(
+                            "\n{} path(s) draw a line twice at this size",
+                            group_digits(tr.doubled)
+                        );
+                    }
                     let ready = match &t.job {
                         _ if t.none_ticked() => Err("Tick at least one colour"),
                         Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
@@ -794,7 +805,14 @@ fn slider<N: egui::emath::Numeric>(
 /// The picture: which, how it is read, and that mode's own settings.
 fn picture_group(ui: &mut Ui, t: &mut TraceUi, images: &[(LayerId, String)], pixel: Option<Vec2>) {
     heading(ui, "Picture");
-    row(ui, "Source", |ui| {
+    let calibrated = pixel.map(|px| format!("Calibrated: {:.3} × {:.3} mm/px", px.x, px.y));
+    ui.horizontal(|ui| {
+        cell(ui, LABEL, Layout::left_to_right(Align::Center), |ui| {
+            let r = ui.weak("Source");
+            if let Some(said) = &calibrated {
+                r.on_hover_text(said);
+            }
+        });
         let name = images
             .iter()
             .find(|(l, _)| Some(*l) == t.source)
@@ -811,11 +829,11 @@ fn picture_group(ui: &mut Ui, t: &mut TraceUi, images: &[(LayerId, String)], pix
             },
         )
         .response;
-        if let Some(px) = pixel {
-            let said = format!("Calibrated: {:.3} × {:.3} mm/px", px.x, px.y);
+        if let Some(said) = calibrated {
             r.ctx
                 .accesskit_node_builder(r.id, |n| n.set_description(said.as_str()));
-            r.on_hover_text(said);
+            // Its hint isn't its name.
+            named(r.on_hover_text(said), "Source");
         }
     });
     row(ui, "Mode", |ui| {
@@ -1004,15 +1022,6 @@ fn result_group(ui: &mut Ui, t: &mut TraceUi, drawing: &[(LayerId, String)]) {
             t.settings.solid = solid;
         }
     });
-    // Only an image scaled to almost nothing (#810).
-    if let Some(Job::Done(tr)) = &t.job
-        && tr.doubled > 0
-    {
-        ui.weak(format!(
-            "{} path(s) draw a line twice at this image size",
-            group_digits(tr.doubled)
-        ));
-    }
 }
 
 /// The number of colours, and once found, the colours to tick (#858).
@@ -1100,7 +1109,10 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     } else {
         t.reset.unwrap_or("")
     };
-    row(ui, "", weak(said));
+    // Across the window, so the longest fits without widening it.
+    cell(ui, WIDTH, Layout::left_to_right(Align::Center), |ui| {
+        ui.add(egui::Label::new(RichText::new(said).weak()).wrap());
+    });
 }
 
 /// One filter: its tick box, and its radius.
@@ -1548,6 +1560,101 @@ mod tests {
     }
 
     /// Red and blue blocks side by side on white.
+    /// #906: no message widens the window or moves a button, in any mode.
+    #[test]
+    fn no_message_widens_the_window_or_moves_a_button() {
+        use locus_trace::TraceError;
+        let mut w = Window::new(&blocks_png());
+        w.height = 900.0;
+        let failed = [
+            TraceError::BadImage.to_string(),
+            TraceError::Budget.to_string(),
+            TraceError::TooMany {
+                count: 1_234_567,
+                limit: 100_000,
+            }
+            .to_string(),
+            "couldn't start the trace (operation would block)".to_owned(),
+            "a very long reason that nobody has written yet ".repeat(8),
+        ];
+        for kind in [
+            Kind::Threshold,
+            Kind::Edges,
+            Kind::Colours,
+            Kind::Centreline,
+        ] {
+            w.app.tools.trace.settings.kind = kind;
+            w.settle();
+            if kind == Kind::Colours {
+                w.press("Find colours");
+            }
+            w.settle();
+            let places = |w: &Window| (w.bounds("Cancel"), w.bounds("Trace"), w.bounds("Picture"));
+            let before = places(&w);
+            let same = |w: &mut Window, said: &str| {
+                w.frame(Vec::new());
+                w.frame(Vec::new());
+                assert_eq!(places(w), before, "{kind:?}: {said}");
+            };
+            let done = w.app.tools.trace.job.take().unwrap();
+            same(&mut w, "Starting…");
+            for said in &failed {
+                w.app.tools.trace.job = Some(Job::Failed(said.clone()));
+                same(&mut w, said);
+                assert!(w.nodes.iter().any(|n| &n.0 == said), "{said} isn't shown");
+            }
+            w.app.tools.trace.job = Some(done);
+            if let Some(Job::Done(tr)) = &mut w.app.tools.trace.job {
+                tr.doubled = 1_234;
+            }
+            same(&mut w, "drawn twice");
+            assert!(w.nodes.iter().any(|n| n.0.contains("draw a line twice")));
+            if kind != Kind::Colours {
+                continue;
+            }
+            for said in [
+                "The ticks were reset because the filters changed",
+                "The ticks were reset for the new number of colours",
+            ] {
+                w.app.tools.trace.reset = Some(said);
+                same(&mut w, said);
+                assert!(w.nodes.iter().any(|n| n.0 == said), "{said} isn't shown");
+            }
+            w.app.tools.trace.settings.off = Some(u16::MAX.into());
+            w.settle();
+            same(&mut w, "Tick at least one colour");
+            assert!(w.nodes.iter().any(|n| n.0 == "Tick at least one colour"));
+            w.app.tools.trace.settings.off = None;
+            w.app.tools.trace.settings.choose = false;
+        }
+    }
+
+    /// #906: the word "Source" says the calibration too.
+    #[test]
+    fn pointing_at_the_word_source_says_the_calibration() {
+        let mut w = Window::new(&blocks_png());
+        w.height = 900.0;
+        w.settle();
+        // The tooltip is a label of its own.
+        let said = |w: &Window| {
+            w.tree.iter().any(|n| {
+                n.role() == egui::accesskit::Role::Label
+                    && n.value().is_some_and(|v| v.starts_with("Calibrated: "))
+            })
+        };
+        assert!(!said(&w));
+        let at = w.bounds("Source");
+        let at = egui::pos2(
+            ((at.x0 + at.x1) / 2.0) as f32,
+            ((at.y0 + at.y1) / 2.0) as f32,
+        );
+        w.frame(vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..100 {
+            w.frame(Vec::new());
+        }
+        assert!(said(&w), "{:?}", w.nodes);
+    }
+
     fn blocks_png() -> Vec<u8> {
         let img = image::RgbaImage::from_fn(60, 60, |x, y| {
             let inside = (10..50).contains(&x) && (10..50).contains(&y);

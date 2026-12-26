@@ -569,8 +569,18 @@ pub(crate) fn footer_beside(
     // next pass to take it first.
     let nobody = ui.memory(|m| m.focused()).is_none();
     ui.separator();
-    // One row high, or the right-to-left layout takes the height left.
-    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    // One row high, or the right-to-left layout takes the height left. With
+    // something beside the buttons, two lines high whatever it says, so a
+    // longer message moves no button (#906).
+    let lines = if beside.is_empty() {
+        0.0
+    } else {
+        2.0 * ui.text_style_height(&egui::TextStyle::Body)
+    };
+    let row = vec2(
+        ui.available_width(),
+        ui.spacing().interact_size.y.max(lines),
+    );
     let safe_confirm = kind == Confirm::Primary && ok.is_ok();
     let confirm_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
         let t = crate::theme::tokens(ui);
@@ -646,7 +656,16 @@ pub(crate) fn footer_beside(
             cancel_button(ui, &mut answer);
             if !beside.is_empty() {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(beside).wrap());
+                    let mut said = egui::text::LayoutJob::single_section(
+                        beside.to_owned(),
+                        egui::TextFormat::simple(
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        ),
+                    );
+                    // Cut off past that, with the whole of it on hover.
+                    said.wrap.max_rows = 2;
+                    ui.add(egui::Label::new(said).wrap());
                 });
             }
         });
