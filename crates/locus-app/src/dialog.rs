@@ -1540,7 +1540,7 @@ mod tests {
         // Spelt in two halves, so this test doesn't find itself.
         let window = concat!("Dialog", "::new(");
         let raw = concat!("egui::Window", "::new(");
-        let used = ["footer(", "keys(", "closes("];
+        let used = ["footer(", "footer_beside(", "keys(", "closes("];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&src, &mut files);
