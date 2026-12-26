@@ -364,6 +364,7 @@ fn layers_json(doc: &Document) -> Value {
                     "visible": l.visible,
                     "locked": l.locked,
                     "export_enabled": l.export_enabled,
+                    "cover_below": l.cover_below,
                     "entities": counts.get(id).copied().unwrap_or(0),
                 })
             })
@@ -676,6 +677,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::EmptyIntersect => "empty_intersect",
         K::OldBoolean => "old_boolean",
         K::BrokenBoolean => "broken_boolean",
+        K::CoveredLines => "covered_lines",
     }
 }
 
@@ -1262,6 +1264,7 @@ fn set_layer_props(
         export_enabled: a.export_enabled,
         stroke_styles: Default::default(),
         plot_fill: Default::default(),
+        cover_below: a.cover_below,
     };
     let mut cmds = Vec::new();
     if a.locked == Some(false) {

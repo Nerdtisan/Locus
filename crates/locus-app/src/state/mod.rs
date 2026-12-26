@@ -759,9 +759,29 @@ impl AppState {
     /// solver's pre-check refuses is kept as a [`Refusal`]: the conflicting
     /// set is highlighted and a dimension can be added as driven (#72).
     pub(crate) fn apply_reporting(&mut self, cmd: &Command) -> bool {
+        // A covering layer leaving Draw says what became of the option (#875).
+        let covered = match cmd {
+            Command::SetLayerProps { id, props } if props.operation.is_some() => self
+                .doc
+                .sketcher
+                .document()
+                .layer(*id)
+                .filter(|l| l.covers_below())
+                .map(|_| *id),
+            _ => None,
+        };
         match self.apply(cmd) {
             Ok(()) => {
-                self.doc.notice = None;
+                let now = |id| self.doc.sketcher.document().layer(id);
+                self.doc.notice = covered
+                    .and_then(now)
+                    .filter(|l| !l.covers_below())
+                    .map(|l| {
+                        format!(
+                            "\"{}\" no longer covers the layers below: only a Draw layer can. The tick comes back if you make it a Draw layer again",
+                            l.name
+                        )
+                    });
                 self.doc.refusal = None;
                 true
             }

@@ -51,6 +51,9 @@ pub enum IssueKind {
     /// A joined shape has no result (#868): it is not in the file, and its
     /// original shapes are.
     BrokenBoolean,
+    /// A layer covers the layers below (#875): the picture only, so their
+    /// lines are still in the drawing.
+    CoveredLines,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,7 +183,29 @@ pub fn validate_for(model: &ExportModel, bed: Option<&Bed>) -> Report {
             outside_bed(layer, bed, &mut issues);
         }
     }
+    covered_lines(model, &mut issues);
     Report { issues }
+}
+
+/// One note when a layer's fill covers lines below it (#875).
+fn covered_lines(model: &ExportModel, out: &mut Vec<Issue>) {
+    let bands = model.bands();
+    let Some((_, lower)) = bands.split_last() else {
+        return;
+    };
+    let lines = |b: &crate::pipeline::Band<'_>| b.layers.iter().any(|l| !l.paths.is_empty());
+    let Some(at) = lower.iter().position(lines) else {
+        return;
+    };
+    if let Some(fill) = bands[at + 1].fills.first() {
+        out.push(Issue {
+            severity: Severity::Info,
+            kind: IssueKind::CoveredLines,
+            layer: fill.layer,
+            entities: Vec::new(),
+            message: "Covered lines will still be drawn by a machine".to_owned(),
+        });
+    }
 }
 
 /// Segments whose bounding box leaves the bed by more than [`EXPORT_TOL`];
