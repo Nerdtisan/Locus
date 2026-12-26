@@ -3,6 +3,7 @@
 //! A small crash log (#724): the desktop exe has no console, so a panic's
 //! message used to vanish. On a panic the hook writes **where** it happened
 //! to `crash.log` in the data folder (so `LOCUS_DATA_DIR` moves it too).
+//! Each crash also says when (UTC), on which system and which build (#925).
 //!
 //! What goes in is chosen so nothing of the user's can (SPEC §16.4, CLAUDE.md
 //! logging rules): the app version, the panic's source location (file:line:
@@ -12,10 +13,23 @@
 //! backtrace. The file keeps the last few crashes under a size cap, is
 //! written locally and never sent anywhere, and writing it never panics:
 //! every step ignores its own errors.
+//!
+//! A lost graphics device (#925) shows up as a panic far from its cause, so
+//! [`watch_gpu`] also writes what wgpu says at the time, and each crash names
+//! the graphics adapter. Those words are the graphics library's, not the
+//! user's: they are kept, with anything shaped like a path taken out.
+//! The Windows error code behind a lost device is only reported through
+//! `log`, so [`keep_backend_errors`] holds the last few of those, from the
+//! graphics library alone, and they go out with a crash.
 
 use std::any::Any;
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use eframe::egui_wgpu::{RenderState, wgpu};
 
 /// The file, in the data folder.
 pub const FILE: &str = "crash.log";
@@ -29,6 +43,14 @@ const FILE_CAP: usize = 16 * 1024;
 const FRAMES: usize = 24;
 /// Longest static message written, characters.
 const MESSAGE_CAP: usize = 160;
+/// Longest thing kept of what the graphics library says, characters.
+const GPU_CAP: usize = 600;
+/// Graphics library errors kept for the next crash.
+const BACKEND_KEPT: usize = 5;
+/// Their last [`BACKEND_KEPT`], newest last.
+static BACKEND: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// The adapter in use, once known.
+static ADAPTER: OnceLock<String> = OnceLock::new();
 /// The line that starts each crash.
 const MARK: &str = "--- locus crash ---";
 
@@ -77,6 +99,35 @@ pub fn frame_names(backtrace: &str) -> Vec<String> {
         .collect()
 }
 
+/// `seconds` after 1970 as `YYYY-MM-DD HH:MM:SS UTC`.
+#[must_use]
+fn utc(seconds: u64) -> String {
+    let (days, day) = (seconds / 86_400, seconds % 86_400);
+    // Days to a calendar date (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        day / 3600,
+        day / 60 % 60,
+        day % 60
+    )
+}
+
+/// The time now, for a crash entry.
+fn now() -> String {
+    utc(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()))
+}
+
 /// One crash as text.
 #[must_use]
 pub fn entry(
@@ -85,7 +136,12 @@ pub fn entry(
     message: Option<&str>,
     frames: &[String],
 ) -> String {
-    let mut out = format!("{MARK}\nversion {version}\n");
+    let mut out = format!(
+        "{MARK}\nwhen {}\nsystem {} {}\nversion {version}\n",
+        now(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     if let Some((file, line, col)) = location {
         out.push_str(&format!("at {}:{line}:{col}\n", short_path(file)));
     }
@@ -168,15 +224,163 @@ pub fn note(dir: Option<PathBuf>, message: &'static str) {
     }
 }
 
+/// What the graphics library said, on one line, capped, with paths cut out.
+///
+/// wgpu's messages can quote the labels of what they are about. Ours are
+/// the fixed `locus-blend`, and egui's are fixed words, numbers and filter
+/// modes, so none holds a file name, layer name or other document text.
+#[must_use]
+fn clean(text: &str) -> String {
+    text.lines()
+        .map(without_paths)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(GPU_CAP)
+        .collect()
+}
+
+/// `line` with each path, and what follows it, replaced by `...`: a path may
+/// hold spaces, so nothing after its start is trusted, up to the closing
+/// quote where it is quoted and else the end of the line.
+fn without_paths(line: &str) -> String {
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let before_word = |c: char| c.is_whitespace() || c == '(' || c == '=' || QUOTES.contains(&c);
+    let starts_word = |i: usize| line[..i].chars().next_back().is_none_or(before_word);
+    let found = line
+        .char_indices()
+        .find(|&(i, c)| c == '\\' || (c == '/' && starts_word(i)) || line[i..].starts_with(":/"));
+    let Some((at, _)) = found else {
+        return line.to_owned();
+    };
+    let start = line[..at]
+        .char_indices()
+        .rfind(|&(_, c)| before_word(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let rest = line[..start]
+        .chars()
+        .next_back()
+        .filter(|c| QUOTES.contains(c))
+        .and_then(|q| line[at..].rfind(q))
+        .map_or(String::new(), |i| without_paths(&line[at + i..]));
+    format!("{}...{rest}", &line[..start])
+}
+
+/// The adapter in one line: what draws, through which API, with which driver.
+fn adapter_line(info: &wgpu::AdapterInfo) -> String {
+    clean(&format!(
+        "{:?} {:?} {}, driver {} {}",
+        info.backend, info.device_type, info.name, info.driver, info.driver_info
+    ))
+}
+
+/// Keeps what `wgpu_hal` and `wgpu_core` report as errors. Every other
+/// target is dropped: Locus's own, egui's and anything else.
+struct BackendErrors;
+
+impl log::Log for BackendErrors {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Error
+            && ["wgpu_hal", "wgpu_core"].iter().any(|c| {
+                metadata
+                    .target()
+                    .strip_prefix(c)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            })
+    }
+
+    /// Called from inside graphics calls: it never panics and never waits.
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut said = String::new();
+        // A message that can't be written out is kept as far as it got.
+        let _ = write!(said, "{}", record.args());
+        let said = clean(&said);
+        if let Ok(mut kept) = BACKEND.try_lock() {
+            if kept.len() >= BACKEND_KEPT {
+                kept.pop_front();
+            }
+            kept.push_back(said);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Start keeping the graphics library's errors (#925). Where a logger is
+/// already set, that one stays and nothing is kept.
+pub fn keep_backend_errors() {
+    static LOGGER: BackendErrors = BackendErrors;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+}
+
+/// What is known of the graphics, as lines of a crash entry.
+fn graphics_lines() -> String {
+    let mut out = String::new();
+    if let Some(a) = ADAPTER.get() {
+        let _ = writeln!(out, "adapter {a}");
+    }
+    if let Ok(kept) = BACKEND.try_lock() {
+        for said in kept.iter() {
+            let _ = writeln!(out, "backend said: {said}");
+        }
+    }
+    out
+}
+
+/// A graphics failure as a crash of its own.
+fn gpu_entry(what: &str) -> String {
+    let mut out = entry(&build(), None, None, &[]);
+    out.push_str(&format!("{what}\n"));
+    out.push_str(&graphics_lines());
+    out
+}
+
+/// Record why the graphics device fails (#925). A lost device is silent in
+/// wgpu until something needs it, and the panic then says nothing of why.
+pub fn watch_gpu(rs: &RenderState, dir: fn() -> Option<PathBuf>) {
+    let _ = ADAPTER.set(adapter_line(&rs.adapter.get_info()));
+    let note = move |what: String| {
+        if let Some(d) = dir() {
+            write_entry(&d, &gpu_entry(&what));
+        }
+    };
+    rs.device.set_device_lost_callback(move |reason, message| {
+        // `Destroyed` is our own shutting down.
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            note(format!(
+                "graphics device lost: {reason:?}: {}",
+                clean(&message)
+            ));
+        }
+    });
+    // wgpu's own handler panics with a message the hook can't keep: write it
+    // first, then stop as before.
+    #[expect(clippy::panic, reason = "what wgpu's default handler does")]
+    rs.device.on_uncaptured_error(Arc::new(move |e| {
+        note(format!("graphics error: {}", clean(&e.to_string())));
+        panic!("wgpu error: {e}");
+    }));
+}
+
 /// Write what a panic gives to the log in `dir`.
 fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-    let text = entry(
+    let mut text = entry(
         &build(),
         info.location().map(|l| (l.file(), l.line(), l.column())),
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
     );
+    text.push_str(&graphics_lines());
     write_entry(dir, &text);
 }
 
@@ -226,6 +430,94 @@ mod tests {
         let long: &'static str = Box::leak("x\ny".repeat(500).into_boxed_str());
         let m = message_of(&long).unwrap();
         assert!(!m.contains('\n') && m.chars().count() <= MESSAGE_CAP);
+    }
+
+    /// What the graphics library says is kept on one line, short, and
+    /// without paths, spaces and all.
+    #[test]
+    fn graphics_words_lose_paths_and_length() {
+        let said = clean("Validation Error\n  Caused by: GL/SSE2 (4/4)");
+        assert_eq!(said, "Validation Error Caused by: GL/SSE2 (4/4)");
+        for (from, to) in [
+            (r"open C:\A B C\x.dll failed", "open ..."),
+            (r"open 'C:\A B C\x.dll' failed", "open '...' failed"),
+            (r#"at "/home/some one/x y" now"#, r#"at "..." now"#),
+            (r"C:\Bob's own\x", "..."),
+            ("see file:/a b\nthen this", "see ... then this"),
+            (r"lib=\\server\a share\x", "lib=..."),
+        ] {
+            assert_eq!(clean(from), to, "{from}");
+        }
+        assert_eq!(clean(&"word ".repeat(500)).chars().count(), GPU_CAP);
+        let e = gpu_entry("graphics device lost: Unknown: Parent device is lost");
+        assert!(
+            e.starts_with(MARK) && e.contains("device lost: Unknown"),
+            "{e}"
+        );
+    }
+
+    /// Only the graphics library's errors are kept, the last few, and they
+    /// go out with the next crash entry.
+    #[test]
+    fn backend_errors_are_kept_for_the_next_crash() {
+        use log::Log as _;
+        let say = |target: &str, level: log::Level, text: &str| {
+            BackendErrors.log(
+                &log::Record::builder()
+                    .target(target)
+                    .level(level)
+                    .args(format_args!("{text}"))
+                    .build(),
+            );
+        };
+        for target in [
+            "locus",
+            "egui_wgpu::renderer",
+            "wgpu",
+            "wgpu_halfway",
+            "eframe",
+        ] {
+            say(target, log::Level::Error, "not the graphics library's");
+        }
+        say("wgpu_core::device", log::Level::Warn, "only a warning");
+        for k in 0..8 {
+            say(
+                "wgpu_hal::auxil::dxgi",
+                log::Level::Error,
+                &format!("Present {k} failed: 0x887A0005 in C:\\a b\\x"),
+            );
+        }
+        let e = gpu_entry("graphics device lost");
+        assert!(
+            e.contains("backend said: Present 7 failed: 0x887A0005 in ..."),
+            "{e}"
+        );
+        assert_eq!(e.matches("backend said:").count(), BACKEND_KEPT, "{e}");
+        assert!(
+            !e.contains("not the graphics") && !e.contains("warning"),
+            "{e}"
+        );
+    }
+
+    /// The labels wgpu can quote back are fixed words (see [`clean`]).
+    #[test]
+    fn our_graphics_labels_are_fixed() {
+        let ours = include_str!("views/canvas/blend_gpu.rs");
+        let labels = ours.matches("label:").count();
+        assert!(labels > 0);
+        assert_eq!(
+            ours.matches(r#"label: Some("locus-blend")"#).count(),
+            labels
+        );
+    }
+
+    #[test]
+    fn times_are_written_as_utc_dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc(1_798_761_599), "2026-12-31 23:59:59 UTC");
+        let e = entry("1", None, None, &[]);
+        assert!(e.contains("\nwhen 2") && e.contains("\nsystem "), "{e}");
     }
 
     /// The build line names the commit: hex only, or `unknown`.

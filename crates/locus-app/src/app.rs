@@ -258,6 +258,9 @@ impl App {
         // GPU blending (#565) on eframe's own device, where it can be used:
         // egui's pass is multisampled on the desktop only (#617).
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            // #925: why the graphics device fails, in the crash log.
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::crash_log::watch_gpu(rs, crate::data_dir::dir);
             #[cfg(not(target_arch = "wasm32"))]
             let msaa = u32::from(crate::render::MSAA_SAMPLES);
             #[cfg(target_arch = "wasm32")]
@@ -266,6 +269,16 @@ impl App {
         }
         app.settings.gpu_unavailable = app.state.view.blend.gpu.unavailable();
         app
+    }
+
+    /// The recovery copy of unsaved work (#928), in the data folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_recovery(&mut self, ctx: &egui::Context) {
+        if let Some(data) = crate::data_dir::dir() {
+            let asked = recovery_asked(std::env::args());
+            self.files
+                .start_recovery(ctx, &mut self.state, &data, asked);
+        }
     }
 
     /// Opens the first command-line argument that names a `.locus` file, as
@@ -1469,7 +1482,10 @@ impl eframe::App for App {
     /// when `ui` doesn't run (#819).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.files.close_requested(ctx, &self.state);
+        {
+            self.files.close_requested(ctx, &self.state);
+            self.files.recovery_tick(ctx, &mut self.state);
+        }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
     }
@@ -1686,6 +1702,7 @@ impl eframe::App for App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
+        self.files.finish_recovery(&self.state);
         self.library.save(&mut self.settings);
         self.library_folder
             .finish(&mut self.settings, &mut self.library);
@@ -2392,13 +2409,22 @@ mod frame_profile {
     }
 }
 
+/// The copy after `--recover`, which another Locus starts this one with.
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_asked(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
+    args.skip_while(|a| a != crate::file_io::RECOVER_FLAG)
+        .nth(1)
+        .map(std::path::PathBuf::from)
+}
+
 /// The first argument (after the program name) naming a `.locus` file.
 #[cfg(not(target_arch = "wasm32"))]
 fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
     let mut args = args.skip(1);
     while let Some(a) = args.next() {
-        // The data folder's path is never the file to open (#667).
-        if a == crate::data_dir::FLAG {
+        // The data folder's path is never the file to open (#667), nor is a
+        // recovery copy's (#928).
+        if a == crate::data_dir::FLAG || a == crate::file_io::RECOVER_FLAG {
             args.next();
             continue;
         }
