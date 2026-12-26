@@ -1195,14 +1195,30 @@ impl FileIo {
                         if crate::theme::checkbox(ui, &mut leave_out, "Leave out covered lines")
                             .on_hover_text(
                                 "Trim the parts of Draw lines that filled shapes on layers \
-                                 above hide. Your drawing is not changed. Cut, Score and \
-                                 Engrave lines are always written in full.",
+                                 above hide. In DXF, plotter files and exports for a \
+                                 machine, lines stop at the shape's edge. SVG, PDF and PNG \
+                                 with no machine keep a line wherever part of its width \
+                                 shows: choose your machine to leave them out completely. \
+                                 Your drawing is not changed. Cut, Score and Engrave lines \
+                                 are always written in full.",
                             )
                             .changed()
                         {
                             canvas.set_leave_out_covered(leave_out);
                         }
                     }
+                    // A note, not a finding: what a picture's trim leaves
+                    // under the fills (#877). No machine reads a PNG.
+                    ui.scope(|ui| {
+                        if let Some(note) = hidden_ends_note(&panel.format, shown.left_under) {
+                            let blue = crate::theme::tokens(ui).accent;
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(note).color(blue))
+                                    .wrap()
+                                    .sense(egui::Sense::focusable_noninteractive()),
+                            );
+                        }
+                    });
                     // A note, not a finding: colours the file won't have (#889).
                     ui.scope(|ui| {
                         let keep: Option<std::collections::BTreeSet<_>> = (panel.format == "png"
@@ -1689,6 +1705,18 @@ fn prepare_as(
 ) -> Prepared {
     let mode = shown::gradients_for(format, gradients);
     locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// What the Export window says when a picture with its covered lines left out
+/// still holds `n` lines' hidden ends (#877).
+fn hidden_ends_note(format: &str, n: usize) -> Option<String> {
+    let lines = if n == 1 { "line" } else { "lines" };
+    (n > 0 && matches!(format, "svg" | "pdf")).then(|| {
+        format!(
+            "Note: Hidden ends of {n} {lines} stay in this file. Choose your machine to leave \
+             them out."
+        )
+    })
 }
 
 /// One line for each layer whose coloured areas the file won't have (#889).
@@ -3316,6 +3344,11 @@ mod tests {
         press(&ctx, &mut files, &mut canvas, BOX);
         assert!(canvas.view.leave_out_covered);
         assert!(!noted(files.shown()));
+        // This SVG has no machine, so it keeps the hidden ends, and says so.
+        let kept = "Note: Hidden ends of 1 line stay in this file. Choose your machine to leave \
+                    them out.";
+        let nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        assert!(nodes.iter().any(|(_, n)| n.value() == Some(kept)));
         assert_eq!(files.shown().covered, 1, "so the box stays");
         assert_eq!(canvas.view.machine.len(), shapes + 1, "cut in two");
         assert_eq!(canvas.document(), &drawing);
@@ -3338,6 +3371,45 @@ mod tests {
         files.close_export();
         export_frame(&ctx, &mut files, &mut canvas, Vec::new());
         assert_eq!(canvas.view.machine.len(), shapes);
+    }
+
+    /// #877: the note about hidden ends is for an SVG or PDF with no machine
+    /// that still has some; Machine preview draws what a DXF holds.
+    #[test]
+    fn a_picture_says_which_hidden_ends_it_keeps() {
+        use locus_export::{GradientsAs, LeaveOut, prepare_export};
+        let canvas = a_line_under_a_cover();
+        let doc = canvas.document();
+        let note = |format: &str, profile: Option<&str>| {
+            let p = profile.map(|id| locus_export::profile::find(id, &[]).unwrap());
+            let rule = shown::leave_out_for(format, p.as_ref(), true);
+            let made = prepare_export(doc, false, p.as_ref(), GradientsAs::Gradient, rule);
+            hidden_ends_note(format, made.left_under)
+        };
+        for format in ["svg", "pdf"] {
+            assert!(note(format, None).is_some(), "{format}");
+            assert!(note(format, Some("generic-svg")).is_some(), "{format}");
+        }
+        assert_eq!(note("svg", Some("lightburn")), None);
+        assert_eq!(note("dxf", None), None);
+        assert_eq!(note("png", None), None);
+        assert_eq!(hidden_ends_note("svg", 0), None);
+
+        let mut canvas = a_line_under_a_cover();
+        canvas.set_leave_out_covered(true);
+        canvas.set_machine_preview(true);
+        let edge = prepare_export(doc, false, None, GradientsAs::Gradient, LeaveOut::AtTheEdge);
+        let dxf = locus_export::profile::find("generic-dxf", &[]).unwrap();
+        let file = prepare_export(doc, false, Some(&dxf), GradientsAs::Gradient, true);
+        let points = |paths: &[crate::views::canvas::MachinePath]| {
+            paths.iter().map(|p| p.points.clone()).collect::<Vec<_>>()
+        };
+        let written = points(&crate::views::canvas::machine_paths(&file.model));
+        assert_eq!(points(&canvas.view.machine), written);
+        assert_eq!(
+            written,
+            points(&crate::views::canvas::machine_paths(&edge.model))
+        );
     }
 
     /// #877: the preview keeps what it has while its new paths are made off

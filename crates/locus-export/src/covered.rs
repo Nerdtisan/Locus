@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! **Leave out covered lines** (#877): the parts of Draw lines that solid
-//! fills above them ([`ExportModel::bands`], #875) hide completely.
+//! fills above them ([`ExportModel::bands`], #875) hide (SPEC §8).
 //!
 //! One test for everything: the check's count, the trimmed file and Machine
-//! preview all come from [`work_out`]. A stretch of line is left out only
-//! where its whole width is inside the union of those fills; where that
-//! can't be told (a brush, a width profile, an outline beside its path) the
-//! line stays.
+//! preview all come from [`work_out`], by one of two rules ([`Rule`]). What a
+//! machine draws stops at the covering shape's edge. A picture keeps a
+//! stretch unless its whole width is inside, and keeps the line where that
+//! can't be told (a brush, a width profile, an outline beside its path).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{SQRT_2, TAU};
 
-use locus_doc::EntityId;
+use locus_doc::{EntityId, LayerId};
 use locus_geom::{Aabb, Arc, Cubic, EXPORT_TOL, Line, Piece, Vec2};
 use locus_region::{Area, Edge, Loop, Seg, union_all};
 use locus_stroke::{Align, Cap, Join};
+use std::sync::Arc as Shared;
 
 use crate::pieces::Pieces;
 use crate::pipeline::{ExportFill, ExportLayer, ExportModel, ExportPath, PathSeg, Shape};
@@ -22,47 +23,114 @@ use crate::pipeline::{ExportFill, ExportLayer, ExportModel, ExportPath, PathSeg,
 /// Slack on "the whole width is inside", mm.
 const EPS: f64 = 1e-6;
 
+/// Which lines **Leave out covered lines** takes out of a file (SPEC §8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LeaveOut {
+    /// The box is unticked.
+    #[default]
+    Nothing,
+    /// A picture: only what is hidden with its whole width.
+    Hidden,
+    /// What a machine draws: everything inside the covering shape.
+    AtTheEdge,
+}
+
+/// The box as ticked or not. A ticked box is a picture's rule, which an
+/// export with a machine profile turns into the machine's.
+impl From<bool> for LeaveOut {
+    fn from(ticked: bool) -> Self {
+        if ticked { Self::Hidden } else { Self::Nothing }
+    }
+}
+
+/// How a hidden stretch is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// The whole width of the ink is inside.
+    Picture,
+    /// The line itself is inside, whatever its width. `outlines` when the
+    /// writer fills the outline of a shaped or aligned stroke: trimming its
+    /// path would change the shape drawn outside the cover, so it stays.
+    Machine { outlines: bool },
+}
+
+/// The lines with something left out, each by its entity and segment, and how
+/// long that is, mm.
+type Lost = BTreeMap<(EntityId, usize), f64>;
+
 /// What replaces one path.
 pub(crate) struct Change {
     layer: usize,
     path: usize,
     paths: Vec<ExportPath>,
-    /// Lines with something left out.
-    lines: usize,
+    lost: Lost,
 }
 
-/// How many lines have a hidden part, which "Leave out covered lines" would
-/// trim or remove.
-#[must_use]
-pub fn covered_lines(model: &ExportModel) -> usize {
-    count(&work_out(model))
+/// What is hidden under one rule.
+#[derive(Default)]
+pub(crate) struct Hidden {
+    changes: Vec<Change>,
+    /// Each layer that has a cover above it, with that cover.
+    under: BTreeMap<LayerId, Shared<Area>>,
 }
 
-pub(crate) fn count(changes: &[Change]) -> usize {
-    changes.iter().map(|c| c.lines).sum()
-}
+impl Hidden {
+    /// How many lines have a hidden part.
+    pub(crate) fn count(&self) -> usize {
+        self.changes.iter().map(|c| c.lost.len()).sum()
+    }
 
-/// Trim the hidden parts out of `model`, leaving everything else as it was.
-/// Returns [`covered_lines`].
-pub fn leave_out_covered(model: &mut ExportModel) -> usize {
-    let changes = work_out(model);
-    let n = count(&changes);
-    apply(model, changes);
-    n
-}
+    /// [`Hidden::count`] with the lines that only `drawn`, the same model
+    /// after a plotter filled its wide strokes, finds something to cut in.
+    pub(crate) fn count_with(&self, model: &ExportModel, drawn: &Hidden) -> usize {
+        let entities = |h: &Hidden| -> BTreeSet<(usize, EntityId)> {
+            h.changes
+                .iter()
+                .flat_map(|c| c.lost.keys().map(|k| (c.layer, k.0)))
+                .collect()
+        };
+        debug_assert!(drawn.changes.iter().all(|c| c.layer < model.layers.len()));
+        self.count() + entities(drawn).difference(&entities(self)).count()
+    }
 
-pub(crate) fn apply(model: &mut ExportModel, changes: Vec<Change>) {
-    // From the back, so the earlier indices still hold.
-    for c in changes.into_iter().rev() {
-        model.layers[c.layer].paths.splice(c.path..=c.path, c.paths);
+    /// How many of these lines would still be in a file that left out only
+    /// what `picture` does.
+    pub(crate) fn left_by(&self, picture: &Hidden) -> usize {
+        let taken: BTreeMap<_, f64> = picture
+            .changes
+            .iter()
+            .flat_map(|c| c.lost.iter().map(|(k, v)| ((c.layer, c.path, *k), *v)))
+            .collect();
+        self.changes
+            .iter()
+            .flat_map(|c| c.lost.iter().map(|(k, v)| ((c.layer, c.path, *k), *v)))
+            .filter(|(k, v)| taken.get(k).is_none_or(|t| v - t > 2.0 * EXPORT_TOL))
+            .count()
+    }
+
+    /// Trim the hidden parts out of `model`, leaving everything else as it
+    /// was. Returns the covers.
+    pub(crate) fn apply(self, model: &mut ExportModel) -> BTreeMap<LayerId, Shared<Area>> {
+        // From the back, so the earlier indices still hold.
+        for c in self.changes.into_iter().rev() {
+            model.layers[c.layer].paths.splice(c.path..=c.path, c.paths);
+        }
+        self.under
     }
 }
 
+/// How many lines have a hidden part, which "Leave out covered lines" would
+/// trim or remove: by the machine's rule, for every format.
+#[must_use]
+pub fn covered_lines(model: &ExportModel) -> usize {
+    work_out(model, Rule::Machine { outlines: false }).count()
+}
+
 /// Every path with something hidden, in layer and path order.
-pub(crate) fn work_out(model: &ExportModel) -> Vec<Change> {
+pub(crate) fn work_out(model: &ExportModel, rule: Rule) -> Hidden {
     let bands = model.bands();
     if bands.len() < 2 {
-        return Vec::new();
+        return Hidden::default();
     }
     let index: BTreeMap<_, _> = model
         .layers
@@ -77,6 +145,7 @@ pub(crate) fn work_out(model: &ExportModel) -> Vec<Change> {
         .map(|l| l.id)
         .collect();
     let mut out = Vec::new();
+    let mut under = BTreeMap::new();
     for (b, band) in bands.iter().enumerate() {
         // A machine's lines are always written in full.
         let layers: Vec<&&ExportLayer> = band
@@ -97,22 +166,27 @@ pub(crate) fn work_out(model: &ExportModel) -> Vec<Change> {
             continue;
         }
         let cover = Covering::new(union_meeting(above));
-        for l in layers {
+        for &l in &layers {
             let layer = index[&l.id];
             for (path, p) in l.paths.iter().enumerate() {
-                if let Some((paths, lines)) = trim(l, p, &cover, &model.pieces) {
+                if let Some((paths, lost)) = trim(l, p, &cover, rule, &model.pieces) {
                     out.push(Change {
                         layer,
                         path,
                         paths,
-                        lines,
+                        lost,
                     });
                 }
             }
         }
+        let area = Shared::new(cover.area);
+        under.extend(layers.iter().map(|l| (l.id, area.clone())));
     }
     out.sort_by_key(|c| (c.layer, c.path));
-    out
+    Hidden {
+        changes: out,
+        under,
+    }
 }
 
 /// The union of `areas`, running the boolean only on those whose boxes meet:
@@ -474,9 +548,14 @@ fn cut_circle(seg: &Seg, k: Vec2, rho: f64, out: &mut Vec<f64>) {
     }
 }
 
-/// How far a stroke's ink reaches from its path, `None` when that can't be
-/// told well enough to cut it.
-fn reach(layer: &ExportLayer, path: &ExportPath) -> Option<f64> {
+/// How far inside the cover a point of `path` must be to be hidden, `None`
+/// when that can't be told well enough to cut it.
+fn reach(layer: &ExportLayer, path: &ExportPath, rule: Rule) -> Option<f64> {
+    if let Rule::Machine { outlines } = rule {
+        // Short of the edge by less than the export tolerance, so that a
+        // line along it, or one that only touches it, stays.
+        return (!(outlines && layer.outline(path).is_some())).then_some(EXPORT_TOL / 2.0);
+    }
     let paint = layer.paint(path);
     let line = &paint.line;
     if line.shaped() || line.brush.is_some() || (path.closed && line.align != Align::Centre) {
@@ -498,8 +577,9 @@ fn trim(
     layer: &ExportLayer,
     path: &ExportPath,
     cover: &Covering,
+    rule: Rule,
     made: &Pieces,
-) -> Option<(Vec<ExportPath>, usize)> {
+) -> Option<(Vec<ExportPath>, Lost)> {
     let paint = layer.paint(path);
     let extras = if path.paint.is_none() {
         layer.extra_stroke_paths(path)
@@ -512,10 +592,10 @@ fn trim(
         p.line.extra.clear();
         own.paint = Some(p);
     }
-    let mut lost = BTreeSet::new();
+    let mut lost = BTreeMap::new();
     let mut out = Vec::new();
     for stroke in std::iter::once(own).chain(extras) {
-        let Some(r) = reach(layer, &stroke) else {
+        let Some(r) = reach(layer, &stroke, rule) else {
             out.push(stroke);
             continue;
         };
@@ -535,8 +615,9 @@ fn trim(
             match cut_path(part, r, cover, made) {
                 Some((paths, hit)) => {
                     any = true;
-                    for (i, entity) in hit {
-                        lost.insert((entity, if dashes.is_some() { 0 } else { i }));
+                    for (i, entity, length) in hit {
+                        let key = (entity, if dashes.is_some() { 0 } else { i });
+                        *lost.entry(key).or_insert(0.0) += length;
                     }
                     kept.extend(paths);
                 }
@@ -549,7 +630,7 @@ fn trim(
             out.push(stroke);
         }
     }
-    (!lost.is_empty()).then_some((out, lost.len()))
+    (!lost.is_empty()).then_some((out, lost))
 }
 
 /// One solid path cut: what stays, as paths, and which of its segments lost
@@ -560,7 +641,7 @@ fn cut_path(
     r: f64,
     cover: &Covering,
     made: &Pieces,
-) -> Option<(Vec<ExportPath>, Vec<(usize, EntityId)>)> {
+) -> Option<(Vec<ExportPath>, Vec<(usize, EntityId, f64)>)> {
     let mut hit = Vec::new();
     // Each kept stretch, with whether it reaches its segment's start and end.
     let mut stretches: Vec<(PathSeg, bool, bool)> = Vec::new();
@@ -568,7 +649,8 @@ fn cut_path(
         match shown(&s.shape, r, cover, made) {
             None => stretches.push((*s, true, true)),
             Some(mut kept) => {
-                hit.push((i, s.entity));
+                let left: f64 = kept.iter().map(|k| k.0.length()).sum();
+                hit.push((i, s.entity, (s.shape.length() - left).max(0.0)));
                 if s.reversed {
                     kept.reverse();
                 }
