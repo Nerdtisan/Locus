@@ -110,6 +110,7 @@ fn main() -> eframe::Result {
             app.load_stress();
         }
         app.open_startup_file(std::env::args());
+        app.start_recovery(&cc.egui_ctx);
         Ok(Box::new(app))
     });
     // #855: on Windows, our own event handler around eframe's.

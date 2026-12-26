@@ -456,6 +456,7 @@ Export is always one-way. Native file is the source of truth.
 - Stores **solved positions** as well as constraints so files open instantly and degrade gracefully if a solve fails.
 - Versioned migrations in `locus-doc` (`v1 → v2 …`), tested with fixture files.
 - Deterministic serialisation (stable ordering) so unchanged documents produce identical files.
+- Desktop recovery copy (#928): while a drawing has unsaved changes, a copy is written to `recovery/` in the data folder 5 s after the last change and at least every 30 s while changes keep coming, never during a drag; large copies are written further apart, so that writing stays under about 1 GB an hour. It is removed on save, on "Don't save" and on a clean close; a copy left by a Locus that died is offered at the next start and never deleted unasked (Discard asks again). Opening one never replaces a drawing already open: it gets a window of its own. It stays on the computer.
 
 ---
 
