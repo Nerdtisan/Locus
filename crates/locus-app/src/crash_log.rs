@@ -215,24 +215,50 @@ pub fn note(dir: Option<PathBuf>, message: &'static str) {
     }
 }
 
-/// What the graphics library said, on one line, capped, with any word that
-/// looks like a path left out.
+/// What the graphics library said, on one line, capped, with paths cut out.
+///
+/// wgpu's messages can quote the labels of what they are about. Ours are
+/// the fixed `locus-blend`, and egui's are fixed words, numbers and filter
+/// modes, so none holds a file name, layer name or other document text.
 #[must_use]
 fn clean(text: &str) -> String {
-    text.split_whitespace()
-        .map(|w| {
-            if w.contains('\\') || w.starts_with('/') || w.contains(":/") {
-                "..."
-            } else {
-                w
-            }
-        })
+    text.lines()
+        .map(without_paths)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .filter(|c| !c.is_control())
         .take(GPU_CAP)
         .collect()
+}
+
+/// `line` with each path, and what follows it, replaced by `...`: a path may
+/// hold spaces, so nothing after its start is trusted, up to the closing
+/// quote where it is quoted and else the end of the line.
+fn without_paths(line: &str) -> String {
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let before_word = |c: char| c.is_whitespace() || c == '(' || c == '=' || QUOTES.contains(&c);
+    let starts_word = |i: usize| line[..i].chars().next_back().is_none_or(before_word);
+    let found = line
+        .char_indices()
+        .find(|&(i, c)| c == '\\' || (c == '/' && starts_word(i)) || line[i..].starts_with(":/"));
+    let Some((at, _)) = found else {
+        return line.to_owned();
+    };
+    let start = line[..at]
+        .char_indices()
+        .rfind(|&(_, c)| before_word(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let rest = line[..start]
+        .chars()
+        .next_back()
+        .filter(|c| QUOTES.contains(c))
+        .and_then(|q| line[at..].rfind(q))
+        .map_or(String::new(), |i| without_paths(&line[at + i..]));
+    format!("{}...{rest}", &line[..start])
 }
 
 /// The adapter in one line: what draws, through which API, with which driver.
@@ -344,18 +370,38 @@ mod tests {
     }
 
     /// What the graphics library says is kept on one line, short, and
-    /// without anything shaped like a path.
+    /// without paths, spaces and all.
     #[test]
     fn graphics_words_lose_paths_and_length() {
-        let said = clean(
-            "Validation Error\n Caused by: C:\\Users\\someone\\a.dll /home/someone/x file:/y GL/SSE2",
-        );
-        assert_eq!(said, "Validation Error Caused by: ... ... ... GL/SSE2");
+        let said = clean("Validation Error\n  Caused by: GL/SSE2 (4/4)");
+        assert_eq!(said, "Validation Error Caused by: GL/SSE2 (4/4)");
+        for (from, to) in [
+            (r"open C:\A B C\x.dll failed", "open ..."),
+            (r"open 'C:\A B C\x.dll' failed", "open '...' failed"),
+            (r#"at "/home/some one/x y" now"#, r#"at "..." now"#),
+            (r"C:\Bob's own\x", "..."),
+            ("see file:/a b\nthen this", "see ... then this"),
+            (r"lib=\\server\a share\x", "lib=..."),
+        ] {
+            assert_eq!(clean(from), to, "{from}");
+        }
         assert_eq!(clean(&"word ".repeat(500)).chars().count(), GPU_CAP);
         let e = gpu_entry("graphics device lost: Unknown: Parent device is lost");
         assert!(
             e.starts_with(MARK) && e.contains("device lost: Unknown"),
             "{e}"
+        );
+    }
+
+    /// The labels wgpu can quote back are fixed words (see [`clean`]).
+    #[test]
+    fn our_graphics_labels_are_fixed() {
+        let ours = include_str!("views/canvas/blend_gpu.rs");
+        let labels = ours.matches("label:").count();
+        assert!(labels > 0);
+        assert_eq!(
+            ours.matches(r#"label: Some("locus-blend")"#).count(),
+            labels
         );
     }
 
