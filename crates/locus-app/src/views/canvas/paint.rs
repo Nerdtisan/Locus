@@ -382,8 +382,11 @@ impl AppState {
         ui.label(egui::RichText::new("Paint brush").strong());
         let p = &mut self.tools.paint;
         ui.label("Smoothing");
-        ui.add(egui::Slider::new(&mut p.smoothing, 0.0..=100.0).integer())
-            .on_hover_text("How much the stroke evens out your hand: 0 follows it exactly");
+        crate::theme::slider(
+            ui,
+            egui::Slider::new(&mut p.smoothing, 0.0..=100.0).integer(),
+        )
+        .on_hover_text("How much the stroke evens out your hand: 0 follows it exactly");
         crate::theme::checkbox(ui, &mut p.contour, "Contour").on_hover_text(
             "Add the stroke's outline as a closed shape instead of a path with a width",
         );

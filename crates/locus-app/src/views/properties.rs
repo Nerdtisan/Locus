@@ -654,8 +654,11 @@ impl AppState {
         });
         let mut opacity = p.opacity * 100.0;
         let moved = row(ui, "Opacity", |ui| {
-            ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix(" %"))
-                .changed()
+            crate::theme::slider(
+                ui,
+                egui::Slider::new(&mut opacity, 0.0..=100.0).suffix(" %"),
+            )
+            .changed()
         });
         if moved {
             p.opacity = (opacity / 100.0).clamp(0.0, 1.0);

@@ -797,7 +797,7 @@ fn slider<N: egui::emath::Numeric>(
 ) -> egui::Response {
     ui.spacing_mut().slider_width = ui.available_width();
     named(
-        ui.add(egui::Slider::new(value, range).show_value(false)),
+        crate::theme::slider(ui, egui::Slider::new(value, range).show_value(false)),
         name,
     )
 }
