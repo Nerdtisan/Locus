@@ -78,117 +78,130 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
         h = num(h)
     );
     // Fills first, in one group under every layer, so no fill ever hides a
-    // line (#451). Each region fills even-odd, so its holes stay open.
-    if !model.fills.is_empty() {
-        out.push_str("  <g id=\"fills\" data-name=\"Fills\">\n");
-        let mut gradients = 0usize;
-        let mut group = None;
-        for f in &model.fills {
-            // A blended layer's fills are a group of their own (#459).
-            let layer = model.layers.iter().find(|l| l.id == f.layer);
-            let want = layer.filter(|l| l.blended()).map(|l| l.id);
-            if group != want {
-                if group.is_some() {
-                    out.push_str("    </g>\n");
-                }
-                if let Some(l) = layer.filter(|l| l.blended()) {
-                    let _ = writeln!(out, "    <g{}>", blend_attrs(l));
-                }
-                group = want;
+    // line (#451). Each region fills even-odd, so its holes stay open. A
+    // covering layer starts another such band over what is below (#875).
+    let mut gradients = 0usize;
+    let mut fill_groups = 0usize;
+    for band in model.bands() {
+        if !band.fills.is_empty() {
+            fill_groups += 1;
+            if fill_groups == 1 {
+                out.push_str("  <g id=\"fills\" data-name=\"Fills\">\n");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  <g id=\"fills-{}\" data-name=\"Fills\">",
+                    fill_groups
+                );
             }
-            let mut d = String::new();
-            for p in &f.paths {
-                write_loop(&mut d, p, &map);
-            }
-            let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
-            // A gradient (#436): native linear / radial (elliptical by its
-            // transform), or clipped bands for conic.
-            let paint = match &f.gradient {
-                None => hex(f.colour),
-                Some((g, frame)) => {
-                    let id = format!("grad{}", gradients);
-                    gradients += 1;
-                    if let Some(def) = gradient_def(&id, g, frame, &map) {
-                        out.push_str(&def);
-                        format!("url(#{id})")
-                    } else {
-                        // Conic: the region as a clip path, bands inside it.
-                        let _ = writeln!(
-                            out,
-                            "    <clipPath id=\"{id}\"><path clip-rule=\"evenodd\" d=\"{}\"/></clipPath>",
-                            d.trim_start()
-                        );
-                        let _ = writeln!(
-                            out,
-                            "    <g clip-path=\"url(#{id})\" data-layer=\"{}\">",
-                            f.layer
-                        );
-                        for b in crate::gradient::bands(g, frame, f.opacity) {
-                            let pts: Vec<String> = b
-                                .polygon
-                                .iter()
-                                .map(|p| {
-                                    let q = map(*p);
-                                    format!("{},{}", num(q.x), num(q.y))
-                                })
-                                .collect();
-                            let c = b.colour.map(|v| v.round().clamp(0.0, 255.0) as u8);
+            let mut group = None;
+            for f in band.fills {
+                // A blended layer's fills are a group of their own (#459).
+                let layer = model.layers.iter().find(|l| l.id == f.layer);
+                let want = layer.filter(|l| l.blended()).map(|l| l.id);
+                if group != want {
+                    if group.is_some() {
+                        out.push_str("    </g>\n");
+                    }
+                    if let Some(l) = layer.filter(|l| l.blended()) {
+                        let _ = writeln!(out, "    <g{}>", blend_attrs(l));
+                    }
+                    group = want;
+                }
+                let mut d = String::new();
+                for p in &f.paths {
+                    write_loop(&mut d, p, &map);
+                }
+                let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");
+                // A gradient (#436): native linear / radial (elliptical by its
+                // transform), or clipped bands for conic.
+                let paint = match &f.gradient {
+                    None => hex(f.colour),
+                    Some((g, frame)) => {
+                        let id = format!("grad{}", gradients);
+                        gradients += 1;
+                        if let Some(def) = gradient_def(&id, g, frame, &map) {
+                            out.push_str(&def);
+                            format!("url(#{id})")
+                        } else {
+                            // Conic: the region as a clip path, bands inside it.
                             let _ = writeln!(
                                 out,
-                                "      <polygon points=\"{}\" fill=\"{}\" fill-opacity=\"{}\" stroke=\"none\"/>",
-                                pts.join(" "),
-                                hex(c),
-                                num(b.alpha)
+                                "    <clipPath id=\"{id}\"><path clip-rule=\"evenodd\" d=\"{}\"/></clipPath>",
+                                d.trim_start()
                             );
+                            let _ = writeln!(
+                                out,
+                                "    <g clip-path=\"url(#{id})\" data-layer=\"{}\">",
+                                f.layer
+                            );
+                            for b in crate::gradient::bands(g, frame, f.opacity) {
+                                let pts: Vec<String> = b
+                                    .polygon
+                                    .iter()
+                                    .map(|p| {
+                                        let q = map(*p);
+                                        format!("{},{}", num(q.x), num(q.y))
+                                    })
+                                    .collect();
+                                let c = b.colour.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                                let _ = writeln!(
+                                    out,
+                                    "      <polygon points=\"{}\" fill=\"{}\" fill-opacity=\"{}\" stroke=\"none\"/>",
+                                    pts.join(" "),
+                                    hex(c),
+                                    num(b.alpha)
+                                );
+                            }
+                            out.push_str("    </g>\n");
+                            continue;
+                        }
+                    }
+                };
+                let mut attrs = format!(
+                    "fill=\"{}\" fill-rule=\"evenodd\" stroke=\"none\" data-layer=\"{}\"",
+                    paint, f.layer
+                );
+                if f.opacity < 1.0 {
+                    let _ = write!(attrs, " fill-opacity=\"{}\"", num(f.opacity));
+                }
+                let _ = writeln!(out, "    <path {attrs} d=\"{}\"/>", d.trim_start());
+            }
+            if group.is_some() {
+                out.push_str("    </g>\n");
+            }
+            out.push_str("  </g>\n");
+        }
+        for layer in band.layers {
+            if layer.paths.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "  <g id=\"layer-{id}\" data-name=\"{name}\" data-operation=\"{op:?}\"{blend}>",
+                blend = blend_attrs(layer),
+                id = layer.id,
+                name = escape(&layer.name),
+                op = layer.operation.kind(),
+            );
+            for painted in layer.painted() {
+                match painted {
+                    Painted::One(p, paint) => write_path(&mut out, layer, p, &paint, "    ", &map),
+                    // Opaque strokes faded together (#619).
+                    Painted::Merged { opacity, paths } => {
+                        let _ = writeln!(out, "    <g opacity=\"{}\">", num(opacity));
+                        for (p, paint) in paths {
+                            write_path(&mut out, layer, p, &paint, "      ", &map);
                         }
                         out.push_str("    </g>\n");
-                        continue;
                     }
                 }
-            };
-            let mut attrs = format!(
-                "fill=\"{}\" fill-rule=\"evenodd\" stroke=\"none\" data-layer=\"{}\"",
-                paint, f.layer
-            );
-            if f.opacity < 1.0 {
-                let _ = write!(attrs, " fill-opacity=\"{}\"", num(f.opacity));
             }
-            let _ = writeln!(out, "    <path {attrs} d=\"{}\"/>", d.trim_start());
-        }
-        if group.is_some() {
-            out.push_str("    </g>\n");
-        }
-        out.push_str("  </g>\n");
-    }
-    for layer in &model.layers {
-        if layer.paths.is_empty() {
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "  <g id=\"layer-{id}\" data-name=\"{name}\" data-operation=\"{op:?}\"{blend}>",
-            blend = blend_attrs(layer),
-            id = layer.id,
-            name = escape(&layer.name),
-            op = layer.operation.kind(),
-        );
-        for painted in layer.painted() {
-            match painted {
-                Painted::One(p, paint) => write_path(&mut out, layer, p, &paint, "    ", &map),
-                // Opaque strokes faded together (#619).
-                Painted::Merged { opacity, paths } => {
-                    let _ = writeln!(out, "    <g opacity=\"{}\">", num(opacity));
-                    for (p, paint) in paths {
-                        write_path(&mut out, layer, p, &paint, "      ", &map);
-                    }
-                    out.push_str("    </g>\n");
-                }
-            }
-        }
-        out.push_str(
-            "  </g>
+            out.push_str(
+                "  </g>
 ",
-        );
+            );
+        }
     }
     out.push_str(
         "</svg>

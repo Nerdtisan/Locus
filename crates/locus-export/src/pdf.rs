@@ -57,7 +57,9 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     let layers: Vec<_> = model
         .layers
         .iter()
-        .filter(|l| !l.paths.is_empty())
+        // Fills alone are something to write (#698): a layer whose outlines
+        // are all hidden still has its group.
+        .filter(|l| !l.paths.is_empty() || model.fills.iter().any(|f| f.layer == l.id))
         .collect();
 
     // Object numbers: 1 catalog, 2 pages, 3 page, 4 content, then one OCG per layer.
@@ -123,232 +125,100 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     let mut cur_dash: Option<locus_doc::Dash> = None;
     // Fills first, each under its layer's optional content group, so no
     // fill hides a line (#451); even-odd keeps the holes open.
-    for (i, l) in layers.iter().enumerate() {
-        let fills: Vec<_> = model.fills.iter().filter(|f| f.layer == l.id).collect();
-        if fills.is_empty() {
-            continue;
-        }
-        let _ = writeln!(content, "/OC /L{i} BDC");
-        let start = content.len();
-        let outside = alpha;
-        if l.blended() {
-            alpha = 1.0;
-        }
-        for f in fills {
-            if f.opacity != alpha
-                && let Some(k) = alphas.iter().position(|a| *a == f.opacity)
-            {
-                alpha = f.opacity;
-                let _ = writeln!(content, "/GS{k} gs");
-            }
-            let outline = |content: &mut String| {
-                for p in &f.paths {
-                    let s = map(p.start());
-                    let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
-                    for seg in &p.segs {
-                        write_seg(content, seg, &map);
-                    }
-                    content.push_str("h\n");
-                }
-            };
-            // A gradient (#436): the region as a clip. Linear and radial are
-            // native smooth shadings in the region's frame (#513), with a
-            // soft mask for stop opacity; conic, which PDF can't express,
-            // is bands. Both at the fill's opacity.
-            if let Some((g, frame)) = &f.gradient
-                && let Some(sh) = shading(g, frame, &map)
-            {
-                content.push_str("q\n");
-                outline(&mut content);
-                content.push_str("W* n\n");
-                let n = extra_base + extra.len();
-                let k = shading_refs.matches(" 0 R").count();
-                let _ = write!(shading_refs, "/Sh{k} {n} 0 R ");
-                extra.push(sh.colour);
-                if let Some(grey) = sh.alpha {
-                    // The mask: the same shading in grey (each stop's
-                    // opacity), drawn in a form in page space.
-                    let grey_n = extra_base + extra.len();
-                    extra.push(grey);
-                    let form = format!("q {} cm /Sh0 sh Q\n", sh.matrix);
-                    let form_n = extra_base + extra.len();
-                    extra.push(format!(
-                        "<< /Type /XObject /Subtype /Form /BBox {page_box} /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh0 {grey_n} 0 R >> >> /Length {} >>\nstream\n{form}endstream",
-                        form.len()
-                    ));
-                    let gs_n = extra_base + extra.len();
-                    extra.push(format!(
-                        "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G {form_n} 0 R >> >>"
-                    ));
-                    let m = mask_refs.matches(" 0 R").count();
-                    let _ = write!(mask_refs, "/SM{m} {gs_n} 0 R ");
-                    let _ = writeln!(content, "/SM{m} gs");
-                }
-                let _ = writeln!(content, "{} cm /Sh{k} sh", sh.matrix);
-                content.push_str("Q\n");
+    for band in model.bands() {
+        for (i, l) in layers.iter().enumerate() {
+            let fills: Vec<_> = band.fills.iter().filter(|f| f.layer == l.id).collect();
+            if fills.is_empty() {
                 continue;
             }
-            if let Some((g, frame)) = &f.gradient {
-                content.push_str("q\n");
-                outline(&mut content);
-                content.push_str("W* n\n");
-                for b in crate::gradient::bands(g, frame, 1.0) {
-                    let c = b.colour.map(|v| v.round().clamp(0.0, 255.0) as u8);
-                    let _ = writeln!(content, "{} rg", rgb(c));
-                    let mut first = true;
-                    for p in &b.polygon {
-                        let q = map(*p);
-                        let op = if first { "m" } else { "l" };
-                        first = false;
-                        let _ = writeln!(content, "{} {} {op}", num(q.x), num(q.y));
-                    }
-                    content.push_str("h f\n");
+            let _ = writeln!(content, "/OC /L{i} BDC");
+            let start = content.len();
+            let outside = alpha;
+            if l.blended() {
+                alpha = 1.0;
+            }
+            for f in fills {
+                if f.opacity != alpha
+                    && let Some(k) = alphas.iter().position(|a| *a == f.opacity)
+                {
+                    alpha = f.opacity;
+                    let _ = writeln!(content, "/GS{k} gs");
                 }
-                content.push_str("Q\n");
-                continue;
-            }
-            let _ = writeln!(content, "{} rg", rgb(f.colour));
-            outline(&mut content);
-            content.push_str("f*\n");
-        }
-        if l.blended() {
-            alpha = outside;
-            let body = content.split_off(start);
-            content.push_str(&transparency_group(
-                (l.blend, l.opacity),
-                &body,
-                &page_box,
-                extra_base,
-                &mut extra,
-                &mut groups,
-                &mut mask_refs,
-            ));
-        }
-        content.push_str("EMC\n");
-    }
-    for (i, l) in layers.iter().enumerate() {
-        let _ = writeln!(content, "/OC /L{i} BDC");
-        let start = content.len();
-        // A group starts from the page's first state, and leaves it alone.
-        let outside = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash);
-        if l.blended() {
-            (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
-                (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
-            let _ = writeln!(content, "{} w 1 J 1 j", num(width * PT_PER_MM));
-        }
-        let _ = writeln!(content, "{} RG", rgb(l.colour));
-        let mut stroke = l.colour;
-        for painted in l.painted() {
-            let (group, paths) = match painted {
-                Painted::One(p, paint) => (None, vec![(p, paint)]),
-                Painted::Merged { opacity, paths } => (Some(opacity), paths),
-            };
-            // Merged strokes (#619): opaque in a group, from a state it
-            // writes out itself, faded together.
-            let from = content.len();
-            let before = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke);
-            if group.is_some() {
-                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
-                    (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
-                let _ = writeln!(
-                    content,
-                    "{} w 1 J 1 j [] 0 d\n{} RG",
-                    num(width * PT_PER_MM),
-                    rgb(stroke)
-                );
-            }
-            for (p, paint) in paths {
-                // Only what changes is written (SPEC §8: per-object style, #284).
-                // An inside/outside stroke is filled as its outline (#428).
-                if let Some(loops) = l.outline(p) {
-                    if paint.opacity != alpha
-                        && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
-                    {
-                        alpha = paint.opacity;
-                        let _ = writeln!(content, "/GS{k} gs");
-                    }
-                    let _ = writeln!(content, "{} rg", rgb(paint.stroke));
-                    for lp in &loops {
-                        let s = map(lp.start());
+                let outline = |content: &mut String| {
+                    for p in &f.paths {
+                        let s = map(p.start());
                         let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
-                        for seg in &lp.segs {
-                            write_seg(&mut content, seg, &map);
+                        for seg in &p.segs {
+                            write_seg(content, seg, &map);
                         }
                         content.push_str("h\n");
                     }
-                    content.push_str("f\n");
+                };
+                // A gradient (#436): the region as a clip. Linear and radial are
+                // native smooth shadings in the region's frame (#513), with a
+                // soft mask for stop opacity; conic, which PDF can't express,
+                // is bands. Both at the fill's opacity.
+                if let Some((g, frame)) = &f.gradient
+                    && let Some(sh) = shading(g, frame, &map)
+                {
+                    content.push_str("q\n");
+                    outline(&mut content);
+                    content.push_str("W* n\n");
+                    let n = extra_base + extra.len();
+                    let k = shading_refs.matches(" 0 R").count();
+                    let _ = write!(shading_refs, "/Sh{k} {n} 0 R ");
+                    extra.push(sh.colour);
+                    if let Some(grey) = sh.alpha {
+                        // The mask: the same shading in grey (each stop's
+                        // opacity), drawn in a form in page space.
+                        let grey_n = extra_base + extra.len();
+                        extra.push(grey);
+                        let form = format!("q {} cm /Sh0 sh Q\n", sh.matrix);
+                        let form_n = extra_base + extra.len();
+                        extra.push(format!(
+                        "<< /Type /XObject /Subtype /Form /BBox {page_box} /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /Sh0 {grey_n} 0 R >> >> /Length {} >>\nstream\n{form}endstream",
+                        form.len()
+                    ));
+                        let gs_n = extra_base + extra.len();
+                        extra.push(format!(
+                        "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G {form_n} 0 R >> >>"
+                    ));
+                        let m = mask_refs.matches(" 0 R").count();
+                        let _ = write!(mask_refs, "/SM{m} {gs_n} 0 R ");
+                        let _ = writeln!(content, "/SM{m} gs");
+                    }
+                    let _ = writeln!(content, "{} cm /Sh{k} sh", sh.matrix);
+                    content.push_str("Q\n");
                     continue;
                 }
-                // Caps and joins (#428): PDF codes 0/1/2 match butt/round/square
-                // and miter/round/bevel. The page starts round (`1 J 1 j`).
-                let cap = match paint.line.cap {
-                    Cap::Butt => 0,
-                    Cap::Round => 1,
-                    Cap::Square => 2,
-                };
-                let (join, limit) = match paint.line.join {
-                    Join::Miter { limit } => (0, Some(limit)),
-                    Join::Round => (1, None),
-                    Join::Bevel => (2, None),
-                };
-                if cap != cur_cap {
-                    cur_cap = cap;
-                    let _ = writeln!(content, "{cap} J");
-                }
-                if join != cur_join {
-                    cur_join = join;
-                    let _ = writeln!(content, "{join} j");
-                }
-                if let Some(m) = limit
-                    && Some(m) != cur_limit
-                {
-                    cur_limit = Some(m);
-                    let _ = writeln!(content, "{} M", num(m));
-                }
-                // Dashes (#427): `[on off …] phase d`, in points.
-                let dash = paint.line.dash;
-                if dash != cur_dash {
-                    cur_dash = dash;
-                    match dash {
-                        Some(d) => {
-                            let arr: Vec<String> =
-                                d.pattern().iter().map(|v| num(v * PT_PER_MM)).collect();
-                            let _ = writeln!(
-                                content,
-                                "[{}] {} d",
-                                arr.join(" "),
-                                num(d.phase * PT_PER_MM)
-                            );
+                if let Some((g, frame)) = &f.gradient {
+                    content.push_str("q\n");
+                    outline(&mut content);
+                    content.push_str("W* n\n");
+                    for b in crate::gradient::bands(g, frame, 1.0) {
+                        let c = b.colour.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                        let _ = writeln!(content, "{} rg", rgb(c));
+                        let mut first = true;
+                        for p in &b.polygon {
+                            let q = map(*p);
+                            let op = if first { "m" } else { "l" };
+                            first = false;
+                            let _ = writeln!(content, "{} {} {op}", num(q.x), num(q.y));
                         }
-                        None => content.push_str("[] 0 d\n"),
+                        content.push_str("h f\n");
                     }
+                    content.push_str("Q\n");
+                    continue;
                 }
-                if paint.width != width {
-                    width = paint.width;
-                    let _ = writeln!(content, "{} w", num(width * PT_PER_MM));
-                }
-                if paint.stroke != stroke {
-                    stroke = paint.stroke;
-                    let _ = writeln!(content, "{} RG", rgb(stroke));
-                }
-                if paint.opacity != alpha
-                    && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
-                {
-                    alpha = paint.opacity;
-                    let _ = writeln!(content, "/GS{k} gs");
-                }
-                let s = map(p.start());
-                let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
-                for seg in &p.segs {
-                    write_seg(&mut content, seg, &map);
-                }
-                content.push_str(if p.closed { "h S\n" } else { "S\n" });
+                let _ = writeln!(content, "{} rg", rgb(f.colour));
+                outline(&mut content);
+                content.push_str("f*\n");
             }
-            if let Some(opacity) = group {
-                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke) = before;
-                let body = content.split_off(from);
+            if l.blended() {
+                alpha = outside;
+                let body = content.split_off(start);
                 content.push_str(&transparency_group(
-                    (locus_doc::BlendMode::Normal, opacity),
+                    (l.blend, l.opacity),
                     &body,
                     &page_box,
                     extra_base,
@@ -357,21 +227,158 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
                     &mut mask_refs,
                 ));
             }
+            content.push_str("EMC\n");
         }
-        if l.blended() {
-            (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) = outside;
-            let body = content.split_off(start);
-            content.push_str(&transparency_group(
-                (l.blend, l.opacity),
-                &body,
-                &page_box,
-                extra_base,
-                &mut extra,
-                &mut groups,
-                &mut mask_refs,
-            ));
+        for (i, l) in layers.iter().enumerate() {
+            if !band.layers.iter().any(|b| b.id == l.id) {
+                continue;
+            }
+            let _ = writeln!(content, "/OC /L{i} BDC");
+            let start = content.len();
+            // A group starts from the page's first state, and leaves it alone.
+            let outside = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash);
+            if l.blended() {
+                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
+                    (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
+                let _ = writeln!(content, "{} w 1 J 1 j", num(width * PT_PER_MM));
+            }
+            let _ = writeln!(content, "{} RG", rgb(l.colour));
+            let mut stroke = l.colour;
+            for painted in l.painted() {
+                let (group, paths) = match painted {
+                    Painted::One(p, paint) => (None, vec![(p, paint)]),
+                    Painted::Merged { opacity, paths } => (Some(opacity), paths),
+                };
+                // Merged strokes (#619): opaque in a group, from a state it
+                // writes out itself, faded together.
+                let from = content.len();
+                let before = (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke);
+                if group.is_some() {
+                    (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) =
+                        (1.0, DEFAULT_HAIRLINE_MM, 1, 1, None, None);
+                    let _ = writeln!(
+                        content,
+                        "{} w 1 J 1 j [] 0 d\n{} RG",
+                        num(width * PT_PER_MM),
+                        rgb(stroke)
+                    );
+                }
+                for (p, paint) in paths {
+                    // Only what changes is written (SPEC §8: per-object style, #284).
+                    // An inside/outside stroke is filled as its outline (#428).
+                    if let Some(loops) = l.outline(p) {
+                        if paint.opacity != alpha
+                            && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
+                        {
+                            alpha = paint.opacity;
+                            let _ = writeln!(content, "/GS{k} gs");
+                        }
+                        let _ = writeln!(content, "{} rg", rgb(paint.stroke));
+                        for lp in &loops {
+                            let s = map(lp.start());
+                            let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
+                            for seg in &lp.segs {
+                                write_seg(&mut content, seg, &map);
+                            }
+                            content.push_str("h\n");
+                        }
+                        content.push_str("f\n");
+                        continue;
+                    }
+                    // Caps and joins (#428): PDF codes 0/1/2 match butt/round/square
+                    // and miter/round/bevel. The page starts round (`1 J 1 j`).
+                    let cap = match paint.line.cap {
+                        Cap::Butt => 0,
+                        Cap::Round => 1,
+                        Cap::Square => 2,
+                    };
+                    let (join, limit) = match paint.line.join {
+                        Join::Miter { limit } => (0, Some(limit)),
+                        Join::Round => (1, None),
+                        Join::Bevel => (2, None),
+                    };
+                    if cap != cur_cap {
+                        cur_cap = cap;
+                        let _ = writeln!(content, "{cap} J");
+                    }
+                    if join != cur_join {
+                        cur_join = join;
+                        let _ = writeln!(content, "{join} j");
+                    }
+                    if let Some(m) = limit
+                        && Some(m) != cur_limit
+                    {
+                        cur_limit = Some(m);
+                        let _ = writeln!(content, "{} M", num(m));
+                    }
+                    // Dashes (#427): `[on off …] phase d`, in points.
+                    let dash = paint.line.dash;
+                    if dash != cur_dash {
+                        cur_dash = dash;
+                        match dash {
+                            Some(d) => {
+                                let arr: Vec<String> =
+                                    d.pattern().iter().map(|v| num(v * PT_PER_MM)).collect();
+                                let _ = writeln!(
+                                    content,
+                                    "[{}] {} d",
+                                    arr.join(" "),
+                                    num(d.phase * PT_PER_MM)
+                                );
+                            }
+                            None => content.push_str("[] 0 d\n"),
+                        }
+                    }
+                    if paint.width != width {
+                        width = paint.width;
+                        let _ = writeln!(content, "{} w", num(width * PT_PER_MM));
+                    }
+                    if paint.stroke != stroke {
+                        stroke = paint.stroke;
+                        let _ = writeln!(content, "{} RG", rgb(stroke));
+                    }
+                    if paint.opacity != alpha
+                        && let Some(k) = alphas.iter().position(|a| *a == paint.opacity)
+                    {
+                        alpha = paint.opacity;
+                        let _ = writeln!(content, "/GS{k} gs");
+                    }
+                    let s = map(p.start());
+                    let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
+                    for seg in &p.segs {
+                        write_seg(&mut content, seg, &map);
+                    }
+                    content.push_str(if p.closed { "h S\n" } else { "S\n" });
+                }
+                if let Some(opacity) = group {
+                    (alpha, width, cur_cap, cur_join, cur_limit, cur_dash, stroke) = before;
+                    let body = content.split_off(from);
+                    content.push_str(&transparency_group(
+                        (locus_doc::BlendMode::Normal, opacity),
+                        &body,
+                        &page_box,
+                        extra_base,
+                        &mut extra,
+                        &mut groups,
+                        &mut mask_refs,
+                    ));
+                }
+            }
+            if l.blended() {
+                (alpha, width, cur_cap, cur_join, cur_limit, cur_dash) = outside;
+                let body = content.split_off(start);
+                content.push_str(&transparency_group(
+                    (l.blend, l.opacity),
+                    &body,
+                    &page_box,
+                    extra_base,
+                    &mut extra,
+                    &mut groups,
+                    &mut mask_refs,
+                ));
+            }
+            content.push_str("EMC\n");
         }
-        content.push_str("EMC\n");
     }
     let gs_obj = |k: usize| 5 + layers.len() + k;
     let ext_g_state = if alphas.is_empty() && mask_refs.is_empty() {

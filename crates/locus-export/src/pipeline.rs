@@ -313,6 +313,12 @@ pub struct ExportLayer {
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
     pub opacity: f64,
+    /// **Cover layers below** (#875): this layer's fills go over everything
+    /// on the layers before it. See [`ExportModel::bands`].
+    pub covers_below: bool,
+    /// A machine's layer, whatever `operation` says here: its lines are
+    /// never covered (#875).
+    pub machine: bool,
     /// Objects whose outline is hidden (#698): left out of `paths`, so no
     /// writer draws them and no machine cuts them; their regions' fills
     /// still go out. Kept for the validator, with what is left of each.
@@ -363,6 +369,8 @@ impl ExportLayer {
             result_loops: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
+            covers_below: false,
+            machine: false,
             unstroked: Vec::new(),
             hidden_loops: Vec::new(),
             merged: BTreeMap::new(),
@@ -811,7 +819,58 @@ pub struct ExportModel {
     pub pieces: Pieces,
 }
 
+/// One step of the paint order (#875): these fills, then these layers' lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Band<'a> {
+    pub fills: Vec<&'a ExportFill>,
+    pub layers: Vec<&'a ExportLayer>,
+}
+
 impl ExportModel {
+    /// What is painted over what, bottom first: SVG, PDF, PNG and the canvas
+    /// all follow it, so they can't disagree. With nothing covering this is
+    /// one band, every fill and then every line (#451). A covering layer
+    /// with a fill starts a new band over what is before it (#875). A
+    /// machine's lines go in the top band, so no fill hides them; layers
+    /// keep their export order there.
+    #[must_use]
+    pub fn bands(&self) -> Vec<Band<'_>> {
+        let filled: BTreeSet<LayerId> = self.fills.iter().map(|f| f.layer).collect();
+        let mut below = false;
+        let mut top = 0;
+        let band_of: Vec<usize> = self
+            .layers
+            .iter()
+            .map(|l| {
+                let fills = filled.contains(&l.id);
+                if l.covers_below && fills && below {
+                    top += 1;
+                }
+                below |= fills || !l.paths.is_empty();
+                top
+            })
+            .collect();
+        let mut bands: Vec<Band<'_>> = (0..=top)
+            .map(|_| Band {
+                fills: Vec::new(),
+                layers: Vec::new(),
+            })
+            .collect();
+        let of: BTreeMap<LayerId, usize> = self
+            .layers
+            .iter()
+            .zip(&band_of)
+            .map(|(l, b)| (l.id, *b))
+            .collect();
+        for f in &self.fills {
+            bands[of.get(&f.layer).copied().unwrap_or(0)].fills.push(f);
+        }
+        for (l, b) in self.layers.iter().zip(band_of) {
+            bands[if l.machine { top } else { b }].layers.push(l);
+        }
+        bands
+    }
+
     /// Make the pieces of every Bézier in the layers' paths, once.
     pub(crate) fn make_pieces(&mut self) {
         let paths = self
@@ -1235,6 +1294,8 @@ fn collect_by(
             let mut el = ExportLayer::new(*id, l.name.clone(), l.colour, l.operation);
             el.stroke_styles = l.stroke_styles;
             el.plot_fill = l.plot_fill;
+            el.covers_below = l.covers_below();
+            el.machine = l.operation != Operation::Draw;
             if el.uses_object_style() {
                 el.blend = l.blend;
                 el.opacity = l.opacity.clamp(0.0, 1.0);

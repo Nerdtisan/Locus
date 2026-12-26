@@ -392,6 +392,11 @@ pub struct SetLayerPropsArgs {
     pub visible: Option<bool>,
     #[serde(default)]
     pub export_enabled: Option<bool>,
+    /// Draw layers only: paint this layer's fills over everything on the
+    /// layers below, lines included. Changes the picture, not what a machine
+    /// draws.
+    #[serde(default)]
+    pub cover_below: Option<bool>,
     /// A locked layer's geometry is fixed for the solver and refuses edits.
     #[serde(default)]
     pub locked: Option<bool>,

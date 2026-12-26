@@ -54,6 +54,21 @@ pub struct Layer {
     /// while there are none.
     #[serde(default, skip_serializing_if = "RegionLinks::is_empty")]
     pub regions: RegionLinks,
+    /// **Cover layers below** (#875, format v56): this layer's fills paint
+    /// over everything on the layers beneath it, lines included. Visual only,
+    /// and only while it is a Draw layer: kept, idle, on any other. Omitted
+    /// while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cover_below: bool,
+}
+
+impl Layer {
+    /// Do its fills cover the layers below? Only a Draw layer's do, so a
+    /// machine's lines are never covered (#875).
+    #[must_use]
+    pub fn covers_below(&self) -> bool {
+        self.cover_below && self.operation == Operation::Draw
+    }
 }
 
 /// A named document parameter (SPEC §5). Stored with its last evaluated value;
@@ -241,6 +256,7 @@ impl Document {
             blend: BlendMode::Normal,
             opacity: 1.0,
             regions: RegionLinks::default(),
+            cover_below: false,
         };
         Self {
             units: Unit::Mm,

@@ -28,6 +28,7 @@ pub(crate) mod calibrate_tool;
 mod contrast;
 mod corner_dialog;
 mod corner_handle;
+pub(crate) mod cover;
 pub(crate) mod dialog;
 mod gradient_handles;
 mod group_drag;
@@ -266,9 +267,25 @@ impl AppState {
         let pal = Palette::themed(ui.ctx(), dark);
         painter.rect_filled(rect, 0.0, pal.background);
 
+        // A fit follows the canvas size only until the person does something
+        // or the drawing is edited: the web canvas is not at its final size
+        // on the first frames, but a panel resized later must leave the zoom
+        // and centre alone (#914).
+        self.view.used |= ui.input(|i| {
+            i.pointer.any_pressed()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        });
+        let fitted = self.view.fit_size.x > 10.0;
+        if fitted && (self.view.used || self.undo_label().is_some()) {
+            self.view.auto_fit = false;
+        }
         if self.view.auto_fit && rect.size() != self.view.fit_size && rect.width() > 10.0 {
             let (lo, hi) = self.fit_box();
             self.view.camera.fit(lo, hi, rect);
+            // A fit asked for later (open, New, Fit) happens once.
+            self.view.auto_fit = !self.view.used;
         }
         self.view.fit_size = rect.size();
         if rect.width() > 10.0
@@ -436,6 +453,7 @@ impl AppState {
             grid::draw(&painter, &self.view.camera, rect, dark);
         }
         self.refresh_blend(ui.ctx(), rect, settings);
+        self.refresh_cover(settings.display.fills);
         // Reference images under everything else (#390).
         self.draw_images(ui.ctx(), &painter, rect, dark);
         let frame = Frame {
@@ -487,7 +505,12 @@ impl AppState {
                 Emphasis::None
             }
         };
-        self.view.drawn = frame.draw_items(&self.doc.scene, emphasis, display.hidden_outlines);
+        self.view.drawn = frame.draw_items(
+            &self.doc.scene,
+            emphasis,
+            display.hidden_outlines,
+            &self.view.cover,
+        );
         self.draw_region_rims(&painter, rect, dark);
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.
@@ -1981,6 +2004,88 @@ mod chain_tests {
         c.centre_on_origin();
         frame(&mut c, &ctx, 0.2, Vec::new());
         assert!(c.view.camera.center.length() < 1e-9);
+    }
+
+    fn frame_wide(
+        c: &mut AppState,
+        ctx: &egui::Context,
+        t: f64,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            time: Some(t),
+            events,
+            ..egui::RawInput::default()
+        };
+        let settings = Settings::default();
+        let mut status = crate::app::Status::default();
+        let _ = ctx
+            .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+            .cleared();
+    }
+
+    fn a_press() -> Vec<egui::Event> {
+        // Off the canvas, as a press on a panel's edge is.
+        vec![egui::Event::PointerButton {
+            pos: Pos2::new(5000.0, 5000.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    /// #914: before anything is done, the fit follows the canvas, which is
+    /// how start-up reaches the final size.
+    #[test]
+    fn an_untouched_view_follows_the_canvas() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame_wide(&mut c, &ctx, 0.0, 400.0, Vec::new());
+        let small = c.view.camera;
+        frame_wide(&mut c, &ctx, 0.1, 900.0, Vec::new());
+        assert_ne!(c.view.camera, small);
+    }
+
+    /// #914: drawing, without panning or zooming, ends the fit.
+    #[test]
+    fn a_resize_after_drawing_keeps_the_view() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::untitled();
+        frame_wide(&mut c, &ctx, 0.0, 800.0, Vec::new());
+        let before = c.view.camera;
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(40.0, 20.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        for (i, w) in [800.0, 900.0, 700.0].into_iter().enumerate() {
+            frame_wide(&mut c, &ctx, 0.1 * (i + 1) as f64, w, Vec::new());
+            assert_eq!(c.view.camera, before, "width {w}");
+        }
+    }
+
+    /// #914: an opened document and Fit fit once, and the next resize (a
+    /// press on a panel's edge) keeps the view.
+    #[test]
+    fn a_resize_after_opening_or_fit_keeps_the_view() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame_wide(&mut c, &ctx, 0.0, 400.0, Vec::new());
+        frame_wide(&mut c, &ctx, 0.1, 400.0, a_press());
+        let start = c.view.camera;
+        frame_wide(&mut c, &ctx, 0.2, 900.0, Vec::new());
+        assert_eq!(c.view.camera, start);
+        // Fit, or a file just opened: the next frame fits, once.
+        c.request_fit();
+        frame_wide(&mut c, &ctx, 0.3, 900.0, Vec::new());
+        let fitted = c.view.camera;
+        assert_ne!(fitted, start);
+        frame_wide(&mut c, &ctx, 0.4, 250.0, Vec::new());
+        assert_eq!(c.view.camera, fitted);
     }
 }
 

@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 55;
+pub const CURRENT_VERSION: u32 = 56;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -145,6 +145,7 @@ impl From<LayerV2> for Layer {
             blend: Default::default(),
             opacity: 1.0,
             regions: Default::default(),
+            cover_below: false,
         }
     }
 }
@@ -2368,8 +2369,8 @@ impl From<FileV44> for FileV47 {
 /// (#708) added only `Boolean.follow`, v49 (#648) only the `ScaledOffset`
 /// constraint, v50 (#629) only the `AlongPath` recipe kind, v51 (#625) only
 /// `BrushUse.tweaks`, v52 (#625) only fields of brushes and v53 (#688) only
-/// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over`, each
-/// omitted while unset. When a version changes
+/// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over` and v56
+/// (#875) only `Layer.cover_below`, each omitted while unset. When a version changes
 /// the shape, point this at its struct.
 type Latest = FileV47;
 
@@ -3102,6 +3103,7 @@ mod tests {
                     blend: Default::default(),
                     opacity: 1.0,
                     regions: Default::default(),
+                    cover_below: false,
                 },
             );
         }
@@ -5441,27 +5443,59 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v56() -> Document {
+        // `sample_v55()` with **Cover layers below** on its first layer (#875).
+        let mut ed = crate::Editor::new(sample_v55());
+        let id = ed.document().layer_order()[0];
+        ed.apply(&Command::SetLayerProps {
+            id,
+            props: crate::LayerProps {
+                cover_below: Some(true),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v55_fixture_is_current_and_loads() {
+    fn v56_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v56/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v56()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 56"));
+        assert!(text.contains("cover_below: true"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v56());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v56()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+    }
+
+    #[test]
+    fn v55_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v55/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v55()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 55"));
         assert!(text.contains("fill_over: true"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v55());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v55()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("cover_below"), "omitted while off");
+        assert_eq!(load(&out).unwrap(), doc);
     }
 
     #[test]

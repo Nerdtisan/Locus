@@ -39,14 +39,16 @@ pub struct ViewState {
     pub(crate) far_brush: Option<crate::views::brushes::FarBrush>,
     /// World ↔ screen transform.
     pub(crate) camera: View,
-    /// Keep the view fitted to the content, re-fitting when the canvas
-    /// resizes, until the user pans or zooms (the web canvas is not at its
-    /// final size on the first frame).
+    /// Fit the view to the content at the next frame, and again when the
+    /// canvas resizes while nothing has been done yet (the web canvas is not
+    /// at its final size on the first frame; #914).
     pub(crate) auto_fit: bool,
     /// The pending auto-fit centres the origin (#366): at start and on
     /// File ▸ New. Fit (F6) and opening a file fit the content instead.
     pub(crate) fit_origin: bool,
     pub(crate) fit_size: egui::Vec2,
+    /// A button or key has been pressed since the app opened (#914).
+    pub(crate) used: bool,
     /// A box the next frame brings into view if it isn't all on show (#838).
     pub(crate) reveal: Option<locus_geom::Aabb>,
     /// Items drawn last frame (status bar).
@@ -80,6 +82,8 @@ pub struct ViewState {
     pub(crate) links: crate::views::canvas::link_view::LinkView,
     /// The layer blending preview (#459, #565).
     pub(crate) blend: crate::views::canvas::BlendRaster,
+    /// What **Cover layers below** hides of the sketch (#875).
+    pub(crate) cover: crate::views::canvas::cover::Cover,
     /// Screen rectangles of the dimension labels drawn last frame.
     pub(crate) dim_rects: Vec<(ConstraintId, egui::Rect)>,
     /// Screen rectangles of the constraint symbols drawn last frame (#329).
@@ -155,6 +159,7 @@ impl Default for ViewState {
             auto_fit: true,
             fit_origin: true,
             fit_size: egui::Vec2::ZERO,
+            used: false,
             reveal: None,
             drawn: 0,
             tol_pt: super::HIT_TOL_PT,
@@ -170,6 +175,7 @@ impl Default for ViewState {
             profile_offer: None,
             stroke_on: false,
             blend: Default::default(),
+            cover: Default::default(),
             dim_rects: Vec::new(),
             glyph_rects: Vec::new(),
             glyph_menu: None,

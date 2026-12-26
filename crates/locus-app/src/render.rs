@@ -10,6 +10,7 @@
 use crate::scene::{Annot, DimKind, Handle, Item, Scene, Shape, Symbol};
 use crate::settings::Units;
 use crate::view::View;
+use crate::views::canvas::cover::{Cover, Curve};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape as EShape, Stroke, Vec2 as EVec2};
 use locus_doc::{ConstraintId, Edge};
 use locus_geom::{Aabb, Arc, Circle, Cubic, Vec2};
@@ -405,6 +406,7 @@ impl Frame<'_> {
         scene: &Scene,
         emphasis: impl Fn(&Item) -> Emphasis,
         hidden_outlines: bool,
+        cover: &Cover,
     ) -> usize {
         let (lo, hi) = self.visible(4.0);
         let mut drawn = 0;
@@ -428,7 +430,7 @@ impl Frame<'_> {
         let parts = order(true).chain(std::iter::once(None)).chain(order(false));
         for part in parts {
             let Some((item, e)) = part else {
-                self.draw_results(scene, hidden_outlines);
+                self.draw_results(scene, hidden_outlines, cover);
                 continue;
             };
             if item.handle.is_some() || !intersects(&item.bbox, lo, hi) {
@@ -447,12 +449,22 @@ impl Frame<'_> {
                 _ => STROKE_W + 1.2,
             };
             let dashed = item.construction || e == Emphasis::Replaced;
-            let draw = |stroke: Stroke, dashed: bool| match item.shape {
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
-                Shape::Circle(c) => self.circle(c, stroke, dashed),
-                Shape::Arc(a) => self.arc(a, stroke, dashed),
-                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
-                Shape::Point(_) => {}
+            // Only what shows of a covered line (#875); pointed at or
+            // selected, all of it, on top.
+            let runs = cover
+                .shows(Curve::Item(item.id))
+                .filter(|_| matches!(e, Emphasis::None | Emphasis::Replaced));
+            let draw = |stroke: Stroke, dashed: bool| match (runs, item.shape) {
+                (Some(runs), _) => {
+                    for run in runs {
+                        self.world_polyline(run, stroke, dashed);
+                    }
+                }
+                (None, Shape::Line(l)) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+                (None, Shape::Circle(c)) => self.circle(c, stroke, dashed),
+                (None, Shape::Arc(a)) => self.arc(a, stroke, dashed),
+                (None, Shape::Cubic(c)) => self.cubic(&c, stroke, dashed),
+                (None, Shape::Point(_)) => {}
             };
             if selected && full_look {
                 // Under the line: a halo, then a casing in the canvas
@@ -491,7 +503,13 @@ impl Frame<'_> {
                 && let Some(left) = scene.replaced.kept.get(&item.id)
             {
                 let stroke = Stroke::new(STROKE_W, self.colour(item, Emphasis::None));
-                for s in left {
+                for (n, s) in left.iter().enumerate() {
+                    if let Some(runs) = cover.shows(Curve::Left(item.id, n)) {
+                        for run in runs {
+                            self.world_polyline(run, stroke, false);
+                        }
+                        continue;
+                    }
                     match Shape::from(*s) {
                         Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, false),
                         Shape::Arc(a) => self.arc(a, stroke, false),
@@ -506,7 +524,7 @@ impl Frame<'_> {
 
     /// Booleans' result outlines (#602), in the colour of the curves they
     /// came from.
-    fn draw_results(&self, scene: &Scene, hidden_outlines: bool) {
+    fn draw_results(&self, scene: &Scene, hidden_outlines: bool, cover: &Cover) {
         if scene.results.is_empty() {
             return;
         }
@@ -520,7 +538,11 @@ impl Frame<'_> {
             if r.style.stroke_off && !hidden_outlines {
                 continue;
             }
-            for seg in r.paths.iter().flat_map(|p| &p.segs) {
+            let segs = r.paths.iter().enumerate();
+            for (curve, seg) in segs.flat_map(|(p, path)| {
+                let at = move |(n, s)| (Curve::Result(r.tag, p, n), s);
+                path.segs.iter().enumerate().map(at)
+            }) {
                 let colour = if constrained.contains(&seg.entity) {
                     self.pal.constrained
                 } else {
@@ -528,6 +550,13 @@ impl Frame<'_> {
                 };
                 let fade = if r.style.stroke_off { 0.35 } else { 1.0 };
                 let stroke = Stroke::new(STROKE_W, colour.gamma_multiply(fade));
+                // Hidden outlines stay visible over a cover (#875).
+                if let Some(runs) = cover.shows(curve).filter(|_| !r.style.stroke_off) {
+                    for run in runs {
+                        self.world_polyline(run, stroke, false);
+                    }
+                    continue;
+                }
                 use locus_export::pipeline::Shape as Out;
                 match seg.shape {
                     Out::Line(l) => self.world_polyline(&[l.a, l.b], stroke, false),
@@ -1133,6 +1162,7 @@ mod tests {
                     pal,
                     units: Units::Mm,
                 };
+                let cover = Cover::default();
                 frame.draw_items(
                     &scene,
                     |item| {
@@ -1145,6 +1175,7 @@ mod tests {
                         }
                     },
                     false,
+                    &cover,
                 );
             });
             out.textures_delta.clear();
