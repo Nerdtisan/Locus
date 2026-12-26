@@ -223,6 +223,8 @@ pub enum Op {
 pub enum Shell {
     /// Show or hide the shortcuts pane (design §5.1, #299).
     ToggleShortcuts,
+    /// The report window, by hand (#927).
+    ReportProblem,
     /// Show or hide the Brushes pane (#435).
     ToggleBrushes,
     /// Show or hide the Colours pane (#623).
@@ -1396,6 +1398,17 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Global,
         Op::Shell(Shell::ResetLayout),
     ),
+    #[cfg(not(target_arch = "wasm32"))]
+    a(
+        "help.report",
+        "Report a problem…",
+        Group::Automation,
+        &["bug", "crash", "help", "github", "issue"],
+        "See a report of the last crash, to copy or to file on GitHub; Locus sends nothing itself",
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::ReportProblem),
+    ),
 ];
 
 /// One entry in a menu or strip laid out from the registry.
@@ -1541,8 +1554,12 @@ pub const DISPLAY_MENU: &[Item] = &[
 /// The View menu's layout part, after the panes.
 pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.colours"), A("view.reset_layout")];
 
-/// Help menu: the shortcut map (design §5.1).
-pub const HELP_MENU: &[Item] = &[A("view.shortcuts")];
+/// Help menu: the shortcut map (design §5.1) and the report (#927).
+pub const HELP_MENU: &[Item] = &[
+    A("view.shortcuts"),
+    #[cfg(not(target_arch = "wasm32"))]
+    A("help.report"),
+];
 
 /// Every action, built-in and plugin, plus the key map.
 pub struct Registry {

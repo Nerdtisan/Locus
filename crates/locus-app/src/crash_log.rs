@@ -224,6 +224,37 @@ pub fn note(dir: Option<PathBuf>, message: &'static str) {
     }
 }
 
+/// The newest dated crash in `dir`, for the report window (#927): when it
+/// happened and the entry's lines. None where the log is missing, unreadable
+/// or holds no dated crash.
+#[must_use]
+pub fn newest(dir: &Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(dir.join(FILE)).ok()?;
+    let start = bytes.len().saturating_sub(FILE_CAP);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    text.rsplit(MARK).find_map(|entry| {
+        let entry = entry.trim_matches(['\r', '\n']);
+        let when = entry.lines().find_map(|l| l.strip_prefix("when "))?;
+        Some((when.to_owned(), entry.to_owned()))
+    })
+}
+
+/// This build, system and graphics adapter as entry lines, for a report
+/// with no crash entry.
+#[must_use]
+pub fn this_locus() -> String {
+    let mut out = format!(
+        "version {}\nsystem {} {}\n",
+        build(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if let Some(a) = ADAPTER.get() {
+        let _ = writeln!(out, "adapter {a}");
+    }
+    out
+}
+
 /// What the graphics library said, on one line, capped, with paths cut out.
 ///
 /// wgpu's messages can quote the labels of what they are about. Ours are
@@ -247,7 +278,7 @@ fn clean(text: &str) -> String {
 /// `line` with each path, and what follows it, replaced by `...`: a path may
 /// hold spaces, so nothing after its start is trusted, up to the closing
 /// quote where it is quoted and else the end of the line.
-fn without_paths(line: &str) -> String {
+pub(crate) fn without_paths(line: &str) -> String {
     const QUOTES: [char; 3] = ['\'', '"', '`'];
     let before_word = |c: char| c.is_whitespace() || c == '(' || c == '=' || QUOTES.contains(&c);
     let starts_word = |i: usize| line[..i].chars().next_back().is_none_or(before_word);

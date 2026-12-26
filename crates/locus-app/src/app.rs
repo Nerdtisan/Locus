@@ -554,6 +554,10 @@ impl App {
             }
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
+                #[cfg(not(target_arch = "wasm32"))]
+                Shell::ReportProblem => self.files.report_a_problem(crate::data_dir::dir()),
+                #[cfg(target_arch = "wasm32")]
+                Shell::ReportProblem => {}
                 Shell::ResetLayout => {
                     self.dock = default_layout();
                     self.windows.clear();
