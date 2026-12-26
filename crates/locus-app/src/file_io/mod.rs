@@ -1037,7 +1037,7 @@ impl FileIo {
         size: [f32; 2],
     ) {
         self.advance(canvas, settings);
-        self.update_preview(canvas, settings);
+        self.update_preview(canvas);
         self.export_wait_message(ctx);
         let Some((format, fixed, profile)) = self
             .export
