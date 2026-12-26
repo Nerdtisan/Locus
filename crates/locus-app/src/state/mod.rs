@@ -110,6 +110,8 @@ impl AppState {
         self.doc.notice = None;
         self.tools.dim_edit = None;
         self.doc.refusal = None;
+        // The last document's lines are never shown over this one (#932).
+        self.clear_machine();
         self.rebuild();
         // Re-fit, keeping whether it centres the origin (#366): the start-up
         // document (or a restored autosave) does; callers that open a file

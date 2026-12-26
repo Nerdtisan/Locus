@@ -404,14 +404,14 @@ fn bed_canvas(
         let pts: Vec<Pos2> = p.points.iter().map(|q| to(*q + shift)).collect();
         if let Some(band) = bed_band(p, scale, widths) {
             let (path, c) = ((&p.chain, &p.line), c.gamma_multiply(0.3));
-            draw_band(&painter, path, |q| to(q + shift), scale, band, c);
+            draw_band(&painter, path, &p.under, |q| to(q + shift), scale, band, c);
         }
         // The halo of a path that follows its styled strokes, as on the
         // canvas (the legend's note is about both).
         if p.styled {
             let (line, c) = (locus_doc::LineStyle::default(), c.gamma_multiply(0.25));
             let path = (&p.chain, &line);
-            draw_band(&painter, path, |q| to(q + shift), scale, 5.0, c);
+            draw_band(&painter, path, &[], |q| to(q + shift), scale, 5.0, c);
         }
         // Faint engrave fill (#455): its spacing reads, fills show through.
         let (width, c) = if p.hatch {
@@ -743,6 +743,17 @@ impl MachinePanel {
             );
         });
         egui::ScrollArea::vertical().show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
+            if app.view.machine_updating {
+                let text = crate::views::canvas::UPDATING;
+                let label = ui.strong(text);
+                // Said without the focus moving (#642).
+                crate::theme::say_live(
+                    ui.ctx(),
+                    label.id,
+                    text.to_owned(),
+                    egui::accesskit::Live::Polite,
+                );
+            }
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {
                     ui.weak("No machine profile set: choose the machine above to see its bed and place the job on it.");
@@ -762,16 +773,20 @@ impl MachinePanel {
                     ));
                     let paths = app.view.machine.clone();
                     let offset = app.view.machine_offset;
-                    placement_ui(
-                        ui,
-                        &mut self.view,
-                        app,
-                        settings.units,
-                        &bed,
-                        &paths,
-                        offset,
-                        BedLayout::Under(ui.available_height().max(160.0) - 114.0),
-                    );
+                    // Centre and Fit work from the preview's paths, so
+                    // not while those are out of date (#932).
+                    ui.add_enabled_ui(!app.view.machine_updating, |ui| {
+                        placement_ui(
+                            ui,
+                            &mut self.view,
+                            app,
+                            settings.units,
+                            &bed,
+                            &paths,
+                            offset,
+                            BedLayout::Under(ui.available_height().max(160.0) - 114.0),
+                        );
+                    });
                 }
             }
             ui.separator();
@@ -1008,6 +1023,7 @@ mod tests {
             row: None,
             styled: Default::default(),
             line: Default::default(),
+            under: Vec::new(),
             chain: Default::default(),
         };
         let geom = job_bounds(std::slice::from_ref(&line)).unwrap();
@@ -1044,6 +1060,7 @@ mod tests {
                     row: None,
                     styled: false,
                     line: Default::default(),
+                    under: Vec::new(),
                     chain: Default::default(),
                 }],
                 t: 0.0,
