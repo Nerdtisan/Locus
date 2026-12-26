@@ -20,10 +20,16 @@ mod centreline;
 mod curve;
 mod decompose;
 mod doubles;
+mod filter;
+mod palette;
+mod picture;
 
 pub use bitmap::{Bitmap, otsu};
 pub use curve::CurveParams;
 pub use decompose::{LatticePath, decompose};
+pub use filter::{Filters, MAX_RADIUS, apply as apply_filters};
+pub use palette::{Found, Palette, find_colours, trace_palette};
+pub use picture::{MAX_PICTURE_SIDE, Picture, dark_picture, fill_picture};
 
 use locus_geom::Vec2;
 
@@ -137,6 +143,15 @@ pub enum Mode {
     Centreline { level: Option<u8> },
 }
 
+/// Outer edge only (#858): holes are filled before outlining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outer {
+    /// The outside edge of each colour's shapes.
+    Each,
+    /// One edge round all the colours together.
+    Around,
+}
+
 /// The dialog's settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -149,6 +164,14 @@ pub struct Params {
     /// A source pixel's width and height in the drawing, mm: lines are
     /// compared at the size they will have there (#810).
     pub pixel_mm: Vec2,
+    /// Colours left out, one bit per [`Found::number`]; `None` leaves out
+    /// the background [`find_colours`] saw. Only [`trace_palette`] reads it.
+    pub off: Option<u16>,
+    /// Not for Centreline.
+    pub outer: Option<Outer>,
+    /// Run over the picture before the mode. [`trace_palette`] doesn't
+    /// read them: [`find_colours`] was given its own.
+    pub filters: Filters,
 }
 
 impl Default for Params {
@@ -159,6 +182,9 @@ impl Default for Params {
             curve: CurveParams::default(),
             tolerance: 0.5,
             pixel_mm: Vec2::new(1.0, 1.0),
+            off: None,
+            outer: None,
+            filters: Filters::default(),
         }
     }
 }
@@ -235,74 +261,33 @@ pub fn trace(
     limits: &Limits,
     budget: &mut Budget,
 ) -> Result<Traced, TraceError> {
-    let px = bitmap::Pixels::from_rgba(width, height, rgba, limits.max_pixels, budget)?;
-    let factor = px.factor as f64;
-    let speckle = u64::from(params.speckle);
+    let px = prepare(width, height, rgba, params.filters, limits, budget)?;
     let (w, h) = (px.width, px.height);
+    let mut out = Outlines::new(params, px.factor);
     let mut groups = Vec::new();
-    let mut doubled = 0;
-    let mut outlines =
-        |b: &bitmap::Bitmap, budget: &mut Budget| -> Result<Vec<TracedPath>, TraceError> {
-            let lattice = decompose(b, speckle, budget)?;
-            let mut first = Vec::with_capacity(lattice.len());
-            for p in &lattice {
-                first.push(curve::outline(p, &params.curve, factor, 0, budget)?);
-            }
-            let (paths, left) = doubles::settle(first, params.pixel_mm, budget, |i, n, budget| {
-                curve::outline(&lattice[i], &params.curve, factor, n, budget)
-            })?;
-            doubled += left;
-            Ok(paths
-                .into_iter()
-                .filter(|segments| !segments.is_empty())
-                .map(|segments| TracedPath {
-                    segments,
-                    closed: true,
-                })
-                .collect())
-        };
     match params.mode {
         Mode::Threshold { level } => {
             let lum = px.luminance();
             let level = level.unwrap_or_else(|| otsu(&lum));
             let b = bitmap::threshold(w, h, &lum, level);
-            groups.push(Group {
-                colour: [0, 0, 0],
-                paths: outlines(&b, budget)?,
-            });
+            groups.push(out.black(b, budget)?);
         }
         Mode::Edges { level } => {
             let edges = bitmap::sobel(w, h, &px.luminance(), budget)?;
             let level = level.unwrap_or_else(|| otsu(&edges));
             let b = bitmap::threshold(w, h, &edges, level);
-            groups.push(Group {
-                colour: [0, 0, 0],
-                paths: outlines(&b, budget)?,
-            });
+            groups.push(out.black(b, budget)?);
         }
         Mode::Colours { count } => {
             let (colours, labels) = bitmap::quantise(&px, usize::from(count), budget)?;
-            for (c, colour) in colours.iter().enumerate() {
-                let mut b = bitmap::Bitmap::new(w, h);
-                for (i, l) in labels.iter().enumerate() {
-                    if usize::from(*l) == c {
-                        b.set(i % w, i / w, true);
-                    }
-                }
-                if b.count() == 0 {
-                    continue;
-                }
-                groups.push(Group {
-                    colour: *colour,
-                    paths: outlines(&b, budget)?,
-                });
-            }
+            groups = out.colours(w, h, &colours, &labels, 0, budget)?;
         }
         Mode::Centreline { level } => {
             let lum = px.luminance();
             let level = level.unwrap_or_else(|| otsu(&lum));
             let b = bitmap::threshold(w, h, &lum, level);
             let skeleton = centreline::centrelines(&b, params.speckle as usize, budget)?;
+            let factor = out.factor;
             let make = |i: usize, n: u32| {
                 let (line, closed) = &skeleton[i];
                 centreline::lines(line, *closed, params.tolerance, factor, n)
@@ -312,7 +297,7 @@ pub fn trace(
                 budget.spend(skeleton[i].0.len())?;
                 Ok(make(i, n))
             })?;
-            doubled += left;
+            out.doubled += left;
             groups.push(Group {
                 colour: [0, 0, 0],
                 paths: lines
@@ -327,9 +312,129 @@ pub fn trace(
             });
         }
     }
+    finish(groups, px.factor, out.doubled, limits)
+}
+
+/// The picture as it is traced: shrunk to the limit, then filtered.
+pub(crate) fn prepare(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    filters: Filters,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<bitmap::Pixels, TraceError> {
+    let mut px = bitmap::Pixels::from_rgba(width, height, rgba, limits.max_pixels, budget)?;
+    if filters != Filters::default() {
+        let filters = filters.shrunk(px.factor);
+        filter::apply(px.width, px.height, &mut px.rgb, filters, budget)?;
+    }
+    Ok(px)
+}
+
+/// Makes the outlines of one bitmap after another.
+pub(crate) struct Outlines<'a> {
+    params: &'a Params,
+    factor: f64,
+    pub(crate) doubled: usize,
+}
+
+impl<'a> Outlines<'a> {
+    pub(crate) fn new(params: &'a Params, factor: usize) -> Self {
+        Self {
+            params,
+            factor: factor as f64,
+            doubled: 0,
+        }
+    }
+
+    fn paths(
+        &mut self,
+        mut b: bitmap::Bitmap,
+        budget: &mut Budget,
+    ) -> Result<Vec<TracedPath>, TraceError> {
+        let (params, factor) = (self.params, self.factor);
+        if params.outer.is_some() {
+            b.fill_holes(budget)?;
+        }
+        let lattice = decompose(&b, u64::from(params.speckle), budget)?;
+        let mut first = Vec::with_capacity(lattice.len());
+        for p in &lattice {
+            first.push(curve::outline(p, &params.curve, factor, 0, budget)?);
+        }
+        let (paths, left) = doubles::settle(first, params.pixel_mm, budget, |i, n, budget| {
+            curve::outline(&lattice[i], &params.curve, factor, n, budget)
+        })?;
+        self.doubled += left;
+        Ok(paths
+            .into_iter()
+            .filter(|segments| !segments.is_empty())
+            .map(|segments| TracedPath {
+                segments,
+                closed: true,
+            })
+            .collect())
+    }
+
+    fn black(&mut self, b: bitmap::Bitmap, budget: &mut Budget) -> Result<Group, TraceError> {
+        Ok(Group {
+            colour: [0, 0, 0],
+            paths: self.paths(b, budget)?,
+        })
+    }
+
+    /// One group per colour not in `off`, or with [`Outer::Around`] one
+    /// black group for them together. `labels` names each pixel's colour;
+    /// a number past the last is no colour.
+    pub(crate) fn colours(
+        &mut self,
+        w: usize,
+        h: usize,
+        colours: &[[u8; 3]],
+        labels: &[u8],
+        off: u16,
+        budget: &mut Budget,
+    ) -> Result<Vec<Group>, TraceError> {
+        let around = self.params.outer == Some(Outer::Around);
+        let mut all = bitmap::Bitmap::new(w, h);
+        let mut groups = Vec::new();
+        for (c, colour) in colours.iter().enumerate() {
+            if off & (1 << c) != 0 {
+                continue;
+            }
+            budget.spend(labels.len())?;
+            let mut b = bitmap::Bitmap::new(w, h);
+            for (i, l) in labels.iter().enumerate() {
+                if usize::from(*l) == c {
+                    b.set(i % w, i / w, true);
+                }
+            }
+            if around {
+                all.unite(&b);
+            } else if b.count() > 0 {
+                groups.push(Group {
+                    colour: *colour,
+                    paths: self.paths(b, budget)?,
+                });
+            }
+        }
+        if around && all.count() > 0 {
+            groups.push(self.black(all, budget)?);
+        }
+        Ok(groups)
+    }
+}
+
+/// The result, if it is within the entity limit.
+pub(crate) fn finish(
+    groups: Vec<Group>,
+    factor: usize,
+    doubled: usize,
+    limits: &Limits,
+) -> Result<Traced, TraceError> {
     let traced = Traced {
         groups,
-        factor: px.factor,
+        factor,
         doubled,
     };
     let count = traced.segments();

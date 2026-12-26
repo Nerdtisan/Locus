@@ -316,7 +316,7 @@ impl RecipesView {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             if ui
                 .button("Explode")
                 .on_hover_text("Turn the copies into ordinary geometry")
@@ -497,6 +497,27 @@ mod tests {
             spacing: "10".to_owned(),
             symmetric: false,
         }
+    }
+
+    /// #892: Explode and Remove wrap whole in the narrowest pane.
+    #[test]
+    fn explode_and_remove_stay_whole_in_a_narrow_pane() {
+        let r = recipe(RecipeKind::Offset {
+            distance: -3.0,
+            sharp: false,
+            expr: None,
+        });
+        let mut view = RecipesView::default();
+        let texts = crate::testutil::narrow_texts(|ui| {
+            // As deep as a row's body in the Browser.
+            ui.indent("body", |ui| {
+                ui.indent("deeper", |ui| {
+                    let mut cmds = Vec::new();
+                    view.editor(ui, RecipeId::new(1), &r, Units::Mm, &mut cmds);
+                });
+            });
+        });
+        crate::testutil::assert_whole(&texts, &["Explode", "Remove"]);
     }
 
     /// The mockup's right-hand summaries: "2×2", "−3 mm".

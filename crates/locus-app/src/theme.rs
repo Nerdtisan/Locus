@@ -666,6 +666,16 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
     shown.inner
 }
 
+/// A row whose controls move to the next line whole, never squeezed (#892).
+/// Inside it, disable a control with `add_enabled`: what `add_enabled_ui`
+/// makes is one block that can't wrap.
+pub fn whole_controls<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        add(ui)
+    })
+}
+
 /// Sets the display unit every length field shows (#517). The app does this
 /// each frame, for every window.
 pub fn set_units(ctx: &egui::Context, units: Units) {
