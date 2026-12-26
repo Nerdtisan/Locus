@@ -69,7 +69,9 @@ pub(crate) use gradient_handles::GradientDrag;
 pub(crate) use group_drag::{GroupDrag, MoveWithout};
 #[cfg(test)]
 pub(crate) use machine::preview_model;
-pub(crate) use machine::{MachinePath, hatch_ignored, legend, paths as machine_paths};
+pub(crate) use machine::{
+    MachinePath, Preview, UPDATING, hatch_ignored, legend, paths as machine_paths, preview_of,
+};
 pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
