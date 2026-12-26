@@ -547,6 +547,10 @@ fn look_chip(doc: &Document, l: &locus_doc::document::Layer) -> Option<(String, 
         if !parts.is_empty() {
             tip.push("Visual only: machines ignore it".to_owned());
         }
+        if l.cover_below {
+            parts.push("covers".to_owned());
+            tip.push("Covers the layers below. A plotter still draws covered lines".to_owned());
+        }
     }
     let names = |v: &[LayerId]| -> String {
         let n: Vec<&str> = v

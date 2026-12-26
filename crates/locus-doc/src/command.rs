@@ -508,6 +508,9 @@ pub struct LayerProps {
     /// How a plotter draws wide strokes, on Draw layers (#578).
     #[serde(default)]
     pub plot_fill: Option<crate::style::PlotFill>,
+    /// Cover layers below (#875).
+    #[serde(default)]
+    pub cover_below: Option<bool>,
 }
 
 /// One reversible state change: the state of an item before and after.
@@ -1185,6 +1188,7 @@ fn exec(
                 export_enabled: true,
                 stroke_styles: Default::default(),
                 plot_fill: Default::default(),
+                cover_below: false,
                 blend: Default::default(),
                 opacity: 1.0,
                 regions: Default::default(),
@@ -1228,6 +1232,9 @@ fn exec(
             }
             if let Some(v) = props.plot_fill {
                 after.plot_fill = v;
+            }
+            if let Some(v) = props.cover_below {
+                after.cover_below = v;
             }
             Document::check_layer(&after)?;
             if doc.image(*id).is_some() && !matches!(after.operation, Operation::Reference) {

@@ -62,6 +62,17 @@ impl AppState {
     }
 
     pub(crate) fn draw_stroke_preview(&self, frame: &crate::render::Frame<'_>) {
+        // A cover's lower bands drew theirs with their fills (#875).
+        let cover = &self.view.cover;
+        self.draw_strokes_where(frame, |layer| cover.band(layer) == cover.top);
+    }
+
+    /// The stroke preview of the layers `keep` picks.
+    pub(crate) fn draw_strokes_where(
+        &self,
+        frame: &crate::render::Frame<'_>,
+        keep: impl Fn(locus_doc::LayerId) -> bool + Copy,
+    ) {
         if !self.view.stroke_on {
             return;
         }
@@ -74,10 +85,10 @@ impl AppState {
         // Physical pixels: the samples are per pixel, not per point (#617).
         let ppp = f64::from(frame.painter.ctx().pixels_per_point());
         let px_per_mm = frame.view.pt_per_mm * ppp;
-        frame.draw_triangles(cache.parts(kerfs, px_per_mm));
+        frame.draw_triangles(cache.parts_where(kerfs, px_per_mm, keep));
         #[allow(clippy::cast_possible_truncation)]
         let hair = (1.0 / ppp) as f32;
-        for (lines, colour) in cache.hairlines(kerfs, px_per_mm) {
+        for (lines, colour) in cache.hairlines(kerfs, px_per_mm, keep) {
             for pts in lines {
                 frame.world_polyline(pts, egui::Stroke::new(hair, colour), false);
             }

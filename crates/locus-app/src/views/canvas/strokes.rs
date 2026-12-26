@@ -78,6 +78,7 @@ struct Drawn {
     opacity: f64,
     /// On a Draw layer: not a kerf.
     ink: bool,
+    layer: LayerId,
     /// Each one's centrelines (dashes apart) in world mm, made the first
     /// time it shows as a hairline.
     centre: Vec<Option<Vec<Vec<Vec2>>>>,
@@ -217,6 +218,7 @@ impl StrokeMesh {
                 colour,
                 opacity: style.opacity,
                 ink: matches!(l.operation, Operation::Draw),
+                layer,
                 centre: Vec::new(),
             };
             self.drawn.push((id, drawn));
@@ -234,10 +236,21 @@ impl StrokeMesh {
     /// The triangles by colour, in paint order; only kerfs when `kerfs`.
     /// Strokes thinner than a pixel at `px_per_mm` are left to
     /// [`StrokeMesh::hairlines`].
+    #[cfg(test)]
     pub(crate) fn parts(
         &mut self,
         kerfs: bool,
         px_per_mm: f64,
+    ) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
+        self.parts_where(kerfs, px_per_mm, |_| true)
+    }
+
+    /// [`parts`](Self::parts) of the layers `keep` picks.
+    pub(crate) fn parts_where(
+        &mut self,
+        kerfs: bool,
+        px_per_mm: f64,
+        keep: impl Fn(LayerId) -> bool,
     ) -> impl Iterator<Item = (&[[Vec2; 3]], Color32)> {
         for (_, d) in &mut self.drawn {
             if !(kerfs && d.ink) {
@@ -247,6 +260,7 @@ impl StrokeMesh {
         self.drawn
             .iter()
             .map(|(_, d)| d)
+            .filter(move |d| keep(d.layer))
             .filter(move |d| !(kerfs && d.ink) && !d.of.iter().all(|o| o.hairline(px_per_mm)))
             .flat_map(|d| {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -267,10 +281,11 @@ impl StrokeMesh {
         &mut self,
         kerfs: bool,
         px_per_mm: f64,
+        keep: impl Fn(LayerId) -> bool,
     ) -> Vec<(&[Vec<Vec2>], Color32)> {
         let mut out = Vec::new();
         for (_, d) in &mut self.drawn {
-            if kerfs && d.ink {
+            if (kerfs && d.ink) || !keep(d.layer) {
                 continue;
             }
             let ([r, g, b], opacity) = (d.colour, d.alpha());
@@ -1185,14 +1200,14 @@ mod tests {
         m.refresh(1, ed.document(), &scene);
         // At 3 px/mm both are under a pixel.
         assert_eq!(m.parts(false, 3.0).count(), 0);
-        let hair = m.hairlines(false, 3.0);
+        let hair = m.hairlines(false, 3.0, |_| true);
         assert_eq!(hair.len(), 2);
         let (lines, colour) = &hair[0];
         assert_eq!(lines.len(), 1, "one whole line");
         assert_eq!(colour.a(), 77, "0.3 of a pixel");
         assert!(hair[1].0.len() >= 14, "the dashes, {}", hair[1].0.len());
         // At 20 px/mm both are triangles again.
-        assert!(m.hairlines(false, 20.0).is_empty());
+        assert!(m.hairlines(false, 20.0, |_| true).is_empty());
         assert_eq!(m.parts(false, 20.0).count(), 2);
     }
 
@@ -1473,13 +1488,13 @@ mod tests {
         assert_eq!(m.drawn.len(), 1, "one group");
         let count = |m: &mut StrokeMesh, k| m.parts(false, k).map(|(t, _)| t.len()).sum::<usize>();
         let far = count(&mut m, 2.0);
-        assert_eq!(m.hairlines(false, 2.0).len(), 1);
+        assert_eq!(m.hairlines(false, 2.0, |_| true).len(), 1);
         let near = count(&mut m, 100.0);
-        assert!(m.hairlines(false, 100.0).is_empty());
+        assert!(m.hairlines(false, 100.0, |_| true).is_empty());
         assert!(far > 0 && near > far, "{far} then {near}");
         assert_eq!(count(&mut m, 2.0), far);
         // Both too thin: lines only.
         assert_eq!(count(&mut m, 0.01), 0);
-        assert_eq!(m.hairlines(false, 0.01).len(), 2);
+        assert_eq!(m.hairlines(false, 0.01, |_| true).len(), 2);
     }
 }
