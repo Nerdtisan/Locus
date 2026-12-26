@@ -35,6 +35,16 @@ pub enum Stretch {
     Cubic(Cubic),
 }
 
+impl Stretch {
+    pub(crate) fn closest_point(&self, p: Vec2) -> Vec2 {
+        match self {
+            Stretch::Line(l) => l.closest_point(p),
+            Stretch::Arc(a) => a.closest_point(p),
+            Stretch::Cubic(c) => c.closest_point(p),
+        }
+    }
+}
+
 /// What a side shared with another shape keeps of its own line (owner
 /// 2026-12-23: it takes the joined shape's style, #866): nothing where the result's outline draws it on the curve's
 /// own layer (`drawn_here`), else what the outline covers (**Show outline**
@@ -562,6 +572,43 @@ pub(crate) fn picks(doc: &Document, b: &Boolean) -> Picked {
         targets: again(&b.targets),
         tools: again(&b.tools),
     }
+}
+
+/// What a boolean that followed `f` keeps as its picks once it stops (#870):
+/// the faces its shapes' own curves make. A shape drawn across them was never
+/// picked, so no pick may name it. `None` when a source is no shape.
+pub(crate) fn followed_picks(doc: &Document, f: &Follow) -> Option<[Vec<PickedArea>; 2]> {
+    let mut named = BTreeSet::new();
+    for s in f.sources() {
+        match s {
+            Source::Shape { outline, holes } => {
+                named.extend(outline.iter().chain(holes.iter().flatten()).copied());
+            }
+            Source::Region(_) => return None,
+        }
+    }
+    let faces = detect_by_layer(doc, &named);
+    let inside = |ids: &[u64], p: Vec2| {
+        detect_by_layer(doc, &ids.iter().copied().collect())
+            .iter()
+            .any(|r| r.outer.winding(p) != 0)
+    };
+    Some([&f.targets, &f.tools].map(|side| {
+        faces
+            .iter()
+            .filter(|r| {
+                interior_point(r).is_some_and(|p| {
+                    side.iter().any(|s| match s {
+                        Source::Shape { outline, holes } => {
+                            inside(outline, p) && !holes.iter().any(|h| inside(h, p))
+                        }
+                        Source::Region(_) => false,
+                    })
+                })
+            })
+            .map(|r| picked_area(doc, r))
+            .collect()
+    }))
 }
 
 /// The face of `others` where `face` is, on its layer.

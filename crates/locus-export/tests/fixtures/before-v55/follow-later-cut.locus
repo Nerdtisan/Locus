@@ -1,0 +1,342 @@
+(
+  format_version: 54,
+  units: Mm,
+  next_id: 28,
+  parameters: {},
+  layers: {
+    1: (
+      name: "Layer 1",
+      colour: (0, 0, 0),
+      operation: Draw,
+      export_order: 0,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+    ),
+    2: (
+      name: "Art",
+      colour: (0, 0, 0),
+      operation: Cut((
+        kerf_width: 0.0,
+        compensation: r#None,
+        passes: 1,
+      )),
+      export_order: 1,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+    ),
+  },
+  entities: {
+    3: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    4: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 100.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    5: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 100.0,
+          y: 100.0,
+        ),
+      ),
+    ),
+    6: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 100.0,
+        ),
+      ),
+    ),
+    7: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 3,
+        end: 4,
+      ),
+    ),
+    8: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 4,
+        end: 5,
+      ),
+    ),
+    9: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 5,
+        end: 6,
+      ),
+    ),
+    10: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 6,
+        end: 3,
+      ),
+    ),
+    11: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: 60.0,
+        ),
+      ),
+    ),
+    12: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 160.0,
+          y: 60.0,
+        ),
+      ),
+    ),
+    13: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 160.0,
+          y: 160.0,
+        ),
+      ),
+    ),
+    14: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: 160.0,
+        ),
+      ),
+    ),
+    15: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 11,
+        end: 12,
+      ),
+    ),
+    16: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 12,
+        end: 13,
+      ),
+    ),
+    17: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 13,
+        end: 14,
+      ),
+    ),
+    18: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 14,
+        end: 11,
+      ),
+    ),
+    20: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 20.0,
+          y: 20.0,
+        ),
+      ),
+    ),
+    21: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 40.0,
+          y: 20.0,
+        ),
+      ),
+    ),
+    22: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 40.0,
+          y: 40.0,
+        ),
+      ),
+    ),
+    23: (
+      layer: 2,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 20.0,
+          y: 40.0,
+        ),
+      ),
+    ),
+    24: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 20,
+        end: 21,
+      ),
+    ),
+    25: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 21,
+        end: 22,
+      ),
+    ),
+    26: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 22,
+        end: 23,
+      ),
+    ),
+    27: (
+      layer: 2,
+      construction: false,
+      geom: Line(
+        start: 23,
+        end: 20,
+      ),
+    ),
+  },
+  constraints: {},
+  booleans: {
+    19: (
+      op: Union,
+      targets: [
+        (
+          bounds: [
+            7,
+            8,
+            9,
+            10,
+            15,
+            18,
+          ],
+          index: 0,
+        ),
+        (
+          bounds: [
+            8,
+            9,
+            15,
+            18,
+          ],
+          index: 0,
+        ),
+        (
+          bounds: [
+            24,
+            25,
+            26,
+            27,
+          ],
+          index: 0,
+        ),
+      ],
+      tools: [
+        (
+          bounds: [
+            8,
+            9,
+            15,
+            16,
+            17,
+            18,
+          ],
+          index: 0,
+        ),
+        (
+          bounds: [
+            8,
+            9,
+            15,
+            18,
+          ],
+          index: 0,
+        ),
+      ],
+      result: Some((
+        style: (
+          stroke: ByLayer,
+          width: 0.4,
+          pen: 1,
+          fill: r#None,
+          opacity: 1.0,
+        ),
+      )),
+      follow: Some((
+        targets: [
+          Shape(
+            outline: [
+              7,
+              8,
+              9,
+              10,
+            ],
+          ),
+        ],
+        tools: [
+          Shape(
+            outline: [
+              15,
+              16,
+              17,
+              18,
+            ],
+          ),
+        ],
+      )),
+    ),
+  },
+  recipes: {},
+  dim_exprs: {},
+  view: None,
+  profile: None,
+)

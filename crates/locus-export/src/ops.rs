@@ -321,12 +321,14 @@ fn engrave(layer: &mut ExportLayer, p: &EngraveParams) {
     // A hidden outline isn't marked, but its inside is engraved (#698, owner
     // 2026-12-14).
     let hidden = std::mem::take(&mut layer.hidden_loops);
+    let under = std::mem::take(&mut layer.under_results);
     let loops: Vec<Loop> = layer
         .paths
         .iter()
         .filter(|q| q.closed)
         .chain(&hidden)
-        .map(loop_of)
+        .flat_map(|q| beside_results(q, &under))
+        .chain(std::mem::take(&mut layer.result_loops))
         .map(|l| if l.area() >= 0.0 { l } else { l.reversed() })
         .collect();
     if !p.mode.line() {
@@ -439,6 +441,26 @@ fn engraved_inside(layer: &mut ExportLayer, own: usize, hidden: &[ExportPath], s
             u.reach = Reach::Lines;
         }
     }
+}
+
+/// What a closed outline adds to the engraving: all of it, or, for a shape a
+/// joined shape holds or crosses (#870), only what lies outside that.
+fn beside_results(q: &ExportPath, under: &[(BTreeSet<EntityId>, Area)]) -> Vec<Loop> {
+    let entities = q.entities();
+    let mut bases = under
+        .iter()
+        .filter(|(of, _)| entities.iter().all(|e| of.contains(e)))
+        .peekable();
+    if bases.peek().is_none() {
+        return vec![loop_of(q)];
+    }
+    let l = loop_of(q);
+    let l = if l.area() >= 0.0 { l } else { l.reversed() };
+    bases
+        .fold(Area { loops: vec![l] }, |left, (_, base)| {
+            locus_region::boolean(&left, base, locus_region::BoolOp::Subtract)
+        })
+        .loops
 }
 
 /// An Engrave layer's closed outlines (each counter-clockwise) and its

@@ -1070,9 +1070,11 @@ impl AppState {
         let waiting = self.doc.sketcher.regions_pending();
         self.doc.regions_followup = waiting;
         if !waiting {
-            self.doc
-                .scene
-                .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+            self.doc.scene.add_results(
+                self.doc.sketcher.document(),
+                self.doc.sketcher.regions(),
+                self.doc.sketcher.replaced(),
+            );
         }
         let scene = &self.doc.scene;
         self.selection
@@ -1190,9 +1192,11 @@ impl AppState {
         self.doc.regions_followup = false;
         self.doc.defer_since = None;
         self.doc.scene_stamp += 1;
-        self.doc
-            .scene
-            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        self.doc.scene.add_results(
+            self.doc.sketcher.document(),
+            self.doc.sketcher.regions(),
+            self.doc.sketcher.replaced(),
+        );
         self.retain_regions();
     }
 
@@ -1403,7 +1407,7 @@ impl AppState {
                 on.is_some_and(|l| !doc.layer(l).is_some_and(|l| l.locked))
                     && (!layer || on == Some(active))
             })
-            .map(|r| r.key.clone())
+            .map(|r| self.piece_key(&r.key))
             .collect();
         let n = picked.len();
         self.selection.items.clear();
@@ -1485,6 +1489,7 @@ impl AppState {
     pub fn clear_selection(&mut self) {
         self.selection.items.clear();
         self.selection.regions.selected.clear();
+        self.selection.regions.focus = None;
     }
 
     pub fn summary(&self) -> String {
