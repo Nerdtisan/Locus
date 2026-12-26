@@ -1037,7 +1037,7 @@ impl FileIo {
         size: [f32; 2],
     ) {
         self.advance(canvas, settings);
-        self.update_preview(canvas, settings);
+        self.update_preview(canvas);
         self.export_wait_message(ctx);
         let Some((format, fixed, profile)) = self
             .export
@@ -3349,9 +3349,9 @@ mod tests {
         let mut t = Threaded::new(a_line_under_a_cover());
         t.canvas.sync_machine_profile(&t.settings);
         t.canvas.set_machine_preview(true);
-        let whole = t.canvas.view.machine.len();
         t.open();
         t.finish();
+        let whole = t.canvas.view.machine.len();
 
         // Ticked, then unticked before the answer.
         let go = Threaded::hold();
@@ -3405,12 +3405,107 @@ mod tests {
                 radius: 3.0,
             },
         });
-        let now = t.canvas.view.machine.len();
-        assert_eq!(now, whole + 2, "cut in two, and the circle");
+        assert_eq!(t.canvas.view.machine.len(), whole, "not made here");
         drop(go);
         t.finish();
         t.frames(4);
-        assert_eq!(t.canvas.view.machine.len(), now);
+        assert_eq!(
+            t.canvas.view.machine.len(),
+            whole + 2,
+            "cut in two, and the circle"
+        );
+    }
+
+    /// A circle of its own, as one more preview path.
+    fn add_circle(canvas: &mut AppState, x: f64) {
+        canvas.apply_reporting(&point_command(x));
+        let centre = canvas
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, locus_doc::Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .max()
+            .expect("the point");
+        canvas.apply_reporting(&locus_doc::Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Circle {
+                center: centre,
+                radius: 3.0,
+            },
+        });
+    }
+
+    /// #932: turning Machine preview on and editing with it on prepare it on
+    /// the worker. The last one stays, and says so, until the new one is
+    /// there; a result the drawing has left behind is never shown.
+    #[test]
+    fn the_preview_is_prepared_off_the_ui_thread() {
+        let mut t = Threaded::new(a_line_under_a_cover());
+        t.canvas.sync_machine_profile(&t.settings);
+        let go = Threaded::hold();
+        t.canvas.set_machine_preview(true);
+        t.frames(1);
+        assert!(t.files.working(), "on the worker");
+        assert!(t.canvas.view.machine.is_empty() && t.canvas.view.machine_stale);
+        assert!(!t.canvas.view.machine_updating, "not for a moment");
+        t.frames(4);
+        assert!(t.canvas.view.machine_updating);
+        drop(go);
+        t.finish();
+        assert!(!t.canvas.view.machine_stale && !t.canvas.view.machine_updating);
+        let first = t.canvas.view.machine.len();
+        assert!(first > 0);
+
+        let go = Threaded::hold();
+        add_circle(&mut t.canvas, 300.0);
+        t.frames(3);
+        add_circle(&mut t.canvas, 400.0);
+        assert_eq!(t.canvas.view.machine.len(), first, "the old paths");
+        drop(go);
+        t.finish();
+        assert_eq!(t.canvas.view.machine.len(), first + 2);
+
+        // Rebuilt with the drawing unchanged, as on a selection: no work.
+        t.canvas.rebuild();
+        t.frames(1);
+        assert!(!t.canvas.view.machine_stale && !t.files.working());
+
+        // Nothing is prepared under a held button.
+        let button = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(880.0, 880.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        t.frame_with(button(true));
+        add_circle(&mut t.canvas, 500.0);
+        t.frames(5);
+        assert!(!t.files.working() && t.canvas.view.machine_stale);
+        t.frame_with(button(false));
+        t.finish();
+        assert_eq!(t.canvas.view.machine.len(), first + 3);
+
+        // One that dies is said once, not tried for ever.
+        work::test_hooks::DIE.set(true);
+        add_circle(&mut t.canvas, 600.0);
+        t.finish();
+        t.frames(5);
+        assert!(!t.files.working() && !t.canvas.view.machine_stale);
+        assert_eq!(
+            t.canvas.view.machine_notes,
+            ["Could not prepare the preview."]
+        );
+
+        // Another document never shows the last one's lines.
+        add_circle(&mut t.canvas, 700.0);
+        t.finish();
+        t.canvas.load(Document::new());
+        assert!(t.canvas.view.machine.is_empty());
     }
 
     /// #827: a plugin format goes through the same window and Export anyway,
@@ -3666,8 +3761,10 @@ mod tests {
     }
 
     impl Threaded {
-        fn new(canvas: AppState) -> Self {
+        fn new(mut canvas: AppState) -> Self {
             work::test_hooks::THREADED.set(true);
+            // As the app has it (#932).
+            canvas.view.preview_on_worker = true;
             background::SAVED.take();
             let ctx = egui::Context::default();
             ctx.enable_accesskit();

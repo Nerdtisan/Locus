@@ -14,15 +14,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use locus_doc::EntityId;
+use locus_doc::{Document, EntityId};
 use locus_export::prepare::Prepared;
-use locus_export::{Exported, Exporter, MachineProfile};
+use locus_export::{Exported, Exporter, GradientsAs, MachineProfile};
 
 use super::shown::{Inputs, Shown, draws_as_preview, gradients_for};
 use super::work::{Job, Poll};
 use super::{Accepted, ExportPanel, FileIo, strip_ext};
 use crate::settings::Settings;
 use crate::state::AppState;
+use crate::views::canvas::Preview;
 
 /// How long a wait goes unsaid, so a small drawing never flashes a message.
 /// The web build holds the UI while it works, so it says so at once.
@@ -98,6 +99,22 @@ pub(super) struct Background {
     since: Option<f64>,
     /// A worker making the preview ended without an answer (#877).
     preview_died: bool,
+    /// The preview last made, and what from (#932): the same again is shown
+    /// without preparing it again.
+    previewed: Option<Previewed>,
+    /// Since when the preview has been out of date, for [`SHOW_AFTER`].
+    stale_since: Option<f64>,
+    /// The pass that asked for the frame saying so (the web build's work
+    /// runs only once that frame has been drawn).
+    said_on: Option<u64>,
+}
+
+#[derive(Debug)]
+struct Previewed {
+    doc: Arc<Document>,
+    profile: Option<MachineProfile>,
+    leave_out: bool,
+    preview: Box<Preview>,
 }
 
 impl Background {
@@ -144,6 +161,19 @@ impl Background {
         {
             self.kept = None;
         }
+    }
+
+    /// The preview made before, if it is of the drawing and the choices as
+    /// they are now.
+    fn previewed_now(&self, canvas: &AppState) -> Option<&Preview> {
+        self.previewed
+            .as_ref()
+            .filter(|p| {
+                p.profile == canvas.view.machine_profile
+                    && p.leave_out == canvas.view.leave_out_covered
+                    && *p.doc == *canvas.document()
+            })
+            .map(|p| &*p.preview)
     }
 
     /// True while the drawing is still being changed: preparing it now would
@@ -324,42 +354,70 @@ impl FileIo {
         .then(|| kept.clone())
     }
 
-    /// Bring a Machine preview that is out of date up to it from the
-    /// worker's result (#877). Until then it keeps what it has.
-    pub(super) fn update_preview(&mut self, canvas: &mut AppState, settings: &Settings) {
-        if std::mem::take(&mut self.background.preview_died) {
-            canvas.view.machine_stale = false;
+    /// Bring a Machine preview that is out of date up to it from what the
+    /// worker made (#877, #932). Until then it keeps what it has, and says
+    /// so once that has taken longer than a moment.
+    pub(super) fn update_preview(&mut self, canvas: &mut AppState) {
+        let background = &mut self.background;
+        if !canvas.view.machine_on {
+            background.previewed = None;
+        }
+        if std::mem::take(&mut background.preview_died) && canvas.view.machine_on {
+            canvas.clear_machine();
+            canvas.view.machine_notes = vec!["Could not prepare the preview.".to_owned()];
+        }
+        // Not under a held button: nothing is compared during a drag.
+        let down = background.ctx.input(|i| i.pointer.any_down());
+        if canvas.view.machine_stale
+            && !down
+            && background.worker.is_none()
+            && let Some(preview) = background.previewed_now(canvas)
+        {
+            canvas.show_machine(preview);
+            background.ctx.request_repaint();
         }
         if !canvas.view.machine_stale {
+            background.stale_since = None;
+            background.said_on = None;
+            canvas.view.machine_updating = false;
             return;
         }
-        let wanted = canvas.view.machine_profile.clone();
-        let (format, fix, profile) = match &self.export {
-            Some(p) => (p.format.clone(), p.fixed, p.profile.clone()),
-            None => (String::new(), false, wanted.clone()),
-        };
-        // A window preparing something else than the preview draws
-        // (auto-fixes, gradients as lines): the preview makes its own.
-        let gradients = gradients_for(&format, settings.export_gradients);
-        if !draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()) {
-            canvas.refresh_machine();
+        let (now, pass) = (
+            background.ctx.input(|i| i.time),
+            background.ctx.cumulative_pass_nr(),
+        );
+        let since = *background.stale_since.get_or_insert(now);
+        if now - since < SHOW_AFTER {
+            background
+                .ctx
+                .request_repaint_after(Duration::from_secs_f64(SHOW_AFTER - (now - since)));
             return;
         }
-        let leave_out = canvas.view.leave_out_covered;
-        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out) else {
-            return;
-        };
-        let made_for = shown.from.as_ref().and_then(|f| f.preview.as_ref());
-        match &shown.preview {
-            Some(preview) if made_for.is_some_and(|p| **p == wanted) => {
-                canvas.show_machine(preview)
+        if !canvas.view.machine_updating {
+            canvas.view.machine_updating = true;
+            background.ctx.request_repaint();
+        }
+        // The web build works on the UI thread: only after a frame has been
+        // drawn saying so. Threads ignore this.
+        if let Some(Worker::Prepare(job)) = &mut background.worker {
+            match background.said_on {
+                Some(at) if pass > at => job.said(),
+                Some(_) => {}
+                None => background.said_on = Some(pass),
             }
-            // Made before the preview asked: once more, with it.
-            _ => {
-                self.background.kept = None;
-                self.background.ctx.request_repaint();
+            if cfg!(target_arch = "wasm32") {
+                background.ctx.request_repaint();
             }
         }
+    }
+
+    /// [`Self::advance`] and [`Self::update_preview`] once the canvas has
+    /// had its turn, so that its edits are not left for the next input.
+    pub(crate) fn drive_preview(&mut self, canvas: &mut AppState, settings: &Settings) {
+        if canvas.view.machine_stale {
+            self.advance(canvas, settings);
+        }
+        self.update_preview(canvas);
     }
 
     /// Cancel, or the Export window closed.
@@ -383,7 +441,7 @@ impl FileIo {
         self.background.forget_changed(canvas, false);
         // Each turn takes a finished piece in or starts one.
         loop {
-            if !self.take_in(canvas) {
+            if !self.take_in(canvas, settings) {
                 return;
             }
             if self.background.worker.is_none() && !self.start(canvas, settings) {
@@ -393,7 +451,7 @@ impl FileIo {
     }
 
     /// What the worker has finished. False while it is still at work.
-    fn take_in(&mut self, canvas: &AppState) -> bool {
+    fn take_in(&mut self, canvas: &AppState, settings: &Settings) -> bool {
         let Some(worker) = self.background.worker.as_mut() else {
             return true;
         };
@@ -401,10 +459,7 @@ impl FileIo {
             Worker::Prepare(job) => match job.poll() {
                 Poll::Waiting => return false,
                 Poll::Done(shown) => {
-                    // The preview may be waiting with no window left.
-                    let wanted = self.export.is_some()
-                        || self.background.order.is_some()
-                        || canvas.view.machine_stale;
+                    // A late answer, of a drawing since changed, is dropped.
                     let of_this = shown
                         .from
                         .as_ref()
@@ -416,10 +471,42 @@ impl FileIo {
                         // A frame for the correction, and for saying it.
                         self.background.ctx.request_repaint();
                     }
-                    if wanted && of_this {
+                    if of_this
+                        && let Some(from) = &shown.from
+                        && let (Some(wanted), Some(preview)) = (&from.preview, &shown.preview)
+                    {
+                        self.background.previewed = Some(Previewed {
+                            doc: from.doc.clone(),
+                            profile: (**wanted).clone(),
+                            leave_out: from.leave_out,
+                            preview: preview.clone(),
+                        });
+                    }
+                    // Kept for the Export window; one made only for the
+                    // preview never takes the place of the window's.
+                    let asked = match (self.background.order(), &self.export) {
+                        (Some(o), _) => Some((&o.format, o.fix, &o.profile)),
+                        (None, Some(p)) => Some((&p.format, p.fixed, &p.profile)),
+                        (None, None) => None,
+                    };
+                    let keep = match asked {
+                        Some((format, fix, profile)) => shown.from.as_ref().is_some_and(|f| {
+                            f.same_options(
+                                fix,
+                                profile.as_ref(),
+                                gradients_for(format, settings.export_gradients),
+                                canvas.view.leave_out_covered,
+                                self.checks.as_ref(),
+                            )
+                        }),
+                        // For a quick export after it.
+                        None => canvas.view.machine_stale,
+                    };
+                    if keep && of_this {
                         self.background.seen = (canvas.doc.generation, canvas.doc.scene_stamp);
                         self.background.kept = Some(Rc::new(shown));
                     }
+                    self.background.said_on = None;
                 }
                 Poll::Died => {
                     // Asking again would only die again: stop here.
@@ -501,50 +588,80 @@ impl FileIo {
         }
     }
 
-    /// Start what the order, or else the window, is waiting for. False when
-    /// there is nothing to start.
+    /// Start what the order, or else the window, is waiting for, or else
+    /// Machine preview. False when there is nothing to start.
     fn start(&mut self, canvas: &AppState, settings: &Settings) -> bool {
         let order = self.background.order().cloned();
-        let (format, fix, profile) = match (&order, &self.export) {
-            (Some(o), _) => (o.format.clone(), o.fix, o.profile.clone()),
-            (None, Some(p)) => (p.format.clone(), p.fixed, p.profile.clone()),
-            // Machine preview, waiting after its window closed (#877).
-            (None, None) if canvas.view.machine_stale && !self.background.preview_died => {
-                (String::new(), false, canvas.view.machine_profile.clone())
-            }
-            (None, None) => return false,
+        let asked = match (&order, &self.export) {
+            (Some(o), _) => Some((o.format.clone(), o.fix, o.profile.clone())),
+            (None, Some(p)) => Some((p.format.clone(), p.fixed, p.profile.clone())),
+            (None, None) => None,
         };
-        let leave_out = canvas.view.leave_out_covered;
-        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out) else {
-            // An export asked for is made at once; the window's own waits.
-            if order.is_none() && self.background.changing() {
-                return false;
-            }
-            let gradients = gradients_for(&format, settings.export_gradients);
-            let wanted = &canvas.view.machine_profile;
-            let preview = (canvas.view.machine_stale
-                && draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()))
-            .then(|| Box::new(wanted.clone()));
-            // The old one goes first: one copy at a time.
-            self.background.kept = None;
-            let inputs = Inputs {
-                doc: Arc::new(canvas.document().clone()),
-                fix,
-                profile,
-                gradients: gradients_for(&format, settings.export_gradients),
-                leave_out,
-                preview,
-                checks: self.checks.clone(),
+        if let Some((format, fix, profile)) = asked {
+            let leave_out = canvas.view.leave_out_covered;
+            let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out)
+            else {
+                // An export asked for is made at once; the window's own waits.
+                if order.is_none() && self.background.changing() {
+                    return false;
+                }
+                let gradients = gradients_for(&format, settings.export_gradients);
+                let wanted = &canvas.view.machine_profile;
+                let preview = (canvas.view.machine_stale
+                    && draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()))
+                .then(|| Box::new(wanted.clone()));
+                // The old one goes first: one copy at a time.
+                self.background.kept = None;
+                let mut job = self.prepare(canvas, fix, profile, gradients, preview);
+                job.wait(QUICK);
+                self.background.worker = Some(Worker::Prepare(job));
+                return true;
             };
-            let mut job = Job::start(&self.background.ctx, move || inputs.make());
-            job.wait(QUICK);
-            self.background.worker = Some(Worker::Prepare(job));
-            return true;
-        };
-        let Some(order) = order else {
+            if let Some(order) = order {
+                return self.fill(order, shown);
+            }
+        }
+        // Machine preview (#932): not while a button is held, and not to
+        // make again what is at hand.
+        if !canvas.view.machine_stale
+            || self.background.preview_died
+            || self.background.ctx.input(|i| i.pointer.any_down())
+            || self.background.previewed_now(canvas).is_some()
+        {
             return false;
+        }
+        let wanted = canvas.view.machine_profile.clone();
+        let job = self.prepare(
+            canvas,
+            false,
+            wanted.clone(),
+            GradientsAs::Gradient,
+            Some(Box::new(wanted)),
+        );
+        // Not waited for: the old paths are still on show.
+        self.background.worker = Some(Worker::Prepare(job));
+        true
+    }
+
+    /// Prepare an export of a copy of the drawing on the worker.
+    fn prepare(
+        &self,
+        canvas: &AppState,
+        fix: bool,
+        profile: Option<MachineProfile>,
+        gradients: GradientsAs,
+        preview: Option<Box<Option<MachineProfile>>>,
+    ) -> Job<Shown> {
+        let inputs = Inputs {
+            doc: Arc::new(canvas.document().clone()),
+            fix,
+            profile,
+            gradients,
+            leave_out: canvas.view.leave_out_covered,
+            preview,
+            checks: self.checks.clone(),
         };
-        self.fill(order, shown)
+        Job::start(&self.background.ctx, move || inputs.make())
     }
 
     /// The prepared export for `order` is here: write it, or say why not.

@@ -21,6 +21,9 @@ use locus_geom::{EXPORT_TOL, Vec2};
 use locus_stroke::Chain;
 use std::sync::Arc;
 
+/// Said over the old paths and in the Machine preview pane (#932).
+pub(crate) const UPDATING: &str = "Updating Machine preview…";
+
 /// One polyline to draw: its operation, its true width and whether it is a
 /// hatch line (drawn thinner).
 #[derive(Debug, Clone)]
@@ -506,10 +509,15 @@ impl AppState {
         }
     }
 
-    /// Recompute the preview from the document (after every change).
+    /// The drawing or a choice the preview depends on has changed. In the
+    /// app the old paths stay, marked out of date, until the export worker
+    /// has made the new ones (#932): preparing a large trace takes seconds.
     pub(crate) fn refresh_machine(&mut self) {
-        self.view.machine_stale = false;
-        if self.view.machine_on {
+        if !self.view.machine_on {
+            self.clear_machine();
+        } else if self.view.preview_on_worker {
+            self.view.machine_stale = true;
+        } else {
             let doc = self.doc.sketcher.document();
             let profile = self.view.machine_profile.as_ref();
             let gradients = locus_export::GradientsAs::Gradient;
@@ -517,17 +525,23 @@ impl AppState {
             let made = locus_export::prepare_export(doc, false, profile, gradients, leave_out);
             let preview = preview_of(doc, &made.model, profile);
             self.show_machine(&preview);
-        } else {
-            self.view.machine = Arc::default();
-            self.view.machine_notes = Vec::new();
-            self.view.machine_offset = Vec2::ZERO;
         }
+    }
+
+    /// Nothing to preview: turned off, or another document.
+    pub(crate) fn clear_machine(&mut self) {
+        self.view.machine_stale = false;
+        self.view.machine_updating = false;
+        self.view.machine = Arc::default();
+        self.view.machine_notes = Vec::new();
+        self.view.machine_offset = Vec2::ZERO;
     }
 
     /// Show `preview`, made from the drawing, the preview's profile and the
     /// choices as they are now.
     pub(crate) fn show_machine(&mut self, preview: &Preview) {
         self.view.machine_stale = false;
+        self.view.machine_updating = false;
         if self.view.machine_on {
             self.view.machine = preview.paths.clone();
             self.view.machine_notes.clone_from(&preview.notes);
@@ -539,11 +553,24 @@ impl AppState {
         if !self.view.machine_on || self.tools.dragging {
             return;
         }
+        if self.view.machine_updating {
+            painter.text(
+                rect.left_top() + egui::vec2(8.0, 8.0),
+                egui::Align2::LEFT_TOP,
+                UPDATING,
+                egui::FontId::proportional(13.0),
+                painter.ctx().global_style().visuals.strong_text_color(),
+            );
+        }
         let pt_per_mm = self.view.camera.pt_per_mm;
         // The paths are placed on the bed (#443); the canvas is the sketch.
         let back = self.view.machine_offset;
         for p in self.view.machine.iter().filter(|p| p.shown_at(pt_per_mm)) {
-            let colour = crate::views::op_chip::colour(p.kind, dark);
+            let mut colour = crate::views::op_chip::colour(p.kind, dark);
+            // Out of date: faded, so it can't be taken for the result.
+            if self.view.machine_updating {
+                colour = colour.gamma_multiply(0.35);
+            }
             let pts: Vec<Pos2> = p
                 .points
                 .iter()

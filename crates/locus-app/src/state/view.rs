@@ -69,6 +69,11 @@ pub struct ViewState {
     pub(crate) machine_on: bool,
     /// The preview waits for the Export window's next result (#877).
     pub(crate) machine_stale: bool,
+    /// The app prepares the preview on the export worker (#932). Off for a
+    /// bare [`crate::state::AppState`], which then prepares it at once.
+    pub(crate) preview_on_worker: bool,
+    /// The preview has been out of date long enough to say so.
+    pub(crate) machine_updating: bool,
     pub(crate) machine: std::sync::Arc<Vec<MachinePath>>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
@@ -174,6 +179,8 @@ impl Default for ViewState {
             leave_out_covered: false,
             machine_on: false,
             machine_stale: false,
+            preview_on_worker: false,
+            machine_updating: false,
             machine: std::sync::Arc::default(),
             machine_notes: Vec::new(),
             machine_profile: None,
