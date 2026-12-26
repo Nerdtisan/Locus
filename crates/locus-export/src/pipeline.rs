@@ -254,6 +254,16 @@ impl ExportPath {
     }
 }
 
+/// A joined shape with no result (#868).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrokenBoolean {
+    pub op: locus_region::BoolOp,
+    /// Whether its original shapes were going out anyway.
+    pub keep_sources: bool,
+    /// The curves it was made from that are still there.
+    pub entities: Vec<EntityId>,
+}
+
 /// One exported layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportLayer {
@@ -269,6 +279,8 @@ pub struct ExportLayer {
     pub empty_intersects: Vec<Vec<EntityId>>,
     /// The curves of each joined shape on this layer that stored no picks.
     pub old_booleans: Vec<Vec<EntityId>>,
+    /// The joined shapes on this layer that are broken (#868).
+    pub broken_booleans: Vec<BrokenBoolean>,
     /// Sides shared with a boolean's shapes that its outline draws (#866):
     /// they close a shape that ends on them.
     pub closing: Vec<Shape>,
@@ -291,6 +303,12 @@ pub struct ExportLayer {
     /// Engrave layers: the areas other layers knock out of its fill (#459),
     /// each an outline and its holes, until the operation uses them.
     pub knockouts: Vec<Vec<locus_region::Loop>>,
+    /// Outlines a joined shape holds or crosses (#870), and what it covers
+    /// of them: engraving leaves that to the result.
+    pub under_results: Vec<(BTreeSet<EntityId>, locus_region::Area)>,
+    /// Those joined shapes' own loops, engraved in place of their outlines:
+    /// an outline that runs along a shape's is exported once for both.
+    pub result_loops: Vec<locus_region::Loop>,
     /// The layer's blend mode and opacity (#459), on Draw layers; machine
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
@@ -341,6 +359,8 @@ impl ExportLayer {
             edges: Vec::new(),
             gradient_areas: Vec::new(),
             knockouts: Vec::new(),
+            under_results: Vec::new(),
+            result_loops: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
             unstroked: Vec::new(),
@@ -348,6 +368,7 @@ impl ExportLayer {
             merged: BTreeMap::new(),
             empty_intersects: Vec::new(),
             old_booleans: Vec::new(),
+            broken_booleans: Vec::new(),
             closing: Vec::new(),
         }
     }
@@ -771,6 +792,8 @@ pub struct ExportModel {
     pub layers: Vec<ExportLayer>,
     /// Region fills (#451), written before any stroke so no fill hides a line.
     pub fills: Vec<ExportFill>,
+    /// Coloured areas no writer gets (#889): see [`ExportModel::lost_fills`].
+    pub lost: Vec<LostFill>,
     /// Overrides the bounds the writers place the drawing in. Per-layer export
     /// (#291) sets it to the whole design's bounds, so every layer's file has
     /// the same origin and canvas and the files line up when re-imported.
@@ -901,9 +924,16 @@ impl ExportModel {
             })
             .cloned()
             .collect();
+        let lost = self
+            .lost
+            .iter()
+            .filter(|f| f.entities.iter().all(&kept))
+            .cloned()
+            .collect();
         ExportModel {
             layers,
             fills,
+            lost,
             frame: None,
             results: self.results.clone(),
             pieces: self.pieces.clone(),
@@ -914,6 +944,23 @@ impl ExportModel {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// The coloured areas of exported layers that the file won't have
+    /// (#889), counted by layer in file order: their layer isn't a Draw
+    /// layer, so SPEC §7 writes no fill. `keep`: an export of those entities.
+    #[must_use]
+    pub fn lost_fills(
+        &self,
+        keep: Option<&std::collections::BTreeSet<EntityId>>,
+    ) -> Vec<(LayerId, usize)> {
+        let part = keep.map(|k| self.only(k));
+        let lost = &part.as_ref().unwrap_or(self).lost;
+        self.layers
+            .iter()
+            .map(|l| (l.id, lost.iter().filter(|f| f.layer == l.id).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     /// Nothing to write: no paths, and no fills (a fill whose outline is
@@ -1256,6 +1303,33 @@ fn collect_by(
             );
         }
     }
+    // A broken boolean replaces nothing, and the file is all that tells.
+    for id in regions.map_or_else(Vec::new, |rs| locus_doc::boolean::broken(doc, rs)) {
+        let Some(b) = doc.boolean(id) else {
+            continue;
+        };
+        let layer = b
+            .targets
+            .first()
+            .and_then(|k| locus_doc::regions::key_layer(doc, k));
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| Some(l.id) == layer) {
+            let curves: BTreeSet<u64> = b
+                .targets
+                .iter()
+                .chain(&b.tools)
+                .flat_map(|k| k.bounds.iter().copied())
+                .collect();
+            l.broken_booleans.push(BrokenBoolean {
+                op: b.op,
+                keep_sources: b.result.as_ref().is_some_and(|r| r.keep_sources),
+                entities: curves
+                    .into_iter()
+                    .map(EntityId::new)
+                    .filter(|e| doc.entity(*e).is_some())
+                    .collect(),
+            });
+        }
+    }
     // Files before v54 stored no picks, so nothing of theirs is removed.
     for b in doc.booleans().values() {
         let unknown = b.picked.is_none()
@@ -1286,6 +1360,13 @@ fn collect_by(
     for (id, stretch) in &replaced.closing {
         if let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == *id) {
             l.closing.push(Shape::from(*stretch));
+        }
+    }
+    for m in &replaced.met {
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == m.layer) {
+            l.under_results.push((m.entities.clone(), m.base.clone()));
+            let tag = BTreeSet::from([EntityId::new(m.boolean.get())]);
+            l.under_results.push((tag, m.base.clone()));
         }
     }
     let mut results = BTreeMap::new();
@@ -1401,13 +1482,17 @@ fn collect_by(
         })
         .collect();
     let mut too_dense = Vec::new();
+    let mut lost = Vec::new();
     let fills = collect_fills(
         doc,
         &mut layers,
         drawn,
         regions,
         &replaced,
-        &mut too_dense,
+        &mut Unwritten {
+            too_dense: &mut too_dense,
+            lost: &mut lost,
+        },
         searched,
     );
     for l in &mut layers {
@@ -1416,6 +1501,7 @@ fn collect_by(
     ExportModel {
         layers,
         fills,
+        lost,
         too_dense,
         results,
         ..Default::default()
@@ -1479,8 +1565,7 @@ fn fill_reach(layer: &mut ExportLayer, fills: &[ExportFill]) {
         to.extend(f.paths.iter().flat_map(|p| &p.segs).map(|s| s.entity));
     }
     // An Engrave layer engraves a gradient's hatch, unless it keeps to lines.
-    if matches!(layer.operation, Operation::Engrave(p) if p.mode != locus_doc::EngraveMode::Line && p.hatch_spacing > 0.0)
-    {
+    if engraves_hatch(&layer.operation) {
         lines.extend(
             layer
                 .gradient_areas
@@ -1513,7 +1598,8 @@ fn add_results(
     out: &mut Vec<(LayerId, ExportPath)>,
     results: &mut BTreeMap<EntityId, Vec<EntityId>>,
 ) {
-    for r in regions {
+    let covering = locus_doc::holes::covering(doc, regions);
+    for (i, r) in regions.iter().enumerate() {
         let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
             continue;
         };
@@ -1531,6 +1617,14 @@ fn add_results(
             continue;
         };
         let tag = EntityId::new(id.get());
+        if replaced.met.iter().any(|m| m.boolean == id) {
+            match covering.get(&i) {
+                Some(all) => l.result_loops.extend(all.loops.iter().cloned()),
+                None => l
+                    .result_loops
+                    .extend(std::iter::once(&r.outer).chain(&r.holes).cloned()),
+            }
+        }
         // Its outline can be hidden like an object's (#698).
         let off = style.stroke_off;
         if !style.is_default() {
@@ -1914,6 +2008,7 @@ pub fn result_paths(
     id: locus_doc::BooleanId,
     l: &locus_region::Loop,
 ) -> Vec<ExportPath> {
+    let l = &replaced.split_at_unpicked(id, l);
     let Some(whole) = loop_path(l) else {
         return Vec::new();
     };
@@ -1925,6 +2020,7 @@ pub fn result_paths(
     // (a hole made by a circle), which is cut in full.
     let drawn = |s: &PathSeg| {
         !keep
+            && !replaced.is_unpicked_line(id, s.entity)
             && !replaced.curves.contains(&s.entity)
             && !replaced.kept.contains_key(&s.entity)
             && (doc.text(s.entity).is_some() || !replaced.sources.contains(&s.entity))
@@ -1932,7 +2028,14 @@ pub fn result_paths(
                 .entity(s.entity)
                 .is_some_and(|e| !e.construction && !e.style.stroke_off)
     };
-    let Some(first) = whole.segs.iter().position(drawn) else {
+    // A shape that wasn't picked draws itself (#870).
+    let drawn: Vec<bool> = whole
+        .segs
+        .iter()
+        .zip(&l.edges)
+        .map(|(s, e)| drawn(s) || !keep && replaced.along_unpicked(doc, id, &e.seg))
+        .collect();
+    let Some(first) = drawn.iter().position(|d| *d) else {
         return vec![whole];
     };
     // Walk once round from just after a drawn edge, so no run wraps past
@@ -1942,7 +2045,7 @@ pub fn result_paths(
     let mut run = Vec::new();
     for i in 1..=n {
         let s = whole.segs[(first + i) % n];
-        if !drawn(&s) {
+        if !drawn[(first + i) % n] {
             run.push(s);
         } else if !run.is_empty() {
             out.push(ExportPath {
@@ -2009,6 +2112,28 @@ fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
     })
 }
 
+/// A coloured area whose colour no writer gets (#889).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LostFill {
+    pub layer: LayerId,
+    /// The entities its outline is drawn from.
+    pub entities: Vec<EntityId>,
+}
+
+/// What [`collect_fills`] finds it can't write.
+struct Unwritten<'a> {
+    too_dense: &'a mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    lost: &'a mut Vec<LostFill>,
+}
+
+/// Does a layer of this operation engrave a gradient's hatch lines (#436)?
+/// An Engrave layer that isn't outline only.
+#[must_use]
+pub fn engraves_hatch(op: &Operation) -> bool {
+    matches!(op, Operation::Engrave(p)
+        if p.mode != locus_doc::EngraveMode::Line && p.hatch_spacing > 0.0)
+}
+
 /// The document's region fills (#451) on exported Draw layers. Machine
 /// layers write no fills: their software reads every path as a cut, and
 /// fills stay visual (SPEC §7). Regions are per layer and resolved by the
@@ -2022,7 +2147,7 @@ fn collect_fills(
     drawn: Option<&Drawn<'_>>,
     built: Option<&[locus_region::Region]>,
     replaced: &locus_doc::boolean::Replaced,
-    too_dense: &mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
+    unwritten: &mut Unwritten<'_>,
     searched: &OnceCell<Vec<locus_region::Region>>,
 ) -> Vec<ExportFill> {
     let engraved = |l: &ExportLayer| {
@@ -2041,18 +2166,25 @@ fn collect_fills(
     };
     // Engrave layers' own fill leaves out what knocks it out (#459); a
     // boolean's sources knock out nothing, its result does (#602).
+    let covering = locus_doc::holes::covering(doc, regions);
     for l in layers.iter_mut().filter(|l| engraved(l)) {
         l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, regions)
             .into_iter()
             .filter(|r| !replaced.regions.contains(&r.key))
-            .map(|r| crate::gradient_hatch::area_of(r).loops)
+            .map(|r| {
+                let at = regions.binary_search_by(|o| o.key.cmp(&r.key)).ok();
+                match at.and_then(|i| covering.get(&i)) {
+                    Some(all) => all.loops.clone(),
+                    None => crate::gradient_hatch::area_of(r).loops,
+                }
+            })
             .collect();
     }
     let mut fills = match drawn {
         Some(d) => d.fills.to_vec(),
         None => locus_doc::region_fill::resolve(doc, regions),
     };
-    let mut knocked = match drawn {
+    let knocked = match drawn {
         Some(d) => d.knocked.to_vec(),
         None => {
             let cut = locus_doc::text_regions::cut_out(doc, regions);
@@ -2064,20 +2196,19 @@ fn collect_fills(
     locus_doc::regions::paint_order(doc, regions)
         .into_iter()
         .filter_map(|i| {
-            let r = &regions[i];
             // A boolean's sources aren't painted (#602).
-            if replaced.regions.contains(&r.key) {
+            if replaced.regions.contains(&regions[i].key) {
                 return None;
             }
+            // A piece is painted once, whole (#870).
+            let (r, left) = replaced.pieces.painted(regions, i, &knocked)?;
             let fill = fills[i].take()?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, r)?;
             let l = layers.iter_mut().find(|l| l.id == layer)?;
             // What knockouts leave of it (#459); its frame stays the whole
             // region's.
-            let area = knocked[i]
-                .take()
-                .unwrap_or_else(|| crate::gradient_hatch::area_of(r));
+            let area = left.unwrap_or_else(|| crate::gradient_hatch::area_of(r));
             let hatch = fill
                 .gradient
                 .as_deref()
@@ -2098,30 +2229,45 @@ fn collect_fills(
                             .map(|e| EntityId::new(e.source))
                             .collect();
                         ents.dedup();
-                        too_dense.push((layer, ents, e));
+                        unwritten.too_dense.push((layer, ents, e));
                     }
                     // Too dense: no lines, and an Engrave layer leaves the
                     // region out, as reported (#620).
                     Some(h.unwrap_or_default())
                 });
-            if matches!(l.operation, Operation::Engrave(_)) {
-                if let Some(hatch) = hatch {
-                    l.gradient_areas.push(crate::gradient_hatch::GradientArea {
-                        loops: area.loops,
-                        hatch,
-                    });
-                }
-                return None;
-            }
-            if !l.uses_object_style() {
-                return None;
-            }
             let mut paths: Vec<ExportPath> = area.loops.iter().filter_map(loop_path).collect();
             // A result's fill goes with the result (#602), as its paths do.
             if let Some(id) = locus_doc::boolean::result_of(doc, &r.key) {
                 for s in paths.iter_mut().flat_map(|p| &mut p.segs) {
                     s.entity = EntityId::new(id.get());
                 }
+            }
+            let lose = |unwritten: &mut Unwritten<'_>, paths: &[ExportPath]| {
+                if !paths.is_empty() {
+                    unwritten.lost.push(LostFill {
+                        layer,
+                        entities: paths.iter().flat_map(ExportPath::entities).collect(),
+                    });
+                }
+            };
+            if matches!(l.operation, Operation::Engrave(_)) {
+                let engraved =
+                    engraves_hatch(&l.operation) && hatch.as_ref().is_some_and(|h| !h.is_empty());
+                if let Some(hatch) = hatch {
+                    l.gradient_areas.push(crate::gradient_hatch::GradientArea {
+                        loops: area.loops,
+                        hatch,
+                    });
+                }
+                // An engraved gradient is in the file, as its lines.
+                if !engraved {
+                    lose(unwritten, &paths);
+                }
+                return None;
+            }
+            if !l.uses_object_style() {
+                lose(unwritten, &paths);
+                return None;
             }
             if paths.is_empty() {
                 return None; // all knocked out

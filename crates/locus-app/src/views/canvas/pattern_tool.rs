@@ -481,23 +481,16 @@ impl AppState {
             self.tools.pattern.cancel_pick();
             return;
         }
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                if !self.tools.pattern.cancel_pick() {
-                    self.set_tool(crate::tools::Tool::Select);
-                }
-                return;
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            if !self.tools.pattern.cancel_pick() {
+                self.set_tool(crate::tools::Tool::Select);
             }
-            if enter {
-                self.pattern_ok(circular, units);
-                return;
-            }
+            return;
+        }
+        if enter {
+            self.pattern_ok(circular, units);
+            return;
         }
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let world = |p: Pos2| self.view.camera.to_world(p, rect);
@@ -888,13 +881,8 @@ impl AppState {
             _ => None,
         };
         let error = self.new_pattern_command(circular, units).err().or(refused);
-        // The selection may be points only: they aren't curves.
         let doc = self.doc.sketcher.document();
-        let points = selected > 0
-            && self.selection.items.iter().all(|id| {
-                doc.entity(id)
-                    .is_some_and(|e| matches!(e.geom, Geom::Point { .. }))
-            });
+        let objects = super::dialog::objects(doc, self.selection.items.iter());
         let (mut ok, mut cancel, mut switch) = (false, false, None);
         let unit = units.label();
         let mut clear = false;
@@ -920,13 +908,7 @@ impl AppState {
                 use super::dialog::{row, segmented, selection};
                 let d = &mut self.tools.pattern;
                 row(ui, "Objects", |ui| {
-                    let text = if selected == 0 {
-                        "Select geometry".to_owned()
-                    } else if points {
-                        super::dialog::count(selected, "point", "points")
-                    } else {
-                        super::dialog::count(selected, "curve", "curves")
-                    };
+                    let text = objects.clone();
                     let objects = d.pick == PatternPick::Objects;
                     let (pick, x) = selection(ui, &text, selected > 0, objects && selected == 0);
                     if pick {

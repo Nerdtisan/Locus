@@ -1624,8 +1624,11 @@ fn exec(
                     let mut cache = crate::regions::RegionCache::default();
                     let regions = crate::regions::regions_with(doc, &mut cache);
                     let shapes = crate::shapes::Shapes::find(doc, &regions, cache.curves());
-                    let f = crate::follow::of(doc, &regions, &shapes, &before)
+                    let mut f = crate::follow::of(doc, &regions, &shapes, &before)
                         .map_err(|e| DocError::Invalid(e.to_string()))?;
+                    if let Some(p) = &before.picked {
+                        crate::follow::without_later(&mut f, p);
+                    }
                     Some(f)
                 } else {
                     None
@@ -1650,6 +1653,10 @@ fn exec(
                         removes.extend(&picked.removes);
                     }
                     picked.removes = removes.into_iter().collect();
+                    if let Some([targets, tools]) = crate::cut_lines::followed_picks(doc, f) {
+                        picked.targets = targets;
+                        picked.tools = tools;
+                    }
                     after.picked = Some(picked);
                 }
                 let p = Patch::Boolean {
@@ -2713,6 +2720,8 @@ pub struct Editor {
     /// ADR 0019 decision 5): they keep their last good copies and the
     /// command that changed their input still applies. Session state.
     failures: BTreeMap<RecipeId, String>,
+    /// Whether the last command or drag made the newest undo step.
+    stepped: bool,
 }
 
 impl Editor {
@@ -2724,6 +2733,7 @@ impl Editor {
             redo: Vec::new(),
             runner: None,
             failures: BTreeMap::new(),
+            stepped: false,
         }
     }
 
@@ -2901,6 +2911,7 @@ impl Editor {
         cmd: &Command,
         mut solve: impl FnMut(&Document, SolvePhase) -> Result<Option<Solution>, DocError>,
     ) -> Result<Applied, DocError> {
+        self.stepped = false;
         let mut patches = Vec::new();
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
@@ -2942,8 +2953,49 @@ impl Editor {
                 patches,
             });
             self.redo.clear();
+            self.stepped = true;
         }
         Ok(out)
+    }
+
+    /// The entities the newest step changed, when the last command or drag
+    /// made it.
+    pub(crate) fn step_entities(&self) -> BTreeSet<EntityId> {
+        self.undo
+            .last()
+            .filter(|_| self.stepped)
+            .into_iter()
+            .flat_map(|t| &t.patches)
+            .filter_map(|p| match p {
+                Patch::Entity { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The document as it was before the newest step.
+    pub(crate) fn before_step(&self) -> Document {
+        let mut before = self.doc.clone();
+        for p in self.undo.last().iter().flat_map(|t| t.patches.iter().rev()) {
+            p.set(&mut before, false);
+        }
+        before
+    }
+
+    /// Read the drawing as it was before the latest step, without copying it
+    /// (#886): the step is taken back, read, and put on again, as undo and
+    /// redo do. `read` gets a shared borrow, so it can't change what is put
+    /// back.
+    pub(crate) fn read_before_step<T>(&mut self, read: impl FnOnce(&Document) -> T) -> T {
+        let patches = self.undo.last().map_or(&[][..], |t| t.patches.as_slice());
+        for p in patches.iter().rev() {
+            p.set(&mut self.doc, false);
+        }
+        let out = read(&self.doc);
+        for p in patches {
+            p.set(&mut self.doc, true);
+        }
+        out
     }
 
     /// Record everything that changed since `start` as **one** undo step.
@@ -2958,6 +3010,7 @@ impl Editor {
         solution_patches(&mut self.doc, start, &mut Vec::new())?;
         let mut patches = Vec::new();
         solution_patches(&mut self.doc, &end, &mut patches)?;
+        self.stepped = !patches.is_empty();
         if !patches.is_empty() {
             self.undo.push(Transaction {
                 label: label.to_owned(),

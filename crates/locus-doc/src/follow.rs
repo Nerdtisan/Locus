@@ -275,6 +275,36 @@ pub(crate) fn lost(outlines: &Outlines, b: &Boolean) -> bool {
     })
 }
 
+/// `f` without the shapes made of nothing `picked` was: drawn since, their
+/// faces are among the sources only for lying inside one, and following them
+/// would take their lines out of the cut (#870). A side left with none keeps
+/// what it had.
+pub(crate) fn without_later(f: &mut Follow, picked: &crate::boolean::Picked) {
+    let own: BTreeSet<u64> = picked
+        .targets
+        .iter()
+        .chain(&picked.tools)
+        .flat_map(|a| a.key.bounds.iter().copied())
+        .chain(picked.removes.iter().copied())
+        .collect();
+    if own.is_empty() {
+        return;
+    }
+    for side in [&mut f.targets, &mut f.tools] {
+        let kept: Vec<Source> = side
+            .iter()
+            .filter(|s| match s {
+                Source::Shape { outline, .. } => outline.iter().any(|c| own.contains(c)),
+                Source::Region(_) => true,
+            })
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            *side = kept;
+        }
+    }
+}
+
 /// The area inside `faces`, holes of the faces included.
 fn area_of(faces: &[Region]) -> Area {
     Area {

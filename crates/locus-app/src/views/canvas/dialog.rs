@@ -10,6 +10,8 @@
 //! Cancel and a primary OK. It floats over the canvas, so the pointer over
 //! it never reaches the canvas.
 
+use locus_doc::{Document, EntityId, Geom};
+
 use egui::{Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, vec2};
 
 /// The mockup's dialog width (`.dlg{width:268px}`); Text is 320.
@@ -34,6 +36,19 @@ pub(crate) fn takes_keys(ctx: &egui::Context, on_canvas: bool) -> bool {
     on_canvas
         || (ctx.data(|d| d.get_temp::<bool>(over_id())) == Some(true)
             && ctx.memory(|m| m.focused()).is_none())
+}
+
+/// The dialog tool's Esc and Enter this frame, consumed. Esc also reaches
+/// it wherever the pointer is, while the drawing has the keyboard (#854).
+pub(crate) fn esc_enter(ctx: &egui::Context, on_canvas: bool, esc_here: bool) -> (bool, bool) {
+    use egui::{Key, Modifiers};
+    let both = takes_keys(ctx, on_canvas);
+    ctx.input_mut(|i| {
+        (
+            (both || esc_here) && i.consume_key(Modifiers::NONE, Key::Escape),
+            both && i.consume_key(Modifiers::NONE, Key::Enter),
+        )
+    })
 }
 
 /// What a dialog shows in its header.
@@ -221,6 +236,24 @@ pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
+    }
+}
+
+/// What an Objects box says of the selected `ids` (#874): the curves among
+/// them, their points not counted; points alone are called points.
+pub(crate) fn objects(doc: &Document, ids: impl IntoIterator<Item = EntityId>) -> String {
+    let (mut curves, mut points) = (0, 0);
+    for id in ids {
+        match doc.entity(id).map(|e| &e.geom) {
+            Some(Geom::Point { .. }) => points += 1,
+            Some(_) => curves += 1,
+            None => {}
+        }
+    }
+    match (curves, points) {
+        (0, 0) => "Select geometry".to_owned(),
+        (0, n) => count(n, "point", "points"),
+        (n, _) => count(n, "curve", "curves"),
     }
 }
 

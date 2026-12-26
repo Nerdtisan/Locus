@@ -282,10 +282,10 @@ impl AppState {
             .and_then(|l| doc.image(l))
             .map_or(0.0, |img| img.placement.rotation);
         // Keys first, consumed, so Select's own Esc / Enter don't see them.
-        if super::dialog::takes_keys(ui.ctx(), over)
+        let both = super::dialog::takes_keys(ui.ctx(), over)
             || !self.tools.typed.is_empty()
-            || self.tools.transform.grip.is_some()
-        {
+            || self.tools.transform.grip.is_some();
+        if both || (self.view.esc_here && ui.input(|i| i.key_pressed(Key::Escape))) {
             let (esc, enter, text, back) = ui.ctx().input_mut(|i| {
                 let text: String = i
                     .events
@@ -558,10 +558,9 @@ impl AppState {
                 dialog::row(ui, "Objects", |ui| {
                     let text = if reference.is_some() {
                         "Reference".to_owned()
-                    } else if selected == 0 {
-                        "Select geometry".to_owned()
                     } else {
-                        dialog::count(selected, "curve", "curves")
+                        let doc = self.doc.sketcher.document();
+                        dialog::objects(doc, self.selection.items.iter())
                     };
                     clear = dialog::selection(ui, &text, has_target, !has_target).1;
                 });

@@ -22,6 +22,7 @@ use locus_doc::{
 use locus_export::library::{LibDash, LibStrokes, Library};
 use locus_region::RegionKey;
 use locus_stroke::{DEFAULT_MITER, MAX_MITER, MIN_MITER, ProfilePreset, WidthProfile};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One field across the selection: `None` when the objects differ.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -115,6 +116,25 @@ fn set_by_the_brush(ui: &mut Ui, s: &Shared, why: &str) -> bool {
         ui.end_row();
     }
     brushed
+}
+
+/// One `SetBooleanResult` for each of `ids`, its outline patched.
+fn result_commands(
+    doc: &Document,
+    ids: &[locus_doc::BooleanId],
+    patch: impl Fn(&Style) -> StylePatch,
+) -> Vec<Command> {
+    ids.iter()
+        .filter_map(|id| {
+            let mut result = doc.boolean(*id)?.result.clone()?;
+            let each = patch(&result.style);
+            result.style = result.style.patched(&each);
+            Some(Command::SetBooleanResult {
+                id: *id,
+                result: Some(result),
+            })
+        })
+        .collect()
 }
 
 /// The entities a style edit applies to: the selection without bare points,
@@ -322,6 +342,17 @@ pub(crate) const PENDING: &str = "locus.style.pending";
 /// A held edit of boolean results' outline style (#602).
 const RESULT_PENDING: &str = "locus.result_style.pending";
 
+/// Whose line settings a selection of curves stands for (#878). With Keep
+/// sources off a joined shape draws its outline itself, not its sources.
+struct LineTargets {
+    /// Curves that draw themselves.
+    own: Vec<EntityId>,
+    /// Joined shapes whose outline a selected curve forms.
+    joined: Vec<locus_doc::BooleanId>,
+    /// Selected curves inside a joined shape, which draw nothing.
+    inside: usize,
+}
+
 impl AppState {
     /// The Style section: the selection's style, or the current style.
     pub(crate) fn style_ui(&mut self, ui: &mut Ui, edit_all: &mut bool, lib: &mut Library) {
@@ -384,18 +415,44 @@ impl AppState {
         edit_all: &mut bool,
         lib: &mut Library,
     ) {
+        let LineTargets {
+            own,
+            joined,
+            inside,
+        } = self.line_targets(&ids);
+        if !joined.is_empty() {
+            ui.strong("Joined shape's outline");
+            if !own.is_empty() {
+                ui.weak("A change also goes to the other selected lines.");
+            }
+        }
+        if inside > 0 {
+            ui.weak(match inside {
+                1 => "A selected line is inside a joined shape, so it isn't drawn.".to_owned(),
+                n => format!("{n} selected lines are inside a joined shape, so they aren't drawn."),
+            });
+        }
+        if own.is_empty() {
+            self.outline_fields(ui, &joined, lib);
+            return;
+        }
         let doc = self.doc.sketcher.document();
-        let styles: Vec<Style> = ids
+        let styles: Vec<Style> = own
             .iter()
             .filter_map(|id| doc.entity(*id).map(|e| e.style.clone()))
+            .chain(
+                joined
+                    .iter()
+                    .filter_map(|id| Some(doc.boolean(*id)?.result.as_ref()?.style.clone())),
+            )
             .collect();
-        let layer_colour = ids
+        let layer_colour = own
             .first()
             .and_then(|id| doc.entity(*id))
             .and_then(|e| doc.layer(e.layer))
             .map_or([0, 0, 0], |l| l.colour);
-        let machine = on_machine_layer(doc, &ids);
-        let (reaches, split, overlaps) = self.path_facts(&ids);
+        let machine = on_machine_layer(doc, &own);
+        let (reaches, split, overlaps) = self.path_facts(&own);
         let doc = self.doc.sketcher.document();
         let keeps = doc.keeps_overlaps();
         let key = egui::Id::unique(PENDING);
@@ -474,12 +531,12 @@ impl AppState {
         if machine {
             ui.weak("Cut, Score, Engrave and Drag-knife layers export in the machine profile's colour and hairline.");
         }
-        if let Some(sentence) = machine_row(doc, &ids) {
+        if let Some(sentence) = machine_row(doc, &own) {
             ui.weak(sentence);
         }
         // The layer's Stroke styles, switchable right here (#502).
         let mut switch = None;
-        if let Some((layer, cur)) = machine_layer(doc, &ids) {
+        if let Some((layer, cur)) = machine_layer(doc, &own) {
             ui.horizontal(|ui| {
                 ui.label("Stroke styles");
                 for (v, label) in [
@@ -502,10 +559,10 @@ impl AppState {
             self.apply_reporting(&Command::SetKeepOverlaps { on: !keeps });
         }
         if one_style {
-            self.one_style_for_path(&ids);
+            self.one_style_for_path(&own);
         }
         if let Some(ask) = ask {
-            self.brush_ask(&ids, ask);
+            self.brush_ask(&own, ask);
         }
         if let Some(preset) = scaled {
             self.apply_scaled_strokes(&ids, &preset);
@@ -542,6 +599,17 @@ impl AppState {
             .filter_map(|k| locus_doc::boolean::result_of(doc, k))
             .collect();
         ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        ui.separator();
+        crate::views::properties::section(ui, "Outline", |_| {});
+        self.outline_fields(ui, &ids, lib);
+    }
+
+    /// The fields of the outline of booleans `ids`' results.
+    fn outline_fields(&mut self, ui: &mut Ui, ids: &[locus_doc::BooleanId], lib: &mut Library) {
+        let doc = self.doc.sketcher.document();
         let styles: Vec<Style> = ids
             .iter()
             .filter_map(|id| doc.boolean(*id)?.result.as_ref().map(|r| r.style.clone()))
@@ -550,16 +618,17 @@ impl AppState {
             return;
         }
         let layer_colour = self
-            .selection
-            .regions
-            .selected
+            .doc
+            .sketcher
+            .regions()
             .iter()
-            .find_map(|k| self.region(k))
+            .find(|r| {
+                locus_doc::boolean::result_of(doc, &r.key).is_some_and(|id| ids.contains(&id))
+            })
             .and_then(|r| locus_doc::regions::layer_of(doc, r))
             .and_then(|l| doc.layer(l))
             .map_or([0, 0, 0], |l| l.colour);
-        ui.separator();
-        crate::views::properties::section(ui, "Outline", |_| {});
+        let ids = ids.to_vec();
         let key = egui::Id::unique(RESULT_PENDING);
         let mut pending: StylePatch = ui
             .data(|d| d.get_temp::<(Vec<locus_doc::BooleanId>, StylePatch)>(key))
@@ -593,8 +662,9 @@ impl AppState {
     /// Give each of `ids` a saved preset's extra strokes at its own width
     /// (#721), as one undo step.
     fn apply_scaled_strokes(&mut self, ids: &[EntityId], preset: &LibStrokes) {
+        let LineTargets { own, joined, .. } = self.line_targets(ids);
         let doc = self.doc.sketcher.document();
-        let commands: Vec<Command> = ids
+        let mut commands: Vec<Command> = own
             .iter()
             .filter_map(|id| {
                 Some(Command::SetStyle {
@@ -603,11 +673,15 @@ impl AppState {
                 })
             })
             .collect();
+        commands.extend(result_commands(doc, &joined, |s| scaled_patch(preset, s)));
         if !commands.is_empty() {
             self.apply_reporting(&Command::Compound {
                 label: "Change style".to_owned(),
                 commands,
             });
+        }
+        if !joined.is_empty() {
+            self.rebuild();
         }
     }
 
@@ -616,19 +690,7 @@ impl AppState {
         ids: &[locus_doc::BooleanId],
         patch: impl Fn(&Style) -> StylePatch,
     ) {
-        let doc = self.doc.sketcher.document();
-        let commands: Vec<Command> = ids
-            .iter()
-            .filter_map(|id| {
-                let mut result = doc.boolean(*id)?.result.clone()?;
-                let each = patch(&result.style);
-                result.style = result.style.patched(&each);
-                Some(Command::SetBooleanResult {
-                    id: *id,
-                    result: Some(result),
-                })
-            })
-            .collect();
+        let commands = result_commands(self.doc.sketcher.document(), ids, patch);
         if commands.is_empty() {
             return;
         }
@@ -674,13 +736,93 @@ impl AppState {
     /// step). A profile that isn't **This curve** reaches the whole chain of
     /// every selected curve (#527), so a connected outline is one stroke.
     pub(crate) fn apply_style_patch(&mut self, ids: &[EntityId], patch: StylePatch) {
-        let entities = profile_targets(
+        let LineTargets { own, joined, .. } = self.line_targets(ids);
+        let mut entities = profile_targets(
             self.doc.sketcher.document(),
-            ids,
+            &own,
             &patch,
             self.view.path_alone,
         );
-        self.apply_reporting(&Command::SetStyle { entities, patch });
+        // A path must not reach into the sources a joined shape replaced.
+        let replaced = self.doc.sketcher.replaced();
+        entities.retain(|e| own.contains(e) || !replaced.curves.contains(e));
+        self.set_line_style(entities, &joined, patch);
+    }
+
+    /// `patch` on `entities` and on the outlines of booleans `joined`, as
+    /// one undo step.
+    fn set_line_style(
+        &mut self,
+        entities: Vec<EntityId>,
+        joined: &[locus_doc::BooleanId],
+        patch: StylePatch,
+    ) {
+        if joined.is_empty() {
+            if !entities.is_empty() {
+                self.apply_reporting(&Command::SetStyle { entities, patch });
+            }
+            return;
+        }
+        let mut commands = result_commands(self.doc.sketcher.document(), joined, |_| patch.clone());
+        if !entities.is_empty() {
+            commands.push(Command::SetStyle { entities, patch });
+        }
+        self.apply_reporting(&Command::Compound {
+            label: "Outline style".to_owned(),
+            commands,
+        });
+        self.rebuild();
+    }
+
+    /// Sorts the curves `ids` into those that draw themselves, those that
+    /// form a joined shape's outline and those inside one (#878). A curve can
+    /// be both of the first two: partly its own line, partly the outline.
+    fn line_targets(&self, ids: &[EntityId]) -> LineTargets {
+        let mut out = LineTargets {
+            own: Vec::new(),
+            joined: Vec::new(),
+            inside: 0,
+        };
+        let doc = self.doc.sketcher.document();
+        let replaces = |id| {
+            doc.boolean(id)
+                .and_then(|b| b.result.as_ref())
+                .is_some_and(|r| !r.keep_sources)
+        };
+        if !doc.booleans().keys().any(|id| replaces(*id)) {
+            out.own = ids.to_vec();
+            return out;
+        }
+        let replaced = self.doc.sketcher.replaced();
+        let picked: HashSet<u64> = ids.iter().map(|id| id.get()).collect();
+        let mut forms: HashMap<u64, Vec<locus_doc::BooleanId>> = HashMap::new();
+        for r in self.doc.sketcher.regions() {
+            let Some(id) = locus_doc::boolean::result_of(doc, &r.key).filter(|id| replaces(*id))
+            else {
+                continue;
+            };
+            for e in std::iter::once(&r.outer)
+                .chain(&r.holes)
+                .flat_map(|l| &l.edges)
+                .filter(|e| picked.contains(&e.source))
+            {
+                forms.entry(e.source).or_default().push(id);
+            }
+        }
+        let mut joined = BTreeSet::new();
+        for &id in ids {
+            let draws = !replaced.curves.contains(&id);
+            match forms.get(&id.get()) {
+                Some(of) => joined.extend(of.iter().copied()),
+                None if !draws => out.inside += 1,
+                None => {}
+            }
+            if draws {
+                out.own.push(id);
+            }
+        }
+        out.joined = joined.into_iter().collect();
+        out
     }
 
     /// **Use one style for this path** (#619): every curve of the selected
@@ -756,6 +898,41 @@ impl AppState {
             .map(|f| pending.apply(f.clone(), fallback))
             .collect();
         let mut edit = region_fields(ui, &shown, fallback);
+        // #889: say when the colour beside Fill is for the screen only.
+        let mut notes: Vec<String> = Vec::new();
+        for (k, f) in keys.iter().zip(&shown) {
+            let Some(f) = f.as_ref().filter(|f| f.painted().is_some()) else {
+                continue;
+            };
+            let layer = self
+                .region(k)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|id| doc.layer(id));
+            let hatched = f.gradient.as_deref().is_some_and(|g| {
+                matches!(
+                    g.machine,
+                    locus_doc::gradient::GradientMachine::Hatch { .. }
+                )
+            });
+            if let Some(note) = layer.and_then(|l| screen_only_note(&l.operation, hatched))
+                && !notes.contains(&note)
+            {
+                notes.push(note);
+            }
+        }
+        // A scope is one widget however many notes it holds, so those after
+        // it keep their ids and the keyboard its place (#854).
+        ui.scope(|ui| {
+            for note in notes {
+                let text = egui::RichText::new(note).color(ui.visuals().warn_fg_color);
+                // Focusable, so the keyboard and a screen reader come to it.
+                ui.add(
+                    egui::Label::new(text)
+                        .wrap()
+                        .sense(egui::Sense::focusable_noninteractive()),
+                );
+            }
+        });
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
@@ -885,11 +1062,18 @@ impl AppState {
     /// is selected. Points have no style and are ignored.
     pub(crate) fn eyedrop(&mut self, from: EntityId) {
         self.tools.eyedropper = false;
+        // A line forming a joined outline looks as the outline does (#878).
+        let picked = self.line_targets(&[from]);
         let doc = self.doc.sketcher.document();
+        let shown = picked
+            .joined
+            .first()
+            .filter(|_| picked.own.is_empty())
+            .and_then(|id| Some(doc.boolean(*id)?.result.as_ref()?.style.clone()));
         let Some(style) = doc
             .entity(from)
             .filter(|e| !matches!(e.geom, Geom::Point { .. }))
-            .map(|e| e.style.clone())
+            .map(|e| shown.unwrap_or_else(|| e.style.clone()))
         else {
             return;
         };
@@ -900,10 +1084,8 @@ impl AppState {
         if self.selection.items.is_empty() {
             self.doc.current_style = style;
         } else if !ids.is_empty() {
-            self.apply_reporting(&Command::SetStyle {
-                entities: ids,
-                patch: StylePatch::all(style),
-            });
+            let LineTargets { own, joined, .. } = self.line_targets(&ids);
+            self.set_line_style(own, &joined, StylePatch::all(style));
         }
     }
 }
@@ -1058,6 +1240,30 @@ impl FillPatch {
             }
         }
     }
+}
+
+/// What to say beside Fill (#889): a layer that isn't a Draw layer writes no
+/// fill colour (SPEC §6.3, §7). `hatched`: the fill is a gradient with hatch
+/// settings, which an Engrave layer can engrave as lines.
+fn screen_only_note(op: &locus_doc::Operation, hatched: bool) -> Option<String> {
+    use locus_doc::Operation;
+    if matches!(op, Operation::Draw | Operation::Reference) {
+        return None;
+    }
+    let kind = op.kind().name();
+    let why = if hatched && locus_export::engraves_hatch(op) {
+        format!(
+            "because the layer is {kind}: a hatched gradient is engraved as lines, not as colour"
+        )
+    } else if matches!(op, Operation::Engrave(_)) {
+        format!("because the layer is {kind}: its own settings decide what is engraved")
+    } else {
+        format!("because the layer is {kind}")
+    };
+    Some(format!(
+        "This colour shows on screen only and isn't exported, {why}. \
+         To export it to SVG, PDF or PNG, change the layer to Draw."
+    ))
 }
 
 /// The region Fill fields: on/off, colour and opacity, "—" where the
@@ -1857,9 +2063,11 @@ fn strokes_row(
                         .or(built.map(|(n, _)| *n))
                         .unwrap_or("Custom")
                 });
-                let combo = crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(("stroke-dash", i)), ui)
-                    .selected_text(name)
-                    .show_ui(ui, |ui| {
+                let combo = crate::theme::pick_one(
+crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(("stroke-dash", i)), ui)
+                    .selected_text(name),
+ui,
+|ui| {
                         if let Some(c) = dash_grid(ui, r.dash.is_none(), r.dash, &lib.dashes) {
                             r.dash = c;
                             changed = true;
@@ -2123,6 +2331,33 @@ mod tests {
         select(&mut c, &[]);
         c.apply_scheme_colour(rgb, true);
         assert_eq!(c.doc.current_style.stroke, locus_doc::Stroke::Colour(rgb));
+    }
+
+    /// #889: the line beside Fill, for each layer operation.
+    #[test]
+    fn the_screen_only_note_is_right_for_each_layer_operation() {
+        use locus_doc::OperationKind;
+        for kind in OperationKind::ALL {
+            let op = kind.default_operation();
+            for hatched in [false, true] {
+                let note = screen_only_note(&op, hatched);
+                if matches!(kind, OperationKind::Draw | OperationKind::Reference) {
+                    assert_eq!(note, None);
+                    continue;
+                }
+                let Some(note) = note else {
+                    panic!("no note for {}", kind.name());
+                };
+                assert!(note.contains("isn't exported"), "{note}");
+                assert!(note.contains(kind.name()), "{note}");
+                assert!(note.contains("change the layer to Draw"), "{note}");
+                assert_eq!(
+                    note.contains("engraved as lines"),
+                    hatched && kind == OperationKind::Engrave,
+                    "{note}"
+                );
+            }
+        }
     }
 
     /// #451, #388: a region's fill goes off and on keeping its colour; one
@@ -3064,6 +3299,205 @@ mod tests {
             },
         );
         assert!(stroked(&c) < shown);
+    }
+
+    /// A (0,0)–(40,30) and B (20,10)–(60,20) as one Union: B's left side
+    /// is inside it. Also a loose line. Returns the boolean, A's left side,
+    /// B's left side and the loose line.
+    #[allow(clippy::unwrap_used)]
+    fn joined_squares() -> (AppState, locus_doc::BooleanId, [EntityId; 3]) {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 20.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Line);
+        for p in [(80.0, 0.0), (80.0, 30.0)] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(50.0, 15.0)).unwrap();
+        c.selection.regions.selected.insert(a);
+        c.start_combine(locus_region::BoolOp::Union);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        c.selection.regions.selected.clear();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let upright = |x: f64| {
+            let doc = c.document();
+            let at = |p| {
+                doc.entity(p).and_then(|e| match e.geom {
+                    Geom::Point { pos } => Some(pos),
+                    _ => None,
+                })
+            };
+            doc.entities()
+                .iter()
+                .find(|(_, e)| {
+                    matches!(e.geom, Geom::Line { start, end }
+                        if [start, end].iter().all(|&p| at(p).is_some_and(|q| (q.x - x).abs() < 1e-9)))
+                })
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+        let lines = [upright(0.0), upright(20.0), upright(80.0)];
+        (c, id, lines)
+    }
+
+    fn outputs(c: &AppState) -> (Vec<u8>, Vec<u8>, String, String) {
+        let lb = locus_export::profile::find("lightburn", &[]);
+        (
+            locus_export::to_svg(c.document()),
+            locus_export::to_dxf(c.document()),
+            // What Machine preview runs.
+            format!(
+                "{:?}",
+                locus_export::prepare_for(c.document(), false, lb.as_ref())
+                    .model
+                    .layers
+                    .iter()
+                    .map(|l| &l.paths)
+                    .collect::<Vec<_>>()
+            ),
+            // What the canvas strokes.
+            format!(
+                "{:?}",
+                c.doc
+                    .scene
+                    .results
+                    .iter()
+                    .map(|r| &r.style)
+                    .collect::<Vec<_>>()
+            ),
+        )
+    }
+
+    /// #878: with Keep sources off, a line that forms a joined shape's
+    /// outline doesn't draw, so its line settings are the joined outline's:
+    /// canvas, SVG, DXF and Machine preview change as for the Outline
+    /// section, the line itself doesn't, and one undo puts it back.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_line_forming_a_joined_outline_styles_the_outline() {
+        let patches = [
+            StylePatch {
+                stroke_on: Some(false),
+                ..StylePatch::default()
+            },
+            StylePatch {
+                stroke: Some(Stroke::Colour([200, 0, 0])),
+                ..StylePatch::default()
+            },
+            StylePatch {
+                width: Some(2.0),
+                ..StylePatch::default()
+            },
+            StylePatch {
+                pen: Some(3),
+                ..StylePatch::default()
+            },
+        ];
+        let (mut c, id, [left, inner, loose]) = joined_squares();
+        let styles = |c: &AppState| {
+            (
+                c.document().entity(left).unwrap().style.clone(),
+                c.document().entity(inner).unwrap().style.clone(),
+                c.document().entity(loose).unwrap().style.clone(),
+                c.document()
+                    .boolean(id)
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .style
+                    .clone(),
+            )
+        };
+        let pieces = |c: &AppState| {
+            (
+                c.doc.sketcher.regions().len(),
+                c.doc.sketcher.replaced().pieces.list.len(),
+            )
+        };
+        for patch in patches {
+            let (before, out_before, divided) = (styles(&c), outputs(&c), pieces(&c));
+            c.apply_result_style(&[id], patch.clone());
+            let (wanted, out_wanted) = (styles(&c), outputs(&c));
+            c.undo();
+            // The line forming the outline, with a line inside the shape and
+            // a loose one: each its own way.
+            c.apply_style_patch(&[left, inner, loose], patch.clone());
+            let after = styles(&c);
+            assert_eq!(after.0, before.0, "the source line: {patch:?}");
+            assert_eq!(after.1, before.1, "the line inside: {patch:?}");
+            assert_ne!(after.2, before.2, "the loose line: {patch:?}");
+            assert_eq!(after.3, wanted.3, "the joined outline: {patch:?}");
+            c.undo();
+            assert_eq!(styles(&c), before, "one step: {patch:?}");
+            assert_eq!(outputs(&c), out_before, "{patch:?}");
+            c.apply_style_patch(&[left], patch.clone());
+            assert_eq!(outputs(&c), out_wanted, "{patch:?}");
+            assert_eq!(pieces(&c), divided, "still divided: {patch:?}");
+            c.undo();
+        }
+        // Keep sources on: the sources draw, so the line takes the change.
+        let mut result = c.document().boolean(id).unwrap().result.clone().unwrap();
+        result.keep_sources = true;
+        assert!(c.apply_reporting(&Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        }));
+        c.rebuild();
+        let before = styles(&c);
+        c.apply_style_patch(
+            &[left],
+            StylePatch {
+                width: Some(2.0),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(styles(&c).0.width, 2.0);
+        assert_eq!(styles(&c).3, before.3);
+    }
+
+    /// #878: the Inspector says whose settings it shows.
+    #[test]
+    fn the_inspector_names_a_joined_outline_and_a_line_inside() {
+        let (mut c, _, [left, inner, loose]) = joined_squares();
+        let mut texts = |picked: &[EntityId]| {
+            c.selection.items.set_all(picked.iter().copied());
+            let ctx = egui::Context::default();
+            let mut settings = crate::settings::Settings::default();
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.properties_ui(ui, &mut settings);
+                })
+                .cleared();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let t = texts(&[left]);
+        assert!(t.contains("Joined shape's outline"), "{t}");
+        assert!(t.contains("Show outline"), "{t}");
+        let t = texts(&[inner]);
+        assert!(t.contains("inside a joined shape"), "{t}");
+        assert!(!t.contains("Show outline"), "{t}");
+        let t = texts(&[loose]);
+        assert!(!t.contains("oined shape"), "{t}");
+        assert!(t.contains("Show outline"), "{t}");
     }
 
     /// #517: the dash presets are a grid of pictures; a click gives Solid or

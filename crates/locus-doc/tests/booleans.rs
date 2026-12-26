@@ -244,6 +244,7 @@ fn on(keep_sources: bool) -> Option<locus_doc::boolean::BooleanResult> {
     Some(locus_doc::boolean::BooleanResult {
         style: Default::default(),
         keep_sources,
+        fill_over: false,
     })
 }
 
@@ -460,6 +461,7 @@ fn a_results_style_is_checked() {
             ..Default::default()
         },
         keep_sources: false,
+        fill_over: false,
     };
     let set = Command::SetBooleanResult {
         id,

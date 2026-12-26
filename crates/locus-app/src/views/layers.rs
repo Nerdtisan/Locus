@@ -794,6 +794,7 @@ fn operation_chip(
     };
     let r = op_chip::chip(ui, kind, foreign.is_some()).on_hover_text(tip);
     let r = crate::theme::named(r, &format!("{}: operation {}", l.name, kind.name()));
+    let mut picked_here = false;
     egui::Popup::menu(&r)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
@@ -825,6 +826,7 @@ fn operation_chip(
                             });
                             st.op = None;
                         }
+                        picked_here = true;
                         ui.close();
                     }
                 }
@@ -835,10 +837,16 @@ fn operation_chip(
                     .clicked()
                 {
                     st.expanded = if open { None } else { Some(id) };
+                    picked_here = true;
                     ui.close();
                 }
             });
         });
+    // A pick with a key or a screen reader leaves the keyboard on the chip,
+    // as a list does (`theme::pick_one`, #854).
+    if picked_here && !ui.input(|i| i.pointer.any_click()) {
+        r.request_focus();
+    }
 }
 
 /// A layer row's menu: rename, settings, order and delete (design §2).
@@ -925,13 +933,19 @@ fn operation_editor(
         .show(ui, |ui| {
             ui.label("Operation");
             let mut kind = op.kind();
-            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt(("opkind", id.get())), ui)
-                .selected_text(kind.name())
-                .show_ui(ui, |ui| {
+            crate::theme::pick_one(
+                crate::theme::FitsWindow::fits(
+                    egui::ComboBox::from_id_salt(("opkind", id.get())),
+                    ui,
+                )
+                .selected_text(kind.name()),
+                ui,
+                |ui| {
                     for k in crate::views::machine_profile::offered(machine, op.kind()) {
                         ui.selectable_value(&mut kind, k, k.name());
                     }
-                });
+                },
+            );
             if kind != op.kind() {
                 want.commands.push(Command::SetLayerProps {
                     id,
@@ -973,20 +987,23 @@ fn operation_editor(
                     );
                     ui.label("Compensation");
                     let before = p.compensation;
-                    crate::theme::FitsWindow::fits(
-                        egui::ComboBox::from_id_salt(("comp", id.get())),
+                    crate::theme::pick_one(
+                        crate::theme::FitsWindow::fits(
+                            egui::ComboBox::from_id_salt(("comp", id.get())),
+                            ui,
+                        )
+                        .selected_text(format!("{:?}", p.compensation)),
                         ui,
-                    )
-                    .selected_text(format!("{:?}", p.compensation))
-                    .show_ui(ui, |ui| {
-                        for c in [
-                            Compensation::None,
-                            Compensation::Inside,
-                            Compensation::Outside,
-                        ] {
-                            ui.selectable_value(&mut p.compensation, c, format!("{c:?}"));
-                        }
-                    });
+                        |ui| {
+                            for c in [
+                                Compensation::None,
+                                Compensation::Inside,
+                                Compensation::Outside,
+                            ] {
+                                ui.selectable_value(&mut p.compensation, c, format!("{c:?}"));
+                            }
+                        },
+                    );
                     if p.compensation != before {
                         changed = true;
                         done = true;
@@ -1006,48 +1023,54 @@ fn operation_editor(
                     // Mode and overlap rule (#455), as LightBurn has them.
                     ui.label("Mode");
                     let before = (p.mode, p.overlap);
-                    crate::theme::FitsWindow::fits(
-                        egui::ComboBox::from_id_salt(("engrave-mode", id.get())),
+                    crate::theme::pick_one(
+                        crate::theme::FitsWindow::fits(
+                            egui::ComboBox::from_id_salt(("engrave-mode", id.get())),
+                            ui,
+                        )
+                        .selected_text(p.mode.name()),
                         ui,
-                    )
-                    .selected_text(p.mode.name())
-                    .show_ui(ui, |ui| {
-                        for m in locus_doc::EngraveMode::ALL {
-                            let tip = match m {
-                                locus_doc::EngraveMode::Fill => "Hatch the inside, no outline",
-                                locus_doc::EngraveMode::Line => {
-                                    "Trace the outline only: mark an edge"
-                                }
-                                locus_doc::EngraveMode::LineFill => "The outline and the hatch",
-                                locus_doc::EngraveMode::OffsetFill => {
-                                    "Concentric rings, the spacing apart"
-                                }
-                            };
-                            ui.selectable_value(&mut p.mode, m, m.name())
-                                .on_hover_text(tip);
-                        }
-                    });
+                        |ui| {
+                            for m in locus_doc::EngraveMode::ALL {
+                                let tip = match m {
+                                    locus_doc::EngraveMode::Fill => "Hatch the inside, no outline",
+                                    locus_doc::EngraveMode::Line => {
+                                        "Trace the outline only: mark an edge"
+                                    }
+                                    locus_doc::EngraveMode::LineFill => "The outline and the hatch",
+                                    locus_doc::EngraveMode::OffsetFill => {
+                                        "Concentric rings, the spacing apart"
+                                    }
+                                };
+                                ui.selectable_value(&mut p.mode, m, m.name())
+                                    .on_hover_text(tip);
+                            }
+                        },
+                    );
                     ui.end_row();
                     ui.label("Overlaps");
-                    crate::theme::FitsWindow::fits(
-                        egui::ComboBox::from_id_salt(("engrave-overlap", id.get())),
+                    crate::theme::pick_one(
+                        crate::theme::FitsWindow::fits(
+                            egui::ComboBox::from_id_salt(("engrave-overlap", id.get())),
+                            ui,
+                        )
+                        .selected_text(p.overlap.name()),
                         ui,
-                    )
-                    .selected_text(p.overlap.name())
-                    .show_ui(ui, |ui| {
-                        for o in locus_doc::Overlap::ALL {
-                            let tip = match o {
-                                locus_doc::Overlap::EvenOdd => {
-                                    "Overlaps and shapes in shapes are left empty"
-                                }
-                                locus_doc::Overlap::Union => {
-                                    "Overlapping shapes are engraved as one area"
-                                }
-                            };
-                            ui.selectable_value(&mut p.overlap, o, o.name())
-                                .on_hover_text(tip);
-                        }
-                    });
+                        |ui| {
+                            for o in locus_doc::Overlap::ALL {
+                                let tip = match o {
+                                    locus_doc::Overlap::EvenOdd => {
+                                        "Overlaps and shapes in shapes are left empty"
+                                    }
+                                    locus_doc::Overlap::Union => {
+                                        "Overlapping shapes are engraved as one area"
+                                    }
+                                };
+                                ui.selectable_value(&mut p.overlap, o, o.name())
+                                    .on_hover_text(tip);
+                            }
+                        },
+                    );
                     ui.end_row();
                     if (p.mode, p.overlap) != before {
                         changed = true;
@@ -1135,6 +1158,11 @@ fn operation_editor(
 
 #[cfg(test)]
 impl LayersView {
+    pub(crate) fn rename_for_test(&mut self, id: LayerId) {
+        self.rename = Some((id, "Layer".to_owned()));
+    }
+
+    #[cfg(test)]
     pub(crate) fn expanded_for_test(&mut self, id: LayerId) {
         self.expanded = Some(id);
     }

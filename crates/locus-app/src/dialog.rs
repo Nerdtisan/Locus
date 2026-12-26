@@ -189,6 +189,7 @@ impl<'open> Dialog<'open> {
         let new = opening(ctx, ViewportId(id));
         note_moved(ctx, id, new || self.front);
         let shown = w.show(ctx, |ui| {
+            crate::theme::esc_shuts_popups(ui.ctx());
             let held = ui.memory(|m| m.focused()).is_some();
             let r = add(ui);
             take_keyboard(ui, held);
@@ -249,6 +250,7 @@ impl<'open> Dialog<'open> {
             });
             ui.label(RichText::new(title.as_str()).strong());
             ui.add_space(2.0);
+            crate::theme::esc_shuts_popups(ui.ctx());
             add(ui)
         });
         ctx.data_mut(|d| {
@@ -289,6 +291,7 @@ impl<'open> Dialog<'open> {
         let hidden = opening(ctx, id);
         if self.front {
             ask_front(ctx, id);
+            expect_window(ctx, id);
         }
         let builder = ViewportBuilder::default()
             .with_visible(!hidden)
@@ -314,17 +317,23 @@ impl<'open> Dialog<'open> {
                 ui.memory_mut(|m| m.surrender_focus(was));
             }
             note_moved(ui.ctx(), Id::unique(id), afresh);
+            arrived(ui, id, hidden);
             let inner = egui::CentralPanel::default_margins().show(ui, |ui| {
                 block_behind_modal(ui);
                 let held = ui.memory(|m| m.focused()).is_some();
-                let r = add.take().map(|f| f(ui));
+                crate::theme::esc_shuts_popups(ui.ctx());
+                // In a scope of its own: the panel's rect is never smaller
+                // than the window, so only this tells how tall the content
+                // is now, and the window can shrink (#898).
+                let shown = ui.scope(|ui| add.take().map(|f| f(ui)));
                 take_keyboard(ui, held);
-                (r, ui.min_rect())
+                let used = vec2(ui.min_rect().right(), shown.response.rect.bottom());
+                (shown.inner, used)
             });
             let (r, used) = inner.inner;
             // A fixed-size dialog fits its content, as an egui::Window would.
             if fit {
-                let want = (used.max.to_vec2() + Vec2::splat(MARGIN)).max(MIN_SIZE);
+                let want = (used + Vec2::splat(MARGIN)).max(MIN_SIZE);
                 let have = ui.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                 if have.is_some_and(|h| (h - want).length() > 1.0) {
                     ui.ctx().send_viewport_cmd_to(
@@ -354,12 +363,24 @@ impl<'open> Dialog<'open> {
 const ACTED_NOW: &str = "locus-dialog-acted";
 
 /// Something the person did: the keyboard stays where they have it from then
-/// on. Enter and Esc move nothing.
+/// on. Enter and Esc move nothing, and nor does Shift, Ctrl, Alt or AltGr
+/// on its own (#854): Windows is sent an Alt press by winit to bring a window
+/// forward, which no person made.
 fn moved(event: &Event) -> bool {
     match event {
         Event::Key {
             key, pressed: true, ..
-        } => !matches!(key, Key::Enter | Key::Escape),
+        } => !matches!(
+            key,
+            Key::Enter
+                | Key::Escape
+                | Key::ShiftLeft
+                | Key::ShiftRight
+                | Key::ControlLeft
+                | Key::ControlRight
+                | Key::AltLeft
+                | Key::AltRight
+        ),
         Event::PointerButton { pressed: true, .. }
         | Event::Text(_)
         | Event::Paste(_)
@@ -476,11 +497,14 @@ pub(crate) fn keys(ui: &Ui, kind: Confirm, can: bool) -> Option<Answer> {
     if ui.memory(|m| m.focused()).is_some() {
         return None;
     }
+    // #857: a number box gives up the keyboard on Enter and leaves the key
+    // behind. Whoever held it when this pass began had it for their own.
+    let held = crate::theme::held_before_keys(ui.ctx());
     ui.input_mut(|i| {
         if i.consume_key(Modifiers::NONE, Key::Escape) {
             return Some(Answer::Cancel);
         }
-        if !i.consume_key(Modifiers::NONE, Key::Enter) {
+        if !i.consume_key(Modifiers::NONE, Key::Enter) || held {
             return None;
         }
         match kind {
@@ -534,7 +558,8 @@ pub(crate) fn footer(
     ui.separator();
     // One row high, or the right-to-left layout takes the height left.
     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+    let safe_confirm = kind == Confirm::Primary && ok.is_ok();
+    let confirm_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
         let t = crate::theme::tokens(ui);
         let button = match kind {
             Confirm::Primary => {
@@ -555,31 +580,59 @@ pub(crate) fn footer(
         }
         // The safe button has the keyboard when the dialog opens, unless a
         // field already took it (#642). A destructive confirm is not it.
-        let safe_confirm = kind == Confirm::Primary && ok.is_ok();
         if safe_confirm && (handed || claims && nobody) {
             give(&r);
         }
         match ok {
-            Ok(()) if r.clicked() => answer = Some(Answer::Confirm),
+            Ok(()) if r.clicked() => *answer = Some(Answer::Confirm),
             Ok(()) => {}
             Err(why) => {
                 r.on_disabled_hover_text(why);
             }
         }
-        if !cancel.is_empty() {
-            let c = ui.button(cancel);
-            if !safe_confirm && (handed || claims && nobody) {
-                give(&c);
-            }
-            // It was lost on this pass: look again on the next.
-            if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
-                c.ctx.request_repaint();
-            }
-            if c.clicked() {
-                answer = Some(Answer::Cancel);
-            }
+    };
+    let cancel_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
+        if cancel.is_empty() {
+            return;
         }
-    });
+        let c = ui.button(cancel);
+        if !safe_confirm && (handed || claims && nobody) {
+            give(&c);
+        }
+        // It was lost on this pass: look again on the next.
+        if claims && c.enabled() && ui.memory(|m| m.focused()).is_none() {
+            c.ctx.request_repaint();
+        }
+        if c.clicked() {
+            *answer = Some(Answer::Cancel);
+        }
+    };
+    // Tab goes in the order the buttons are drawn, and from nowhere to the
+    // first. Where confirming changes something, that must be Cancel (#854),
+    // so those draw left to right, pushed to the right by hand.
+    if kind == Confirm::Destructive && !cancel.is_empty() {
+        let wide = |ui: &Ui, text: &str| {
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            );
+            galley.size().x + 2.0 * ui.spacing().button_padding.x
+        };
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let used = wide(ui, cancel) + gap + wide(ui, confirm);
+            ui.add_space((ui.available_width() - used).max(0.0));
+            cancel_button(ui, &mut answer);
+            confirm_button(ui, &mut answer);
+        });
+    } else {
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            confirm_button(ui, &mut answer);
+            cancel_button(ui, &mut answer);
+        });
+    }
     answer
 }
 
@@ -678,6 +731,146 @@ pub(crate) fn come_to_front(ctx: &Context, id: ViewportId, hidden: bool) {
     if !hidden && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some() {
         ctx.data_mut(|d| d.insert_temp(Id::unique(ASKED_FRONT), true));
         ctx.send_viewport_cmd_to(id, ViewportCommand::Focus);
+    }
+}
+
+/// A window the person has asked for, which may not have the keyboard yet
+/// (#854). Until it does, what is typed still reaches the main window.
+#[derive(Clone, Copy)]
+struct Coming {
+    /// The window, once it has been drawn.
+    id: Option<ViewportId>,
+    /// When it was asked for.
+    since: f64,
+    /// The last pass that asked for it or drew it.
+    pass: u64,
+    /// Esc was pressed, and is owed to it.
+    esc: bool,
+}
+
+const COMING: &str = "locus-window-coming";
+
+/// How long a window is waited for: if Windows hasn't given it the focus by
+/// then it isn't going to, and the keys are the drawing's again.
+const COMING_LIMIT: f64 = 2.0;
+
+fn coming(ctx: &Context) -> Option<Coming> {
+    ctx.data_mut(|d| d.get_temp(Id::unique(COMING)))
+}
+
+fn set_coming(ctx: &Context, to: Option<Coming>) {
+    ctx.data_mut(|d| match to {
+        Some(c) => {
+            d.insert_temp(Id::unique(COMING), c);
+        }
+        None => d.remove::<Coming>(Id::unique(COMING)),
+    });
+}
+
+/// Call in the main window on the pass the person asks for a window of its
+/// own: the keys are that window's from here (#854). Nothing to do where
+/// windows are drawn inside the main one, as on the web.
+pub(crate) fn window_coming(ctx: &Context) {
+    if ctx.embed_viewports() {
+        return;
+    }
+    let now = Coming {
+        id: None,
+        since: ctx.input(|i| i.time),
+        pass: pass_nr(ctx),
+        esc: false,
+    };
+    set_coming(ctx, Some(now));
+    take_keys_for_it(ctx);
+}
+
+/// Call first in the main window's frame: while a window asked for doesn't
+/// have the keyboard yet, nothing typed reaches the drawing, and Esc is kept
+/// for that window (#854). The wait ends when the window has the focus or
+/// isn't drawn, after [`COMING_LIMIT`], when a question opens, or when the
+/// person clicks in the main window.
+pub(crate) fn hold_for_new_window(ctx: &Context) {
+    let Some(c) = coming(ctx) else {
+        return;
+    };
+    let clicked = ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, Event::PointerButton { pressed: true, .. }))
+    });
+    let over = ctx.input(|i| i.time) - c.since > COMING_LIMIT
+        || pass_nr(ctx) > c.pass.saturating_add(1)
+        || modal_open(ctx)
+        || clicked;
+    if over {
+        set_coming(ctx, None);
+    } else {
+        take_keys_for_it(ctx);
+    }
+}
+
+fn take_keys_for_it(ctx: &Context) {
+    let Some(mut c) = coming(ctx) else {
+        return;
+    };
+    ctx.input_mut(|i| {
+        c.esc |= i.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        i.events.retain(|e| !is_key_event(e));
+    });
+    set_coming(ctx, Some(c));
+}
+
+/// The window `id` has been asked for and is being shown.
+fn expect_window(ctx: &Context, id: ViewportId) {
+    if coming(ctx).is_none_or(|c| c.id.is_some_and(|i| i != id)) {
+        window_coming(ctx);
+    }
+    if let Some(mut c) = coming(ctx) {
+        c.id = Some(id);
+        set_coming(ctx, Some(c));
+        take_keys_for_it(ctx);
+    }
+}
+
+/// Call inside the OS window `id`, before its content: ends the wait once it
+/// has the focus, and hands it the Esc pressed meanwhile.
+fn arrived(ui: &Ui, id: ViewportId, hidden: bool) {
+    let ctx = ui.ctx();
+    let Some(mut c) = coming(ctx).filter(|c| c.id == Some(id)) else {
+        return;
+    };
+    c.pass = pass_nr(ctx);
+    if c.esc && !hidden {
+        // As egui does with a real Esc before the window reads it.
+        ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        ctx.input_mut(|i| {
+            i.events.push(Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        });
+        set_coming(ctx, None);
+    } else if !c.esc && !hidden && ctx.input(|i| i.focused) {
+        set_coming(ctx, None);
+    } else {
+        ctx.request_repaint();
+        set_coming(ctx, Some(c));
     }
 }
 
@@ -919,7 +1112,7 @@ fn note_dialog(ctx: &Context) {
 /// was behind, and someone who can't see the screen would lose their place
 /// (#642). The widget that had the keyboard keeps it: it is the main
 /// window's own state.
-pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
+pub(crate) fn return_focus(ctx: &Context, was_focused: bool) -> bool {
     ctx.data_mut(|d| d.insert_temp(Id::unique(APP_WAS_FOCUSED), was_focused));
     // A modal that has just closed gives the keyboard back to what had it.
     ctx.data_mut(|d| d.remove::<bool>(Id::unique(WAITING)));
@@ -934,8 +1127,8 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
         .data_mut(|d| d.remove_temp::<Vec<ViewportId>>(Id::unique(DRAWN)))
         .unwrap_or_default();
     bring_back(ctx, modals, before_modals, was_focused, drawn);
-    if before_modals > 0
-        && modals == 0
+    let answered = before_modals > 0 && modals == 0;
+    if answered
         && let Some(Some(b)) = ctx.data_mut(|d| d.get_temp::<Option<Id>>(Id::unique(BEFORE)))
     {
         ctx.memory_mut(|m| m.request_focus(b));
@@ -949,6 +1142,7 @@ pub(crate) fn return_focus(ctx: &Context, was_focused: bool) {
     if last > 0 && now == 0 && was_focused {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }
+    answered || now < last
 }
 
 /// Once a frame, from [`return_focus`]: when the last question has closed,
@@ -1055,6 +1249,41 @@ fn first_pass(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|l| l.saturating_add(1) < now)
 }
 
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    fn press(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// #854: a modifier on its own isn't the person acting; what moves the
+    /// keyboard or types still is.
+    #[test]
+    fn a_modifier_alone_is_not_the_person_acting() {
+        for key in [
+            Key::ShiftLeft,
+            Key::ShiftRight,
+            Key::ControlLeft,
+            Key::ControlRight,
+            Key::AltLeft,
+            Key::AltRight,
+        ] {
+            assert!(!moved(&press(key)), "{key:?}");
+        }
+        for key in [Key::Tab, Key::ArrowDown, Key::Space, Key::A] {
+            assert!(moved(&press(key)), "{key:?}");
+        }
+        assert!(moved(&Event::Text("a".to_owned())));
+    }
+}
+
 /// The size a dialog opens at: the one the user left it at, if usable,
 /// else its default. A stored size is bounded (untrusted memory).
 fn opening_size(default: Vec2, remembered: Option<Vec2>) -> Vec2 {
@@ -1089,6 +1318,75 @@ mod tests {
             centred(main, Vec2::new(200.0, 100.0)),
             Pos2::new(500.0, 400.0)
         );
+    }
+
+    /// #857: Enter in a number box applies the number and no more; the next
+    /// one, with nothing holding the keyboard, confirms.
+    #[test]
+    fn enter_in_a_number_box_only_applies_it() {
+        let ctx = Context::default();
+        let mut dpi = 96.0_f64;
+        let mut field = None;
+        let mut frame = |events: Vec<egui::Event>, focus: Option<Id>| {
+            let mut answer = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    Dialog::new("Export").resizable(false).show(ui.ctx(), |ui| {
+                        if let Some(id) = focus {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        field = Some(ui.add(egui::DragValue::new(&mut dpi)).id);
+                        answer = footer(ui, "Export", "Cancel", Confirm::Primary, Ok(()));
+                    });
+                })
+                .cleared();
+            (answer, field, dpi)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let up = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut id = None;
+        for _ in 0..3 {
+            id = frame(Vec::new(), None).1;
+        }
+        // A click first: until the person has moved, the footer keeps the
+        // keyboard on its button (#847).
+        let click = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![click(true)], None);
+        frame(vec![click(false)], None);
+        frame(Vec::new(), id);
+        frame(Vec::new(), None);
+        frame(vec![egui::Event::Text("300".to_owned())], None);
+        let (answer, _, value) = frame(vec![key(Key::Enter)], None);
+        assert_eq!(answer, None, "Enter in the box exported");
+        assert_eq!(value, 300.0, "the number was applied");
+        frame(vec![up(Key::Enter)], None);
+        let (answer, ..) = frame(vec![key(Key::Enter)], None);
+        assert_eq!(answer, Some(Answer::Confirm), "the next Enter exports");
     }
 
     /// #361: a resizable dialog without a size opens roomy, not 360 × 160;
@@ -1311,6 +1609,27 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    /// #854: a destructive dialog draws Cancel first, so Tab from nowhere
+    /// lands on it, and its buttons still end at the right edge.
+    #[test]
+    fn destructive_buttons_are_in_reading_order_at_the_right() {
+        let bounds = |title: &str| {
+            let ctx = Context::default();
+            let tree = tree_of(&ctx, title, "Sure?", &["Yes, do it", "No"]);
+            ["Yes, do it", "No"].map(|label| {
+                let id = tree.find(egui::accesskit::Role::Button, label);
+                let Some(bounds) = id.and_then(|id| tree.nodes[&id].bounds()) else {
+                    panic!("no button {label}");
+                };
+                bounds
+            })
+        };
+        let [yes, no] = bounds("Delete layer");
+        let [primary, _] = bounds("Update layers");
+        assert!(no.x1 < yes.x0, "Cancel is on the left: {no:?} {yes:?}");
+        assert!((yes.x1 - primary.x1).abs() < 1.0, "{yes:?} {primary:?}");
     }
 
     /// One frame as the app draws it: keys held back for the app, the
@@ -1706,5 +2025,73 @@ mod tests {
             let near = &text[i..(i + call.len() + 140).min(text.len())];
             assert!(near.contains(".short()"), "{file}: {call} is not .short()");
         }
+    }
+}
+
+#[cfg(test)]
+mod fits_content {
+    use super::*;
+    use crate::testutil::Cleared as _;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Does what a window system would with a pass's resize requests.
+    fn resize(out: &egui::FullOutput, size: &Cell<Vec2>) {
+        for c in out.viewport_output.values().flat_map(|v| &v.commands) {
+            if let ViewportCommand::InnerSize(want) = c {
+                size.set(*want);
+            }
+        }
+    }
+
+    /// #898: a fixed-size window gets shorter when its content does.
+    #[test]
+    fn a_window_shrinks_again() {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let size = Rc::new(Cell::new(vec2(360.0, 160.0)));
+        let window = Rc::clone(&size);
+        Context::set_immediate_viewport_renderer(move |ctx, child| {
+            let id = child.ids.this;
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, window.get());
+            let info = egui::ViewportInfo {
+                inner_rect: Some(rect),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, info)).collect(),
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut show = child.viewport_ui_cb;
+            let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+            resize(&out, &window);
+        });
+        let height = |rows: usize| {
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    ..Default::default()
+                };
+                let out = ctx
+                    .run_ui(input, |ui| {
+                        Dialog::new("Fits").resizable(false).show(ui.ctx(), |ui| {
+                            for n in 0..rows {
+                                ui.label(format!("Row {n}"));
+                            }
+                            ui.separator();
+                        });
+                    })
+                    .cleared();
+                resize(&out, &size);
+            }
+            size.get().y
+        };
+        let few = height(3);
+        let many = height(20);
+        assert!(many > few + 200.0, "{few} {many}");
+        let again = height(3);
+        assert!((again - few).abs() <= 1.0, "{few} {many} {again}");
     }
 }

@@ -16,6 +16,7 @@ use crate::document::Document;
 use crate::error::DocError;
 use crate::ids::{BooleanId, EntityId};
 use crate::style::Style;
+use locus_geom::{EXPORT_TOL, Vec2};
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey, boolean};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +100,29 @@ pub struct BooleanResult {
     /// Leave the sources painted and exported too (off by default).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_sources: bool,
+    /// **Fill over holes** (#870, v55): the result runs across closed shapes
+    /// inside it that were not picked. Off, they are left out of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_over: bool,
+}
+
+/// **Fill over holes** as a new joined shape starts (#870, owner's decision).
+pub const FILL_OVER: bool = false;
+
+/// Files before v55 (#870): a following boolean covered what was drawn inside
+/// it, so it loads ticked. Not one with a hole picked with a shape, which was
+/// empty: one box can't keep both, and it loads unticked like any other.
+pub(crate) fn migrate_fill_over(doc: &mut Document) {
+    for b in doc.booleans.values_mut() {
+        let covered = b.follow.as_ref().is_some_and(|f| {
+            f.sources().all(
+                |s| !matches!(s, crate::follow::Source::Shape { holes, .. } if !holes.is_empty()),
+            )
+        });
+        if covered && let Some(r) = &mut b.result {
+            r.fill_over = true;
+        }
+    }
 }
 
 impl BooleanResult {
@@ -317,6 +341,11 @@ pub(crate) fn add_results(
     // Letters cut out of the sources (#564), as `Sketcher` evaluates them.
     let cut = crate::text_regions::cut_out(doc, regions);
     let base = regions.len();
+    // Unpicked shapes inside the picks (#870).
+    let met = crate::holes::met(doc, &|k| {
+        let i = regions.binary_search_by(|r| r.key.cmp(k)).ok()?;
+        Some(regions[i].to_area().loops)
+    });
     let mut added: Vec<Region> = Vec::new();
     loop {
         let ready: Vec<BooleanId> = pending
@@ -347,7 +376,10 @@ pub(crate) fn add_results(
                     .find(|r| r.key == *k)
                     .map(|r| r.to_area().loops)
             });
-            if let Ok(area) = found {
+            if let Ok(mut area) = found {
+                if let Some(m) = met.get(&id) {
+                    area = crate::holes::applied(area, m);
+                }
                 added.extend(result_regions(id, &area));
             }
         }
@@ -355,6 +387,22 @@ pub(crate) fn add_results(
     debug_assert_eq!(regions.len(), base);
     regions.extend(added);
     regions.sort_by(|a, b| a.key.cmp(&b.key));
+}
+
+/// The booleans with a result that have none now, as
+/// [`crate::regions::regions`] sees them (#868): a source is gone, or a
+/// followed outline no longer closes.
+#[must_use]
+pub fn broken(doc: &Document, regions: &[Region]) -> Vec<BooleanId> {
+    let outlines = crate::follow::Outlines::of(doc);
+    doc.booleans()
+        .iter()
+        .filter(|(_, b)| {
+            b.result.is_some()
+                && (crate::follow::lost(&outlines, b) || b.evaluate(regions, &[]).is_err())
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// `area` as boolean `id`'s result regions: one per outer loop, with the
@@ -419,9 +467,93 @@ pub struct Replaced {
     pub sources: BTreeSet<EntityId>,
     /// How many curves were projected to work this out.
     pub projected: usize,
+    /// The unpicked shapes a result holds or crosses (#870).
+    pub met: Vec<crate::holes::Across>,
+    /// What visible lines close off where lines are hidden (#870).
+    pub pieces: crate::pieces::Pieces,
+    /// Where each result's drawn shapes turn, by x: found once, as a traced
+    /// drawing has thousands and every loop of a result asks.
+    corners: std::sync::OnceLock<BTreeMap<BooleanId, Vec<Vec2>>>,
 }
 
 impl Replaced {
+    /// Whether `seg`, part of boolean `id`'s outline, runs along a shape
+    /// that wasn't picked and is still drawn whole (#870), so the result
+    /// doesn't draw it a second time.
+    #[must_use]
+    pub fn along_unpicked(&self, doc: &Document, id: BooleanId, seg: &locus_region::Seg) -> bool {
+        let at = [0.25, 0.5, 0.75].map(|t| seg.at(t));
+        self.met
+            .iter()
+            .filter(|m| m.boolean == id)
+            .any(|m| at.iter().all(|&p| m.draws(doc, self, p)))
+    }
+
+    /// Whether `e` is a line of a shape that draws itself on result `id`. An
+    /// outline edge can take such a line's name and run on past it, so only
+    /// where it lies says which part that shape draws.
+    #[must_use]
+    pub fn is_unpicked_line(&self, id: BooleanId, e: EntityId) -> bool {
+        self.met
+            .iter()
+            .any(|m| m.boolean == id && m.drawn && m.entities.contains(&e))
+    }
+
+    /// `l`, its edges cut where a shape that draws itself turns off them: one
+    /// edge can run on past such a shape's side, and only the part along it
+    /// is that shape's to draw ([`Self::along_unpicked`]).
+    #[must_use]
+    pub fn split_at_unpicked(&self, id: BooleanId, l: &locus_region::Loop) -> locus_region::Loop {
+        let all = self.corners.get_or_init(|| {
+            let mut all: BTreeMap<BooleanId, Vec<Vec2>> = BTreeMap::new();
+            for m in self.met.iter().filter(|m| m.drawn) {
+                all.entry(m.boolean).or_default().extend(
+                    m.area
+                        .loops
+                        .iter()
+                        .flat_map(|l| l.edges.iter().map(|e| e.seg.at(0.0))),
+                );
+            }
+            for corners in all.values_mut() {
+                corners.sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
+            all
+        });
+        let corners = all.get(&id).map_or(&[][..], Vec::as_slice);
+        let mut edges = Vec::with_capacity(l.edges.len());
+        for e in &l.edges {
+            let near = e.seg.bbox();
+            let from = corners.partition_point(|c| c.x < near.min.x - EXPORT_TOL);
+            let mut at: Vec<f64> = corners[from..]
+                .iter()
+                .take_while(|c| c.x <= near.max.x + EXPORT_TOL)
+                .filter(|&&c| {
+                    e.seg.distance(c) <= EXPORT_TOL
+                        && c.distance(e.seg.at(0.0)) > EXPORT_TOL
+                        && c.distance(e.seg.at(1.0)) > EXPORT_TOL
+                })
+                .map(|&c| e.seg.param_of(c))
+                .collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup_by(|a, b| e.seg.at(*a).distance(e.seg.at(*b)) <= EXPORT_TOL);
+            let mut from = 0.0;
+            for to in at.into_iter().chain([1.0]) {
+                edges.push(locus_region::Edge {
+                    seg: e.seg.sub(from, to),
+                    source: e.source,
+                });
+                from = to;
+            }
+        }
+        locus_region::Loop { edges }
+    }
+
+    /// Whether a click passes over region `key` to the result on it.
+    #[must_use]
+    pub fn hides(&self, key: &RegionKey) -> bool {
+        self.regions.contains(key)
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty() && self.curves.is_empty() && self.kept.is_empty()
@@ -462,18 +594,65 @@ fn replaced_where(
             sources.entry(k.clone()).or_insert(id.get());
         }
     }
-    if sources.is_empty() {
-        return Replaced::default();
+    // Shapes that weren't picked stay themselves (#870).
+    let shown = crate::holes::shown(doc, regions);
+    let replaces = |id: &u64| {
+        let id = BooleanId::new(*id);
+        let result = doc.boolean(id).and_then(|b| b.result.as_ref());
+        want(id) && result.is_some_and(|r| !r.keep_sources)
+    };
+    // The lines are cut as though every source and hole were covered, so no
+    // fill changes what is cut; a hole that stays itself then keeps all of
+    // its own.
+    let mut cutting = sources.clone();
+    for (k, id) in &shown.holes {
+        if replaces(id) {
+            cutting.entry(k.clone()).or_insert(*id);
+        }
     }
-    let cut = crate::cut_lines::cut(doc, regions, &sources);
-    Replaced {
+    sources.retain(|k, _| !shown.holes.contains_key(k));
+    if cutting.is_empty() {
+        return Replaced {
+            met: shown.met,
+            ..Replaced::default()
+        };
+    }
+    let cut = crate::cut_lines::cut(doc, regions, &cutting);
+    let mut replaced = Replaced {
+        corners: Default::default(),
         regions: sources.into_keys().collect(),
         curves: cut.whole,
         kept: cut.kept,
         closing: cut.closing,
         sources: cut.sources,
         projected: cut.projected,
+        met: shown.met,
+        pieces: Default::default(),
+    };
+    for e in replaced
+        .met
+        .iter()
+        .filter(|m| m.drawn)
+        .flat_map(|m| &m.entities)
+    {
+        replaced.curves.remove(e);
+        replaced.kept.remove(e);
+        replaced.sources.remove(e);
     }
+    // A click and a colour go by piece: the body's faces give way to the
+    // result, and every other piece's stay their own.
+    let pieces = crate::pieces::of(doc, regions, &replaced);
+    for p in &pieces.list {
+        for k in &p.faces {
+            if p.body {
+                replaced.regions.insert(k.clone());
+            } else if p.own() {
+                replaced.regions.remove(k);
+            }
+        }
+    }
+    replaced.pieces = pieces;
+    replaced
 }
 
 /// Booleans whose sources an edit lost (#645), each with its sources moved
@@ -502,6 +681,8 @@ pub(crate) fn carry(
         .flat_map(|b| b.targets.iter().chain(&b.tools))
         .filter(|k| result_of(doc, k).is_none())
         .filter(|k| now.binary_search_by(|r| r.key.cmp(k)).is_err())
+        // Broken on purpose (#868): no face is it.
+        .filter(|k| k.index != crate::faces::BROKEN)
         .collect();
     if lost.is_empty() {
         return Vec::new();
@@ -553,23 +734,36 @@ pub(crate) fn carry(
     if moved.is_empty() {
         return Vec::new();
     }
-    let remap = |keys: &[RegionKey]| -> Vec<RegionKey> {
+    // A face made of nothing a boolean was picked from is a shape drawn
+    // since, not where its source went (#870). A side left with nothing
+    // stays as it was.
+    let remap = |keys: &[RegionKey], own: &BTreeSet<u64>| -> Vec<RegionKey> {
         let mut out: Vec<RegionKey> = Vec::new();
         for k in keys {
             for n in moved.get(k).map_or_else(|| vec![k.clone()], Clone::clone) {
-                if !out.contains(&n) {
+                let foreign =
+                    n != *k && !own.is_empty() && !n.bounds.iter().any(|c| own.contains(c));
+                if !foreign && !out.contains(&n) {
                     out.push(n);
                 }
             }
         }
-        out
+        if out.is_empty() { keys.to_vec() } else { out }
     };
     doc.booleans
         .iter()
         .filter(|(_, b)| b.follow.is_none())
         .filter_map(|(id, b)| {
-            let targets = remap(&b.targets);
-            let tools = remap(&b.tools);
+            let own: BTreeSet<u64> = b.picked.as_ref().map_or_else(BTreeSet::new, |p| {
+                p.targets
+                    .iter()
+                    .chain(&p.tools)
+                    .flat_map(|a| a.key.bounds.iter().copied())
+                    .chain(p.removes.iter().copied())
+                    .collect()
+            });
+            let targets = remap(&b.targets, &own);
+            let tools = remap(&b.tools, &own);
             (targets != b.targets || tools != b.tools).then(|| {
                 (
                     *id,

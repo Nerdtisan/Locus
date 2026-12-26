@@ -128,6 +128,18 @@ enum Action {
     Quit,
 }
 
+/// What an export made with no window left out (#889), for the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    /// The line shown: it has to fit the status bar.
+    pub(crate) short: String,
+    /// The layer it names, which may be shortened to make it fit.
+    pub(crate) name: Option<String>,
+    /// Every layer, with its areas and what to do: the hover text and what a
+    /// screen reader reads.
+    pub(crate) full: String,
+}
+
 #[derive(Debug)]
 pub struct FileIo {
     /// Where the open document was loaded from / last saved to (desktop).
@@ -144,6 +156,8 @@ pub struct FileIo {
     /// What a save or export just did, for the status bar's live region:
     /// taken by the app once (#642).
     done: Option<String>,
+    /// What that export left out (#889), taken with it.
+    left_out: Option<LeftOut>,
     /// What File ▸ Import reference… did (#243): result and warnings.
     reference_notice: Option<String>,
     /// Said with the next reference import's result: an animated GIF or
@@ -230,6 +244,7 @@ impl FileIo {
             error: None,
             notice: None,
             done: None,
+            left_out: None,
             reference_notice: None,
             import_note: None,
             reference_kind: Insert::Any,
@@ -363,6 +378,11 @@ impl FileIo {
     /// What a save or export just did, once, to be said in the status bar.
     pub fn take_done(&mut self) -> Option<String> {
         self.done.take()
+    }
+
+    /// What the export just said by [`Self::take_done`] left out.
+    pub(crate) fn take_left_out(&mut self) -> Option<LeftOut> {
+        self.left_out.take()
     }
 
     /// The app bar's Save (#324): as File ▸ Save.
@@ -921,6 +941,7 @@ impl FileIo {
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
         let per_layer = self.export_each_layer;
         self.background.abandon();
+        self.deferred.leave_window();
         self.background.forget_changed(canvas, true);
         // A PNG always asks for its resolution and background first (#332).
         // With the Export window already open, that window becomes this
@@ -964,40 +985,26 @@ impl FileIo {
 
     /// Desktop: the files of a per-layer export, into one folder.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) {
-        let Some(dir) = crate::owner::file_dialog()
-            .set_title("Export each layer to a folder")
-            .pick_folder()
-        else {
-            return;
+    fn save_layers(&mut self, files: &[(String, Vec<u8>)]) -> bool {
+        let Some(dir) = layers_folder() else {
+            return false;
         };
         let existing: Vec<&str> = files
             .iter()
             .filter(|(n, _)| dir.join(n).exists())
             .map(|(n, _)| n.as_str())
             .collect();
-        if !existing.is_empty() {
-            let answer = crate::owner::message_dialog()
-                .set_level(rfd::MessageLevel::Warning)
-                .set_title("Replace existing files?")
-                .set_description(format!(
-                    "{} of these files already exist in that folder and will be replaced:\n{}",
-                    existing.len(),
-                    existing.join("\n")
-                ))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if answer != rfd::MessageDialogResult::Yes {
-                return;
-            }
+        if !existing.is_empty() && !replace_files(&existing) {
+            return false;
         }
         for (name, bytes) in files {
             if let Err(msg) = write_atomic(&dir.join(name), bytes) {
                 self.error = Some(msg);
-                return;
+                return false;
             }
         }
         self.done = Some(format!("Exported {} files", files.len()));
+        true
     }
 
     /// The bytes the window's Export… would write now.
@@ -1040,7 +1047,8 @@ impl FileIo {
         };
         // What is shown, if it is what would be prepared now.
         let shown = self.kept_for(settings, &format, fixed, profile.as_ref());
-        let ordered = self.background.order().is_some_and(|o| !o.ask_first);
+        let ordered =
+            self.background.order().is_some_and(|o| !o.ask_first) || self.deferred.writing_window();
         let busy = ordered || shown.is_none();
         if !busy {
             self.background.quiet();
@@ -1060,6 +1068,15 @@ impl FileIo {
         let mut act = None;
         let mut picked_error: Option<String> = None;
         let mut select: Option<Vec<EntityId>> = None;
+        // After a pick here, once any question about the layers is answered,
+        // this window comes back with the keyboard on Machine (#854). A new
+        // format gives it a new title, so it is a new window.
+        let back = panel.to_machine
+            && canvas.view.profile_offer.is_none()
+            && !crate::dialog::modal_open(ctx);
+        if back {
+            self.export_front = true;
+        }
         let available = self.exporters.get(&panel.format).is_some();
         let fixable = shown.as_ref().is_some_and(|s| {
             s.report.issues.iter().any(|i| {
@@ -1094,103 +1111,132 @@ impl FileIo {
                         &self.exporters,
                         &mut picked_error,
                         &mut self.profiles,
+                        back,
                     );
                 }
-                if let Some(shown) = &shown {
-                    let counts = shown.report.counts();
-                    let extra_errors = shown.extra.iter().filter(|f| f.error).count();
-                    let errors = counts.errors + extra_errors;
-                    // The tick holds only for the errors and format it was given for.
-                    if panel.accepted.as_ref().is_some_and(|a| {
-                        *a != Accepted::of(&panel.format, shown, &shown.extra)
-                    }) {
-                        panel.accepted = None;
-                    }
-                    ui.label(format!(
-                        "{} error(s), {} warning(s)",
-                        counts.errors + extra_errors,
-                        counts.warnings + shown.extra.len() - extra_errors
-                    ));
-                    for f in &shown.fixes {
-                        ui.weak(format!("Fixed: {}", f.message));
-                    }
-                    // The findings scroll, leaving room for the buttons (#559).
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-findings")
-                        .max_height(
-                            (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
-                                .clamp(40.0, 180.0),
-                        )
-                        .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
-                            for issue in &shown.report.issues {
-                                let colour = match issue.severity {
-                                    Severity::Error => ui.visuals().error_fg_color,
-                                    Severity::Warning => ui.visuals().warn_fg_color,
-                                    Severity::Info => ui.visuals().weak_text_color(),
-                                };
-                                let text = egui::RichText::new(&issue.message).color(colour);
-                                if ui
-                                    .selectable_label(false, text)
-                                    .on_hover_text("Click to highlight on the canvas")
-                                    .clicked()
-                                {
-                                    select = Some(issue.entities.clone());
-                                }
+                // Widgets are numbered in the order drawn, and the keyboard
+                // follows the number (#854). A child area takes one however
+                // much is in it, so what comes after the findings, or after a
+                // part of them that comes and goes, keeps its own.
+                ui.scope(|ui| {
+                    let Some(shown) = &shown else {
+                        return;
+                    };
+                    ui.scope(|ui| {
+                            let counts = shown.report.counts();
+                            let extra_errors = shown.extra.iter().filter(|f| f.error).count();
+                            let errors = counts.errors + extra_errors;
+                            // The tick holds only for the errors and format it was given for.
+                            if panel.accepted.as_ref().is_some_and(|a| {
+                                *a != Accepted::of(&panel.format, shown, &shown.extra)
+                            }) {
+                                panel.accepted = None;
                             }
-                            for f in &shown.extra {
-                                let colour = if f.error {
-                                    ui.visuals().error_fg_color
-                                } else {
-                                    ui.visuals().warn_fg_color
-                                };
-                                let text = egui::RichText::new(&f.message).color(colour);
-                                if ui
-                                    .selectable_label(false, text)
-                                    .on_hover_text(
-                                        "From a validator plugin. Click to highlight on the canvas",
-                                    )
-                                    .clicked()
-                                {
-                                    select = Some(f.entities.clone());
-                                }
+                            ui.label(format!(
+                                "{} error(s), {} warning(s)",
+                                counts.errors + extra_errors,
+                                counts.warnings + shown.extra.len() - extra_errors
+                            ));
+                            for f in &shown.fixes {
+                                ui.weak(format!("Fixed: {}", f.message));
                             }
-                        }));
-                    if blocked(shown, &shown.extra) {
-                        let mut anyway = panel.accepted.is_some();
-                        let text = format!(
-                            "Export anyway ({errors} error{})",
-                            if errors == 1 { "" } else { "s" }
-                        );
-                        if crate::theme::checkbox(ui, &mut anyway, text).changed() {
-                            panel.accepted = anyway.then(|| {
-                                Accepted::of(&panel.format, shown, &shown.extra)
-                            });
-                        }
-                        for warning in override_warnings(&panel.format, shown) {
-                            ui.colored_label(ui.visuals().warn_fg_color, warning);
-                        }
-                        if panel.accepted.is_none() {
-                            ui.label(
-                                "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                            // The findings scroll, leaving room for the buttons (#559).
+                            egui::ScrollArea::vertical()
+                                .id_salt("export-findings")
+                                .max_height(
+                                    (ui.available_height() - if errors > 0 { 210.0 } else { 150.0 })
+                                        .clamp(40.0, 180.0),
+                                )
+                                .show(ui, |ui| crate::theme::follow_focus_in(ui, |ui| {
+                                    for issue in &shown.report.issues {
+                                        let colour = match issue.severity {
+                                            Severity::Error => ui.visuals().error_fg_color,
+                                            Severity::Warning => ui.visuals().warn_fg_color,
+                                            Severity::Info => ui.visuals().weak_text_color(),
+                                        };
+                                        let text = egui::RichText::new(&issue.message).color(colour);
+                                        if ui
+                                            .selectable_label(false, text)
+                                            .on_hover_text("Click to highlight on the canvas")
+                                            .clicked()
+                                        {
+                                            select = Some(issue.entities.clone());
+                                        }
+                                    }
+                                    for f in &shown.extra {
+                                        let colour = if f.error {
+                                            ui.visuals().error_fg_color
+                                        } else {
+                                            ui.visuals().warn_fg_color
+                                        };
+                                        let text = egui::RichText::new(&f.message).color(colour);
+                                        if ui
+                                            .selectable_label(false, text)
+                                            .on_hover_text(
+                                                "From a validator plugin. Click to highlight on the canvas",
+                                            )
+                                            .clicked()
+                                        {
+                                            select = Some(f.entities.clone());
+                                        }
+                                    }
+                                }));
+                    });
+                    // A note, not a finding: colours the file won't have (#889).
+                    ui.scope(|ui| {
+                        let keep: Option<std::collections::BTreeSet<_>> = (panel.format == "png"
+                            && self.png_selection)
+                            .then(|| canvas.selected().into_iter().collect());
+                        // #893: blue, so it stands out; "Note:" says it too.
+                        let blue = crate::theme::tokens(ui).accent;
+                        for note in lost_fill_notes(&panel.format, &shown.model, keep.as_ref()) {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(note).color(blue))
+                                    .wrap()
+                                    .sense(egui::Sense::focusable_noninteractive()),
                             );
                         }
-                    }
-                    if panel.format == "png" {
-                        png_options(
-                            ui,
-                            &mut self.png,
-                            &mut self.png_selection,
-                            &shown.model,
-                            canvas.selected().len(),
-                        );
-                    }
-                    if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
-                        && shown.gradients > 0
-                        && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
-                    {
-                        act = Some(Do::Regrade);
-                    }
-                }
+                    });
+                    let errors = shown.report.counts().errors
+                        + shown.extra.iter().filter(|f| f.error).count();
+                    ui.scope(|ui| {
+                            if blocked(shown, &shown.extra) {
+                                let mut anyway = panel.accepted.is_some();
+                                let text = format!(
+                                    "Export anyway ({errors} error{})",
+                                    if errors == 1 { "" } else { "s" }
+                                );
+                                if crate::theme::checkbox(ui, &mut anyway, text).changed() {
+                                    panel.accepted = anyway.then(|| {
+                                        Accepted::of(&panel.format, shown, &shown.extra)
+                                    });
+                                }
+                                for warning in override_warnings(&panel.format, shown) {
+                                    ui.colored_label(ui.visuals().warn_fg_color, warning);
+                                }
+                                if panel.accepted.is_none() {
+                                    ui.label(
+                                        "Errors block export. Fix them in the sketch or apply the auto-fixes.",
+                                    );
+                                }
+                            }
+                    });
+                        if panel.format == "png" {
+                            png_options(
+                                ui,
+                                &mut self.png,
+                                &mut self.png_selection,
+                                &shown.model,
+                                canvas.selected().len(),
+                            );
+                        }
+                        if matches!(panel.format.as_str(), "svg" | "pdf" | "png")
+                            && shown.gradients > 0
+                            && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
+                        {
+                            act = Some(Do::Regrade);
+                        }
+                });
                 // A plugin format written in the background is one file.
                 let one_file = self.deferred.is(&panel.format);
                 if !one_file {
@@ -1261,13 +1307,14 @@ impl FileIo {
                         ui.disable();
                     }
                     ui.separator();
+                    // One state for every format's window, remembered.
+                    let fold = egui::Id::unique("locus.export.placement");
                     let header = egui::collapsing_header::CollapsingState::load_with_default_open(
                         ui.ctx(),
-                        // One state for every format's window, remembered.
-                        egui::Id::unique("locus.export.placement"),
+                        fold,
                         true,
                     );
-                    let _ = header
+                    let (toggle, ..) = header
                         .show_header(ui, |ui| ui.label("Placement on the bed"))
                         .body_unindented(|ui| {
                             let room = ui.available_height();
@@ -1298,6 +1345,13 @@ impl FileIo {
                                     );
                                 }));
                         });
+                    let open = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        fold,
+                        true,
+                    )
+                    .is_open();
+                    crate::theme::name_fold(toggle, "Placement on the bed", open);
                 }
             });
         if let Some(ids) = select {
@@ -1521,6 +1575,9 @@ struct ExportPanel {
     profile: Option<MachineProfile>,
     /// Show the profile picker (the "For a machine…" entry).
     picker: bool,
+    /// A machine was picked here: the keyboard goes to the Machine box once
+    /// nothing is in the way (#854).
+    to_machine: bool,
     /// Write one file per layer instead of one file (#291).
     per_layer: bool,
     /// The errors the user ticked "Export anyway" for (#809). `None` while
@@ -1611,6 +1668,89 @@ fn prepare_as(
 ) -> Prepared {
     let mode = shown::gradients_for(format, gradients);
     locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// One line for each layer whose coloured areas the file won't have (#889).
+fn lost_fill_notes(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+) -> Vec<String> {
+    lost_fills_said(format, model, keep, false)
+        .into_iter()
+        .map(|said| format!("Note: {said}"))
+        .collect()
+}
+
+/// What [`lost_fills_said`] says, cut down to fit the status bar.
+fn left_out(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+) -> Option<LeftOut> {
+    let said = lost_fills_said(format, model, keep, true);
+    if said.is_empty() {
+        return None;
+    }
+    let full = said.join(" ");
+    let lost = model.lost_fills(keep);
+    let one = match lost.as_slice() {
+        [(id, _)] => model.layers.iter().find(|l| l.id == *id),
+        _ => None,
+    };
+    let (short, name) = match one {
+        Some(l) => (
+            format!(
+                "Colour left out: {} is {}, not Draw.",
+                l.name,
+                l.operation.kind().name()
+            ),
+            Some(l.name.clone()),
+        ),
+        None => (
+            format!("Colour left out on {} layers that aren't Draw.", lost.len()),
+            None,
+        ),
+    };
+    Some(LeftOut { short, name, full })
+}
+
+/// The sentences of [`lost_fill_notes`], also said after an export made with
+/// no window (#889): `written`, the file exists, so it doesn't rather than
+/// won't.
+fn lost_fills_said(
+    format: &str,
+    model: &locus_export::ExportModel,
+    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
+    written: bool,
+) -> Vec<String> {
+    // DXF and HPGL hold lines only, so Draw wouldn't keep a colour there.
+    if !matches!(format, "svg" | "pdf" | "png") {
+        return Vec::new();
+    }
+    model
+        .lost_fills(keep)
+        .into_iter()
+        .filter_map(|(id, n)| {
+            let l = model.layers.iter().find(|l| l.id == id)?;
+            let (areas, their) = if n == 1 {
+                ("coloured area", "its colour")
+            } else {
+                ("coloured areas", "their colours")
+            };
+            let have = match (written, n) {
+                (false, _) => "won't have",
+                (true, 1) => "doesn't have",
+                (true, _) => "don't have",
+            };
+            Some(format!(
+                "{n} {areas} on {} {have} {their} in the file, because the layer is {}. To \
+                 export a colour, change the layer to Draw.",
+                l.name,
+                l.operation.kind().name()
+            ))
+        })
+        .collect()
 }
 
 /// "Gradients as" in the export dialog (#649): true when the choice changed.
@@ -1730,23 +1870,32 @@ fn profile_picker(
     exporters: &locus_export::Registry,
     error: &mut Option<String>,
     manager: &mut profiles::Manager,
+    back: bool,
 ) {
     let all = profiles::all(settings);
     let mut chosen: Option<String> = None;
+    // The question a pick can ask has been answered (#854).
+    let back = back && std::mem::take(&mut panel.to_machine);
     ui.horizontal(|ui| {
         ui.label("Machine");
         let current = panel.profile.as_ref().map_or("None", |p| p.name.as_str());
-        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
-            .selected_text(current.to_owned())
-            .width(320.0)
-            .show_ui(ui, |ui| {
+        let list = crate::theme::pick_one(
+            crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("export-profile"), ui)
+                .selected_text(current.to_owned())
+                .width(320.0),
+            ui,
+            |ui| {
                 for p in &all {
                     let on = panel.profile.as_ref().is_some_and(|q| q.id == p.id);
                     if ui.selectable_label(on, &p.name).clicked() {
                         chosen = Some(p.id.clone());
                     }
                 }
-            });
+            },
+        );
+        if back {
+            list.response.request_focus();
+        }
     });
     if let Some(p) = &panel.profile {
         // Rounded: an inch bed is 304.8 mm, not 304.79999999999995.
@@ -1794,7 +1943,41 @@ fn profile_picker(
         }
         panel.format.clone_from(&p.format);
         panel.profile = Some(p);
+        panel.to_machine = true;
+        ui.ctx().request_repaint();
     }
+}
+
+/// The folder a per-layer export goes into.
+#[cfg(not(target_arch = "wasm32"))]
+fn layers_folder() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = background::FOLDER.with_borrow(|f| f.as_ref().map(|f| f.0.clone())) {
+        return Some(dir);
+    }
+    crate::owner::file_dialog()
+        .set_title("Export each layer to a folder")
+        .pick_folder()
+}
+
+/// Asks before files in that folder are replaced.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_files(existing: &[&str]) -> bool {
+    #[cfg(test)]
+    if let Some((_, answer)) = background::FOLDER.take() {
+        return answer;
+    }
+    let answer = crate::owner::message_dialog()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Replace existing files?")
+        .set_description(format!(
+            "{} of these files already exist in that folder and will be replaced:\n{}",
+            existing.len(),
+            existing.join("\n")
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2517,6 +2700,116 @@ mod tests {
         made!();
     }
 
+    /// #889: the Export window says how many coloured areas, on which
+    /// layer, a file won't have; its labels can be reached and read.
+    #[test]
+    fn the_export_window_notes_colours_the_file_will_not_have() {
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{LayerProps, OperationKind};
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = AppState::untitled();
+        let layer = Document::default_layer();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(10.0, 10.0),
+            },
+        });
+        let center = canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        });
+        let regions = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+        let name = canvas.document().layer(layer).unwrap().name.clone();
+        let props = LayerProps {
+            operation: Some(OperationKind::Cut.default_operation()),
+            ..Default::default()
+        };
+        canvas.apply_reporting(&Command::SetLayerProps { id: layer, props });
+        let expected = format!(
+            "Note: 1 coloured area on {name} won't have its colour in the file, because the \
+             layer is Cut. To export a colour, change the layer to Draw."
+        );
+        let model = locus_export::collect(canvas.document());
+        for format in ["svg", "pdf", "png"] {
+            assert_eq!(
+                lost_fill_notes(format, &model, None),
+                vec![expected.clone()]
+            );
+        }
+        for format in ["dxf", "hpgl"] {
+            assert!(lost_fill_notes(format, &model, None).is_empty());
+        }
+        let settings = Settings::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.open_export(&canvas, &settings);
+        let mut w = Preview {
+            ctx,
+            files,
+            canvas,
+            settings,
+            nodes: Vec::new(),
+        };
+        w.settle();
+        w.settle();
+        assert!(
+            w.nodes.iter().any(|(_, n)| {
+                n.value() == Some(expected.as_str()) || n.label() == Some(expected.as_str())
+            }),
+            "the note is read out"
+        );
+        // #893: drawn in the theme's blue.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = w
+            .ctx
+            .run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                w.files.export_panel(&ctx, &mut w.canvas, &mut w.settings);
+            })
+            .cleared();
+        let colours: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .collect();
+        let tokens = if w.ctx.global_style().visuals.dark_mode {
+            crate::theme::DARK
+        } else {
+            crate::theme::LIGHT
+        };
+        assert_eq!(colours, vec![tokens.accent]);
+    }
+
     /// #837: the bed preview's paths are kept with the prepared model, and
     /// every change that prepares it again makes them again, once.
     #[test]
@@ -2742,6 +3035,125 @@ mod tests {
         }
     }
 
+    /// Export `format` with no window, as File ▸ Export does, and return
+    /// the news. `None` if a window opened or nothing was written.
+    fn quick_export(format: &str, canvas: &AppState) -> Option<(String, Option<LeftOut>)> {
+        let ctx = egui::Context::default();
+        let settings = Settings::default();
+        let mut files = FileIo::new(&ctx, None);
+        files.begin_export(format, canvas, &settings);
+        for _ in 0..1000 {
+            if let Some(news) = files.take_done() {
+                return Some((news, files.take_left_out()));
+            }
+            files.advance(canvas, &settings);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// A red-filled circle on `layer`, at `x`.
+    #[allow(clippy::unwrap_used)]
+    fn coloured_circle(canvas: &mut AppState, layer: locus_doc::LayerId, x: f64) {
+        use locus_doc::region_fill::RegionFill;
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: Vec2::new(x, 10.0),
+            },
+        });
+        let center = canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap();
+        canvas.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        });
+        let regions = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+    }
+
+    /// #889: an export that never showed the window's note says it after the
+    /// news, for what was really in the file.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_quick_export_says_which_colours_the_file_does_not_have() {
+        use locus_doc::{LayerProps, OperationKind};
+        let mut canvas = AppState::untitled();
+        let layer = Document::default_layer();
+        coloured_circle(&mut canvas, layer, 10.0);
+        // What was said: the news, the short line and the full one.
+        let said = |format: &str, canvas: &AppState| {
+            let (news, left) = quick_export(format, canvas).unwrap();
+            assert_eq!(news, format!("Exported {}", format.to_uppercase()));
+            left.map(|l| (l.short, l.full))
+        };
+        // Draw keeps its colour: nothing to add.
+        assert_eq!(said("svg", &canvas), None);
+        let cut = LayerProps {
+            operation: Some(OperationKind::Cut.default_operation()),
+            ..Default::default()
+        };
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: cut.clone(),
+        });
+        let one = (
+            "Colour left out: Layer 1 is Cut, not Draw.".to_owned(),
+            "1 coloured area on Layer 1 doesn't have its colour in the file, because the \
+             layer is Cut. To export a colour, change the layer to Draw."
+                .to_owned(),
+        );
+        for format in ["svg", "pdf"] {
+            assert_eq!(said(format, &canvas), Some(one.clone()));
+        }
+        assert_eq!(said("dxf", &canvas), None);
+
+        // A second layer, Draw: only the Cut one is named.
+        canvas.apply_reporting(&Command::AddLayer {
+            name: "Second".to_owned(),
+            colour: [0, 0, 0],
+            operation: locus_doc::Operation::Draw,
+        });
+        let second = *canvas.document().layer_order().last().unwrap();
+        coloured_circle(&mut canvas, second, 40.0);
+        assert_eq!(said("svg", &canvas), Some(one.clone()));
+        // Both Cut: they are counted, not named.
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: second,
+            props: cut,
+        });
+        let both = said("svg", &canvas).unwrap();
+        assert_eq!(both.0, "Colour left out on 2 layers that aren't Draw.");
+        assert!(both.1.contains("on Layer 1 ") && both.1.contains("on Second "));
+        // Left out of the export: not counted.
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                export_enabled: Some(false),
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            said("svg", &canvas).unwrap().0,
+            "Colour left out: Second is Cut, not Draw."
+        );
+    }
+
     fn hpgl() -> DeferredFormat {
         DeferredFormat {
             id: "hpgl".to_owned(),
@@ -2812,7 +3224,7 @@ mod tests {
             settings.export_gradients,
         );
         press(&ctx, &mut files, &mut canvas, "Export…");
-        assert!(files.export.is_none(), "the window closes");
+        assert!(files.export.is_some(), "the window waits");
 
         // Edited while the plugin works: the job keeps what was agreed to.
         canvas.apply_reporting(&locus_doc::Command::AddEntity {
@@ -2842,6 +3254,56 @@ mod tests {
         files.start_job("hpgl", &expected.model);
         assert!(files.finish_job(Err("it hung".to_owned())).is_none());
         assert_eq!(files.error.as_deref(), Some("Export failed: it hung."));
+    }
+
+    /// #854: the window stays, and says it is working, until the plugin
+    /// answers or fails, as it does while the desktop writes. Cancel drops
+    /// the file.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_window_waits_for_a_background_format() {
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = open_line_on_a_cut_layer();
+        let mut files = FileIo::new(&ctx, None);
+        files.set_deferred_formats(vec![hpgl()]);
+        let asked = |files: &mut FileIo, canvas: &mut AppState| {
+            files.export_as("hpgl", canvas, &settings);
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = export_frame(&ctx, files, canvas, Vec::new());
+            }
+            let anyway = nodes
+                .iter()
+                .filter_map(|(_, n)| n.label())
+                .find(|l| l.starts_with("Export anyway"))
+                .expect("Export anyway")
+                .to_owned();
+            press(&ctx, files, canvas, &anyway);
+            let nodes = press(&ctx, files, canvas, "Export…");
+            files.take_job().expect("a job");
+            nodes
+        };
+
+        let nodes = asked(&mut files, &mut canvas);
+        assert!(files.export.is_some(), "open while the plugin works");
+        let export = named(&nodes, "Export…").expect("Export");
+        assert!(export.1.is_disabled());
+        assert!(files.finish_job(Err("it hung".to_owned())).is_none());
+        assert!(files.export.is_some(), "stays after a failure");
+        files.error = None;
+
+        press(&ctx, &mut files, &mut canvas, "Export…");
+        files.take_job().expect("asked again");
+        assert!(files.finish_job(Ok(vec![1])).is_some());
+        assert!(files.export.is_none(), "closes with the file");
+
+        asked(&mut files, &mut canvas);
+        press(&ctx, &mut files, &mut canvas, "Cancel");
+        assert!(files.export.is_none());
+        assert!(files.finish_job(Ok(vec![1])).is_none(), "no file");
+        assert_eq!(files.error, None);
     }
 
     /// #827: a removed plugin's format goes, also from a window open on it,
@@ -3200,6 +3662,8 @@ mod tests {
         blur: bool,
         /// Its clock: what is said waits on it.
         time: f64,
+        /// A list, menu or colour pop-up is open in it.
+        popup: bool,
         /// The web page's copy of it.
         mirror: locus_web_a11y::mirror::Mirror,
         /// Its tree's words, and whose they are.
@@ -3239,6 +3703,7 @@ mod tests {
                         ui.memory_mut(|m| m.surrender_focus(id));
                     }
                     show(ui);
+                    shared.borrow_mut().popup = egui::Popup::is_any_open(ui.ctx());
                 })
                 .cleared();
             let Some(u) = &out.platform_output.accesskit_update else {
@@ -3332,6 +3797,128 @@ mod tests {
         drop(go);
         t.finish();
         t.frames(4);
+    }
+
+    /// The Export window ready, its Machine list open and the keyboard on
+    /// the list's first other row. Returns what the list's button reads.
+    fn machine_list_open() -> (Threaded, Own, String) {
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let current = t.files.export.as_ref().unwrap().profile.as_ref();
+        let current = current.map_or("None", |p| p.name.as_str()).to_owned();
+        tab_to(&mut t, &own, &current);
+        press_in(&mut t, &own, egui::Key::Enter);
+        assert!(own.borrow().popup, "Enter opens the list");
+        press_in(&mut t, &own, egui::Key::Tab);
+        assert_ne!(own.borrow().focus, current, "a row has the keyboard");
+        (t, own, current)
+    }
+
+    /// #642: the arrow that folds the placement has a name.
+    #[test]
+    fn the_placement_arrow_has_a_name() {
+        let (mut t, own, _) = machine_list_open();
+        press_in(&mut t, &own, egui::Key::Enter);
+        t.frames(8);
+        t.canvas.view.profile_offer = None;
+        t.frames(8);
+        tab_to(&mut t, &own, "Placement on the bed");
+    }
+
+    /// #854: a row picked with the keyboard shuts the list, as a click does,
+    /// and the keyboard is back on the list's button.
+    #[test]
+    fn a_machine_picked_with_the_keyboard_shuts_the_list() {
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let (mut t, own, _) = machine_list_open();
+            let picked = own.borrow().focus.clone();
+            press_in(&mut t, &own, key);
+            t.frames(4);
+            assert!(!own.borrow().popup, "{key:?}: the list is shut");
+            assert_eq!(own.borrow().focus, picked, "{key:?}: on the button");
+        }
+    }
+
+    /// #854: one Esc does one thing: the open list first, then the window.
+    #[test]
+    fn esc_shuts_the_machine_list_before_the_window() {
+        let (mut t, own, current) = machine_list_open();
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(!own.borrow().popup, "the list is shut");
+        assert!(t.files.export.is_some(), "the window is still open");
+        assert_eq!(own.borrow().focus, current, "on the list's button");
+        press_in(&mut t, &own, egui::Key::Escape);
+        assert!(t.files.export.is_none(), "the next Esc closes the window");
+    }
+
+    /// #854: cancelling the save window goes back to Export, its settings
+    /// kept and the keyboard on Export…; saving then closes it.
+    #[test]
+    fn a_cancelled_save_goes_back_to_export() {
+        for per_layer in [false, true] {
+            let (mut t, own, go) = preparing();
+            ready(&mut t, go);
+            t.files.export.as_mut().unwrap().per_layer = per_layer;
+            tab_to(&mut t, &own, "Export…");
+            background::CANCEL.set(true);
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            assert!(!background::CANCEL.get(), "the save window was asked for");
+            assert!(background::SAVED.take().is_empty());
+            let panel = t.files.export.as_ref().expect("still open");
+            assert_eq!(panel.per_layer, per_layer);
+            assert_eq!(own.borrow().focus, "Export…");
+            press_in(&mut t, &own, egui::Key::Enter);
+            t.finish();
+            assert!(!background::SAVED.take().is_empty(), "saved this time");
+            assert!(t.files.export.is_none(), "and closed");
+        }
+    }
+
+    /// #854: No to "Replace existing files?" leaves the files as they are
+    /// and goes back to Export, the keyboard on Export….
+    #[test]
+    fn answering_no_to_replacing_files_goes_back_to_export() {
+        let dir = std::env::temp_dir().join(format!("locus-app-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let entries = std::fs::read_dir(&dir).unwrap();
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+                .collect()
+        };
+        let (mut t, own, go) = preparing();
+        ready(&mut t, go);
+        let export = |t: &mut Threaded, own: &Own, replace: bool| {
+            t.files.export.as_mut().unwrap().per_layer = true;
+            tab_to(t, own, "Export…");
+            background::FOLDER.set(Some((dir.clone(), replace)));
+            press_in(t, own, egui::Key::Enter);
+            t.finish();
+            t.frames(4);
+            background::FOLDER.take();
+        };
+        // Into an empty folder, to have files that are there already.
+        export(&mut t, &own, false);
+        assert!(!files().is_empty(), "written");
+        for (path, _) in files() {
+            std::fs::write(path, b"old").unwrap();
+        }
+        t.open();
+        t.frames(8);
+        t.finish();
+        t.frames(4);
+        export(&mut t, &own, false);
+        assert!(files().iter().all(|(_, b)| b == b"old"), "nothing replaced");
+        assert!(t.files.export.is_some(), "still open");
+        assert_eq!(own.borrow().focus, "Export…");
+        export(&mut t, &own, true);
+        assert!(files().iter().all(|(_, b)| b != b"old"), "replaced on Yes");
+        assert!(t.files.export.is_none(), "and closed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #847: a window closed and opened again is opening again, whether the
@@ -3602,10 +4189,67 @@ mod tests {
             reader_focuses(&mut t, &own, name);
             assert_eq!(own.borrow().focus, name);
             ready(&mut t, go);
-            // Not where it ends: the checkbox loses the keyboard when the
-            // findings appear above it, after Tab too.
-            assert_ne!(own.borrow().focus, "Export…", "after {name}");
+            // The findings appear above it; it stays where it is.
+            assert_eq!(own.borrow().focus, name);
         }
+    }
+
+    /// #854: lines appearing above a control, or going again, do not take
+    /// the keyboard off it.
+    #[test]
+    fn the_keyboard_stays_put_when_the_findings_change() {
+        let mut t = Threaded::rectangle();
+        t.canvas.apply_reporting(&point_command(10.0));
+        t.canvas.apply_reporting(&point_command(30.0));
+        let points: Vec<_> = t
+            .canvas
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .collect();
+        let line = locus_doc::Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Line {
+                start: points[0],
+                end: points[1],
+            },
+        };
+        assert!(t.canvas.apply_reporting(&line));
+        let own = own_window(&t);
+        t.open();
+        t.finish();
+        t.frames(8);
+        let counted = |own: &Own| {
+            let own = own.borrow();
+            let found = own.words.iter().find(|w| w.0.ends_with("warning(s)"));
+            found.expect("the count").0.clone()
+        };
+        let before = counted(&own);
+        let mut bad = Vec::new();
+        for name in ["Export each layer as a separate file", "Cancel"] {
+            tab_to(&mut t, &own, name);
+            t.canvas.apply_reporting(&line);
+            t.frames(12);
+            t.finish();
+            t.frames(8);
+            assert_ne!(counted(&own), before, "a finding appeared");
+            if own.borrow().focus != name {
+                bad.push(format!("{name}, appearing: {:?}", own.borrow().focus));
+            }
+            tab_to(&mut t, &own, name);
+            t.canvas.undo();
+            t.frames(12);
+            t.finish();
+            t.frames(8);
+            assert_eq!(counted(&own), before, "and went");
+            if own.borrow().focus != name {
+                bad.push(format!("{name}, going: {:?}", own.borrow().focus));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]
@@ -3879,7 +4523,10 @@ mod tests {
                 "Could not prepare the export."
             };
             assert_eq!(t.files.error.as_deref(), Some(said));
-            assert!(t.files.export.is_none(), "not asked again and again");
+            // Not asked again and again: preparing closes the window. A
+            // failed write leaves it, settings and all (#854).
+            assert_eq!(t.files.export.is_some(), writing);
+            assert!(!t.files.busy());
             assert_eq!(saved(), []);
             assert_eq!(t.canvas.document(), &drawing);
         }

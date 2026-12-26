@@ -27,6 +27,7 @@ use crate::ids::BooleanId;
 use crate::ids::{ConstraintId, EntityId, LayerId, MAX_ID};
 use locus_geom::Vec2;
 use locus_solver::{self as ls, Check, Solver as _};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use locus_solver::Status;
@@ -139,7 +140,12 @@ pub struct Derived {
     pub(crate) knocked: Vec<Option<locus_region::Area>>,
     /// What cut-out letters leave of each region (#564).
     pub(crate) cut: Vec<Option<locus_region::Area>>,
+    /// [`crate::regions::paint_order`] of the regions.
+    pub(crate) order: Vec<usize>,
     pub(crate) results: BTreeMap<BooleanId, Result<locus_region::Area, BooleanError>>,
+    /// [`crate::boolean::replaced`] of these regions: thrown away with them,
+    /// so it can't outlive the drawing it was made from.
+    pub(crate) replaced: std::sync::Arc<crate::boolean::Replaced>,
 }
 
 impl Derived {
@@ -153,6 +159,12 @@ impl Derived {
     #[must_use]
     pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
         self.fills.as_slice()
+    }
+
+    /// The order to paint the regions in.
+    #[must_use]
+    pub fn paint_order(&self) -> &[usize] {
+        &self.order
     }
 
     /// What is left to paint of each region after knockouts.
@@ -252,6 +264,7 @@ impl Sketcher {
         // Regions a deferred edit left are worked out before this one
         // changes the document under them (#795).
         self.settle_regions();
+        let cmd = &*self.fill_whole_shapes(cmd);
         self.precheck(cmd)?;
         // A sketch that is already unsolvable (e.g. loaded that way) must
         // still accept edits, or the user could never repair it: keep stored
@@ -271,6 +284,16 @@ impl Sketcher {
         })?;
         self.refresh_carrying();
         Ok(out)
+    }
+
+    /// `cmd` with each region fill in it given to the whole of the piece
+    /// ([`crate::pieces`], #870).
+    fn fill_whole_shapes<'a>(&self, cmd: &'a Command) -> Cow<'a, Command> {
+        let doc = self.editor.document();
+        if !fills_regions(cmd) || doc.booleans().values().all(|b| b.result.is_none()) {
+            return Cow::Borrowed(cmd);
+        }
+        Cow::Owned(widened(doc, &self.replaced().pieces, cmd))
     }
 
     /// Set (or clear) what re-runs modifier plugins when their sources
@@ -668,13 +691,36 @@ impl Sketcher {
     fn refresh_carrying(&mut self) {
         // What was before the edit (nothing, if it was never worked out:
         // an edit settles first, so only a deferred one leaves none).
-        let before = self.derived.take().map(|d| d.regions).unwrap_or_default();
+        let (before, was_replaced) = self
+            .derived
+            .take()
+            .map(|d| (d.regions, d.replaced))
+            .unwrap_or_default();
         let places = self.places.clone();
         self.refresh();
-        let doc = self.editor.document();
-        if doc.booleans().is_empty() {
+        let edited = self.editor.step_entities();
+        let curves = crate::faces::changed_curves(self.editor.document(), &edited);
+        // Faces that share their curves keep their fills and sources when
+        // their numbers change (#868).
+        if !curves.is_empty() {
+            let kept = crate::faces::carry(
+                self.editor.document(),
+                || self.editor.before_step(),
+                &before,
+                self.fresh().regions(),
+                &curves,
+            );
+            if !kept.fills.is_empty() || !kept.booleans.is_empty() {
+                self.editor.fills_into_last(kept.fills);
+                self.editor.carry_into_last(kept.booleans);
+                self.refresh();
+            }
+        }
+        if self.editor.document().booleans().is_empty() {
+            self.keep_shape_colours((&before, &was_replaced), &curves);
             return;
         }
+        let doc = self.editor.document();
         let mut moves = crate::boolean::carry(doc, self.fresh().regions(), |k| {
             let r = before.get(before.binary_search_by(|r| r.key.cmp(k)).ok()?)?;
             Some((vec![r.clone()], crate::regions::layer_of(doc, r)))
@@ -689,6 +735,16 @@ impl Sketcher {
             self.editor.carry_into_last(moves);
             self.refresh();
         }
+        // Sources picked, not followed, come from the picks, whatever has
+        // been drawn since (#868).
+        if !curves.is_empty() {
+            let moves =
+                crate::faces::from_picks(self.editor.document(), self.fresh().regions(), &curves);
+            if !moves.is_empty() {
+                self.editor.carry_into_last(moves);
+                self.refresh();
+            }
+        }
         // With the sources found, the results' pieces are final: their
         // fills follow them (#602).
         let fills = crate::region_fill::carry_results(
@@ -700,6 +756,48 @@ impl Sketcher {
             self.editor.fills_into_last(fills);
             self.refresh();
         }
+        self.keep_shape_colours((&before, &was_replaced), &curves);
+    }
+
+    /// Moved shapes keep their colours, whichever lines cross them now
+    /// (#886, [`crate::moved`]).
+    fn keep_shape_colours(
+        &mut self,
+        before: (&[locus_region::Region], &crate::boolean::Replaced),
+        curves: &std::collections::BTreeSet<u64>,
+    ) {
+        if curves.is_empty() || self.editor.document().region_fills().is_empty() {
+            return;
+        }
+        // Held aside while the drawing is stepped back and forth to be read.
+        self.fresh();
+        let Some(now) = self.derived.take() else {
+            return;
+        };
+        let kept = crate::moved::carry(
+            &mut self.editor,
+            before,
+            (&now.regions, &now.replaced),
+            curves,
+        );
+        let _ = self.derived.set(now);
+        if !kept.is_empty() {
+            self.editor.fills_into_last(kept);
+            self.refresh_fills();
+        }
+    }
+
+    /// [`Self::refresh`] after only fills changed: the lines, the regions and
+    /// what booleans replace of them are as they were.
+    fn refresh_fills(&mut self) {
+        let Some(mut d) = self.derived.take() else {
+            self.refresh();
+            return;
+        };
+        let doc = self.editor.document();
+        d.fills = crate::region_fill::resolve_with(doc, &d.regions, &d.replaced);
+        d.knocked = crate::layer_links::knocked_out(doc, &d.regions, &d.fills, &d.cut);
+        let _ = self.derived.set(d);
     }
 
     /// Solve state and followed outlines: what every edit brings up to date.
@@ -734,9 +832,11 @@ impl Sketcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::regions::regions_following(doc, &self.outlines, &mut pieces)
         };
-        let fills = crate::region_fill::resolve(doc, &regions);
+        let replaced = std::sync::Arc::new(replaced_of(doc, &regions));
+        let fills = crate::region_fill::resolve_with(doc, &regions, &replaced);
         let cut = crate::text_regions::cut_out(doc, &regions);
         let knocked = crate::layer_links::knocked_out(doc, &regions, &fills, &cut);
+        let order = crate::regions::paint_order_with(doc, &regions, &replaced);
         let results = doc
             .booleans()
             .iter()
@@ -750,10 +850,12 @@ impl Sketcher {
             })
             .collect();
         Derived {
+            replaced,
             regions,
             fills,
             knocked,
             cut,
+            order,
             results,
         }
     }
@@ -894,6 +996,18 @@ impl Sketcher {
         &self.fresh().regions
     }
 
+    /// What the booleans' results replace of the sketch as it is
+    /// ([`crate::boolean::replaced`]), worked out with the regions. During a
+    /// drag the regions wait but the lines move, so it is worked out afresh.
+    #[must_use]
+    pub fn replaced(&self) -> std::sync::Arc<crate::boolean::Replaced> {
+        let d = self.fresh();
+        if self.drag.is_some() {
+            return std::sync::Arc::new(replaced_of(self.document(), &d.regions));
+        }
+        d.replaced.clone()
+    }
+
     /// The whole shapes the regions are parts of (#706), worked out now.
     #[must_use]
     pub fn shapes(&self) -> crate::shapes::Shapes {
@@ -915,6 +1029,13 @@ impl Sketcher {
         &self.fresh().cut
     }
 
+    /// The order to paint the regions in
+    /// ([`crate::regions::paint_order`]), worked out with them.
+    #[must_use]
+    pub fn paint_order(&self) -> &[usize] {
+        &self.fresh().order
+    }
+
     /// What is left to paint of each region after knockouts (#459), by
     /// region; `None` where nothing is taken away.
     #[must_use]
@@ -926,6 +1047,67 @@ impl Sketcher {
     #[must_use]
     pub fn region_fills(&self) -> &[Option<crate::region_fill::RegionFill>] {
         &self.fresh().fills
+    }
+}
+
+fn replaced_of(
+    doc: &crate::Document,
+    regions: &[locus_region::Region],
+) -> crate::boolean::Replaced {
+    if doc.booleans().values().any(|b| b.result.is_some()) {
+        crate::boolean::replaced(doc, regions)
+    } else {
+        crate::boolean::Replaced::default()
+    }
+}
+
+fn fills_regions(cmd: &Command) -> bool {
+    match cmd {
+        Command::SetRegionFill { .. } => true,
+        Command::Compound { commands, .. } => commands.iter().any(fills_regions),
+        _ => false,
+    }
+}
+
+/// `keys`, each face of a piece that isn't a joined shape's body given as
+/// the faces that keep the piece's colour.
+fn whole_pieces(
+    doc: &crate::Document,
+    pieces: &crate::pieces::Pieces,
+    keys: &[locus_region::RegionKey],
+) -> Vec<locus_region::RegionKey> {
+    if keys
+        .iter()
+        .all(|k| crate::boolean::result_of(doc, k).is_some())
+    {
+        return keys.to_vec();
+    }
+    let mut out = Vec::new();
+    for k in keys {
+        match pieces.of(k).filter(|p| p.own()) {
+            Some(p) => out.extend(p.marked.iter().cloned()),
+            None => out.push(k.clone()),
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    out.retain(|k| seen.insert(k.clone()));
+    out
+}
+
+fn widened(doc: &crate::Document, pieces: &crate::pieces::Pieces, cmd: &Command) -> Command {
+    match cmd {
+        Command::SetRegionFill {
+            regions: keys,
+            fill,
+        } => Command::SetRegionFill {
+            regions: whole_pieces(doc, pieces, keys),
+            fill: fill.clone(),
+        },
+        Command::Compound { label, commands } => Command::Compound {
+            label: label.clone(),
+            commands: commands.iter().map(|c| widened(doc, pieces, c)).collect(),
+        },
+        other => other.clone(),
     }
 }
 
@@ -1826,6 +2008,7 @@ mod following_708 {
                         result: Some(BooleanResult {
                             style: Style::default(),
                             keep_sources: false,
+                            fill_over: false,
                         }),
                         follow: None,
                         picked: None,

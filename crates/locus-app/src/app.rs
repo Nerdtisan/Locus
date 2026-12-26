@@ -83,6 +83,10 @@ pub struct App {
     windows: Vec<PaneWindow>,
     /// A dock tab being dragged, and where the pointer last was (#285).
     tab_drag: Option<(Tab, Option<egui::Pos2>)>,
+    /// Where each pane last was docked (#854).
+    places: Vec<crate::pane_places::Place>,
+    /// Panes just put back or dragged, to be sized once laid out.
+    resize: Vec<crate::pane_places::Resize>,
     /// Where the last tab drag ended, for placing its window.
     last_drop: Option<egui::Pos2>,
     /// Every command the UI offers (#294, design §7.1).
@@ -196,6 +200,8 @@ impl App {
             dock: layout.dock,
             windows: layout.windows.into_iter().map(PaneWindow::new).collect(),
             tab_drag: None,
+            places: layout.places,
+            resize: Vec::new(),
             last_drop: None,
             registry,
             toolbar: Toolbar::default(),
@@ -361,8 +367,14 @@ impl App {
         } else if let Some(i) = self.windows.iter().position(|w| w.saved.tab == tab) {
             self.windows.remove(i);
         } else {
-            layout::redock(&mut self.dock, tab);
+            self.redock(tab);
         }
+    }
+
+    /// Put a pane back in the dock, where it was if it can be (#854).
+    fn redock(&mut self, tab: Tab) {
+        self.resize
+            .extend(layout::redock(&mut self.dock, tab, &self.places));
     }
 
     /// Move a docked pane into its own window at `pos` (desktop points).
@@ -493,7 +505,7 @@ impl App {
         }
         for i in back.into_iter().rev() {
             let w = windows.remove(i);
-            layout::redock(&mut self.dock, w.saved.tab);
+            self.redock(w.saved.tab);
         }
         self.windows = windows;
     }
@@ -501,11 +513,26 @@ impl App {
     /// Carry out what registry actions asked of the shell this frame.
     fn shell_requests(&mut self, ctx: &egui::Context) {
         for req in std::mem::take(&mut self.state.view.shell) {
+            // These open a window next pass: its keys are its own from now.
+            if matches!(
+                req,
+                Shell::Export
+                    | Shell::ExportPng
+                    | Shell::Profiles
+                    | Shell::PluginManager
+                    | Shell::AutoTrace
+                    | Shell::Mcp
+                    | Shell::Preferences
+            ) {
+                crate::dialog::window_coming(ctx);
+            }
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
                 Shell::ResetLayout => {
                     self.dock = default_layout();
                     self.windows.clear();
+                    self.places.clear();
+                    self.resize.clear();
                 }
                 Shell::ShowPane(tab) => {
                     if !self.is_shown(tab) {
@@ -629,7 +656,30 @@ impl App {
     /// Every pane window back into the dock.
     fn dock_all(&mut self) {
         for w in std::mem::take(&mut self.windows) {
-            layout::redock(&mut self.dock, w.saved.tab);
+            self.redock(w.saved.tab);
+        }
+    }
+
+    /// After the dock has been drawn: note where each pane is, and give one
+    /// just dragged into a column of its own the width it had (#854).
+    /// `shape` is the arrangement it was drawn with.
+    fn note_places(&mut self, ctx: &egui::Context, shape: &[(u8, Vec<Tab>)]) {
+        if crate::pane_places::shape(&self.dock) != shape {
+            // Moved while it was drawn: the sizes are of what was there.
+            let released = ctx.input(|i| i.pointer.any_released());
+            if let Some((tab, _)) = self.tab_drag.filter(|_| released) {
+                let was = self.places.iter().find(|p| p.tab == tab);
+                self.resize
+                    .extend(was.map(crate::pane_places::Resize::dragged));
+            }
+            ctx.request_repaint();
+        } else if !self.resize.is_empty() {
+            for resize in std::mem::take(&mut self.resize) {
+                resize.apply(&mut self.dock);
+            }
+            ctx.request_repaint();
+        } else {
+            crate::pane_places::note(&self.dock, &mut self.places);
         }
     }
 
@@ -706,7 +756,7 @@ impl App {
                     self.last_drop.unwrap_or(egui::pos2(120.0, 120.0)) - GRAB + origin + step
                 };
                 if tab == Tab::Canvas {
-                    layout::redock(&mut self.dock, tab);
+                    self.redock(tab);
                 } else {
                     self.undock(tab, pos, size);
                 }
@@ -1094,9 +1144,18 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     self.state.touch_modifiers_ui(ui);
-                    let hint = self.state.hint();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let hint = self.state.fitted_hint(ui.available_width(), |s| {
+                        ui.painter()
+                            .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+                            .size()
+                            .x
+                    });
+                    let full = self.state.full_hint();
                     let label = ui.add(
-                        egui::Label::new(egui::RichText::new(hint.as_str()).strong()).truncate(),
+                        egui::Label::new(egui::RichText::new(hint).strong())
+                            .truncate()
+                            .show_tooltip_when_elided(false),
                     );
                     // A polite live region: a screen reader says what changed
                     // ("Point 3 of 8: ...") without moving the focus (#642).
@@ -1104,12 +1163,12 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                     // space in its accessible name only, so the name
                     // changes and is announced again (#642).
                     let name = if self.state.doc.said % 2 == 1 {
-                        format!("{} ", self.state.hint())
+                        format!("{full} ")
                     } else {
-                        self.state.hint()
+                        full.clone()
                     };
                     crate::theme::say_live(ui.ctx(), label.id, name, egui::accesskit::Live::Polite);
-                    label.on_hover_text(hint);
+                    label.on_hover_text(full);
                 });
             });
         });
@@ -1287,6 +1346,16 @@ impl TabViewer for Viewer<'_> {
         }
         self.pane_stop(ui, *tab);
         crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
+        if *tab == Tab::Browser {
+            let pane = (ui.layer_id(), ui.max_rect());
+            let held = ui.memory(|m| m.focused());
+            if held
+                .and_then(|f| ui.ctx().read_response(f))
+                .is_some_and(|r| r.layer_id == pane.0 && pane.1.contains(r.rect.center()))
+            {
+                self.state.view.browser_focus = Some(crate::dialog::pass_nr(ui.ctx()));
+            }
+        }
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -1341,6 +1410,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         crate::owner::remember(frame);
+        // Before anything reads the keys: they are a new window's until it
+        // has the keyboard (#854).
+        crate::dialog::hold_for_new_window(ui.ctx());
+        // An open list takes Esc (#854).
+        crate::theme::esc_shuts_popups(ui.ctx());
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
         crate::theme::set_units(ui.ctx(), self.settings.units);
@@ -1457,6 +1531,7 @@ impl eframe::App for App {
                     .retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
             });
         }
+        let shape = crate::pane_places::shape(&self.dock);
         DockArea::new(&mut self.dock)
             .style(dock_style(ui.style(), &tk))
             .show_leaf_collapse_buttons(false)
@@ -1464,6 +1539,7 @@ impl eframe::App for App {
         let undock = std::mem::take(&mut viewer.undock);
         let dragged = viewer.dragged;
         let ctx = ui.ctx().clone();
+        self.note_places(&ctx, &shape);
         let origin = ctx
             .input(|i| i.viewport().inner_rect)
             .map_or(egui::Vec2::ZERO, |r| r.min.to_vec2());
@@ -1507,14 +1583,27 @@ impl eframe::App for App {
         }
         // A save or export finished: said in the status bar's live region.
         if let Some(n) = self.files.take_done() {
-            self.state.say_finished(n);
+            match self.files.take_left_out() {
+                Some(left) => self.state.say_left_out(&n, left),
+                None => self.state.say_finished(n),
+            }
         }
         // Back from another program, in whichever window: Preferences shows
         // how the library's folder is, so it counts too (#571).
         let focused = crate::dialog::app_focused(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::dialog::return_from_system_dialog(&ctx, crate::owner::opened());
-        crate::dialog::return_focus(&ctx, self.focused);
+        // Closed with the keyboard on nothing: it is the drawing's again,
+        // so its keys work with no click (#854).
+        // A message's own button still has it for this frame, though gone.
+        if crate::dialog::return_focus(&ctx, self.focused)
+            && ctx
+                .memory(|m| m.focused())
+                .is_none_or(|f| !ctx.viewport(|v| v.this_pass.widgets.contains(f)))
+        {
+            self.state.view.focus_canvas = true;
+            ctx.request_repaint();
+        }
         if focused && !self.focused {
             self.recheck = true;
             ctx.request_repaint();
@@ -1525,6 +1614,7 @@ impl eframe::App for App {
         if !self.state.view.shell.is_empty() {
             ctx.request_repaint();
         }
+        crate::theme::note_focus(ui.ctx());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1549,7 +1639,7 @@ impl eframe::App for App {
         self.mcp.save(storage);
         // v1 to v3 are left in place for older builds (design §7.4).
         let windows: Vec<_> = self.windows.iter().map(|w| w.saved.clone()).collect();
-        if let Some(json) = layout::save(&self.dock, &windows) {
+        if let Some(json) = layout::save(&self.dock, &windows, &self.places) {
             storage.set_string(layout::LAYOUT_V4_KEY, json);
         }
     }
@@ -2365,6 +2455,99 @@ mod clicks {
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     use locus_geom::Vec2;
 
+    /// #891: at half width the Select tool's line is a whole sentence.
+    #[test]
+    fn the_select_hint_is_whole_at_half_width() {
+        fn walk(s: &egui::Shape, out: &mut Vec<(bool, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("Click to select") => {
+                    out.push((t.galley.elided, t.galley.job.text.clone()));
+                }
+                _ => {}
+            }
+        }
+        let mut rig = Rig::new();
+        // Narrower than half of 2560 by what a "Custom data folder" or the
+        // MCP indicator takes from the line, which a test run has neither of.
+        rig.size = vec2(1100.0, 800.0);
+        rig.app.state.set_tool(Tool::Line);
+        for p in [(0.0, 0.0), (20.0, 7.0)] {
+            let at = Pick::free(Vec2::new(p.0, p.1));
+            let click = ToolEvent::Click(at);
+            rig.app.state.tool_event(click, None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.clear();
+            for c in rig
+                .frame(vec![Event::PointerMoved(pos2(500.0, 400.0))])
+                .shapes
+            {
+                walk(&c.shape, &mut seen);
+            }
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(!seen[0].0, "cut short: {}", seen[0].1);
+        assert!(rig.app.state.full_hint().contains("Alt-drag"));
+    }
+
+    /// #889: the line for colour left out of an export is whole at the
+    /// default width, with a long layer name and with many layers.
+    #[test]
+    fn colour_left_out_fits_the_status_bar() {
+        fn walk(s: &egui::Shape, out: &mut Vec<(bool, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("Exported") => {
+                    out.push((t.galley.elided, t.galley.job.text.clone()));
+                }
+                _ => {}
+            }
+        }
+        let long = "An uncommonly long layer name "
+            .repeat(3)
+            .trim_end()
+            .to_owned();
+        let wide = "W".repeat(60);
+        let named = |name: &str| crate::file_io::LeftOut {
+            short: format!("Colour left out: {name} is Engrave, not Draw."),
+            name: Some(name.to_owned()),
+            full: format!("All about {name}."),
+        };
+        let counted = |n: usize| crate::file_io::LeftOut {
+            short: format!("Colour left out on {n} layers that aren't Draw."),
+            name: None,
+            full: "All about them.".to_owned(),
+        };
+        for (left, ends) in [
+            (named("Layer 1"), "Layer 1 is Engrave, not Draw."),
+            (named(&long), "… is Engrave, not Draw."),
+            (named(&wide), "… is Engrave, not Draw."),
+            (counted(12), "12 layers that aren't Draw."),
+        ] {
+            let mut rig = Rig::new();
+            rig.size = vec2(1280.0, 800.0);
+            for _ in 0..3 {
+                rig.frame(vec![Event::PointerMoved(pos2(500.0, 400.0))]);
+            }
+            let full = left.full.clone();
+            rig.app.state.say_left_out("Exported SVG", left);
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                seen.clear();
+                for c in rig.frame(Vec::new()).shapes {
+                    walk(&c.shape, &mut seen);
+                }
+            }
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let (elided, text) = &seen[0];
+            assert!(!elided && text.ends_with(ends), "{elided} {text}");
+            assert_eq!(rig.app.state.full_hint(), format!("Exported SVG. {full}"));
+        }
+    }
+
     struct Rig {
         app: App,
         ctx: egui::Context,
@@ -3030,6 +3213,82 @@ mod clicks {
             }
         }
 
+        /// #854: the entry with the ring is never left outside its list,
+        /// however the keyboard got there, in every drop-down.
+        #[test]
+        fn the_ringed_entry_of_a_drop_down_is_in_view() {
+            let keys = [
+                ("Tab", egui::Key::Tab, Modifiers::NONE),
+                ("Shift+Tab", egui::Key::Tab, Modifiers::SHIFT),
+                ("Down", egui::Key::ArrowDown, Modifiers::NONE),
+                ("Up", egui::Key::ArrowUp, Modifiers::NONE),
+            ];
+            let mut faults = Vec::new();
+            let mut walked = 0;
+            for size in [vec2(1456.0, 819.0), vec2(1100.0, 320.0)] {
+                for export in [false, true] {
+                    for nth in 0.. {
+                        let mut rig = sized(size);
+                        if export {
+                            rig.app.state.view.shell.push(crate::app::Shell::Export);
+                            for _ in 0..30 {
+                                rig.frame(Vec::new());
+                            }
+                        }
+                        let combos: Vec<Rect> = rig.ctx.viewport(|v| {
+                            v.prev_pass
+                                .widgets
+                                .layer_ids()
+                                .flat_map(|l| v.prev_pass.widgets.get_layer(l))
+                                .filter(|w| {
+                                    v.prev_pass
+                                        .widgets
+                                        .info(w.id)
+                                        .is_some_and(|i| i.role == egui::Role::ComboBox)
+                                })
+                                .filter(|w| w.interact_rect.height() > 8.0)
+                                .map(|w| w.interact_rect)
+                                .collect()
+                        });
+                        let Some(at) = combos.get(nth) else {
+                            break;
+                        };
+                        rig.click(at.center());
+                        if popups(&rig).is_empty() {
+                            continue;
+                        }
+                        walked += 1;
+                        for (name, key, modifiers) in keys {
+                            for press in 0..24 {
+                                rig.key(key, modifiers);
+                                for _ in 0..30 {
+                                    rig.frame(Vec::new());
+                                }
+                                let r = rig
+                                    .ctx
+                                    .memory(|m| m.focused())
+                                    .and_then(|f| rig.ctx.read_response(f));
+                                if let Some(r) = r
+                                    && r.layer_id.order == egui::Order::Foreground
+                                    && r.interact_rect.height() < r.rect.height() - 0.5
+                                {
+                                    faults.push(format!(
+                                        "{size:?} export {export} list {nth} {name} \
+                                         {press}: {} of {}",
+                                        r.interact_rect.height(),
+                                        r.rect.height()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(walked > 3, "only {walked} lists opened");
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
         #[test]
         fn the_keyboard_reaches_the_last_entry() {
             let mut rig = sized(vec2(1100.0, 320.0));
@@ -3383,6 +3642,36 @@ mod clicks {
         assert!(rig.app.state.drawing_style().line.brush.is_some());
     }
 
+    /// #854: a Browser closed and opened again is as wide as it was at the
+    /// start, so the layers' names still show.
+    #[test]
+    fn a_reopened_browser_is_as_wide_as_it_started() {
+        for size in [vec2(1280.0, 800.0), vec2(1920.0, 1080.0)] {
+            let mut rig = Rig::new();
+            rig.size = size;
+            let width = |rig: &mut Rig| {
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                let dock = &rig.app.dock;
+                let at = dock.find_tab(&crate::layout::Tab::Browser);
+                at.and_then(|at| dock[at.surface][at.node].rect())
+                    .map_or(0.0, |r| r.width())
+            };
+            let first = width(&mut rig);
+            for round in 0..3 {
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                assert_eq!(width(&mut rig), 0.0, "closed");
+                rig.app.toggle_tab(crate::layout::Tab::Browser);
+                let again = width(&mut rig);
+                assert!(
+                    (again - first).abs() < 2.0,
+                    "{size:?} round {round}: {again} after {first}"
+                );
+            }
+        }
+    }
+
     impl Rig {
         fn key(&mut self, key: egui::Key, modifiers: Modifiers) {
             for pressed in [true, false] {
@@ -3429,6 +3718,233 @@ mod clicks {
                 rig.frame(Vec::new());
             }
             rig
+        }
+    }
+
+    /// #874: a command window counts curves as curves, not their end points
+    /// too; points alone are called points.
+    #[test]
+    fn a_command_window_does_not_count_points_as_curves() {
+        use crate::modify_tool::{Modify, TransformMode};
+        let mut rig = Rig::with_a_selected_line();
+        let says = |rig: &mut Rig, tool: Modify| {
+            rig.app.state.set_modify(tool);
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..3 {
+                out = rig.frame(Vec::new());
+            }
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .filter(|t| {
+                    let mut words = t.split(' ');
+                    words.next().is_some_and(|n| n.parse::<usize>().is_ok())
+                        && matches!(words.next(), Some("curve" | "curves" | "point" | "points"))
+                })
+                .collect::<Vec<_>>()
+        };
+        for tool in [Modify::Transform(TransformMode::Move), Modify::Mirror] {
+            assert_eq!(says(&mut rig, tool), ["1 curve"], "{tool:?}");
+        }
+        let doc = rig.app.state.document();
+        let points: Vec<_> = doc
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| doc.point_pos(*id).is_some())
+            .collect();
+        rig.app.state.selection.items.set_all(points);
+        let tool = Modify::Transform(TransformMode::Move);
+        // The Inspector says it too.
+        let said = says(&mut rig, tool);
+        assert!(!said.is_empty());
+        assert!(said.iter().all(|t| t == "2 points"), "{said:?}");
+    }
+
+    /// #854: where the panes are, for the tests below.
+    mod pane_places {
+        use super::*;
+        use crate::layout::Tab;
+        use egui_dock::{DockState, NodeIndex};
+
+        fn settle(rig: &mut Rig) {
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        /// A rig with a made-up arrangement of panes.
+        fn arranged(dock: DockState<Tab>) -> Rig {
+            let mut rig = Rig::new();
+            settle(&mut rig);
+            rig.app.dock = dock;
+            settle(&mut rig);
+            rig
+        }
+
+        /// A wide Browser alone on the left, and a right column of the
+        /// palette, the Inspector with Parameters behind it, and Colours.
+        fn parameters_on_the_right() -> DockState<Tab> {
+            let mut dock = DockState::new(vec![Tab::Canvas]);
+            let tree = dock.main_surface_mut();
+            let [canvas, _] = tree.split_left(NodeIndex::root(), 0.42, vec![Tab::Browser]);
+            let [_, right] = tree.split_right(canvas, 0.7, vec![Tab::Palette]);
+            let [_, mid] = tree.split_below(right, 0.3, vec![Tab::Inspector, Tab::Parameters]);
+            tree.split_below(mid, 0.6, vec![Tab::Colours]);
+            dock
+        }
+
+        fn rect(rig: &Rig, tab: Tab) -> Rect {
+            let Some(at) = rig.app.dock.find_tab(&tab) else {
+                panic!("{tab:?} is not docked");
+            };
+            let Ok(leaf) = rig.app.dock.leaf(at.node_path()) else {
+                panic!("{tab:?} is in no leaf");
+            };
+            leaf.rect
+        }
+
+        fn reopen(rig: &mut Rig, tab: Tab) {
+            rig.app.toggle_tab(tab);
+            settle(rig);
+            assert!(!rig.app.is_shown(tab), "{tab:?} did not close");
+            rig.app.toggle_tab(tab);
+            settle(rig);
+        }
+
+        fn same(a: Rect, b: Rect) -> bool {
+            (a.min - b.min).length() < 4.0 && (a.max - b.max).length() < 4.0
+        }
+
+        #[test]
+        fn a_pane_alone_in_its_column_reopens_where_it_was() {
+            let mut rig = arranged(parameters_on_the_right());
+            let was = rect(&rig, Tab::Browser);
+            reopen(&mut rig, Tab::Browser);
+            let now = rect(&rig, Tab::Browser);
+            assert!(same(was, now), "{was:?} then {now:?}");
+        }
+
+        #[test]
+        fn a_pane_reopens_at_its_height_among_its_neighbours() {
+            let mut dock = parameters_on_the_right();
+            let tree = dock.main_surface_mut();
+            let Some((palette, _)) = tree.find_tab(&Tab::Palette) else {
+                panic!("no palette");
+            };
+            assert_eq!(palette.0 % 2, 1, "the upper half of its column");
+            let mut rig = arranged(dock);
+            for tab in [Tab::Palette, Tab::Colours, Tab::Inspector] {
+                let was = rect(&rig, tab);
+                reopen(&mut rig, tab);
+                let now = rect(&rig, tab);
+                assert!(same(was, now), "{tab:?}: {was:?} then {now:?}");
+            }
+        }
+
+        #[test]
+        fn a_pane_tabbed_with_others_reopens_among_them() {
+            let mut rig = arranged(parameters_on_the_right());
+            reopen(&mut rig, Tab::Parameters);
+            let (a, b) = (rect(&rig, Tab::Parameters), rect(&rig, Tab::Inspector));
+            assert!(same(a, b), "{a:?} and {b:?}");
+        }
+
+        #[test]
+        fn a_pane_whose_place_has_gone_takes_its_own_side() {
+            let mut rig = arranged(parameters_on_the_right());
+            rig.app.toggle_tab(Tab::Palette);
+            settle(&mut rig);
+            rig.app.toggle_tab(Tab::Inspector);
+            rig.app.toggle_tab(Tab::Parameters);
+            rig.app.toggle_tab(Tab::Colours);
+            settle(&mut rig);
+            rig.app.toggle_tab(Tab::Palette);
+            settle(&mut rig);
+            let (pane, sketch) = (rect(&rig, Tab::Palette), rect(&rig, Tab::Canvas));
+            assert!(pane.min.x > sketch.center().x, "{pane:?}, {sketch:?}");
+            let share =
+                pane.width() / (sketch.width() + pane.width() + rect(&rig, Tab::Browser).width());
+            assert!((0.18..0.26).contains(&share), "{share}");
+        }
+
+        #[test]
+        fn a_closed_pane_returns_to_its_place_after_a_restart() {
+            let mut rig = arranged(parameters_on_the_right());
+            let was = rect(&rig, Tab::Browser);
+            rig.app.toggle_tab(Tab::Browser);
+            settle(&mut rig);
+            let Some(saved) = crate::layout::save(&rig.app.dock, &[], &rig.app.places) else {
+                panic!("the layout can't be saved");
+            };
+            let loaded = crate::layout::load(Some(&saved), None, None, None);
+            let mut next = arranged(loaded.dock);
+            next.app.places = loaded.places;
+            next.app.toggle_tab(Tab::Browser);
+            settle(&mut next);
+            let now = rect(&next, Tab::Browser);
+            assert!(same(was, now), "{was:?} then {now:?}");
+        }
+
+        #[test]
+        fn a_place_that_cannot_be_read_costs_only_itself() {
+            let mut rig = arranged(parameters_on_the_right());
+            let Some(saved) = crate::layout::save(&rig.app.dock, &[], &rig.app.places) else {
+                panic!("the layout can't be saved");
+            };
+            let count = rig.app.places.len();
+            settle(&mut rig);
+            let broken = saved.replacen("\"index\":", "\"index\":-", 1);
+            assert_ne!(broken, saved);
+            let loaded = crate::layout::load(Some(&broken), None, None, None);
+            assert_eq!(loaded.places.len(), count - 1);
+            assert!(loaded.dock.find_tab(&Tab::Colours).is_some());
+        }
+
+        #[test]
+        fn a_pane_dragged_to_the_other_side_keeps_its_width() {
+            let mut dock = DockState::new(vec![Tab::Canvas]);
+            let tree = dock.main_surface_mut();
+            tree.split_left(NodeIndex::root(), 0.19, vec![Tab::Browser]);
+            let mut rig = arranged(dock);
+            let was = rect(&rig, Tab::Browser).width();
+            let tabs = rig.find_like("BROWSER");
+            let Some(from) = tabs.first().map(|t| t.1.center()) else {
+                panic!("no tab button");
+            };
+            let sketch = rect(&rig, Tab::Canvas);
+            // egui_dock's "drop to the right" button, beside the middle one.
+            let to = sketch.center() + vec2(110.0, 0.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![button(from, true)]);
+            for step in 1..=10 {
+                let at = from + (to - from) * (step as f32 / 10.0);
+                rig.frame(vec![Event::PointerMoved(at)]);
+            }
+            for _ in 0..20 {
+                rig.frame(vec![Event::PointerMoved(to)]);
+            }
+            rig.frame(vec![button(to, false)]);
+            settle(&mut rig);
+            let now = rect(&rig, Tab::Browser);
+            assert!(
+                now.min.x > rect(&rig, Tab::Canvas).min.x,
+                "the drag did not move it: {now:?}"
+            );
+            assert!(
+                (now.width() - was).abs() < 4.0,
+                "{was} then {}",
+                now.width()
+            );
         }
     }
 
@@ -3516,6 +4032,14 @@ mod clicks {
             before: Vec<ViewportId>,
             keys: Vec<Event>,
             close: Option<ViewportId>,
+            /// The main window's focused control.
+            root: String,
+            /// Windows is slow to give a new window the focus: nothing moves
+            /// it while this is set.
+            slow: bool,
+            /// As winit on Windows: bringing the main window over another
+            /// sends it an Alt press (`force_window_active`).
+            alt: bool,
         }
 
         struct Desk {
@@ -3568,7 +4092,7 @@ mod clicks {
                     let mut info = egui::ViewportInfo::default();
                     let (focused, events) = {
                         let mut h = shared.borrow_mut();
-                        if !h.before.contains(&id) {
+                        if !h.slow && !h.before.contains(&id) {
                             h.focus = Some(id);
                         }
                         let focused = h.focus == Some(id);
@@ -3623,8 +4147,22 @@ mod clicks {
                 };
                 let out = self.rig.frame(events);
                 let mut h = self.host.borrow_mut();
+                if let Some(u) = &out.platform_output.accesskit_update {
+                    let node = u.nodes.iter().find(|(i, _)| *i == u.focus);
+                    let name = node.and_then(|(_, n)| n.label().or(n.value()));
+                    name.unwrap_or_default().clone_into(&mut h.root);
+                }
                 for (id, w) in &out.viewport_output {
-                    if w.commands.contains(&egui::ViewportCommand::Focus) {
+                    if !h.slow && w.commands.contains(&egui::ViewportCommand::Focus) {
+                        if h.alt && *id == ViewportId::ROOT && h.focus != Some(*id) {
+                            h.keys.extend([true, false].map(|pressed| Event::Key {
+                                key: Key::AltRight,
+                                physical_key: None,
+                                pressed,
+                                repeat: false,
+                                modifiers: Modifiers::NONE,
+                            }));
+                        }
                         h.focus = Some(*id);
                     }
                 }
@@ -3993,6 +4531,458 @@ mod clicks {
             assert!(bad.is_empty(), "{bad:#?}");
         }
 
+        /// Tab until `on` says the keyboard is where it is wanted.
+        #[track_caller]
+        fn tab_until(desk: &mut Desk, what: &str, on: impl Fn(&Desk) -> bool) {
+            for _ in 0..200 {
+                if on(desk) {
+                    return;
+                }
+                desk.key(Key::Tab, Modifiers::NONE);
+            }
+            panic!("Tab never reaches {what}");
+        }
+
+        /// #854: a machine picked in Export, then the question about the
+        /// layers answered: Export is in front again, on the Machine box.
+        /// The DXF one changes the window's title, so it is a new window.
+        #[test]
+        fn export_comes_back_to_the_machine_box_after_the_layers_question() {
+            let export = Kind::Window("Export ");
+            let mut bad = Vec::new();
+            for machine in ["LightBurn (SVG)", "LightBurn (DXF)"] {
+                for answer in ["Esc", "keep", "update"] {
+                    let mut desk = Desk::new();
+                    desk.key(Key::E, Modifiers::COMMAND);
+                    desk.frames(12);
+                    let on =
+                        |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+                    tab_until(&mut desk, "Machine", on("Generic SVG"));
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    tab_until(&mut desk, machine, on(machine));
+                    desk.key(Key::Enter, Modifiers::NONE);
+                    desk.frames(8);
+                    assert!(desk.is_open(Kind::Message), "{machine}: asked");
+                    match answer {
+                        "Esc" => desk.key(Key::Escape, Modifiers::NONE),
+                        // "Keep as they are" has the keyboard as it opens.
+                        "update" => {
+                            desk.key(Key::Tab, Modifiers::NONE);
+                            desk.key(Key::Enter, Modifiers::NONE);
+                        }
+                        _ => desk.key(Key::Enter, Modifiers::NONE),
+                    }
+                    desk.frames(12);
+                    assert!(!desk.is_open(Kind::Message), "{machine} {answer}");
+                    let layers = desk.rig.app.state.document().layers();
+                    let cut = layers
+                        .iter()
+                        .all(|(_, l)| l.operation.kind() == locus_doc::OperationKind::Cut);
+                    assert_eq!(cut, answer == "update", "{machine} {answer}");
+                    let has = desk.holds(export);
+                    if has.as_deref() != Ok(machine) {
+                        bad.push(format!("{machine}, {answer}: {has:?}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: the layers question opens on "Keep as they are", with the
+        /// ring, and no early key changes a layer: Enter and Esc keep, and
+        /// Tab with the keyboard nowhere lands on Keep, not Update.
+        #[test]
+        fn the_layers_question_never_updates_by_an_early_key() {
+            const KEEP: &str = "Keep as they are";
+            let export = Kind::Window("Export ");
+            for case in ["Enter", "Esc", "lost, Tab, Enter"] {
+                let mut desk = Desk::new();
+                desk.key(Key::E, Modifiers::COMMAND);
+                desk.frames(12);
+                let on =
+                    |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+                tab_until(&mut desk, "Machine", on("Generic SVG"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+                desk.key(Key::Enter, Modifiers::NONE);
+                desk.frames(8);
+                assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                assert!(crate::theme::by_keyboard(&desk.rig.ctx), "{case}");
+                match case {
+                    "Esc" => desk.key(Key::Escape, Modifiers::NONE),
+                    "Enter" => desk.key(Key::Enter, Modifiers::NONE),
+                    _ => {
+                        desk.rig.ctx.memory_mut(|m| {
+                            if let Some(id) = m.focused() {
+                                m.surrender_focus(id);
+                            }
+                        });
+                        // In the same frame: a frame later the question has
+                        // taken the keyboard back.
+                        desk.key(Key::Tab, Modifiers::NONE);
+                        assert_eq!(desk.host.borrow().root, KEEP, "{case}");
+                        desk.key(Key::Enter, Modifiers::NONE);
+                    }
+                }
+                desk.frames(8);
+                assert!(!desk.is_open(Kind::Message), "{case}");
+                let layers = desk.rig.app.state.document().layers();
+                assert!(
+                    layers.values().all(|l| l.operation.kind().name() == "Draw"),
+                    "{case}"
+                );
+            }
+        }
+
+        /// #854: the first time a question opens over another window, the
+        /// Alt press Windows' focus change sends it isn't the person acting:
+        /// "Keep as they are" still takes the keyboard.
+        #[test]
+        fn a_first_question_from_another_window_takes_the_keyboard() {
+            const KEEP: &str = "Keep as they are";
+            let export = Kind::Window("Export ");
+            let mut desk = Desk::new();
+            desk.host.borrow_mut().alt = true;
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            let on = |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+            tab_until(&mut desk, "Machine", on("Generic SVG"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(8);
+            let held = desk.holds(Kind::Message);
+            assert!(held.is_ok(), "{held:?}");
+            assert_eq!(desk.host.borrow().root, KEEP);
+        }
+
+        /// #854: a half-drawn line is dropped by Esc when the drawing has the
+        /// keyboard, wherever the pointer is.
+        #[test]
+        fn esc_drops_a_half_line_with_the_pointer_off_the_drawing() {
+            for away in [
+                Event::PointerMoved(egui::pos2(60.0, 400.0)),
+                Event::PointerGone,
+            ] {
+                let mut desk = Desk::new();
+                something_to_lose(&mut desk, Held::HalfLine);
+                desk.host.borrow_mut().keys.push(away.clone());
+                desk.frames(4);
+                assert!(desk.rig.app.state.is_drawing(), "{away:?}");
+                assert_eq!(desk.rig.focused(), "Drawing", "{away:?}");
+                desk.key(Key::Escape, Modifiers::NONE);
+                assert!(!desk.rig.app.state.is_drawing(), "{away:?}");
+                assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Line);
+            }
+        }
+
+        /// #855: a window closes over a still pointer, the position is said
+        /// again (reenter.rs), and Esc leaves no line open, whether the line
+        /// was begun before the window or by the click after it.
+        #[test]
+        fn esc_after_the_position_is_said_again_leaves_no_line_open() {
+            let at = egui::pos2(500.0, 400.0);
+            let button = egui::pos2(60.0, 60.0);
+            let send = |desk: &mut Desk, events: Vec<Event>| {
+                desk.host.borrow_mut().keys.extend(events);
+                desk.frames(3);
+            };
+            let press = |p: egui::Pos2, pressed: bool| Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let windows = [(Key::E, "Export "), (Key::Comma, "Preferences")];
+            let mut bad = Vec::new();
+            for (key, title) in windows {
+                // A line begun before the window, or by the click after it;
+                // Esc alone, or with the pointer off to a button that frame.
+                for (before, moved_off) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let case = format!("{title} before {before}, moved off {moved_off}");
+                    let mut desk = Desk::new();
+                    desk.rig.app.state.set_tool(crate::tools::Tool::Line);
+                    send(&mut desk, vec![Event::PointerMoved(at)]);
+                    if before {
+                        send(&mut desk, vec![press(at, true)]);
+                        send(&mut desk, vec![press(at, false)]);
+                        assert!(desk.rig.app.state.is_drawing(), "{case}: begun");
+                    }
+                    desk.key(key, Modifiers::COMMAND);
+                    send(&mut desk, vec![Event::PointerGone]);
+                    desk.frames(8);
+                    assert!(desk.window(title).is_some(), "{case}: opened");
+                    desk.key(Key::Escape, Modifiers::NONE);
+                    desk.frames(8);
+                    assert!(desk.window(title).is_none(), "{case}: shut");
+                    // What reenter.rs sends.
+                    send(&mut desk, vec![Event::PointerMoved(at)]);
+                    if !before {
+                        send(&mut desk, vec![press(at, true)]);
+                        send(&mut desk, vec![press(at, false)]);
+                        assert!(desk.rig.app.state.is_drawing(), "{case}: clicked");
+                    }
+                    let mut events = pressed(&[(Key::Escape, Modifiers::NONE)]);
+                    if moved_off {
+                        events.push(Event::PointerMoved(button));
+                        events.push(press(button, true));
+                        events.push(press(button, false));
+                    }
+                    send(&mut desk, events);
+                    if desk.rig.app.state.is_drawing() {
+                        bad.push(format!("{case}: focus {:?}", desk.rig.focused()));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// What Ctrl+E then Esc at once must leave alone.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Held {
+            Selection,
+            HalfLine,
+        }
+
+        fn draw_click(desk: &mut Desk, x: f64, y: f64) {
+            use crate::{tool::ToolEvent, tools::Pick};
+            let p = locus_geom::Vec2::new(x, y);
+            desk.rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+
+        /// The pointer over the drawing, and something there to lose.
+        fn something_to_lose(desk: &mut Desk, held: Held) {
+            use crate::tools::Tool;
+            desk.rig.app.state.set_tool(Tool::Line);
+            draw_click(desk, 0.0, 0.0);
+            if held == Held::Selection {
+                draw_click(desk, 50.0, 0.0);
+                desk.rig.app.state.set_tool(Tool::Select);
+                desk.rig.app.state.select_all();
+            }
+            desk.host
+                .borrow_mut()
+                .keys
+                .push(Event::PointerMoved(egui::pos2(500.0, 400.0)));
+            desk.frames(4);
+        }
+
+        /// The selection is still picked, or the line can still be ended.
+        fn still_there(desk: &mut Desk, held: Held) -> bool {
+            use crate::tools::Tool;
+            if held == Held::Selection {
+                return !desk.rig.app.state.selection.items.is_empty();
+            }
+            let before = desk.rig.app.state.document().entities().len();
+            draw_click(desk, 70.0, 30.0);
+            desk.rig.app.state.tool() == Tool::Line
+                && desk.rig.app.state.document().entities().len() > before
+        }
+
+        fn pressed(keys: &[(Key, Modifiers)]) -> Vec<Event> {
+            keys.iter()
+                .flat_map(|&(key, modifiers)| {
+                    [true, false].map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                })
+                .collect()
+        }
+
+        /// #854: Esc pressed before Export has the focus still belongs to
+        /// Export. It shuts it, and the selection or the half-drawn line
+        /// stays.
+        #[test]
+        fn esc_before_export_has_the_focus_shuts_export_only() {
+            let export = Kind::Window("Export ");
+            let mut bad = Vec::new();
+            for held in [Held::Selection, Held::HalfLine] {
+                // The same frame as Ctrl+E, the next one, and a few later.
+                for after in [0, 1, 4] {
+                    let mut desk = Desk::new();
+                    something_to_lose(&mut desk, held);
+                    desk.host.borrow_mut().slow = true;
+                    let mut first = pressed(&[(Key::E, Modifiers::COMMAND)]);
+                    if after == 0 {
+                        first.extend(pressed(&[(Key::Escape, Modifiers::NONE)]));
+                    }
+                    desk.host.borrow_mut().keys.extend(first);
+                    desk.step();
+                    if after > 0 {
+                        desk.frames(after - 1);
+                        desk.host
+                            .borrow_mut()
+                            .keys
+                            .extend(pressed(&[(Key::Escape, Modifiers::NONE)]));
+                    }
+                    desk.frames(8);
+                    let open = desk.is_open(export);
+                    let kept = still_there(&mut desk, held);
+                    if open || !kept {
+                        bad.push(format!("{held:?} {after}: open {open}, kept {kept}"));
+                    }
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: the same gap, for the other windows asked for by name.
+        #[test]
+        fn esc_before_any_asked_for_window_has_the_focus_is_that_windows() {
+            let mut bad = Vec::new();
+            let asked = [
+                ("Export ", Shell::ExportPng),
+                ("Preferences", Shell::Preferences),
+                ("Machine profiles", Shell::Profiles),
+            ];
+            for (title, shell) in asked {
+                let mut desk = Desk::new();
+                something_to_lose(&mut desk, Held::Selection);
+                desk.host.borrow_mut().slow = true;
+                desk.ask(shell);
+                desk.frames(2);
+                assert!(desk.is_open(Kind::Window(title)), "{title}: opened");
+                desk.key(Key::Escape, Modifiers::NONE);
+                desk.frames(8);
+                let open = desk.is_open(Kind::Window(title));
+                let kept = still_there(&mut desk, Held::Selection);
+                if open || !kept {
+                    bad.push(format!("{title}: open {open}, kept {kept}"));
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
+        /// #854: a window that never opens holds nothing back.
+        #[test]
+        fn a_window_that_does_not_open_leaves_the_keys_alone() {
+            let mut desk = Desk::new();
+            something_to_lose(&mut desk, Held::Selection);
+            let lines = desk.rig.app.state.document().entities().len();
+            // No reference image to trace.
+            desk.ask(Shell::AutoTrace);
+            desk.frames(3);
+            assert!(!desk.is_open(Kind::Window("Auto trace")));
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert!(desk.rig.app.state.document().entities().len() < lines);
+        }
+
+        /// #854: nothing typed in that gap reaches the drawing, Delete least
+        /// of all; and the wait ends by itself if the window never takes the
+        /// focus.
+        #[test]
+        fn keys_are_held_only_until_the_new_window_has_the_focus() {
+            let mut desk = Desk::new();
+            something_to_lose(&mut desk, Held::Selection);
+            let lines = desk.rig.app.state.document().entities().len();
+            desk.host.borrow_mut().slow = true;
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.document().entities().len(), lines);
+            // Over three seconds: Windows was never going to give the focus.
+            desk.frames(200);
+            desk.key(Key::Delete, Modifiers::NONE);
+            assert!(desk.rig.app.state.document().entities().len() < lines);
+        }
+
+        /// #854: Ctrl+E is a key press, so Export opened with it shows the
+        /// ring even if the mouse was used last.
+        #[test]
+        fn ctrl_e_after_the_mouse_shows_the_ring() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .extend([true, false].map(|pressed| Event::PointerButton {
+                    pos: egui::pos2(400.0, 300.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }));
+            desk.frames(4);
+            assert!(!crate::theme::by_keyboard(&desk.rig.ctx), "the mouse");
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            assert!(desk.is_open(Kind::Window("Export ")));
+            assert!(crate::theme::by_keyboard(&desk.rig.ctx));
+        }
+
+        /// #854: an "Update" answered by mistake is undone by one Ctrl+Z,
+        /// which the owner's test note says.
+        #[test]
+        fn one_undo_puts_the_layers_back_after_update() {
+            let export = Kind::Window("Export ");
+            let mut desk = Desk::new();
+            let kinds = |desk: &Desk| -> Vec<&'static str> {
+                let layers = desk.rig.app.state.document().layers();
+                layers.values().map(|l| l.operation.kind().name()).collect()
+            };
+            let before = kinds(&desk);
+            desk.key(Key::E, Modifiers::COMMAND);
+            desk.frames(12);
+            let on = |want: &'static str| move |d: &Desk| d.holds(export).as_deref() == Ok(want);
+            tab_until(&mut desk, "Machine", on("Generic SVG"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            tab_until(&mut desk, "LightBurn", on("LightBurn (SVG)"));
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(8);
+            desk.key(Key::Tab, Modifiers::NONE);
+            desk.key(Key::Enter, Modifiers::NONE);
+            desk.frames(12);
+            assert!(kinds(&desk).iter().all(|k| *k == "Cut"));
+            assert_ne!(kinds(&desk), before);
+            desk.key(Key::Escape, Modifiers::NONE);
+            desk.frames(8);
+            assert!(!desk.is_open(export), "Export shut");
+            desk.key(Key::Z, Modifiers::COMMAND);
+            desk.frames(8);
+            assert_eq!(kinds(&desk), before);
+        }
+
+        /// #854: a pick from a layer's operation chip with the keyboard
+        /// leaves the keyboard on the chip.
+        #[test]
+        fn a_layer_operation_picked_with_the_keyboard_stays_on_the_chip() {
+            const CHIP: &str = "Layer 1: operation";
+            let mut bad = Vec::new();
+            for (key, row) in [
+                (Key::Enter, "Cut"),
+                (Key::Space, "Score"),
+                (Key::Enter, "Settings\u{2026}"),
+            ] {
+                let mut desk = Desk::new();
+                tab_until(&mut desk, "the chip", |d| {
+                    d.host.borrow().root.starts_with(CHIP)
+                });
+                desk.key(Key::Enter, Modifiers::NONE);
+                tab_until(&mut desk, row, |d| d.host.borrow().root == row);
+                desk.key(key, Modifiers::NONE);
+                desk.frames(6);
+                let on = desk.host.borrow().root.clone();
+                let layers = desk.rig.app.state.document().layers();
+                let chosen = layers.iter().next().map(|(_, l)| l.operation.kind());
+                if row.starts_with("Settings") {
+                    assert_eq!(chosen.map(|k| k.name()), Some("Draw"));
+                } else {
+                    assert_eq!(chosen.map(|k| k.name()), Some(row));
+                }
+                if !on.starts_with(CHIP) {
+                    bad.push(format!("{row}: {on:?}"));
+                }
+            }
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+
         /// An Export window left open behind the main one does not hear the
         /// main window's Esc: it stays open, with the keyboard where it was
         /// when brought back.
@@ -4144,6 +5134,64 @@ mod clicks {
                 }
             }
             assert!(bad.is_empty(), "{} failed: {:#?}", bad.len(), bad);
+        }
+
+        /// #854: a window closed, however it was closed, leaves the drawing
+        /// with the keyboard: a tool's letter works with no click, and with
+        /// no pointer on the drawing (the window that covered it took it).
+        #[test]
+        fn a_letter_works_as_soon_as_a_window_has_closed() {
+            let mut faults = Vec::new();
+            for case in cases() {
+                let mut ways = vec![By::Esc];
+                if case.cancel.is_some() {
+                    ways.push(By::Cancel);
+                }
+                if matches!(case.kind, Kind::Window(_)) {
+                    ways.push(By::CloseButton);
+                }
+                for by in ways {
+                    let mut desk = Desk::new();
+                    desk.open(&case);
+                    if let Err(e) = desk.close(&case, by) {
+                        faults.push(format!("{} {by:?}: {e}", case.name));
+                        continue;
+                    }
+                    let has = desk.rig.ctx.memory(|m| m.focused());
+                    if has.is_none() || has != desk.rig.app.state.view.canvas_id {
+                        faults.push(format!(
+                            "{} {by:?}: the drawing has not got the keyboard",
+                            case.name
+                        ));
+                    }
+                    desk.key(Key::L, Modifiers::NONE);
+                    if desk.rig.app.state.tool() != crate::tools::Tool::Line {
+                        faults.push(format!("{} {by:?}: L did nothing", case.name));
+                    }
+                }
+            }
+            assert!(faults.is_empty(), "{}", faults.join("\n"));
+        }
+
+        /// #854: the same at the start, with the pointer off the drawing
+        /// (on the title bar, say) and nothing clicked yet. An open menu
+        /// keeps its keys.
+        #[test]
+        fn a_letter_works_with_the_keyboard_on_nothing() {
+            let mut desk = Desk::new();
+            desk.host
+                .borrow_mut()
+                .keys
+                .push(Event::PointerMoved(pos2(700.0, 2.0)));
+            desk.frames(2);
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Line);
+            desk.key(Key::Escape, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
+            let view = desk.rig.find(egui::accesskit::Role::Button, "View");
+            desk.rig.click(view[0].center());
+            desk.key(Key::L, Modifiers::NONE);
+            assert_eq!(desk.rig.app.state.tool(), crate::tools::Tool::Select);
         }
 
         #[test]
@@ -5665,6 +6713,74 @@ mod clicks {
             rig.click(rect.center());
         }
 
+        /// #854: a list of the Browser uses no letters, so a tool's letter
+        /// works with the keyboard on it, after a click on a row too. The
+        /// list's own keys stay with it.
+        #[test]
+        fn a_tool_letter_works_from_the_browser() {
+            let mut rig = rig_with_points(30);
+            let all = ids(&rig);
+            // A click on a row takes no focus, and the letter works.
+            click_row(&mut rig, all[2]);
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Line);
+
+            // With the keyboard on the list it works too.
+            rig.app.state.set_tool(Tool::Select);
+            tab_to_list(&mut rig);
+            let list = rig.ctx.memory(|m| m.focused());
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Line);
+            let now = |rig: &Rig| rig.ctx.memory(|m| m.focused());
+            assert_eq!(now(&rig), list, "the list keeps the keyboard");
+            press(&mut rig, Key::ArrowDown);
+            assert_eq!(now(&rig), list, "and its arrows");
+
+            // Every other stop of the Browser that isn't a text box.
+            let mut tried = 0;
+            let mut rig = rig_with_points(3);
+            for _ in 0..80 {
+                press(&mut rig, Key::Tab);
+                let in_browser = rig
+                    .ctx
+                    .memory(|m| m.focused())
+                    .and_then(|f| rig.ctx.read_response(f))
+                    .is_some_and(|r| {
+                        let at = rig.app.dock.find_tab(&crate::layout::Tab::Browser);
+                        at.and_then(|at| rig.app.dock[at.surface][at.node].rect())
+                            .is_some_and(|pane| pane.contains(r.rect.center()))
+                    });
+                // The dock's own tab and close buttons sit above the pane.
+                if !in_browser
+                    || rig.ctx.text_edit_focused()
+                    || rig.focused().contains("tab")
+                    || rig.focused() == "BROWSER"
+                {
+                    continue;
+                }
+                rig.app.state.set_tool(Tool::Select);
+                let on = rig.focused();
+                press(&mut rig, Key::L);
+                assert_eq!(rig.app.state.tool(), Tool::Line, "on {on:?}");
+                tried += 1;
+            }
+            assert!(tried > 5, "only {tried} stops tried");
+        }
+
+        /// A name being typed keeps its letters.
+        #[test]
+        fn a_letter_typed_in_a_layers_name_stays_in_it() {
+            let mut rig = rig_with_points(3);
+            let layer = rig.app.state.active_layer();
+            rig.app.panes.browser.layers.rename_for_test(layer);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.ctx.text_edit_focused(), "not editing");
+            press(&mut rig, Key::L);
+            assert_eq!(rig.app.state.tool(), Tool::Select);
+        }
+
         /// Delete acts on the selection from the list as on the canvas,
         /// after Enter or a mouse click on a row, as one undo step.
         #[test]
@@ -6132,6 +7248,55 @@ mod clicks {
         assert!(crate::dialog::modal_open(&rig.ctx));
     }
 
+    /// A heading of the Browser opens and shuts on a click on its words, not
+    /// only on the arrow beside them.
+    #[test]
+    fn a_click_on_a_heading_of_the_browser_opens_and_shuts_it() {
+        let mut rig = Rig::with_a_selected_line();
+        rig.ctx.enable_accesskit();
+        let folds = |rig: &mut Rig| {
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..8 {
+                out = rig.frame(Vec::new());
+            }
+            let Some(tree) = out.platform_output.accesskit_update else {
+                panic!("no AccessKit tree");
+            };
+            tree.nodes
+                .into_iter()
+                .filter_map(|(_, n)| Some((n.label()?.to_owned(), n.is_expanded()?)))
+                .collect::<Vec<_>>()
+        };
+        let open = |folds: &[(String, bool)], title: &str| {
+            let found = folds.iter().find(|f| f.0.split(',').next() == Some(title));
+            let Some(found) = found else {
+                panic!("no fold {title} in {folds:?}");
+            };
+            found.1
+        };
+        // The one that holds the rest goes last.
+        for title in [
+            "Constraints",
+            "Regions",
+            "Objects",
+            "Layers",
+            "Parameters",
+            "Recipes",
+            "Untitled",
+        ] {
+            let before = open(&folds(&mut rig), title);
+            for want in [!before, before] {
+                // The words in the Browser, the leftmost of that name.
+                let words = rig.find(egui::Role::Label, title);
+                let Some(words) = words.iter().min_by(|a, b| a.min.x.total_cmp(&b.min.x)) else {
+                    panic!("no words {title}");
+                };
+                rig.click(words.center());
+                assert_eq!(open(&folds(&mut rig), title), want, "{title}");
+            }
+        }
+    }
+
     /// #642: the list is closed by default (it gets long quickly). Picking in
     /// the drawing does not open it; opened, it shows the selected row, and
     /// its heading carries the count and the open or closed state for a
@@ -6463,10 +7628,348 @@ mod clicks {
                 for _ in 0..4 {
                     rig.frame(Vec::new());
                 }
-                egui::Popup::close_all(&rig.ctx);
-                rig.frame(Vec::new());
+                assert!(!egui::Popup::is_any_open(&rig.ctx), "Esc shuts it");
+                // One Esc does one thing (#854).
+                assert_eq!(
+                    rig.app.state.selection.items.iter().next().is_some(),
+                    selected,
+                    "Esc went on past the pop-up"
+                );
             }
         }
+    }
+
+    /// #854: Esc with a menu open shuts the menu and goes no further: the
+    /// drawing keeps its selection and the keyboard is back on the menu.
+    #[test]
+    fn esc_with_a_menu_open_shuts_only_the_menu() {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        for _ in 0..40 {
+            if rig.focused() == "View" {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert_eq!(rig.focused(), "View");
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(egui::Popup::is_any_open(&rig.ctx), "Enter opens the menu");
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        rig.frame(Vec::new());
+        assert!(!egui::Popup::is_any_open(&rig.ctx), "the menu is shut");
+        assert!(rig.app.state.selection.items.iter().next().is_some());
+        assert_eq!(rig.focused(), "View");
+    }
+
+    fn openers(rig: &Rig) -> Vec<(egui::Role, Rect)> {
+        let mut found: Vec<(egui::Role, Rect)> = rig
+            .find(egui::Role::Button, "View")
+            .into_iter()
+            .map(|r| (egui::Role::Button, r))
+            .collect();
+        rig.ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            found.extend(
+                widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .filter(|w| w.enabled && w.interact_rect.height() > 8.0)
+                    .filter_map(|w| Some((widgets.info(w.id)?.role, w.interact_rect)))
+                    .filter(|(role, _)| {
+                        matches!(role, egui::Role::ComboBox | egui::Role::ColorWell)
+                    }),
+            );
+        });
+        found
+    }
+    fn in_pop_up(rig: &Rig) -> bool {
+        rig.ctx
+            .memory(|m| m.focused())
+            .and_then(|id| rig.ctx.read_response(id))
+            .is_some_and(|r| r.layer_id.order == egui::Order::Foreground)
+    }
+    fn ready_with_a_line() -> Rig {
+        let mut rig = Rig::with_a_selected_line();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        rig
+    }
+
+    /// #854: Tab with a menu, list or colour pop-up open goes into it, however
+    /// it was opened. With nothing in it focused, egui started at the menu bar.
+    #[test]
+    fn tab_goes_into_an_open_pop_up() {
+        let found = openers(&ready_with_a_line());
+        for role in [
+            egui::Role::Button,
+            egui::Role::ComboBox,
+            egui::Role::ColorWell,
+        ] {
+            assert!(found.iter().any(|(r, _)| *r == role), "{role:?}: {found:?}");
+        }
+        let mut bad = Vec::new();
+        for (role, rect) in found {
+            for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+                let mut rig = ready_with_a_line();
+                rig.click(rect.center());
+                assert!(egui::Popup::is_any_open(&rig.ctx), "{role:?} {rect:?}");
+                rig.key(egui::Key::Tab, modifiers);
+                if !egui::Popup::is_any_open(&rig.ctx) || !in_pop_up(&rig) {
+                    bad.push((role, rect.min, modifiers.shift, rig.focused()));
+                }
+            }
+        }
+        // A menu opened from its button with the keyboard.
+        let mut rig = ready_with_a_line();
+        for _ in 0..40 {
+            if rig.focused() == "View" {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        if !in_pop_up(&rig) {
+            bad.push((egui::Role::Button, Pos2::ZERO, false, rig.focused()));
+        }
+        assert!(bad.is_empty(), "Tab left the pop-up: {bad:#?}");
+    }
+
+    /// #854: once in a pop-up, Tab and Shift+Tab go round it, Esc shuts it
+    /// and the keyboard is where it was, and the drawing keeps its selection.
+    #[test]
+    fn tab_stays_round_an_open_pop_up_until_esc() {
+        for role in [
+            egui::Role::Button,
+            egui::Role::ComboBox,
+            egui::Role::ColorWell,
+        ] {
+            for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+                let mut rig = ready_with_a_line();
+                let rect = openers(&rig)
+                    .into_iter()
+                    .find(|(r, _)| *r == role)
+                    .map(|(_, rect)| rect)
+                    .unwrap_or_else(|| panic!("no {role:?}"));
+                rig.click(rect.center());
+                let was = rig.ctx.memory(|m| m.focused());
+                let mut seen = Vec::new();
+                for n in 0..45 {
+                    rig.key(egui::Key::Tab, modifiers);
+                    assert!(egui::Popup::is_any_open(&rig.ctx), "{role:?} {n}");
+                    assert!(in_pop_up(&rig), "{role:?} {modifiers:?}: left at {n}");
+                    seen.push(rig.ctx.memory(|m| m.focused()));
+                }
+                // Round, not stuck on the end.
+                let round = seen.iter().skip(1).filter(|id| **id == seen[0]).count();
+                assert!(round >= 1, "{role:?} {modifiers:?}: never came round");
+                assert!(seen.windows(2).any(|w| w[0] != w[1]), "{role:?}: stuck");
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+                rig.frame(Vec::new());
+                assert!(
+                    !egui::Popup::is_any_open(&rig.ctx),
+                    "{role:?}: Esc shuts it"
+                );
+                assert_eq!(rig.ctx.memory(|m| m.focused()), was, "{role:?}");
+                assert!(rig.app.state.selection.items.iter().next().is_some());
+            }
+        }
+    }
+
+    /// #854: a text box in a pop-up still takes typing once Tab reaches it.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_text_box_in_a_pop_up_takes_typing() {
+        let mut rig = ready_with_a_line();
+        let rect = openers(&rig)
+            .into_iter()
+            .find(|(r, _)| *r == egui::Role::ColorWell)
+            .map(|(_, rect)| rect)
+            .expect("a swatch");
+        rig.click(rect.center());
+        let hex = |rig: &Rig| {
+            rig.ctx.memory(|m| m.focused()).is_some_and(|id| {
+                rig.ctx.viewport(|v| {
+                    v.prev_pass
+                        .widgets
+                        .info(id)
+                        .is_some_and(|i| i.role == egui::Role::TextInput)
+                })
+            })
+        };
+        for _ in 0..12 {
+            if hex(&rig) {
+                break;
+            }
+            rig.key(egui::Key::Tab, Modifiers::NONE);
+        }
+        assert!(hex(&rig), "Tab reaches the hex box");
+        rig.key(egui::Key::A, Modifiers::COMMAND);
+        rig.frame(vec![Event::Text("12ab34".to_owned())]);
+        rig.key(egui::Key::Enter, Modifiers::NONE);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        // The swatch's own value, as a screen reader hears it.
+        let shown = rig.ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            widgets
+                .layers()
+                .flat_map(|(_, w)| w.iter())
+                .filter(|w| w.interact_rect.center().distance(rect.center()) < 2.0)
+                .find_map(|w| widgets.info(w.id)?.current_text_value.clone())
+        });
+        assert_eq!(shown.as_deref(), Some("#12ab34"));
+    }
+
+    /// #642: the arrow that opens a pattern's or mirror's settings has a name.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_recipe_row_names_its_arrow() {
+        let mut rig = Rig::with_a_selected_line();
+        let line = rig.app.state.selection.items.iter().next().expect("a line");
+        rig.app.state.set_tool(Tool::Line);
+        for p in [Vec2::new(0.0, 20.0), Vec2::new(100.0, 50.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.select_all();
+        let axis = rig
+            .app
+            .state
+            .selection
+            .items
+            .iter()
+            .find(|id| *id != line && rig.app.state.document().line(*id).is_some())
+            .expect("a second line");
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::AddRecipe {
+                kind: locus_doc::RecipeKind::Mirror { axis },
+                sources: vec![line],
+            });
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.find(egui::Role::Button, "Mirror 1 settings").len(), 1);
+    }
+
+    /// #854: Esc does the same with the pointer off the drawing as over
+    /// it, whatever the tool.
+    #[test]
+    fn esc_does_the_same_with_the_pointer_off_the_drawing() {
+        use crate::modify_tool::Modify;
+        #[derive(Clone, Copy, Debug)]
+        enum Armed {
+            Draw(Tool),
+            Change(Modify),
+            Pan,
+        }
+        let all = Tool::DRAWING
+            .into_iter()
+            .chain([Tool::Select, Tool::Measure, Tool::Paint])
+            .map(Armed::Draw)
+            .chain(Modify::ALL.into_iter().map(Armed::Change))
+            .chain([Armed::Pan]);
+        // After Esc: the tool, whether it pans, and what stays selected.
+        let run = |armed: Armed, clicked: bool, away: Option<Event>| {
+            let mut rig = Rig::with_a_selected_line();
+            let over = rig.app.state.view.rect.center() + egui::vec2(60.0, 80.0);
+            if clicked {
+                rig.click(over);
+                rig.app.state.select_all();
+            }
+            match armed {
+                Armed::Draw(tool) => rig.app.state.set_tool(tool),
+                Armed::Change(m) => rig.app.state.set_modify(m),
+                Armed::Pan => rig.app.state.view.pan_mode = true,
+            }
+            rig.frame(vec![Event::PointerMoved(over)]);
+            rig.frame(Vec::new());
+            rig.frame(vec![away.unwrap_or(Event::PointerMoved(over))]);
+            rig.frame(Vec::new());
+            rig.key(egui::Key::Escape, Modifiers::NONE);
+            rig.frame(Vec::new());
+            let s = &rig.app.state;
+            (
+                s.tool(),
+                s.modify(),
+                s.view.pan_mode,
+                s.selection.items.iter().count(),
+            )
+        };
+        let mut wrong = Vec::new();
+        for armed in all {
+            for clicked in [true, false] {
+                let want = run(armed, clicked, None);
+                // Over the drawing Esc leaves the tool.
+                assert_eq!(
+                    (want.0, want.1, want.2),
+                    (Tool::Select, None, false),
+                    "{armed:?}"
+                );
+                for away in [
+                    Event::PointerMoved(egui::pos2(60.0, 400.0)),
+                    Event::PointerGone,
+                ] {
+                    let got = run(armed, clicked, Some(away.clone()));
+                    if got != want {
+                        wrong.push(format!(
+                            "{armed:?} clicked={clicked} {away:?}: {got:?}, over the drawing {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #854: Esc in a field is the field's, not the tool's.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn esc_in_a_field_leaves_the_tool_alone() {
+        let mut rig = Rig::with_a_selected_line();
+        let drawing = rig.app.state.view.rect;
+        rig.app
+            .state
+            .set_modify(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move,
+            ));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let field = rig
+            .ctx
+            .viewport(|v| {
+                let widgets = &v.prev_pass.widgets;
+                widgets
+                    .layers()
+                    .flat_map(|(_, w)| w.iter())
+                    .find(|w| {
+                        !drawing.contains(w.interact_rect.center())
+                            && widgets.info(w.id).is_some_and(|i| {
+                                matches!(i.role, egui::Role::TextInput | egui::Role::SpinButton)
+                            })
+                    })
+                    .map(|w| w.interact_rect.center())
+            })
+            .expect("a field outside the drawing");
+        rig.click(field);
+        assert_ne!(rig.focused(), "Drawing");
+        rig.frame(vec![Event::PointerGone]);
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        assert_eq!(
+            rig.app.state.modify(),
+            Some(crate::modify_tool::Modify::Transform(
+                crate::modify_tool::TransformMode::Move
+            ))
+        );
     }
 
     /// Draws one window's frame as eframe's renderer does: take the new

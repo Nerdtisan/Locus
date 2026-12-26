@@ -152,22 +152,14 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        use egui::{Key, Modifiers};
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                self.set_tool(crate::tools::Tool::Select);
-                return;
-            }
-            if enter {
-                self.path_pattern_ok(units);
-                return;
-            }
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            self.set_tool(crate::tools::Tool::Select);
+            return;
+        }
+        if enter {
+            self.path_pattern_ok(units);
+            return;
         }
         if self.tools.path_pattern.objects {
             self.tools.path_pattern.hover.clear();
@@ -248,6 +240,8 @@ impl AppState {
 
     pub(crate) fn path_pattern_dialog(&mut self, ui: &egui::Ui, rect: Rect, units: Units) {
         let selected = self.selection.items.iter().count();
+        let doc = self.doc.sketcher.document();
+        let objects = super::dialog::objects(doc, self.selection.items.iter());
         let refused = match &self.tools.path_pattern.preview {
             Some((_, Err(why))) => Some(why.clone()),
             _ => None,
@@ -265,11 +259,7 @@ impl AppState {
                 use super::dialog::{count, footer, row, segmented, selection};
                 let d = &mut self.tools.path_pattern;
                 row(ui, "Objects", |ui| {
-                    let text = if selected == 0 {
-                        "Select geometry".to_owned()
-                    } else {
-                        count(selected, "curve", "curves")
-                    };
+                    let text = objects.clone();
                     let (pick, x) = selection(ui, &text, selected > 0, d.objects);
                     if pick {
                         d.objects = true;

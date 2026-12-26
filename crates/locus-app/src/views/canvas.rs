@@ -348,7 +348,7 @@ impl AppState {
                 });
             }
             // Esc leaves Pan, as it leaves any tool.
-            if self.view.pointer_over && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.view.pan_mode = false;
             }
         }
@@ -363,6 +363,7 @@ impl AppState {
             self.abandon_pointer_action();
         }
         self.view.pointer_over = resp.hovered();
+        self.view.esc_here = esc_here(ui.ctx(), &resp);
         self.view.rect = rect;
         self.keep_tab_for_fields(ui, &resp);
         self.canvas_keys(ui, &resp, settings.units);
@@ -449,6 +450,7 @@ impl AppState {
         let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
         let unstroked = &self.doc.scene.unstroked;
+        let hidden_sources = &self.doc.scene.hidden_sources;
         let (flag_constraints, flag_entities) = self.flagged();
         self.draw_regions(&painter, rect, dark);
         self.draw_bed(&painter, rect, dark, settings);
@@ -469,6 +471,9 @@ impl AppState {
                 && matches!(item.shape, crate::scene::Shape::Point(_))
             {
                 Emphasis::Hidden
+            } else if !display.hidden_outlines && hidden_sources.contains(&item.id) {
+                // Gone with the joined outline they made (#878).
+                Emphasis::Hidden
             } else if replaced.curves.contains(&item.id) || replaced.kept.contains_key(&item.id) {
                 Emphasis::Replaced
             } else if unstroked.contains(&item.id) {
@@ -483,6 +488,7 @@ impl AppState {
             }
         };
         self.view.drawn = frame.draw_items(&self.doc.scene, emphasis, display.hidden_outlines);
+        self.draw_region_rims(&painter, rect, dark);
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.
         self.draw_machine(&painter, rect, dark);
@@ -811,7 +817,13 @@ impl AppState {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.hovered() || !self.tools.typed.is_empty() {
+        // A half-drawn shape is also finished or dropped by a drawing that has
+        // the keyboard, wherever the pointer is (#854).
+        if resp.hovered()
+            || (resp.has_focus() && self.is_drawing())
+            || (self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+            || !self.tools.typed.is_empty()
+        {
             self.tool_keys(ui, settings.units);
         }
         if self.tool() == Tool::Bezier {
@@ -883,20 +895,19 @@ impl AppState {
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let at = resp.hover_pos().map(|p| self.view.camera.to_world(p, rect));
         self.selection.hover = at.and_then(|w| hit::pick_curve(&self.doc.scene.items, w, tol));
+        // Esc drops a picked corner or offset first, then leaves the tool.
+        if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if !self.corner_esc() && !self.offset_esc() {
+                self.tool_event(ToolEvent::Esc, None, units);
+            }
+            return;
+        }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(if self.selection.hover.is_some() {
                 egui::CursorIcon::PointingHand
             } else {
                 egui::CursorIcon::Default
             });
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                // Esc drops a picked corner or offset first, then leaves
-                // the tool.
-                if !self.corner_esc() && !self.offset_esc() {
-                    self.tool_event(ToolEvent::Esc, None, units);
-                }
-                return;
-            }
             if (self.tools.corner_pick.is_some() || self.tools.corner_edit.is_some())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
@@ -975,9 +986,15 @@ impl AppState {
                         tab: drawing,
                         horizontal_arrows: true,
                         vertical_arrows: true,
-                        // Esc clears the selection first (egui would drop
-                        // the focus instead), and lets go once it is empty.
-                        escape: self.selection.items.iter().next().is_some(),
+                        // Esc is the tool's or the selection's first (egui
+                        // would drop the focus instead), and lets go once
+                        // there is neither.
+                        escape: drawing
+                            || self.tool() != Tool::Select
+                            || self.modify().is_some()
+                            || self.view.pan_mode
+                            || self.selection.regions.combine.is_some()
+                            || self.selection.items.iter().next().is_some(),
                     },
                 );
             });
@@ -1524,6 +1541,8 @@ impl AppState {
             let hit = pick_at(self, p);
             let region = self.region_at(self.view.camera.to_world(p, rect));
             let plain = !(mods.add || mods.toggle);
+            // A click on the drawing puts a lit boolean row out (#878).
+            self.selection.regions.focus = None;
             if self.selection.regions.combine.is_some() {
                 // Picking tool regions for a boolean (#124): the region
                 // under the pointer, even on a curve. A click inside a thin
@@ -1566,22 +1585,35 @@ impl AppState {
             self.view.rubber = None;
         }
 
-        if resp.hovered() {
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if esc && self.selection.regions.combine.is_some() {
+        if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.selection.regions.combine.is_some() {
                 self.cancel_combine();
-            } else if esc && self.close_text_dialog() {
+            } else if self.close_text_dialog() {
                 // Esc closes the Text dialog first.
-            } else if esc {
+            } else {
                 self.doc.refusal = None;
                 self.clear_selection();
             }
-            if enter && self.selection.regions.combine.is_some() {
-                self.finish_combine();
-            }
+        }
+        if resp.hovered()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && self.selection.regions.combine.is_some()
+        {
+            self.finish_combine();
         }
     }
+}
+
+/// Does Esc reach the drawing this frame (#854)? With the pointer over it,
+/// or wherever the pointer is when the drawing had the keyboard, or nothing
+/// did. Read from the last frame: Esc takes the focus from a field, and that
+/// press is the field's.
+fn esc_here(ctx: &egui::Context, drawing: &egui::Response) -> bool {
+    drawing.hovered()
+        || match crate::theme::last_focus(ctx) {
+            Some(id) => id == drawing.id,
+            None => ctx.memory(|m| m.top_modal_layer().is_none()),
+        }
 }
 
 /// Where the primary press that this frame's click or drag belongs to
@@ -1637,6 +1669,150 @@ mod chain_tests {
             .cleared();
     }
 
+    /// #878: while a joined shape's outline is hidden, the source lines it
+    /// replaced follow Show hidden outlines; hovered or selected they show,
+    /// as any hidden outline does (#698).
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_hidden_joined_outline_takes_its_source_lines_with_it() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_geom::Vec2;
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame(&mut c, &ctx, 0.0, Vec::new());
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for (x, y) in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let click = ToolEvent::Click(Pick::free(Vec2::new(x, y)));
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let a = c.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = c.region_at(Vec2::new(50.0, 40.0)).unwrap();
+        c.selection.regions.selected.insert(a);
+        c.start_combine(locus_region::BoolOp::Union);
+        c.combine_click(Some(b));
+        c.finish_combine();
+        c.selection.regions.selected.clear();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let line = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| c.document().line(*id).is_some());
+        let line = line.map(|(id, _)| id).unwrap();
+        let mut t = 1.0;
+        // The canvas takes its display flags from the settings each frame.
+        let mut drawn = |c: &mut AppState, hidden: bool| {
+            t += 0.02;
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(800.0, 600.0),
+                )),
+                time: Some(t),
+                ..RawInput::default()
+            };
+            let mut settings = Settings::default();
+            settings.display.hidden_outlines = hidden;
+            let mut status = Status::default();
+            let _ = ctx
+                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                .cleared();
+            c.view.drawn
+        };
+        let all = drawn(&mut c, true);
+        assert_eq!(drawn(&mut c, false), all, "the outline shows");
+        c.apply_result_style(
+            &[id],
+            locus_doc::StylePatch {
+                stroke_on: Some(false),
+                ..locus_doc::StylePatch::default()
+            },
+        );
+        assert_eq!(drawn(&mut c, true), all, "faint");
+        assert_eq!(drawn(&mut c, false), all - 8, "no source line");
+        c.selection.items.set_all([line]);
+        assert_eq!(drawn(&mut c, false), all - 7, "selected");
+        c.selection.items.clear();
+        // Still picked where it lies, so it can be hovered and selected.
+        let at = c.document().line(line).unwrap().eval(0.1);
+        assert_eq!(hit::pick(&c.doc.scene.items, at, c.pick_tol()), Some(line));
+        // Keep sources: they are painted and drawn again.
+        let mut result = c.document().boolean(id).unwrap().result.clone().unwrap();
+        result.keep_sources = true;
+        assert!(c.apply_reporting(&locus_doc::Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        }));
+        c.rebuild();
+        c.selection.hover = None;
+        assert_eq!(drawn(&mut c, false), all, "kept sources");
+    }
+
+    /// #878: a line two joined shapes share stays while either outline shows.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_source_of_a_shown_joined_shape_stays() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        use locus_geom::Vec2;
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let click = |c: &mut AppState, x: f64, y: f64| {
+            let click = ToolEvent::Click(Pick::free(Vec2::new(x, y)));
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        };
+        c.set_tool(Tool::RectCorner);
+        for (x, y) in [
+            (0.0, 0.0),
+            (40.0, 20.0),
+            (-10.0, 5.0),
+            (10.0, 15.0),
+            (30.0, 5.0),
+            (50.0, 15.0),
+        ] {
+            click(&mut c, x, y);
+        }
+        c.set_tool(Tool::Line);
+        click(&mut c, 20.0, 0.0);
+        click(&mut c, 20.0, 20.0);
+        c.set_tool(Tool::Select);
+        c.set_single_areas(true);
+        // Each end of the split rectangle with the whole of its square.
+        for (keep, add) in [
+            ((15.0, 2.0), [(5.0, 10.0), (-5.0, 10.0)]),
+            ((25.0, 2.0), [(35.0, 10.0), (45.0, 10.0)]),
+        ] {
+            c.selection.regions.selected.clear();
+            let k = c.region_at(Vec2::new(keep.0, keep.1)).unwrap();
+            c.selection.regions.selected.insert(k);
+            c.start_combine(locus_region::BoolOp::Union);
+            for (x, y) in add {
+                let k = c.region_at(Vec2::new(x, y)).unwrap();
+                c.combine_click(Some(k));
+            }
+            c.finish_combine();
+        }
+        let ids: Vec<_> = c.document().booleans().keys().copied().collect();
+        assert_eq!(ids.len(), 2);
+        let at = |c: &AppState, x: f64, y: f64| {
+            hit::pick_curve(&c.doc.scene.items, Vec2::new(x, y), 0.01).unwrap()
+        };
+        // The rectangle's left side, the shared middle line.
+        let (left, middle) = (at(&c, 0.0, 2.0), at(&c, 20.0, 10.0));
+        let off = locus_doc::StylePatch {
+            stroke_on: Some(false),
+            ..locus_doc::StylePatch::default()
+        };
+        c.apply_result_style(&ids[..1], off.clone());
+        assert!(c.doc.scene.hidden_sources.contains(&left));
+        assert!(!c.doc.scene.hidden_sources.contains(&middle));
+        c.apply_result_style(&ids[1..], off);
+        assert!(c.doc.scene.hidden_sources.contains(&middle));
+    }
+
     fn press(p: egui::Pos2, pressed: bool) -> Event {
         Event::PointerButton {
             pos: p,
@@ -1672,6 +1848,33 @@ mod chain_tests {
         frame(&mut c, &ctx, 0.16, vec![press(b, false)]);
         // Three curves and their four points.
         assert_eq!(c.selection.items.len(), 7, "{:?}", c.selection.items);
+    }
+
+    /// #878: a click on empty canvas puts a lit boolean row out, even when
+    /// the row's click selected nothing.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_click_on_empty_canvas_puts_a_boolean_row_out() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame(&mut c, &ctx, 0.0, Vec::new());
+        let keys: Vec<_> = c.regions().iter().map(|r| r.key.clone()).collect();
+        c.selection.regions.selected.insert(keys[0].clone());
+        c.start_combine(locus_region::BoolOp::Union);
+        c.combine_click(Some(keys[1].clone()));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.selection.regions.focus = Some((id, Default::default()));
+        assert_eq!(c.lit_boolean(), Some(id));
+        let p = c.view.rect.min + vec2(4.0, 4.0);
+        for (i, ev) in [Event::PointerMoved(p), press(p, true), press(p, false)]
+            .into_iter()
+            .enumerate()
+        {
+            frame(&mut c, &ctx, 0.1 + i as f64 * 0.02, vec![ev]);
+        }
+        frame(&mut c, &ctx, 0.2, Vec::new());
+        assert_eq!(c.lit_boolean(), None);
     }
 
     /// Double-clicking a curve selects its chain (design §3.1, #220).

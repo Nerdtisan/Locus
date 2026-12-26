@@ -117,26 +117,18 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        use egui::{Key, Modifiers};
-        if super::dialog::takes_keys(ui.ctx(), resp.hovered()) {
-            let (esc, enter) = ui.ctx().input_mut(|i| {
-                (
-                    i.consume_key(Modifiers::NONE, Key::Escape),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
-                )
-            });
-            if esc {
-                if self.tools.mirror.picking && self.tools.mirror.axis.is_some() {
-                    self.tools.mirror.picking = false;
-                } else {
-                    self.set_tool(crate::tools::Tool::Select);
-                }
-                return;
+        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        if esc {
+            if self.tools.mirror.picking && self.tools.mirror.axis.is_some() {
+                self.tools.mirror.picking = false;
+            } else {
+                self.set_tool(crate::tools::Tool::Select);
             }
-            if enter {
-                self.mirror_ok();
-                return;
-            }
+            return;
+        }
+        if enter {
+            self.mirror_ok();
+            return;
         }
         if self.tools.mirror.picking {
             let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
@@ -228,7 +220,9 @@ impl AppState {
 
     /// The Mirror command dialog.
     pub(crate) fn mirror_dialog(&mut self, ui: &egui::Ui, rect: Rect) {
-        let selected = self.mirror_sources().len();
+        let sources = self.mirror_sources();
+        let selected = sources.len();
+        let objects = super::dialog::objects(self.doc.sketcher.document(), sources);
         let error = self.mirror_command().err();
         let (mut ok, mut cancel) = (false, false);
         let mut clear = false;
@@ -242,11 +236,7 @@ impl AppState {
                 use super::dialog::{row, selection};
                 let d = &mut self.tools.mirror;
                 row(ui, "Objects", |ui| {
-                    let text = if selected == 0 {
-                        "Select geometry".to_owned()
-                    } else {
-                        super::dialog::count(selected, "curve", "curves")
-                    };
+                    let text = objects.clone();
                     let (pick, x) = selection(ui, &text, selected > 0, !d.picking);
                     if pick {
                         d.picking = false;

@@ -291,7 +291,8 @@ fn circle_circle(c0: Vec2, r0: f64, c1: Vec2, r1: f64) -> Vec<Vec2> {
 
 /// Points where two pieces cross or touch. Overlaps are found separately,
 /// from piece ends lying on the other piece.
-fn crossings(s: &Seg, o: &Seg) -> Vec<Vec2> {
+#[must_use]
+pub fn crossings(s: &Seg, o: &Seg) -> Vec<Vec2> {
     let cands = match (*s, *o) {
         (Seg::Line { a, b }, Seg::Line { a: c, b: d }) => {
             let (r, q) = (b - a, d - c);

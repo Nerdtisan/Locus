@@ -151,7 +151,7 @@ impl AppState {
     /// Pointer input: the first click picks a text, the next a path.
     pub(crate) fn path_text_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect) {
         use egui::{Key, Modifiers};
-        if resp.hovered()
+        if self.view.esc_here
             && ui
                 .ctx()
                 .input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))

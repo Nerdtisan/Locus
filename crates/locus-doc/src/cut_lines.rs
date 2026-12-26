@@ -35,6 +35,16 @@ pub enum Stretch {
     Cubic(Cubic),
 }
 
+impl Stretch {
+    pub(crate) fn closest_point(&self, p: Vec2) -> Vec2 {
+        match self {
+            Stretch::Line(l) => l.closest_point(p),
+            Stretch::Arc(a) => a.closest_point(p),
+            Stretch::Cubic(c) => c.closest_point(p),
+        }
+    }
+}
+
 /// What a side shared with another shape keeps of its own line (owner
 /// 2026-12-23: it takes the joined shape's style, #866): nothing where the result's outline draws it on the curve's
 /// own layer (`drawn_here`), else what the outline covers (**Show outline**
@@ -44,7 +54,7 @@ fn kept_for_neighbour(shared: &Spans, on_outline: &Spans, drawn_here: &Spans, ep
 }
 
 /// Whether two boxes come within the export tolerance of each other.
-fn touch(a: Aabb, b: Aabb) -> bool {
+pub(crate) fn touch(a: Aabb, b: Aabb) -> bool {
     a.min.x <= b.max.x + EXPORT_TOL
         && b.min.x <= a.max.x + EXPORT_TOL
         && a.min.y <= b.max.y + EXPORT_TOL
@@ -564,6 +574,43 @@ pub(crate) fn picks(doc: &Document, b: &Boolean) -> Picked {
     }
 }
 
+/// What a boolean that followed `f` keeps as its picks once it stops (#870):
+/// the faces its shapes' own curves make. A shape drawn across them was never
+/// picked, so no pick may name it. `None` when a source is no shape.
+pub(crate) fn followed_picks(doc: &Document, f: &Follow) -> Option<[Vec<PickedArea>; 2]> {
+    let mut named = BTreeSet::new();
+    for s in f.sources() {
+        match s {
+            Source::Shape { outline, holes } => {
+                named.extend(outline.iter().chain(holes.iter().flatten()).copied());
+            }
+            Source::Region(_) => return None,
+        }
+    }
+    let faces = detect_by_layer(doc, &named);
+    let inside = |ids: &[u64], p: Vec2| {
+        detect_by_layer(doc, &ids.iter().copied().collect())
+            .iter()
+            .any(|r| r.outer.winding(p) != 0)
+    };
+    Some([&f.targets, &f.tools].map(|side| {
+        faces
+            .iter()
+            .filter(|r| {
+                interior_point(r).is_some_and(|p| {
+                    side.iter().any(|s| match s {
+                        Source::Shape { outline, holes } => {
+                            inside(outline, p) && !holes.iter().any(|h| inside(h, p))
+                        }
+                        Source::Region(_) => false,
+                    })
+                })
+            })
+            .map(|r| picked_area(doc, r))
+            .collect()
+    }))
+}
+
 /// The face of `others` where `face` is, on its layer.
 fn same_face(doc: &Document, face: &Region, others: &[Region]) -> Option<PickedArea> {
     let layer = crate::regions::layer_of(doc, face);
@@ -571,6 +618,11 @@ fn same_face(doc: &Document, face: &Region, others: &[Region]) -> Option<PickedA
     let r = others
         .iter()
         .find(|r| r.contains(p) && crate::regions::layer_of(doc, r) == layer)?;
+    Some(picked_area(doc, r))
+}
+
+/// Face `r` as a stored pick: its key and which side of each curve it is on.
+pub(crate) fn picked_area(doc: &Document, r: &Region) -> PickedArea {
     let edges: Vec<_> = std::iter::once(&r.outer)
         .chain(&r.holes)
         .flat_map(|l| &l.edges)
@@ -581,23 +633,47 @@ fn same_face(doc: &Document, face: &Region, others: &[Region]) -> Option<PickedA
         .iter()
         .map(|&c| {
             let carrier = Carrier::of(doc, EntityId::new(c));
-            edges.iter().find(|e| e.source == c).is_some_and(|e| {
-                let at = |t: f64| {
-                    carrier
-                        .as_ref()
-                        .and_then(|k| k.param(e.seg.at(t), None))
-                        .unwrap_or_default()
-                };
-                let step = at(0.6) - at(0.4);
-                // Across a circle's seam the step reads the long way round.
-                (step > 0.0) == (step.abs() < 0.5)
-            })
+            edges
+                .iter()
+                .find(|e| e.source == c)
+                .is_some_and(|e| runs_along(carrier.as_ref(), &e.seg))
         })
         .collect();
-    Some(PickedArea {
+    PickedArea {
         key: r.key.clone(),
         left,
-    })
+    }
+}
+
+/// Whether a face's edge `seg` runs the way its curve `carrier` does, so
+/// that the face, which is left of the edge, is left of the curve.
+fn runs_along(carrier: Option<&Carrier>, seg: &Seg) -> bool {
+    let at = |t: f64| {
+        carrier
+            .and_then(|k| k.param(seg.at(t), None))
+            .unwrap_or_default()
+    };
+    let step = at(0.6) - at(0.4);
+    // Across a circle's seam the step reads the long way round.
+    (step > 0.0) == (step.abs() < 0.5)
+}
+
+/// Which side of each of its curves `r`'s outline lies on: `true` to the
+/// left as the curve runs (inside, for a circle). Sorted, without repeats.
+pub(crate) fn sides(doc: &Document, r: &Region) -> BTreeSet<(u64, bool)> {
+    r.outer
+        .edges
+        .iter()
+        .filter_map(|e| {
+            let carrier = Carrier::of(doc, EntityId::new(e.source))?;
+            Some((e.source, runs_along(Some(&carrier), &e.seg)))
+        })
+        .collect()
+}
+
+/// Where along curve `id` (`0..=1`) the point `p` of it is.
+pub(crate) fn place(doc: &Document, id: u64, p: Vec2) -> Option<f64> {
+    Carrier::of(doc, EntityId::new(id))?.param(p, None)
 }
 
 /// `areas` after an edit cut curves into `pieces` (old curve, new piece),
@@ -638,7 +714,7 @@ pub(crate) fn areas_after(
 }
 
 /// The faces the entities `ids` close, layer by layer, sorted by key.
-fn detect_by_layer(doc: &Document, ids: &BTreeSet<u64>) -> Vec<Region> {
+pub(crate) fn detect_by_layer(doc: &Document, ids: &BTreeSet<u64>) -> Vec<Region> {
     let mut by_layer: BTreeMap<LayerId, Vec<locus_region::Curve>> = BTreeMap::new();
     for c in crate::regions::region_curves_of(doc, ids) {
         if let Some(e) = doc.entity(EntityId::new(c.key)) {
@@ -690,7 +766,7 @@ fn middle(seg: &Seg) -> Vec2 {
 }
 
 /// The box round a curve, `None` for what isn't one.
-fn bbox(doc: &Document, id: EntityId) -> Option<Aabb> {
+pub(crate) fn bbox(doc: &Document, id: EntityId) -> Option<Aabb> {
     match doc.entity(id)?.geom {
         Geom::Line { .. } => doc.line(id).map(|l| l.bbox()),
         Geom::Circle { .. } => doc.circle(id).map(|c| c.bbox()),

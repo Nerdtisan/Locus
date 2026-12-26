@@ -158,34 +158,42 @@ impl RecipesView {
                 *n += 1;
                 // A global id, so the Timeline's Edit can open the row (#446).
                 let id = egui::Id::unique(("browser-recipe", *rid));
-                egui::collapsing_header::CollapsingState::load_with_default_open(
+                let (toggle, ..) =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        false,
+                    )
+                    .show_header(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (slot, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        let c = ui.visuals().text_color();
+                        icons::paint(ui.painter(), slot, icons::recipe(&r.kind), "", c);
+                        let row = ui
+                            .selectable_label(false, format!("{} {n}", r.kind.name()))
+                            .on_hover_text(
+                                "Click to select its geometry; right-click for the marking menu",
+                            );
+                        if row.clicked() {
+                            select = Some(geometry(r));
+                        }
+                        if row.secondary_clicked() {
+                            select = Some(geometry(r));
+                            marking = row.interact_pointer_pos();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.weak(detail(r, units));
+                        });
+                    })
+                    .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
+                let open = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     false,
                 )
-                .show_header(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let (slot, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    let c = ui.visuals().text_color();
-                    icons::paint(ui.painter(), slot, icons::recipe(&r.kind), "", c);
-                    let row = ui
-                        .selectable_label(false, format!("{} {n}", r.kind.name()))
-                        .on_hover_text(
-                            "Click to select its geometry; right-click for the marking menu",
-                        );
-                    if row.clicked() {
-                        select = Some(geometry(r));
-                    }
-                    if row.secondary_clicked() {
-                        select = Some(geometry(r));
-                        marking = row.interact_pointer_pos();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(detail(r, units));
-                    });
-                })
-                .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
+                .is_open();
+                crate::theme::name_fold(toggle, &format!("{} {n} settings", r.kind.name()), open);
             }
         }
         if let Some(ids) = select {
@@ -308,7 +316,7 @@ impl RecipesView {
                 }
             });
         }
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             if ui
                 .button("Explode")
                 .on_hover_text("Turn the copies into ordinary geometry")
@@ -334,13 +342,16 @@ pub(crate) fn rotation_box(ui: &mut Ui, value: &mut Rotation) {
         Rotation::FromStart => "Turn from start",
         Rotation::Upright => "Upright",
     };
-    crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("path-pattern-rotation"), ui)
-        .selected_text(label(*value))
-        .show_ui(ui, |ui| {
+    crate::theme::pick_one(
+        crate::theme::FitsWindow::fits(egui::ComboBox::from_id_salt("path-pattern-rotation"), ui)
+            .selected_text(label(*value)),
+        ui,
+        |ui| {
             for r in [Rotation::Along, Rotation::FromStart, Rotation::Upright] {
                 ui.selectable_value(value, r, label(r));
             }
-        });
+        },
+    );
 }
 
 /// A pattern on a path's switches (#629), and the kind they change it to.
@@ -486,6 +497,27 @@ mod tests {
             spacing: "10".to_owned(),
             symmetric: false,
         }
+    }
+
+    /// #892: Explode and Remove wrap whole in the narrowest pane.
+    #[test]
+    fn explode_and_remove_stay_whole_in_a_narrow_pane() {
+        let r = recipe(RecipeKind::Offset {
+            distance: -3.0,
+            sharp: false,
+            expr: None,
+        });
+        let mut view = RecipesView::default();
+        let texts = crate::testutil::narrow_texts(|ui| {
+            // As deep as a row's body in the Browser.
+            ui.indent("body", |ui| {
+                ui.indent("deeper", |ui| {
+                    let mut cmds = Vec::new();
+                    view.editor(ui, RecipeId::new(1), &r, Units::Mm, &mut cmds);
+                });
+            });
+        });
+        crate::testutil::assert_whole(&texts, &["Explode", "Remove"]);
     }
 
     /// The mockup's right-hand summaries: "2×2", "−3 mm".

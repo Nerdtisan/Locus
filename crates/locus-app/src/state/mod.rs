@@ -551,6 +551,48 @@ impl AppState {
         self.doc.said = self.doc.said.wrapping_add(1);
     }
 
+    /// [`Self::hint`] in full, for the hover text and a screen reader.
+    pub fn full_hint(&self) -> String {
+        self.brief().map_or_else(|| self.hint(), |b| b.full.clone())
+    }
+
+    /// [`Self::hint`] for a status bar `width` wide: a long layer name is
+    /// shortened, so that what follows it still shows (#889). `measure`
+    /// gives a text's width.
+    pub fn fitted_hint(&self, width: f32, measure: impl Fn(&str) -> f32) -> String {
+        let hint = self.hint();
+        let Some(b) = self.brief() else {
+            // #891: too long for a half-width window; the hover text and a
+            // screen reader still get the whole of it.
+            if hint == crate::tools::Tool::Select.prompt(0) && measure(&hint) > width {
+                return "Click to select, drag to move or for a box".to_owned();
+            }
+            return hint;
+        };
+        let Some(name) = b.name.as_deref().filter(|_| measure(&b.lead) > width) else {
+            return hint;
+        };
+        let after = b.shown.strip_prefix(b.lead.as_str()).unwrap_or_default();
+        let at = format!("out: {name} is ");
+        let letters: Vec<char> = name.chars().collect();
+        // The longest start of the name that leaves room.
+        let (mut fits, mut over) = (0, letters.len());
+        let lead = |n: usize| {
+            let start: String = letters[..n].iter().collect();
+            b.lead
+                .replacen(&at, &format!("out: {}… is ", start.trim_end()), 1)
+        };
+        while over - fits > 1 {
+            let mid = fits.midpoint(over);
+            if measure(&lead(mid)) > width {
+                over = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        format!("{}{after}", lead(fits))
+    }
+
     /// What to tell the user: the last problem, else the tool's next step.
     pub fn hint(&self) -> String {
         match &self.doc.notice {
@@ -1028,9 +1070,11 @@ impl AppState {
         let waiting = self.doc.sketcher.regions_pending();
         self.doc.regions_followup = waiting;
         if !waiting {
-            self.doc
-                .scene
-                .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+            self.doc.scene.add_results(
+                self.doc.sketcher.document(),
+                self.doc.sketcher.regions(),
+                self.doc.sketcher.replaced(),
+            );
         }
         let scene = &self.doc.scene;
         self.selection
@@ -1114,14 +1158,45 @@ impl AppState {
         }
     }
 
+    /// [`Self::say_finished`] for an export that left colour out (#889): a
+    /// short line to see, the whole of it to hover over and to hear.
+    pub(crate) fn say_left_out(&mut self, news: &str, left: crate::file_io::LeftOut) {
+        // "Exported SVG: the browser is…" is too long to go before the rest.
+        let head = news.split(':').next().unwrap_or(news);
+        let lead = format!("{head}. {}", left.short);
+        let mut shown = lead.clone();
+        let mut full = format!("{news}. {}", left.full);
+        if std::mem::take(&mut self.doc.correction_untold) {
+            shown = format!("{shown} {REGIONS_CORRECTED}");
+            full = format!("{full} {REGIONS_CORRECTED}");
+        }
+        self.say(shown.clone());
+        self.doc.brief = Some(doc::Brief {
+            shown,
+            lead,
+            name: left.name,
+            full,
+        });
+    }
+
+    /// The long form of the notice on show, if it has one.
+    fn brief(&self) -> Option<&doc::Brief> {
+        self.doc
+            .brief
+            .as_ref()
+            .filter(|b| self.doc.notice.as_deref() == Some(b.shown.as_str()))
+    }
+
     /// The rest of a rebuild that waited for the regions.
     fn finish_regions(&mut self) {
         self.doc.regions_followup = false;
         self.doc.defer_since = None;
         self.doc.scene_stamp += 1;
-        self.doc
-            .scene
-            .add_results(self.doc.sketcher.document(), self.doc.sketcher.regions());
+        self.doc.scene.add_results(
+            self.doc.sketcher.document(),
+            self.doc.sketcher.regions(),
+            self.doc.sketcher.replaced(),
+        );
         self.retain_regions();
     }
 
@@ -1332,7 +1407,7 @@ impl AppState {
                 on.is_some_and(|l| !doc.layer(l).is_some_and(|l| l.locked))
                     && (!layer || on == Some(active))
             })
-            .map(|r| r.key.clone())
+            .map(|r| self.piece_key(&r.key))
             .collect();
         let n = picked.len();
         self.selection.items.clear();
@@ -1414,6 +1489,7 @@ impl AppState {
     pub fn clear_selection(&mut self) {
         self.selection.items.clear();
         self.selection.regions.selected.clear();
+        self.selection.regions.focus = None;
     }
 
     pub fn summary(&self) -> String {
@@ -1843,6 +1919,25 @@ mod tests {
         );
         c.say_finished("Exported SVG".to_owned());
         assert_eq!(c.hint(), format!("Exported SVG. {REGIONS_CORRECTED}"));
+        // With colour left out (#889), that comes first; both are in full
+        // behind it.
+        c.doc.correction_untold = true;
+        let left = crate::file_io::LeftOut {
+            short: "Colour left out: A is Cut, not Draw.".to_owned(),
+            name: Some("A".to_owned()),
+            full: "In full.".to_owned(),
+        };
+        c.say_left_out("Exported SVG: downloading", left);
+        assert_eq!(
+            c.hint(),
+            format!("Exported SVG. Colour left out: A is Cut, not Draw. {REGIONS_CORRECTED}")
+        );
+        assert_eq!(
+            c.full_hint(),
+            format!("Exported SVG: downloading. In full. {REGIONS_CORRECTED}")
+        );
+        c.say("Something else".to_owned());
+        assert_eq!(c.full_hint(), "Something else");
         // Once: the next news stands alone.
         c.say_finished("Saved".to_owned());
         assert_eq!(c.hint(), "Saved");

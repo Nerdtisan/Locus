@@ -31,11 +31,14 @@ mod os_fonts;
 mod oval;
 #[cfg(not(target_arch = "wasm32"))]
 mod owner;
+mod pane_places;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_job;
 mod plugin_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugins;
+#[cfg(any(windows, test))]
+mod reenter;
 mod render;
 mod scene;
 mod settings;
@@ -98,19 +101,22 @@ fn main() -> eframe::Result {
         persistence_path: data_dir::settings_file(),
         ..Default::default()
     };
-    eframe::run_native(
-        "locus",
-        options,
-        Box::new(|cc| {
-            let mut app = app::App::new(cc);
-            // Dev aid: `locus --stress` opens the 5 000-curve sample.
-            if std::env::args().any(|a| a == "--stress") {
-                app.load_stress();
-            }
-            app.open_startup_file(std::env::args());
-            Ok(Box::new(app))
-        }),
-    )
+    let creator: eframe::AppCreator<'static> = Box::new(|cc| {
+        let mut app = app::App::new(cc);
+        // Dev aid: `locus --stress` opens the 5 000-curve sample.
+        if std::env::args().any(|a| a == "--stress") {
+            app.load_stress();
+        }
+        app.open_startup_file(std::env::args());
+        Ok(Box::new(app))
+    });
+    // #855: on Windows, our own event handler around eframe's.
+    #[cfg(windows)]
+    return reenter::run("locus", options, creator, || {
+        crash_log::note(data_dir::dir(), "Locus could not start");
+    });
+    #[cfg(not(windows))]
+    eframe::run_native("locus", options, creator)
 }
 
 #[cfg(target_arch = "wasm32")]
