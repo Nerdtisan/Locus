@@ -923,6 +923,8 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
     // Wraps, so a narrow pane never cuts an option off (#517).
     let group = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+        // A choice that doesn't fit goes to the next line whole (#878).
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let mut rects = Vec::with_capacity(n);
         for (i, &(v, label)) in options.iter().enumerate() {
             let on = v == current;

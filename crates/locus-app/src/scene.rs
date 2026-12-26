@@ -122,12 +122,15 @@ pub struct Scene {
     pub bounds: Option<Aabb>,
     /// Curves a boolean's result replaces (#602): drawn dimmed and dashed,
     /// with no stroke. Set by `AppState::rebuild` from the sketch's regions.
-    pub replaced: locus_doc::boolean::Replaced,
+    pub replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
     /// Booleans' results (#602), stroked in their own style.
     pub results: Vec<ResultStroke>,
     /// Objects whose outline is hidden (#698): no stroke, and their sketch
     /// line is a faint guide.
     pub unstroked: HashSet<EntityId>,
+    /// Source lines of joined shapes whose outlines are all hidden (#878):
+    /// drawn as hidden outlines are.
+    pub hidden_sources: HashSet<EntityId>,
 }
 
 /// A boolean's result as the stroke preview draws it (#602): its loops on
@@ -483,8 +486,9 @@ impl Scene {
             items,
             annots,
             bounds,
-            replaced: locus_doc::boolean::Replaced::default(),
+            replaced: std::sync::Arc::default(),
             results: Vec::new(),
+            hidden_sources: HashSet::new(),
             unstroked: doc
                 .entities()
                 .iter()
@@ -495,12 +499,19 @@ impl Scene {
     }
 
     /// Marks what booleans' results replace and adds the results' strokes
-    /// (#602), from the sketch's `regions`.
-    pub fn add_results(&mut self, doc: &Document, regions: &[locus_region::Region]) {
+    /// (#602), from the sketch's `regions` and what they replace
+    /// ([`locus_doc::Sketcher::replaced`]).
+    pub fn add_results(
+        &mut self,
+        doc: &Document,
+        regions: &[locus_region::Region],
+        replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
+    ) {
         if !doc.booleans().values().any(|b| b.result.is_some()) {
             return;
         }
-        self.replaced = locus_doc::boolean::replaced(doc, regions);
+        self.replaced = replaced;
+        self.hidden_sources = hidden_sources(doc, regions, &self.replaced);
         for r in regions {
             let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
                 continue;
@@ -535,6 +546,47 @@ impl Scene {
             });
         }
     }
+}
+
+/// The curves [`Scene::hidden_sources`] holds: those `replaced` whole that
+/// bound a source of a joined shape with a hidden outline, and of none whose
+/// outline shows.
+fn hidden_sources(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: &locus_doc::boolean::Replaced,
+) -> HashSet<EntityId> {
+    let live: HashSet<_> = regions
+        .iter()
+        .filter_map(|r| locus_doc::boolean::result_of(doc, &r.key))
+        .collect();
+    let (mut hidden, mut shown) = (HashSet::new(), HashSet::new());
+    for (id, b) in doc.booleans() {
+        let Some(res) = b
+            .result
+            .as_ref()
+            .filter(|r| !r.keep_sources && live.contains(id))
+        else {
+            continue;
+        };
+        let of = if doc.resolved(res.style.clone()).stroke_off {
+            &mut hidden
+        } else {
+            &mut shown
+        };
+        // A source that is another result is keyed by that boolean, whose
+        // own sources speak for it.
+        of.extend(
+            b.targets
+                .iter()
+                .chain(&b.tools)
+                .filter(|k| locus_doc::boolean::result_of(doc, k).is_none())
+                .flat_map(|k| &k.bounds)
+                .map(|&e| EntityId::new(e)),
+        );
+    }
+    hidden.retain(|e| !shown.contains(e) && replaced.curves.contains(e));
+    hidden
 }
 
 impl From<locus_doc::boolean::Stretch> for Shape {

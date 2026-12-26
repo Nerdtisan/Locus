@@ -372,9 +372,33 @@ pub fn key_layer(doc: &Document, key: &locus_region::RegionKey) -> Option<crate:
 }
 
 /// The order fills are painted in: by layer, bottom first, and within a
-/// layer letters (#538) over the shapes' regions, which they may lie on.
+/// layer the faces that show over a joined shape (#870) after it, and
+/// letters (#538) over the shapes' regions, which they may lie on.
 #[must_use]
 pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
+    let replaced = if doc.booleans().values().any(|b| b.result.is_some()) {
+        crate::boolean::replaced(doc, regions)
+    } else {
+        crate::boolean::Replaced::default()
+    };
+    paint_order_with(doc, regions, &replaced)
+}
+
+/// [`paint_order`] with [`crate::boolean::replaced`] of the same document and
+/// regions already worked out.
+#[must_use]
+pub fn paint_order_with(
+    doc: &Document,
+    regions: &[Region],
+    replaced: &crate::boolean::Replaced,
+) -> Vec<usize> {
+    let shown: std::collections::BTreeSet<&locus_region::RegionKey> = replaced
+        .pieces
+        .list
+        .iter()
+        .filter(|p| p.own())
+        .flat_map(|p| &p.faces)
+        .collect();
     let rank: std::collections::HashMap<crate::LayerId, usize> = doc
         .layer_order()
         .into_iter()
@@ -387,6 +411,7 @@ pub fn paint_order(doc: &Document, regions: &[Region]) -> Vec<usize> {
         (
             layer_of(doc, r).and_then(|l| rank.get(&l).copied()),
             crate::text_regions::is_text(doc, r),
+            shown.contains(&r.key),
         )
     });
     order

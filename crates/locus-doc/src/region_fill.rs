@@ -286,6 +286,82 @@ type Split = (
 /// One entry per region, in the order of `regions`.
 #[must_use]
 pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<RegionFill>> {
+    let replaced = std::cell::OnceCell::new();
+    resolve_from(doc, regions, || {
+        replaced.get_or_init(|| crate::boolean::replaced(doc, regions))
+    })
+}
+
+/// [`resolve`] with [`crate::boolean::replaced`] of the same document and
+/// regions already worked out.
+#[must_use]
+pub fn resolve_with(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: &crate::boolean::Replaced,
+) -> Vec<Option<RegionFill>> {
+    resolve_from(doc, regions, || replaced)
+}
+
+fn resolve_from<'a>(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    replaced: impl FnOnce() -> &'a crate::boolean::Replaced,
+) -> Vec<Option<RegionFill>> {
+    // Pieces only matter to fills of faces, not to a joined shape's own.
+    let faces = doc
+        .region_fills
+        .keys()
+        .any(|k| crate::boolean::result_of(doc, k).is_none());
+    if !faces || doc.booleans().values().all(|b| b.result.is_none()) {
+        return resolve_stored(doc, regions);
+    }
+    let replaced = replaced();
+    let mut fills = resolve_stored(doc, regions);
+    // A fill the join hid stays hidden: it isn't passed on to a piece.
+    let hidden = |k: &RegionKey| {
+        k.bounds
+            .iter()
+            .all(|&b| replaced.sources.contains(&crate::EntityId::new(b)))
+    };
+    let passed = resolve_without(doc, regions, &hidden);
+    let at = |k: &RegionKey| regions.binary_search_by(|r| r.key.cmp(k)).ok();
+    for piece in replaced.pieces.list.iter().filter(|p| p.own()) {
+        // One colour a piece: one chosen for it, else one it came to by an
+        // edit.
+        let colour = piece
+            .marked
+            .iter()
+            .find_map(|k| doc.region_fills.get(k).cloned())
+            .or_else(|| {
+                piece
+                    .marked
+                    .iter()
+                    .filter_map(at)
+                    .find_map(|i| passed[i].clone())
+            });
+        for i in piece.faces.iter().filter_map(at) {
+            fills[i].clone_from(&colour);
+        }
+    }
+    fills
+}
+
+/// [`resolve`] without what a joined shape changes.
+pub(crate) fn resolve_stored(
+    doc: &Document,
+    regions: &[locus_region::Region],
+) -> Vec<Option<RegionFill>> {
+    resolve_without(doc, regions, &|_| false)
+}
+
+/// [`resolve_stored`], passing nothing on from a split region that `skip`
+/// names.
+fn resolve_without(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    skip: &dyn Fn(&RegionKey) -> bool,
+) -> Vec<Option<RegionFill>> {
     if doc.region_fills.is_empty() {
         return vec![None; regions.len()];
     }
@@ -294,7 +370,7 @@ pub fn resolve(doc: &Document, regions: &[locus_region::Region]) -> Vec<Option<R
     let split: Vec<Split> = doc
         .region_fills
         .iter()
-        .filter(|(k, f)| !live.contains(k) && f.painted().is_some())
+        .filter(|(k, f)| !live.contains(k) && !skip(k) && f.painted().is_some())
         .filter_map(|(k, f)| {
             let r = crate::regions::rebuild(doc, k)?;
             let layer = crate::regions::layer_of(doc, &r);
