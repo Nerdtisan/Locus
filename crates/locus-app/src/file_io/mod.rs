@@ -1043,6 +1043,10 @@ impl FileIo {
             .as_ref()
             .map(|p| (p.format.clone(), p.fixed, p.profile.clone()))
         else {
+            // Closed before the preview's result came (#877).
+            if canvas.view.machine_stale {
+                canvas.refresh_machine();
+            }
             return;
         };
         // What is shown, if it is what would be prepared now.
@@ -1053,6 +1057,18 @@ impl FileIo {
             profile.as_ref(),
             canvas.view.leave_out_covered,
         );
+        // The preview takes the window's result where it is the same thing,
+        // and is prepared on its own where it can't be (#877): auto-fixes,
+        // gradients written as lines, or another profile.
+        if canvas.view.machine_stale
+            && let Some(s) = &shown
+        {
+            if s.same_model(canvas.view.machine_profile.as_ref()) {
+                canvas.show_machine(&s.model);
+            } else {
+                canvas.refresh_machine();
+            }
+        }
         let ordered =
             self.background.order().is_some_and(|o| !o.ask_first) || self.deferred.writing_window();
         let busy = ordered || shown.is_none();
@@ -3321,6 +3337,21 @@ mod tests {
 
         press(&ctx, &mut files, &mut canvas, BOX);
         assert!(noted(files.shown()));
+        assert_eq!(canvas.view.machine.len(), shapes);
+
+        // The preview waits for the window's result rather than preparing
+        // the drawing again, and doesn't wait once the window is gone.
+        canvas.set_leave_out_covered(true);
+        assert!(canvas.view.machine_stale);
+        assert_eq!(canvas.view.machine.len(), shapes);
+        for _ in 0..3 {
+            export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        assert!(!canvas.view.machine_stale);
+        assert_eq!(canvas.view.machine.len(), shapes + 1);
+        canvas.set_leave_out_covered(false);
+        files.close_export();
+        export_frame(&ctx, &mut files, &mut canvas, Vec::new());
         assert_eq!(canvas.view.machine.len(), shapes);
     }
 

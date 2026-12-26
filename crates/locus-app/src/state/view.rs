@@ -67,6 +67,8 @@ pub struct ViewState {
     pub(crate) leave_out_covered: bool,
     /// Machine preview on, and its polylines (#176).
     pub(crate) machine_on: bool,
+    /// The preview waits for the Export window's next result (#877).
+    pub(crate) machine_stale: bool,
     pub(crate) machine: Vec<MachinePath>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
@@ -171,6 +173,7 @@ impl Default for ViewState {
             esc_here: false,
             leave_out_covered: false,
             machine_on: false,
+            machine_stale: false,
             machine: Vec::new(),
             machine_notes: Vec::new(),
             machine_profile: None,

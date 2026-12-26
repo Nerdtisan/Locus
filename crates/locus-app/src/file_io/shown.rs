@@ -100,6 +100,15 @@ impl Inputs {
     }
 }
 
+impl Shown {
+    /// Is the model what Machine preview would make for `profile`?
+    pub(super) fn same_model(&self, profile: Option<&MachineProfile>) -> bool {
+        self.from.as_ref().is_some_and(|f| {
+            !f.fix && f.gradients == GradientsAs::Gradient && f.profile.as_ref() == profile
+        })
+    }
+}
+
 /// A prepared export, the validator plugins' findings on it (#234) and the
 /// placement preview's paths.
 ///

@@ -232,12 +232,20 @@ fn preview_model_with(
     profile: Option<&MachineProfile>,
     leave_out: bool,
 ) -> ExportModel {
+    let gradients = locus_export::GradientsAs::Gradient;
+    let prepared = locus_export::prepare_export(doc, false, profile, gradients, leave_out);
+    as_previewed(doc, &prepared.model, profile)
+}
+
+/// A prepared export as the preview draws it.
+fn as_previewed(
+    doc: &Document,
+    prepared: &ExportModel,
+    profile: Option<&MachineProfile>,
+) -> ExportModel {
     // As the profile's format writes it (#572): dashes, extra strokes and,
     // for DXF and HPGL, gradients' hatch.
-    let gradients = locus_export::GradientsAs::Gradient;
-    let mut model = locus_export::prepare_export(doc, false, profile, gradients, leave_out)
-        .model
-        .as_written(profile);
+    let mut model = prepared.as_written(profile);
     let shown = |id: locus_doc::LayerId| doc.layer(id).is_some_and(|l| l.visible);
     model.layers.retain(|l| shown(l.id));
     model.fills.retain(|f| shown(f.layer));
@@ -451,10 +459,13 @@ impl AppState {
     }
 
     /// **Leave out covered lines** (#877), for this session's exports and
-    /// for what Machine preview shows.
+    /// for what Machine preview shows. The preview is only marked out of
+    /// date: the Export window, where the box is, prepares the same thing
+    /// off the UI thread and hands it over ([`Self::show_machine`]), since
+    /// preparing a large trace takes seconds.
     pub(crate) fn set_leave_out_covered(&mut self, on: bool) {
         self.view.leave_out_covered = on;
-        self.refresh_machine();
+        self.view.machine_stale = self.view.machine_on;
     }
 
     pub fn set_machine_preview(&mut self, on: bool) {
@@ -474,24 +485,43 @@ impl AppState {
 
     /// Recompute the preview from the document (after every change).
     pub(crate) fn refresh_machine(&mut self) {
+        self.view.machine_stale = false;
         if self.view.machine_on {
             let doc = self.doc.sketcher.document();
             let profile = self.view.machine_profile.as_ref();
             let model = preview_model_with(doc, profile, self.view.leave_out_covered);
-            self.view.machine_offset =
-                locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
-            self.view.machine = paths(&model);
-            self.view.machine_notes = notes(profile, &model);
-            self.view.machine_notes.extend(layer_notes(doc, profile));
-            self.view
-                .machine_notes
-                .extend(empty_layer_notes(doc, &model));
-            self.view.machine_notes.extend(too_dense_notes(doc, &model));
+            self.draw_preview(&model);
         } else {
             self.view.machine = Vec::new();
             self.view.machine_notes = Vec::new();
             self.view.machine_offset = Vec2::ZERO;
         }
+    }
+
+    /// Bring the preview up to date from `prepared`, which the caller made
+    /// from the drawing, the preview's profile and the choices as they are
+    /// now, with no auto-fixes and gradients as gradients.
+    pub(crate) fn show_machine(&mut self, prepared: &ExportModel) {
+        self.view.machine_stale = false;
+        if self.view.machine_on {
+            let profile = self.view.machine_profile.as_ref();
+            let model = as_previewed(self.doc.sketcher.document(), prepared, profile);
+            self.draw_preview(&model);
+        }
+    }
+
+    fn draw_preview(&mut self, model: &ExportModel) {
+        let doc = self.doc.sketcher.document();
+        let profile = self.view.machine_profile.as_ref();
+        self.view.machine_offset =
+            locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
+        self.view.machine = paths(model);
+        self.view.machine_notes = notes(profile, model);
+        self.view.machine_notes.extend(layer_notes(doc, profile));
+        self.view
+            .machine_notes
+            .extend(empty_layer_notes(doc, model));
+        self.view.machine_notes.extend(too_dense_notes(doc, model));
     }
 
     pub(crate) fn draw_machine(&self, painter: &Painter, rect: Rect, dark: bool) {

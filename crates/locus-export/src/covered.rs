@@ -96,7 +96,7 @@ pub(crate) fn work_out(model: &ExportModel) -> Vec<Change> {
         if above.is_empty() {
             continue;
         }
-        let cover = Covering::new(union_all(&above));
+        let cover = Covering::new(union_meeting(above));
         for l in layers {
             let layer = index[&l.id];
             for (path, p) in l.paths.iter().enumerate() {
@@ -113,6 +113,55 @@ pub(crate) fn work_out(model: &ExportModel) -> Vec<Change> {
     }
     out.sort_by_key(|c| (c.layer, c.path));
     out
+}
+
+/// The union of `areas`, running the boolean only on those whose boxes meet:
+/// one that stands alone, as most of a trace's do, is its own union.
+fn union_meeting(areas: Vec<Area>) -> Area {
+    let boxes: Vec<Option<Aabb>> = areas
+        .iter()
+        .map(|a| a.loops.iter().filter_map(Loop::bbox).reduce(Aabb::union))
+        .collect();
+    let mut order: Vec<(usize, Aabb)> = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| Some((i, (*b)?)))
+        .collect();
+    order.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x).then(a.0.cmp(&b.0)));
+    // Group by meeting boxes, sweeping left to right.
+    let mut group: Vec<usize> = (0..areas.len()).collect();
+    fn root(group: &mut [usize], mut i: usize) -> usize {
+        while group[i] != i {
+            group[i] = group[group[i]];
+            i = group[i];
+        }
+        i
+    }
+    let mut live: Vec<(usize, Aabb)> = Vec::new();
+    for (i, b) in order {
+        live.retain(|(_, a)| a.max.x >= b.min.x);
+        for (j, a) in &live {
+            if meet(a, &b) {
+                let (x, y) = (root(&mut group, i), root(&mut group, *j));
+                group[x] = y;
+            }
+        }
+        live.push((i, b));
+    }
+    let mut sets: BTreeMap<usize, Vec<Area>> = BTreeMap::new();
+    for (i, a) in areas.into_iter().enumerate() {
+        sets.entry(root(&mut group, i)).or_default().push(a);
+    }
+    let loops = sets
+        .into_values()
+        .flat_map(|set| match <[Area; 1]>::try_from(set) {
+            Ok([one]) => one.loops,
+            Err(set) => union_all(&set).loops,
+        })
+        // [`Covering`] keeps one box for each loop.
+        .filter(|l: &Loop| !l.edges.is_empty())
+        .collect();
+    Area { loops }
 }
 
 /// Does nothing show through this fill?
