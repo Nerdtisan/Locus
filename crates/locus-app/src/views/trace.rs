@@ -1620,7 +1620,7 @@ mod tests {
                 same(&mut w, said);
                 assert!(w.nodes.iter().any(|n| n.0 == said), "{said} isn't shown");
             }
-            w.app.tools.trace.settings.off = Some(u16::MAX.into());
+            w.app.tools.trace.settings.off = Some(u16::MAX);
             w.settle();
             same(&mut w, "Tick at least one colour");
             assert!(w.nodes.iter().any(|n| n.0 == "Tick at least one colour"));
