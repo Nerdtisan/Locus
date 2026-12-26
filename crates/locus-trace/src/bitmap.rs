@@ -39,6 +39,50 @@ impl Bitmap {
         }
     }
 
+    /// Adds `other`'s ink to this one (same size).
+    pub(crate) fn unite(&mut self, other: &Bitmap) {
+        for (a, b) in self.bits.iter_mut().zip(&other.bits) {
+            *a |= *b;
+        }
+    }
+
+    /// Fills the holes (#858, outer edge only): paper that can't be walked
+    /// to from outside the image, going up, down or sideways.
+    pub(crate) fn fill_holes(&mut self, budget: &mut Budget) -> Result<(), TraceError> {
+        let (w, h) = (self.width, self.height);
+        budget.spend(w * h * 2)?;
+        let mut outside = vec![false; w * h];
+        let mut todo = Vec::new();
+        let rim = (0..w)
+            .flat_map(|x| [x, (h - 1) * w + x])
+            .chain((0..h).flat_map(|y| [y * w, y * w + w - 1]));
+        for i in rim {
+            if !self.bits[i] && !outside[i] {
+                outside[i] = true;
+                todo.push(i);
+            }
+        }
+        while let Some(i) = todo.pop() {
+            let (x, y) = (i % w, i / w);
+            let next = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ];
+            for j in next.into_iter().flatten() {
+                if !self.bits[j] && !outside[j] {
+                    outside[j] = true;
+                    todo.push(j);
+                }
+            }
+        }
+        for (b, out) in self.bits.iter_mut().zip(outside) {
+            *b = !out;
+        }
+        Ok(())
+    }
+
     pub(crate) fn flip(&mut self, x: usize, y: usize) {
         if x < self.width && y < self.height {
             let i = y * self.width + x;
@@ -62,6 +106,8 @@ pub(crate) struct Pixels {
     pub rgb: Vec<[u8; 3]>,
     /// Source pixels per traced pixel, along each axis.
     pub factor: usize,
+    /// Mostly see-through: white in `rgb`, but no colour of the picture's.
+    pub clear: Vec<bool>,
 }
 
 impl Pixels {
@@ -83,11 +129,13 @@ impl Pixels {
         }
         let (tw, th) = ((w / factor).max(1), (h / factor).max(1));
         let mut rgb = Vec::with_capacity(tw * th);
+        let mut clear = Vec::with_capacity(tw * th);
         for ty in 0..th {
             budget.spend(tw * factor * factor)?;
             for tx in 0..tw {
                 let mut sum = [0u32; 3];
                 let mut k = 0u32;
+                let mut alpha = 0u32;
                 for y in ty * factor..((ty + 1) * factor).min(h) {
                     for x in tx * factor..((tx + 1) * factor).min(w) {
                         let i = (y * w + x) * 4;
@@ -97,10 +145,12 @@ impl Pixels {
                             sum[c] += (u32::from(rgba[i + c]) * a + 255 * (255 - a)) / 255;
                         }
                         k += 1;
+                        alpha += a;
                     }
                 }
                 let k = k.max(1);
                 rgb.push([(sum[0] / k) as u8, (sum[1] / k) as u8, (sum[2] / k) as u8]);
+                clear.push(alpha / k < 128);
             }
         }
         Ok(Self {
@@ -108,6 +158,7 @@ impl Pixels {
             height: th,
             rgb,
             factor,
+            clear,
         })
     }
 
