@@ -590,6 +590,9 @@ fn layer_row(
         return;
     };
     let props = |p: LayerProps| Command::SetLayerProps { id, props: p };
+    // #888: where the chips would leave the name no room, they go below it.
+    let look = look_chip(doc, l);
+    let mut below = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         grip(ui, id);
@@ -687,11 +690,9 @@ fn layer_row(
                     ..LayerProps::default()
                 }));
             }
-            operation_chip(ui, l, st, want, id, row.machine);
-            // Blending and links (#459, design §8).
-            if let Some((text, tip)) = look_chip(doc, l) {
-                ui.label(egui::RichText::new(text).small().weak())
-                    .on_hover_text(tip);
+            below = ui.available_width() < chips_width(ui, l, look.as_ref()) + NAME_ROOM;
+            if !below {
+                chips(ui, l, look.as_ref(), st, want, id, row.machine);
             }
             // The name gets the space the icons leave, truncated, so a
             // narrow Browser never draws the icons over it (#358).
@@ -760,10 +761,55 @@ fn layer_row(
             });
         });
     });
+    if below {
+        ui.indent(("layer-chips", id), |ui| {
+            crate::theme::whole_controls(ui, |ui| {
+                chips(ui, l, look.as_ref(), st, want, id, row.machine);
+            });
+        });
+    }
     if st.expanded == Some(id) {
         ui.indent(("layer-op", id), |ui| {
             operation_editor(ui, st, want, id, l.operation, row.machine);
         });
+    }
+}
+
+/// The least a layer's name is given on its own row (#888).
+const NAME_ROOM: f32 = 56.0;
+
+/// The room [`chips`] takes on a row.
+fn chips_width(ui: &Ui, l: &locus_doc::Layer, look: Option<&(String, String)>) -> f32 {
+    let words = |text: &str, font: egui::FontId| {
+        let colour = ui.visuals().text_color();
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, colour)
+            .size()
+            .x
+    };
+    let chip = words(
+        op_chip::short(l.operation.kind()),
+        egui::FontId::proportional(10.0),
+    ) + 24.0;
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    chip + look.map_or(0.0, |(text, _)| words(text, small) + 1.0)
+}
+
+/// The row's operation chip, and its note of blending and links (#459,
+/// design §8). Call it right to left on the name's row, or on a line below.
+fn chips(
+    ui: &mut Ui,
+    l: &locus_doc::Layer,
+    look: Option<&(String, String)>,
+    st: &mut LayersView,
+    want: &mut Wants,
+    id: LayerId,
+    machine: Option<&locus_export::MachineProfile>,
+) {
+    operation_chip(ui, l, st, want, id, machine);
+    if let Some((text, tip)) = look {
+        ui.label(egui::RichText::new(text).small().weak())
+            .on_hover_text(tip);
     }
 }
 

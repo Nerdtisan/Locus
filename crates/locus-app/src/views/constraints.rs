@@ -24,14 +24,17 @@ impl AppState {
         egui::ScrollArea::vertical().show(ui, |ui| {
             crate::theme::follow_focus_in(ui, |ui| {
                 for (&id, c) in doc.constraints() {
-                    ui.horizontal(|ui| {
+                    // #888: the words wrap, and the controls go below them
+                    // where the pane is too narrow for one line.
+                    crate::theme::whole_controls(ui, |ui| {
                         let text = constrain::describe(doc, c, settings.units);
                         let text = if flagged.contains(&id) {
                             egui::RichText::new(text).color(red)
                         } else {
                             egui::RichText::new(text)
                         };
-                        if ui.selectable_label(false, text).clicked() {
+                        let row = egui::Button::selectable(false, text).wrap();
+                        if ui.add(row).clicked() {
                             select = Some(c.references());
                         }
                         if let Some(d) = c.dimension() {
