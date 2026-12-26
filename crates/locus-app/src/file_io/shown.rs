@@ -40,6 +40,8 @@ pub(super) struct Inputs {
     /// What the format makes of the gradient option. Preparing sees nothing
     /// else of the format, so one result serves SVG, PDF and PNG.
     pub(super) gradients: GradientsAs,
+    /// **Leave out covered lines** (#877).
+    pub(super) leave_out: bool,
     /// The validator plugins' checks; reloaded ones are others.
     pub(super) checks: Option<ExtraChecks>,
 }
@@ -52,6 +54,7 @@ impl Inputs {
         fix: bool,
         profile: Option<&MachineProfile>,
         gradients: GradientsAs,
+        leave_out: bool,
         checks: Option<&ExtraChecks>,
     ) -> bool {
         let same_checks = match (&self.checks, checks) {
@@ -61,6 +64,7 @@ impl Inputs {
         };
         self.fix == fix
             && self.gradients == gradients
+            && self.leave_out == leave_out
             && self.profile.as_ref() == profile
             && same_checks
     }
@@ -70,8 +74,13 @@ impl Inputs {
     pub(super) fn make(self) -> Shown {
         #[cfg(test)]
         super::PREPARED.set(super::PREPARED.get() + 1);
-        let prepared =
-            locus_export::prepare_with(&self.doc, self.fix, self.profile.as_ref(), self.gradients);
+        let prepared = locus_export::prepare_export(
+            &self.doc,
+            self.fix,
+            self.profile.as_ref(),
+            self.gradients,
+            self.leave_out,
+        );
         let extra = self
             .checks
             .as_ref()

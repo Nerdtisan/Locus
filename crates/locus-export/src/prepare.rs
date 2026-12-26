@@ -12,7 +12,7 @@ use crate::ops::apply_operations;
 use crate::order::order;
 use crate::pipeline::{ExportModel, GradientsAs, Reach};
 use crate::profile::{MachineKind, MachineProfile};
-use crate::validate::{Issue, IssueKind, Report, Severity, validate_for};
+use crate::validate::{Issue, IssueKind, Report, Severity, validate_counted};
 use locus_doc::Document;
 
 /// Result of preparing a document for export.
@@ -30,6 +30,9 @@ pub struct Prepared {
     /// Gradient fills in the document, before any became lines: SVG, PDF
     /// and PNG ask "Gradients as" when there are any (#649).
     pub gradients: usize,
+    /// Draw lines with a part that a fill above hides (#877), whether it was
+    /// left out or not: the choice is offered when there are any.
+    pub covered: usize,
     /// The regions this export searched the whole drawing for, when it
     /// needed any. A caller that keeps regions between edits compares them
     /// with these (#811).
@@ -75,6 +78,20 @@ pub fn prepare_with(
     auto_fix: bool,
     profile: Option<&MachineProfile>,
     gradients: GradientsAs,
+) -> Prepared {
+    prepare_export(doc, auto_fix, profile, gradients, false)
+}
+
+/// [`prepare_with`] with the other choice a file takes: **Leave out covered
+/// lines** (#877), which trims the parts of Draw lines that fills above them
+/// hide ([`crate::covered`]).
+#[must_use]
+pub fn prepare_export(
+    doc: &Document,
+    auto_fix: bool,
+    profile: Option<&MachineProfile>,
+    gradients: GradientsAs,
+    leave_out_covered: bool,
 ) -> Prepared {
     let (mut model, searched) = crate::pipeline::collect_searched(doc);
     if let Some(p) = profile {
@@ -122,7 +139,9 @@ pub fn prepare_with(
     // or reshapes a curve.
     model.make_pieces();
     // Validate before ordering: the order stage only permutes and re-starts paths.
-    let mut report = validate_for(&model, profile.and_then(|p| p.bed.as_ref()));
+    let hidden = crate::covered::work_out(&model);
+    let covered = crate::covered::count(&hidden);
+    let mut report = validate_counted(&model, profile.and_then(|p| p.bed.as_ref()), covered);
     // Never silent (#620): a gradient too dense to hatch says so.
     for (layer, entities, e) in &model.too_dense {
         report.issues.push(Issue {
@@ -132,6 +151,12 @@ pub fn prepare_with(
             entities: entities.clone(),
             message: format!("gradient hatch left out: {e}"),
         });
+    }
+    // After the checks, which are about the drawing's own paths, and before
+    // a plotter fills what is left of the wide ones (#877).
+    if leave_out_covered {
+        crate::covered::apply(&mut model, hidden);
+        report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
     }
     // A pen plotter draws wide strokes as outline and hatch (#578). After
     // the checks, which are about the drawing's own paths.
@@ -155,6 +180,7 @@ pub fn prepare_with(
         report,
         unhatched,
         gradients: gradient_fills,
+        covered,
         searched: searched.map(std::sync::Arc::new),
     }
 }

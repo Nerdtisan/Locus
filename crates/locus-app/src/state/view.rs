@@ -63,6 +63,8 @@ pub struct ViewState {
     pub(crate) pointer_over: bool,
     /// Whether Esc reaches the drawing this frame (#854).
     pub(crate) esc_here: bool,
+    /// **Leave out covered lines** (#877): unticked at start, not saved.
+    pub(crate) leave_out_covered: bool,
     /// Machine preview on, and its polylines (#176).
     pub(crate) machine_on: bool,
     pub(crate) machine: Vec<MachinePath>,
@@ -167,6 +169,7 @@ impl Default for ViewState {
             rect: egui::Rect::NOTHING,
             pointer_over: false,
             esc_here: false,
+            leave_out_covered: false,
             machine_on: false,
             machine: Vec::new(),
             machine_notes: Vec::new(),

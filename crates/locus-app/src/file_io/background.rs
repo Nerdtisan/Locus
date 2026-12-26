@@ -307,6 +307,7 @@ impl FileIo {
         format: &str,
         fix: bool,
         profile: Option<&MachineProfile>,
+        leave_out: bool,
     ) -> Option<Rc<Shown>> {
         let kept = self.background.kept.as_ref()?;
         let from = kept.from.as_ref()?;
@@ -315,6 +316,7 @@ impl FileIo {
             fix,
             profile,
             gradients_for(format, settings.export_gradients),
+            leave_out,
             self.checks.as_ref(),
         )
         .then(|| kept.clone())
@@ -464,7 +466,8 @@ impl FileIo {
             (None, Some(p)) => (p.format.clone(), p.fixed, p.profile.clone()),
             (None, None) => return false,
         };
-        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref()) else {
+        let leave_out = canvas.view.leave_out_covered;
+        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out) else {
             // An export asked for is made at once; the window's own waits.
             if order.is_none() && self.background.changing() {
                 return false;
@@ -476,6 +479,7 @@ impl FileIo {
                 fix,
                 profile,
                 gradients: gradients_for(&format, settings.export_gradients),
+                leave_out,
                 checks: self.checks.clone(),
             };
             let mut job = Job::start(&self.background.ctx, move || inputs.make());
@@ -495,7 +499,10 @@ impl FileIo {
         if order.ask_first {
             // A file with gradients asks "Gradients as" first (#649).
             let asks = shown.gradients > 0 && matches!(format.as_str(), "svg" | "pdf");
-            if !shown.report.issues.is_empty() || !shown.extra.is_empty() || asks {
+            // With covered lines the window also holds the choice about
+            // them (#877), so an export never leaves them out unseen.
+            let found = !shown.report.issues.is_empty() || !shown.extra.is_empty();
+            if found || shown.covered > 0 || asks {
                 self.background.abandon();
                 self.open_window(order.format, order.profile, false, order.per_layer);
                 return false;

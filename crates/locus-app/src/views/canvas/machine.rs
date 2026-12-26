@@ -221,10 +221,21 @@ fn grid_rows(paths: &mut [MachinePath]) {
 /// What the preview draws: the exported model, without hidden layers (#503).
 /// A hidden layer is still exported (export follows the layer's Export
 /// switch, not its eye), so [`layer_notes`] says so instead of drawing it.
+#[cfg(test)]
 pub(crate) fn preview_model(doc: &Document, profile: Option<&MachineProfile>) -> ExportModel {
+    preview_model_with(doc, profile, false)
+}
+
+/// [`preview_model`] with **Leave out covered lines** as chosen (#877).
+fn preview_model_with(
+    doc: &Document,
+    profile: Option<&MachineProfile>,
+    leave_out: bool,
+) -> ExportModel {
     // As the profile's format writes it (#572): dashes, extra strokes and,
     // for DXF and HPGL, gradients' hatch.
-    let mut model = locus_export::prepare_for(doc, false, profile)
+    let gradients = locus_export::GradientsAs::Gradient;
+    let mut model = locus_export::prepare_export(doc, false, profile, gradients, leave_out)
         .model
         .as_written(profile);
     let shown = |id: locus_doc::LayerId| doc.layer(id).is_some_and(|l| l.visible);
@@ -439,6 +450,13 @@ impl AppState {
         self.view.machine_on
     }
 
+    /// **Leave out covered lines** (#877), for this session's exports and
+    /// for what Machine preview shows.
+    pub(crate) fn set_leave_out_covered(&mut self, on: bool) {
+        self.view.leave_out_covered = on;
+        self.refresh_machine();
+    }
+
     pub fn set_machine_preview(&mut self, on: bool) {
         self.view.machine_on = on;
         self.refresh_machine();
@@ -459,7 +477,7 @@ impl AppState {
         if self.view.machine_on {
             let doc = self.doc.sketcher.document();
             let profile = self.view.machine_profile.as_ref();
-            let model = preview_model(doc, profile);
+            let model = preview_model_with(doc, profile, self.view.leave_out_covered);
             self.view.machine_offset =
                 locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
             self.view.machine = paths(&model);
