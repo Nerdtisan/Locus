@@ -29,19 +29,19 @@ pub(super) fn gradients_for(format: &str, gradients: GradientsAs) -> GradientsAs
 }
 
 /// Which lines the box takes out of a file in `format` (SPEC §8): in a
-/// picture with no machine, only what is hidden with its whole width; in
+/// picture with no machine, only what can go without the picture changing; in
 /// everything a machine draws, all that is inside the covering shape.
 pub(super) fn leave_out_for(
     format: &str,
     profile: Option<&MachineProfile>,
     ticked: bool,
 ) -> LeaveOut {
-    if !ticked {
-        LeaveOut::Nothing
-    } else if matches!(format, "svg" | "pdf" | "png") && !profile.is_some_and(|p| p.is_machine()) {
-        LeaveOut::Hidden
-    } else {
-        LeaveOut::AtTheEdge
+    let picture = !profile.is_some_and(|p| p.is_machine());
+    match format {
+        _ if !ticked => LeaveOut::Nothing,
+        "svg" | "pdf" if picture => LeaveOut::Hidden,
+        "png" if picture => LeaveOut::HiddenInPixels,
+        _ => LeaveOut::AtTheEdge,
     }
 }
 
@@ -59,7 +59,7 @@ pub(super) fn draws_as_preview(
     !fix
         && gradients == GradientsAs::Gradient
         // Machine preview always stops at the edge.
-        && leave_out != LeaveOut::Hidden
+        && !matches!(leave_out, LeaveOut::Hidden | LeaveOut::HiddenInPixels)
         && told(window) == told(preview)
 }
 

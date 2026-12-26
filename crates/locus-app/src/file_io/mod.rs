@@ -1484,11 +1484,12 @@ impl FileIo {
                             .on_hover_text(
                                 "Trim the parts of Draw lines that filled shapes on layers \
                                  above hide. In DXF, plotter files and exports for a \
-                                 machine, lines stop at the shape's edge. SVG, PDF and PNG \
-                                 with no machine keep a line wherever part of its width \
-                                 shows: choose your machine to leave them out completely. \
-                                 Your drawing is not changed. Cut, Score and Engrave lines \
-                                 are always written in full.",
+                                 machine, lines stop at the shape's edge. In SVG and PDF \
+                                 with no machine the picture stays the same: a line stops \
+                                 at the edge, or runs a little way under the shape where \
+                                 that is needed. PNG keeps a line wherever part of its \
+                                 width shows. Your drawing is not changed. Cut, Score and \
+                                 Engrave lines are always written in full.",
                             )
                             .changed()
                         {
@@ -3576,7 +3577,12 @@ mod tests {
             canvas.apply_reporting(&Command::AddEntity {
                 layer,
                 construction: false,
-                style: Default::default(),
+                // See-through, so a plain SVG keeps its hidden ends: an
+                // opaque line would stop at the edge.
+                style: locus_doc::Style {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
                 geom,
             });
             ids(canvas)

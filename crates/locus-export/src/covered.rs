@@ -23,14 +23,27 @@ use crate::pipeline::{ExportFill, ExportLayer, ExportModel, ExportPath, PathSeg,
 /// Slack on "the whole width is inside", mm.
 const EPS: f64 = 1e-6;
 
+/// The most a picture's cut end may leave unpainted outside the cover, mm:
+/// under a pixel at 300 dpi.
+const NO_VISIBLE_GAP: f64 = 0.05;
+
+/// Length of the piece that carries a square cap, mm, when the path's other
+/// end shows and must keep its own cap. Long enough that rounding in the file
+/// can't turn it, and the wide cap with it.
+const STUB: f64 = 0.1;
+
 /// Which lines **Leave out covered lines** takes out of a file (SPEC §8).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LeaveOut {
     /// The box is unticked.
     #[default]
     Nothing,
-    /// A picture: only what is hidden with its whole width.
+    /// A vector picture: what can go without the picture changing. A cut
+    /// end stops at the cover's edge, or as little under it as a square
+    /// cap needs.
     Hidden,
+    /// A picture in pixels: only what is hidden with its whole width.
+    HiddenInPixels,
     /// What a machine draws: everything inside the covering shape.
     AtTheEdge,
 }
@@ -46,8 +59,9 @@ impl From<bool> for LeaveOut {
 /// How a hidden stretch is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {
-    /// The whole width of the ink is inside.
-    Picture,
+    /// The whole width of the ink is inside. `square` moves each cut end
+    /// back towards the edge and finishes it with a square cap.
+    Picture { square: bool },
     /// The line itself is inside, whatever its width. `outlines` when the
     /// writer fills the outline of a shaped or aligned stroke: trimming its
     /// path would change the shape drawn outside the cover, so it stays.
@@ -599,6 +613,13 @@ fn trim(
             out.push(stroke);
             continue;
         };
+        // A square cap overlaps the line it ends, which would darken a
+        // see-through one.
+        let own_paint = layer.paint(&stroke);
+        let square = (rule == Rule::Picture { square: true }
+            && (own_paint.line.cap == Cap::Square || own_paint.opacity >= 1.0))
+            .then(|| (own_paint.width.max(0.0) / 2.0, own_paint.line.cap))
+            .filter(|s| s.0 > NO_VISIBLE_GAP);
         // Untouched, a dashed line stays one path with its pattern.
         let dashes = layer.dash_paths(&stroke);
         let parts = match &dashes {
@@ -612,9 +633,16 @@ fn trim(
         let mut kept = Vec::new();
         let mut any = false;
         for part in &parts {
-            match cut_path(part, r, cover, made) {
-                Some((paths, hit)) => {
+            match cut_path(part, r, square, cover, made) {
+                Some(Cut {
+                    mut paths,
+                    hit,
+                    moved,
+                }) => {
                     any = true;
+                    if square.is_some() {
+                        square_ends(layer, part, &mut paths, &moved);
+                    }
                     for (i, entity, length) in hit {
                         let key = (entity, if dashes.is_some() { 0 } else { i });
                         *lost.entry(key).or_insert(0.0) += length;
@@ -633,30 +661,65 @@ fn trim(
     (!lost.is_empty()).then_some((out, lost))
 }
 
-/// One solid path cut: what stays, as paths, and which of its segments lost
-/// something. `None` when nothing is hidden.
-#[allow(clippy::type_complexity)]
+/// One solid path cut: what stays, as paths, which of its segments lost
+/// something, and which ends of each path a square cap is to finish.
+struct Cut {
+    paths: Vec<ExportPath>,
+    hit: Vec<(usize, EntityId, f64)>,
+    moved: Vec<(End, End)>,
+}
+
+/// What a cut end can do about a square cap.
+#[derive(Debug, Clone, Copy, Default)]
+struct End {
+    /// It looks right only with one.
+    needs: bool,
+    /// It looks right with one.
+    takes: bool,
+}
+
+/// [`Cut`] of one path, `None` when nothing is hidden. `square` is half the
+/// line's width, and its cap, where its cut ends may move to the edge.
 fn cut_path(
     path: &ExportPath,
     r: f64,
+    square: Option<(f64, Cap)>,
     cover: &Covering,
     made: &Pieces,
-) -> Option<(Vec<ExportPath>, Vec<(usize, EntityId, f64)>)> {
+) -> Option<Cut> {
     let mut hit = Vec::new();
     // Each kept stretch, with whether it reaches its segment's start and end.
     let mut stretches: Vec<(PathSeg, bool, bool)> = Vec::new();
+    // Beside each, whether its start and end were squared.
+    let mut ends: Vec<(End, End)> = Vec::new();
     for (i, s) in path.segs.iter().enumerate() {
-        match shown(&s.shape, r, cover, made) {
-            None => stretches.push((*s, true, true)),
+        match shown(&s.shape, r, square, cover, made) {
+            None => {
+                stretches.push((*s, true, true));
+                ends.push(Default::default());
+            }
             Some(mut kept) => {
-                let left: f64 = kept.iter().map(|k| k.0.length()).sum();
+                let left: f64 = kept.iter().map(|k| k.shape.length()).sum();
                 hit.push((i, s.entity, (s.shape.length() - left).max(0.0)));
                 if s.reversed {
                     kept.reverse();
                 }
-                for (shape, from, to) in kept {
-                    let (first, last) = if s.reversed { (to, from) } else { (from, to) };
-                    stretches.push((PathSeg { shape, ..*s }, first, last));
+                for k in kept {
+                    let (mut first, mut last) = (k.from_start, k.to_end);
+                    let mut squared = (k.start, k.end);
+                    if s.reversed {
+                        (first, last) = (last, first);
+                        squared = (squared.1, squared.0);
+                    }
+                    stretches.push((
+                        PathSeg {
+                            shape: k.shape,
+                            ..*s
+                        },
+                        first,
+                        last,
+                    ));
+                    ends.push(squared);
                 }
             }
         }
@@ -665,15 +728,20 @@ fn cut_path(
         return None;
     }
     let mut runs: Vec<Vec<PathSeg>> = Vec::new();
+    let mut moved: Vec<(End, End)> = Vec::new();
     let mut open = false;
-    for &(seg, first, last) in &stretches {
-        match runs.last_mut() {
-            Some(run)
+    for (&(seg, first, last), &(start, end)) in stretches.iter().zip(&ends) {
+        match (runs.last_mut(), moved.last_mut()) {
+            (Some(run), Some(m))
                 if open && first && run.last().is_some_and(|p| joined(p.end(), seg.start())) =>
             {
                 run.push(seg);
+                m.1 = end;
             }
-            _ => runs.push(vec![seg]),
+            _ => {
+                runs.push(vec![seg]);
+                moved.push((start, end));
+            }
         }
         open = last;
     }
@@ -686,6 +754,9 @@ fn cut_path(
     {
         head.append(&mut runs[0]);
         runs[0] = head;
+        if let Some(m) = moved.pop() {
+            moved[0].0 = m.0;
+        }
     }
     let paths = runs
         .into_iter()
@@ -695,25 +766,27 @@ fn cut_path(
             paint: path.paint.clone(),
         })
         .collect();
-    Some((paths, hit))
+    Some(Cut { paths, hit, moved })
 }
 
 fn joined(a: Vec2, b: Vec2) -> bool {
     a.distance(b) <= EXPORT_TOL
 }
 
-/// What shows of one shape, in the shape's own direction, each part with
-/// whether it reaches the shape's start and end. `None` when all of it does.
-fn shown(
-    shape: &Shape,
-    r: f64,
-    cover: &Covering,
-    made: &Pieces,
-) -> Option<Vec<(Shape, bool, bool)>> {
-    let box_ = shape.bbox();
-    cover.bbox.filter(|c| meet(c, &box_))?;
-    // The hidden stretches as parameters of the shape: 0..1.
-    let hidden: Vec<(f64, f64)> = match *shape {
+/// A part of a shape that shows, in the shape's own direction.
+struct Shown {
+    shape: Shape,
+    /// Whether it reaches the shape's start and end.
+    from_start: bool,
+    to_end: bool,
+    start: End,
+    end: End,
+}
+
+/// The stretches of `shape` where a disc of radius `r` is inside, as
+/// parameters of the shape: 0..1.
+fn hidden_of(shape: &Shape, r: f64, cover: &Covering, made: &Pieces) -> Option<Vec<(f64, f64)>> {
+    Some(match *shape {
         Shape::Line(_) | Shape::Arc(_) => {
             let seg = segs_of(shape).into_iter().next()?;
             cover.hidden(&seg, r)
@@ -734,7 +807,20 @@ fn shown(
             all
         }
         Shape::Cubic(c) => hidden_cubic(&c, r, cover, made),
-    };
+    })
+}
+
+/// What shows of one shape. `None` when all of it does.
+fn shown(
+    shape: &Shape,
+    r: f64,
+    square: Option<(f64, Cap)>,
+    cover: &Covering,
+    made: &Pieces,
+) -> Option<Vec<Shown>> {
+    let box_ = shape.bbox();
+    cover.bbox.filter(|c| meet(c, &box_))?;
+    let hidden = hidden_of(shape, r, cover, made)?;
     // A sliver shorter than the export tolerance is not worth a cut.
     let length = shape.length();
     let hidden: Vec<_> = hidden
@@ -744,13 +830,69 @@ fn shown(
     if hidden.is_empty() {
         return None;
     }
-    let mut kept = Vec::new();
-    let mut from = 0.0;
-    for (a, z) in hidden.into_iter().chain([(1.0, 1.0)]) {
-        if (a - from) * length > EXPORT_TOL {
-            kept.push((from, a));
+    // Each hidden stretch, with what its two ends can do. An end may stop
+    // short of where the whole width is inside, never past it.
+    let mut hidden: Vec<(f64, f64, End, End)> = hidden
+        .into_iter()
+        .map(|(a, z)| (a, z, End::default(), End::default()))
+        .collect();
+    if let Some((h, cap)) = square {
+        // Where the line itself is inside.
+        let inner = hidden_of(shape, EXPORT_TOL / 2.0, cover, made)?;
+        for s in &mut hidden {
+            let Some(&(a0, z0)) = inner
+                .iter()
+                .find(|i| i.0 <= s.0 + 1e-6 && i.1 >= s.1 - 1e-6)
+            else {
+                continue;
+            };
+            let (a, z) = (s.0, s.1);
+            // With its own cap where that stops as soon as a square one.
+            let cut = |hidden: f64, edge: f64, side: f64| {
+                let squared = square_end(shape, hidden, edge, side, h, Cap::Square, cover);
+                let own = square_end(shape, hidden, edge, side, h, cap, cover);
+                match (own, squared) {
+                    (Some(o), Some(q)) if (o - q).abs() * length <= STUB => Some((
+                        o,
+                        End {
+                            needs: false,
+                            takes: square_fits(shape, o, hidden, side, h, Cap::Square, cover),
+                        },
+                    )),
+                    (_, Some(q)) => Some((
+                        q,
+                        End {
+                            needs: true,
+                            takes: true,
+                        },
+                    )),
+                    (Some(o), None) => Some((o, End::default())),
+                    (None, None) => None,
+                }
+            };
+            // A cut end never reaches the line's own end: what is left there
+            // is the tip that shows past the cover.
+            let tip = 2.0 * EXPORT_TOL / length.max(EXPORT_TOL);
+            if a > 1e-9
+                && let Some((t, end)) = cut(a, a0.max(tip).min(a), 1.0)
+            {
+                (s.0, s.2) = (t, end);
+            }
+            if z < 1.0 - 1e-9
+                && let Some((t, end)) = cut(z, z0.min(1.0 - tip).max(z), -1.0)
+            {
+                (s.1, s.3) = (t, end);
+            }
         }
-        from = z;
+    }
+    let mut kept = Vec::new();
+    let (mut from, mut squared) = (0.0, End::default());
+    let last = (1.0, 1.0, End::default(), End::default());
+    for (a, z, at_a, at_z) in hidden.into_iter().chain([last]) {
+        if (a - from) * length > EXPORT_TOL {
+            kept.push((from, a, squared, at_a));
+        }
+        (from, squared) = (z, at_z);
     }
     let at_start = |t: f64| t <= 0.0;
     let at_end = |t: f64| t >= 1.0;
@@ -761,19 +903,254 @@ fn shown(
         && at_end(kept[kept.len() - 1].1)
     {
         let head = kept.pop()?;
-        kept[0] = (head.0, 1.0 + kept[0].1);
+        kept[0] = (head.0, 1.0 + kept[0].1, head.2, kept[0].3);
         let at = |t: f64| c.center + Vec2::from_angle(t * TAU) * c.radius;
         return Some(
             kept.into_iter()
-                .map(|(a, z)| (Shape::Arc(Arc::new(c.center, at(a), at(z))), false, false))
+                .map(|(a, z, start, end)| Shown {
+                    shape: Shape::Arc(Arc::new(c.center, at(a), at(z))),
+                    from_start: false,
+                    to_end: false,
+                    start,
+                    end,
+                })
                 .collect(),
         );
     }
     Some(
         kept.into_iter()
-            .map(|(a, z)| (part(shape, a, z), at_start(a), at_end(z)))
+            .map(|(a, z, start, end)| Shown {
+                shape: part(shape, a, z),
+                from_start: at_start(a),
+                to_end: at_end(z),
+                start,
+                end,
+            })
             .collect(),
     )
+}
+
+/// The point of `shape` at `t`, 0..1.
+fn point_at(shape: &Shape, t: f64) -> Vec2 {
+    match *shape {
+        Shape::Line(l) => l.a.lerp(l.b, t),
+        Shape::Arc(a) => a.center + Vec2::from_angle(a.start_angle() + t * a.sweep()) * a.radius(),
+        Shape::Circle(c) => c.center + Vec2::from_angle(t * TAU) * c.radius,
+        Shape::Cubic(c) => c.eval(t),
+    }
+}
+
+/// How far `q` is from the centre line of `shape`.
+fn centre_distance(shape: &Shape, q: Vec2) -> f64 {
+    match shape {
+        Shape::Cubic(c) => (0..=64)
+            .map(|i| c.eval(f64::from(i) / 64.0).distance(q))
+            .fold(f64::INFINITY, f64::min),
+        other => segs_of(other)
+            .iter()
+            .map(|s| s.distance(q))
+            .fold(f64::INFINITY, f64::min),
+    }
+}
+
+/// Where a line of half-width `h` can stop with `cap` and look as it did:
+/// the nearest such parameter to `edge`, where the line meets the cover,
+/// going from `hidden`, where its whole width is inside. `side` is 1 when the
+/// cover lies towards larger parameters. `None` when no such end will do.
+fn square_end(
+    shape: &Shape,
+    hidden: f64,
+    edge: f64,
+    side: f64,
+    h: f64,
+    cap: Cap,
+    cover: &Covering,
+) -> Option<f64> {
+    let fits = |t: f64| square_fits(shape, t, hidden, side, h, cap, cover);
+    if !fits(hidden) {
+        return None;
+    }
+    if fits(edge) {
+        return Some(edge);
+    }
+    let (mut no, mut yes) = (edge, hidden);
+    for _ in 0..24 {
+        let mid = (no + yes) / 2.0;
+        if fits(mid) {
+            yes = mid;
+        } else {
+            no = mid;
+        }
+    }
+    Some(yes)
+}
+
+/// Whether an end at `t` with `cap` paints all of the line that shows, and
+/// nothing that shows besides.
+fn square_fits(
+    shape: &Shape,
+    t: f64,
+    hidden: f64,
+    side: f64,
+    h: f64,
+    cap: Cap,
+    cover: &Covering,
+) -> bool {
+    let length = shape.length();
+    let tangent = |u: f64| {
+        let d = 1e-6;
+        (point_at(shape, (u + d).min(1.0)) - point_at(shape, (u - d).max(0.0))).normalized(0.0)
+    };
+    let Some(along) = tangent(t) else {
+        return false;
+    };
+    let (p, d) = (point_at(shape, t), along * side);
+    let n = Vec2::new(-d.y, d.x);
+    let covered = |q: Vec2| {
+        let slack = Vec2::new(NO_VISIBLE_GAP, NO_VISIBLE_GAP);
+        cover.contains(q)
+            || cover
+                .near(&Aabb::from_points(q - slack, q + slack))
+                .iter()
+                .any(|&i| cover.edges[i].0.distance(q) <= NO_VISIBLE_GAP)
+    };
+    // What the end paints, a hair over for rounding.
+    const HAIR: f64 = 1e-6;
+    let painted = |q: Vec2| {
+        let from = q - p;
+        let (x, y) = (from.dot(d), from.dot(n).abs());
+        let wide = y <= h + HAIR;
+        match cap {
+            Cap::Butt => wide && x <= HAIR,
+            Cap::Square => wide && x <= h + HAIR,
+            Cap::Round => wide && (x <= 0.0 || x.hypot(y) <= h + HAIR),
+        }
+    };
+    let ahead = if side > 0.0 { 1.0 - t } else { t } * length;
+    let behind = length - ahead;
+    // Whether the line as it was inked the point `reach` on from the end and
+    // `y` half-widths across. On a curve, near enough.
+    let was = |reach: f64, y: f64| {
+        let q = p + d * reach + n * (y * h);
+        let room = if reach > 0.0 { ahead } else { behind };
+        reach.abs() <= room + EPS && centre_distance(shape, q) <= h + NO_VISIBLE_GAP
+    };
+    // The line just past the end's outline must be covered: a sliver there
+    // can slip between the cross-sections below.
+    const AROUND: u32 = 48;
+    let past = h + NO_VISIBLE_GAP * 1e-3;
+    for k in 0..=AROUND {
+        let k = f64::from(k) / f64::from(AROUND);
+        let (x, y) = match cap {
+            Cap::Butt => (NO_VISIBLE_GAP * 1e-3, 2.0 * k - 1.0),
+            Cap::Square => (past, 2.0 * k - 1.0),
+            Cap::Round => {
+                let (sin, cos) = (k * TAU / 2.0).sin_cos();
+                (sin * past, cos * past / h)
+            }
+        };
+        let q = p + d * x + n * (y * h);
+        if was(x, y) && !covered(q) {
+            return false;
+        }
+    }
+    let across = [-1.0, -0.5, 0.0, 0.5, 1.0];
+    // The line beyond the end, and beside it on a curve, must be covered.
+    const STEPS: u32 = 24;
+    let square_reach = t + side * h / length;
+    let samples = (0..=STEPS)
+        .map(|k| t + (hidden - t) * f64::from(k) / f64::from(STEPS))
+        .chain(((square_reach - t) * (square_reach - hidden) < 0.0).then_some(square_reach));
+    for u in samples {
+        let Some(tu) = tangent(u) else { continue };
+        let (pu, nu) = (point_at(shape, u), Vec2::new(-tu.y, tu.x));
+        for y in across {
+            let q = pu + nu * (y * h);
+            if !painted(q) && !covered(q) {
+                return false;
+            }
+        }
+    }
+    // The cap paints only where the line did, or under the cover.
+    let inked = |reach: f64, y: f64| was(reach, y) || covered(p + d * reach + n * (y * h));
+    match cap {
+        Cap::Butt => true,
+        Cap::Round => (0..=12).all(|k| {
+            let (sin, cos) = (f64::from(k) / 12.0 * TAU / 2.0).sin_cos();
+            inked(sin * h, cos)
+        }),
+        // The piece that carries a square cap reaches as far behind the end
+        // as in front, and its own length further.
+        Cap::Square => [-1.0, -0.5, 0.5, 1.0].into_iter().all(|x| {
+            let reach = if x > 0.0 { x * h } else { x * h - STUB };
+            across.into_iter().all(|y| inked(reach, y))
+        }),
+    }
+}
+
+/// Finishes the ends of `paths`, cut from `was`, that need a square cap. A
+/// path whose open ends both take one takes the cap itself; otherwise the
+/// last [`STUB`] of each end that needs it carries it, so the other end keeps
+/// its own.
+fn square_ends(
+    layer: &ExportLayer,
+    was: &ExportPath,
+    paths: &mut Vec<ExportPath>,
+    moved: &[(End, End)],
+) {
+    let mut paint = layer.paint(was);
+    if paint.line.cap == Cap::Square {
+        return;
+    }
+    paint.line.cap = Cap::Square;
+    paint.line.dash = None;
+    paint.line.extra.clear();
+    let mut stubs = Vec::new();
+    for (path, &(start, end)) in paths.iter_mut().zip(moved) {
+        if !(start.needs || end.needs) {
+            continue;
+        }
+        if start.takes && end.takes {
+            let mut own = layer.paint(path);
+            own.line.cap = Cap::Square;
+            path.paint = Some(own);
+            continue;
+        }
+        for (needs, at_end) in [(start.needs, false), (end.needs, true)] {
+            let i = if at_end {
+                path.segs.len().checked_sub(1)
+            } else {
+                Some(0)
+            };
+            let Some(seg) = i.and_then(|i| path.segs.get_mut(i)) else {
+                continue;
+            };
+            if !needs {
+                continue;
+            }
+            // The travel end of a reversed segment is its shape's start.
+            let low = at_end == seg.reversed;
+            let t = (STUB / seg.shape.length()).min(0.5);
+            let (stub, rest) = if low {
+                (part(&seg.shape, 0.0, t), part(&seg.shape, t, 1.0))
+            } else {
+                (
+                    part(&seg.shape, 1.0 - t, 1.0),
+                    part(&seg.shape, 0.0, 1.0 - t),
+                )
+            };
+            seg.shape = rest;
+            stubs.push(ExportPath {
+                segs: vec![PathSeg {
+                    shape: stub,
+                    ..*seg
+                }],
+                closed: false,
+                paint: Some(paint.clone()),
+            });
+        }
+    }
+    paths.extend(stubs);
 }
 
 /// The stretch `a..z` of `shape`.
