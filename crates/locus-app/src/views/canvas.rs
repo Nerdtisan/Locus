@@ -488,6 +488,7 @@ impl AppState {
             }
         };
         self.view.drawn = frame.draw_items(&self.doc.scene, emphasis, display.hidden_outlines);
+        self.draw_region_rims(&painter, rect, dark);
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.
         self.draw_machine(&painter, rect, dark);
@@ -1539,6 +1540,8 @@ impl AppState {
             let hit = pick_at(self, p);
             let region = self.region_at(self.view.camera.to_world(p, rect));
             let plain = !(mods.add || mods.toggle);
+            // A click on the drawing puts a lit boolean row out (#878).
+            self.selection.regions.focus = None;
             if self.selection.regions.combine.is_some() {
                 // Picking tool regions for a boolean (#124): the region
                 // under the pointer, even on a curve. A click inside a thin
@@ -1816,6 +1819,33 @@ mod chain_tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    /// #878: a click on empty canvas puts a lit boolean row out, even when
+    /// the row's click selected nothing.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_click_on_empty_canvas_puts_a_boolean_row_out() {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame(&mut c, &ctx, 0.0, Vec::new());
+        let keys: Vec<_> = c.regions().iter().map(|r| r.key.clone()).collect();
+        c.selection.regions.selected.insert(keys[0].clone());
+        c.start_combine(locus_region::BoolOp::Union);
+        c.combine_click(Some(keys[1].clone()));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.selection.regions.focus = Some((id, Default::default()));
+        assert_eq!(c.lit_boolean(), Some(id));
+        let p = c.view.rect.min + vec2(4.0, 4.0);
+        for (i, ev) in [Event::PointerMoved(p), press(p, true), press(p, false)]
+            .into_iter()
+            .enumerate()
+        {
+            frame(&mut c, &ctx, 0.1 + i as f64 * 0.02, vec![ev]);
+        }
+        frame(&mut c, &ctx, 0.2, Vec::new());
+        assert_eq!(c.lit_boolean(), None);
     }
 
     /// Double-clicking a curve selects its chain (design §3.1, #220).

@@ -11,6 +11,7 @@
 //! panel lists recipes to edit or delete.
 
 use crate::hit::Mods;
+use crate::render::{CASING_PT, FULL_LOOK_MAX, HALO_PT, HOVER_W, Palette, SELECTED_W};
 use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
@@ -63,8 +64,10 @@ pub(crate) struct RegionUi {
     pub selected: BTreeSet<RegionKey>,
     pub hover: Option<RegionKey>,
     pub combine: Option<Combine>,
-    /// The recipe highlighted from the panel.
-    pub focus: Option<BooleanId>,
+    /// The boolean whose row was clicked, with the regions that click
+    /// selected. Read it through [`AppState::lit_boolean`]: the row is lit
+    /// only while those are still what is selected (#878).
+    pub focus: Option<(BooleanId, BTreeSet<RegionKey>)>,
     /// Boolean picks take single regions, not whole shapes (#706).
     pub single: bool,
     /// The document's shapes, and the booleans that cut nothing away, each
@@ -965,9 +968,31 @@ impl AppState {
         }
         if ui
             .focus
-            .is_some_and(|id| self.doc.sketcher.document().boolean(id).is_none())
+            .as_ref()
+            .is_some_and(|(id, _)| self.doc.sketcher.document().boolean(*id).is_none())
         {
             ui.focus = None;
+        }
+    }
+
+    /// The boolean whose row is lit: the one last clicked, while the
+    /// selection is still what that click made it (#878). Selecting
+    /// anything else puts it out, as for any selection.
+    pub(crate) fn lit_boolean(&self) -> Option<BooleanId> {
+        let (id, took) = self.selection.regions.focus.as_ref()?;
+        (self.selection.items.is_empty() && *took == self.selection.regions.selected).then_some(*id)
+    }
+
+    /// A click on boolean `id`'s row: lights it and selects the joined
+    /// shape, so it can be coloured where shapes lie over it (#870). A
+    /// click on a lit row puts both out.
+    pub(crate) fn pick_boolean_row(&mut self, id: BooleanId) {
+        let lit = self.lit_boolean() == Some(id);
+        self.clear_selection();
+        if !lit {
+            let body = self.body_keys(id);
+            self.selection.regions.selected.clone_from(&body);
+            self.selection.regions.focus = Some((id, body));
         }
     }
 
@@ -1175,6 +1200,7 @@ impl AppState {
 
     /// Re-open a recipe in combine mode (Enter applies the edit).
     pub(crate) fn edit_recipe(&mut self, id: BooleanId) {
+        self.selection.regions.focus = None;
         if let Some(b) = self.doc.sketcher.document().boolean(id) {
             // Sources that no longer exist can't be clicked away (#645):
             // they are dropped, to be picked again.
@@ -1240,7 +1266,7 @@ impl AppState {
                 picked: None,
             };
             let cmd = Command::EditBoolean { id, boolean };
-            self.apply_boolean_command(Some(id), &cmd);
+            self.apply_boolean_command(&cmd);
         }
     }
 
@@ -1340,13 +1366,15 @@ impl AppState {
                 Command::Compound { label, commands }
             }
         };
-        self.apply_boolean_command(editing, &cmd);
+        self.apply_boolean_command(&cmd);
     }
 
-    fn apply_boolean_command(&mut self, editing: Option<BooleanId>, cmd: &Command) {
+    fn apply_boolean_command(&mut self, cmd: &Command) {
         match self.doc.sketcher.apply(cmd) {
-            Ok(applied) => {
-                self.selection.regions.focus = applied.booleans.first().copied().or(editing);
+            Ok(_) => {
+                // Its row isn't lit (#878): lit, it would draw a bright line
+                // round the result whatever its outline is set to.
+                self.selection.regions.focus = None;
                 self.selection.regions.selected.clear();
                 self.doc.notice = None;
                 self.rebuild();
@@ -1744,10 +1772,11 @@ impl AppState {
         } else {
             self.doc.sketcher.boolean_results()
         };
+        let lit = self.lit_boolean();
         for (id, res) in results {
             let shape = doc.boolean(*id).is_some_and(|b| b.result.is_some());
             if let Ok(area) = res {
-                let focused = self.selection.regions.focus == Some(*id);
+                let focused = lit == Some(*id);
                 // A result that is a shape (#602) is drawn as one; it is
                 // outlined only while its row is picked.
                 if shape {
@@ -1836,13 +1865,14 @@ impl AppState {
             let mut mesh = kept.is_none().then(Mesh::default);
             let mut scratch = Scratch::default();
             let mut loops: Vec<&Loop> = Vec::new();
+            // A filled one is ringed instead, over the sketch
+            // ([`Self::draw_region_rims`]).
             for k in &self.selection.regions.selected {
                 let Some(r) = self.region(k) else { continue };
                 let piece = self.piece(k).filter(|p| p.faces.len() > 1);
-                if self.fill_shown(k) {
-                    let s = Stroke::new(3.0, t.selected);
-                    outline(painter, view, rect, &self.piece_loops(k), s);
-                } else if let Some(mesh) = &mut mesh {
+                if !self.fill_shown(k)
+                    && let Some(mesh) = &mut mesh
+                {
                     let faces: Vec<&Region> = match piece {
                         Some(p) => p.faces.iter().filter_map(|f| self.region(f)).collect(),
                         None => vec![r],
@@ -1876,15 +1906,63 @@ impl AppState {
         {
             // All a click would take (#706).
             if self.selection.regions.combine.is_none() && self.piece(k).is_some() {
-                // A piece is outlined, filled or not: it may show the joined
+                // Outlined too, over the sketch: a piece may show the joined
                 // shape's colour and still be coloured on its own (#870).
                 let loops = self.piece_loops(k);
                 fill(painter, view, rect, &loops, with_alpha(t.hover, 50));
-                outline(painter, view, rect, &loops, Stroke::new(2.0, t.hover));
             } else {
                 for k in &self.combine_pick(k) {
                     shade(k, with_alpha(t.hover, 50));
                 }
+            }
+        }
+    }
+
+    /// The hovered and selected pieces' outlines, drawn over the sketch in
+    /// the look of a hovered or selected line (#878): under it, the piece's
+    /// own curves cover all but a rim that a filled area swallows. A casing
+    /// in the canvas colour keeps the line apart from any fill, and a
+    /// selected one has a halo too, so hover is the weaker of the two.
+    pub(crate) fn draw_region_rims(&self, painter: &Painter, rect: Rect, dark: bool) {
+        let combining = self.selection.regions.combine.is_some();
+        if self.tools.dragging || combining {
+            return;
+        }
+        let _paints_stale_regions =
+            PaintsStaleRegions::start(&self.doc.paint_accepts_stale_regions);
+        let t = Tints::themed(painter.ctx(), dark);
+        let back = Palette::themed(painter.ctx(), dark).background;
+        let view = &self.view.camera;
+        let rim = |loops: &[Loop], colour: Color32, width: f32, halo: bool| {
+            let line = |w: f32, c: Color32| outline(painter, view, rect, loops, Stroke::new(w, c));
+            if halo {
+                line(width + HALO_PT, with_alpha(colour, 80));
+            }
+            line(width + 2.0 * CASING_PT, back);
+            line(width, colour);
+        };
+        let selected = &self.selection.regions.selected;
+        if let Some(k) = &self.selection.regions.hover
+            && !(selected.contains(k) && self.fill_shown(k))
+            && (self.piece(k).is_some() || self.fill_shown(k))
+        {
+            rim(&self.piece_loops(k), t.hover, HOVER_W, false);
+        }
+        // Past this many (Select all on a trace) only the line, as for
+        // curves: in a mass of them the rest only blurs.
+        let full = selected.len() <= FULL_LOOK_MAX;
+        for k in selected.iter().filter(|k| self.fill_shown(k)) {
+            let loops = self.piece_loops(k);
+            if full {
+                rim(&loops, t.selected, SELECTED_W, true);
+            } else {
+                outline(
+                    painter,
+                    view,
+                    rect,
+                    &loops,
+                    Stroke::new(SELECTED_W, t.selected),
+                );
             }
         }
     }
@@ -1898,7 +1976,9 @@ impl AppState {
         let n = self.region_count();
         let selected = self.selection.regions.selected.len();
         ui.label(format!("{n} regions · {selected} selected"));
-        ui.horizontal_wrapped(|ui| {
+        // The switch under its label: beside it, it has only what is left
+        // of the line and breaks its choices apart (#878).
+        ui.vertical(|ui| {
             ui.label("Booleans pick:");
             let now = self.selection.regions.single;
             let options = [(false, "Whole shapes"), (true, "Single areas")];
@@ -2041,20 +2121,17 @@ impl AppState {
         let mut over = None;
         for (id, label, err, swap, shape, follows) in rows {
             ui.horizontal_wrapped(|ui| {
-                let focused = self.selection.regions.focus == Some(id);
-                if ui.selectable_label(focused, label).clicked() {
-                    self.selection.regions.focus = if focused { None } else { Some(id) };
-                    // The row selects the joined shape too, so it can be
-                    // coloured where shapes lie over it (#870).
-                    let body = if focused {
-                        BTreeSet::new()
-                    } else {
-                        self.body_keys(id)
-                    };
-                    if !body.is_empty() {
-                        self.selection.items.clear();
-                        self.selection.regions.selected = body;
-                    }
+                let focused = self.lit_boolean() == Some(id);
+                let row = ui.selectable_label(focused, label);
+                if row.clicked() {
+                    self.pick_boolean_row(id);
+                } else if focused
+                    && row.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    // Esc from the keyboard on the row: the drawing doesn't
+                    // hear this one (#854).
+                    self.clear_selection();
                 }
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 if ui.small_button("Edit").clicked() {
@@ -2482,12 +2559,12 @@ mod tests {
             (b.op, b.targets.len(), b.tools.len()),
             (BoolOp::Subtract, 1, 1)
         );
-        assert_eq!(c.selection.regions.focus, Some(id));
+        assert_eq!(c.lit_boolean(), None, "not lit after Apply");
         assert!(c.doc.sketcher.boolean_results().get(&id).unwrap().is_ok());
         panel(&mut c, 1);
         assert_eq!(c.undo().as_deref(), Some("Add boolean"));
         assert!(c.document().booleans().is_empty());
-        assert_eq!(c.selection.regions.focus, None);
+        assert_eq!(c.lit_boolean(), None);
         // Union applies straight from the selection.
         c.selection.regions.click(Some(&rs[0]), Mods::default());
         c.selection.regions.click(
@@ -3064,6 +3141,91 @@ mod tests {
         );
     }
 
+    /// #878: a joined shape's row is lit only by a click on it, and goes
+    /// out like any selection.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_boolean_row_is_lit_like_any_selection() {
+        let mut c = AppState::default();
+        let rs: Vec<RegionKey> = c.regions().iter().map(|r| r.key.clone()).collect();
+        c.selection.regions.click(Some(&rs[0]), Mods::default());
+        c.start_combine(BoolOp::Union);
+        c.combine_click(Some(rs[1].clone()));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        assert_eq!(c.lit_boolean(), None, "not lit after Apply");
+
+        c.pick_boolean_row(id);
+        assert_eq!(c.lit_boolean(), Some(id));
+        assert_eq!(c.selection.regions.selected, c.body_keys(id));
+        assert!(!c.selection.regions.selected.is_empty());
+        c.pick_boolean_row(id);
+        assert_eq!(c.lit_boolean(), None, "a second click");
+        assert!(c.selection.regions.selected.is_empty());
+
+        // Esc.
+        c.pick_boolean_row(id);
+        c.clear_selection();
+        assert_eq!(c.lit_boolean(), None);
+
+        // Selecting a curve.
+        c.pick_boolean_row(id);
+        let curve = c.document().entities().iter().next().unwrap().0;
+        c.selection.items.set_all([curve]);
+        assert_eq!(c.lit_boolean(), None);
+
+        // Editing it: the two sides are drawn instead.
+        c.pick_boolean_row(id);
+        c.edit_recipe(id);
+        assert_eq!(c.lit_boolean(), None);
+    }
+
+    /// #878: a selected filled piece has a selected line's look over the
+    /// sketch, a hovered one a weaker one.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_filled_piece_is_ringed_like_a_line() {
+        let mut c = AppState::default();
+        let key = c.regions()[0].key.clone();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let widths = |c: &AppState| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..egui::RawInput::default()
+            };
+            let mut w: Vec<f32> = ctx
+                .run_ui(input, |ui| c.draw_region_rims(ui.painter(), rect, false))
+                .cleared()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) => Some(p.stroke.width),
+                    _ => None,
+                })
+                .collect();
+            // Each width once, however many loops the piece has.
+            w.dedup();
+            w
+        };
+        c.selection.regions.selected.insert(key.clone());
+        assert!(widths(&c).is_empty(), "unfilled: its wash shows it");
+        c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(locus_doc::region_fill::RegionFill::colour([255, 0, 0])),
+        });
+        let selected = vec![
+            SELECTED_W + HALO_PT,
+            SELECTED_W + 2.0 * CASING_PT,
+            SELECTED_W,
+        ];
+        assert_eq!(widths(&c), selected);
+        c.selection.regions.hover = Some(key.clone());
+        assert_eq!(widths(&c), selected, "hover adds nothing to it");
+        c.selection.regions.selected.clear();
+        assert_eq!(widths(&c), [HOVER_W + 2.0 * CASING_PT, HOVER_W]);
+    }
+
     #[test]
     fn a_note_fits_only_with_its_margin() {
         let region = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 40.0));
@@ -3557,11 +3719,19 @@ mod tests {
                     .shapes
                     .iter()
                     .filter_map(|s| match &s.shape {
-                        egui::Shape::Text(t) => Some((
-                            t.galley.text().to_owned(),
-                            t.pos.x + t.galley.rect.right(),
-                            t.galley.rows.len(),
-                        )),
+                        egui::Shape::Text(t) => {
+                            let right = t.pos.x + t.galley.rect.right();
+                            let rows = &t.galley.rows;
+                            // A line may only break between words.
+                            let broken = rows.windows(2).any(|w| {
+                                !w[0].ends_with_newline
+                                    && !w[0].text().ends_with(char::is_whitespace)
+                                    && !w[1].text().starts_with(char::is_whitespace)
+                            });
+                            assert!(!broken, "broke a word: {}", t.galley.text());
+                            assert!(right <= WIDTH, "{}: {right} pt", t.galley.text());
+                            Some((t.galley.text().to_owned(), right, rows.len()))
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -3581,7 +3751,17 @@ mod tests {
             }
         };
         c.selection.regions.selected.insert(a);
-        whole(&mut c, &["Union", "Subtract", "Intersect"]);
+        // The pick switch's two choices too (#878).
+        whole(
+            &mut c,
+            &[
+                "Union",
+                "Subtract",
+                "Intersect",
+                "Whole shapes",
+                "Single areas",
+            ],
+        );
         c.start_combine(BoolOp::Subtract);
         c.combine_click(Some(b));
         whole(&mut c, &["Apply  ⏎", "Cancel  Esc"]);

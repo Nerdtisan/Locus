@@ -1484,6 +1484,7 @@ impl AppState {
     pub fn clear_selection(&mut self) {
         self.selection.items.clear();
         self.selection.regions.selected.clear();
+        self.selection.regions.focus = None;
     }
 
     pub fn summary(&self) -> String {
