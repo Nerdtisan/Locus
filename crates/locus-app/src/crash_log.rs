@@ -51,6 +51,8 @@ const BACKEND_KEPT: usize = 5;
 static BACKEND: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// The adapter in use, once known.
 static ADAPTER: OnceLock<String> = OnceLock::new();
+/// An entry's line for a panic off the main thread.
+pub const BACKGROUND: &str = "thread background";
 /// The line that starts each crash.
 const MARK: &str = "--- locus crash ---";
 
@@ -224,6 +226,37 @@ pub fn note(dir: Option<PathBuf>, message: &'static str) {
     }
 }
 
+/// The newest dated crash in `dir`, for the report window (#927): when it
+/// happened and the entry's lines. None where the log is missing, unreadable
+/// or holds no dated crash.
+#[must_use]
+pub fn newest(dir: &Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(dir.join(FILE)).ok()?;
+    let start = bytes.len().saturating_sub(FILE_CAP);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    text.rsplit(MARK).find_map(|entry| {
+        let entry = entry.trim_matches(['\r', '\n']);
+        let when = entry.lines().find_map(|l| l.strip_prefix("when "))?;
+        Some((when.to_owned(), entry.to_owned()))
+    })
+}
+
+/// This build, system and graphics adapter as entry lines, for a report
+/// with no crash entry.
+#[must_use]
+pub fn this_locus() -> String {
+    let mut out = format!(
+        "version {}\nsystem {} {}\n",
+        build(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    if let Some(a) = ADAPTER.get() {
+        let _ = writeln!(out, "adapter {a}");
+    }
+    out
+}
+
 /// What the graphics library said, on one line, capped, with paths cut out.
 ///
 /// wgpu's messages can quote the labels of what they are about. Ours are
@@ -247,7 +280,7 @@ fn clean(text: &str) -> String {
 /// `line` with each path, and what follows it, replaced by `...`: a path may
 /// hold spaces, so nothing after its start is trusted, up to the closing
 /// quote where it is quoted and else the end of the line.
-fn without_paths(line: &str) -> String {
+pub(crate) fn without_paths(line: &str) -> String {
     const QUOTES: [char; 3] = ['\'', '"', '`'];
     let before_word = |c: char| c.is_whitespace() || c == '(' || c == '=' || QUOTES.contains(&c);
     let starts_word = |i: usize| line[..i].chars().next_back().is_none_or(before_word);
@@ -380,6 +413,12 @@ fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
     );
+    // Locus carries on after a panic off the main thread, so the report
+    // (#927) mustn't say it closed.
+    if std::thread::current().name() != Some("main") {
+        text.push_str(BACKGROUND);
+        text.push('\n');
+    }
     text.push_str(&graphics_lines());
     write_entry(dir, &text);
 }
@@ -650,6 +689,7 @@ mod tests {
         drop(std::panic::take_hook());
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.contains("crash_log.rs"), "{text}");
+        assert!(text.lines().any(|l| l == BACKGROUND), "{text}");
         assert!(text.contains("called `Option::unwrap()` on a `None` value"));
         assert!(
             !text.contains("secret") && !text.contains("someone"),

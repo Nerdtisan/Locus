@@ -834,6 +834,23 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             }
             d.line((4.5, 10.0), (11.5, 10.0));
         }
+        "view.report" => {
+            // A speech bubble with an exclamation mark.
+            d.poly(
+                &[
+                    (2.0, 2.5),
+                    (14.0, 2.5),
+                    (14.0, 11.0),
+                    (7.0, 11.0),
+                    (4.0, 14.0),
+                    (4.0, 11.0),
+                    (2.0, 11.0),
+                ],
+                true,
+            );
+            d.line((8.0, 4.5), (8.0, 7.5));
+            d.dot((8.0, 9.0));
+        }
         "ui.add" => {
             d.line((8.0, 3.0), (8.0, 13.0));
             d.line((3.0, 8.0), (13.0, 8.0));

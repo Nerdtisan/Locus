@@ -12,7 +12,7 @@ mod background;
 mod deferred;
 mod profiles;
 #[cfg(not(target_arch = "wasm32"))]
-mod recovery;
+pub(crate) mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub use recovery::FLAG as RECOVER_FLAG;
 mod shown;
@@ -206,6 +206,14 @@ pub struct FileIo {
     /// Copies left by an earlier run, while they are being offered.
     #[cfg(not(target_arch = "wasm32"))]
     offered: Vec<recovery::Leftover>,
+    /// The report window after a crash, or from the Help menu (#927).
+    #[cfg(not(target_arch = "wasm32"))]
+    report: Option<crate::report::Report>,
+    #[cfg(not(target_arch = "wasm32"))]
+    report_shown: crate::report::Shown,
+    /// Opens the browser; a test puts its own here.
+    #[cfg(not(target_arch = "wasm32"))]
+    open_address: fn(&str) -> std::io::Result<()>,
     /// Where recovered work was saved, so that Save starts there. Never
     /// written to without the user choosing it in the dialog.
     #[cfg(not(target_arch = "wasm32"))]
@@ -299,6 +307,12 @@ impl FileIo {
             #[cfg(not(target_arch = "wasm32"))]
             offered: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            report: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            report_shown: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            open_address: crate::report::open_in_browser,
+            #[cfg(not(target_arch = "wasm32"))]
             offer_front: false,
             #[cfg(not(target_arch = "wasm32"))]
             discarding: None,
@@ -382,7 +396,8 @@ impl FileIo {
             Some(_) => {}
             None => {
                 self.offered = recovery::leftovers(&folder);
-                self.offer_front = !self.offered.is_empty();
+                self.report = crate::report::Report::at_start(data, &self.offered);
+                self.offer_front = !self.offered.is_empty() || self.report.is_some();
             }
         }
     }
@@ -496,25 +511,67 @@ impl FileIo {
         self.offered.remove(k);
     }
 
-    /// "Unsaved work found": each copy, to open or discard.
+    /// Open a web page of Locus's in the browser. egui's own links do nothing
+    /// in the desktop build (#927).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_page(&mut self, address: &str) {
+        if (self.open_address)(address).is_err() {
+            self.error = Some(format!(
+                "The browser couldn't be opened. The page is {address}"
+            ));
+        }
+    }
+
+    /// Help, Report a problem (#927).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn report_a_problem(&mut self, data: Option<PathBuf>) {
+        self.report = Some(crate::report::Report::by_hand(data));
+        self.report_shown = Default::default();
+        self.offer_front = true;
+    }
+
+    /// The window goes once there is nothing left to open, unless the report
+    /// is being looked at.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_report_if_done(&mut self) {
+        if self.offered.is_empty() && !self.report_shown.open {
+            self.report = None;
+        }
+    }
+
+    /// "Unsaved work found": each copy, to open or discard. After a crash, or
+    /// from the Help menu, also the report (#927).
     #[cfg(not(target_arch = "wasm32"))]
     fn offer_dialog(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
-        if self.offered.is_empty() {
+        if self.offered.is_empty() && self.report.is_none() {
             return;
         }
+        let title = match &self.report {
+            Some(r) if r.by_hand => "Report a problem",
+            Some(r) => r.title(),
+            None => "Unsaved work found",
+        };
+        let by_hand = self.report.as_ref().is_some_and(|r| r.by_hand);
+        let close = by_hand || self.offered.is_empty() && self.opened.is_some();
         let now = recovery::unix_now();
         let (mut open, mut ask, mut delete) = (None, None, None);
         let (mut keep, mut later) = (false, false);
         let asking = self.discarding.clone();
         let focus = std::mem::take(&mut self.discard_focus);
-        crate::dialog::Dialog::new("Unsaved work found")
+        crate::dialog::Dialog::new(title)
             .front(std::mem::take(&mut self.offer_front))
             .short()
             .show(ctx, |ui| {
-                ui.label("Locus closed before this work was saved.");
-                ui.label("Open it to carry on, then save it.");
+                if !self.offered.is_empty() {
+                    ui.label("Locus closed before this work was saved.");
+                    ui.label("Open it to carry on, then save it.");
+                }
                 if let Some(name) = &self.opened {
-                    ui.label(format!("Opened {name}. The others are still here."));
+                    if self.offered.is_empty() {
+                        ui.label(format!("Opened {name}."));
+                    } else {
+                        ui.label(format!("Opened {name}. The others are still here."));
+                    }
                 }
                 crate::dialog::body(ui, |ui| {
                     for (k, left) in self.offered.iter().enumerate() {
@@ -552,10 +609,19 @@ impl FileIo {
                             });
                         }
                     }
+                    if let Some(report) = self.report.as_mut() {
+                        ui.separator();
+                        crate::report::section(
+                            ui,
+                            report,
+                            &mut self.report_shown,
+                            self.open_address,
+                        );
+                    }
                 });
                 ui.separator();
                 // The safe button: nothing is opened or deleted.
-                let not_now = ui.button("Not now");
+                let not_now = ui.button(if close { "Close" } else { "Not now" });
                 if asking.is_none() {
                     crate::dialog::focus_when_opens(ui, &not_now);
                 }
@@ -563,6 +629,8 @@ impl FileIo {
                 let esc = crate::dialog::keys(ui, kind, false).is_some();
                 // While the question is up, Esc answers it.
                 keep |= esc && asking.is_some();
+                // Esc in the text box leaves the box, not the window.
+                let esc = esc && !self.report_shown.typing;
                 later = not_now.clicked() || (esc && asking.is_none());
             });
         if let Some(k) = ask {
@@ -581,14 +649,17 @@ impl FileIo {
                 drop(lock);
                 recovery::discard(&copy);
             }
+            self.close_report_if_done();
         }
         if later {
             self.discarding = None;
             self.offered.clear();
+            self.report = None;
         }
         if let Some(k) = open {
             self.discarding = None;
             self.open_copy(canvas, k);
+            self.close_report_if_done();
         }
     }
 
@@ -5089,6 +5160,64 @@ mod recovery_offer_tests {
         fn close(&mut self) {
             self.files.finish_recovery(&self.canvas);
         }
+    }
+
+    thread_local! {
+        static ADDRESSES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// #927: after a crash the window says so and offers the report, folded;
+    /// nothing is opened until asked, and the address carries the text shown.
+    #[test]
+    fn the_report_is_shown_whole_and_sent_only_when_asked() {
+        let mut r = Rig::new("report");
+        ADDRESSES.with_borrow_mut(Vec::clear);
+        r.files.open_address = |a| {
+            ADDRESSES.with_borrow_mut(|v| v.push(a.to_owned()));
+            Ok(())
+        };
+        assert!(r.has("Locus closed unexpectedly") && r.has("Report this"));
+        assert!(!r.has("Report on GitHub"), "folded");
+        r.press("Report this");
+        r.frames(10);
+        let text = r.files.report.as_ref().unwrap().text();
+        assert!(r.has(&text), "the whole text is on screen");
+        assert!(!text.contains("sample.locus"), "{text}");
+        assert!(r.has("Reports on GitHub are public."));
+        assert!(ADDRESSES.with_borrow(Vec::is_empty));
+        r.press("Report on GitHub");
+        let want = r.files.report.as_ref().unwrap().address();
+        assert_eq!(ADDRESSES.with_borrow(Clone::clone), [want]);
+        r.press("Not now");
+        assert!(!r.has("Report this"));
+        assert!(r.old().exists(), "Not now keeps the copy");
+    }
+
+    /// Opening the only copy closes the window, unless the report is open.
+    #[test]
+    fn opening_the_work_keeps_an_unfolded_report() {
+        let mut r = Rig::new("report-folded");
+        r.press("Open sample.locus");
+        assert!(!r.has("Report this"));
+        let mut r = Rig::new("report-open");
+        r.press("Report this");
+        r.press("Open sample.locus");
+        assert!(r.has("Report this") && r.has("Close"));
+        assert!(r.has("Opened sample.locus."));
+        r.press("Close");
+        assert!(!r.has("Report this"));
+    }
+
+    #[test]
+    fn a_problem_can_be_reported_by_hand() {
+        let mut r = Rig::new("by-hand");
+        r.press("Not now");
+        r.files.report_a_problem(Some(r.data.clone()));
+        r.frames(3);
+        assert!(r.has("Report a problem") && r.has("Report on GitHub"));
+        assert!(!r.has("Open sample.locus"));
+        r.press("Close");
+        assert!(!r.has("Report on GitHub"));
     }
 
     #[test]

@@ -40,6 +40,8 @@ mod plugins;
 #[cfg(any(windows, test))]
 mod reenter;
 mod render;
+#[cfg(not(target_arch = "wasm32"))]
+mod report;
 mod scene;
 mod settings;
 mod shapes;
