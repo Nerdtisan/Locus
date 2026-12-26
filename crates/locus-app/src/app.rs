@@ -2406,8 +2406,6 @@ mod frame_profile {
     }
 }
 
-/// The first argument (after the program name) naming a `.locus` file.
-#[cfg(not(target_arch = "wasm32"))]
 /// The copy after `--recover`, which another Locus starts this one with.
 #[cfg(not(target_arch = "wasm32"))]
 fn recovery_asked(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
@@ -2416,6 +2414,8 @@ fn recovery_asked(args: impl Iterator<Item = String>) -> Option<std::path::PathB
         .map(std::path::PathBuf::from)
 }
 
+/// The first argument (after the program name) naming a `.locus` file.
+#[cfg(not(target_arch = "wasm32"))]
 fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
     let mut args = args.skip(1);
     while let Some(a) = args.next() {
