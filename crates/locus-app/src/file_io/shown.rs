@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use locus_doc::Document;
 use locus_export::prepare::Prepared;
-use locus_export::{GradientsAs, MachineProfile};
+use locus_export::{GradientsAs, LeaveOut, MachineProfile};
 
 use super::{ExtraChecks, ExtraFinding};
 use crate::views::canvas::{MachinePath, Preview, machine_paths, preview_of};
@@ -28,17 +28,39 @@ pub(super) fn gradients_for(format: &str, gradients: GradientsAs) -> GradientsAs
     }
 }
 
+/// Which lines the box takes out of a file in `format` (SPEC §8): in a
+/// picture with no machine, only what is hidden with its whole width; in
+/// everything a machine draws, all that is inside the covering shape.
+pub(super) fn leave_out_for(
+    format: &str,
+    profile: Option<&MachineProfile>,
+    ticked: bool,
+) -> LeaveOut {
+    if !ticked {
+        LeaveOut::Nothing
+    } else if matches!(format, "svg" | "pdf" | "png") && !profile.is_some_and(|p| p.is_machine()) {
+        LeaveOut::Hidden
+    } else {
+        LeaveOut::AtTheEdge
+    }
+}
+
 /// Is a model prepared for `window` with these choices the one Machine
 /// preview, on `preview`, would prepare? The preview never has auto-fixes or
 /// gradients as lines.
 pub(super) fn draws_as_preview(
     fix: bool,
     gradients: GradientsAs,
+    leave_out: LeaveOut,
     window: Option<&MachineProfile>,
     preview: Option<&MachineProfile>,
 ) -> bool {
     let told = |p: Option<&MachineProfile>| p.filter(|p| !p.prepares_as_none()).cloned();
-    !fix && gradients == GradientsAs::Gradient && told(window) == told(preview)
+    !fix
+        && gradients == GradientsAs::Gradient
+        // Machine preview always stops at the edge.
+        && leave_out != LeaveOut::Hidden
+        && told(window) == told(preview)
 }
 
 /// Everything a prepared export is made from. The document is a copy, so
@@ -54,7 +76,7 @@ pub(super) struct Inputs {
     /// else of the format, so one result serves SVG, PDF and PNG.
     pub(super) gradients: GradientsAs,
     /// **Leave out covered lines** (#877).
-    pub(super) leave_out: bool,
+    pub(super) leave_out: LeaveOut,
     /// Make Machine preview's paths too, for its profile: it is waiting for
     /// them. Only where the model above is the one it would prepare.
     pub(super) preview: Option<Box<Option<MachineProfile>>>,
@@ -70,7 +92,7 @@ impl Inputs {
         fix: bool,
         profile: Option<&MachineProfile>,
         gradients: GradientsAs,
-        leave_out: bool,
+        leave_out: LeaveOut,
         checks: Option<&ExtraChecks>,
     ) -> bool {
         let same_checks = match (&self.checks, checks) {
@@ -106,7 +128,7 @@ impl Inputs {
         let preview = self
             .preview
             .as_ref()
-            .map(|p| Box::new(preview_of(&self.doc, &prepared.model, p.as_ref().as_ref())));
+            .map(|p| Box::new(preview_of(&self.doc, &prepared, p.as_ref().as_ref())));
         let shown = Shown {
             preview,
             prepared: Arc::new(prepared),

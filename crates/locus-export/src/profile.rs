@@ -363,6 +363,12 @@ impl MachineProfile {
             && self.bed.is_none()
     }
 
+    /// Is this a machine's profile, rather than a plain picture's (SPEC §8)?
+    #[must_use]
+    pub fn is_machine(&self) -> bool {
+        self.machine != MachineKind::Generic || !self.prepares_as_none()
+    }
+
     /// Apply the colour and hairline mapping to an export model (before the
     /// writer runs).
     pub fn apply(&self, model: &mut ExportModel) {

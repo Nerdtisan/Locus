@@ -124,11 +124,64 @@ pub(crate) fn rows(tris: &[[Pos2; 3]], clip: Rect, step: f32) -> Vec<(f32, Vec<(
         .collect()
 }
 
-/// Draw the stroke of `chain` in `colour`, each point once. `to` maps world
-/// to screen at `pt_per_mm`; `width_pt` is on screen.
+/// The inside of the loops `under`, along the row at `y`: spans left to
+/// right, by the non-zero rule.
+fn inside(under: &[Vec<Pos2>], y: f32) -> Vec<(f32, f32)> {
+    let mut at: Vec<(f32, i32)> = Vec::new();
+    for l in under {
+        let Some(mut a) = l.last().copied() else {
+            continue;
+        };
+        for &b in l {
+            if (a.y <= y) != (b.y <= y) {
+                let x = a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y);
+                at.push((x, if b.y > a.y { 1 } else { -1 }));
+            }
+            a = b;
+        }
+    }
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = Vec::new();
+    let (mut winding, mut from) = (0, 0.0);
+    for (x, turn) in at {
+        let was = winding;
+        winding += turn;
+        if was == 0 {
+            from = x;
+        } else if winding == 0 {
+            out.push((from, x));
+        }
+    }
+    out
+}
+
+/// `spans` without `holes`; both left to right.
+fn without(spans: &[(f32, f32)], holes: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    for &(mut l, r) in spans {
+        for &(a, z) in holes {
+            if z <= l || a >= r {
+                continue;
+            }
+            if a > l {
+                out.push((l, a));
+            }
+            l = z;
+        }
+        if r > l {
+            out.push((l, r));
+        }
+    }
+    out
+}
+
+/// Draw the stroke of `chain` in `colour`, each point once, and none of it
+/// inside `under`. `to` maps world to screen at `pt_per_mm`; `width_pt` is on
+/// screen.
 pub(crate) fn draw(
     painter: &Painter,
     (chain, line): (&Chain, &LineStyle),
+    under: &[super::machine::Outline],
     to: impl Fn(Vec2) -> Pos2,
     pt_per_mm: f64,
     width_pt: f32,
@@ -142,8 +195,15 @@ pub(crate) fn draw(
                 .map(|t| t.map(&to))
                 .collect();
         let step = 1.0 / painter.pixels_per_point().max(0.5);
+        let under: Vec<Vec<Pos2>> = under
+            .iter()
+            .map(|l| l.iter().map(|&q| to(q)).collect())
+            .collect();
         let mut out = Mesh::default();
-        for (y, spans) in rows(&tris, clip, step) {
+        for (y, mut spans) in rows(&tris, clip, step) {
+            if !under.is_empty() {
+                spans = without(&spans, &inside(&under, y));
+            }
             for (l, r) in spans {
                 out.add_colored_rect(
                     Rect::from_min_max(pos2(l, y - step / 2.0), pos2(r, y + step / 2.0)),
@@ -191,6 +251,25 @@ mod tests {
             });
         }
         Chain { segs, closed }
+    }
+
+    /// #877: a band has nothing inside a cover, holes excepted.
+    #[test]
+    fn a_band_stops_at_the_cover() {
+        let square =
+            |lo: f32, hi: f32| vec![pos2(lo, lo), pos2(hi, lo), pos2(hi, hi), pos2(lo, hi)];
+        let mut hole = square(4.0, 6.0);
+        hole.reverse();
+        let under = [square(2.0, 8.0), hole];
+        assert_eq!(inside(&under, 1.0), []);
+        assert_eq!(inside(&under, 3.0), [(2.0, 8.0)]);
+        assert_eq!(inside(&under, 5.0), [(2.0, 4.0), (6.0, 8.0)]);
+        let band = [(0.0, 10.0), (11.0, 12.0)];
+        assert_eq!(
+            without(&band, &inside(&under, 5.0)),
+            [(0.0, 2.0), (4.0, 6.0), (8.0, 10.0), (11.0, 12.0)]
+        );
+        assert_eq!(without(&[(3.0, 7.0)], &inside(&under, 3.0)), []);
     }
 
     fn shapes() -> Vec<(&'static str, Chain)> {

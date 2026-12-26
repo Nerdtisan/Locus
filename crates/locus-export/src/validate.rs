@@ -194,7 +194,7 @@ pub(crate) fn validate_counted(model: &ExportModel, bed: Option<&Bed>, covered: 
 
 /// One note when solid fills hide lines below them (#875): they are still
 /// written unless left out (#877), which the same test counts.
-fn covered_note(model: &ExportModel, n: usize, out: &mut Vec<Issue>) {
+pub(crate) fn covered_note(model: &ExportModel, n: usize, out: &mut Vec<Issue>) {
     let bands = model.bands();
     let fill = bands.iter().skip(1).find_map(|b| b.fills.first());
     if let (1.., Some(fill)) = (n, fill) {

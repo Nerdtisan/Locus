@@ -36,6 +36,7 @@ pub mod svg;
 pub mod validate;
 pub mod zip;
 
+pub use covered::LeaveOut;
 pub use dxf::{to_dxf, to_dxf_model};
 pub use exporter::{
     DxfExporter, ExportError, Exported, Exporter, PdfExporter, Registry, SvgExporter,

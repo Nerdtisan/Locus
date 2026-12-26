@@ -394,7 +394,7 @@ fn a_dashed_lines_dashes_do_not_move() {
 }
 
 #[test]
-fn every_format_and_the_plotter_leave_the_same_parts_out() {
+fn a_plotter_trims_at_the_edge() {
     let (ed, low, _) = square_and_circle(OperationKind::Draw);
     let plotter = locus_export::profile::find("hpgl", &[]).unwrap();
     let get = |leave_out| {
@@ -408,7 +408,7 @@ fn every_format_and_the_plotter_leave_the_same_parts_out() {
     };
     close(
         length(&get(false).model, low) - length(&get(true).model, low),
-        2.0 * (5.0 - HALF),
+        2.0 * 5.0,
     );
 }
 

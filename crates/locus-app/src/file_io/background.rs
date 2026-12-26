@@ -18,7 +18,7 @@ use locus_doc::EntityId;
 use locus_export::prepare::Prepared;
 use locus_export::{Exported, Exporter, MachineProfile};
 
-use super::shown::{Inputs, Shown, draws_as_preview, gradients_for};
+use super::shown::{Inputs, Shown, draws_as_preview, gradients_for, leave_out_for};
 use super::work::{Job, Poll};
 use super::{Accepted, ExportPanel, FileIo, strip_ext};
 use crate::settings::Settings;
@@ -318,7 +318,7 @@ impl FileIo {
             fix,
             profile,
             gradients_for(format, settings.export_gradients),
-            leave_out,
+            leave_out_for(format, profile, leave_out),
             self.checks.as_ref(),
         )
         .then(|| kept.clone())
@@ -341,7 +341,9 @@ impl FileIo {
         // A window preparing something else than the preview draws
         // (auto-fixes, gradients as lines): the preview makes its own.
         let gradients = gradients_for(&format, settings.export_gradients);
-        if !draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()) {
+        let ticked = canvas.view.leave_out_covered;
+        let rule = leave_out_for(&format, profile.as_ref(), ticked);
+        if !draws_as_preview(fix, gradients, rule, profile.as_ref(), wanted.as_ref()) {
             canvas.refresh_machine();
             return;
         }
@@ -523,10 +525,17 @@ impl FileIo {
             let gradients = gradients_for(&format, settings.export_gradients);
             let wanted = &canvas.view.machine_profile;
             let preview = (canvas.view.machine_stale
-                && draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()))
+                && draws_as_preview(
+                    fix,
+                    gradients,
+                    leave_out_for(&format, profile.as_ref(), leave_out),
+                    profile.as_ref(),
+                    wanted.as_ref(),
+                ))
             .then(|| Box::new(wanted.clone()));
             // The old one goes first: one copy at a time.
             self.background.kept = None;
+            let leave_out = leave_out_for(&format, profile.as_ref(), leave_out);
             let inputs = Inputs {
                 doc: Arc::new(canvas.document().clone()),
                 fix,

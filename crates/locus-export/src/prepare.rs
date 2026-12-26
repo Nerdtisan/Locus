@@ -7,13 +7,16 @@
 //! The app's pre-export panel and `locus-cli` both call this, so they cannot
 //! disagree about what is wrong or what a fix does. The document is read only.
 
+use crate::covered::{LeaveOut, Rule, work_out};
 use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
 use crate::pipeline::{ExportModel, GradientsAs, Reach};
 use crate::profile::{MachineKind, MachineProfile};
-use crate::validate::{Issue, IssueKind, Report, Severity, validate_counted};
-use locus_doc::Document;
+use crate::validate::{Issue, IssueKind, Report, Severity, covered_note, validate_counted};
+use locus_doc::{Document, LayerId};
+use locus_region::Area;
+use std::collections::BTreeMap;
 
 /// Result of preparing a document for export.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +36,12 @@ pub struct Prepared {
     /// Draw lines with a part that a fill above hides (#877), whether it was
     /// left out or not: the choice is offered when there are any.
     pub covered: usize,
+    /// With the lines of a picture left out (SVG, PDF, PNG with no machine),
+    /// how many lines still have a hidden end or edge in the file (#877).
+    pub left_under: usize,
+    /// Where lines were trimmed at the edge: each layer's cover, for Machine
+    /// preview's width bands, which stop there too.
+    pub under: BTreeMap<LayerId, std::sync::Arc<Area>>,
     /// The regions this export searched the whole drawing for, when it
     /// needed any. A caller that keeps regions between edits compares them
     /// with these (#811).
@@ -84,15 +93,24 @@ pub fn prepare_with(
 
 /// [`prepare_with`] with the other choice a file takes: **Leave out covered
 /// lines** (#877), which trims the parts of Draw lines that fills above them
-/// hide ([`crate::covered`]).
+/// hide ([`crate::covered`]). A caller whose file a machine draws with no
+/// profile (DXF, the preview) passes [`LeaveOut::AtTheEdge`].
 #[must_use]
 pub fn prepare_export(
     doc: &Document,
     auto_fix: bool,
     profile: Option<&MachineProfile>,
     gradients: GradientsAs,
-    leave_out_covered: bool,
+    leave_out: impl Into<LeaveOut>,
 ) -> Prepared {
+    let machine = profile.filter(|p| p.is_machine());
+    let leave_out = match leave_out.into() {
+        LeaveOut::Hidden if machine.is_some() => LeaveOut::AtTheEdge,
+        other => other,
+    };
+    let rule = Rule::Machine {
+        outlines: machine.is_some_and(|p| p.keeps_fills() && p.machine != MachineKind::Plotter),
+    };
     let (mut model, searched) = crate::pipeline::collect_searched(doc);
     if let Some(p) = profile {
         p.apply(&mut model);
@@ -139,8 +157,8 @@ pub fn prepare_export(
     // or reshapes a curve.
     model.make_pieces();
     // Validate before ordering: the order stage only permutes and re-starts paths.
-    let hidden = crate::covered::work_out(&model);
-    let covered = crate::covered::count(&hidden);
+    let hidden = work_out(&model, rule);
+    let mut covered = hidden.count();
     let mut report = validate_counted(&model, profile.and_then(|p| p.bed.as_ref()), covered);
     // Never silent (#620): a gradient too dense to hatch says so.
     for (layer, entities, e) in &model.too_dense {
@@ -152,11 +170,13 @@ pub fn prepare_export(
             message: format!("gradient hatch left out: {e}"),
         });
     }
-    // After the checks, which are about the drawing's own paths, and before
-    // a plotter fills what is left of the wide ones (#877).
-    if leave_out_covered {
-        crate::covered::apply(&mut model, hidden);
-        report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
+    // A picture is trimmed after the checks, which are about the drawing's
+    // own paths (#877). A machine's file is never one a plotter fills here.
+    let mut left_under = 0;
+    if leave_out == LeaveOut::Hidden {
+        let picture = work_out(&model, Rule::Picture);
+        left_under = hidden.left_by(&picture);
+        picture.apply(&mut model);
     }
     // A pen plotter draws wide strokes as outline and hatch (#578). After
     // the checks, which are about the drawing's own paths.
@@ -173,6 +193,27 @@ pub fn prepare_export(
             });
         }
     }
+    // What a machine draws is trimmed as it is written: after a wide stroke
+    // has become outline and hatch, so neither reaches inside (#877).
+    let drawn = if profile.and_then(MachineProfile::plot_pen).is_some() {
+        let drawn = work_out(&model, rule);
+        let all = hidden.count_with(&model, &drawn);
+        if all != covered {
+            covered = all;
+            report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
+            covered_note(&model, covered, &mut report.issues);
+        }
+        drawn
+    } else {
+        hidden
+    };
+    let mut under = BTreeMap::new();
+    if leave_out == LeaveOut::AtTheEdge {
+        under = drawn.apply(&mut model);
+    }
+    if leave_out != LeaveOut::Nothing {
+        report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
+    }
     order(&mut model);
     Prepared {
         model,
@@ -181,6 +222,8 @@ pub fn prepare_export(
         unhatched,
         gradients: gradient_fills,
         covered,
+        left_under,
+        under,
         searched: searched.map(std::sync::Arc::new),
     }
 }
