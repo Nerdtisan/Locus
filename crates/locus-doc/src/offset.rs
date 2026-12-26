@@ -705,6 +705,54 @@ mod tests {
             .unwrap()
     }
 
+    /// #933: text that doesn't evaluate is never stored; a file that
+    /// already holds some still opens, and its offset can still be edited.
+    #[test]
+    fn a_distance_that_is_not_an_expression_is_refused() {
+        let kind = |expr: &str| RecipeKind::Offset {
+            distance: 1.0,
+            sharp: true,
+            expr: Some(expr.to_owned()),
+        };
+        let (d, l, _) = rect();
+        let mut sk = Sketcher::new(d);
+        for bad in ["spattern", "2 +", ""] {
+            let add = Command::AddRecipe {
+                kind: kind(bad),
+                sources: l.clone(),
+            };
+            assert!(sk.apply(&add).is_err(), "{bad:?} added");
+        }
+        assert!(sk.document().recipes().is_empty());
+        sk.apply(&Command::AddRecipe {
+            kind: kind("3 * 1"),
+            sources: l,
+        })
+        .unwrap();
+        let (rid, _) = the_recipe(sk.document());
+        let before = sk.document().clone();
+        let edit = Command::EditRecipe {
+            id: rid,
+            kind: kind("spattern"),
+        };
+        assert!(sk.apply(&edit).is_err());
+        assert_eq!(sk.document(), &before);
+        // As a drawing saved before this check.
+        let text = crate::file::save(&before).unwrap();
+        let old = text.replace("3 * 1", "spattern");
+        assert_ne!(old, text);
+        let mut sk = Sketcher::new(crate::file::load(&old).unwrap());
+        sk.apply(&Command::EditRecipe {
+            id: rid,
+            kind: RecipeKind::Offset {
+                distance: 1.0,
+                sharp: false,
+                expr: Some("spattern".to_owned()),
+            },
+        })
+        .unwrap();
+    }
+
     #[test]
     fn sharp_offset_of_a_rectangle_is_a_rectangle() {
         let (d, l, _) = rect();

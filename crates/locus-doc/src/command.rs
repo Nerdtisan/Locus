@@ -1763,6 +1763,7 @@ fn exec(
             }
             if !before.kind.solved() {
                 recipe::validate(doc, kind, &before.sources, Some(*id))?;
+                check_offset_expr(doc, kind, Some(&before.kind))?;
             } else {
                 return Err(DocError::Invalid(
                     "only an offset's parameters can be edited".to_owned(),
@@ -1901,6 +1902,29 @@ fn exec(
 }
 
 /// Create a recipe, its instance entities and its owned constraints.
+/// A new offset expression must evaluate (#933): the distance would otherwise
+/// silently stay what it was. Patterns are refused when they are regenerated.
+/// One already in the file is left alone, so that such a drawing opens and its
+/// offset can still be edited; it isn't checked on load for the same reason.
+fn check_offset_expr(
+    doc: &Document,
+    kind: &RecipeKind,
+    before: Option<&RecipeKind>,
+) -> Result<(), DocError> {
+    let RecipeKind::Offset { expr: Some(e), .. } = kind else {
+        return Ok(());
+    };
+    if matches!(before, Some(RecipeKind::Offset { expr: Some(old), .. }) if old == e) {
+        return Ok(());
+    }
+    if !recipe::eval(doc, e)?.is_finite() {
+        return Err(DocError::Invalid(
+            "the offset distance isn't a number".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn add_recipe(
     doc: &mut Document,
     kind: &RecipeKind,
@@ -1915,6 +1939,7 @@ fn add_recipe(
         sources.sort_unstable();
     }
     recipe::validate(doc, kind, &sources, None)?;
+    check_offset_expr(doc, kind, None)?;
     for id in &sources {
         if let Some(e) = doc.entity(*id) {
             doc.check_unlocked(e.layer)?;

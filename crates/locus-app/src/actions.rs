@@ -1925,12 +1925,17 @@ fn canvas_focused(ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
 
 /// Plain keys match with Shift but not Command or Alt held, as the
 /// single-letter keys always have; chords are consumed so egui widgets
-/// don't see them too.
+/// don't see them too. What was held is what came with the key press, not
+/// what is held now: a quick Ctrl+O has let Ctrl go by the time it is read
+/// (#934).
 fn pressed(ctx: &egui::Context, sc: KeyboardShortcut) -> bool {
     ctx.input_mut(|i| {
         if sc.modifiers == Modifiers::NONE {
-            !(i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt)
-                && i.key_pressed(sc.logical_key)
+            i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if *key == sc.logical_key
+                        && !(modifiers.command || modifiers.ctrl || modifiers.alt))
+            })
         } else {
             i.consume_shortcut(&sc)
         }
@@ -2056,6 +2061,7 @@ pub fn show_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::Cleared as _;
     use std::collections::BTreeSet;
 
     /// #642: the focused canvas owns the arrows, + = -, [ ], Enter and Esc
@@ -2085,6 +2091,38 @@ mod tests {
                 "{:?} binds a canvas key",
                 r.actions[i].id
             );
+        }
+    }
+
+    /// #934: Ctrl+O let go within one frame is not a plain O, which would
+    /// start Offset.
+    #[test]
+    fn a_plain_key_goes_by_the_modifiers_it_was_pressed_with() {
+        let plain = key(Key::O);
+        for (with, is_plain) in [
+            (Modifiers::NONE, true),
+            (Modifiers::SHIFT, true),
+            (Modifiers::COMMAND, false),
+            (Modifiers::CTRL, false),
+            (Modifiers::ALT, false),
+        ] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                // Nothing is held any more when the frame is read.
+                events: vec![egui::Event::Key {
+                    key: Key::O,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: with,
+                }],
+                ..Default::default()
+            };
+            let mut hit = false;
+            let _ = ctx
+                .run_ui(input, |ui| hit = pressed(ui.ctx(), plain))
+                .cleared();
+            assert_eq!(hit, is_plain, "{with:?}");
         }
     }
 
