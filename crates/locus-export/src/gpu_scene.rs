@@ -125,57 +125,59 @@ impl Scene {
             origin: first_point(&model).unwrap_or(Vec2::ZERO),
             ..Self::default()
         };
-        // Fills, a run of one layer at a time (as the PNG writer groups
-        // them), all under every stroke.
-        let mut rest = &model.fills[..];
-        while let Some(first) = rest.first() {
-            let n = rest.iter().take_while(|f| f.layer == first.layer).count();
-            let (mine, after) = rest.split_at(n);
-            rest = after;
-            let layer = model.layers.iter().find(|l| l.id == first.layer);
-            let mut shapes = Vec::new();
-            for f in mine {
-                let paint = match &f.gradient {
-                    Some((g, frame)) => Paint::Gradient(s.gradient(g, frame, f.opacity)),
-                    None => Paint::Solid(solid(f.colour, f.opacity)),
-                };
-                if let Some(shape) = s.shape(&f.paths, Rule::EvenOdd, paint, None) {
-                    shapes.push(shape);
+        // Band by band (#875): fills, a run of one layer at a time (as the
+        // PNG writer groups them), under that band's strokes.
+        for band in model.bands() {
+            let mut rest = &band.fills[..];
+            while let Some(first) = rest.first() {
+                let n = rest.iter().take_while(|f| f.layer == first.layer).count();
+                let (mine, after) = rest.split_at(n);
+                rest = after;
+                let layer = model.layers.iter().find(|l| l.id == first.layer);
+                let mut shapes = Vec::new();
+                for f in mine {
+                    let paint = match &f.gradient {
+                        Some((g, frame)) => Paint::Gradient(s.gradient(g, frame, f.opacity)),
+                        None => Paint::Solid(solid(f.colour, f.opacity)),
+                    };
+                    if let Some(shape) = s.shape(&f.paths, Rule::EvenOdd, paint, None) {
+                        shapes.push(shape);
+                    }
                 }
+                s.push(layer.map(|l| (l.blend, l.opacity)), shapes);
             }
-            s.push(layer.map(|l| (l.blend, l.opacity)), shapes);
-        }
-        for layer in model.layers.iter().filter(|_| strokes) {
-            let mut shapes = Vec::new();
-            // Inside and outside strokes, and shaped ones, are their outline
-            // (#428); a centred one is the same outline made here, where the
-            // PNG writer strokes it.
-            let loops = |path: &ExportPath, p: &crate::pipeline::Paint| {
-                layer
-                    .outline(path)
-                    .or_else(|| outline_curves(path, p.width, &p.line))
-                    .unwrap_or_default()
-            };
-            for painted in layer.painted() {
-                // Strokes that merge (#619) are one shape: outlines turn one
-                // way and holes the other, so overlaps count as inside once.
-                let (loops, stroke, opacity, width) = match &painted {
-                    Painted::One(path, p) => (loops(path, p), p.stroke, p.opacity, p.width),
-                    Painted::Merged { opacity, paths } => (
-                        paths.iter().flat_map(|(path, p)| loops(path, p)).collect(),
-                        paths.first().map_or([0; 3], |(_, p)| p.stroke),
-                        *opacity,
-                        paths.iter().map(|(_, p)| p.width).fold(f64::MAX, f64::min),
-                    ),
+            for layer in band.layers.iter().filter(|_| strokes) {
+                let mut shapes = Vec::new();
+                // Inside and outside strokes, and shaped ones, are their outline
+                // (#428); a centred one is the same outline made here, where the
+                // PNG writer strokes it.
+                let loops = |path: &ExportPath, p: &crate::pipeline::Paint| {
+                    layer
+                        .outline(path)
+                        .or_else(|| outline_curves(path, p.width, &p.line))
+                        .unwrap_or_default()
                 };
-                #[allow(clippy::cast_possible_truncation)]
-                let width = Some(width as f32);
-                let paint = Paint::Solid(solid(stroke, opacity));
-                if let Some(shape) = s.shape(&loops, Rule::NonZero, paint, width) {
-                    shapes.push(shape);
+                for painted in layer.painted() {
+                    // Strokes that merge (#619) are one shape: outlines turn one
+                    // way and holes the other, so overlaps count as inside once.
+                    let (loops, stroke, opacity, width) = match &painted {
+                        Painted::One(path, p) => (loops(path, p), p.stroke, p.opacity, p.width),
+                        Painted::Merged { opacity, paths } => (
+                            paths.iter().flat_map(|(path, p)| loops(path, p)).collect(),
+                            paths.first().map_or([0; 3], |(_, p)| p.stroke),
+                            *opacity,
+                            paths.iter().map(|(_, p)| p.width).fold(f64::MAX, f64::min),
+                        ),
+                    };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let width = Some(width as f32);
+                    let paint = Paint::Solid(solid(stroke, opacity));
+                    if let Some(shape) = s.shape(&loops, Rule::NonZero, paint, width) {
+                        shapes.push(shape);
+                    }
                 }
+                s.push(Some((layer.blend, layer.opacity)), shapes);
             }
-            s.push(Some((layer.blend, layer.opacity)), shapes);
         }
         s
     }

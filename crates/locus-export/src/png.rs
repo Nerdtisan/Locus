@@ -380,22 +380,24 @@ fn paint(
         composite(pixmap, &group, l.blend, l.opacity);
         Ok(())
     };
-    let mut rest = &model.fills[..];
-    while let Some(first) = rest.first() {
-        let n = rest.iter().take_while(|f| f.layer == first.layer).count();
-        let (mine, after) = rest.split_at(n);
-        rest = after;
-        let draw = |p: &mut Pixmap| {
-            mine.iter().for_each(|f| draw_fill(p, f));
-            Ok(())
-        };
-        match model.layers.iter().find(|l| l.id == first.layer) {
-            Some(l) => combine(pixmap, l, &draw)?,
-            None => draw(pixmap)?,
+    for band in model.bands() {
+        let mut rest = &band.fills[..];
+        while let Some(first) = rest.first() {
+            let n = rest.iter().take_while(|f| f.layer == first.layer).count();
+            let (mine, after) = rest.split_at(n);
+            rest = after;
+            let draw = |p: &mut Pixmap| {
+                mine.iter().for_each(|f| draw_fill(p, f));
+                Ok(())
+            };
+            match model.layers.iter().find(|l| l.id == first.layer) {
+                Some(l) => combine(pixmap, l, &draw)?,
+                None => draw(pixmap)?,
+            }
         }
-    }
-    for layer in model.layers.iter().filter(|_| strokes) {
-        combine(pixmap, layer, &|p| draw_strokes(p, layer))?;
+        for layer in band.layers.iter().filter(|_| strokes) {
+            combine(pixmap, layer, &|p| draw_strokes(p, layer))?;
+        }
     }
     Ok(())
 }
