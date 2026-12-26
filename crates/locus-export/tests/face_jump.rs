@@ -158,6 +158,7 @@ fn outside_boolean(s: &mut Sketcher) -> BooleanId {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,
@@ -204,6 +205,7 @@ fn joined(follow: bool) -> (Sketcher, BooleanId, EntityId) {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,
@@ -397,7 +399,7 @@ proptest::proptest! {
             op: BoolOp::Union,
             targets: vec![one.key.clone()],
             tools: Vec::new(),
-            result: Some(BooleanResult { style: Default::default(), keep_sources: false }),
+            result: Some(BooleanResult { style: Default::default(), keep_sources: false, fill_over: false }),
             follow: None,
             picked: None,
         };
@@ -465,6 +467,7 @@ fn a_shape_inside_an_unfollowed_union_keeps_its_own_fill() {
         result: Some(BooleanResult {
             style: Default::default(),
             keep_sources: false,
+            fill_over: false,
         }),
         follow: None,
         picked: None,

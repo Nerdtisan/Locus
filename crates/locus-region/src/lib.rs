@@ -19,7 +19,7 @@ pub mod offset;
 pub mod region;
 pub mod seg;
 
-pub use arrange::SNAP;
+pub use arrange::{SNAP, crossings};
 pub use boolean::{BoolOp, boolean, union_all};
 pub use kept::Kept;
 pub use offset::{Join, offset, offset_open};

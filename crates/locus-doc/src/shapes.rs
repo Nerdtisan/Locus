@@ -250,9 +250,9 @@ impl Shapes {
 }
 
 /// A closed outline, as the faces its curves alone make.
-struct Outline {
-    ids: BTreeSet<u64>,
-    faces: Vec<Region>,
+pub(crate) struct Outline {
+    pub(crate) ids: BTreeSet<u64>,
+    pub(crate) faces: Vec<Region>,
 }
 
 impl Outline {
@@ -443,7 +443,7 @@ fn seg(s: &locus_region::Shape) -> Seg {
 }
 
 /// The closed outlines among one layer's `curves`, by entity.
-fn outlines(doc: &Document, curves: &BTreeMap<u64, Vec<Curve>>) -> Vec<Outline> {
+pub(crate) fn outlines(doc: &Document, curves: &BTreeMap<u64, Vec<Curve>>) -> Vec<Outline> {
     let mut nodes = Nodes::default();
     let mut runs: Vec<Run> = Vec::new();
     let paths = closed_paths(doc, curves);

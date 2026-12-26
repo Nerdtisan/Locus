@@ -55,6 +55,7 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
     // out (#866).
     let mut gone: BTreeSet<u64> = BTreeSet::new();
     let mut trimmed = BTreeMap::new();
+    let mut unpicked = locus_doc::boolean::Replaced::default();
     if !keep_sources {
         if others().any(|(_, o)| uses(o, &|k| sources.contains(k))) {
             return Err(
@@ -64,7 +65,8 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
         }
         let cut = replaced_by(doc, &regions, id);
         gone = cut.curves.iter().map(|e| e.get()).collect();
-        trimmed = cut.kept;
+        trimmed = cut.kept.clone();
+        unpicked = cut;
         let cut_by = |k: &RegionKey| {
             k.bounds
                 .iter()
@@ -81,12 +83,15 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
     for (r, _) in &results {
         for e in std::iter::once(&r.outer)
             .chain(&r.holes)
-            .flat_map(|l| &l.edges)
+            .flat_map(|l| unpicked.split_at_unpicked(id, l).edges)
         {
             let source = EntityId::new(e.source);
             let stays = !keep_sources && !gone.contains(&e.source) && doc.text(source).is_some();
             if !stays {
-                edges.push(*e);
+                // A shape that wasn't picked stays, with its own lines.
+                if !unpicked.along_unpicked(doc, id, &e.seg) {
+                    edges.push(e);
+                }
                 continue;
             }
             // Letters never split other shapes, so a kept letter can't

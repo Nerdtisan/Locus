@@ -277,15 +277,15 @@ const STROKE_W: f32 = 1.6;
 /// 1.4.1): a hovered curve is a little thicker, a selected one is twice as
 /// thick as an ordinary one, with a casing in the canvas colour (so it
 /// shows over a wide stroke or a fill of a similar colour) and a halo.
-const HOVER_W: f32 = STROKE_W + 0.8;
-const SELECTED_W: f32 = 3.2;
-const CASING_PT: f32 = 1.2;
-const HALO_PT: f32 = 6.0;
+pub(crate) const HOVER_W: f32 = STROKE_W + 0.8;
+pub(crate) const SELECTED_W: f32 = 3.2;
+pub(crate) const CASING_PT: f32 = 1.2;
+pub(crate) const HALO_PT: f32 = 6.0;
 /// Past this many selected items (Select all on a big drawing) the halo,
 /// the casing and the rings round points are left out: they are the extra
 /// cost of a selection, and in a mass of selected lines they only blur. The
 /// thicker line stays, so selected still differs from the rest.
-const FULL_LOOK_MAX: usize = 400;
+pub(crate) const FULL_LOOK_MAX: usize = 400;
 
 /// One canvas handle (#470, M6 design §12): `HANDLE_PX` across, filled
 /// with `fill` and outlined in `outline` (the canvas colour) so it reads
@@ -1104,6 +1104,7 @@ mod tests {
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
@@ -1113,7 +1114,7 @@ mod tests {
         // The lengths, in mm, painted solid in the plain colour.
         let solid = |s: &Sketcher| {
             let mut scene = Scene::build(s.document(), &BTreeSet::new(), &BTreeSet::new());
-            scene.add_results(s.document(), s.regions());
+            scene.add_results(s.document(), s.regions(), s.replaced());
             let ctx = egui::Context::default();
             let view = View {
                 center: Vec2::new(45.0, 45.0),

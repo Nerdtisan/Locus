@@ -303,6 +303,12 @@ pub struct ExportLayer {
     /// Engrave layers: the areas other layers knock out of its fill (#459),
     /// each an outline and its holes, until the operation uses them.
     pub knockouts: Vec<Vec<locus_region::Loop>>,
+    /// Outlines a joined shape holds or crosses (#870), and what it covers
+    /// of them: engraving leaves that to the result.
+    pub under_results: Vec<(BTreeSet<EntityId>, locus_region::Area)>,
+    /// Those joined shapes' own loops, engraved in place of their outlines:
+    /// an outline that runs along a shape's is exported once for both.
+    pub result_loops: Vec<locus_region::Loop>,
     /// The layer's blend mode and opacity (#459), on Draw layers; machine
     /// layers stay Normal and opaque (their software reads paths).
     pub blend: locus_doc::BlendMode,
@@ -353,6 +359,8 @@ impl ExportLayer {
             edges: Vec::new(),
             gradient_areas: Vec::new(),
             knockouts: Vec::new(),
+            under_results: Vec::new(),
+            result_loops: Vec::new(),
             blend: locus_doc::BlendMode::Normal,
             opacity: 1.0,
             unstroked: Vec::new(),
@@ -1354,6 +1362,13 @@ fn collect_by(
             l.closing.push(Shape::from(*stretch));
         }
     }
+    for m in &replaced.met {
+        if let Some((l, _)) = layers.iter_mut().find(|(l, _)| l.id == m.layer) {
+            l.under_results.push((m.entities.clone(), m.base.clone()));
+            let tag = BTreeSet::from([EntityId::new(m.boolean.get())]);
+            l.under_results.push((tag, m.base.clone()));
+        }
+    }
     let mut results = BTreeMap::new();
     let mut text_paths: Vec<(locus_doc::LayerId, ExportPath)> = Vec::new();
     if let Some(rs) = regions.filter(|_| doc.booleans().values().any(|b| b.result.is_some())) {
@@ -1583,7 +1598,8 @@ fn add_results(
     out: &mut Vec<(LayerId, ExportPath)>,
     results: &mut BTreeMap<EntityId, Vec<EntityId>>,
 ) {
-    for r in regions {
+    let covering = locus_doc::holes::covering(doc, regions);
+    for (i, r) in regions.iter().enumerate() {
         let Some(id) = locus_doc::boolean::result_of(doc, &r.key) else {
             continue;
         };
@@ -1601,6 +1617,14 @@ fn add_results(
             continue;
         };
         let tag = EntityId::new(id.get());
+        if replaced.met.iter().any(|m| m.boolean == id) {
+            match covering.get(&i) {
+                Some(all) => l.result_loops.extend(all.loops.iter().cloned()),
+                None => l
+                    .result_loops
+                    .extend(std::iter::once(&r.outer).chain(&r.holes).cloned()),
+            }
+        }
         // Its outline can be hidden like an object's (#698).
         let off = style.stroke_off;
         if !style.is_default() {
@@ -1984,6 +2008,7 @@ pub fn result_paths(
     id: locus_doc::BooleanId,
     l: &locus_region::Loop,
 ) -> Vec<ExportPath> {
+    let l = &replaced.split_at_unpicked(id, l);
     let Some(whole) = loop_path(l) else {
         return Vec::new();
     };
@@ -1995,6 +2020,7 @@ pub fn result_paths(
     // (a hole made by a circle), which is cut in full.
     let drawn = |s: &PathSeg| {
         !keep
+            && !replaced.is_unpicked_line(id, s.entity)
             && !replaced.curves.contains(&s.entity)
             && !replaced.kept.contains_key(&s.entity)
             && (doc.text(s.entity).is_some() || !replaced.sources.contains(&s.entity))
@@ -2002,7 +2028,14 @@ pub fn result_paths(
                 .entity(s.entity)
                 .is_some_and(|e| !e.construction && !e.style.stroke_off)
     };
-    let Some(first) = whole.segs.iter().position(drawn) else {
+    // A shape that wasn't picked draws itself (#870).
+    let drawn: Vec<bool> = whole
+        .segs
+        .iter()
+        .zip(&l.edges)
+        .map(|(s, e)| drawn(s) || !keep && replaced.along_unpicked(doc, id, &e.seg))
+        .collect();
+    let Some(first) = drawn.iter().position(|d| *d) else {
         return vec![whole];
     };
     // Walk once round from just after a drawn edge, so no run wraps past
@@ -2012,7 +2045,7 @@ pub fn result_paths(
     let mut run = Vec::new();
     for i in 1..=n {
         let s = whole.segs[(first + i) % n];
-        if !drawn(&s) {
+        if !drawn[(first + i) % n] {
             run.push(s);
         } else if !run.is_empty() {
             out.push(ExportPath {
@@ -2133,18 +2166,25 @@ fn collect_fills(
     };
     // Engrave layers' own fill leaves out what knocks it out (#459); a
     // boolean's sources knock out nothing, its result does (#602).
+    let covering = locus_doc::holes::covering(doc, regions);
     for l in layers.iter_mut().filter(|l| engraved(l)) {
         l.knockouts = locus_doc::layer_links::knockouts(doc, l.id, regions)
             .into_iter()
             .filter(|r| !replaced.regions.contains(&r.key))
-            .map(|r| crate::gradient_hatch::area_of(r).loops)
+            .map(|r| {
+                let at = regions.binary_search_by(|o| o.key.cmp(&r.key)).ok();
+                match at.and_then(|i| covering.get(&i)) {
+                    Some(all) => all.loops.clone(),
+                    None => crate::gradient_hatch::area_of(r).loops,
+                }
+            })
             .collect();
     }
     let mut fills = match drawn {
         Some(d) => d.fills.to_vec(),
         None => locus_doc::region_fill::resolve(doc, regions),
     };
-    let mut knocked = match drawn {
+    let knocked = match drawn {
         Some(d) => d.knocked.to_vec(),
         None => {
             let cut = locus_doc::text_regions::cut_out(doc, regions);
@@ -2156,20 +2196,19 @@ fn collect_fills(
     locus_doc::regions::paint_order(doc, regions)
         .into_iter()
         .filter_map(|i| {
-            let r = &regions[i];
             // A boolean's sources aren't painted (#602).
-            if replaced.regions.contains(&r.key) {
+            if replaced.regions.contains(&regions[i].key) {
                 return None;
             }
+            // A piece is painted once, whole (#870).
+            let (r, left) = replaced.pieces.painted(regions, i, &knocked)?;
             let fill = fills[i].take()?;
             let colour = fill.painted()?;
             let layer = locus_doc::regions::layer_of(doc, r)?;
             let l = layers.iter_mut().find(|l| l.id == layer)?;
             // What knockouts leave of it (#459); its frame stays the whole
             // region's.
-            let area = knocked[i]
-                .take()
-                .unwrap_or_else(|| crate::gradient_hatch::area_of(r));
+            let area = left.unwrap_or_else(|| crate::gradient_hatch::area_of(r));
             let hatch = fill
                 .gradient
                 .as_deref()

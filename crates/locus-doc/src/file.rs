@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 54;
+pub const CURRENT_VERSION: u32 = 55;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2368,7 +2368,8 @@ impl From<FileV44> for FileV47 {
 /// (#708) added only `Boolean.follow`, v49 (#648) only the `ScaledOffset`
 /// constraint, v50 (#629) only the `AlongPath` recipe kind, v51 (#625) only
 /// `BrushUse.tweaks`, v52 (#625) only fields of brushes and v53 (#688) only
-/// `LineStyle.pressure`, each omitted while unset. When a version changes
+/// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over`, each
+/// omitted while unset. When a version changes
 /// the shape, point this at its struct.
 type Latest = FileV47;
 
@@ -2688,7 +2689,12 @@ pub fn load_with(
         header.format_version < 19,
         (19..21).contains(&header.format_version),
     )
-    .map(|doc| (doc, dropped))
+    .map(|mut doc| {
+        if header.format_version < 55 {
+            crate::boolean::migrate_fill_over(&mut doc);
+        }
+        (doc, dropped)
+    })
 }
 
 fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, FileError> {
@@ -4878,6 +4884,7 @@ mod tests {
                     ..Default::default()
                 },
                 keep_sources: false,
+                fill_over: false,
             }),
         })
         .unwrap();
@@ -5415,27 +5422,87 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v55() -> Document {
+        // `sample_v54()` with **Fill over holes** on its boolean (#870).
+        let mut ed = crate::Editor::new(sample_v54());
+        let (id, mut result) = ed
+            .document()
+            .booleans()
+            .iter()
+            .map(|(id, b)| (*id, b.result.clone().unwrap()))
+            .next()
+            .unwrap();
+        result.fill_over = true;
+        ed.apply(&Command::SetBooleanResult {
+            id,
+            result: Some(result),
+        })
+        .unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v54_fixture_is_current_and_loads() {
+    fn v55_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v55/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v55()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 55"));
+        assert!(text.contains("fill_over: true"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v55());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v55()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+    }
+
+    #[test]
+    fn v54_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v54/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v54()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 54"));
         assert!(text.contains("picked: Some"), "{text}");
         let doc = load(&text).unwrap();
-        assert_eq!(doc, sample_v54());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v54()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        // Following shapes, it covered what was drawn inside: it still does.
+        let mut want = sample_v54();
+        crate::boolean::migrate_fill_over(&mut want);
+        assert_eq!(doc, want);
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    /// A file before v55 loads ticked only where the boolean followed its
+    /// shapes (#870).
+    #[test]
+    fn fill_over_is_ticked_by_the_old_follow_setting() {
+        for follow in [true, false] {
+            let mut ed = crate::Editor::new(sample_v54());
+            let id = *ed.document().booleans().keys().next().unwrap();
+            ed.apply(&Command::SetBooleanFollow { id, on: follow })
+                .unwrap();
+            let old = save(ed.document())
+                .unwrap()
+                .replace(&current(), "format_version: 54");
+            let doc = load(&old).unwrap();
+            let result = doc.boolean(id).unwrap().result.clone().unwrap();
+            assert_eq!(result.fill_over, follow);
+            // A current file says what it means.
+            let new = save(ed.document()).unwrap();
+            let result = load(&new).unwrap().boolean(id).unwrap().result.clone();
+            assert!(!result.unwrap().fill_over);
+        }
     }
 
     #[test]

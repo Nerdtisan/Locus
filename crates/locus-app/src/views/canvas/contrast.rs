@@ -70,6 +70,33 @@ fn every_canvas_colour_clears_the_limit_with_a_margin_in_every_theme() {
     assert!(low.is_empty(), "too faint on the canvas: {low:#?}");
 }
 
+/// #878: a ringed piece shows on any fill the user picks: the fill stands
+/// apart from the line or from the casing between them.
+#[test]
+fn a_ringed_piece_shows_on_any_fill() {
+    let fills = [
+        ("red", Color32::from_rgb(255, 0, 0)),
+        ("blue", Color32::from_rgb(0, 0, 255)),
+        ("yellow", Color32::from_rgb(255, 255, 0)),
+        ("black", Color32::BLACK),
+        ("white", Color32::WHITE),
+    ];
+    let mut low = Vec::new();
+    for (dark, high) in [(false, false), (true, false), (false, true), (true, true)] {
+        let back = Palette::with(dark, high).background;
+        let t = Tints::with(dark, high);
+        for (state, line) in [("hover", t.hover), ("selected", t.selected)] {
+            for (name, fill) in fills {
+                // The casing stands apart from the line (held above).
+                if contrast(line, fill) < 3.0 && contrast(back, fill) < 3.0 {
+                    low.push(format!("{state} on {name} (dark {dark}, high {high})"));
+                }
+            }
+        }
+    }
+    assert!(low.is_empty(), "lost in the fill: {low:#?}");
+}
+
 #[test]
 fn high_contrast_goes_to_pure_black_and_white() {
     assert_eq!(Palette::with(false, true).background, Color32::WHITE);

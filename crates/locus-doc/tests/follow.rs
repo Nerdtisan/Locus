@@ -92,6 +92,7 @@ fn make(s: &mut Sketcher, op: BoolOp, targets: Vec<RegionKey>, tools: Vec<Region
             result: Some(BooleanResult {
                 style: Default::default(),
                 keep_sources: false,
+                fill_over: false,
             }),
             follow: None,
             picked: None,
