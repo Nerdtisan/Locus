@@ -1667,10 +1667,9 @@ impl AppState {
         out
     }
 
-    /// The regions with a painted fill, in paint order, each with its layer
-    /// and what of it is painted.
-    pub(crate) fn painted_regions(&self) -> impl Iterator<Item = (LayerId, &Region, Vec<Loop>)> {
-        let doc = self.doc.sketcher.document();
+    /// The regions the canvas paints, in paint order, each with what of it
+    /// is painted. No layer or fill is looked up here: this runs every frame.
+    pub(crate) fn shown_regions(&self) -> impl Iterator<Item = (&Region, Vec<Loop>)> {
         let knocked = self.knocked_out_regions();
         let pieces = &self.doc.scene.replaced.pieces;
         self.region_paint_order().iter().filter_map(move |&i| {
@@ -1681,14 +1680,12 @@ impl AppState {
             }
             // A piece is painted once, whole (#870).
             let (r, left) = pieces.painted(self.regions(), i, knocked)?;
-            let layer = locus_doc::regions::layer_of(doc, r)?;
-            self.resolved_fill(&r.key)?.painted()?;
             // What knockouts leave of it (#459).
             let loops = match left {
                 Some(a) => a.loops,
                 None => region_loops(r),
             };
-            Some((layer, r, loops))
+            Some((r, loops))
         })
     }
 
@@ -1700,17 +1697,16 @@ impl AppState {
         }
     }
 
-    /// The fills of the layers `keep` picks, except the `hidden` ones.
-    fn draw_fills(
-        &self,
-        painter: &Painter,
-        rect: Rect,
-        hidden: &[LayerId],
-        keep: impl Fn(LayerId) -> bool,
-    ) {
+    /// The fills, of the layers `keep` picks when there is one.
+    fn draw_fills(&self, painter: &Painter, rect: Rect, keep: Option<&dyn Fn(LayerId) -> bool>) {
         let view = &self.view.camera;
-        let shown = |l: &LayerId| !hidden.contains(l) && keep(*l);
-        for (_, r, loops) in self.painted_regions().filter(|(l, ..)| shown(l)) {
+        let doc = self.doc.sketcher.document();
+        for (r, loops) in self.shown_regions() {
+            if let Some(keep) = keep
+                && locus_doc::regions::layer_of(doc, r).is_some_and(|l| !keep(l))
+            {
+                continue;
+            }
             // A gradient (#436), sampled per piece of each span.
             if let Some((g, frame, opacity)) = self.region_gradient(r) {
                 let at = |w: Vec2| {
@@ -1757,7 +1753,9 @@ impl AppState {
             // strokes are drawn with the rest, after the bed.
             let cover = &self.view.cover;
             for band in 0..=cover.top {
-                self.draw_fills(painter, rect, &hidden, |layer| cover.band(layer) == band);
+                let keep = |l| !hidden.contains(&l) && cover.band(l) == band;
+                let all = hidden.is_empty() && cover.top == 0;
+                self.draw_fills(painter, rect, (!all).then_some(&keep));
                 if band < cover.top {
                     let frame = crate::render::Frame {
                         painter,

@@ -227,8 +227,13 @@ impl AppState {
     fn cover(&self, of: For) -> Cover {
         let doc = self.doc.sketcher.document();
         let painted: Vec<_> = self
-            .painted_regions()
-            .filter(|(layer, ..)| !of.hidden.contains(layer))
+            .shown_regions()
+            .filter_map(|(r, loops)| {
+                let layer = locus_doc::regions::layer_of(doc, r)?;
+                let fill = self.resolved_fill(&r.key)?;
+                fill.painted()?;
+                (!of.hidden.contains(&layer)).then_some((layer, r, loops))
+            })
             .collect();
         let filled: BTreeSet<LayerId> = painted.iter().map(|(layer, ..)| *layer).collect();
         let mut cover = Cover {
@@ -413,6 +418,118 @@ mod tests {
             p.export_enabled = Some(false);
         });
         assert_eq!(shows(&mut c, line), Some(vec![(0.0, 10.0)]));
+    }
+
+    /// Timing, not a check: frames and an export of about 24,000 curves,
+    /// with a filled cover over half of them, off and on.
+    /// `cargo test --release -p locus-app -- --ignored cover_timing --nocapture`
+    #[test]
+    #[ignore = "timing log"]
+    fn cover_timing() {
+        use std::time::Instant;
+        let mut svg = String::from(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="800mm" height="750mm" viewBox="0 0 800 750">"#,
+        );
+        for i in 0..6000 {
+            let (x, y) = (i % 80 * 10, i / 80 * 10);
+            svg += &format!(r#"<path d="M{x} {y}h7v7h-7z" fill="none" stroke="black"/>"#);
+        }
+        svg += "</svg>";
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let (cmd, _) =
+            locus_import::reference_command(c.document(), "t.svg", svg.as_bytes()).unwrap();
+        c.apply(&cmd).unwrap();
+        let low = *c
+            .document()
+            .layers()
+            .iter()
+            .find(|(_, l)| l.operation == Operation::Reference)
+            .unwrap()
+            .0;
+        set(&mut c, low, |p| p.operation = Some(Operation::Draw));
+        let top = c
+            .doc
+            .sketcher
+            .apply(&Command::AddLayer {
+                name: "Top".to_owned(),
+                colour: [0, 0, 0],
+                operation: Operation::Draw,
+            })
+            .unwrap()
+            .layers[0];
+        let mut add = |geom| {
+            c.doc
+                .sketcher
+                .apply(&Command::AddEntity {
+                    layer: top,
+                    construction: false,
+                    geom,
+                    style: Default::default(),
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let center = add(Geom::Point {
+            pos: Vec2::new(200.0, 375.0),
+        });
+        add(Geom::Circle {
+            center,
+            radius: 300.0,
+        });
+        let regions = locus_doc::regions::regions(c.doc.sketcher.document())
+            .into_iter()
+            .filter(|r| locus_doc::regions::layer_of(c.doc.sketcher.document(), r) == Some(top))
+            .map(|r| r.key)
+            .collect();
+        c.doc
+            .sketcher
+            .apply(&Command::SetRegionFill {
+                regions,
+                fill: Some(RegionFill::colour([0, 255, 255])),
+            })
+            .unwrap();
+        c.rebuild();
+        c.view.display.fills = true;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let settings = crate::settings::Settings::default();
+        let mut t = 0.0;
+        let mut frame = |c: &mut AppState| {
+            t += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut status = crate::app::Status::default();
+            let mut out = ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status));
+            out.textures_delta.clear();
+        };
+        for (name, on) in [("off", false), ("on", true), ("off again", false)] {
+            set(&mut c, top, |p| p.cover_below = Some(on));
+            c.rebuild();
+            let first = Instant::now();
+            frame(&mut c);
+            let first = first.elapsed();
+            frame(&mut c);
+            let rest = Instant::now();
+            for _ in 0..30 {
+                frame(&mut c);
+            }
+            let rest = rest.elapsed() / 30;
+            let export = Instant::now();
+            let model = locus_export::prepare(c.document(), false).model;
+            let prepared = export.elapsed();
+            let write = Instant::now();
+            let n = locus_export::to_svg_model(&model).len();
+            println!(
+                "{name}: first frame {first:.1?}, frame {rest:.1?}, prepare {prepared:.1?}, svg {:.1?} ({n} bytes), {} curves cut",
+                write.elapsed(),
+                c.view.cover.clipped.len(),
+            );
+            assert_eq!(on, !c.view.cover.clipped.is_empty(), "it covers when on");
+        }
     }
 
     /// A see-through cover paints over, but the line below still shows.
