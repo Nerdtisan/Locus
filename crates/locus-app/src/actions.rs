@@ -225,6 +225,8 @@ pub enum Shell {
     ToggleShortcuts,
     /// The report window, by hand (#927).
     ReportProblem,
+    /// The unsaved work window again (#946).
+    UnsavedWork,
     /// Show or hide the Brushes pane (#435).
     ToggleBrushes,
     /// Show or hide the Colours pane (#623).
@@ -1243,6 +1245,17 @@ pub static BUILTIN: &[Action] = &[
         KeyScope::Global,
         Op::Shell(Shell::Save),
     ),
+    #[cfg(not(target_arch = "wasm32"))]
+    a(
+        "file.unsaved",
+        "Unsaved work…",
+        Group::File,
+        &["recover", "recovery", "restore", "copy", "crash"],
+        "Bring back the copies of work that wasn't saved",
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::UnsavedWork),
+    ),
     a(
         "view.tool_search",
         "Tool search",
@@ -1728,6 +1741,10 @@ impl Registry {
                 kind: PluginKind::Modifier,
                 ..
             } => Enabled::when(!canvas.selected_curves().is_empty(), a.hint.clone()),
+            Op::Shell(Shell::UnsavedWork) => Enabled::when(
+                canvas.view.unsaved_work > 0,
+                "No unsaved work to bring back",
+            ),
             Op::Shell(Shell::Mcp) => Enabled::when(
                 !cfg!(target_arch = "wasm32"),
                 "The MCP server runs in the desktop app (SPEC §16)",

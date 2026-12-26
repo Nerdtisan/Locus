@@ -562,6 +562,7 @@ impl App {
                     | Shell::AutoTrace
                     | Shell::Mcp
                     | Shell::Preferences
+                    | Shell::UnsavedWork
             ) {
                 crate::dialog::window_coming(ctx);
             }
@@ -571,6 +572,10 @@ impl App {
                 Shell::ReportProblem => self.files.report_a_problem(crate::data_dir::dir()),
                 #[cfg(target_arch = "wasm32")]
                 Shell::ReportProblem => {}
+                #[cfg(not(target_arch = "wasm32"))]
+                Shell::UnsavedWork => self.files.show_unsaved(&mut self.state),
+                #[cfg(target_arch = "wasm32")]
+                Shell::UnsavedWork => {}
                 Shell::ResetLayout => {
                     self.dock = default_layout();
                     self.windows.clear();

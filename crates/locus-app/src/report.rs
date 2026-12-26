@@ -235,26 +235,41 @@ pub fn section(
 ) {
     let by_hand = report.by_hand;
     shown.typing = false;
-    let header = egui::CollapsingHeader::new("Report this")
+    let header = egui::CollapsingHeader::new("Report this problem")
         .default_open(by_hand)
         .show(ui, |ui| {
             let asked = ui.label("What were you doing?");
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut report.doing)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(DOING_CAP),
-            );
+            // One height however much is typed: it scrolls (#946).
+            let tall = ui.text_style_height(&egui::TextStyle::Body) * 3.0 + 8.0;
+            let r = egui::ScrollArea::vertical()
+                .id_salt("locus-report-doing")
+                .max_height(tall)
+                .min_scrolled_height(tall)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut report.doing)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(DOING_CAP),
+                    )
+                })
+                .inner;
             let r = r.labelled_by(asked.id);
             shown.typing = r.has_focus() || r.lost_focus();
-            ui.label("This is the whole report. Locus sends nothing itself.");
-            egui::ScrollArea::vertical()
-                .id_salt("locus-report-text")
-                .max_height(150.0)
+            ui.label("What the report says");
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().extreme_bg_color)
                 .show(ui, |ui| {
-                    ui.monospace(report.text());
+                    egui::ScrollArea::vertical()
+                        .id_salt("locus-report-text")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.monospace(report.text());
+                        });
                 });
-            ui.label("Reports on GitHub are public.");
+            ui.label("Locus sends nothing itself. Reports on GitHub are public.");
             ui.horizontal(|ui| {
                 if ui.button("Report on GitHub").clicked() {
                     shown.said = Some(match open_address(&report.address()) {
