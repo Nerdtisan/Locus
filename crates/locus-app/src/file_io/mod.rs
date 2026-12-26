@@ -1037,16 +1037,13 @@ impl FileIo {
         size: [f32; 2],
     ) {
         self.advance(canvas, settings);
+        self.update_preview(canvas, settings);
         self.export_wait_message(ctx);
         let Some((format, fixed, profile)) = self
             .export
             .as_ref()
             .map(|p| (p.format.clone(), p.fixed, p.profile.clone()))
         else {
-            // Closed before the preview's result came (#877).
-            if canvas.view.machine_stale {
-                canvas.refresh_machine();
-            }
             return;
         };
         // What is shown, if it is what would be prepared now.
@@ -1057,18 +1054,6 @@ impl FileIo {
             profile.as_ref(),
             canvas.view.leave_out_covered,
         );
-        // The preview takes the window's result where it is the same thing,
-        // and is prepared on its own where it can't be (#877): auto-fixes,
-        // gradients written as lines, or another profile.
-        if canvas.view.machine_stale
-            && let Some(s) = &shown
-        {
-            if s.same_model(canvas.view.machine_profile.as_ref()) {
-                canvas.show_machine(&s.model);
-            } else {
-                canvas.refresh_machine();
-            }
-        }
         let ordered =
             self.background.order().is_some_and(|o| !o.ask_first) || self.deferred.writing_window();
         let busy = ordered || shown.is_none();
@@ -3353,6 +3338,79 @@ mod tests {
         files.close_export();
         export_frame(&ctx, &mut files, &mut canvas, Vec::new());
         assert_eq!(canvas.view.machine.len(), shapes);
+    }
+
+    /// #877: the preview keeps what it has while its new paths are made off
+    /// the UI thread, a result the box or the drawing has left behind is
+    /// thrown away, and closing the window changes neither.
+    #[test]
+    fn a_tick_waits_for_the_worker_and_a_late_result_is_dropped() {
+        use locus_doc::{Command, Geom};
+        let mut t = Threaded::new(a_line_under_a_cover());
+        t.canvas.sync_machine_profile(&t.settings);
+        t.canvas.set_machine_preview(true);
+        let whole = t.canvas.view.machine.len();
+        t.open();
+        t.finish();
+
+        // Ticked, then unticked before the answer.
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        assert!(t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole, "the old paths");
+        t.canvas.set_leave_out_covered(false);
+        drop(go);
+        t.finish();
+        assert!(!t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole);
+
+        // Closed before the answer: it is still waited for, not made here.
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        t.files.close_export();
+        t.frames(3);
+        assert!(t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole);
+        drop(go);
+        t.finish();
+        assert!(!t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole + 1, "cut in two");
+
+        // The drawing changes before the answer: the preview is of the
+        // drawing as it is now, and stays so.
+        t.canvas.set_leave_out_covered(false);
+        t.open();
+        t.finish();
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        t.canvas.apply_reporting(&point_command(500.0));
+        let centre = t
+            .canvas
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .max()
+            .expect("the point");
+        t.canvas.apply_reporting(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center: centre,
+                radius: 3.0,
+            },
+        });
+        let now = t.canvas.view.machine.len();
+        assert_eq!(now, whole + 2, "cut in two, and the circle");
+        drop(go);
+        t.finish();
+        t.frames(4);
+        assert_eq!(t.canvas.view.machine.len(), now);
     }
 
     /// #827: a plugin format goes through the same window and Export anyway,

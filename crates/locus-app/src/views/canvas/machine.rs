@@ -19,6 +19,7 @@ use locus_doc::{Compensation, Document, LineStyle, Operation, OperationKind};
 use locus_export::{ExportModel, MachineProfile};
 use locus_geom::{EXPORT_TOL, Vec2};
 use locus_stroke::Chain;
+use std::sync::Arc;
 
 /// One polyline to draw: its operation, its true width and whether it is a
 /// hatch line (drawn thinner).
@@ -223,18 +224,41 @@ fn grid_rows(paths: &mut [MachinePath]) {
 /// switch, not its eye), so [`layer_notes`] says so instead of drawing it.
 #[cfg(test)]
 pub(crate) fn preview_model(doc: &Document, profile: Option<&MachineProfile>) -> ExportModel {
-    preview_model_with(doc, profile, false)
+    as_previewed(
+        doc,
+        &locus_export::prepare_for(doc, false, profile).model,
+        profile,
+    )
 }
 
-/// [`preview_model`] with **Leave out covered lines** as chosen (#877).
-fn preview_model_with(
+/// The preview as it is drawn: everything that takes time about it is done in
+/// [`preview_of`], so that it can be made off the UI thread (#877).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Preview {
+    paths: Arc<Vec<MachinePath>>,
+    /// The legend's lines.
+    notes: Vec<String>,
+    /// The job's place on the bed (#443).
+    offset: Vec2,
+}
+
+/// The preview of `prepared`, which was made from `doc` and `profile` with no
+/// auto-fixes and gradients as gradients.
+pub(crate) fn preview_of(
     doc: &Document,
+    prepared: &ExportModel,
     profile: Option<&MachineProfile>,
-    leave_out: bool,
-) -> ExportModel {
-    let gradients = locus_export::GradientsAs::Gradient;
-    let prepared = locus_export::prepare_export(doc, false, profile, gradients, leave_out);
-    as_previewed(doc, &prepared.model, profile)
+) -> Preview {
+    let model = as_previewed(doc, prepared, profile);
+    let mut said = notes(profile, &model);
+    said.extend(layer_notes(doc, profile));
+    said.extend(empty_layer_notes(doc, &model));
+    said.extend(too_dense_notes(doc, &model));
+    Preview {
+        paths: Arc::new(paths(&model)),
+        notes: said,
+        offset: locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o),
+    }
 }
 
 /// A prepared export as the preview draws it.
@@ -460,9 +484,8 @@ impl AppState {
 
     /// **Leave out covered lines** (#877), for this session's exports and
     /// for what Machine preview shows. The preview is only marked out of
-    /// date: the Export window, where the box is, prepares the same thing
-    /// off the UI thread and hands it over ([`Self::show_machine`]), since
-    /// preparing a large trace takes seconds.
+    /// date and keeps what it has: the new paths are made off the UI thread
+    /// ([`Self::show_machine`]), since a large trace takes seconds.
     pub(crate) fn set_leave_out_covered(&mut self, on: bool) {
         self.view.leave_out_covered = on;
         self.view.machine_stale = self.view.machine_on;
@@ -489,39 +512,27 @@ impl AppState {
         if self.view.machine_on {
             let doc = self.doc.sketcher.document();
             let profile = self.view.machine_profile.as_ref();
-            let model = preview_model_with(doc, profile, self.view.leave_out_covered);
-            self.draw_preview(&model);
+            let gradients = locus_export::GradientsAs::Gradient;
+            let leave_out = self.view.leave_out_covered;
+            let made = locus_export::prepare_export(doc, false, profile, gradients, leave_out);
+            let preview = preview_of(doc, &made.model, profile);
+            self.show_machine(&preview);
         } else {
-            self.view.machine = Vec::new();
+            self.view.machine = Arc::default();
             self.view.machine_notes = Vec::new();
             self.view.machine_offset = Vec2::ZERO;
         }
     }
 
-    /// Bring the preview up to date from `prepared`, which the caller made
-    /// from the drawing, the preview's profile and the choices as they are
-    /// now, with no auto-fixes and gradients as gradients.
-    pub(crate) fn show_machine(&mut self, prepared: &ExportModel) {
+    /// Show `preview`, made from the drawing, the preview's profile and the
+    /// choices as they are now.
+    pub(crate) fn show_machine(&mut self, preview: &Preview) {
         self.view.machine_stale = false;
         if self.view.machine_on {
-            let profile = self.view.machine_profile.as_ref();
-            let model = as_previewed(self.doc.sketcher.document(), prepared, profile);
-            self.draw_preview(&model);
+            self.view.machine = preview.paths.clone();
+            self.view.machine_notes.clone_from(&preview.notes);
+            self.view.machine_offset = preview.offset;
         }
-    }
-
-    fn draw_preview(&mut self, model: &ExportModel) {
-        let doc = self.doc.sketcher.document();
-        let profile = self.view.machine_profile.as_ref();
-        self.view.machine_offset =
-            locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
-        self.view.machine = paths(model);
-        self.view.machine_notes = notes(profile, model);
-        self.view.machine_notes.extend(layer_notes(doc, profile));
-        self.view
-            .machine_notes
-            .extend(empty_layer_notes(doc, model));
-        self.view.machine_notes.extend(too_dense_notes(doc, model));
     }
 
     pub(crate) fn draw_machine(&self, painter: &Painter, rect: Rect, dark: bool) {

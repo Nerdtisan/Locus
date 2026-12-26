@@ -69,7 +69,7 @@ pub struct ViewState {
     pub(crate) machine_on: bool,
     /// The preview waits for the Export window's next result (#877).
     pub(crate) machine_stale: bool,
-    pub(crate) machine: Vec<MachinePath>,
+    pub(crate) machine: std::sync::Arc<Vec<MachinePath>>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
     /// The document's profile as the preview last used it (#423).
@@ -174,7 +174,7 @@ impl Default for ViewState {
             leave_out_covered: false,
             machine_on: false,
             machine_stale: false,
-            machine: Vec::new(),
+            machine: std::sync::Arc::default(),
             machine_notes: Vec::new(),
             machine_profile: None,
             machine_offset: locus_geom::Vec2::ZERO,
