@@ -12,10 +12,18 @@
 //! backtrace. The file keeps the last few crashes under a size cap, is
 //! written locally and never sent anywhere, and writing it never panics:
 //! every step ignores its own errors.
+//!
+//! A lost graphics device (#925) shows up as a panic far from its cause, so
+//! [`watch_gpu`] also writes what wgpu says at the time, and each crash names
+//! the graphics adapter. Those words are the graphics library's, not the
+//! user's: they are kept, with anything shaped like a path taken out.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use eframe::egui_wgpu::{RenderState, wgpu};
 
 /// The file, in the data folder.
 pub const FILE: &str = "crash.log";
@@ -29,6 +37,10 @@ const FILE_CAP: usize = 16 * 1024;
 const FRAMES: usize = 24;
 /// Longest static message written, characters.
 const MESSAGE_CAP: usize = 160;
+/// Longest thing kept of what the graphics library says, characters.
+const GPU_CAP: usize = 600;
+/// The adapter in use, once known.
+static ADAPTER: OnceLock<String> = OnceLock::new();
 /// The line that starts each crash.
 const MARK: &str = "--- locus crash ---";
 
@@ -168,15 +180,83 @@ pub fn note(dir: Option<PathBuf>, message: &'static str) {
     }
 }
 
+/// What the graphics library said, on one line, capped, with any word that
+/// looks like a path left out.
+#[must_use]
+fn clean(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| {
+            if w.contains('\\') || w.starts_with('/') || w.contains(":/") {
+                "..."
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(GPU_CAP)
+        .collect()
+}
+
+/// The adapter in one line: what draws, through which API, with which driver.
+fn adapter_line(info: &wgpu::AdapterInfo) -> String {
+    clean(&format!(
+        "{:?} {:?} {}, driver {} {}",
+        info.backend, info.device_type, info.name, info.driver, info.driver_info
+    ))
+}
+
+/// A graphics failure as a crash of its own.
+fn gpu_entry(what: &str) -> String {
+    let mut out = entry(&build(), None, None, &[]);
+    out.push_str(&format!("{what}\n"));
+    if let Some(a) = ADAPTER.get() {
+        out.push_str(&format!("adapter {a}\n"));
+    }
+    out
+}
+
+/// Record why the graphics device fails (#925). A lost device is silent in
+/// wgpu until something needs it, and the panic then says nothing of why.
+pub fn watch_gpu(rs: &RenderState, dir: fn() -> Option<PathBuf>) {
+    let _ = ADAPTER.set(adapter_line(&rs.adapter.get_info()));
+    let note = move |what: String| {
+        if let Some(d) = dir() {
+            write_entry(&d, &gpu_entry(&what));
+        }
+    };
+    rs.device.set_device_lost_callback(move |reason, message| {
+        // `Destroyed` is our own shutting down.
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            note(format!(
+                "graphics device lost: {reason:?}: {}",
+                clean(&message)
+            ));
+        }
+    });
+    // wgpu's own handler panics with a message the hook can't keep: write it
+    // first, then stop as before.
+    #[expect(clippy::panic, reason = "what wgpu's default handler does")]
+    rs.device.on_uncaptured_error(Arc::new(move |e| {
+        note(format!("graphics error: {}", clean(&e.to_string())));
+        panic!("wgpu error: {e}");
+    }));
+}
+
 /// Write what a panic gives to the log in `dir`.
 fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-    let text = entry(
+    let mut text = entry(
         &build(),
         info.location().map(|l| (l.file(), l.line(), l.column())),
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
     );
+    if let Some(a) = ADAPTER.get() {
+        text.push_str(&format!("adapter {a}\n"));
+    }
     write_entry(dir, &text);
 }
 
@@ -226,6 +306,22 @@ mod tests {
         let long: &'static str = Box::leak("x\ny".repeat(500).into_boxed_str());
         let m = message_of(&long).unwrap();
         assert!(!m.contains('\n') && m.chars().count() <= MESSAGE_CAP);
+    }
+
+    /// What the graphics library says is kept on one line, short, and
+    /// without anything shaped like a path.
+    #[test]
+    fn graphics_words_lose_paths_and_length() {
+        let said = clean(
+            "Validation Error\n Caused by: C:\\Users\\someone\\a.dll /home/someone/x file:/y GL/SSE2",
+        );
+        assert_eq!(said, "Validation Error Caused by: ... ... ... GL/SSE2");
+        assert_eq!(clean(&"word ".repeat(500)).chars().count(), GPU_CAP);
+        let e = gpu_entry("graphics device lost: Unknown: Parent device is lost");
+        assert!(
+            e.starts_with(MARK) && e.contains("device lost: Unknown"),
+            "{e}"
+        );
     }
 
     /// The build line names the commit: hex only, or `unknown`.
