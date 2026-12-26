@@ -694,7 +694,8 @@ fn layer_row(
                     ..LayerProps::default()
                 }));
             }
-            below = ui.available_width() < chips_width(ui, l, look.as_ref()) + NAME_ROOM;
+            below =
+                ui.available_width() < chips_width(ui, l, look.as_ref()) + name_width(ui, &l.name);
             if !below {
                 chips(ui, l, look.as_ref(), st, want, id, row.machine);
             }
@@ -779,8 +780,18 @@ fn layer_row(
     }
 }
 
-/// The least a layer's name is given on its own row (#888).
-const NAME_ROOM: f32 = 56.0;
+/// The room a layer's whole name takes on its row: the name comes first, so
+/// where it would be cut short the chips go to the line below (#888).
+fn name_width(ui: &Ui, name: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let colour = ui.visuals().text_color();
+    ui.painter()
+        .layout_no_wrap(name.to_owned(), font, colour)
+        .size()
+        .x
+        + 2.0 * ui.spacing().button_padding.x
+        + 8.0
+}
 
 /// The room [`chips`] takes on a row.
 fn chips_width(ui: &Ui, l: &locus_doc::Layer, look: Option<&(String, String)>) -> f32 {

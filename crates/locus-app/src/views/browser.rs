@@ -495,4 +495,73 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+    /// #888, #875: the name comes first. A layer that covers the ones below
+    /// keeps its whole name, its chips moving to the line below to make room.
+    #[test]
+    fn a_covering_layers_name_is_not_cut_by_its_chips() {
+        let mut state = AppState::default();
+        assert!(state.apply_reporting(&Command::SetLayerProps {
+            id: state.active_layer(),
+            props: LayerProps {
+                name: Some("Foreground artwork".to_owned()),
+                cover_below: Some(true),
+                ..LayerProps::default()
+            },
+        }));
+        let ctx = egui::Context::default();
+        let mut view = BrowserView::default();
+        let settings = Settings::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            shapes = ctx
+                .run_ui(input, |ui| view.ui(ui, &mut state, &settings, "Untitled"))
+                .cleared()
+                .shapes;
+        }
+        let find = |want: &str| {
+            shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == want => Some((t.pos.y, t.galley.elided)),
+                _ => None,
+            })
+        };
+        let (Some(name), Some(covers)) = (find("Foreground artwork"), find("covers")) else {
+            panic!("the row shows its name and its note");
+        };
+        assert!(!name.1, "the name is cut short");
+        assert!(covers.0 > name.0 + 8.0, "the note is on the line below");
+    }
+
+    /// #888: the constraint list is as tall as its rows. A scroll area of its
+    /// own left it one row high in a short Browser.
+    #[test]
+    fn the_constraint_list_does_not_scroll_inside_the_browser() {
+        let mut state = full();
+        let rows = state.document().constraints().len();
+        assert!(rows > 4, "{rows}");
+        let ctx = egui::Context::default();
+        let mut tall = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(235.0, 40.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    state.constraints_ui(ui, &Settings::default());
+                    tall = ui.min_rect().height();
+                })
+                .cleared();
+        }
+        assert!(tall > 16.0 * rows as f32, "{tall} for {rows} rows");
+    }
 }
