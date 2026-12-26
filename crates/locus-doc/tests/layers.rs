@@ -94,6 +94,7 @@ fn set_props_changes_only_named_fields_and_undoes_exactly() {
             export_enabled: Some(false),
             stroke_styles: Default::default(),
             plot_fill: Default::default(),
+            cover_below: None,
         },
     })
     .unwrap();
