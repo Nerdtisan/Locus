@@ -80,6 +80,8 @@ pub struct ViewState {
     pub(crate) links: crate::views::canvas::link_view::LinkView,
     /// The layer blending preview (#459, #565).
     pub(crate) blend: crate::views::canvas::BlendRaster,
+    /// What **Cover layers below** hides of the sketch (#875).
+    pub(crate) cover: crate::views::canvas::cover::Cover,
     /// Screen rectangles of the dimension labels drawn last frame.
     pub(crate) dim_rects: Vec<(ConstraintId, egui::Rect)>,
     /// Screen rectangles of the constraint symbols drawn last frame (#329).
@@ -170,6 +172,7 @@ impl Default for ViewState {
             profile_offer: None,
             stroke_on: false,
             blend: Default::default(),
+            cover: Default::default(),
             dim_rects: Vec::new(),
             glyph_rects: Vec::new(),
             glyph_menu: None,

@@ -28,6 +28,7 @@ pub(crate) mod calibrate_tool;
 mod contrast;
 mod corner_dialog;
 mod corner_handle;
+pub(crate) mod cover;
 pub(crate) mod dialog;
 mod gradient_handles;
 mod group_drag;
@@ -436,6 +437,7 @@ impl AppState {
             grid::draw(&painter, &self.view.camera, rect, dark);
         }
         self.refresh_blend(ui.ctx(), rect, settings);
+        self.refresh_cover(settings.display.fills);
         // Reference images under everything else (#390).
         self.draw_images(ui.ctx(), &painter, rect, dark);
         let frame = Frame {
@@ -487,7 +489,12 @@ impl AppState {
                 Emphasis::None
             }
         };
-        self.view.drawn = frame.draw_items(&self.doc.scene, emphasis, display.hidden_outlines);
+        self.view.drawn = frame.draw_items(
+            &self.doc.scene,
+            emphasis,
+            display.hidden_outlines,
+            &self.view.cover,
+        );
         self.draw_region_rims(&painter, rect, dark);
         // Over the sketch (#423): a Draw or uncompensated Cut path lies on
         // its sketch line, so drawn underneath it would never show.

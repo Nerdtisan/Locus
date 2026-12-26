@@ -16,7 +16,7 @@ use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
 use locus_doc::shapes::Shapes;
-use locus_doc::{Boolean, BooleanId, Command, EntityId};
+use locus_doc::{Boolean, BooleanId, Command, EntityId, LayerId};
 use locus_geom::Vec2;
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey};
 use std::cell::RefCell;
@@ -1667,6 +1667,68 @@ impl AppState {
         out
     }
 
+    /// The regions with a painted fill, in paint order, each with its layer
+    /// and what of it is painted.
+    pub(crate) fn painted_regions(&self) -> impl Iterator<Item = (LayerId, &Region, Vec<Loop>)> {
+        let doc = self.doc.sketcher.document();
+        let knocked = self.knocked_out_regions();
+        let pieces = &self.doc.scene.replaced.pieces;
+        self.region_paint_order().iter().filter_map(move |&i| {
+            // A boolean's sources aren't painted (#602): its result is.
+            let replaced = &self.doc.scene.replaced.regions;
+            if replaced.contains(&self.regions()[i].key) {
+                return None;
+            }
+            // A piece is painted once, whole (#870).
+            let (r, left) = pieces.painted(self.regions(), i, knocked)?;
+            let layer = locus_doc::regions::layer_of(doc, r)?;
+            self.resolved_fill(&r.key)?.painted()?;
+            // What knockouts leave of it (#459).
+            let loops = match left {
+                Some(a) => a.loops,
+                None => region_loops(r),
+            };
+            Some((layer, r, loops))
+        })
+    }
+
+    /// Whether nothing shows through `r`'s fill.
+    pub(crate) fn opaque(&self, r: &Region) -> bool {
+        match self.region_gradient(r) {
+            Some((g, _, opacity)) => opacity >= 1.0 && g.stops.iter().all(|s| s.opacity >= 1.0),
+            None => self.region_fill(r).is_some_and(|c| c.a() == 255),
+        }
+    }
+
+    /// The fills of the layers `keep` picks, except the `hidden` ones.
+    fn draw_fills(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        hidden: &[LayerId],
+        keep: impl Fn(LayerId) -> bool,
+    ) {
+        let view = &self.view.camera;
+        let shown = |l: &LayerId| !hidden.contains(l) && keep(*l);
+        for (_, r, loops) in self.painted_regions().filter(|(l, ..)| shown(l)) {
+            // A gradient (#436), sampled per piece of each span.
+            if let Some((g, frame, opacity)) = self.region_gradient(r) {
+                let at = |w: Vec2| {
+                    let (c, a) = locus_doc::gradient::paint_at(&g, &frame, opacity, w);
+                    Color32::from_rgba_unmultiplied(
+                        c[0].round() as u8,
+                        c[1].round() as u8,
+                        c[2].round() as u8,
+                        (a * 255.0).round() as u8,
+                    )
+                };
+                fill_with(painter, view, rect, &loops, &at, true);
+            } else if let Some(c) = self.region_fill(r) {
+                fill(painter, view, rect, &loops, c);
+            }
+        }
+    }
+
     /// Region shading, the combine preview and recipe results, under the
     /// geometry. Hidden while dragging: regions update when the drag ends.
     pub(crate) fn draw_regions(&self, painter: &Painter, rect: Rect, dark: bool) {
@@ -1690,50 +1752,21 @@ impl AppState {
         // See the result (#597): without the linked layers' fills, plain.
         let hidden = self.hidden_fills();
         if self.view.display.fills && (!hidden.is_empty() || !self.draw_blend(painter, rect)) {
-            // In layer order (#462): earlier layers' fills underneath.
-            let doc = self.doc.sketcher.document();
-            let filled = self.region_paint_order();
-            let knocked = self.knocked_out_regions();
-            let pieces = &self.doc.scene.replaced.pieces;
-            for &i in filled {
-                // A boolean's sources aren't painted (#602): its result is.
-                if self
-                    .doc
-                    .scene
-                    .replaced
-                    .regions
-                    .contains(&self.regions()[i].key)
-                {
-                    continue;
-                }
-                // A piece is painted once, whole (#870).
-                let Some((r, left)) = pieces.painted(self.regions(), i, knocked) else {
-                    continue;
-                };
-                if !hidden.is_empty()
-                    && locus_doc::regions::layer_of(doc, r).is_some_and(|l| hidden.contains(&l))
-                {
-                    continue;
-                }
-                // What knockouts leave of it (#459).
-                let loops = match left {
-                    Some(a) => a.loops,
-                    None => region_loops(r),
-                };
-                // A gradient (#436), sampled per piece of each span.
-                if let Some((g, frame, opacity)) = self.region_gradient(r) {
-                    let at = |w: Vec2| {
-                        let (c, a) = locus_doc::gradient::paint_at(&g, &frame, opacity, w);
-                        Color32::from_rgba_unmultiplied(
-                            c[0].round() as u8,
-                            c[1].round() as u8,
-                            c[2].round() as u8,
-                            (a * 255.0).round() as u8,
-                        )
+            // Band by band where a layer covers (#875): its fills go over
+            // the fills and wide strokes of the layers below. The top band's
+            // strokes are drawn with the rest, after the bed.
+            let cover = &self.view.cover;
+            for band in 0..=cover.top {
+                self.draw_fills(painter, rect, &hidden, |layer| cover.band(layer) == band);
+                if band < cover.top {
+                    let frame = crate::render::Frame {
+                        painter,
+                        view,
+                        rect,
+                        pal: Palette::themed(painter.ctx(), dark),
+                        units: crate::settings::Units::Mm,
                     };
-                    fill_with(painter, view, rect, &loops, &at, true);
-                } else if let Some(c) = self.region_fill(r) {
-                    fill(painter, view, rect, &loops, c);
+                    self.draw_strokes_where(&frame, |layer| cover.band(layer) == band);
                 }
             }
         }
