@@ -282,10 +282,12 @@ impl<'open> Dialog<'open> {
         // Centred on the main window when it first opens; remembered so
         // the builder doesn't change (which would move the window) while
         // the main window moves.
-        let main = ctx.input(|i| i.viewport().inner_rect);
+        let (main, frame) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
         let pos = ctx.data_mut(|d| {
             *d.get_temp_mut_or_insert_with(Id::unique(id).with("pos"), || {
-                main.map_or(Pos2::new(200.0, 200.0), |r| centred(r, size))
+                main.map_or(Pos2::new(200.0, 200.0), |r| {
+                    opening_place(r, frame.unwrap_or(r), size)
+                })
             })
         });
         let hidden = opening(ctx, id);
@@ -1292,6 +1294,15 @@ fn opening_size(default: Vec2, remembered: Option<Vec2>) -> Vec2 {
         .map_or(default, |s| s.clamp(MIN_SIZE, MAX_SIZE))
 }
 
+/// Where a tool window first opens: centred on the main window's `inside`,
+/// but never higher or further left than the top left corner of its `frame`,
+/// so its title bar can be reached whenever the main window's can (#912). The
+/// system doesn't say where a monitor is or what the taskbar covers, so the
+/// far edges are not checked.
+fn opening_place(inside: egui::Rect, frame: egui::Rect, size: Vec2) -> Pos2 {
+    centred(inside, size).max(frame.min)
+}
+
 /// The top-left that centres a `size` window on `parent`.
 fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
     parent.center() - size / 2.0
@@ -1318,6 +1329,101 @@ mod tests {
             centred(main, Vec2::new(200.0, 100.0)),
             Pos2::new(500.0, 400.0)
         );
+    }
+
+    /// Where the tool window of a main window at `frame` is put, on a screen
+    /// of `scale` pixels per point: on opening, then after the main window
+    /// has moved away.
+    fn placed(frame: egui::Rect, scale: f32) -> [Pos2; 2] {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let put = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = put.clone();
+        Context::set_immediate_viewport_renderer(move |ctx, window| {
+            seen.set(window.builder.position);
+            // egui insists that the window's content is drawn.
+            let id = window.ids.this;
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show(ui)).cleared();
+        });
+        [Vec2::ZERO, Vec2::new(300.0, 200.0)].map(|moved| {
+            let frame = frame.translate(moved);
+            let info = egui::ViewportInfo {
+                native_pixels_per_point: Some(scale),
+                outer_rect: Some(frame),
+                // A title bar and thin borders.
+                inner_rect: Some(egui::Rect::from_min_max(
+                    frame.min + Vec2::new(8.0, 31.0),
+                    frame.max - Vec2::splat(8.0),
+                )),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+                ..Default::default()
+            };
+            let _ = ctx
+                .run_ui(input, |ui| {
+                    Dialog::new("Tool")
+                        .default_size(Vec2::new(480.0, 600.0))
+                        .show(ui.ctx(), |_| {});
+                })
+                .cleared();
+            let Some(at) = put.take() else {
+                panic!("no window");
+            };
+            at
+        })
+    }
+
+    /// #912: a tool window never opens above or left of the main window's
+    /// corner, wherever that is, and then stays where it was put.
+    #[test]
+    fn a_tool_window_never_opens_above_or_left_of_the_main_window() {
+        // Frames on a 1920 by 1080 screen, and on one to its left and above.
+        let frames = [
+            ("short, at the top", [200.0, 0.0, 1200.0, 260.0]),
+            ("short, at the bottom", [200.0, 780.0, 1200.0, 260.0]),
+            ("narrow, at the left", [0.0, 200.0, 420.0, 700.0]),
+            ("narrow, at the right", [1500.0, 200.0, 420.0, 700.0]),
+            ("half the width", [960.0, 0.0, 960.0, 1040.0]),
+            (
+                "short, on a screen before this one",
+                [-1920.0, -1080.0, 900.0, 260.0],
+            ),
+        ];
+        for scale in [1.0, 1.5] {
+            for (what, [x, y, w, h]) in frames {
+                let frame = egui::Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+                let [at, later] = placed(frame, scale);
+                assert!(
+                    at.x >= frame.left() && at.y >= frame.top(),
+                    "{what} at {scale}: {at:?} in {frame:?}"
+                );
+                assert_eq!(later, at, "{what} at {scale}");
+            }
+        }
+    }
+
+    /// One that fits inside the main window is still centred on it.
+    #[test]
+    fn a_tool_window_that_fits_is_centred() {
+        let frame = egui::Rect::from_min_size(Pos2::new(-1600.0, 40.0), Vec2::new(1400.0, 900.0));
+        let inside = egui::Rect::from_min_max(
+            frame.min + Vec2::new(8.0, 31.0),
+            frame.max - Vec2::splat(8.0),
+        );
+        for scale in [1.0, 1.5] {
+            assert_eq!(
+                placed(frame, scale)[0],
+                centred(inside, Vec2::new(480.0, 600.0))
+            );
+        }
     }
 
     /// #857: Enter in a number box applies the number and no more; the next
