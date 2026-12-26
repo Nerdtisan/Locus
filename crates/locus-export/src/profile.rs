@@ -351,6 +351,24 @@ impl MachineProfile {
         self.defaults.operation(self.machine.default_operation())
     }
 
+    /// Does preparing for this profile make the same model as preparing for
+    /// none? So for Generic SVG, which the Export window takes for a drawing
+    /// with no profile.
+    #[must_use]
+    pub fn prepares_as_none(&self) -> bool {
+        self.machine != MachineKind::Plotter
+            && self.keeps_fills()
+            && self.colours.is_empty()
+            && self.hairlines.is_empty()
+            && self.bed.is_none()
+    }
+
+    /// Is this a machine's profile, rather than a plain picture's (SPEC §8)?
+    #[must_use]
+    pub fn is_machine(&self) -> bool {
+        self.machine != MachineKind::Generic || !self.prepares_as_none()
+    }
+
     /// Apply the colour and hairline mapping to an export model (before the
     /// writer runs).
     pub fn apply(&self, model: &mut ExportModel) {
@@ -548,6 +566,14 @@ mod tests {
         }
         let lb = find("lightburn", &[]).unwrap();
         assert_eq!(lb.bed.unwrap().width_mm, 400.0, "generic 400 mm laser bed");
+    }
+
+    #[test]
+    fn only_a_profile_that_changes_nothing_prepares_as_none() {
+        assert!(find("generic-svg", &[]).unwrap().prepares_as_none());
+        for id in ["generic-dxf", "lightburn", "hpgl"] {
+            assert!(!find(id, &[]).unwrap().prepares_as_none(), "{id}");
+        }
     }
 
     #[test]

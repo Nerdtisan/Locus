@@ -15,10 +15,13 @@
 use crate::state::AppState;
 use egui::{Painter, Pos2, Rect, Stroke};
 use locus_doc::StrokeStyles;
-use locus_doc::{Compensation, Document, LineStyle, Operation, OperationKind};
-use locus_export::{ExportModel, MachineProfile};
-use locus_geom::{EXPORT_TOL, Vec2};
+use locus_doc::{Compensation, Document, LayerId, LineStyle, Operation, OperationKind};
+use locus_export::{ExportModel, LeaveOut, MachineProfile, Prepared};
+use locus_geom::{Aabb, EXPORT_TOL, Vec2};
+use locus_region::{Area, Loop, Seg};
 use locus_stroke::Chain;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// One polyline to draw: its operation, its true width and whether it is a
 /// hatch line (drawn thinner).
@@ -40,6 +43,9 @@ pub(crate) struct MachinePath {
     pub styled: bool,
     /// The cap and join the band is drawn with.
     pub line: LineStyle,
+    /// The outlines of the covering shapes near the band, mm: no band is
+    /// drawn inside them.
+    pub under: Vec<Outline>,
     /// The path as the band follows it.
     pub chain: Chain,
 }
@@ -74,6 +80,13 @@ fn points_of(chain: &Chain) -> Vec<Vec2> {
 
 /// The preview polylines of a prepared model: every exported layer.
 pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
+    paths_under(model, &BTreeMap::new())
+}
+
+/// [`paths`] where lines were trimmed at a cover's edge: their width bands
+/// stop there too (#877).
+fn paths_under(model: &ExportModel, under: &BTreeMap<LayerId, Arc<Area>>) -> Vec<MachinePath> {
+    let mut covers = Covers::new(under);
     let mut out = Vec::new();
     for layer in &model.layers {
         let kind = layer.operation.kind();
@@ -152,6 +165,7 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
                 row,
                 styled,
                 line,
+                under: covers.over(layer.id, &chain, band),
                 chain,
             });
         }
@@ -170,6 +184,7 @@ pub(crate) fn paths(model: &ExportModel) -> Vec<MachinePath> {
                     row: None,
                     styled: false,
                     line: LineStyle::default(),
+                    under: Vec::new(),
                     chain,
                 });
             }
@@ -221,12 +236,126 @@ fn grid_rows(paths: &mut [MachinePath]) {
 /// What the preview draws: the exported model, without hidden layers (#503).
 /// A hidden layer is still exported (export follows the layer's Export
 /// switch, not its eye), so [`layer_notes`] says so instead of drawing it.
+#[cfg(test)]
 pub(crate) fn preview_model(doc: &Document, profile: Option<&MachineProfile>) -> ExportModel {
+    as_previewed(
+        doc,
+        &locus_export::prepare_for(doc, false, profile).model,
+        profile,
+    )
+}
+
+/// The preview as it is drawn: everything that takes time about it is done in
+/// [`preview_of`], so that it can be made off the UI thread (#877).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Preview {
+    paths: Arc<Vec<MachinePath>>,
+    /// The legend's lines.
+    notes: Vec<String>,
+    /// The job's place on the bed (#443).
+    offset: Vec2,
+}
+
+/// The preview of `prepared`, which was made from `doc` and `profile` with no
+/// auto-fixes and gradients as gradients.
+pub(crate) fn preview_of(
+    doc: &Document,
+    prepared: &Prepared,
+    profile: Option<&MachineProfile>,
+) -> Preview {
+    let model = as_previewed(doc, &prepared.model, profile);
+    let mut said = notes(profile, &model);
+    said.extend(layer_notes(doc, profile));
+    said.extend(empty_layer_notes(doc, &model));
+    said.extend(too_dense_notes(doc, &model));
+    Preview {
+        paths: Arc::new(paths_under(&model, &prepared.under)),
+        notes: said,
+        offset: locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o),
+    }
+}
+
+/// One loop of a cover, flattened: its points, the last joined to the first.
+pub(crate) type Outline = Arc<Vec<Vec2>>;
+
+/// Each layer's cover, flattened as it is needed, its loops kept from left to
+/// right so that a path asks only those near it.
+struct Covers<'a> {
+    under: &'a BTreeMap<LayerId, Arc<Area>>,
+    /// By cover: the layers under one band share it.
+    made: HashMap<*const Area, Vec<(Aabb, Outline)>>,
+}
+
+impl<'a> Covers<'a> {
+    fn new(under: &'a BTreeMap<LayerId, Arc<Area>>) -> Self {
+        Covers {
+            under,
+            made: HashMap::new(),
+        }
+    }
+
+    /// The loops over `layer` that a band `width` mm wide along `chain` can
+    /// meet.
+    fn over(&mut self, layer: LayerId, chain: &Chain, width: f64) -> Vec<Outline> {
+        let Some(area) = self.under.get(&layer).filter(|_| width > 0.0) else {
+            return Vec::new();
+        };
+        let Some(near) = chain.segs.iter().map(Seg::bbox).reduce(Aabb::union) else {
+            return Vec::new();
+        };
+        let loops = self.made.entry(Arc::as_ptr(area)).or_insert_with(|| {
+            let mut loops: Vec<(Aabb, Outline)> = area
+                .loops
+                .iter()
+                .filter_map(|l| Some((l.bbox()?, Arc::new(flatten(l)))))
+                .collect();
+            loops.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+            loops
+        });
+        // A mitre or a square cap reaches further than half the width.
+        let grow = width * 4.0;
+        let end = loops.partition_point(|l| l.0.min.x <= near.max.x + grow);
+        loops[..end]
+            .iter()
+            .filter(|(b, _)| {
+                b.max.x >= near.min.x - grow
+                    && b.max.y >= near.min.y - grow
+                    && b.min.y <= near.max.y + grow
+            })
+            .map(|l| l.1.clone())
+            .collect()
+    }
+}
+
+/// A loop as points, its arcs within a few microns.
+fn flatten(l: &Loop) -> Vec<Vec2> {
+    const TOL: f64 = 0.003;
+    let mut out = Vec::new();
+    for e in &l.edges {
+        let n = match e.seg {
+            Seg::Line { .. } => 1,
+            Seg::Arc { radius, sweep, .. } => {
+                let step = 2.0 * (1.0 - TOL / radius.max(TOL)).acos();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = (sweep.abs() / step.max(1e-3)).ceil() as usize;
+                n.max(1)
+            }
+        };
+        #[allow(clippy::cast_precision_loss)]
+        out.extend((0..n).map(|i| e.seg.at(i as f64 / n as f64)));
+    }
+    out
+}
+
+/// A prepared export as the preview draws it.
+fn as_previewed(
+    doc: &Document,
+    prepared: &ExportModel,
+    profile: Option<&MachineProfile>,
+) -> ExportModel {
     // As the profile's format writes it (#572): dashes, extra strokes and,
     // for DXF and HPGL, gradients' hatch.
-    let mut model = locus_export::prepare_for(doc, false, profile)
-        .model
-        .as_written(profile);
+    let mut model = prepared.as_written(profile);
     let shown = |id: locus_doc::LayerId| doc.layer(id).is_some_and(|l| l.visible);
     model.layers.retain(|l| shown(l.id));
     model.fills.retain(|f| shown(f.layer));
@@ -439,6 +568,15 @@ impl AppState {
         self.view.machine_on
     }
 
+    /// **Leave out covered lines** (#877), for this session's exports and
+    /// for what Machine preview shows. The preview is only marked out of
+    /// date and keeps what it has: the new paths are made off the UI thread
+    /// ([`Self::show_machine`]), since a large trace takes seconds.
+    pub(crate) fn set_leave_out_covered(&mut self, on: bool) {
+        self.view.leave_out_covered = on;
+        self.view.machine_stale = self.view.machine_on;
+    }
+
     pub fn set_machine_preview(&mut self, on: bool) {
         self.view.machine_on = on;
         self.refresh_machine();
@@ -456,23 +594,36 @@ impl AppState {
 
     /// Recompute the preview from the document (after every change).
     pub(crate) fn refresh_machine(&mut self) {
+        self.view.machine_stale = false;
         if self.view.machine_on {
             let doc = self.doc.sketcher.document();
             let profile = self.view.machine_profile.as_ref();
-            let model = preview_model(doc, profile);
-            self.view.machine_offset =
-                locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o);
-            self.view.machine = paths(&model);
-            self.view.machine_notes = notes(profile, &model);
-            self.view.machine_notes.extend(layer_notes(doc, profile));
-            self.view
-                .machine_notes
-                .extend(empty_layer_notes(doc, &model));
-            self.view.machine_notes.extend(too_dense_notes(doc, &model));
+            let gradients = locus_export::GradientsAs::Gradient;
+            let leave_out = self.view.leave_out_covered;
+            // Machine preview always stops at the covering shape's edge.
+            let leave_out = if leave_out {
+                LeaveOut::AtTheEdge
+            } else {
+                LeaveOut::Nothing
+            };
+            let made = locus_export::prepare_export(doc, false, profile, gradients, leave_out);
+            let preview = preview_of(doc, &made, profile);
+            self.show_machine(&preview);
         } else {
-            self.view.machine = Vec::new();
+            self.view.machine = Arc::default();
             self.view.machine_notes = Vec::new();
             self.view.machine_offset = Vec2::ZERO;
+        }
+    }
+
+    /// Show `preview`, made from the drawing, the preview's profile and the
+    /// choices as they are now.
+    pub(crate) fn show_machine(&mut self, preview: &Preview) {
+        self.view.machine_stale = false;
+        if self.view.machine_on {
+            self.view.machine = preview.paths.clone();
+            self.view.machine_notes.clone_from(&preview.notes);
+            self.view.machine_offset = preview.offset;
         }
     }
 
@@ -493,7 +644,15 @@ impl AppState {
             let to = |q: Vec2| self.view.camera.to_screen(q - back, rect);
             if let Some(band) = band_px(p, pt_per_mm, self.view.stroke_on) {
                 let c = colour.gamma_multiply(0.3);
-                super::band::draw(painter, (&p.chain, &p.line), to, pt_per_mm, band, c);
+                super::band::draw(
+                    painter,
+                    (&p.chain, &p.line),
+                    &p.under,
+                    to,
+                    pt_per_mm,
+                    band,
+                    c,
+                );
             }
             // The engrave fill is faint, so its spacing reads and the
             // region's own fill shows through (#455).
@@ -506,7 +665,7 @@ impl AppState {
                 // The halo marks a path that follows its object's styled
                 // strokes (owner decision 2026-11-25).
                 let (line, c) = (LineStyle::default(), colour.gamma_multiply(0.25));
-                super::band::draw(painter, (&p.chain, &line), to, pt_per_mm, w + 5.0, c);
+                super::band::draw(painter, (&p.chain, &line), &[], to, pt_per_mm, w + 5.0, c);
             }
             painter.add(egui::Shape::line(
                 super::band::thin(&pts),
@@ -982,6 +1141,7 @@ mod tests {
             row: Some((r, 0.1)),
             styled: Default::default(),
             line: LineStyle::default(),
+            under: Vec::new(),
             chain: Chain::default(),
         };
         // 0.1 mm at 10 pt/mm is 1 pt apart: every 4th row.

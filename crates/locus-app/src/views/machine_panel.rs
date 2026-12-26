@@ -404,14 +404,14 @@ fn bed_canvas(
         let pts: Vec<Pos2> = p.points.iter().map(|q| to(*q + shift)).collect();
         if let Some(band) = bed_band(p, scale, widths) {
             let (path, c) = ((&p.chain, &p.line), c.gamma_multiply(0.3));
-            draw_band(&painter, path, |q| to(q + shift), scale, band, c);
+            draw_band(&painter, path, &p.under, |q| to(q + shift), scale, band, c);
         }
         // The halo of a path that follows its styled strokes, as on the
         // canvas (the legend's note is about both).
         if p.styled {
             let (line, c) = (locus_doc::LineStyle::default(), c.gamma_multiply(0.25));
             let path = (&p.chain, &line);
-            draw_band(&painter, path, |q| to(q + shift), scale, 5.0, c);
+            draw_band(&painter, path, &[], |q| to(q + shift), scale, 5.0, c);
         }
         // Faint engrave fill (#455): its spacing reads, fills show through.
         let (width, c) = if p.hatch {
@@ -1008,6 +1008,7 @@ mod tests {
             row: None,
             styled: Default::default(),
             line: Default::default(),
+            under: Vec::new(),
             chain: Default::default(),
         };
         let geom = job_bounds(std::slice::from_ref(&line)).unwrap();
@@ -1044,6 +1045,7 @@ mod tests {
                     row: None,
                     styled: false,
                     line: Default::default(),
+                    under: Vec::new(),
                     chain: Default::default(),
                 }],
                 t: 0.0,

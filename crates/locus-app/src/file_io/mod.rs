@@ -1037,6 +1037,7 @@ impl FileIo {
         size: [f32; 2],
     ) {
         self.advance(canvas, settings);
+        self.update_preview(canvas, settings);
         self.export_wait_message(ctx);
         let Some((format, fixed, profile)) = self
             .export
@@ -1046,7 +1047,13 @@ impl FileIo {
             return;
         };
         // What is shown, if it is what would be prepared now.
-        let shown = self.kept_for(settings, &format, fixed, profile.as_ref());
+        let shown = self.kept_for(
+            settings,
+            &format,
+            fixed,
+            profile.as_ref(),
+            canvas.view.leave_out_covered,
+        );
         let ordered =
             self.background.order().is_some_and(|o| !o.ask_first) || self.deferred.writing_window();
         let busy = ordered || shown.is_none();
@@ -1181,6 +1188,36 @@ impl FileIo {
                                         }
                                     }
                                 }));
+                    });
+                    // Beside the note about them (#877).
+                    if shown.covered > 0 {
+                        let mut leave_out = canvas.view.leave_out_covered;
+                        if crate::theme::checkbox(ui, &mut leave_out, "Leave out covered lines")
+                            .on_hover_text(
+                                "Trim the parts of Draw lines that filled shapes on layers \
+                                 above hide. In DXF, plotter files and exports for a \
+                                 machine, lines stop at the shape's edge. SVG, PDF and PNG \
+                                 with no machine keep a line wherever part of its width \
+                                 shows: choose your machine to leave them out completely. \
+                                 Your drawing is not changed. Cut, Score and Engrave lines \
+                                 are always written in full.",
+                            )
+                            .changed()
+                        {
+                            canvas.set_leave_out_covered(leave_out);
+                        }
+                    }
+                    // A note, not a finding: what a picture's trim leaves
+                    // under the fills (#877). No machine reads a PNG.
+                    ui.scope(|ui| {
+                        if let Some(note) = hidden_ends_note(&panel.format, shown.left_under) {
+                            let blue = crate::theme::tokens(ui).accent;
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(note).color(blue))
+                                    .wrap()
+                                    .sense(egui::Sense::focusable_noninteractive()),
+                            );
+                        }
                     });
                     // A note, not a finding: colours the file won't have (#889).
                     ui.scope(|ui| {
@@ -1668,6 +1705,18 @@ fn prepare_as(
 ) -> Prepared {
     let mode = shown::gradients_for(format, gradients);
     locus_export::prepare_with(doc, fix, profile, mode)
+}
+
+/// What the Export window says when a picture with its covered lines left out
+/// still holds `n` lines' hidden ends (#877).
+fn hidden_ends_note(format: &str, n: usize) -> Option<String> {
+    let lines = if n == 1 { "line" } else { "lines" };
+    (n > 0 && matches!(format, "svg" | "pdf")).then(|| {
+        format!(
+            "Note: Hidden ends of {n} {lines} stay in this file. Choose your machine to leave \
+             them out."
+        )
+    })
 }
 
 /// One line for each layer whose coloured areas the file won't have (#889).
@@ -3187,6 +3236,253 @@ mod tests {
             nodes = export_frame(ctx, files, canvas, Vec::new());
         }
         nodes
+    }
+
+    /// A line across a filled square on a layer that covers.
+    fn a_line_under_a_cover() -> AppState {
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{Command, Geom, LayerProps, OperationKind};
+        use locus_geom::Vec2;
+        let mut canvas = AppState::default();
+        let low = Document::default_layer();
+        canvas.apply_reporting(&Command::AddLayer {
+            name: "Cover".to_owned(),
+            colour: [0, 0, 0],
+            operation: OperationKind::Draw.default_operation(),
+        });
+        let top = canvas
+            .document()
+            .layers()
+            .keys()
+            .copied()
+            .find(|id| *id != low)
+            .expect("the new layer");
+        let add = |canvas: &mut AppState, layer, geom| {
+            let ids = |canvas: &AppState| -> std::collections::BTreeSet<_> {
+                let all = canvas.document().entities().iter();
+                all.map(|(id, _)| id).collect()
+            };
+            let before = ids(canvas);
+            canvas.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            });
+            ids(canvas)
+                .into_iter()
+                .find(|id| !before.contains(id))
+                .expect("the new entity")
+        };
+        // Clear of the demo sketch's shapes.
+        let point = |x: f64, y: f64| Geom::Point {
+            pos: Vec2::new(x, y),
+        };
+        let a = add(&mut canvas, low, point(400.0, 410.0));
+        let b = add(&mut canvas, low, point(440.0, 410.0));
+        add(&mut canvas, low, Geom::Line { start: a, end: b });
+        let corners = [
+            (410.0, 400.0),
+            (430.0, 400.0),
+            (430.0, 420.0),
+            (410.0, 420.0),
+        ]
+        .map(|(x, y)| add(&mut canvas, top, point(x, y)));
+        for i in 0..4 {
+            let side = Geom::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            };
+            add(&mut canvas, top, side);
+        }
+        let regions = locus_doc::regions::regions(canvas.document())
+            .into_iter()
+            .filter(|r| locus_doc::regions::layer_of(canvas.document(), r) == Some(top))
+            .map(|r| r.key)
+            .collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour([0, 255, 255])),
+        });
+        canvas.apply_reporting(&Command::SetLayerProps {
+            id: top,
+            props: LayerProps {
+                cover_below: Some(true),
+                ..Default::default()
+            },
+        });
+        canvas
+    }
+
+    /// #877: the tick box starts unticked beside the note, trims what is
+    /// exported and what Machine preview shows, and leaves the drawing and
+    /// its history alone.
+    #[test]
+    fn leaving_out_covered_lines_is_a_choice_that_edits_nothing() {
+        const BOX: &str = "Leave out covered lines";
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut canvas = a_line_under_a_cover();
+        canvas.set_machine_preview(true);
+        let mut files = FileIo::new(&ctx, None);
+        let drawing = canvas.document().clone();
+        let shapes = canvas.view.machine.len();
+        assert!(!canvas.view.leave_out_covered, "unticked at first");
+
+        files.open_export(&canvas, &settings);
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        assert!(named(&nodes, BOX).is_some());
+        assert_eq!(files.shown().covered, 1);
+        let note = "1 covered line will still be drawn";
+        let noted = |s: &Prepared| s.report.issues.iter().any(|i| i.message == note);
+        assert!(noted(files.shown()));
+
+        press(&ctx, &mut files, &mut canvas, BOX);
+        assert!(canvas.view.leave_out_covered);
+        assert!(!noted(files.shown()));
+        // This SVG has no machine, so it keeps the hidden ends, and says so.
+        let kept = "Note: Hidden ends of 1 line stay in this file. Choose your machine to leave \
+                    them out.";
+        let nodes = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        assert!(nodes.iter().any(|(_, n)| n.value() == Some(kept)));
+        assert_eq!(files.shown().covered, 1, "so the box stays");
+        assert_eq!(canvas.view.machine.len(), shapes + 1, "cut in two");
+        assert_eq!(canvas.document(), &drawing);
+
+        press(&ctx, &mut files, &mut canvas, BOX);
+        assert!(noted(files.shown()));
+        assert_eq!(canvas.view.machine.len(), shapes);
+
+        // The preview waits for the window's result rather than preparing
+        // the drawing again, and doesn't wait once the window is gone.
+        canvas.set_leave_out_covered(true);
+        assert!(canvas.view.machine_stale);
+        assert_eq!(canvas.view.machine.len(), shapes);
+        for _ in 0..3 {
+            export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        assert!(!canvas.view.machine_stale);
+        assert_eq!(canvas.view.machine.len(), shapes + 1);
+        canvas.set_leave_out_covered(false);
+        files.close_export();
+        export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        assert_eq!(canvas.view.machine.len(), shapes);
+    }
+
+    /// #877: the note about hidden ends is for an SVG or PDF with no machine
+    /// that still has some; Machine preview draws what a DXF holds.
+    #[test]
+    fn a_picture_says_which_hidden_ends_it_keeps() {
+        use locus_export::{GradientsAs, LeaveOut, prepare_export};
+        let canvas = a_line_under_a_cover();
+        let doc = canvas.document();
+        let note = |format: &str, profile: Option<&str>| {
+            let p = profile.map(|id| locus_export::profile::find(id, &[]).unwrap());
+            let rule = shown::leave_out_for(format, p.as_ref(), true);
+            let made = prepare_export(doc, false, p.as_ref(), GradientsAs::Gradient, rule);
+            hidden_ends_note(format, made.left_under)
+        };
+        for format in ["svg", "pdf"] {
+            assert!(note(format, None).is_some(), "{format}");
+            assert!(note(format, Some("generic-svg")).is_some(), "{format}");
+        }
+        assert_eq!(note("svg", Some("lightburn")), None);
+        assert_eq!(note("dxf", None), None);
+        assert_eq!(note("png", None), None);
+        assert_eq!(hidden_ends_note("svg", 0), None);
+
+        let mut canvas = a_line_under_a_cover();
+        canvas.set_leave_out_covered(true);
+        canvas.set_machine_preview(true);
+        let edge = prepare_export(doc, false, None, GradientsAs::Gradient, LeaveOut::AtTheEdge);
+        let dxf = locus_export::profile::find("generic-dxf", &[]).unwrap();
+        let file = prepare_export(doc, false, Some(&dxf), GradientsAs::Gradient, true);
+        let points = |paths: &[crate::views::canvas::MachinePath]| {
+            paths.iter().map(|p| p.points.clone()).collect::<Vec<_>>()
+        };
+        let written = points(&crate::views::canvas::machine_paths(&file.model));
+        assert_eq!(points(&canvas.view.machine), written);
+        assert_eq!(
+            written,
+            points(&crate::views::canvas::machine_paths(&edge.model))
+        );
+    }
+
+    /// #877: the preview keeps what it has while its new paths are made off
+    /// the UI thread, a result the box or the drawing has left behind is
+    /// thrown away, and closing the window changes neither.
+    #[test]
+    fn a_tick_waits_for_the_worker_and_a_late_result_is_dropped() {
+        use locus_doc::{Command, Geom};
+        let mut t = Threaded::new(a_line_under_a_cover());
+        t.canvas.sync_machine_profile(&t.settings);
+        t.canvas.set_machine_preview(true);
+        let whole = t.canvas.view.machine.len();
+        t.open();
+        t.finish();
+
+        // Ticked, then unticked before the answer.
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        assert!(t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole, "the old paths");
+        t.canvas.set_leave_out_covered(false);
+        drop(go);
+        t.finish();
+        assert!(!t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole);
+
+        // Closed before the answer: it is still waited for, not made here.
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        t.files.close_export();
+        t.frames(3);
+        assert!(t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole);
+        drop(go);
+        t.finish();
+        assert!(!t.canvas.view.machine_stale);
+        assert_eq!(t.canvas.view.machine.len(), whole + 1, "cut in two");
+
+        // The drawing changes before the answer: the preview is of the
+        // drawing as it is now, and stays so.
+        t.canvas.set_leave_out_covered(false);
+        t.open();
+        t.finish();
+        let go = Threaded::hold();
+        t.canvas.set_leave_out_covered(true);
+        t.frames(3);
+        t.canvas.apply_reporting(&point_command(500.0));
+        let centre = t
+            .canvas
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .max()
+            .expect("the point");
+        t.canvas.apply_reporting(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Circle {
+                center: centre,
+                radius: 3.0,
+            },
+        });
+        let now = t.canvas.view.machine.len();
+        assert_eq!(now, whole + 2, "cut in two, and the circle");
+        drop(go);
+        t.finish();
+        t.frames(4);
+        assert_eq!(t.canvas.view.machine.len(), now);
     }
 
     /// #827: a plugin format goes through the same window and Export anyway,

@@ -18,7 +18,7 @@ use locus_doc::EntityId;
 use locus_export::prepare::Prepared;
 use locus_export::{Exported, Exporter, MachineProfile};
 
-use super::shown::{Inputs, Shown, gradients_for};
+use super::shown::{Inputs, Shown, draws_as_preview, gradients_for, leave_out_for};
 use super::work::{Job, Poll};
 use super::{Accepted, ExportPanel, FileIo, strip_ext};
 use crate::settings::Settings;
@@ -96,6 +96,8 @@ pub(super) struct Background {
     orders: u64,
     /// When the wait was first seen, for [`SHOW_AFTER`].
     since: Option<f64>,
+    /// A worker making the preview ended without an answer (#877).
+    preview_died: bool,
 }
 
 impl Background {
@@ -307,6 +309,7 @@ impl FileIo {
         format: &str,
         fix: bool,
         profile: Option<&MachineProfile>,
+        leave_out: bool,
     ) -> Option<Rc<Shown>> {
         let kept = self.background.kept.as_ref()?;
         let from = kept.from.as_ref()?;
@@ -315,9 +318,50 @@ impl FileIo {
             fix,
             profile,
             gradients_for(format, settings.export_gradients),
+            leave_out_for(format, profile, leave_out),
             self.checks.as_ref(),
         )
         .then(|| kept.clone())
+    }
+
+    /// Bring a Machine preview that is out of date up to it from the
+    /// worker's result (#877). Until then it keeps what it has.
+    pub(super) fn update_preview(&mut self, canvas: &mut AppState, settings: &Settings) {
+        if std::mem::take(&mut self.background.preview_died) {
+            canvas.view.machine_stale = false;
+        }
+        if !canvas.view.machine_stale {
+            return;
+        }
+        let wanted = canvas.view.machine_profile.clone();
+        let (format, fix, profile) = match &self.export {
+            Some(p) => (p.format.clone(), p.fixed, p.profile.clone()),
+            None => (String::new(), false, wanted.clone()),
+        };
+        // A window preparing something else than the preview draws
+        // (auto-fixes, gradients as lines): the preview makes its own.
+        let gradients = gradients_for(&format, settings.export_gradients);
+        let ticked = canvas.view.leave_out_covered;
+        let rule = leave_out_for(&format, profile.as_ref(), ticked);
+        if !draws_as_preview(fix, gradients, rule, profile.as_ref(), wanted.as_ref()) {
+            canvas.refresh_machine();
+            return;
+        }
+        let leave_out = canvas.view.leave_out_covered;
+        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out) else {
+            return;
+        };
+        let made_for = shown.from.as_ref().and_then(|f| f.preview.as_ref());
+        match &shown.preview {
+            Some(preview) if made_for.is_some_and(|p| **p == wanted) => {
+                canvas.show_machine(preview)
+            }
+            // Made before the preview asked: once more, with it.
+            _ => {
+                self.background.kept = None;
+                self.background.ctx.request_repaint();
+            }
+        }
     }
 
     /// Cancel, or the Export window closed.
@@ -359,7 +403,10 @@ impl FileIo {
             Worker::Prepare(job) => match job.poll() {
                 Poll::Waiting => return false,
                 Poll::Done(shown) => {
-                    let wanted = self.export.is_some() || self.background.order.is_some();
+                    // The preview may be waiting with no window left.
+                    let wanted = self.export.is_some()
+                        || self.background.order.is_some()
+                        || canvas.view.machine_stale;
                     let of_this = shown
                         .from
                         .as_ref()
@@ -378,6 +425,7 @@ impl FileIo {
                 }
                 Poll::Died => {
                     // Asking again would only die again: stop here.
+                    self.background.preview_died = canvas.view.machine_stale;
                     if self.export.is_some() || self.background.order.is_some() {
                         self.close_window();
                         self.error = Some("Could not prepare the export.".to_owned());
@@ -462,20 +510,39 @@ impl FileIo {
         let (format, fix, profile) = match (&order, &self.export) {
             (Some(o), _) => (o.format.clone(), o.fix, o.profile.clone()),
             (None, Some(p)) => (p.format.clone(), p.fixed, p.profile.clone()),
+            // Machine preview, waiting after its window closed (#877).
+            (None, None) if canvas.view.machine_stale && !self.background.preview_died => {
+                (String::new(), false, canvas.view.machine_profile.clone())
+            }
             (None, None) => return false,
         };
-        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref()) else {
+        let leave_out = canvas.view.leave_out_covered;
+        let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out) else {
             // An export asked for is made at once; the window's own waits.
             if order.is_none() && self.background.changing() {
                 return false;
             }
+            let gradients = gradients_for(&format, settings.export_gradients);
+            let wanted = &canvas.view.machine_profile;
+            let preview = (canvas.view.machine_stale
+                && draws_as_preview(
+                    fix,
+                    gradients,
+                    leave_out_for(&format, profile.as_ref(), leave_out),
+                    profile.as_ref(),
+                    wanted.as_ref(),
+                ))
+            .then(|| Box::new(wanted.clone()));
             // The old one goes first: one copy at a time.
             self.background.kept = None;
+            let leave_out = leave_out_for(&format, profile.as_ref(), leave_out);
             let inputs = Inputs {
                 doc: Arc::new(canvas.document().clone()),
                 fix,
                 profile,
                 gradients: gradients_for(&format, settings.export_gradients),
+                leave_out,
+                preview,
                 checks: self.checks.clone(),
             };
             let mut job = Job::start(&self.background.ctx, move || inputs.make());
@@ -495,7 +562,10 @@ impl FileIo {
         if order.ask_first {
             // A file with gradients asks "Gradients as" first (#649).
             let asks = shown.gradients > 0 && matches!(format.as_str(), "svg" | "pdf");
-            if !shown.report.issues.is_empty() || !shown.extra.is_empty() || asks {
+            // With covered lines the window also holds the choice about
+            // them (#877), so an export never leaves them out unseen.
+            let found = !shown.report.issues.is_empty() || !shown.extra.is_empty();
+            if found || shown.covered > 0 || asks {
                 self.background.abandon();
                 self.open_window(order.format, order.profile, false, order.per_layer);
                 return false;

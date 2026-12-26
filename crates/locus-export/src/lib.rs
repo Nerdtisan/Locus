@@ -12,6 +12,7 @@
 
 pub mod boolean_convert;
 pub mod brushes;
+pub mod covered;
 pub mod dxf;
 pub mod exporter;
 pub mod fix;
@@ -35,6 +36,7 @@ pub mod svg;
 pub mod validate;
 pub mod zip;
 
+pub use covered::LeaveOut;
 pub use dxf::{to_dxf, to_dxf_model};
 pub use exporter::{
     DxfExporter, ExportError, Exported, Exporter, PdfExporter, Registry, SvgExporter,
@@ -49,7 +51,7 @@ pub use pipeline::{
     collect, engraves_hatch, no_hatch_settings_note,
 };
 pub use png::{Background, PngExporter, PngOptions, Resolution, to_png_model};
-pub use prepare::{Prepared, prepare, prepare_for, prepare_with, stops_export};
+pub use prepare::{Prepared, prepare, prepare_export, prepare_for, prepare_with, stops_export};
 pub use profile::{Bed, Defaults, MachineProfile, Origin, ProfileError, ProfileUnits};
 pub use svg::{to_svg, to_svg_model};
 pub use validate::{Issue, IssueKind, Report, Severity, validate, validate_for};

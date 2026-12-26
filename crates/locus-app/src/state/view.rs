@@ -63,9 +63,13 @@ pub struct ViewState {
     pub(crate) pointer_over: bool,
     /// Whether Esc reaches the drawing this frame (#854).
     pub(crate) esc_here: bool,
+    /// **Leave out covered lines** (#877): unticked at start, not saved.
+    pub(crate) leave_out_covered: bool,
     /// Machine preview on, and its polylines (#176).
     pub(crate) machine_on: bool,
-    pub(crate) machine: Vec<MachinePath>,
+    /// The preview waits for the Export window's next result (#877).
+    pub(crate) machine_stale: bool,
+    pub(crate) machine: std::sync::Arc<Vec<MachinePath>>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
     /// The document's profile as the preview last used it (#423).
@@ -167,8 +171,10 @@ impl Default for ViewState {
             rect: egui::Rect::NOTHING,
             pointer_over: false,
             esc_here: false,
+            leave_out_covered: false,
             machine_on: false,
-            machine: Vec::new(),
+            machine_stale: false,
+            machine: std::sync::Arc::default(),
             machine_notes: Vec::new(),
             machine_profile: None,
             machine_offset: locus_geom::Vec2::ZERO,
