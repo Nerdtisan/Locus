@@ -134,6 +134,19 @@ pub struct App {
     library_io: crate::views::library_io::LibraryIo,
 }
 
+/// The top bar's picker adds this to its text: padding and the arrow (#913).
+const PICKER_EXTRA: f32 = 30.0;
+/// The least a name in the top bar is cut down to.
+const SHORTEST: f32 = 36.0;
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, ui.visuals().text_color())
+        .size()
+        .x
+}
+
 impl App {
     /// Whether plain keys are held back from the shortcuts right now (tests).
     #[cfg(test)]
@@ -778,7 +791,10 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.bar_text(ui, "view.shortcuts", "?");
-                self.search_button(ui);
+                // Short of room, Search goes down to its icon first (#913).
+                let compact =
+                    self.search_width(ui) + self.document_width(ui) + 8.0 > ui.available_width();
+                self.search_button(ui, compact);
                 ui.with_layout(
                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                     |ui| self.document_label(ui),
@@ -837,18 +853,33 @@ impl App {
         }
     }
 
+    /// The Search button's text, with room at the left for its icon.
+    fn search_text(&self, ctx: &egui::Context) -> String {
+        let key = self
+            .registry
+            .get("view.tool_search")
+            .and_then(|a| self.registry.shortcut(a))
+            .map(|k| actions::key_text(ctx, &k))
+            .unwrap_or_default();
+        format!("      Search   {key}")
+    }
+
+    fn search_width(&self, ui: &egui::Ui) -> f32 {
+        text_width(ui, &self.search_text(ui.ctx())) + 2.0 * ui.spacing().button_padding.x
+    }
+
     /// "Search  S": opens tool search under the button (design §6.1).
-    fn search_button(&mut self, ui: &mut egui::Ui) {
+    fn search_button(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let text = if compact {
+            "      ".to_owned()
+        } else {
+            self.search_text(ui.ctx())
+        };
         let Some(a) = self.registry.get("view.tool_search") else {
             return;
         };
-        let key = self
-            .registry
-            .shortcut(a)
-            .map(|k| actions::key_text(ui.ctx(), &k))
-            .unwrap_or_default();
         let r = ui
-            .add(egui::Button::new(format!("      Search   {key}")))
+            .add(egui::Button::new(text))
             .on_hover_text(a.hint.as_ref());
         // Without the padding spaces and the key letter that draw its layout
         // ("      Search   S"), which a screen reader spoke (#642).
@@ -868,6 +899,7 @@ impl App {
     /// "coaster-tray.locus · LightBurn (SVG) ▾ · mm", centred (mockup). The
     /// profile is the document's machine picker (#324, #419).
     fn document_label(&mut self, ui: &mut egui::Ui) {
+        let width = self.document_width(ui);
         let profile = crate::views::machine_profile::current(self.state.document(), &self.settings);
         let weak = ui.visuals().weak_text_color();
         // Centre the three pieces as one row: measure, then pad.
@@ -879,36 +911,71 @@ impl App {
             .map_or("No machine profile", |p| p.name.as_str())
             .to_owned();
         let units = format!("·  {}", self.settings.units.label());
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let w = |t: &str| {
-            ui.painter()
-                .layout_no_wrap(t.to_owned(), font.clone(), weak)
-                .size()
-                .x
-        };
-        let total = w(self.files.doc_name()) + w("  ·  ") + w(&picker_text) + 30.0 + w(&units);
+        // Short of room, the profile's name is cut before the document's
+        // (#913). Each says the whole of itself on hover and to a screen
+        // reader.
+        let (name_w, picker_w) = (
+            text_width(ui, self.files.doc_name()),
+            text_width(ui, &picker_text),
+        );
+        let fixed = width - name_w - picker_w;
+        let room = (ui.available_width() - fixed).max(0.0);
+        let picker_max = picker_w.min((room - name_w).max(SHORTEST.min(room / 2.0)));
+        let name_max = name_w.min((room - picker_max).max(SHORTEST));
+        let total = fixed + name_max + picker_max;
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(name);
+            ui.scope(|ui| {
+                ui.set_max_width(name_max);
+                ui.add(egui::Label::new(name).truncate());
+            });
             ui.label(egui::RichText::new("·").color(weak));
             let tip = profile.as_ref().map_or_else(
                 || "Choose the machine this document is for: it sets new layers' operation, the bed and Machine preview, and export uses it".to_owned(),
                 |p| format!("{}
 Click to choose another machine", crate::views::machine_profile::summary(p)),
             );
-            let manage = crate::views::machine_profile::picker_button(ui, "Machine profile",
-                &mut self.state,
-                &self.settings,
-                egui::RichText::new(picker_text).color(weak),
-                &tip,
-            );
+            let tip = if picker_max < picker_w {
+                format!("{picker_text}\n{tip}")
+            } else {
+                tip
+            };
+            let manage = ui
+                .scope(|ui| {
+                    // The button's padding and its arrow come on top.
+                    ui.set_max_width(picker_max + PICKER_EXTRA);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    crate::views::machine_profile::picker_button(
+                        ui,
+                        "Machine profile",
+                        &mut self.state,
+                        &self.settings,
+                        egui::RichText::new(picker_text).color(weak),
+                        &tip,
+                    )
+                })
+                .inner;
             if manage {
                 self.files.open_profiles();
             }
             ui.label(egui::RichText::new(units).color(weak))
                 .on_hover_text("Display units (View ▸ Units)");
         });
+    }
+
+    /// The width of the document's name, profile and units in full.
+    fn document_width(&self, ui: &egui::Ui) -> f32 {
+        let profile = crate::views::machine_profile::current(self.state.document(), &self.settings);
+        let name = profile
+            .as_ref()
+            .map_or("No machine profile", |p| p.name.as_str());
+        text_width(ui, self.files.doc_name())
+            + text_width(ui, "·")
+            + text_width(ui, name)
+            + PICKER_EXTRA
+            + text_width(ui, &format!("·  {}", self.settings.units.label()))
+            + 3.0 * 6.0
     }
 
     /// File, Edit, View, Plugins and Help (design §2): the full command set.
@@ -2545,6 +2612,56 @@ mod clicks {
             let (elided, text) = &seen[0];
             assert!(!elided && text.ends_with(ends), "{elided} {text}");
             assert_eq!(rig.app.state.full_hint(), format!("Exported SVG. {full}"));
+        }
+    }
+
+    /// #913: in a window half a screen wide nothing in the top bar overlaps,
+    /// and what is cut short still says the whole of itself.
+    #[test]
+    fn nothing_in_the_top_bar_overlaps_in_a_half_width_window() {
+        for width in [1456.0, 760.0, 700.0, 640.0] {
+            let mut rig = Rig::new();
+            rig.size = vec2(width, 700.0);
+            rig.ctx.enable_accesskit();
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..8 {
+                out = rig.frame(Vec::new());
+            }
+            let tree = out.platform_output.accesskit_update.expect("a tree");
+            let mut bar: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    matches!(
+                        n.role(),
+                        egui::accesskit::Role::Button | egui::accesskit::Role::Label
+                    )
+                })
+                .filter_map(|(_, n)| {
+                    let b = n.bounds()?;
+                    let name = n.label().or(n.value()).unwrap_or_default().to_owned();
+                    (b.y1 <= 30.0).then_some((b.x0, b.x1, name))
+                })
+                .collect();
+            bar.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in bar.windows(2) {
+                assert!(
+                    pair[0].1 <= pair[1].0 + 0.5,
+                    "{width}: {:?} {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            assert!(
+                bar.last().unwrap().1 <= f64::from(width),
+                "{width}: {bar:?}"
+            );
+            for said in ["LOCUS", "Untitled", "Machine profile", "mm"] {
+                assert!(
+                    bar.iter().any(|n| n.2.contains(said)),
+                    "{width}: no {said} in {bar:?}"
+                );
+            }
         }
     }
 

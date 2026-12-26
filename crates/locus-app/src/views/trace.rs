@@ -609,7 +609,10 @@ ui,
                         crate::theme::checkbox(ui, &mut auto, "Auto (Otsu)");
                         let mut level = s.level.unwrap_or(128);
                         let r = ui
-                            .add_enabled(!auto, egui::Slider::new(&mut level, 0..=255))
+                            .add_enabled_ui(!auto, |ui| {
+                                crate::theme::slider(ui, egui::Slider::new(&mut level, 0..=255))
+                            })
+                            .inner
                             .on_disabled_hover_text("Untick Auto (Otsu) to set it");
                         s.level = if auto { None } else { Some(level) };
                         r
@@ -647,7 +650,7 @@ ui,
                     });
                 } else {
                     row(ui, "Corners", |ui| {
-                        ui.add(egui::Slider::new(&mut s.corners, 0.0..=1.33).fixed_decimals(2))
+                        crate::theme::slider(ui, egui::Slider::new(&mut s.corners, 0.0..=1.33).fixed_decimals(2))
                             .on_hover_text("Lower makes more corners; 0 gives straight lines only")
                     });
                     row(ui, "Simplify", |ui| {
@@ -858,10 +861,10 @@ fn colour_rows(ui: &mut egui::Ui, t: &mut TraceUi) {
     let s = &mut t.settings;
     let before = s.colours;
     row(ui, "Colours", |ui| {
-        ui.add(egui::Slider::new(
-            &mut s.colours,
-            2..=locus_trace::MAX_COLOURS as u8,
-        ))
+        crate::theme::slider(
+            ui,
+            egui::Slider::new(&mut s.colours, 2..=locus_trace::MAX_COLOURS as u8),
+        )
         .on_hover_text(if s.layer_per_colour() {
             "Each colour goes on its own new layer"
         } else {
