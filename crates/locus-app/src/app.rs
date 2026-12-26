@@ -258,6 +258,9 @@ impl App {
         // GPU blending (#565) on eframe's own device, where it can be used:
         // egui's pass is multisampled on the desktop only (#617).
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            // #925: why the graphics device fails, in the crash log.
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::crash_log::watch_gpu(rs, crate::data_dir::dir);
             #[cfg(not(target_arch = "wasm32"))]
             let msaa = u32::from(crate::render::MSAA_SAMPLES);
             #[cfg(target_arch = "wasm32")]

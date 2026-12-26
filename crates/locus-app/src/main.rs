@@ -92,6 +92,8 @@ fn main() -> eframe::Result {
     }
     // #724: where a panic happened, in the data folder.
     crash_log::install(data_dir::dir);
+    // #925: the Windows error code behind a lost graphics device.
+    crash_log::keep_backend_errors();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])

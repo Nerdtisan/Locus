@@ -170,11 +170,15 @@ impl RecipesView {
                             ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                         let c = ui.visuals().text_color();
                         icons::paint(ui.painter(), slot, icons::recipe(&r.kind), "", c);
-                        let row = ui
-                            .selectable_label(false, format!("{} {n}", r.kind.name()))
-                            .on_hover_text(
-                                "Click to select its geometry; right-click for the marking menu",
-                            );
+                        // #888: the name is cut short rather than pushing
+                        // the pane wider; hovering says all of the row.
+                        let detail = detail(r, units);
+                        let name = format!("{} {n}", r.kind.name());
+                        let row = egui::Button::selectable(false, &name).truncate();
+                        let row = ui.add(row).on_hover_text(format!(
+                            "{name}: {detail}\nClick to select its geometry; \
+                             right-click for the marking menu"
+                        ));
                         if row.clicked() {
                             select = Some(geometry(r));
                         }
@@ -183,7 +187,10 @@ impl RecipesView {
                             marking = row.interact_pointer_pos();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak(detail(r, units));
+                            if ui.available_width() >= 24.0 {
+                                let detail = egui::RichText::new(detail).weak();
+                                ui.add(egui::Label::new(detail).truncate());
+                            }
                         });
                     })
                     .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
@@ -224,7 +231,8 @@ impl RecipesView {
         cmds: &mut Vec<Command>,
     ) {
         for (i, (label, current)) in fields(&r.kind).into_iter().enumerate() {
-            ui.horizontal(|ui| {
+            // #888: the box goes below its label where both don't fit.
+            crate::theme::whole_controls(ui, |ui| {
                 ui.label(label);
                 let is_len =
                     matches!(label, "start" | "end" | "offset") || label.starts_with("spacing");
@@ -239,7 +247,8 @@ impl RecipesView {
                     .get(&key)
                     .cloned()
                     .unwrap_or_else(|| current.clone());
-                let resp = ui.add(TextEdit::singleline(&mut t).desired_width(110.0));
+                let width = ui.max_rect().width().min(110.0);
+                let resp = ui.add(TextEdit::singleline(&mut t).desired_width(width));
                 if resp.has_focus() || resp.changed() {
                     self.drafts.insert(key, t.clone());
                 }
@@ -366,7 +375,7 @@ fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
     else {
         return None;
     };
-    ui.horizontal(|ui| {
+    crate::theme::whole_controls(ui, |ui| {
         let spacing = matches!(spread, Spread::Spacing(_));
         match crate::theme::segmented(ui, spacing, &[(false, "Count"), (true, "Spacing")]) {
             Some(true) if !spacing => *spread = Spread::Spacing("20".to_owned()),
@@ -374,7 +383,7 @@ fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
             _ => {}
         }
     });
-    ui.horizontal(|ui| {
+    crate::theme::whole_controls(ui, |ui| {
         ui.label("rotation");
         rotation_box(ui, rotation);
     });
@@ -393,7 +402,7 @@ fn linear_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
     let (mut one, mut two) = (dir1.clone(), dir2.clone());
     let mut second = two.is_some();
     let row = |ui: &mut Ui, label: &str, d: &mut LinearDir| {
-        ui.horizontal(|ui| {
+        crate::theme::whole_controls(ui, |ui| {
             ui.label(label);
             let now = match d.axis {
                 Axis::X => 0u8,
