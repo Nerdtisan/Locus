@@ -240,8 +240,10 @@ fn a_cover_with_hidden_outlines_still_covers() {
     let mut ed = Editor::new(Document::new());
     let top = layer(&mut ed, OperationKind::Draw);
     square(&mut ed, L1, 0.0, 20.0, Style::default());
-    let mut hidden = Style::default();
-    hidden.stroke_off = true;
+    let hidden = Style {
+        stroke_off: true,
+        ..Style::default()
+    };
     square(&mut ed, top, 10.0, 30.0, hidden);
     fill(&mut ed, top, CYAN);
     cover(&mut ed, top);
