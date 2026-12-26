@@ -2182,6 +2182,7 @@ dependencies = [
  "locus-text",
  "locus-trace",
  "locus-web-a11y",
+ "log",
  "rfd",
  "serde",
  "serde_json",

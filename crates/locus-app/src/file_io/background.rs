@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use locus_doc::{Document, EntityId};
 use locus_export::prepare::Prepared;
-use locus_export::{Exported, Exporter, GradientsAs, MachineProfile};
+use locus_export::{Exported, Exporter, GradientsAs, LeaveOut, MachineProfile};
 
-use super::shown::{Inputs, Shown, draws_as_preview, gradients_for};
+use super::shown::{Inputs, Shown, draws_as_preview, gradients_for, leave_out_for};
 use super::work::{Job, Poll};
 use super::{Accepted, ExportPanel, FileIo, strip_ext};
 use crate::settings::Settings;
@@ -113,7 +113,8 @@ pub(super) struct Background {
 struct Previewed {
     doc: Arc<Document>,
     profile: Option<MachineProfile>,
-    leave_out: bool,
+    /// The rule it was made by (#877).
+    leave_out: LeaveOut,
     preview: Box<Preview>,
 }
 
@@ -166,13 +167,11 @@ impl Background {
     /// The preview made before, if it is of the drawing and the choices as
     /// they are now.
     fn previewed_now(&self, canvas: &AppState) -> Option<&Preview> {
+        let wanted = &canvas.view.machine_profile;
+        let rule = leave_out_for("", wanted.as_ref(), canvas.view.leave_out_covered);
         self.previewed
             .as_ref()
-            .filter(|p| {
-                p.profile == canvas.view.machine_profile
-                    && p.leave_out == canvas.view.leave_out_covered
-                    && *p.doc == *canvas.document()
-            })
+            .filter(|p| p.profile == *wanted && p.leave_out == rule && *p.doc == *canvas.document())
             .map(|p| &*p.preview)
     }
 
@@ -348,7 +347,7 @@ impl FileIo {
             fix,
             profile,
             gradients_for(format, settings.export_gradients),
-            leave_out,
+            leave_out_for(format, profile, leave_out),
             self.checks.as_ref(),
         )
         .then(|| kept.clone())
@@ -491,11 +490,12 @@ impl FileIo {
                     };
                     let keep = match asked {
                         Some((format, fix, profile)) => shown.from.as_ref().is_some_and(|f| {
+                            let ticked = canvas.view.leave_out_covered;
                             f.same_options(
                                 fix,
                                 profile.as_ref(),
                                 gradients_for(format, settings.export_gradients),
-                                canvas.view.leave_out_covered,
+                                leave_out_for(format, profile.as_ref(), ticked),
                                 self.checks.as_ref(),
                             )
                         }),
@@ -597,22 +597,23 @@ impl FileIo {
             (None, Some(p)) => Some((p.format.clone(), p.fixed, p.profile.clone())),
             (None, None) => None,
         };
+        let ticked = canvas.view.leave_out_covered;
         if let Some((format, fix, profile)) = asked {
-            let leave_out = canvas.view.leave_out_covered;
-            let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), leave_out)
+            let Some(shown) = self.kept_for(settings, &format, fix, profile.as_ref(), ticked)
             else {
                 // An export asked for is made at once; the window's own waits.
                 if order.is_none() && self.background.changing() {
                     return false;
                 }
                 let gradients = gradients_for(&format, settings.export_gradients);
+                let rule = leave_out_for(&format, profile.as_ref(), ticked);
                 let wanted = &canvas.view.machine_profile;
                 let preview = (canvas.view.machine_stale
-                    && draws_as_preview(fix, gradients, profile.as_ref(), wanted.as_ref()))
+                    && draws_as_preview(fix, gradients, rule, profile.as_ref(), wanted.as_ref()))
                 .then(|| Box::new(wanted.clone()));
                 // The old one goes first: one copy at a time.
                 self.background.kept = None;
-                let mut job = self.prepare(canvas, fix, profile, gradients, preview);
+                let mut job = self.prepare(canvas, fix, profile, gradients, rule, preview);
                 job.wait(QUICK);
                 self.background.worker = Some(Worker::Prepare(job));
                 return true;
@@ -631,11 +632,13 @@ impl FileIo {
             return false;
         }
         let wanted = canvas.view.machine_profile.clone();
+        let rule = leave_out_for("", wanted.as_ref(), ticked);
         let job = self.prepare(
             canvas,
             false,
             wanted.clone(),
             GradientsAs::Gradient,
+            rule,
             Some(Box::new(wanted)),
         );
         // Not waited for: the old paths are still on show.
@@ -650,6 +653,7 @@ impl FileIo {
         fix: bool,
         profile: Option<MachineProfile>,
         gradients: GradientsAs,
+        leave_out: LeaveOut,
         preview: Option<Box<Option<MachineProfile>>>,
     ) -> Job<Shown> {
         let inputs = Inputs {
@@ -657,7 +661,7 @@ impl FileIo {
             fix,
             profile,
             gradients,
-            leave_out: canvas.view.leave_out_covered,
+            leave_out,
             preview,
             checks: self.checks.clone(),
         };
