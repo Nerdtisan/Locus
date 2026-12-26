@@ -3,6 +3,7 @@
 //! A small crash log (#724): the desktop exe has no console, so a panic's
 //! message used to vanish. On a panic the hook writes **where** it happened
 //! to `crash.log` in the data folder (so `LOCUS_DATA_DIR` moves it too).
+//! Each crash also says when (UTC), on which system and which build (#925).
 //!
 //! What goes in is chosen so nothing of the user's can (SPEC §16.4, CLAUDE.md
 //! logging rules): the app version, the panic's source location (file:line:
@@ -89,6 +90,35 @@ pub fn frame_names(backtrace: &str) -> Vec<String> {
         .collect()
 }
 
+/// `seconds` after 1970 as `YYYY-MM-DD HH:MM:SS UTC`.
+#[must_use]
+fn utc(seconds: u64) -> String {
+    let (days, day) = (seconds / 86_400, seconds % 86_400);
+    // Days to a calendar date (Howard Hinnant's `civil_from_days`).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        day / 3600,
+        day / 60 % 60,
+        day % 60
+    )
+}
+
+/// The time now, for a crash entry.
+fn now() -> String {
+    utc(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()))
+}
+
 /// One crash as text.
 #[must_use]
 pub fn entry(
@@ -97,7 +127,12 @@ pub fn entry(
     message: Option<&str>,
     frames: &[String],
 ) -> String {
-    let mut out = format!("{MARK}\nversion {version}\n");
+    let mut out = format!(
+        "{MARK}\nwhen {}\nsystem {} {}\nversion {version}\n",
+        now(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     if let Some((file, line, col)) = location {
         out.push_str(&format!("at {}:{line}:{col}\n", short_path(file)));
     }
@@ -322,6 +357,15 @@ mod tests {
             e.starts_with(MARK) && e.contains("device lost: Unknown"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn times_are_written_as_utc_dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc(1_798_761_599), "2026-12-31 23:59:59 UTC");
+        let e = entry("1", None, None, &[]);
+        assert!(e.contains("\nwhen 2") && e.contains("\nsystem "), "{e}");
     }
 
     /// The build line names the commit: hex only, or `unknown`.
