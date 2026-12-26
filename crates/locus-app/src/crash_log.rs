@@ -51,6 +51,8 @@ const BACKEND_KEPT: usize = 5;
 static BACKEND: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// The adapter in use, once known.
 static ADAPTER: OnceLock<String> = OnceLock::new();
+/// An entry's line for a panic off the main thread.
+pub const BACKGROUND: &str = "thread background";
 /// The line that starts each crash.
 const MARK: &str = "--- locus crash ---";
 
@@ -411,6 +413,12 @@ fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
     );
+    // Locus carries on after a panic off the main thread, so the report
+    // (#927) mustn't say it closed.
+    if std::thread::current().name() != Some("main") {
+        text.push_str(BACKGROUND);
+        text.push('\n');
+    }
     text.push_str(&graphics_lines());
     write_entry(dir, &text);
 }
@@ -681,6 +689,7 @@ mod tests {
         drop(std::panic::take_hook());
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(text.contains("crash_log.rs"), "{text}");
+        assert!(text.lines().any(|l| l == BACKGROUND), "{text}");
         assert!(text.contains("called `Option::unwrap()` on a `None` value"));
         assert!(
             !text.contains("secret") && !text.contains("someone"),

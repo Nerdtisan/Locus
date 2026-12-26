@@ -29,6 +29,8 @@ const SHORTENED: &str = "(shortened)";
 pub struct Report {
     /// Asked for from the Help menu, not offered after a crash.
     pub by_hand: bool,
+    /// Locus itself went down: a panic off the main thread leaves it running.
+    closed: bool,
     /// The crash entry's lines, where one was recorded.
     entry: Option<String>,
     /// "What were you doing?"
@@ -46,6 +48,7 @@ impl Report {
         });
         Self {
             by_hand,
+            closed: true,
             entry,
             doing: String::new(),
         }
@@ -65,10 +68,14 @@ impl Report {
         let new_entry = newest
             .as_ref()
             .filter(|(w, _)| Some(w) != seen_when.as_ref());
-        if new_entry.is_none() && names.iter().all(|n| seen_copies.contains(n)) {
+        // A copy left behind says Locus died, whatever the entry says.
+        let new_copy = !names.iter().all(|n| seen_copies.contains(n));
+        if new_entry.is_none() && !new_copy {
             return None;
         }
-        let report = Self::new(false, new_entry.map(|(_, e)| e.clone()));
+        let mut report = Self::new(false, new_entry.map(|(_, e)| e.clone()));
+        report.closed = new_copy
+            || !new_entry.is_some_and(|(_, e)| e.lines().any(|l| l == crash_log::BACKGROUND));
         let mut text = String::new();
         if let Some(when) = newest.map(|(w, _)| w).or(seen_when) {
             text = format!("when {when}\n");
@@ -93,6 +100,8 @@ impl Report {
     pub fn title(&self) -> &'static str {
         if self.by_hand {
             "Problem report"
+        } else if !self.closed {
+            "Locus ran into a problem"
         } else {
             "Locus closed unexpectedly"
         }
@@ -319,6 +328,22 @@ mod tests {
         assert!(r.text().contains("No crash details were recorded."));
         assert!(!r.text().contains("2026-12-27"));
         assert_eq!(Report::at_start(&dir, &[copy("9.locus")]), None);
+    }
+
+    /// Locus wasn't closed by a panic off its main thread, unless it left a
+    /// copy behind.
+    #[test]
+    fn a_background_panic_is_not_called_a_close() {
+        let dir = scratch("background");
+        crash(&dir, "2026-12-27 01:00:00 UTC", "thread background\n");
+        let r = Report::at_start(&dir, &[]).unwrap();
+        assert_eq!(r.title(), "Locus ran into a problem");
+        crash(&dir, "2026-12-27 02:00:00 UTC", "thread background\n");
+        let r = Report::at_start(&dir, &[copy("9.locus")]).unwrap();
+        assert_eq!(r.title(), "Locus closed unexpectedly");
+        crash(&dir, "2026-12-27 03:00:00 UTC", "");
+        let r = Report::at_start(&dir, &[]).unwrap();
+        assert_eq!(r.title(), "Locus closed unexpectedly");
     }
 
     #[test]

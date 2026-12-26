@@ -511,6 +511,17 @@ impl FileIo {
         self.offered.remove(k);
     }
 
+    /// Open a web page of Locus's in the browser. egui's own links do nothing
+    /// in the desktop build (#927).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_page(&mut self, address: &str) {
+        if (self.open_address)(address).is_err() {
+            self.error = Some(format!(
+                "The browser couldn't be opened. The page is {address}"
+            ));
+        }
+    }
+
     /// Help, Report a problem (#927).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn report_a_problem(&mut self, data: Option<PathBuf>) {
@@ -537,7 +548,7 @@ impl FileIo {
         }
         let title = match &self.report {
             Some(r) if r.by_hand => "Report a problem",
-            Some(_) => "Locus closed unexpectedly",
+            Some(r) => r.title(),
             None => "Unsaved work found",
         };
         let by_hand = self.report.as_ref().is_some_and(|r| r.by_hand);
