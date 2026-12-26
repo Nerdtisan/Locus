@@ -1400,7 +1400,7 @@ pub static BUILTIN: &[Action] = &[
     ),
     #[cfg(not(target_arch = "wasm32"))]
     a(
-        "help.report",
+        "view.report",
         "Report a problem…",
         Group::Automation,
         &["bug", "crash", "help", "github", "issue"],
@@ -1558,7 +1558,7 @@ pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.colours"), A("view
 pub const HELP_MENU: &[Item] = &[
     A("view.shortcuts"),
     #[cfg(not(target_arch = "wasm32"))]
-    A("help.report"),
+    A("view.report"),
 ];
 
 /// Every action, built-in and plugin, plus the key map.
