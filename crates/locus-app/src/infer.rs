@@ -84,17 +84,20 @@ pub fn infer(
     // than the snap radius, so a click just outside a point's radius can be
     // rounded onto (or next to) it. Reuse the point rather than placing a
     // second one there, which would leave the two unjoined.
-    if opts.geometry
+    // But only where no curve can be snapped onto under the cursor (#899):
+    // §6.2's order is points, then curves, then the grid, and half a grid
+    // step reaches far along a curve from its own end.
+    let rounds = opts.geometry
         && gridded != cursor
-        && let Some((id, pos)) = crate::hit::pick_point(items, gridded, opts.tol)
-    {
+        && !(opts.enabled && curve_snap && nearest_curve(items, cursor, opts.tol).is_some());
+    if rounds && let Some((id, pos)) = crate::hit::pick_point(items, gridded, opts.tol) {
         let mut pick = Pick::at_point(pos, id);
         if tool == Tool::ArcTangent {
             pick.host = host(items, id);
         }
         return pick;
     }
-    if opts.geometry && gridded != cursor && gridded.length() <= opts.tol {
+    if rounds && gridded.length() <= opts.tol {
         return Pick::at_origin();
     }
     let mut pick = Pick::free(gridded);
@@ -510,6 +513,82 @@ mod tests {
         };
         let p = infer(&items, off, Tool::Bezier, None, true, v(1.03, 0.52));
         assert_eq!(p.point, None);
+    }
+
+    /// #899: a click on a line or arc, under half a grid step from its end,
+    /// stays where it was clicked; the grid rounding it onto the end doesn't
+    /// make it the end (§6.2: points, then curves, then the grid).
+    #[test]
+    fn a_click_on_a_curve_is_not_rounded_onto_its_end() {
+        // Screen points per mm, both with a grid step drawn 79 points wide.
+        for ppm in [0.79, 7.9] {
+            let step = crate::grid::minor_step(ppm).0;
+            let opts = Options {
+                tol: 6.0 / ppm,
+                grid: Some(step),
+                ..ON
+            };
+            // The shared end, on a grid point clear of the origin.
+            let end = v(10.0 * step, 5.0 * step);
+            let r = 20.0 * step;
+            let centre = end - v(r, 0.0);
+            let line = [
+                line_item(1, end, end + v(5.0 * step, 0.0)),
+                item(2, Shape::Point(end)),
+            ];
+            let arc = [
+                item(
+                    3,
+                    Shape::Arc(Arc {
+                        center: centre,
+                        start: end,
+                        end: centre + v(0.0, r),
+                    }),
+                ),
+                item(2, Shape::Point(end)),
+            ];
+            for pt in [9.0, 18.0, 36.0] {
+                let turn = pt / ppm / r;
+                for (items, id, at) in [
+                    (&line, 1, end + v(pt / ppm, 0.0)),
+                    (&arc, 3, centre + v(turn.cos(), turn.sin()) * r),
+                ] {
+                    for tool in [Tool::Line, Tool::Select] {
+                        let p = infer(items, opts, tool, None, true, at);
+                        assert_eq!(
+                            (p.on_curve, p.point),
+                            (Some(EntityId::new(id)), None),
+                            "{pt} pt along curve {id} at {ppm}"
+                        );
+                        assert!(p.pos.distance(at) < 1e-9, "{:?} {at:?}", p.pos);
+                    }
+                    // Where no curve can be snapped onto, the grid rounds as
+                    // before, and the point there is reused (#646).
+                    for off in [
+                        Options {
+                            curves: false,
+                            ..opts
+                        },
+                        Options {
+                            enabled: false,
+                            ..opts
+                        },
+                    ] {
+                        let p = infer(items, off, Tool::Line, None, true, at);
+                        assert_eq!(p.point, Some(EntityId::new(2)));
+                    }
+                    // A circle's radius click never snaps to curves.
+                    let p = infer(items, opts, Tool::Circle, None, false, at);
+                    assert_eq!(p.point, Some(EntityId::new(2)));
+                }
+                // Beyond the end, off both curves: still the end point.
+                for items in [&line, &arc] {
+                    let at = end - v(pt / ppm, pt / ppm / 4.0);
+                    let p = infer(items, opts, Tool::Line, None, true, at);
+                    assert_eq!(p.point, Some(EntityId::new(2)), "beyond, {pt} pt");
+                }
+            }
+        }
     }
 
     /// #647: Snap to curves off leaves points snapping but not lines.
