@@ -18,11 +18,16 @@
 //! [`watch_gpu`] also writes what wgpu says at the time, and each crash names
 //! the graphics adapter. Those words are the graphics library's, not the
 //! user's: they are kept, with anything shaped like a path taken out.
+//! The Windows error code behind a lost device is only reported through
+//! `log`, so [`keep_backend_errors`] holds the last few of those, from the
+//! graphics library alone, and they go out with a crash.
 
 use std::any::Any;
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui_wgpu::{RenderState, wgpu};
 
@@ -40,6 +45,10 @@ const FRAMES: usize = 24;
 const MESSAGE_CAP: usize = 160;
 /// Longest thing kept of what the graphics library says, characters.
 const GPU_CAP: usize = 600;
+/// Graphics library errors kept for the next crash.
+const BACKEND_KEPT: usize = 5;
+/// Their last [`BACKEND_KEPT`], newest last.
+static BACKEND: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 /// The adapter in use, once known.
 static ADAPTER: OnceLock<String> = OnceLock::new();
 /// The line that starts each crash.
@@ -269,13 +278,69 @@ fn adapter_line(info: &wgpu::AdapterInfo) -> String {
     ))
 }
 
+/// Keeps what `wgpu_hal` and `wgpu_core` report as errors. Every other
+/// target is dropped: Locus's own, egui's and anything else.
+struct BackendErrors;
+
+impl log::Log for BackendErrors {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Error
+            && ["wgpu_hal", "wgpu_core"].iter().any(|c| {
+                metadata
+                    .target()
+                    .strip_prefix(c)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            })
+    }
+
+    /// Called from inside graphics calls: it never panics and never waits.
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let mut said = String::new();
+        // A message that can't be written out is kept as far as it got.
+        let _ = write!(said, "{}", record.args());
+        let said = clean(&said);
+        if let Ok(mut kept) = BACKEND.try_lock() {
+            if kept.len() >= BACKEND_KEPT {
+                kept.pop_front();
+            }
+            kept.push_back(said);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Start keeping the graphics library's errors (#925). Where a logger is
+/// already set, that one stays and nothing is kept.
+pub fn keep_backend_errors() {
+    static LOGGER: BackendErrors = BackendErrors;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+}
+
+/// What is known of the graphics, as lines of a crash entry.
+fn graphics_lines() -> String {
+    let mut out = String::new();
+    if let Some(a) = ADAPTER.get() {
+        let _ = writeln!(out, "adapter {a}");
+    }
+    if let Ok(kept) = BACKEND.try_lock() {
+        for said in kept.iter() {
+            let _ = writeln!(out, "backend said: {said}");
+        }
+    }
+    out
+}
+
 /// A graphics failure as a crash of its own.
 fn gpu_entry(what: &str) -> String {
     let mut out = entry(&build(), None, None, &[]);
     out.push_str(&format!("{what}\n"));
-    if let Some(a) = ADAPTER.get() {
-        out.push_str(&format!("adapter {a}\n"));
-    }
+    out.push_str(&graphics_lines());
     out
 }
 
@@ -315,9 +380,7 @@ fn record(dir: &Path, info: &std::panic::PanicHookInfo<'_>) {
         message_of(info.payload()).as_deref(),
         &frame_names(&backtrace),
     );
-    if let Some(a) = ADAPTER.get() {
-        text.push_str(&format!("adapter {a}\n"));
-    }
+    text.push_str(&graphics_lines());
     write_entry(dir, &text);
 }
 
@@ -389,6 +452,49 @@ mod tests {
         let e = gpu_entry("graphics device lost: Unknown: Parent device is lost");
         assert!(
             e.starts_with(MARK) && e.contains("device lost: Unknown"),
+            "{e}"
+        );
+    }
+
+    /// Only the graphics library's errors are kept, the last few, and they
+    /// go out with the next crash entry.
+    #[test]
+    fn backend_errors_are_kept_for_the_next_crash() {
+        use log::Log as _;
+        let say = |target: &str, level: log::Level, text: &str| {
+            BackendErrors.log(
+                &log::Record::builder()
+                    .target(target)
+                    .level(level)
+                    .args(format_args!("{text}"))
+                    .build(),
+            );
+        };
+        for target in [
+            "locus",
+            "egui_wgpu::renderer",
+            "wgpu",
+            "wgpu_halfway",
+            "eframe",
+        ] {
+            say(target, log::Level::Error, "not the graphics library's");
+        }
+        say("wgpu_core::device", log::Level::Warn, "only a warning");
+        for k in 0..8 {
+            say(
+                "wgpu_hal::auxil::dxgi",
+                log::Level::Error,
+                &format!("Present {k} failed: 0x887A0005 in C:\\a b\\x"),
+            );
+        }
+        let e = gpu_entry("graphics device lost");
+        assert!(
+            e.contains("backend said: Present 7 failed: 0x887A0005 in ..."),
+            "{e}"
+        );
+        assert_eq!(e.matches("backend said:").count(), BACKEND_KEPT, "{e}");
+        assert!(
+            !e.contains("not the graphics") && !e.contains("warning"),
             "{e}"
         );
     }
