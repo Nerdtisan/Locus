@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use locus_doc::Document;
 use serde::{Deserialize, Serialize};
 
+/// Starts a Locus to open one copy: `--recover <copy>`.
+pub const FLAG: &str = "--recover";
 /// The folder, in the data folder.
 pub const FOLDER: &str = "recovery";
 /// Write once the drawing has been left alone this long, seconds.
@@ -63,8 +65,9 @@ enum Ask {
     Write(Box<Document>, About),
     /// Delete this Locus's own copy.
     Remove,
-    /// Delete a left-over copy once our next write is safely on disk.
-    Retire(PathBuf),
+    /// Delete a left-over copy once our next write is safely on disk. Its
+    /// lock is held until then, so no other Locus offers or deletes it.
+    Retire(PathBuf, File),
 }
 
 /// The worker's side: this Locus's files.
@@ -72,7 +75,7 @@ struct Store {
     folder: PathBuf,
     id: String,
     lock: Option<File>,
-    retire: Vec<PathBuf>,
+    retire: Vec<(PathBuf, File)>,
 }
 
 impl Store {
@@ -98,18 +101,21 @@ impl Store {
         // The old copy stays whole until the new one has taken its place.
         super::write_atomic(&self.file("json"), about.as_bytes())?;
         super::write_atomic(&self.file("locus"), text.as_bytes())?;
-        for old in self.retire.drain(..) {
+        self.drop_retired();
+        Ok(text.len())
+    }
+
+    fn drop_retired(&mut self) {
+        for (old, lock) in self.retire.drain(..) {
+            drop(lock);
             discard(&old);
         }
-        Ok(text.len())
     }
 
     /// The work is saved or discarded, so a copy it was opened from goes
     /// too, written over or not.
     fn remove(&mut self) {
-        for old in self.retire.drain(..) {
-            discard(&old);
-        }
+        self.drop_retired();
         discard(&self.file("locus"));
         self.lock = None;
         let _ = std::fs::remove_file(self.file("lock"));
@@ -122,6 +128,15 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
         .truncate(false)
         .write(true)
         .open(path)
+}
+
+/// Take a left-over copy, so that no other Locus touches it while the lock is
+/// held. `None` where another has it.
+#[must_use]
+pub fn claim(copy: &Path) -> Option<File> {
+    let lock = open_lock(&copy.with_extension("lock")).ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
 }
 
 /// Delete a copy and what goes with it.
@@ -141,26 +156,28 @@ pub fn leftovers(folder: &Path) -> Vec<Leftover> {
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "locus"))
-        .filter(|p| {
-            // Taken and let go at once: a running Locus holds its own.
-            open_lock(&p.with_extension("lock")).is_ok_and(|lock| lock.try_lock().is_ok())
-        })
-        .map(|copy| {
-            let about = read_about(&copy);
-            let file_is_newer = about
-                .path
-                .as_deref()
-                .and_then(modified)
-                .is_some_and(|at| at > about.written);
-            Leftover {
-                copy,
-                about,
-                file_is_newer,
-            }
-        })
+        // Taken and let go at once: a running Locus holds its own.
+        .filter(|p| claim(p).is_some())
+        .map(leftover)
         .collect();
     found.sort_by_key(|l| std::cmp::Reverse(l.about.written));
     found
+}
+
+/// What is known of one copy.
+#[must_use]
+pub fn leftover(copy: PathBuf) -> Leftover {
+    let about = read_about(&copy);
+    let file_is_newer = about
+        .path
+        .as_deref()
+        .and_then(modified)
+        .is_some_and(|at| at > about.written);
+    Leftover {
+        copy,
+        about,
+        file_is_newer,
+    }
 }
 
 /// The side file, or what the copy itself tells where that is missing or
@@ -191,18 +208,24 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// How long ago `written` was, in words. The computer's time zone isn't
-/// known without another dependency, so no clock time is shown.
+/// How long ago `written` was, in words: finer than one unit up to two days,
+/// as people remember when they were working. No clock time: the computer's
+/// time zone isn't known without another dependency.
 #[must_use]
 pub fn ago(written: u64, now: u64) -> String {
     let s = now.saturating_sub(written);
-    let (n, unit) = match s {
-        0..60 => return "less than a minute ago".to_owned(),
-        60..3_600 => (s / 60, "minute"),
-        3_600..86_400 => (s / 3_600, "hour"),
-        _ => (s / 86_400, "day"),
+    let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let two = |big: String, n: u64, unit: &str| match n {
+        0 => format!("{big} ago"),
+        _ => format!("{big} {} ago", count(n, unit)),
     };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+    match s {
+        0..60 => "less than a minute ago".to_owned(),
+        60..3_600 => format!("{} ago", count(s / 60, "minute")),
+        3_600..86_400 => two(count(s / 3_600, "hour"), s % 3_600 / 60, "minute"),
+        86_400..172_800 => two(count(1, "day"), s % 86_400 / 3_600, "hour"),
+        _ => format!("{} ago", count(s / 86_400, "day")),
+    }
 }
 
 /// Decides when to write, and hands the work to the worker.
@@ -254,7 +277,7 @@ impl Recorder {
                             woken();
                         }
                         Ask::Remove => store.remove(),
-                        Ask::Retire(old) => store.retire.push(old),
+                        Ask::Retire(old, lock) => store.retire.push((old, lock)),
                     }
                 }
             })
@@ -287,8 +310,11 @@ impl Recorder {
     }
 
     /// `copy` has been opened: delete it once ours holds the work.
-    pub fn retire(&self, copy: PathBuf) {
-        self.send(Ask::Retire(copy));
+    pub fn retire(&mut self, copy: PathBuf, lock: File) {
+        // What was opened is a change to copy, even where no frame has been
+        // seen before it.
+        self.seen = Some((u64::MAX, u64::MAX));
+        self.send(Ask::Retire(copy, lock));
     }
 
     /// Call every frame. `holding` is a pointer button down: no copy starts
@@ -529,7 +555,7 @@ mod tests {
         a.finish(true);
         let old = leftovers(&dir).remove(0).copy;
         let mut b = Recorder::start(dir.clone(), || {}).unwrap();
-        b.retire(old.clone());
+        b.retire(old.clone(), claim(&old).unwrap());
         write(&mut b, 0.0, 2, "new");
         assert!(!old.exists());
         assert_eq!(copies(&dir), 1);
@@ -537,7 +563,7 @@ mod tests {
         // Saved before our own copy was written: it still goes.
         let old = leftovers(&dir).remove(0).copy;
         let mut c = Recorder::start(dir.clone(), || {}).unwrap();
-        c.retire(old.clone());
+        c.retire(old.clone(), claim(&old).unwrap());
         c.clean();
         c.finish(true);
         assert!(!old.exists());
@@ -612,7 +638,12 @@ mod tests {
     fn times_ago_read_plainly() {
         assert_eq!(ago(100, 130), "less than a minute ago");
         assert_eq!(ago(0, 60), "1 minute ago");
-        assert_eq!(ago(0, 7_300), "2 hours ago");
-        assert_eq!(ago(0, 90_000), "1 day ago");
+        assert_eq!(ago(0, 180), "3 minutes ago");
+        assert_eq!(ago(0, 7_200), "2 hours ago");
+        assert_eq!(ago(0, 7_800), "2 hours 10 minutes ago");
+        assert_eq!(ago(0, 3_660), "1 hour 1 minute ago");
+        assert_eq!(ago(0, 86_400), "1 day ago");
+        assert_eq!(ago(0, 100_800), "1 day 4 hours ago");
+        assert_eq!(ago(0, 3 * 86_400 + 3_600), "3 days ago");
     }
 }

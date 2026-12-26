@@ -272,7 +272,9 @@ impl App {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_recovery(&mut self, ctx: &egui::Context) {
         if let Some(data) = crate::data_dir::dir() {
-            self.files.start_recovery(ctx, &data);
+            let asked = recovery_asked(std::env::args());
+            self.files
+                .start_recovery(ctx, &mut self.state, &data, asked);
         }
     }
 
@@ -2406,11 +2408,20 @@ mod frame_profile {
 
 /// The first argument (after the program name) naming a `.locus` file.
 #[cfg(not(target_arch = "wasm32"))]
+/// The copy after `--recover`, which another Locus starts this one with.
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_asked(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
+    args.skip_while(|a| a != crate::file_io::RECOVER_FLAG)
+        .nth(1)
+        .map(std::path::PathBuf::from)
+}
+
 fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
     let mut args = args.skip(1);
     while let Some(a) = args.next() {
-        // The data folder's path is never the file to open (#667).
-        if a == crate::data_dir::FLAG {
+        // The data folder's path is never the file to open (#667), nor is a
+        // recovery copy's (#928).
+        if a == crate::data_dir::FLAG || a == crate::file_io::RECOVER_FLAG {
             args.next();
             continue;
         }
