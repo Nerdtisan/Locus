@@ -539,6 +539,19 @@ pub(crate) fn footer(
     kind: Confirm,
     ok: Result<(), &str>,
 ) -> Option<Answer> {
+    footer_beside(ui, "", confirm, cancel, kind, ok)
+}
+
+/// [`footer`] with `beside` at the left of the buttons' row (#906). Not for a
+/// destructive confirm, whose buttons are pushed across by hand.
+pub(crate) fn footer_beside(
+    ui: &mut Ui,
+    beside: &str,
+    confirm: &str,
+    cancel: &str,
+    kind: Confirm,
+    ok: Result<(), &str>,
+) -> Option<Answer> {
     let mut answer = keys(ui, kind, ok.is_ok());
     let said = ui.data(|d| d.get_temp::<String>(message_key(ui)));
     let opens = opens_here(ui);
@@ -556,8 +569,18 @@ pub(crate) fn footer(
     // next pass to take it first.
     let nobody = ui.memory(|m| m.focused()).is_none();
     ui.separator();
-    // One row high, or the right-to-left layout takes the height left.
-    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+    // One row high, or the right-to-left layout takes the height left. With
+    // something beside the buttons, two lines high whatever it says, so a
+    // longer message moves no button (#906).
+    let lines = if beside.is_empty() {
+        0.0
+    } else {
+        2.0 * ui.text_style_height(&egui::TextStyle::Body)
+    };
+    let row = vec2(
+        ui.available_width(),
+        ui.spacing().interact_size.y.max(lines),
+    );
     let safe_confirm = kind == Confirm::Primary && ok.is_ok();
     let confirm_button = |ui: &mut Ui, answer: &mut Option<Answer>| {
         let t = crate::theme::tokens(ui);
@@ -631,6 +654,20 @@ pub(crate) fn footer(
         ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             confirm_button(ui, &mut answer);
             cancel_button(ui, &mut answer);
+            if !beside.is_empty() {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let mut said = egui::text::LayoutJob::single_section(
+                        beside.to_owned(),
+                        egui::TextFormat::simple(
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        ),
+                    );
+                    // Cut off past that, with the whole of it on hover.
+                    said.wrap.max_rows = 2;
+                    ui.add(egui::Label::new(said).wrap());
+                });
+            }
         });
     }
     answer
@@ -1522,7 +1559,7 @@ mod tests {
         // Spelt in two halves, so this test doesn't find itself.
         let window = concat!("Dialog", "::new(");
         let raw = concat!("egui::Window", "::new(");
-        let used = ["footer(", "keys(", "closes("];
+        let used = ["footer(", "footer_beside(", "keys(", "closes("];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         walk(&src, &mut files);
