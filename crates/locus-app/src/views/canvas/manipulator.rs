@@ -28,7 +28,7 @@ use locus_geom::{Arc, Circle, Cubic, Line, Vec2};
 use std::collections::HashMap;
 
 /// Arrow length, ring radius and handle sizes, in screen points.
-const ARROW_PT: f32 = 70.0;
+pub(super) const ARROW_PT: f32 = 70.0;
 const RING_PT: f32 = 60.0;
 const KNOB_PT: f32 = 7.0;
 const SQUARE_PT: f32 = 7.0;
@@ -714,7 +714,7 @@ impl AppState {
             },
         );
         if original {
-            self.place_at_original();
+            self.place_at_original(dialog::panel_rect(ui.ctx()));
         }
         if clear {
             self.accept_place();

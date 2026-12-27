@@ -7,14 +7,40 @@
 //! be. Until it is accepted, the step is taken back and made again when it
 //! moves, so the insert and its placement are one undo step whose command
 //! carries the offset (§11).
+//!
+//! It never arrives looking as if nothing happened: a copy that would lie on
+//! shapes like its own is stepped aside, and nothing is shown behind the
+//! Move panel.
 
+use super::manipulator::ARROW_PT;
+use crate::grid;
 use crate::modify_tool::{Modify, TransformMode};
 use crate::state::AppState;
+use egui::{Rect, pos2};
 use locus_doc::{Applied, Command, DocError, RefImage};
+use locus_geom::tolerance::EXPORT_TOL;
 use locus_geom::{Aabb, Vec2};
+use std::collections::HashSet;
+use std::mem::{Discriminant, discriminant};
 
 /// The room left around what a zoom brings into view.
 const MARGIN: f64 = 1.1;
+
+/// How far right and down, on screen, a copy that would lie on its twin is
+/// put; within half of it, it counts as lying there.
+const STEP_PT: f64 = 24.0;
+
+/// Room kept round the drawings when "Original position" frames them: clear
+/// of the Move arrows above and to the right, and of the view bar below.
+const PAD_PT: f32 = 24.0;
+const ARROWS_PAD_PT: f32 = ARROW_PT + 16.0;
+const BAR_PAD_PT: f32 = 48.0;
+
+/// Between the Move panel and what is framed beside it.
+const PANEL_GAP_PT: f32 = 8.0;
+
+/// What a shape or picture covers, and what kind it is.
+type Footprint = (Option<Discriminant<crate::scene::Shape>>, Aabb);
 
 /// An inserted drawing that hasn't been accepted yet.
 pub(crate) struct Placing {
@@ -47,6 +73,7 @@ impl AppState {
             let by = centre - (b.min + b.max) * 0.5;
             // Whole millimetres keep its coordinates tidy.
             let by = Vec2::new(by.x.round(), by.y.round());
+            let by = self.stepped_aside(&applied, by);
             if by != Vec2::ZERO {
                 self.doc.sketcher.take_back()?;
                 match self.doc.sketcher.apply(&insert(by)) {
@@ -116,8 +143,10 @@ impl AppState {
     }
 
     /// The Move panel's "Original position": its own coordinates, for two
-    /// halves of one job, with what was in view still in view.
-    pub(crate) fn place_at_original(&mut self) {
+    /// halves of one job, with the whole drawing in view beside the panel
+    /// (`panel`, on screen). Exactly on top of what is there is where it
+    /// was asked to go, and the status line says so.
+    pub(crate) fn place_at_original(&mut self, panel: Option<Rect>) {
         let Some(mut p) = self.tools.placing.take() else {
             return;
         };
@@ -125,8 +154,13 @@ impl AppState {
         if let Some(applied) = self.place_at(&p, Vec2::ZERO) {
             p.offset = Vec2::ZERO;
             p.depth = self.doc.sketcher.editor().undo_len();
-            if let Some(b) = self.came_bounds(&applied) {
-                self.zoom_to_hold(b);
+            if self.lies_on_twins(&applied, Vec2::ZERO) {
+                self.doc.notice =
+                    Some("At its original position, exactly on top of what was there.".to_owned());
+            }
+            if let Some(came) = self.came_bounds(&applied) {
+                let all = self.doc.scene.bounds.map_or(came, |b| b.union(came));
+                self.frame_clear_of(all, panel);
             }
         }
         self.tools.placing = Some(p);
@@ -152,6 +186,122 @@ impl AppState {
         };
         self.rebuild();
         applied
+    }
+
+    /// The shapes and pictures that came in with `applied`, and those that
+    /// were already there.
+    fn footprints(&self, applied: &Applied) -> (Vec<Footprint>, Vec<Footprint>) {
+        let doc = self.doc.sketcher.document();
+        let entities: HashSet<_> = applied.entities.iter().copied().collect();
+        let layers: HashSet<_> = applied.layers.iter().copied().collect();
+        let (mut came, mut there) = (Vec::new(), Vec::new());
+        for i in &self.doc.scene.items {
+            let list = if entities.contains(&i.id) {
+                &mut came
+            } else {
+                &mut there
+            };
+            list.push((Some(discriminant(&i.shape)), i.bbox));
+        }
+        for (id, image) in doc.images() {
+            if doc.layer(*id).is_some_and(|l| l.visible) {
+                let list = if layers.contains(id) {
+                    &mut came
+                } else {
+                    &mut there
+                };
+                list.push((None, image.bounds()));
+            }
+        }
+        (came, there)
+    }
+
+    /// Whether everything that came in, moved `by`, lies on a shape of the
+    /// same kind and size that was already there: it would look as if
+    /// nothing had arrived.
+    fn lies_on_twins(&self, applied: &Applied, by: Vec2) -> bool {
+        let near = STEP_PT * 0.5 / self.view.camera.pt_per_mm;
+        let (came, there) = self.footprints(applied);
+        !came.is_empty()
+            && came.iter().all(|(kind, b)| {
+                let (size, centre) = (b.max - b.min, (b.min + b.max) * 0.5 + by);
+                there.iter().any(|(k, t)| {
+                    k == kind
+                        && (t.max - t.min).distance(size) <= EXPORT_TOL
+                        && ((t.min + t.max) * 0.5).distance(centre) <= near
+                })
+            })
+    }
+
+    /// `by`, stepped right and down until what came in can be seen apart
+    /// from its twins; in grid steps while snapping to the grid.
+    fn stepped_aside(&self, applied: &Applied, mut by: Vec2) -> Vec2 {
+        let k = self.view.camera.pt_per_mm;
+        let mut step = STEP_PT / k;
+        if self.view.display.snap_grid {
+            let grid = grid::minor_step(k).0;
+            step = (step / grid).round().max(1.0) * grid;
+        }
+        // Bounded: a stack this deep is left where it is.
+        for _ in 0..100 {
+            if !self.lies_on_twins(applied, by) {
+                break;
+            }
+            by += Vec2::new(step, -step);
+        }
+        by
+    }
+
+    /// Show all of `b` in the part of the canvas the panel leaves free:
+    /// left of it or below it, whichever shows it larger. Zooms out and
+    /// pans as needed, never in, and not at all if it is already there.
+    fn frame_clear_of(&mut self, b: Aabb, panel: Option<Rect>) {
+        let rect = self.view.rect;
+        if rect.width() <= 10.0 {
+            return;
+        }
+        let mut free = vec![rect];
+        if let Some(p) = panel.filter(|p| p.intersects(rect)) {
+            let left = pos2(p.left() - PANEL_GAP_PT, rect.bottom());
+            let below = pos2(rect.left(), p.bottom() + PANEL_GAP_PT);
+            free = vec![
+                Rect::from_min_max(rect.min, left),
+                Rect::from_min_max(below, rect.max),
+            ];
+        }
+        // A pad pair never takes more than three quarters of a side.
+        let inset = |lo: f32, hi: f32, a: f32, z: f32| {
+            let scale = ((hi - lo).max(0.0) * 0.75 / (a + z)).min(1.0);
+            (lo + a * scale, hi - z * scale)
+        };
+        let size = b.max - b.min;
+        let shown = |r: &Rect| {
+            let (x0, x1) = inset(r.left(), r.right(), PAD_PT, ARROWS_PAD_PT);
+            let (y0, y1) = inset(r.top(), r.bottom(), ARROWS_PAD_PT, BAR_PAD_PT);
+            Rect::from_min_max(pos2(x0, y0), pos2(x1.max(x0), y1.max(y0)))
+        };
+        let zoom_for =
+            |r: Rect| (f64::from(r.width()) / size.x).min(f64::from(r.height()) / size.y);
+        let now = Rect::from_two_pos(
+            self.view.camera.to_screen(b.min, rect),
+            self.view.camera.to_screen(b.max, rect),
+        );
+        if free.iter().any(|r| shown(r).contains_rect(now)) {
+            return;
+        }
+        let Some(room) = free
+            .iter()
+            .map(&shown)
+            .max_by(|a, b| zoom_for(*a).total_cmp(&zoom_for(*b)))
+        else {
+            return;
+        };
+        let (lo, hi) = crate::view::View::zoom_limits(rect);
+        let k = zoom_for(room).min(self.view.camera.pt_per_mm).clamp(lo, hi);
+        let off = room.center() - rect.center();
+        self.view.camera.pt_per_mm = k;
+        self.view.camera.center =
+            (b.min + b.max) * 0.5 - Vec2::new(f64::from(off.x) / k, -f64::from(off.y) / k);
     }
 
     /// The box round what came in and can be seen.
@@ -204,12 +354,15 @@ mod tests {
     use crate::tools::{Pick, Tool};
     use locus_doc::{Constraint, Document, Geom};
 
+    const SCREEN: egui::Vec2 = egui::vec2(1600.0, 1000.0);
+
     fn frame(c: &mut AppState, ctx: &egui::Context, events: Vec<egui::Event>) {
+        frame_on(c, ctx, SCREEN, events);
+    }
+
+    fn frame_on(c: &mut AppState, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1600.0, 1000.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..egui::RawInput::default()
         };
@@ -300,7 +453,7 @@ mod tests {
     /// after moving it keeps it there, and one Undo takes all of it back.
     #[test]
     fn lands_in_the_middle_and_is_one_step_with_its_move() {
-        let other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(20.0, 10.0));
+        let other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(22.0, 12.0));
         let (mut c, ctx) = open();
         let (before, view) = (c.document().clone(), c.view.camera);
         c.begin_place(text_of(&other)).unwrap();
@@ -404,12 +557,11 @@ mod tests {
         assert!(width > 900.0 && width < 1100.0, "{width}");
     }
 
-    /// #942: "Original position" puts it at its own coordinates, and zooms
-    /// out to show it along with what was in view. It is still being
-    /// placed. A drawing with a pinned point moves like any other.
+    /// #942: "Original position" puts it at its own coordinates, still
+    /// being placed. A drawing with a pinned point moves like any other.
     #[test]
-    fn original_position_shows_both_and_a_pinned_drawing_can_be_placed() {
-        let mut other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(20.0, 10.0));
+    fn original_position_goes_to_its_own_coordinates_even_pinned() {
+        let mut other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(22.0, 12.0));
         let point = other
             .document()
             .entities()
@@ -422,22 +574,114 @@ mod tests {
         });
         let (mut c, ctx) = open();
         let before = c.document().clone();
-        let was = c.view.camera.to_world(c.view.rect.left_top(), c.view.rect);
         c.begin_place(text_of(&other)).unwrap();
         frame(&mut c, &ctx, Vec::new());
         assert!(middle(&c).distance(view_middle(&c)) < 1.0);
 
-        c.place_at_original();
+        c.place_at_original(super::super::dialog::panel_rect(&ctx));
         frame(&mut c, &ctx, Vec::new());
         assert!(placing_tool(&c));
-        assert!(middle(&c).distance(Vec2::new(610.0, 305.0)) < 1e-6);
-        let rect = c.view.rect;
-        for p in [was, Vec2::new(620.0, 310.0)] {
-            assert!(rect.contains(c.view.camera.to_screen(p, rect)), "{p:?}");
-        }
+        assert!(middle(&c).distance(Vec2::new(611.0, 306.0)) < 1e-6);
         press(&mut c, &ctx, egui::Key::Enter);
         c.undo();
         assert_eq!(held(c.document()), held(&before));
+    }
+
+    /// #942: after "Original position" both drawings, and the Move arrows,
+    /// are on the canvas and clear of the Move panel, wherever it came
+    /// from and on a small canvas too.
+    #[test]
+    fn original_position_shows_both_clear_of_the_panel() {
+        let small = egui::vec2(640.0, 460.0);
+        for (at, screen) in [
+            (Vec2::new(600.0, 300.0), SCREEN),
+            (Vec2::new(-600.0, -300.0), SCREEN),
+            (Vec2::new(60_000.0, 40_000.0), SCREEN),
+            (Vec2::new(30.0, 8.0), SCREEN),
+            (Vec2::new(600.0, 300.0), small),
+            (Vec2::new(-600.0, -300.0), small),
+        ] {
+            let other = rectangle(at, Vec2::new(22.0, 12.0));
+            let (mut c, ctx) = open();
+            frame_on(&mut c, &ctx, screen, Vec::new());
+            c.begin_place(text_of(&other)).unwrap();
+            for _ in 0..2 {
+                frame_on(&mut c, &ctx, screen, Vec::new());
+            }
+            c.place_at_original(super::super::dialog::panel_rect(&ctx));
+            frame_on(&mut c, &ctx, screen, Vec::new());
+            let panel = super::super::dialog::panel_rect(&ctx).unwrap();
+            let (rect, camera) = (c.view.rect, c.view.camera);
+            let clear = |r: egui::Rect| rect.contains_rect(r) && !panel.intersects(r);
+            for i in &c.doc.scene.items {
+                let r = egui::Rect::from_two_pos(
+                    camera.to_screen(i.bbox.min, rect),
+                    camera.to_screen(i.bbox.max, rect),
+                );
+                assert!(clear(r), "{at:?} {screen:?} {r:?} {panel:?}");
+            }
+            let from = camera.to_screen(middle(&c), rect);
+            for tip in [egui::vec2(ARROW_PT, 0.0), egui::vec2(0.0, -ARROW_PT)] {
+                let r = egui::Rect::from_two_pos(from, from + tip);
+                assert!(clear(r), "arrow {at:?} {screen:?} {r:?} {panel:?}");
+            }
+        }
+    }
+
+    /// How far apart on screen, right and down, two world points are.
+    fn apart(c: &AppState, from: Vec2, to: Vec2) -> (f64, f64) {
+        let k = c.view.camera.pt_per_mm;
+        ((to.x - from.x) * k, (from.y - to.y) * k)
+    }
+
+    /// #942: a copy that would lie on what is there steps right and down,
+    /// again for each further copy, as one undo step with Move at 0, 0.
+    #[test]
+    fn a_copy_on_top_steps_aside_each_time() {
+        let same = rectangle(Vec2::ZERO, Vec2::new(20.0, 10.0));
+        for snap in [true, false] {
+            let (mut c, ctx) = open();
+            c.view.display.snap_grid = snap;
+            let before = c.document().clone();
+            let mut last = view_middle(&c);
+            for n in 0..3 {
+                c.begin_place(text_of(&same)).unwrap();
+                frame(&mut c, &ctx, Vec::new());
+                assert_eq!((c.tools.transform.dx, c.tools.transform.dy), (0.0, 0.0));
+                let (right, down) = apart(&c, last, middle(&c));
+                assert!((12.0..=60.0).contains(&right), "{snap} {n} {right}");
+                assert!((right - down).abs() < 1e-6, "{snap} {n} {down}");
+                last = middle(&c);
+                c.accept_place();
+            }
+            for _ in 0..3 {
+                c.undo();
+            }
+            assert_eq!(held(c.document()), held(&before), "{snap}");
+        }
+    }
+
+    /// #942: a drawing that only shares the spot stays in the middle.
+    #[test]
+    fn a_different_drawing_on_the_same_spot_stays_in_the_middle() {
+        let other = rectangle(Vec2::ZERO, Vec2::new(22.0, 10.0));
+        let (mut c, _) = open();
+        c.begin_place(text_of(&other)).unwrap();
+        assert!(middle(&c).distance(view_middle(&c)) < 1.0);
+    }
+
+    /// #942: "Original position" goes exactly on top when that is its own
+    /// place, and says so.
+    #[test]
+    fn original_position_may_lie_on_top_and_says_so() {
+        let same = rectangle(Vec2::ZERO, Vec2::new(20.0, 10.0));
+        let (mut c, ctx) = open();
+        c.begin_place(text_of(&same)).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        c.place_at_original(super::super::dialog::panel_rect(&ctx));
+        assert!(middle(&c).distance(Vec2::new(10.0, 5.0)) < 1e-6);
+        let said = c.doc.notice.clone().unwrap_or_default();
+        assert!(said.contains("exactly on top"), "{said}");
     }
 
     /// #942: a drawing with nothing in it yet takes one in the middle of
