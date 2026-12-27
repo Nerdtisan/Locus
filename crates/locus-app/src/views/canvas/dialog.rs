@@ -29,9 +29,17 @@ fn over_id() -> egui::Id {
     egui::Id::unique("command-dialog-over")
 }
 
-/// Does a dialog tool read Enter and Esc this frame? With the pointer on the
-/// canvas, or on the tool's dialog while no field of it has the keyboard
-/// (#517: there they did nothing).
+/// Whether the drawing is where a key press is meant: the pointer is on it,
+/// or it has the keyboard, as it does after a handle is dragged, wherever
+/// the pointer then rests (#962).
+pub(crate) fn at_canvas(canvas: &egui::Response) -> bool {
+    canvas.hovered() || canvas.has_focus()
+}
+
+/// Does a dialog tool read Enter and Esc this frame? With the pointer or the
+/// keyboard on the canvas ([`at_canvas`]), or the pointer on the tool's
+/// dialog while no field of it has the keyboard (#517: there they did
+/// nothing).
 pub(crate) fn takes_keys(ctx: &egui::Context, on_canvas: bool) -> bool {
     on_canvas
         || (ctx.data(|d| d.get_temp::<bool>(over_id())) == Some(true)

@@ -151,7 +151,8 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        let (esc, enter) =
+            super::dialog::esc_enter(ui.ctx(), super::dialog::at_canvas(resp), self.view.esc_here);
         if esc {
             let d = &mut self.tools.calibrate;
             if d.a.is_some() {

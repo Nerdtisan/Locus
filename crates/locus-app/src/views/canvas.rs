@@ -936,6 +936,8 @@ impl AppState {
             } else {
                 egui::CursorIcon::Default
             });
+        }
+        if dialog::at_canvas(resp) {
             if (self.tools.corner_pick.is_some() || self.tools.corner_edit.is_some())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
@@ -1116,11 +1118,17 @@ impl AppState {
         if nx != 0.0 || ny != 0.0 {
             self.move_entities(&sel, Vec2::new(nx, ny), units);
         }
+        // With a tool open, Esc and Enter are the tool's: this runs first,
+        // so it would drop its selection, or take the key from it (#962).
+        let tool_open = self.modify().is_some() || self.selection.regions.combine.is_some();
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
-        if esc && !sel.is_empty() {
+        if esc && !tool_open && !sel.is_empty() {
             self.clear_selection();
         }
-        if !sel.is_empty() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        if !tool_open
+            && !sel.is_empty()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
             self.set_modify(Modify::Transform(crate::modify_tool::TransformMode::Move));
         }
         for _ in 0..take(&[Key::Plus, Key::Equals]) {
@@ -1623,7 +1631,7 @@ impl AppState {
                 self.clear_selection();
             }
         }
-        if resp.hovered()
+        if dialog::at_canvas(resp)
             && ui.input(|i| i.key_pressed(egui::Key::Enter))
             && self.selection.regions.combine.is_some()
         {
