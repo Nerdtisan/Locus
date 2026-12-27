@@ -112,7 +112,7 @@ $d cargo build --release --target x86_64-pc-windows-gnu
 ## Code Style Conventions
 
 - **Formatting & linting** — `cargo fmt` and `cargo clippy -- -D warnings`. Both must pass clean; CI runs the same.
-- **Naming** — Rust standard: `snake_case` items/modules/files, `PascalCase` types/traits, `SCREAMING_SNAKE_CASE` consts. Crates are `locus-*`; the WIT package is `locus:plugin@1.0.0`; native files are `.locus`, plugin archives `.locusplugin`.
+- **Naming** — Rust standard: `snake_case` items/modules/files, `PascalCase` types/traits, `SCREAMING_SNAKE_CASE` consts. Crates are `locus-*`; the WIT package is `locus:plugin@1.0.0`; native files are `.lcs` (`.locus` is also accepted), plugin archives `.locusplugin`.
 - **Errors** — `thiserror` in library crates, `anyhow` in application crates (`locus-app`, `locus-cli`). **No `unwrap()`/`expect()` in I/O, parsing (file format, expressions, DXF/SVG import) or solver paths** — return structured errors. A bad file, a failed save or a non-converging solve must never crash the app; surface it to the user (and, for MCP, as structured data — §16.3).
 - **Units & tolerances** — Internal unit is millimetres, `f64` (§4). Use the named tolerance constants, never ad-hoc epsilons.
 - **Determinism** — Serialisation is stable-ordered (§10); plugin output is deterministic for identical inputs (§15.5).
