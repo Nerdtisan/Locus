@@ -1321,12 +1321,11 @@ impl AppState {
 
     /// Select chain (#220): add the chain of every selected curve.
     pub fn select_chains(&mut self) {
-        let doc = self.doc.sketcher.document();
         let chains: Vec<EntityId> = self
             .selection
             .items
             .iter()
-            .flat_map(|c| crate::chain::chain(doc, c))
+            .flat_map(|c| self.chain_of(c))
             .collect();
         self.selection.items.set_all(
             self.selection
@@ -1337,10 +1336,34 @@ impl AppState {
         );
     }
 
+    /// Whether `id` is on a locked layer.
+    pub(crate) fn is_locked(&self, id: EntityId) -> bool {
+        let doc = self.doc.sketcher.document();
+        doc.entity(id)
+            .and_then(|e| doc.layer(e.layer))
+            .is_some_and(|l| l.locked)
+    }
+
+    /// The chain `start` belongs to, without what is on a locked layer unless
+    /// `start` is: pointing at a locked curve asks for it (§4, #950).
+    pub(crate) fn chain_of(&self, start: EntityId) -> Vec<EntityId> {
+        let locked = self.is_locked(start);
+        crate::chain::chain(self.doc.sketcher.document(), start)
+            .into_iter()
+            .filter(|id| locked || !self.is_locked(*id))
+            .collect()
+    }
+
+    /// Select all: everything shown that can be changed (§4, #950).
     pub fn select_all(&mut self) {
-        self.selection
-            .items
-            .set_all(self.doc.scene.items.iter().map(|i| i.id));
+        self.selection.items.set_all(
+            self.doc
+                .scene
+                .items
+                .iter()
+                .filter(|i| !i.locked)
+                .map(|i| i.id),
+        );
     }
 
     /// Select the next (or previous) object in drawing order, wrapping
