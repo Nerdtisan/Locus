@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `locus-cli mcp --doc file.locus` (SPEC §16.2, #228): the MCP server over
+//! `locus-cli mcp --doc file.lcs` (SPEC §16.2, #228): the MCP server over
 //! stdio, headless, against one file.
 //!
 //! The scopes on the command line are the user's grant and approval for

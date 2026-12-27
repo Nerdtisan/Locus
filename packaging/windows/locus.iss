@@ -51,8 +51,10 @@ Name: "{group}\Locus"; Filename: "{app}\locus.exe"; IconFilename: "{app}\locus.i
 Name: "{group}\Uninstall Locus"; Filename: "{uninstallexe}"
 
 [Registry]
-; .locus documents. Written under HKCU\Software\Classes, which is what a per-user
-; install must use. uninsdeletekey removes the keys on uninstall.
+; .lcs and .locus drawings (SPEC 10). Written under HKCU\Software\Classes, which
+; is what a per-user install must use. uninsdeletekey removes the keys on
+; uninstall; for .lcs, which other programs also use, only our value goes.
+Root: HKA; Subkey: "Software\Classes\.lcs"; ValueType: string; ValueData: "Locus.Document"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.locus"; ValueType: string; ValueData: "Locus.Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Locus.Document"; ValueType: string; ValueData: "Locus document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Locus.Document\DefaultIcon"; ValueType: string; ValueData: "{app}\locus.ico"

@@ -52,6 +52,17 @@ fn info_reports_counts_dof_and_status() {
     assert!(text.contains("status: "));
 }
 
+/// #943: the CLI takes a drawing under either ending.
+#[test]
+fn a_drawing_named_lcs_is_read_the_same() {
+    let copy = scratch("plate-copy.LCS");
+    std::fs::copy(fixture("plate.locus"), &copy).unwrap();
+    let out = cli(&[s("info"), copy.as_os_str()]);
+    assert!(out.status.success());
+    let old = cli(&[s("info"), fixture("plate.locus").as_os_str()]);
+    assert_eq!(out.stdout, old.stdout);
+}
+
 #[test]
 fn export_svg_matches_golden() {
     let out_path = scratch("plate.svg");
@@ -103,7 +114,7 @@ fn malformed_file_fails_cleanly_and_writes_nothing() {
     assert!(
         String::from_utf8(out.stderr)
             .unwrap()
-            .contains("not a valid .locus file")
+            .contains("not a valid Locus drawing")
     );
     assert!(!out_path.exists());
 }

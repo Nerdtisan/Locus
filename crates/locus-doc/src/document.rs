@@ -370,6 +370,51 @@ impl Document {
         self.units
     }
 
+    /// Whether two documents hold the same drawing. The ID counter is left
+    /// out: it only moves forward (ADR-0003), so an undo restores everything
+    /// else (#964).
+    #[must_use]
+    pub fn same_content(&self, other: &Self) -> bool {
+        // Every field by name, so that a new one can't be forgotten.
+        let Self {
+            units,
+            next_id: _,
+            parameters,
+            layers,
+            entities,
+            constraints,
+            booleans,
+            recipes,
+            recipe_order,
+            dim_exprs,
+            view,
+            profile,
+            images,
+            placement,
+            region_fills,
+            brushes,
+            layers_interact,
+            keep_overlaps,
+        } = self;
+        *units == other.units
+            && *parameters == other.parameters
+            && *layers == other.layers
+            && *entities == other.entities
+            && *constraints == other.constraints
+            && *booleans == other.booleans
+            && *recipes == other.recipes
+            && *recipe_order == other.recipe_order
+            && *dim_exprs == other.dim_exprs
+            && *view == other.view
+            && *profile == other.profile
+            && *images == other.images
+            && *placement == other.placement
+            && *region_fills == other.region_fills
+            && *brushes == other.brushes
+            && *layers_interact == other.layers_interact
+            && *keep_overlaps == other.keep_overlaps
+    }
+
     /// The next ID that will be handed out (ADR-0003). Only ever increases.
     #[must_use]
     pub fn next_id(&self) -> u64 {

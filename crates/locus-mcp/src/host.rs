@@ -16,6 +16,10 @@ use locus_doc::generated::{GenPath, GeneratedGeometry, PluginRef};
 use locus_doc::{Applied, Command, DocError, LayerId, Sketcher};
 use serde_json::Value;
 
+/// Why a client that isn't the person at the app is refused
+/// [`Command::InsertDrawing`] (#942). Every [`Workspace`] says it.
+pub const NO_DRAWING_INSERT: &str = "inserting a drawing is only for the person at the app";
+
 /// The document side of a session. Every mutation is a [`Command`] (§11).
 pub trait Workspace {
     fn sketcher(&self) -> &Sketcher;
@@ -190,6 +194,9 @@ impl Workspace for Headless {
     }
 
     fn apply(&mut self, cmd: &Command) -> Result<Applied, DocError> {
+        if cmd.inserts_a_drawing() {
+            return Err(DocError::Invalid(NO_DRAWING_INSERT.to_owned()));
+        }
         self.sketcher.apply(cmd)
     }
 
@@ -211,5 +218,29 @@ impl Workspace for Headless {
                 .map_err(|e| e.to_string())
                 .and_then(|text| saver.save(&text)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_client_cannot_insert_a_drawing() {
+        let mut ws = Headless::new(locus_doc::Document::new());
+        let insert = Command::InsertDrawing {
+            text: locus_doc::file::save(&locus_doc::Document::new()).unwrap(),
+            offset: Default::default(),
+        };
+        let held = Command::Compound {
+            label: "AI: x".to_owned(),
+            commands: vec![insert.clone()],
+        };
+        for cmd in [insert, held] {
+            let err = ws.apply(&cmd).unwrap_err().to_string();
+            assert!(err.contains(NO_DRAWING_INSERT), "{err}");
+        }
     }
 }

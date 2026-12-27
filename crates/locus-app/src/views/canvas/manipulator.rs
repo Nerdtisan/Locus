@@ -28,7 +28,7 @@ use locus_geom::{Arc, Circle, Cubic, Line, Vec2};
 use std::collections::HashMap;
 
 /// Arrow length, ring radius and handle sizes, in screen points.
-const ARROW_PT: f32 = 70.0;
+pub(super) const ARROW_PT: f32 = 70.0;
 const RING_PT: f32 = 60.0;
 const KNOB_PT: f32 = 7.0;
 const SQUARE_PT: f32 = 7.0;
@@ -273,7 +273,7 @@ impl AppState {
         mode: TransformMode,
     ) {
         use egui::{Key, Modifiers};
-        let over = resp.hovered();
+        let over = super::dialog::at_canvas(resp);
         let selected = self.can_transform();
         // A free scale goes along a reference image's own edges (#463).
         let doc = self.doc.sketcher.document();
@@ -373,6 +373,19 @@ impl AppState {
             .and_then(|o| gizmo.grip_at(o))
             .is_some();
         if !on_grip {
+            // Clicking or boxing away from an inserted drawing keeps it
+            // where it is (#942).
+            if self.tools.placing.is_some()
+                && (resp.clicked() || resp.drag_started_by(PointerButton::Primary))
+            {
+                let at = super::press_pos(ui, resp).map(world);
+                let tol = self.pick_tol();
+                let on = at.and_then(|w| hit::pick(&self.doc.scene.items, w, tol));
+                if on.is_some_and(|id| self.selection.items.contains(id)) {
+                    return;
+                }
+                self.set_tool(Tool::Select);
+            }
             self.pick_and_select(ui, resp, rect, units, false);
         }
     }
@@ -387,6 +400,9 @@ impl AppState {
                 (v.dx, v.dy, v.angle_deg, v.factor, v.factor_y, v.pivot);
         } else if !self.tools.typed.is_empty() {
             self.tools.typed.clear();
+        } else if self.tools.placing.is_some() {
+            self.cancel_place();
+            self.set_tool(Tool::Select);
         } else if mode.is_some_and(|m| !t.is_identity(m)) || t.pivot.is_some() {
             t.reset();
         } else {
@@ -419,6 +435,11 @@ impl AppState {
     /// OK / Enter: apply as one undo step, then back to Select with the
     /// result still selected (Fusion closes the dialog on OK).
     pub(crate) fn transform_ok(&mut self, mode: TransformMode, units: Units) {
+        // Placing an inserted drawing: OK keeps it, moved or not (#942).
+        if self.tools.placing.is_some() {
+            self.set_tool(Tool::Select);
+            return;
+        }
         if !self.can_transform() {
             self.doc.notice = Some("Select geometry first".to_owned());
             return;
@@ -532,6 +553,8 @@ impl AppState {
             .then(|| self.pattern_mode())
             .flatten();
         let has_target = selected > 0 || reference.is_some();
+        let placing = self.tools.placing.is_some() && mode == TransformMode::Move;
+        let mut original = false;
         let mut clear = false;
         let icon = match mode {
             TransformMode::Move => "modify.move",
@@ -669,7 +692,15 @@ impl AppState {
                         }
                     }
                 }
-                if reference.is_none() {
+                if placing {
+                    dialog::row(ui, "", |ui| {
+                        original = ui
+                            .button("Original position")
+                            .on_hover_text("Put it at its own coordinates")
+                            .clicked();
+                    });
+                    ui.weak("OK, Enter or clicking away places it. Esc or Cancel removes it.");
+                } else if reference.is_none() {
                     dialog::row(ui, "", |ui| {
                         crate::theme::checkbox(ui, &mut t.copy, "Create copy")
                     });
@@ -684,7 +715,11 @@ impl AppState {
                 );
             },
         );
+        if original {
+            self.place_at_original(dialog::panel_rect(ui.ctx()));
+        }
         if clear {
+            self.accept_place();
             self.clear_selection();
         }
         if let Some(m) = next {
@@ -692,6 +727,7 @@ impl AppState {
         } else if ok {
             self.transform_ok(mode, units);
         } else if cancel {
+            self.cancel_place();
             self.tools.transform.reset();
             self.set_tool(Tool::Select);
         }
@@ -704,7 +740,7 @@ mod tests {
     use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::Pick;
-    use locus_doc::{Document, Geom};
+    use locus_doc::{Command, Document, Geom};
 
     /// #492: Place ▸ Move on a reference picked in the Browser (nothing
     /// selected on the canvas): the command dialog names the reference in
@@ -1024,6 +1060,233 @@ mod tests {
                 c.undo();
                 assert!(middle(&c).distance(before) < 1e-9);
             }
+        }
+    }
+
+    /// One frame of the canvas with these events.
+    fn frame(c: &mut AppState, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, EVec2::new(1600.0, 1000.0))),
+            events,
+            ..egui::RawInput::default()
+        };
+        let settings = crate::settings::Settings::default();
+        let mut status = crate::views::canvas::Status::default();
+        let _ = ctx
+            .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+            .cleared();
+    }
+
+    fn press_enter(c: &mut AppState, ctx: &egui::Context) {
+        press(c, ctx, egui::Key::Enter);
+    }
+
+    fn press(c: &mut AppState, ctx: &egui::Context, key: egui::Key) {
+        for pressed in [true, false] {
+            let key = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(c, ctx, vec![key]);
+        }
+    }
+
+    /// A 20 × 10 rectangle with its four lines selected.
+    fn selected_rectangle() -> (AppState, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        frame(&mut c, &ctx, Vec::new());
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(20.0, 10.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let lines: Vec<_> = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Line { .. }))
+            .map(|(id, _)| id)
+            .collect();
+        c.selection.items.set_all(lines);
+        frame(&mut c, &ctx, Vec::new());
+        (c, ctx)
+    }
+
+    fn points(c: &AppState) -> Vec<Vec2> {
+        let entities = c.document().entities().iter();
+        entities
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Point { pos } => Some(pos),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #962: dragging a handle gives the drawing the keyboard, and Enter
+    /// then applies the move, turn or scale as one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn enter_applies_after_dragging_a_handle() {
+        let modes = [
+            TransformMode::Move,
+            TransformMode::Rotate,
+            TransformMode::Scale,
+        ];
+        // With the pointer left where the drag ended, and gone from the
+        // drawing, which still has the keyboard.
+        for (mode, away) in modes.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let (mut c, ctx) = selected_rectangle();
+            // Free of the rectangle's constraints, so that it can turn.
+            let held: Vec<_> = c.document().constraints().keys().copied().collect();
+            for id in held {
+                c.apply_reporting(&Command::RemoveConstraint { id });
+            }
+            frame(&mut c, &ctx, Vec::new());
+            let before = points(&c);
+            c.set_modify(Modify::Transform(mode));
+            frame(&mut c, &ctx, Vec::new());
+            let g = c.gizmo(mode, c.view.rect).unwrap();
+            let (from, to) = match mode {
+                TransformMode::Move => (g.origin, g.origin + EVec2::new(60.0, 40.0)),
+                TransformMode::Rotate => (g.knob(), g.origin + EVec2::new(0.0, -RING_PT)),
+                TransformMode::Scale => (g.corner(), g.corner() + EVec2::new(30.0, -30.0)),
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut c, &ctx, vec![egui::Event::PointerMoved(from)]);
+            frame(&mut c, &ctx, vec![button(from, true)]);
+            frame(&mut c, &ctx, vec![egui::Event::PointerMoved(to)]);
+            frame(&mut c, &ctx, vec![button(to, false)]);
+            frame(&mut c, &ctx, Vec::new());
+            assert!(!c.tools.transform.is_identity(mode), "{mode:?}: dragged");
+            assert_eq!(points(&c), before, "{mode:?}: not applied yet");
+
+            if away {
+                frame(&mut c, &ctx, vec![egui::Event::PointerGone]);
+            }
+            press_enter(&mut c, &ctx);
+            assert_eq!(c.modify(), None, "{mode:?} {away}: the tool closed");
+            assert_ne!(points(&c), before, "{mode:?}: applied");
+            c.undo();
+            assert_eq!(points(&c), before, "{mode:?}: one step");
+        }
+    }
+
+    /// #962: with a tool open, Enter is the tool's: it never turns into
+    /// Move. With none open it still opens Move (#642).
+    #[test]
+    fn enter_opens_move_only_when_no_tool_is_open() {
+        let move_tool = Modify::Transform(TransformMode::Move);
+        for m in Modify::ALL.into_iter().filter(|m| *m != move_tool) {
+            let (mut c, ctx) = selected_rectangle();
+            c.set_modify(m);
+            if c.modify() != Some(m) {
+                continue;
+            }
+            c.view.focus_canvas = true;
+            frame(&mut c, &ctx, Vec::new());
+            press_enter(&mut c, &ctx);
+            assert_ne!(c.modify(), Some(move_tool), "{m:?}");
+        }
+        let (mut c, ctx) = selected_rectangle();
+        c.view.focus_canvas = true;
+        frame(&mut c, &ctx, Vec::new());
+        press_enter(&mut c, &ctx);
+        assert_eq!(c.modify(), Some(move_tool));
+    }
+
+    /// #962: a boolean waiting for Enter gets it, with lines selected too
+    /// and the drawing holding the keyboard.
+    #[test]
+    fn enter_applies_a_boolean_with_lines_selected() {
+        let (mut c, ctx) = selected_rectangle();
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(10.0, 5.0), Vec2::new(30.0, 15.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        frame(&mut c, &ctx, Vec::new());
+        let area = |c: &AppState, x, y| c.region_at(Vec2::new(x, y));
+        let keys = [area(&c, 2.0, 2.0), area(&c, 28.0, 13.0)];
+        c.selection
+            .regions
+            .selected
+            .extend(keys.into_iter().flatten().take(1));
+        c.start_combine(locus_region::BoolOp::Subtract);
+        let other = area(&c, 28.0, 13.0);
+        c.combine_click(other);
+        assert!(c.selection.regions.combine.is_some());
+        assert!(!c.selection.items.is_empty());
+
+        c.view.focus_canvas = true;
+        let over = egui::Event::PointerMoved(c.view.rect.center());
+        frame(&mut c, &ctx, vec![over]);
+        press_enter(&mut c, &ctx);
+        assert_eq!(c.modify(), None);
+        assert_eq!(c.document().booleans().len(), 1);
+    }
+
+    /// #962: the Offset panel reads Enter by another path; it gets it too,
+    /// with lines selected and the pointer gone from the drawing.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn enter_applies_an_offset_with_the_pointer_away() {
+        let (mut c, ctx) = selected_rectangle();
+        c.set_modify(Modify::Offset);
+        let bottom = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| c.document().line(*id).is_some_and(|l| l.a.y == l.b.y))
+            .map(|(id, _)| id)
+            .unwrap();
+        let at = Pick::free(Vec2::new(10.0, 0.0));
+        c.tool_event(ToolEvent::Click(at), Some(bottom), Units::Mm);
+        c.tools.corner.text.offset = "2".to_owned();
+        assert!(c.tools.offset_draft.is_some());
+        let before = points(&c).len();
+
+        c.view.focus_canvas = true;
+        frame(&mut c, &ctx, vec![egui::Event::PointerGone]);
+        press_enter(&mut c, &ctx);
+        assert!(points(&c).len() > before, "{:?}", c.doc.notice);
+    }
+
+    /// #962: with the drawing holding the keyboard, Esc cancels just the
+    /// move, turn or scale; the selection stays, also when a second Esc
+    /// closes the tool.
+    #[test]
+    fn esc_cancels_the_move_and_keeps_the_selection() {
+        for mode in [
+            TransformMode::Move,
+            TransformMode::Rotate,
+            TransformMode::Scale,
+        ] {
+            let (mut c, ctx) = selected_rectangle();
+            let before = points(&c);
+            c.set_modify(Modify::Transform(mode));
+            c.tools.transform.set_typed(mode, 3.0);
+            c.view.focus_canvas = true;
+            frame(&mut c, &ctx, Vec::new());
+
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert!(c.tools.transform.is_identity(mode), "{mode:?}");
+            assert_eq!(c.modify(), Some(Modify::Transform(mode)), "{mode:?}");
+            assert_eq!(c.selection.items.iter().count(), 4, "{mode:?}");
+
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert_eq!(c.modify(), None, "{mode:?}");
+            assert_eq!(c.selection.items.iter().count(), 4, "{mode:?}");
+            assert_eq!(points(&c), before, "{mode:?}");
         }
     }
 }

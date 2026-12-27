@@ -110,6 +110,8 @@ pub struct ToolState {
     pub(crate) corner_drag: Option<CornerHandle>,
     /// Move/rotate/scale values, edited in the tool options.
     pub(crate) transform: TransformSettings,
+    /// An inserted drawing still being placed (#942).
+    pub(crate) placing: Option<crate::views::canvas::Placing>,
     /// Settings for the next text the Text tool places, and the fonts it can use (#180).
     pub(crate) text_settings: TextSettings,
     pub(crate) fonts: FontCatalog,
@@ -165,6 +167,7 @@ impl Default for ToolState {
             corner_resize: ResizePreview::default(),
             corner_drag: None,
             transform: TransformSettings::default(),
+            placing: None,
             text_settings: TextSettings::default(),
             fonts: FontCatalog::headless(),
             text_edit: None,
