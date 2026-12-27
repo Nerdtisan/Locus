@@ -481,10 +481,7 @@ impl Scene {
                 .entity(item.id)
                 .filter(|_| !item.text)
                 .and_then(|e| shape_of(doc, item.id, &e.geom));
-            match shape {
-                Some(s) => shapes.push((i, s)),
-                None => return None,
-            }
+            shapes.push((i, shape?));
         }
         let joined = !self.results.is_empty()
             && shapes.iter().any(|&(i, shape)| {

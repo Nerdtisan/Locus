@@ -187,6 +187,10 @@ impl Fits {
     }
 }
 
+/// One stroke to draw: its first curve, layer, style, what its triangles are
+/// made of, and the scene items its chain runs along.
+type Stroked = (EntityId, LayerId, Style, Of, Vec<(usize, bool)>);
+
 /// Does the preview stroke `item`'s curve? A boolean's replaced sources
 /// (#602) aren't stroked, nor is an outline the user hid (#698).
 fn stroked(doc: &Document, scene: &Scene, item: &Item) -> bool {
@@ -533,7 +537,7 @@ fn objects(
     scene: &Scene,
     strokes: Vec<DocStroke>,
     fits: &mut Fits,
-) -> Vec<(EntityId, LayerId, Style, Of, Vec<(usize, bool)>)> {
+) -> Vec<Stroked> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
     let mut shown: HashMap<EntityId, (usize, Vec<Seg>)> = HashMap::new();
