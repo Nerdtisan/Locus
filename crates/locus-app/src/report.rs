@@ -224,6 +224,8 @@ pub struct Shown {
     pub typing: bool,
     /// What the last button did.
     pub said: Option<&'static str>,
+    /// This window has been drawn, and its fold is now the user's.
+    placed: bool,
 }
 
 /// The folded "Report this" part of the window.
@@ -235,8 +237,12 @@ pub fn section(
 ) {
     let by_hand = report.by_hand;
     shown.typing = false;
+    // egui remembers the fold by its label: each new window starts its own
+    // way, folded after a crash and unfolded when asked for (#946).
+    let new = !std::mem::replace(&mut shown.placed, true);
     let header = egui::CollapsingHeader::new("Report this problem")
         .default_open(by_hand)
+        .open(new.then_some(by_hand))
         .show(ui, |ui| {
             let asked = ui.label("What were you doing?");
             // One height however much is typed: it scrolls (#946).

@@ -615,7 +615,10 @@ impl App {
                 #[cfg(target_arch = "wasm32")]
                 Shell::Mcp => {}
                 Shell::Preferences => self.preferences.open(),
+                Shell::New => self.files.new_document(ctx, &mut self.state),
+                Shell::Open => self.files.open_dialog(ctx, &mut self.state),
                 Shell::Save => self.files.save_now(&self.state),
+                Shell::SaveAs => self.files.save_as(&self.state),
                 // At the pointer, as Fusion's shortcut box (design §6.1).
                 Shell::MarkingMenu => {
                     let now = ctx.input(|i| i.time);
