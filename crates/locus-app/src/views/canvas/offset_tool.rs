@@ -12,6 +12,9 @@
 //! Enter or OK adds the offset recipe as one command (§11). Its distance
 //! stays an editable label on the canvas. Clicking an existing offset picks
 //! it for editing instead.
+//!
+//! Clicking a visible part of a joined shape's outline takes the whole
+//! shape (#939); a line the joined shape hides is not picked.
 
 use super::corner_dialog::field;
 use crate::render::Frame;
@@ -21,8 +24,8 @@ use crate::state::AppState;
 use crate::theme::LengthField as _;
 use egui::{Align2, FontId, PointerButton, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::recipe::RecipeKind;
-use locus_doc::{Command, Document, EntityId};
-use locus_geom::Vec2;
+use locus_doc::{BooleanId, Command, Document, EntityId};
+use locus_geom::{Arc, Circle, Line, Vec2};
 
 /// The arrow head's length on the offset curve, and the handle's grab
 /// radius (screen points).
@@ -36,8 +39,11 @@ const FLIP_PT: f32 = 22.0;
 pub struct OffsetDraft {
     /// The curve that was clicked.
     pub pick: EntityId,
-    /// The curves offset: the chain through `pick`, or `pick` alone.
+    /// The curves offset: the chain through `pick`, or `pick` alone. None
+    /// for a joined shape.
     pub sources: Vec<EntityId>,
+    /// The joined shape offset (#939), instead of curves.
+    pub of: Option<BooleanId>,
     /// The point on the picked curve nearest the click: the arrow's base.
     pub base: Vec2,
     /// Unit direction a positive distance goes at `base`.
@@ -81,23 +87,57 @@ pub(super) fn offset_shapes(
     super::pattern_tool::recipe_preview(doc, &cmd)
 }
 
-/// Which way a positive distance goes at `base`: towards the offset made
-/// with a small positive distance. The recipe's own sign rule (closed
-/// chains grow, open ones go left) decides, so the arrow always agrees with
-/// the result.
-pub(super) fn plus_direction(
-    doc: &Document,
-    sources: &[EntityId],
-    base: Vec2,
-    picked: &Shape,
-) -> Vec2 {
-    let probe = (picked.bbox().max - picked.bbox().min).length().max(1.0) * 0.01;
-    let shapes = offset_shapes(doc, sources, probe, true);
+/// A segment of an area's outline, as the canvas draws it.
+fn seg_shape(seg: &locus_region::Seg) -> Shape {
+    match *seg {
+        locus_region::Seg::Line { a, b } => Shape::Line(Line { a, b }),
+        locus_region::Seg::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } if sweep.abs() >= std::f64::consts::TAU - 1e-9 => {
+            Shape::Circle(Circle { center, radius })
+        }
+        locus_region::Seg::Arc { center, sweep, .. } => {
+            // Arcs run counter-clockwise (SPEC §4).
+            let (start, end) = if sweep > 0.0 {
+                (seg.start(), seg.end())
+            } else {
+                (seg.end(), seg.start())
+            };
+            Shape::Arc(Arc { center, start, end })
+        }
+    }
+}
+
+/// A segment of a joined shape's drawn outline, as the canvas draws it.
+fn drawn_shape(shape: &locus_export::pipeline::Shape) -> Shape {
+    use locus_export::pipeline::Shape as Out;
+    match *shape {
+        Out::Line(l) => Shape::Line(l),
+        Out::Arc(a) => Shape::Arc(a),
+        Out::Circle(c) => Shape::Circle(c),
+        Out::Cubic(c) => Shape::Cubic(c),
+    }
+}
+
+/// The point of `shapes` nearest `p`, and the shape it is on.
+fn nearest_of(shapes: impl Iterator<Item = Shape>, p: Vec2) -> Option<(Shape, Vec2)> {
     shapes
-        .iter()
-        .map(|s| closest(s, base))
-        .min_by(|a, b| a.distance(base).total_cmp(&b.distance(base)))
-        .map(|q| q - base)
+        .map(|s| (s, closest(&s, p)))
+        .min_by(|a, b| a.1.distance(p).total_cmp(&b.1.distance(p)))
+}
+
+/// How small a trial distance finds which way an offset of `picked` goes.
+fn probe(picked: &Shape) -> f64 {
+    (picked.bbox().max - picked.bbox().min).length().max(1.0) * 0.01
+}
+
+/// Which way the offset `shapes`, made a small way out, lies from `base`.
+fn towards(shapes: &[Shape], base: Vec2) -> Vec2 {
+    nearest_of(shapes.iter().copied(), base)
+        .map(|(_, q)| q - base)
         .filter(|d| d.length() > f64::EPSILON)
         .map_or(Vec2::new(0.0, 1.0), |d| d / d.length())
 }
@@ -196,10 +236,114 @@ pub(super) fn draw_offset_arrow(
 }
 
 impl AppState {
+    /// The curves an offset would make, of `of` or else of `sources`.
+    pub(super) fn shapes_offset(
+        &self,
+        of: Option<BooleanId>,
+        sources: &[EntityId],
+        distance: f64,
+        sharp: bool,
+    ) -> Vec<Shape> {
+        let Some(of) = of else {
+            return offset_shapes(self.doc.sketcher.document(), sources, distance, sharp);
+        };
+        // From the shape's result as it is: a scratch copy of the drawing
+        // would have to find every area again.
+        let Some(Ok(area)) = self.doc.sketcher.boolean_results().get(&of) else {
+            return Vec::new();
+        };
+        let join = if sharp {
+            locus_region::Join::Miter {
+                limit: locus_doc::offset::MITER_LIMIT,
+            }
+        } else {
+            locus_region::Join::Round
+        };
+        locus_region::offset(area, distance, join)
+            .loops
+            .iter()
+            .flat_map(|l| &l.edges)
+            .map(|e| seg_shape(&e.seg))
+            .collect()
+    }
+
+    /// Which way a positive distance goes at `base`, on `picked`.
+    pub(super) fn plus_at(
+        &self,
+        of: Option<BooleanId>,
+        sources: &[EntityId],
+        base: Vec2,
+        picked: &Shape,
+    ) -> Vec2 {
+        towards(&self.shapes_offset(of, sources, probe(picked), true), base)
+    }
+
+    /// The segments of joined shape `of`'s outline as drawn.
+    pub(super) fn joined_outline(&self, of: BooleanId) -> impl Iterator<Item = Shape> + '_ {
+        self.doc
+            .scene
+            .results
+            .iter()
+            .filter(move |r| r.tag.get() == of.get())
+            .flat_map(|r| &r.paths)
+            .flat_map(|p| &p.segs)
+            .map(|s| drawn_shape(&s.shape))
+    }
+
+    /// The joined shape whose drawn outline is under `at`: it, the piece of
+    /// outline and the point on it.
+    fn joined_at(&self, at: Vec2) -> Option<(BooleanId, Shape, Vec2)> {
+        let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
+        let booleans = self.doc.sketcher.document().booleans();
+        booleans
+            .keys()
+            .filter(|b| {
+                self.doc
+                    .scene
+                    .results
+                    .iter()
+                    .any(|r| r.tag.get() == b.get() && !r.style.stroke_off)
+            })
+            .filter_map(|&b| {
+                let (shape, base) = nearest_of(self.joined_outline(b), at)?;
+                Some((b, shape, base))
+            })
+            .filter(|(_, _, base)| base.distance(at) <= tol)
+            .min_by(|a, b| a.2.distance(at).total_cmp(&b.2.distance(at)))
+    }
+
+    /// Is curve `id` not drawn at `at`, because a joined shape hides it?
+    fn hidden_by_a_join(&self, id: EntityId, at: Vec2) -> bool {
+        let replaced = &self.doc.scene.replaced;
+        if replaced.curves.contains(&id) {
+            return true;
+        }
+        let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
+        replaced.kept.get(&id).is_some_and(|left| {
+            !left
+                .iter()
+                .any(|s| closest(&Shape::from(*s), at).distance(at) <= tol)
+        })
+    }
+
     /// A click with the Offset tool on curve `id` at `at`: pick an existing
     /// offset, or start a draft on the curve's chain.
     pub(crate) fn offset_click(&mut self, id: EntityId, at: Vec2, units: Units) {
         let doc = self.doc.sketcher.document();
+        // A joined shape's outline wins over a source line along it, though
+        // not over an offset of that same shape.
+        let joined = self.joined_at(at).filter(|(of, ..)| {
+            !doc.driven_by(id).is_some_and(|r| {
+                matches!(
+                    doc.recipe(r).map(|r| &r.kind),
+                    Some(RecipeKind::Offset { of: Some(b), .. }) if b == of
+                )
+            })
+        });
+        if let Some((of, shape, base)) = joined {
+            self.start_offset(id, Vec::new(), Some(of), base, &shape);
+            return;
+        }
         if let Some(rid) = doc.driven_by(id)
             && matches!(
                 doc.recipe(rid).map(|r| &r.kind),
@@ -211,6 +355,10 @@ impl AppState {
             self.edit_offset(rid, units);
             return;
         }
+        if self.hidden_by_a_join(id, at) {
+            self.doc.notice = Some("That line is hidden by the joined shape".to_owned());
+            return;
+        }
         let sources = self.offset_sources(id);
         if sources.is_empty() {
             self.doc.notice = Some("That curve can't be offset".to_owned());
@@ -218,23 +366,30 @@ impl AppState {
         }
         // The piece of the picked entity nearest the click: a text is many
         // outline pieces with one id (#347), so its handle sits by the click.
-        let Some((shape, base)) = self
-            .doc
-            .scene
-            .items
-            .iter()
-            .filter(|i| i.id == id)
-            .map(|i| (i.shape, closest(&i.shape, at)))
-            .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
-        else {
+        let pieces = self.doc.scene.items.iter().filter(|i| i.id == id);
+        let Some((shape, base)) = nearest_of(pieces.map(|i| i.shape), at) else {
             return;
         };
-        let plus = plus_direction(doc, &sources, base, &shape);
+        self.start_offset(id, sources, None, base, &shape);
+    }
+
+    /// Start a draft on `sources`, or on the joined shape `of`, its arrow at
+    /// `base` on `shape`.
+    fn start_offset(
+        &mut self,
+        id: EntityId,
+        sources: Vec<EntityId>,
+        of: Option<BooleanId>,
+        base: Vec2,
+        shape: &Shape,
+    ) {
+        let plus = self.plus_at(of, &sources, base, shape);
         self.selection.items.set_all(sources.iter().copied());
         self.tools.offset_pick = None;
         self.tools.offset_draft = Some(OffsetDraft {
             pick: id,
             sources,
+            of,
             base,
             plus,
             dragging: false,
@@ -292,7 +447,7 @@ impl AppState {
                 distance,
                 sharp: self.tools.corner.sharp,
                 expr,
-                of: None,
+                of: draft.of,
             },
             sources: draft.sources,
         };
@@ -444,12 +599,7 @@ impl AppState {
         if d.preview.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let shapes = offset_shapes(
-            self.doc.sketcher.document(),
-            &d.sources,
-            mm,
-            self.tools.corner.sharp,
-        );
+        let shapes = self.shapes_offset(d.of, &d.sources, mm, self.tools.corner.sharp);
         if let Some(draft) = self.tools.offset_draft.as_mut() {
             draft.preview = Some((key, shapes));
         }
@@ -493,7 +643,7 @@ impl AppState {
             .tools
             .offset_draft
             .as_ref()
-            .map(|d| (d.sources.len(), d.focus, d.pick));
+            .map(|d| (d.sources.len(), d.focus, d.pick, d.of.is_some()));
         if let Some(d) = self.tools.offset_draft.as_mut() {
             d.focus = false;
         }
@@ -529,7 +679,7 @@ impl AppState {
                 use super::dialog::{row, segmented, selection};
                 let c = &mut self.tools.corner;
                 match draft {
-                    Some((n, focus, _)) => {
+                    Some((n, focus, _, joined)) => {
                         row(ui, "Curves", |ui| {
                             let is_text = self
                                 .tools
@@ -538,7 +688,9 @@ impl AppState {
                                 .and_then(|d| d.sources.first())
                                 .and_then(|id| self.doc.sketcher.document().text(*id))
                                 .is_some();
-                            let text = if is_text {
+                            let text = if joined {
+                                "1 joined shape".to_owned()
+                            } else if is_text {
                                 "1 text".to_owned()
                             } else {
                                 super::dialog::count(n, "curve", "curves")
@@ -546,12 +698,22 @@ impl AppState {
                             cancel_pick = selection(ui, &text, true, false).1;
                         });
                         row(ui, "", |ui| {
-                            rechain =
-                                crate::theme::checkbox(ui, &mut c.offset_chain, "Chain selection")
+                            let mut whole = true;
+                            let on = if joined {
+                                &mut whole
+                            } else {
+                                &mut c.offset_chain
+                            };
+                            ui.add_enabled_ui(!joined, |ui| {
+                                rechain = crate::theme::checkbox(ui, on, "Chain selection")
                                     .on_hover_text(
                                         "Offset every curve joined end to end with the picked one",
                                     )
+                                    .on_disabled_hover_text(
+                                        "A joined shape's whole outline is always taken",
+                                    )
                                     .changed();
+                            });
                         });
                         row(ui, "Include", |ui| {
                             crate::views::recipes::include_boxes(
@@ -677,7 +839,7 @@ impl AppState {
         if let Some(rid) = remove {
             self.finish_offset(rid, false);
         }
-        if rechain && let Some((_, _, pick)) = draft {
+        if rechain && let Some((_, _, pick, _)) = draft {
             let sources = self.offset_sources(pick);
             self.selection.items.set_all(sources.iter().copied());
             if let Some(d) = self.tools.offset_draft.as_mut() {
@@ -958,6 +1120,133 @@ mod tests {
         let up = Vec2::new(0.0, 1.0);
         assert_eq!(handle_point(b, up, 3.0, None), Vec2::new(1.0, 4.0));
         assert_eq!(handle_point(b, up, 0.0, None), b);
+    }
+
+    /// Two 40 × 30 rectangles that overlap, joined, with the Offset tool on
+    /// (#939).
+    fn joined(keep_sources: bool) -> (AppState, BooleanId) {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+            let click = ToolEvent::Click(Pick::free(Vec2::new(p.0, p.1)));
+            c.tool_event(click, None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let targets = c
+            .doc
+            .sketcher
+            .regions()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        assert!(c.apply_reporting(&Command::AddBoolean {
+            boolean: locus_doc::Boolean {
+                op: locus_region::BoolOp::Union,
+                targets,
+                tools: Vec::new(),
+                result: Some(locus_doc::boolean::BooleanResult {
+                    style: Default::default(),
+                    keep_sources,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+            },
+        }));
+        let of = *c
+            .doc
+            .sketcher
+            .document()
+            .booleans()
+            .keys()
+            .next()
+            .expect("a union");
+        c.set_modify(Modify::Offset);
+        (c, of)
+    }
+
+    /// Click the Offset tool at `at`, on the curve the canvas would hit.
+    fn click(c: &mut AppState, at: Vec2) {
+        let tol = c.view.tol_pt / c.view.camera.pt_per_mm;
+        let id = crate::hit::pick_curve(&c.doc.scene.items, at, tol).expect("a curve");
+        c.tool_event(ToolEvent::Click(Pick::free(at)), Some(id), Units::Mm);
+    }
+
+    fn extent(shapes: &[Shape]) -> [f64; 4] {
+        let b = shapes
+            .iter()
+            .map(Shape::bbox)
+            .reduce(locus_geom::Aabb::union)
+            .expect("shapes");
+        [b.min.x, b.min.y, b.max.x, b.max.y].map(|v| (v * 1e3).round() / 1e3)
+    }
+
+    /// #939: a click on a visible part of a joined shape's outline takes the
+    /// whole shape, kept source lines along it or not; its preview is what
+    /// is committed, and it can be edited by its arrow and its dialog.
+    #[test]
+    fn a_click_on_a_joined_outline_takes_the_whole_shape() {
+        for keep in [false, true] {
+            let (mut c, of) = joined(keep);
+            click(&mut c, Vec2::new(10.0, 0.0));
+            let d = c.tools.offset_draft.clone().expect("a draft");
+            assert_eq!((d.of, d.sources.len()), (Some(of), 0), "keep {keep}");
+            assert!(d.plus.y < -0.99, "out of the shape: {:?}", d.plus);
+            c.tools.corner.text.offset = "2".to_owned();
+            c.refresh_offset_preview(Units::Mm);
+            let preview = c
+                .tools
+                .offset_draft
+                .as_ref()
+                .and_then(|d| d.preview.clone());
+            let preview = preview.expect("a preview").1;
+            assert_eq!(extent(&preview), [-2.0, -2.0, 62.0, 52.0]);
+            assert!(c.offset_ok(Units::Mm));
+            let rid = c.offset_selected().expect("picked for editing");
+            let out = |c: &AppState| {
+                let doc = c.doc.sketcher.document();
+                let shapes: Vec<Shape> = c
+                    .doc
+                    .scene
+                    .items
+                    .iter()
+                    .filter(|i| doc.driven_by(i.id) == Some(rid))
+                    .filter(|i| !matches!(i.shape, Shape::Point(_)))
+                    .map(|i| i.shape)
+                    .collect();
+                extent(&shapes)
+            };
+            assert_eq!(out(&c), [-2.0, -2.0, 62.0, 52.0]);
+            c.set_offset_params(rid, 3.0, true);
+            assert_eq!(out(&c), [-3.0, -3.0, 63.0, 53.0], "{:?}", c.doc.notice);
+            c.tools.offset_anchor = Some(Vec2::new(10.0, -3.0));
+            assert!(c.offset_edit_begin(rid));
+            c.offset_edit_drag_to(Vec2::new(10.0, -5.0), false);
+            assert!(c.offset_edit_release());
+            assert_eq!(out(&c), [-5.0, -5.0, 65.0, 55.0]);
+            let cmd = c.offset_command(rid, Some(1.0), "").expect("a command");
+            assert!(c.apply_reporting(&cmd));
+            assert_eq!(out(&c), [-1.0, -1.0, 61.0, 51.0]);
+        }
+    }
+
+    /// #939: a line the joined shape hides is not picked.
+    #[test]
+    fn a_hidden_line_is_not_picked() {
+        let (mut c, _) = joined(false);
+        // The first rectangle's right side, inside the second.
+        click(&mut c, Vec2::new(40.0, 20.0));
+        assert!(c.tools.offset_draft.is_none());
+        assert_eq!(
+            c.doc.notice.as_deref(),
+            Some("That line is hidden by the joined shape")
+        );
+        // Kept, it is drawn, so it is offset as any line.
+        let (mut c, _) = joined(true);
+        click(&mut c, Vec2::new(40.0, 20.0));
+        let d = c.tools.offset_draft.clone().expect("a draft");
+        assert_eq!((d.of, d.sources.len()), (None, 4));
     }
 
     /// #336: pressing the handle on the offset curve and dragging it, in

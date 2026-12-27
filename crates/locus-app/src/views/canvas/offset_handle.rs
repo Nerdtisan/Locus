@@ -9,9 +9,7 @@
 //! as it changes. A drag sets a plain number: an expression the distance had
 //! is replaced, as typing a number would, and undo brings it back.
 
-use super::offset_tool::{
-    GRAB_PT, closest, draw_offset_arrow, handle_point, offset_shapes, plus_direction,
-};
+use super::offset_tool::{GRAB_PT, closest, draw_offset_arrow, handle_point};
 use crate::render::Frame;
 use crate::scene::Shape;
 use crate::state::AppState;
@@ -98,14 +96,21 @@ impl AppState {
     fn offset_axis(&mut self, rid: RecipeId) -> Option<(Vec2, Vec2)> {
         let doc = self.doc.sketcher.document();
         let r = doc.recipe(rid)?;
-        let shapes: Vec<Shape> = self
-            .doc
-            .scene
-            .items
-            .iter()
-            .filter(|i| r.sources.contains(&i.id))
-            .map(|i| i.shape)
-            .collect();
+        let of = match r.kind {
+            RecipeKind::Offset { of, .. } => of,
+            _ => None,
+        };
+        let shapes: Vec<Shape> = match of {
+            Some(of) => self.joined_outline(of).collect(),
+            None => self
+                .doc
+                .scene
+                .items
+                .iter()
+                .filter(|i| r.sources.contains(&i.id))
+                .map(|i| i.shape)
+                .collect(),
+        };
         let anchor = self.tools.offset_anchor;
         let (shape, base) = match anchor {
             Some(a) => shapes
@@ -121,8 +126,7 @@ impl AppState {
         if let Some(a) = self.tools.offset_axis.as_ref().filter(|a| a.key == key) {
             return Some((a.base, a.plus));
         }
-        let sources = r.sources.clone();
-        let plus = plus_direction(doc, &sources, base, &shape);
+        let plus = self.plus_at(of, &r.sources.clone(), base, &shape);
         self.tools.offset_axis = Some(OffsetAxis { key, base, plus });
         Some((base, plus))
     }
@@ -181,11 +185,14 @@ impl AppState {
             return;
         }
         let doc = self.doc.sketcher.document();
-        let sources = doc
+        let (of, sources) = doc
             .recipe(e.rid)
-            .map(|r| r.sources.clone())
+            .map(|r| match r.kind {
+                RecipeKind::Offset { of, .. } => (of, r.sources.clone()),
+                _ => (None, r.sources.clone()),
+            })
             .unwrap_or_default();
-        let preview = offset_shapes(doc, &sources, mm, e.sharp);
+        let preview = self.shapes_offset(of, &sources, mm, e.sharp);
         if let Some(e) = self.tools.offset_edit.as_mut() {
             e.distance = mm;
             e.preview = preview;
@@ -199,8 +206,9 @@ impl AppState {
             return false;
         };
         let doc = self.doc.sketcher.document();
-        let Some(RecipeKind::Offset { distance, expr, .. }) =
-            doc.recipe(e.rid).map(|r| r.kind.clone())
+        let Some(RecipeKind::Offset {
+            distance, expr, of, ..
+        }) = doc.recipe(e.rid).map(|r| r.kind.clone())
         else {
             return false;
         };
@@ -210,7 +218,7 @@ impl AppState {
                 distance,
                 sharp: e.sharp,
                 expr: expr.clone(),
-                of: None,
+                of,
             },
         );
         if now == Some(e.distance) {
@@ -222,7 +230,7 @@ impl AppState {
                 distance: e.distance,
                 sharp: e.sharp,
                 expr: None,
-                of: None,
+                of,
             },
         })
     }
