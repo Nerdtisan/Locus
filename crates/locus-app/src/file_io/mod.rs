@@ -2984,6 +2984,101 @@ mod tests {
         assert_eq!(files.start_folder(), None);
     }
 
+    /// #732: the unsaved mark keeps its answer between changes, so every
+    /// way the drawing or the saved copy can change has to ask again. A kept
+    /// "not changed" would lose work.
+    #[test]
+    fn the_kept_unsaved_answer_follows_every_change() {
+        let dir = scratch("kept-answer");
+        let ctx = egui::Context::default();
+        let mut files = FileIo::new(&ctx, None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        files.baseline = canvas.document().clone().into();
+        files.path = Some(dir.join("drawing.lcs"));
+        // Asked twice, so the second is the kept answer.
+        fn ask(files: &FileIo, canvas: &AppState, want: bool, after: &str) {
+            assert_eq!(files.dirty(canvas), want, "{after}");
+            assert_eq!(files.dirty(canvas), want, "{after}, asked again");
+        }
+        let point = |canvas: &mut AppState, x| {
+            let id = locus_doc::EntityId::new(canvas.document().next_id());
+            assert!(canvas.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, 40.0),
+                },
+            }));
+            id
+        };
+        ask(&files, &canvas, false, "opening");
+        let p = point(&mut canvas, 1.0);
+        ask(&files, &canvas, true, "a change");
+        assert!(files.save(&canvas, false));
+        ask(&files, &canvas, false, "save");
+        point(&mut canvas, 2.0);
+        ask(&files, &canvas, true, "a change after saving");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo");
+        canvas.redo();
+        ask(&files, &canvas, true, "redo");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo again");
+
+        // A drag still held, then called off.
+        let from = canvas.document().point_pos(p).unwrap();
+        assert!(canvas.begin_drag(p, from));
+        ask(&files, &canvas, false, "a press that hasn't moved");
+        canvas
+            .doc
+            .sketcher
+            .drag_to(from + Vec2::new(5.0, 5.0))
+            .unwrap();
+        ask(&files, &canvas, true, "an open drag");
+        canvas.doc.sketcher.cancel_drag();
+        ask(&files, &canvas, false, "a cancelled drag");
+
+        // An insert being placed, then taken back as Esc does.
+        let inserted = locus_doc::file::save(&sample()).unwrap();
+        canvas.begin_place(inserted).unwrap();
+        ask(&files, &canvas, true, "placing");
+        canvas.cancel_place();
+        ask(&files, &canvas, false, "the placing cancelled");
+
+        files.perform(&ctx, &mut canvas, Action::New);
+        ask(&files, &canvas, false, "New");
+        point(&mut canvas, 3.0);
+        ask(&files, &canvas, true, "a change after New");
+
+        files.open_path(&mut canvas, dir.join("drawing.lcs"));
+        ask(&files, &canvas, false, "Open");
+        point(&mut canvas, 4.0);
+        ask(&files, &canvas, true, "a change after Open");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo after Open");
+
+        // Recovered work is unsaved until it is saved.
+        let copy = dir.join("copy.lcs");
+        std::fs::write(&copy, locus_doc::file::save(&sample()).unwrap()).unwrap();
+        let left = recovery::Leftover {
+            copy,
+            about: recovery::About {
+                name: None,
+                path: None,
+                written: 0,
+            },
+            file_is_newer: false,
+        };
+        assert!(files.recover(&mut canvas, left));
+        ask(&files, &canvas, true, "a recovery copy");
+        files.path = Some(dir.join("kept.lcs"));
+        assert!(files.save(&canvas, false));
+        ask(&files, &canvas, false, "saving what was recovered");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #964: undoing or redoing back to what was saved clears the unsaved
     /// dot, and leaving it brings it back.
     #[test]
