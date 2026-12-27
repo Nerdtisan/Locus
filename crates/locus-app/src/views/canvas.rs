@@ -936,6 +936,8 @@ impl AppState {
             } else {
                 egui::CursorIcon::Default
             });
+        }
+        if dialog::at_canvas(resp) {
             if (self.tools.corner_pick.is_some() || self.tools.corner_edit.is_some())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
@@ -1120,7 +1122,13 @@ impl AppState {
         if esc && !sel.is_empty() {
             self.clear_selection();
         }
-        if !sel.is_empty() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        // Enter opens Move only when no tool is waiting for it: this runs
+        // first, so it would take the key from an open one (#962).
+        let tool_open = self.modify().is_some() || self.selection.regions.combine.is_some();
+        if !tool_open
+            && !sel.is_empty()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+        {
             self.set_modify(Modify::Transform(crate::modify_tool::TransformMode::Move));
         }
         for _ in 0..take(&[Key::Plus, Key::Equals]) {
@@ -1623,7 +1631,7 @@ impl AppState {
                 self.clear_selection();
             }
         }
-        if resp.hovered()
+        if dialog::at_canvas(resp)
             && ui.input(|i| i.key_pressed(egui::Key::Enter))
             && self.selection.regions.combine.is_some()
         {
