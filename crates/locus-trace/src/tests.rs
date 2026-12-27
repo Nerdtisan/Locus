@@ -380,7 +380,7 @@ mod choosing {
             60,
             rgba,
             count,
-            &[],
+            &Picking::default(),
             Filters::default(),
             &Limits::default(),
             &mut Budget::new(u64::MAX),
@@ -517,7 +517,16 @@ mod choosing {
         let rgba = image(ring);
         let off = Filters::default();
         let limits = Limits::default();
-        let short = find_colours(60, 60, &rgba, 2, &[], off, &limits, &mut Budget::new(100));
+        let short = find_colours(
+            60,
+            60,
+            &rgba,
+            2,
+            &Picking::default(),
+            off,
+            &limits,
+            &mut Budget::new(100),
+        );
         assert_eq!(short.unwrap_err(), TraceError::Budget);
         let p = palette(&rgba, 2);
         let params = Params {
@@ -529,18 +538,198 @@ mod choosing {
         assert_eq!(short.unwrap_err(), TraceError::Budget);
     }
 
-    fn with_picked(rgba: &[u8], count: u8, picked: &[[u8; 3]]) -> Palette {
+    fn asked(rgba: &[u8], count: u8, picking: &Picking<'_>, filters: Filters) -> Palette {
         find_colours(
             60,
             60,
             rgba,
             count,
-            picked,
-            Filters::default(),
+            picking,
+            filters,
             &Limits::default(),
             &mut Budget::new(u64::MAX),
         )
         .unwrap()
+    }
+
+    /// `count` colours in all, the picked ones among them.
+    fn with_picked(rgba: &[u8], count: u8, picked: &[[u8; 3]]) -> Palette {
+        let picking = Picking {
+            colours: picked,
+            rest: Rest::Fill,
+            only: false,
+        };
+        asked(rgba, count, &picking, Filters::default())
+    }
+
+    const YELLOW: [u8; 4] = [240, 210, 40, 255];
+    const GREEN: [u8; 4] = [30, 160, 60, 255];
+
+    /// Blue, red and yellow blocks on white, and a small green dot in the
+    /// blue one.
+    fn five(x: u32, y: u32) -> [u8; 4] {
+        let block = |x0: u32, y0: u32| (x0..x0 + 22).contains(&x) && (y0..y0 + 22).contains(&y);
+        if (12..16).contains(&x) && (12..16).contains(&y) {
+            GREEN
+        } else if block(4, 4) {
+            BLUE
+        } else if block(34, 4) {
+            RED
+        } else if block(4, 34) {
+            YELLOW
+        } else {
+            WHITE
+        }
+    }
+
+    fn only(rgba: &[u8], count: u8, picked: &[[u8; 3]], filters: Filters) -> Traced {
+        let picking = Picking {
+            colours: picked,
+            rest: Rest::Add,
+            only: true,
+        };
+        traced(&asked(rgba, count, &picking, filters), None, None)
+    }
+
+    /// Least and most x and y of every point of `group`.
+    fn extent(group: &Group) -> [f64; 4] {
+        let mut e = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for s in group.paths.iter().flat_map(|p| &p.segments) {
+            let ends = match *s {
+                Seg::Line(a, b) => [a, b],
+                Seg::Cubic(a, _, _, b) => [a, b],
+            };
+            for p in ends {
+                e = [e[0].min(p.x), e[1].min(p.y), e[2].max(p.x), e[3].max(p.y)];
+            }
+        }
+        e
+    }
+
+    #[test]
+    fn a_pick_that_is_not_listed_adds_one_and_moves_no_other_colour() {
+        let rgba = image(five);
+        let before: Vec<[u8; 3]> = palette(&rgba, 4).found().iter().map(|f| f.colour).collect();
+        assert!(!before.contains(&rgb(GREEN)), "{before:?}");
+        let picking = Picking {
+            colours: &[rgb(GREEN)],
+            ..Picking::default()
+        };
+        let p = asked(&rgba, 4, &picking, Filters::default());
+        assert_eq!(p.rest(), before);
+        assert_eq!(p.found().len(), 5);
+        assert_eq!(p.merged(), 0);
+        // Held, the same again.
+        let held = Picking {
+            rest: Rest::Held(p.rest()),
+            ..picking
+        };
+        assert_eq!(
+            colours(&asked(&rgba, 9, &held, Filters::default())),
+            colours(&p)
+        );
+    }
+
+    #[test]
+    fn a_pick_that_is_listed_leaves_the_number() {
+        let rgba = image(touching);
+        let picking = Picking {
+            colours: &[rgb(RED)],
+            ..Picking::default()
+        };
+        let p = asked(&rgba, 3, &picking, Filters::default());
+        assert_eq!(p.merged(), 1);
+        assert_eq!(p.found().len(), 3);
+    }
+
+    #[test]
+    fn at_sixteen_a_pick_takes_the_place_of_the_nearest() {
+        let held: Vec<[u8; 3]> = (0..16).map(|i| [i * 16, 0, 0]).collect();
+        let picking = Picking {
+            colours: &[[81, 30, 0]],
+            rest: Rest::Held(&held),
+            only: false,
+        };
+        let p = asked(&image(touching), 16, &picking, Filters::default());
+        assert_eq!(p.dropped(), Some([80, 0, 0]));
+        assert_eq!(p.found().len(), 16);
+    }
+
+    #[test]
+    fn only_the_picked_colours_leaves_out_all_else() {
+        let rgba = image(five);
+        for count in [2, 4, 9] {
+            let t = only(&rgba, count, &[rgb(GREEN)], Filters::default());
+            assert_eq!(t.groups.len(), 1, "{count}");
+            assert_eq!(t.groups[0].paths.len(), 1, "{count}");
+            let e = extent(&t.groups[0]);
+            assert!((e[2] - e[0] - 4.0).abs() < 1.5, "{e:?}");
+        }
+        let t = only(&rgba, 2, &[rgb(RED), rgb(YELLOW)], Filters::default());
+        assert_eq!(t.groups.len(), 2);
+        assert!(t.groups.iter().all(|g| g.paths.len() == 1));
+    }
+
+    #[test]
+    fn a_grainy_picture_keeps_the_picked_area_whole() {
+        for grain in [4u32, 10, 18, 28] {
+            // The same every run: scattered, not random.
+            let rgba = image(|x, y| {
+                let c = five(x, y);
+                let n = |k: u32| {
+                    let h = (x * 374_761 + y * 668_265 + k * 2_246_822).wrapping_mul(2_654_435_761);
+                    i32::try_from((h >> 16) % (2 * grain + 1)).unwrap() - grain as i32
+                };
+                let v = |k: usize| (i32::from(c[k]) + n(k as u32)).clamp(0, 255) as u8;
+                [v(0), v(1), v(2), c[3]]
+            });
+            for count in [2, 4] {
+                let t = only(&rgba, count, &[rgb(RED)], Filters::default());
+                assert_eq!(t.groups.len(), 1, "grain {grain}, {count}");
+                assert_eq!(t.groups[0].paths.len(), 1, "grain {grain}, {count}");
+                let e = extent(&t.groups[0]);
+                assert!((e[2] - e[0] - 22.0).abs() < 2.0, "grain {grain}: {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_two_close_blues_only_the_picked_one_is_traced() {
+        const PALE: [u8; 4] = [50, 90, 230, 255];
+        let rgba = image(|x, y| match (inside(x, y, 10, 50), x < 30) {
+            (true, true) => BLUE,
+            (true, false) => PALE,
+            _ => WHITE,
+        });
+        for count in [2, 3, 6] {
+            let t = only(&rgba, count, &[rgb(BLUE)], Filters::default());
+            let e = extent(&t.groups[0]);
+            assert!((e[2] - e[0] - 20.0).abs() < 1.5, "{count}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn a_soft_edge_is_where_it_is_with_every_colour_traced() {
+        let rgba = image(five);
+        for radius in [1, 2, 3] {
+            let soft = Filters {
+                low: Some(radius),
+                ..Filters::default()
+            };
+            let all = traced(&asked(&rgba, 5, &Picking::default(), soft), None, None);
+            for pick in [RED, BLUE, YELLOW] {
+                let one = only(&rgba, 2, &[rgb(pick)], soft);
+                let near = |c: [u8; 3]| (0..3).all(|i| c[i].abs_diff(pick[i]) < 30);
+                let want = extent(all.groups.iter().find(|g| near(g.colour)).unwrap());
+                let got = extent(&one.groups[0]);
+                for i in 0..4 {
+                    assert!(
+                        (got[i] - want[i]).abs() <= 1.0,
+                        "radius {radius}, {pick:?}: {got:?} not {want:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn colours(p: &Palette) -> Vec<([u8; 3], bool)> {
@@ -581,7 +770,6 @@ mod choosing {
 
     #[test]
     fn a_small_detail_automatic_finding_misses_is_kept_once_picked() {
-        const GREEN: [u8; 4] = [30, 160, 60, 255];
         // A dot of 9 pixels in 3600: too small to be found.
         let rgba = image(|x, y| {
             if (2..5).contains(&x) && (2..5).contains(&y) {

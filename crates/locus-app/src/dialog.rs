@@ -48,6 +48,8 @@ pub struct Dialog<'open> {
     min_size: Vec2,
     front: bool,
     short: bool,
+    /// Where it opens: see [`Dialog::beside`].
+    beside: Option<egui::Rect>,
 }
 
 impl<'open> Dialog<'open> {
@@ -62,6 +64,7 @@ impl<'open> Dialog<'open> {
             min_size: MIN_SIZE,
             front: false,
             short: false,
+            beside: None,
         }
     }
 
@@ -144,6 +147,14 @@ impl<'open> Dialog<'open> {
     /// focus from whatever program the user is in.
     pub fn front(mut self, asked: bool) -> Self {
         self.front = asked;
+        self
+    }
+
+    /// Open beside `avoid`, in the main window's points, where the main
+    /// window has room for it, so that it isn't covered. With no room it
+    /// opens where it was last left.
+    pub fn beside(mut self, avoid: egui::Rect) -> Self {
+        self.beside = Some(avoid);
         self
     }
 
@@ -292,10 +303,19 @@ impl<'open> Dialog<'open> {
         // the builder doesn't change (which would move the window) while
         // the main window moves.
         let (main, frame) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+        // Where it was last left, from the main window's corner.
+        let left_key = Id::unique(id).with("left");
+        let avoid = self.beside;
         let pos = ctx.data_mut(|d| {
+            let left = d.get_persisted::<Vec2>(left_key);
             *d.get_temp_mut_or_insert_with(pos_key, || {
                 main.map_or(Pos2::new(200.0, 200.0), |r| {
-                    opening_place(r, frame.unwrap_or(r), size)
+                    let frame = frame.unwrap_or(r);
+                    match avoid {
+                        None => opening_place(r, frame, size),
+                        Some(avoid) => beside(r, avoid.translate(r.min.to_vec2()), size)
+                            .unwrap_or_else(|| reopening_place(r, frame, size, left)),
+                    }
                 })
             })
         });
@@ -351,6 +371,14 @@ impl<'open> Dialog<'open> {
                         ViewportCommand::InnerSize(want),
                     );
                 }
+            }
+            if avoid.is_some()
+                && !hidden
+                && let Some(frame) = frame
+                && let Some(at) = ui.input(|i| i.viewport().outer_rect.map(|r| r.min))
+            {
+                ui.ctx()
+                    .data_mut(|d| d.insert_persisted(left_key, at - frame.min));
             }
             if remember && let Some(now) = ui.input(|i| i.viewport().inner_rect.map(|r| r.size())) {
                 ui.ctx().data_mut(|d| d.insert_persisted(size_key, now));
@@ -1343,6 +1371,35 @@ fn opening_place(inside: egui::Rect, frame: egui::Rect, size: Vec2) -> Pos2 {
     centred(inside, size).max(frame.min)
 }
 
+/// The gap left between a window and what it opens beside.
+const BESIDE_GAP: f32 = 12.0;
+
+/// A place for a `size` window right or else left of `avoid`, inside the
+/// main window's `inside`, level with its top. `None` with no room.
+fn beside(inside: egui::Rect, avoid: egui::Rect, size: Vec2) -> Option<Pos2> {
+    let right = avoid.max.x + BESIDE_GAP;
+    let left = avoid.min.x - BESIDE_GAP - size.x;
+    let x = if right >= inside.min.x && right + size.x <= inside.max.x {
+        right
+    } else if left >= inside.min.x && left + size.x <= inside.max.x {
+        left
+    } else {
+        return None;
+    };
+    let lowest = (inside.max.y - size.y).max(inside.min.y);
+    Some(Pos2::new(x, avoid.min.y.clamp(inside.min.y, lowest)))
+}
+
+/// Where it was `left`, from the main window's corner, else as it first
+/// opens. Never higher or further left than that corner (#912).
+fn reopening_place(inside: egui::Rect, frame: egui::Rect, size: Vec2, left: Option<Vec2>) -> Pos2 {
+    // Stored data is untrusted: no further off than a window is large.
+    match left.filter(|v| v.x.is_finite() && v.y.is_finite()) {
+        Some(v) => frame.min + v.clamp(Vec2::ZERO, MAX_SIZE),
+        None => opening_place(inside, frame, size),
+    }
+}
+
 /// The top-left that centres a `size` window on `parent`.
 fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
     parent.center() - size / 2.0
@@ -1352,6 +1409,27 @@ fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    #[test]
+    fn a_window_opens_beside_what_it_is_about() {
+        let inside = egui::Rect::from_min_size(Pos2::new(100.0, 100.0), vec2(1400.0, 900.0));
+        let size = vec2(440.0, 560.0);
+        let at = |x0: f32, x1: f32, y: f32| {
+            let avoid = egui::Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + 200.0));
+            beside(inside, avoid, size)
+        };
+        assert_eq!(at(300.0, 700.0, 250.0), Some(Pos2::new(712.0, 250.0)));
+        assert_eq!(at(900.0, 1400.0, 250.0), Some(Pos2::new(448.0, 250.0)));
+        assert_eq!(at(300.0, 1400.0, 250.0), None);
+        // Kept inside, top and bottom.
+        assert_eq!(at(300.0, 700.0, 20.0).map(|p| p.y), Some(100.0));
+        assert_eq!(at(300.0, 700.0, 900.0).map(|p| p.y), Some(440.0));
+        let frame = egui::Rect::from_min_size(Pos2::new(92.0, 60.0), vec2(1416.0, 948.0));
+        let back = |left| reopening_place(inside, frame, size, left);
+        assert_eq!(back(Some(vec2(20.0, 30.0))), Pos2::new(112.0, 90.0));
+        assert_eq!(back(Some(vec2(-500.0, -5.0))), frame.min);
+        assert_eq!(back(Some(vec2(f32::NAN, 0.0))), back(None));
+    }
 
     /// #458: an OS window is hidden only on the pass it (re)opens.
     #[test]
