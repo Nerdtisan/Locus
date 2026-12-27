@@ -214,7 +214,7 @@ fn curves<'a>(
         .items
         .iter()
         .filter(|i: &&Item| !matches!(i.shape, Shape::Point(_)) && i.handle.is_none())
-        .filter_map(move |i| Some((Curve::Item(i.id), layer(i.id)?, i.shape.clone())));
+        .filter_map(move |i| Some((Curve::Item(i.id), layer(i.id)?, i.shape)));
     let left = scene.replaced.kept.iter().flat_map(move |(id, left)| {
         layer(*id).into_iter().flat_map(move |l| {
             left.iter()
