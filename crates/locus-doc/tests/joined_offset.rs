@@ -7,7 +7,7 @@ use locus_doc::boolean::BooleanResult;
 use locus_doc::recipe::RecipeKind;
 use locus_doc::region_fill::RegionFill;
 use locus_doc::style::{Fill, Stroke};
-use locus_doc::{Boolean, Command, Document, EntityId, Geom, RecipeId, Sketcher};
+use locus_doc::{Boolean, Command, Constraint, Document, EntityId, Geom, RecipeId, Sketcher};
 use locus_geom::Vec2;
 use locus_region::{Area, BoolOp, Join, RegionKey};
 
@@ -570,4 +570,103 @@ fn the_solve_state_is_right_after_the_offset_is_written() {
     .unwrap();
     let fresh = Sketcher::new(s.document().clone());
     assert_eq!(s.state(), fresh.state());
+}
+
+/// A change made to a drawing with a joined offset.
+#[derive(Debug, Clone, Copy)]
+enum Edit {
+    /// Drag one circle's centre by so much.
+    Drag(usize, i32, i32),
+    Radius(usize, u32),
+    Undo,
+    Redo,
+    /// Pin a point, or hold the loose line flat.
+    Constrain(usize),
+    Unconstrain(usize),
+}
+
+fn any_edit() -> impl proptest::strategy::Strategy<Value = Edit> {
+    use proptest::prelude::*;
+    prop_oneof![
+        (0usize..2, -12i32..12, -12i32..12).prop_map(|(c, x, y)| Edit::Drag(c, x, y)),
+        (0usize..2, 4u32..16).prop_map(|(c, r)| Edit::Radius(c, r)),
+        Just(Edit::Undo),
+        Just(Edit::Redo),
+        (0usize..5).prop_map(Edit::Constrain),
+        (0usize..5).prop_map(Edit::Unconstrain),
+    ]
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    /// The looks after an edit that carry sources and write offsets don't run
+    /// the solver again (#939); status, degrees of freedom and which lines are
+    /// fixed must still read as a fresh analysis of the drawing would.
+    #[test]
+    fn the_solve_state_matches_a_fresh_one_after_any_edit(
+        edits in proptest::collection::vec(any_edit(), 1..12),
+    ) {
+        let mut s = Sketcher::new(Document::new());
+        let circles = [circle(&mut s, 0.0, 10.0), circle(&mut s, 14.0, 8.0)];
+        let ends = [pt(&mut s, -30.0, 20.0), pt(&mut s, -5.0, 23.0)];
+        let line = add(&mut s, Geom::Line { start: ends[0], end: ends[1] });
+        let targets = s.regions().iter().map(|r| r.key.clone()).collect();
+        let of = union(&mut s, targets);
+        s.apply(&Command::SetBooleanFollow { id: of, on: true }).unwrap();
+        s.apply(&Command::AddRecipe {
+            kind: RecipeKind::Offset { distance: 1.0, sharp: true, expr: None, of: Some(of) },
+            sources: Vec::new(),
+        })
+        .unwrap();
+        let pins = [circles[0].1, circles[1].1, ends[0], ends[1]];
+        let mut held = [None; 5];
+        for edit in edits {
+            // A refusal (nothing to undo, a redundant constraint) changes
+            // nothing, and the state must still be right.
+            match edit {
+                Edit::Drag(c, x, y) => {
+                    let centre = circles[c].1;
+                    let Some(at) = s.document().point_pos(centre) else { continue };
+                    if s.begin_drag(centre).is_ok() {
+                        let to = at + Vec2::new(f64::from(x), f64::from(y));
+                        let _ = s.drag_to(to);
+                        s.end_drag().unwrap();
+                    }
+                }
+                Edit::Radius(c, r) => {
+                    let (id, center) = circles[c];
+                    let geom = Geom::Circle { center, radius: f64::from(r) };
+                    let _ = s.apply(&Command::ModifyEntity { id, geom });
+                }
+                Edit::Undo => {
+                    let _ = s.undo();
+                }
+                Edit::Redo => {
+                    let _ = s.redo();
+                }
+                Edit::Constrain(n) => {
+                    let constraint = pins.get(n).map_or(
+                        Constraint::Horizontal { line },
+                        |&point| Constraint::Fix { point },
+                    );
+                    if let Ok(a) = s.apply(&Command::AddConstraint { constraint }) {
+                        held[n] = a.constraints.first().copied();
+                    }
+                }
+                Edit::Unconstrain(n) => {
+                    if let Some(id) = held[n].take() {
+                        let _ = s.apply(&Command::RemoveConstraint { id });
+                    }
+                }
+            }
+            let fresh = Sketcher::new(s.document().clone());
+            let (now, want) = (s.state(), fresh.state());
+            proptest::prop_assert_eq!(now.status, want.status, "after {:?}", edit);
+            proptest::prop_assert_eq!(now.dof, want.dof, "after {:?}", edit);
+            proptest::prop_assert_eq!(&now.fully_constrained, &want.fully_constrained);
+            proptest::prop_assert_eq!(&now.redundant, &want.redundant);
+            proptest::prop_assert_eq!(&now.conflicts, &want.conflicts);
+        }
+    }
 }
