@@ -175,7 +175,7 @@ Each entity carries:
 ### Layer rules (decided)
 1. **Constraints reference `EntityId`s only, never layers.** Moving an entity between layers preserves all constraints.
 2. **Hide** has no solver effect.
-3. **Lock** → that layer's geometry is treated as **fixed** by the solver. Before locking, check for constraints from unlocked layers that would become over-constrained/conflicting; warn and list them.
+3. **Lock** → that layer's geometry is treated as **fixed** by the solver. Before locking, check for constraints from unlocked layers that would become over-constrained/conflicting; warn and list them. **Picking (#950):** anything unlocked under the pointer wins over anything locked. A locked object can still be picked on purpose (a click where nothing else is, its Objects row, Select layer, stepping with `]`), but takes no drag (the drag draws a selection box), and what gathers by sweeping leaves it out: the selection box, Select all, Select chain from an unlocked curve, Select all regions.
 4. **Delete layer** → warn, listing every constraint that will be dropped (with the entities on other layers they touch). Deletion is **one atomic undoable command** restoring layer, geometry and all dropped constraints together.
 5. Never silently drop or modify constraints.
 

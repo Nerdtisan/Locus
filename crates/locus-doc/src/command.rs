@@ -3229,9 +3229,21 @@ impl Editor {
 
     /// Write solver output without an undo step, e.g. the first solve after
     /// opening a file (SPEC §10: stored positions are derived state).
-    pub(crate) fn apply_solution_unrecorded(&mut self, sol: &Solution) -> Result<(), DocError> {
+    ///
+    /// Returns the entities it changed.
+    pub(crate) fn apply_solution_unrecorded(
+        &mut self,
+        sol: &Solution,
+    ) -> Result<Vec<EntityId>, DocError> {
         let mut patches = Vec::new();
-        solution_patches(&mut self.doc, sol, &mut patches)
+        solution_patches(&mut self.doc, sol, &mut patches)?;
+        Ok(patches
+            .iter()
+            .filter_map(|p| match p {
+                Patch::Entity { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect())
     }
 }
 

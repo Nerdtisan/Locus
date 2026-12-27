@@ -37,6 +37,9 @@ pub struct Item {
     pub id: EntityId,
     pub shape: Shape,
     pub construction: bool,
+    /// On a locked layer: it gives way to anything that can be changed when
+    /// picking, and a sweep leaves it out (§4, #950).
+    pub locked: bool,
     /// Drawn in the fully-constrained colour (SPEC §5): see [`Scene::build`].
     pub constrained: bool,
     /// A point that belongs to a line, circle or arc (an endpoint or centre).
@@ -131,6 +134,21 @@ pub struct Scene {
     /// Source lines of joined shapes whose outlines are all hidden (#878):
     /// drawn as hidden outlines are.
     pub hidden_sources: HashSet<EntityId>,
+    /// The boxes of [`Scene::results`] together.
+    results_bounds: Option<Aabb>,
+    /// Which items each entity shapes, for [`Scene::patch`]: made on a
+    /// drag's first movement and gone with the scene.
+    users: Option<Users>,
+}
+
+/// What [`Scene::patch`] looks up.
+#[derive(Clone, Debug, Default)]
+struct Users {
+    /// An item's own entity and its points, to the items.
+    items: HashMap<EntityId, Vec<usize>>,
+    /// Text on a path follows its path by way of its outline, which the items
+    /// don't show: then only a full build will do.
+    text_on_path: bool,
 }
 
 /// A boolean's result as the stroke preview draws it (#602): its loops on
@@ -360,6 +378,7 @@ impl Scene {
                                 id,
                                 shape,
                                 construction,
+                                locked: doc.layer(e.layer).is_some_and(|l| l.locked),
                                 constrained,
                                 owned_point: false,
                                 derived_point: false,
@@ -372,21 +391,8 @@ impl Scene {
                     }
                     continue;
                 }
-                Geom::Point { pos } => Shape::Point(pos),
-                Geom::Line { .. } => match doc.line(id) {
-                    Some(l) => Shape::Line(l),
-                    None => continue,
-                },
-                Geom::Circle { .. } => match doc.circle(id) {
-                    Some(c) => Shape::Circle(c),
-                    None => continue,
-                },
-                Geom::Arc { .. } => match doc.arc(id) {
-                    Some(a) => Shape::Arc(a),
-                    None => continue,
-                },
-                Geom::Bezier { .. } => match doc.cubic(id) {
-                    Some(c) => Shape::Cubic(c),
+                _ => match shape_of(doc, id, &e.geom) {
+                    Some(s) => s,
                     None => continue,
                 },
             };
@@ -397,6 +403,7 @@ impl Scene {
                 id,
                 shape,
                 construction: e.construction,
+                locked: doc.layer(e.layer).is_some_and(|l| l.locked),
                 constrained,
                 owned_point: matches!(shape, Shape::Point(_)) && owned.contains(&id),
                 derived_point: matches!(shape, Shape::Point(_)) && derived.contains(&id),
@@ -415,73 +422,7 @@ impl Scene {
             });
         }
 
-        let mut annots = Vec::new();
-        let mut slots: HashMap<EntityId, u8> = HashMap::new();
-        for (&cid, c) in doc.constraints() {
-            // Nothing marks geometry that isn't drawn: a hidden layer's
-            // (#358), or construction geometry while it is hidden.
-            let off = |r: &EntityId| {
-                doc.entity(*r).is_some_and(|e| {
-                    (!construction && e.construction)
-                        || doc.layer(e.layer).is_some_and(|l| !l.visible)
-                })
-            };
-            if c.references().iter().any(|r| off(r) || parked.contains(r)) {
-                continue;
-            }
-            if let Some(symbol) = glyph_symbol(c) {
-                if let Some(&first) = c.references().first()
-                    && let Some(at) = Self::anchor(doc, first)
-                {
-                    let slot = slots.entry(first).or_insert(0);
-                    annots.push(Annot::Glyph {
-                        id: cid,
-                        at,
-                        slot: *slot,
-                        symbol,
-                    });
-                    *slot = slot.saturating_add(1);
-                }
-                continue;
-            }
-            let pos = |id| Self::anchor(doc, id);
-            let dim = c.dimension();
-            let kind = match c {
-                Constraint::Distance { a, b, .. } => pos(*a)
-                    .zip(pos(*b))
-                    .map(|(a, b)| DimKind::Distance { a, b }),
-                Constraint::HorizontalDistance { a, b, .. } => pos(*a)
-                    .zip(pos(*b))
-                    .map(|(a, b)| DimKind::Horizontal { a, b }),
-                Constraint::VerticalDistance { a, b, .. } => pos(*a)
-                    .zip(pos(*b))
-                    .map(|(a, b)| DimKind::Vertical { a, b }),
-                // Drawn on the edge being measured, not the centreline (#240).
-                Constraint::Radius { curve, .. } => {
-                    curve_centre(doc, *curve).map(|(center, radius)| DimKind::Radius {
-                        center,
-                        radius: radius - doc.edge_offset(c),
-                    })
-                }
-                Constraint::Diameter { curve, .. } => {
-                    curve_centre(doc, *curve).map(|(center, radius)| DimKind::Diameter {
-                        center,
-                        radius: radius - doc.edge_offset(c) / 2.0,
-                    })
-                }
-                Constraint::Angle { a, .. } => pos(*a).map(|at| DimKind::Angle { at }),
-                _ => None,
-            };
-            if let (Some(kind), Some(dim)) = (kind, dim) {
-                annots.push(Annot::Dim {
-                    id: cid,
-                    kind,
-                    value: dim.value,
-                    driven: dim.driven,
-                    edge: dim.edge,
-                });
-            }
-        }
+        let annots = annots_of(doc, construction, &parked);
         Self {
             items,
             annots,
@@ -489,6 +430,8 @@ impl Scene {
             replaced: std::sync::Arc::default(),
             results: Vec::new(),
             hidden_sources: HashSet::new(),
+            results_bounds: None,
+            users: None,
             unstroked: doc
                 .entities()
                 .iter()
@@ -496,6 +439,77 @@ impl Scene {
                 .map(|(id, _)| id)
                 .collect(),
         }
+    }
+
+    /// Brings the scene up to date after a drag frame that changed only the
+    /// positions of the points, and radii of the circles, in `moved` (#732),
+    /// as building it again would. The joined shapes' outlines are kept
+    /// unless one of `moved`'s curves is a source of one or comes near one:
+    /// regions wait for the drag to end, so nothing else changes them.
+    ///
+    /// False when it can't tell, leaving the scene as it was: build it again.
+    pub fn patch(
+        &mut self,
+        doc: &Document,
+        construction: bool,
+        moved: &[EntityId],
+        regions: &[locus_region::Region],
+    ) -> bool {
+        let users = self.users.get_or_insert_with(|| users_of(doc, &self.items));
+        if users.text_on_path {
+            return false;
+        }
+        let touched: BTreeSet<usize> = moved
+            .iter()
+            .filter_map(|id| users.items.get(id))
+            .flatten()
+            .copied()
+            .collect();
+        let mut shapes = Vec::with_capacity(touched.len());
+        for &i in &touched {
+            let item = &self.items[i];
+            let shape = doc
+                .entity(item.id)
+                .filter(|_| !item.text)
+                .and_then(|e| shape_of(doc, item.id, &e.geom));
+            match shape {
+                Some(s) => shapes.push((i, s)),
+                None => return false,
+            }
+        }
+        let joined = !self.results.is_empty()
+            && shapes.iter().any(|&(i, shape)| {
+                let item = &self.items[i];
+                let near = |b: Aabb| {
+                    self.results_bounds.is_some_and(|r| {
+                        b.min.x <= r.max.x
+                            && b.max.x >= r.min.x
+                            && b.min.y <= r.max.y
+                            && b.max.y >= r.min.y
+                    })
+                };
+                !matches!(shape, Shape::Point(_))
+                    && (self.replaced.sources.contains(&item.id)
+                        || self.replaced.curves.contains(&item.id)
+                        || self.replaced.kept.contains_key(&item.id)
+                        || near(item.bbox)
+                        || near(shape.bbox()))
+            });
+        for (i, shape) in shapes {
+            self.items[i].shape = shape;
+            self.items[i].bbox = shape.bbox();
+        }
+        self.annots = annots_of(doc, construction, &HashSet::new());
+        self.bounds = self.items.iter().map(|i| i.bbox).reduce(Aabb::union);
+        if joined {
+            self.results.clear();
+            self.results_bounds = None;
+            let replaced = self.replaced.clone();
+            self.add_results(doc, regions, replaced);
+        } else if let Some(r) = self.results_bounds {
+            self.bounds = Some(self.bounds.map_or(r, |b| b.union(r)));
+        }
+        true
     }
 
     /// Marks what booleans' results replace and adds the results' strokes
@@ -533,6 +547,7 @@ impl Scene {
                 .reduce(Aabb::union)
             {
                 self.bounds = Some(self.bounds.map_or(b, |x| x.union(b)));
+                self.results_bounds = Some(self.results_bounds.map_or(b, |x| x.union(b)));
             }
             let paths = loops
                 .iter()
@@ -546,6 +561,106 @@ impl Scene {
             });
         }
     }
+}
+
+/// A curve's or point's shape in `doc`; none for text, which is many.
+fn shape_of(doc: &Document, id: EntityId, geom: &Geom) -> Option<Shape> {
+    match *geom {
+        Geom::Text { .. } => None,
+        Geom::Point { pos } => Some(Shape::Point(pos)),
+        Geom::Line { .. } => doc.line(id).map(Shape::Line),
+        Geom::Circle { .. } => doc.circle(id).map(Shape::Circle),
+        Geom::Arc { .. } => doc.arc(id).map(Shape::Arc),
+        Geom::Bezier { .. } => doc.cubic(id).map(Shape::Cubic),
+    }
+}
+
+/// The constraint symbols and dimensions of `doc`, where they are drawn.
+fn annots_of(doc: &Document, construction: bool, parked: &HashSet<EntityId>) -> Vec<Annot> {
+    let mut annots = Vec::new();
+    let mut slots: HashMap<EntityId, u8> = HashMap::new();
+    for (&cid, c) in doc.constraints() {
+        // Nothing marks geometry that isn't drawn: a hidden layer's
+        // (#358), or construction geometry while it is hidden.
+        let off = |r: &EntityId| {
+            doc.entity(*r).is_some_and(|e| {
+                (!construction && e.construction) || doc.layer(e.layer).is_some_and(|l| !l.visible)
+            })
+        };
+        if c.references().iter().any(|r| off(r) || parked.contains(r)) {
+            continue;
+        }
+        if let Some(symbol) = glyph_symbol(c) {
+            if let Some(&first) = c.references().first()
+                && let Some(at) = Scene::anchor(doc, first)
+            {
+                let slot = slots.entry(first).or_insert(0);
+                annots.push(Annot::Glyph {
+                    id: cid,
+                    at,
+                    slot: *slot,
+                    symbol,
+                });
+                *slot = slot.saturating_add(1);
+            }
+            continue;
+        }
+        let pos = |id| Scene::anchor(doc, id);
+        let dim = c.dimension();
+        let kind = match c {
+            Constraint::Distance { a, b, .. } => pos(*a)
+                .zip(pos(*b))
+                .map(|(a, b)| DimKind::Distance { a, b }),
+            Constraint::HorizontalDistance { a, b, .. } => pos(*a)
+                .zip(pos(*b))
+                .map(|(a, b)| DimKind::Horizontal { a, b }),
+            Constraint::VerticalDistance { a, b, .. } => pos(*a)
+                .zip(pos(*b))
+                .map(|(a, b)| DimKind::Vertical { a, b }),
+            // Drawn on the edge being measured, not the centreline (#240).
+            Constraint::Radius { curve, .. } => {
+                curve_centre(doc, *curve).map(|(center, radius)| DimKind::Radius {
+                    center,
+                    radius: radius - doc.edge_offset(c),
+                })
+            }
+            Constraint::Diameter { curve, .. } => {
+                curve_centre(doc, *curve).map(|(center, radius)| DimKind::Diameter {
+                    center,
+                    radius: radius - doc.edge_offset(c) / 2.0,
+                })
+            }
+            Constraint::Angle { a, .. } => pos(*a).map(|at| DimKind::Angle { at }),
+            _ => None,
+        };
+        if let (Some(kind), Some(dim)) = (kind, dim) {
+            annots.push(Annot::Dim {
+                id: cid,
+                kind,
+                value: dim.value,
+                driven: dim.driven,
+                edge: dim.edge,
+            });
+        }
+    }
+    annots
+}
+
+fn users_of(doc: &Document, items: &[Item]) -> Users {
+    let mut users = Users {
+        text_on_path: doc
+            .entities()
+            .iter()
+            .any(|(id, _)| doc.text_path_guide(id).is_some()),
+        ..Users::default()
+    };
+    for (i, item) in items.iter().enumerate() {
+        let points = doc.entity(item.id).map(|e| e.geom.point_refs());
+        for id in std::iter::once(item.id).chain(points.into_iter().flatten()) {
+            users.items.entry(id).or_default().push(i);
+        }
+    }
+    users
 }
 
 /// The curves [`Scene::hidden_sources`] holds: those `replaced` whole that
@@ -857,5 +972,142 @@ mod tests {
         ] {
             assert!(crate::views::icons::has_icon(s.action), "{s:?}");
         }
+    }
+
+    /// A drag remakes only what moved (#732): after every movement the scene
+    /// must be what building it again gives. A chain of fixed-length lines
+    /// carries a drag far from the pointer, two circles make a joined shape,
+    /// and the drags move points and centres in and out of its way.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_patched_scene_is_the_rebuilt_one() {
+        use crate::state::AppState;
+        use locus_doc::{Command, Dimension};
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, geom| {
+            let id = EntityId::new(c.doc.sketcher.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom,
+                style: Default::default(),
+            }));
+            id
+        };
+        let point = |c: &mut AppState, x, y| {
+            add(
+                c,
+                Geom::Point {
+                    pos: Vec2::new(x, y),
+                },
+            )
+        };
+        let mut dragged = Vec::new();
+        for (x, radius) in [(0.0, 10.0), (12.0, 10.0)] {
+            let center = point(&mut c, x, 0.0);
+            add(&mut c, Geom::Circle { center, radius });
+            dragged.push(center);
+        }
+        let chain: Vec<EntityId> = (0..8)
+            .map(|k| {
+                point(
+                    &mut c,
+                    -60.0 + 9.0 * f64::from(k),
+                    30.0 + f64::from(k % 2) * 4.0,
+                )
+            })
+            .collect();
+        for w in chain.windows(2) {
+            add(
+                &mut c,
+                Geom::Line {
+                    start: w[0],
+                    end: w[1],
+                },
+            );
+            let length = c
+                .doc
+                .sketcher
+                .document()
+                .point_pos(w[0])
+                .unwrap()
+                .distance(c.doc.sketcher.document().point_pos(w[1]).unwrap());
+            assert!(c.apply_reporting(&Command::AddConstraint {
+                constraint: Constraint::Distance {
+                    a: w[0],
+                    b: w[1],
+                    dim: Dimension::driving(length),
+                },
+            }));
+        }
+        dragged.extend([chain[0], chain[7], chain[3]]);
+        let start = point(&mut c, 40.0, -20.0);
+        let start_ctrl = point(&mut c, 45.0, -5.0);
+        let end_ctrl = point(&mut c, 55.0, -35.0);
+        let end = point(&mut c, 60.0, -20.0);
+        add(
+            &mut c,
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            },
+        );
+        dragged.extend([start, end]);
+        let targets = c.doc.sketcher.regions().iter().map(|r| r.key.clone());
+        let targets: Vec<_> = targets.collect();
+        assert!(targets.len() > 1, "the circles overlap");
+        assert!(c.apply_reporting(&Command::AddBoolean {
+            boolean: locus_doc::boolean::Boolean {
+                op: locus_region::BoolOp::Union,
+                targets: vec![targets[0].clone()],
+                tools: targets[1..].to_vec(),
+                result: Some(locus_doc::boolean::BooleanResult {
+                    style: Default::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+            },
+        }));
+        assert!(!c.doc.scene.results.is_empty(), "a joined shape to keep");
+
+        let mut patched_frames = 0;
+        for (n, &id) in dragged.iter().enumerate() {
+            let from = c.doc.sketcher.document().point_pos(id).unwrap();
+            assert!(c.begin_drag(id, from));
+            for k in 1..=6 {
+                let step = Vec2::new(3.0 * (n % 3) as f64 - 2.0, 2.5) * f64::from(k);
+                let f = c.doc.sketcher.drag_to(from + step).unwrap();
+                c.rebuild_moved(&f.moved);
+                patched_frames += usize::from(c.doc.scene.users.is_some());
+                let patched = c.doc.scene.clone();
+                c.rebuild();
+                let built = std::mem::replace(&mut c.doc.scene, patched);
+                let got = &c.doc.scene;
+                let say = format!("drag {n}, movement {k}");
+                assert_eq!(
+                    format!("{:?}", got.items),
+                    format!("{:?}", built.items),
+                    "{say}"
+                );
+                assert_eq!(
+                    format!("{:?}", got.annots),
+                    format!("{:?}", built.annots),
+                    "{say}"
+                );
+                assert_eq!(got.bounds, built.bounds, "{say}");
+                assert_eq!(got.results, built.results, "{say}");
+                assert_eq!(got.replaced, built.replaced, "{say}");
+                assert_eq!(got.hidden_sources, built.hidden_sources, "{say}");
+                assert_eq!(got.unstroked, built.unstroked, "{say}");
+            }
+            c.finish_drag(false).unwrap();
+        }
+        assert!(patched_frames > 30, "patched only {patched_frames} frames");
     }
 }

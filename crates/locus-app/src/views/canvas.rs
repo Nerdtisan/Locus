@@ -902,7 +902,7 @@ impl AppState {
         let Some(id) = hit::pick_curve(&self.doc.scene.items, w, tol) else {
             return;
         };
-        let chain = crate::chain::chain(self.doc.sketcher.document(), id);
+        let chain = self.chain_of(id);
         let path = if chain.is_empty() { vec![id] } else { chain };
         ctx.set_cursor_icon(egui::CursorIcon::Copy);
         if released {
@@ -1408,9 +1408,8 @@ impl AppState {
             let to = self.drag_snap(self.view.camera.to_world(p, rect), snap);
             match self.doc.sketcher.drag_to(to) {
                 Ok(f) if f.converged => {
-                    // Keep the selection: rebuild() prunes it by id, and a
-                    // drag never removes entities.
-                    self.rebuild();
+                    // A drag never removes entities, so the selection stays.
+                    self.rebuild_moved(&f.moved);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1486,12 +1485,14 @@ impl AppState {
             let alone = mods.add || mods.toggle || ui.input(|i| i.modifiers.alt);
             let group = origin.filter(|_| drag_geometry && !alone).and_then(|o| {
                 let w = self.view.camera.to_world(o, rect);
-                self.group_at(pick_at(self, o), w).map(|ids| (ids, w))
+                // What can't move takes no drag (#950).
+                let hit = pick_at(self, o).filter(|id| !self.is_locked(*id));
+                self.group_at(hit, w).map(|ids| (ids, w))
             });
-            match origin
-                .filter(|_| drag_geometry)
-                .and_then(|o| pick_at(self, o).map(|id| (o, id)))
-            {
+            match origin.filter(|_| drag_geometry).and_then(|o| {
+                let hit = pick_at(self, o).filter(|id| !self.is_locked(*id));
+                hit.map(|id| (o, id))
+            }) {
                 _ if group.is_some() => {
                     if let Some((ids, w)) = group {
                         self.begin_group_drag(ids, w);
@@ -1510,7 +1511,18 @@ impl AppState {
                     self.selection.items.set_all([id]);
                 }
                 // The box starts at the press too (#873).
-                _ => self.view.rubber = press_pos(ui, resp),
+                _ => {
+                    // A drag that had only a locked object to take (#950).
+                    let locked = origin
+                        .filter(|_| drag_geometry)
+                        .and_then(|o| pick_at(self, o))
+                        .is_some_and(|id| self.is_locked(id));
+                    if locked {
+                        self.doc.notice =
+                            Some("That layer is locked, so it can't be dragged".to_owned());
+                    }
+                    self.view.rubber = press_pos(ui, resp);
+                }
             }
         }
         let boxing = self.view.rubber.is_some();
@@ -1571,7 +1583,7 @@ impl AppState {
             && let Some(id) = pick_at(self, p)
         {
             // Double-click a curve: select its chain (design §3.1, #220).
-            let chain = crate::chain::chain(self.doc.sketcher.document(), id);
+            let chain = self.chain_of(id);
             if !chain.is_empty() {
                 self.selection.items.apply_chain(&chain, id, mods);
             }
@@ -2571,5 +2583,77 @@ mod value_box_tests {
         assert!(c.tools.offset_draft.is_some(), "the panel is still up");
         assert_eq!(c.tools.corner.text.offset, "spattern");
         assert!(c.document().recipes().is_empty());
+    }
+
+    /// #950: a locked layer's objects give way to unlocked ones under the
+    /// pointer, and no sweep takes them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn locked_objects_give_way_and_are_not_swept() {
+        use locus_doc::{Command, Geom};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let own = c.active_layer();
+        c.apply_reporting(&Command::AddLayer {
+            name: "Trace".to_owned(),
+            colour: Default::default(),
+            operation: locus_doc::Operation::Reference,
+        });
+        let trace = *c.document().layers().keys().find(|l| **l != own).unwrap();
+        let line = |c: &mut AppState, layer, a: Vec2, b: Vec2| {
+            let point = |c: &mut AppState, pos| {
+                let id = locus_doc::EntityId::new(c.document().next_id());
+                c.apply_reporting(&Command::AddEntity {
+                    layer,
+                    construction: false,
+                    geom: Geom::Point { pos },
+                    style: Default::default(),
+                });
+                id
+            };
+            let (start, end) = (point(c, a), point(c, b));
+            let id = locus_doc::EntityId::new(c.document().next_id());
+            c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                geom: Geom::Line { start, end },
+                style: Default::default(),
+            });
+            (id, start, end)
+        };
+        // The trace first, so it has the lower ids and would win a tie. Its
+        // end lies just off the drawing's line.
+        let (under, under_end, _) = line(&mut c, trace, Vec2::new(5.0, 0.05), Vec2::new(5.0, 20.0));
+        let (mine, start, end) = line(&mut c, own, Vec2::ZERO, Vec2::new(10.0, 0.0));
+        c.apply_reporting(&Command::SetLayerLocked {
+            id: trace,
+            locked: true,
+        });
+        let at = |c: &AppState, p| hit::pick(&c.doc.scene.items, p, c.pick_tol());
+        assert_eq!(
+            at(&c, Vec2::new(5.0, 0.05)),
+            Some(mine),
+            "over a locked point"
+        );
+        assert_eq!(
+            at(&c, Vec2::new(5.0, 20.0)).map(|i| c.is_locked(i)),
+            Some(true)
+        );
+        assert_eq!(
+            at(&c, Vec2::new(5.0, 10.0)),
+            Some(under),
+            "alone, it is picked"
+        );
+        assert!(c.is_locked(under_end));
+        let all = Aabb::from_points(Vec2::new(-5.0, -5.0), Vec2::new(30.0, 30.0));
+        let mut own_ids = vec![start, end, mine];
+        own_ids.sort();
+        for mode in [BoxMode::Window, BoxMode::Crossing] {
+            let mut got = hit::box_select(&c.doc.scene.items, all, mode);
+            got.sort();
+            assert_eq!(got, own_ids);
+        }
+        c.select_all();
+        assert_eq!(c.selection.items.iter().count(), 3);
     }
 }

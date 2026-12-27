@@ -1129,6 +1129,27 @@ impl AppState {
         self.refresh_machine();
     }
 
+    /// [`Self::rebuild`] after a drag frame: only what `moved` is remade,
+    /// where the scene can tell what that is (#732). The release still
+    /// rebuilds everything.
+    pub(crate) fn rebuild_moved(&mut self, moved: &[EntityId]) {
+        if self.doc.sketcher.regions_pending()
+            || !self.doc.scene.patch(
+                self.doc.sketcher.document(),
+                self.view.display.construction,
+                moved,
+                self.doc.sketcher.regions(),
+            )
+        {
+            self.rebuild();
+            return;
+        }
+        self.doc.scene_stamp += 1;
+        self.selection.hover = None;
+        self.retain_regions();
+        self.refresh_machine();
+    }
+
     /// What [`Self::rebuild`] left for the regions, once they are worked out
     /// (by the pause, or by anything that needed them first), and the pause
     /// itself: called every frame with the clock and the pointer (#795).
@@ -1318,12 +1339,11 @@ impl AppState {
 
     /// Select chain (#220): add the chain of every selected curve.
     pub fn select_chains(&mut self) {
-        let doc = self.doc.sketcher.document();
         let chains: Vec<EntityId> = self
             .selection
             .items
             .iter()
-            .flat_map(|c| crate::chain::chain(doc, c))
+            .flat_map(|c| self.chain_of(c))
             .collect();
         self.selection.items.set_all(
             self.selection
@@ -1334,10 +1354,34 @@ impl AppState {
         );
     }
 
+    /// Whether `id` is on a locked layer.
+    pub(crate) fn is_locked(&self, id: EntityId) -> bool {
+        let doc = self.doc.sketcher.document();
+        doc.entity(id)
+            .and_then(|e| doc.layer(e.layer))
+            .is_some_and(|l| l.locked)
+    }
+
+    /// The chain `start` belongs to, without what is on a locked layer unless
+    /// `start` is: pointing at a locked curve asks for it (§4, #950).
+    pub(crate) fn chain_of(&self, start: EntityId) -> Vec<EntityId> {
+        let locked = self.is_locked(start);
+        crate::chain::chain(self.doc.sketcher.document(), start)
+            .into_iter()
+            .filter(|id| locked || !self.is_locked(*id))
+            .collect()
+    }
+
+    /// Select all: everything shown that can be changed (§4, #950).
     pub fn select_all(&mut self) {
-        self.selection
-            .items
-            .set_all(self.doc.scene.items.iter().map(|i| i.id));
+        self.selection.items.set_all(
+            self.doc
+                .scene
+                .items
+                .iter()
+                .filter(|i| !i.locked)
+                .map(|i| i.id),
+        );
     }
 
     /// Select the next (or previous) object in drawing order, wrapping
@@ -1796,15 +1840,7 @@ impl AppState {
             ds.pick = None;
             return world;
         }
-        let items: Vec<crate::scene::Item> = self
-            .doc
-            .scene
-            .items
-            .iter()
-            .filter(|i| !ds.skip.contains(&i.id))
-            .cloned()
-            .collect();
-        let pick = crate::infer::infer(&items, opts, Tool::Select, None, true, world);
+        let pick = crate::infer::infer_drag(&self.doc.scene.items, &ds.skip, opts, world);
         ds.pick = Some(pick);
         pick.pos
     }

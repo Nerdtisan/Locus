@@ -51,52 +51,50 @@ impl Tol {
 
 /// The item under `p`, if any, within `tol` (see [`Tol`]).
 ///
-/// Point-priority picking: a point (endpoint, centre or free point) within
-/// tolerance always beats a curve, even when the curve is nearer, so
+/// Anything that can be changed beats anything on a locked layer, so a traced
+/// reference never takes a press meant for the drawing over it (§4, #950).
+/// Then point-priority picking: a point (endpoint, centre or free point)
+/// within tolerance always beats a curve, even when the curve is nearer, so
 /// endpoints stay selectable where curves meet. Ties go to the nearest, then
 /// the lowest id (deterministic).
 pub fn pick(items: &[Item], p: Vec2, tol: Tol) -> Option<EntityId> {
-    let mut best_point: Option<(f64, EntityId)> = None;
-    let mut best_curve: Option<(f64, EntityId)> = None;
     let probe = Aabb::from_point(p);
-    for item in items {
-        let tol = tol.of(item);
-        // Cheap reject before the exact distance.
-        if !bbox_near(&item.bbox, &probe, tol) {
-            continue;
-        }
-        let d = distance(&item.shape, p);
-        if d > tol {
-            continue;
-        }
-        let slot = if matches!(item.shape, Shape::Point(_)) {
-            &mut best_point
-        } else {
-            &mut best_curve
-        };
-        if slot.is_none_or(|(bd, bid)| d < bd || (d == bd && item.id < bid)) {
-            *slot = Some((d, item.id));
-        }
-    }
-    best_point.or(best_curve).map(|(_, id)| id)
+    items
+        .iter()
+        .filter_map(|item| {
+            let tol = tol.of(item);
+            // Cheap reject before the exact distance.
+            if !bbox_near(&item.bbox, &probe, tol) {
+                return None;
+            }
+            let d = distance(&item.shape, p);
+            let curve = !matches!(item.shape, Shape::Point(_));
+            (d <= tol).then_some(((item.locked, curve), d, item.id))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+        .map(|(_, _, id)| id)
 }
 
 /// The nearest curve (not a point) within `tol` mm of `p`: the target of the
-/// modify tools (SPEC §6.2).
+/// modify tools (SPEC §6.2). Unlocked first, as [`pick`].
 pub fn pick_curve(items: &[Item], p: Vec2, tol: f64) -> Option<EntityId> {
     let probe = Aabb::from_point(p);
     items
         .iter()
         .filter(|item| !matches!(item.shape, Shape::Point(_)) && bbox_near(&item.bbox, &probe, tol))
-        .map(|item| (distance(&item.shape, p), item.id))
-        .filter(|(d, _)| *d <= tol)
-        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-        .map(|(_, id)| id)
+        .map(|item| (item.locked, distance(&item.shape, p), item.id))
+        .filter(|(_, d, _)| *d <= tol)
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+        .map(|(_, _, id)| id)
 }
 
 /// The nearest point entity within `tol` mm of `p`, with its position: the
 /// snap target for drawing tools (#68).
-pub fn pick_point(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+pub fn pick_point<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    p: Vec2,
+    tol: f64,
+) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
     for item in items {
         let Shape::Point(q) = item.shape else {
@@ -189,10 +187,12 @@ fn touches(shape: &Shape, bbox: &Aabb, rect: &Aabb) -> bool {
     }
 }
 
-/// Items selected by a box in world space.
+/// Items selected by a box in world space. A box sweeps up what can be
+/// changed: nothing on a locked layer (§4, #950).
 pub fn box_select(items: &[Item], rect: Aabb, mode: BoxMode) -> Vec<EntityId> {
     items
         .iter()
+        .filter(|i| !i.locked)
         .filter(|i| match mode {
             BoxMode::Window => inside(&rect, &i.bbox),
             BoxMode::Crossing => touches(&i.shape, &i.bbox, &rect),
@@ -344,6 +344,7 @@ mod tests {
             bbox: shape.bbox(),
             shape,
             construction: false,
+            locked: false,
             constrained: false,
             owned_point: false,
             derived_point: false,
