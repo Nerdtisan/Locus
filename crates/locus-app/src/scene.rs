@@ -31,6 +31,14 @@ impl Shape {
     }
 }
 
+/// What [`Scene::patch`] remade.
+pub struct Patched {
+    /// The items given new shapes, by place in [`Scene::items`].
+    pub items: Vec<usize>,
+    /// Were the joined shapes' outlines made again?
+    pub joined: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     #[allow(dead_code)] // key for picking and selection (#67)
@@ -447,17 +455,18 @@ impl Scene {
     /// unless one of `moved`'s curves is a source of one or comes near one:
     /// regions wait for the drag to end, so nothing else changes them.
     ///
-    /// False when it can't tell, leaving the scene as it was: build it again.
+    /// Says which items it remade, or None when it can't tell, leaving the
+    /// scene as it was: build it again.
     pub fn patch(
         &mut self,
         doc: &Document,
         construction: bool,
         moved: &[EntityId],
         regions: &[locus_region::Region],
-    ) -> bool {
+    ) -> Option<Patched> {
         let users = self.users.get_or_insert_with(|| users_of(doc, &self.items));
         if users.text_on_path {
-            return false;
+            return None;
         }
         let touched: BTreeSet<usize> = moved
             .iter()
@@ -472,10 +481,7 @@ impl Scene {
                 .entity(item.id)
                 .filter(|_| !item.text)
                 .and_then(|e| shape_of(doc, item.id, &e.geom));
-            match shape {
-                Some(s) => shapes.push((i, s)),
-                None => return false,
-            }
+            shapes.push((i, shape?));
         }
         let joined = !self.results.is_empty()
             && shapes.iter().any(|&(i, shape)| {
@@ -495,6 +501,7 @@ impl Scene {
                         || near(item.bbox)
                         || near(shape.bbox()))
             });
+        let items = shapes.iter().map(|&(i, _)| i).collect();
         for (i, shape) in shapes {
             self.items[i].shape = shape;
             self.items[i].bbox = shape.bbox();
@@ -509,7 +516,7 @@ impl Scene {
         } else if let Some(r) = self.results_bounds {
             self.bounds = Some(self.bounds.map_or(r, |b| b.union(r)));
         }
-        true
+        Some(Patched { items, joined })
     }
 
     /// Marks what booleans' results replace and adds the results' strokes
@@ -1076,6 +1083,13 @@ mod tests {
         }));
         assert!(!c.doc.scene.results.is_empty(), "a joined shape to keep");
 
+        // The stroke bands as drawn, some as triangles, some as hairlines.
+        let bands = |c: &AppState, m: &mut crate::views::canvas::StrokeMesh| {
+            m.refresh(c.doc.scene_stamp, c.doc.sketcher.document(), &c.doc.scene);
+            m.drawn_at(2.0)
+        };
+        let _ = bands(&c, &mut c.doc.stroke_mesh.borrow_mut());
+        let mut patched_bands = 0;
         let mut patched_frames = 0;
         for (n, &id) in dragged.iter().enumerate() {
             let from = c.doc.sketcher.document().point_pos(id).unwrap();
@@ -1084,12 +1098,18 @@ mod tests {
                 let step = Vec2::new(3.0 * (n % 3) as f64 - 2.0, 2.5) * f64::from(k);
                 let f = c.doc.sketcher.drag_to(from + step).unwrap();
                 c.rebuild_moved(&f.moved);
+                patched_bands += usize::from(c.doc.stroke_mesh.borrow().is_of(c.doc.scene_stamp));
+                let got_bands = bands(&c, &mut c.doc.stroke_mesh.borrow_mut());
                 patched_frames += usize::from(c.doc.scene.users.is_some());
                 let patched = c.doc.scene.clone();
                 c.rebuild();
+                let fresh = bands(&c, &mut Default::default());
                 let built = std::mem::replace(&mut c.doc.scene, patched);
+                // The app's bands up to date again, as a frame leaves them.
+                let _ = bands(&c, &mut c.doc.stroke_mesh.borrow_mut());
                 let got = &c.doc.scene;
                 let say = format!("drag {n}, movement {k}");
+                assert_eq!(got_bands, fresh, "{say}");
                 assert_eq!(
                     format!("{:?}", got.items),
                     format!("{:?}", built.items),
@@ -1109,5 +1129,10 @@ mod tests {
             c.finish_drag(false).unwrap();
         }
         assert!(patched_frames > 30, "patched only {patched_frames} frames");
+        // The chain's and the curve's; the circles' join makes all again.
+        assert!(
+            patched_bands >= 30,
+            "patched the bands of only {patched_bands}"
+        );
     }
 }

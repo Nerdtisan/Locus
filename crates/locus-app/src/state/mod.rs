@@ -1133,18 +1133,31 @@ impl AppState {
     /// where the scene can tell what that is (#732). The release still
     /// rebuilds everything.
     pub(crate) fn rebuild_moved(&mut self, moved: &[EntityId]) {
-        if self.doc.sketcher.regions_pending()
-            || !self.doc.scene.patch(
-                self.doc.sketcher.document(),
-                self.view.display.construction,
-                moved,
-                self.doc.sketcher.regions(),
-            )
-        {
+        let patched = (!self.doc.sketcher.regions_pending())
+            .then(|| {
+                self.doc.scene.patch(
+                    self.doc.sketcher.document(),
+                    self.view.display.construction,
+                    moved,
+                    self.doc.sketcher.regions(),
+                )
+            })
+            .flatten();
+        let Some(patched) = patched else {
             self.rebuild();
             return;
-        }
+        };
+        let was = self.doc.scene_stamp;
         self.doc.scene_stamp += 1;
+        // The stroke bands too, where they can tell (else the next frame
+        // makes them all again).
+        self.doc.stroke_mesh.get_mut().patch(
+            was,
+            self.doc.scene_stamp,
+            self.doc.sketcher.document(),
+            &self.doc.scene,
+            &patched,
+        );
         self.selection.hover = None;
         self.retain_regions();
         self.refresh_machine();
