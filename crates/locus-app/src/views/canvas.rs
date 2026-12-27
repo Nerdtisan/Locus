@@ -475,6 +475,7 @@ impl AppState {
         self.refresh_cover(settings.display.fills);
         // Reference images under everything else (#390).
         self.draw_images(ui.ctx(), &painter, rect, dark);
+        self.draw_trace_backdrop(&painter, rect, &pal);
         let frame = Frame {
             painter: &painter,
             view: &self.view.camera,
