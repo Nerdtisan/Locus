@@ -1417,8 +1417,14 @@ impl FileIo {
     /// Parses `bytes` and applies the import as one undo step. Failures are
     /// shown and change nothing; messages never contain the file name.
     fn add_reference(&mut self, canvas: &mut AppState, name: &str, bytes: &[u8]) {
-        // An image is centred on the origin (#838); vector files keep their
-        // own coordinates.
+        // An SVG or DXF file is placed by the user (#954). An image is
+        // centred on the origin (#838), an SVG inserted as one included.
+        if self.reference_kind != Insert::Image
+            && locus_doc::image::ImageFormat::sniff(bytes).is_none()
+        {
+            self.add_vector(canvas, name, bytes);
+            return;
+        }
         let centre = locus_geom::Vec2::ZERO;
         let import = if self.reference_kind == Insert::Image {
             locus_import::picture_command_at
@@ -1443,6 +1449,30 @@ impl FileIo {
                 }
                 Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
             },
+            Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
+        }
+    }
+
+    fn add_vector(&mut self, canvas: &mut AppState, name: &str, bytes: &[u8]) {
+        let result = locus_import::read_vector(name, bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                canvas
+                    .begin_place_reference(v.name, v.shapes)
+                    .map_err(|e| e.to_string())?;
+                Ok(v.warnings)
+            });
+        match result {
+            Ok(warnings) => {
+                let mut msg = String::from(
+                    "Imported as a locked reference layer. It is never exported; snap and constrain to it.",
+                );
+                for w in warnings.into_iter().chain(self.import_note.take()) {
+                    msg.push('\n');
+                    msg.push_str(&w);
+                }
+                self.reference_notice = Some(msg);
+            }
             Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
         }
     }
@@ -3253,6 +3283,28 @@ mod tests {
             error.starts_with("Could not insert the drawing:"),
             "{error}"
         );
+    }
+
+    /// #954: an SVG taken in as a reference is placed by the user; one
+    /// inserted as a picture still goes where it is put (#838).
+    #[test]
+    fn a_vector_reference_is_placed_and_a_picture_is_not() {
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40mm' height='20mm' \
+            viewBox='0 0 40 20'><rect x='1' y='1' width='30' height='12' \
+            fill='none' stroke='black'/></svg>";
+        let ctx = egui::Context::default();
+        for (kind, placed) in [(Insert::Svg, true), (Insert::Image, false)] {
+            let mut files = FileIo::new(&ctx, None);
+            let mut canvas = AppState::default();
+            canvas.load(sample());
+            files.reference_kind = kind;
+            files.take_reference(&mut canvas, "t.svg".to_owned(), svg.to_vec());
+            assert!(files.error.is_none(), "{:?}", files.error);
+            assert!(files.reference_notice.is_some());
+            assert_eq!(canvas.tools.placing.is_some(), placed, "{kind:?}");
+            canvas.undo();
+            assert_eq!(canvas.document().layers().len(), sample().layers().len());
+        }
     }
 
     #[test]
