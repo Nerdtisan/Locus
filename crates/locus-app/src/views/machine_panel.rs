@@ -14,7 +14,7 @@
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::view::View;
-use crate::views::canvas::{MachinePath, draw_band, thin};
+use crate::views::canvas::{LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, draw_band, thin};
 use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use locus_doc::{Command, OperationKind};
 use locus_export::profile::{Bed, Origin};
@@ -754,6 +754,7 @@ impl MachinePanel {
                     egui::accesskit::Live::Polite,
                 );
             }
+            covered_ui(ui, app);
             match profile.as_ref().and_then(|p| p.bed.map(|b| (p, b))) {
                 None if profile.is_none() => {
                     ui.weak("No machine profile set: choose the machine above to see its bed and place the job on it.");
@@ -795,6 +796,33 @@ impl MachinePanel {
         manage
     }
 }
+
+/// The Export window's **Leave out covered lines** (#877), here too while the
+/// drawing has any, with a note while the preview leaves them out (#958):
+/// without it a ticked box made half a drawing look lost.
+fn covered_ui(ui: &mut Ui, app: &mut AppState) {
+    if app.view.machine_covered == 0 {
+        return;
+    }
+    let mut leave_out = app.view.leave_out_covered;
+    if crate::theme::checkbox(ui, &mut leave_out, LEAVE_OUT)
+        .on_hover_text(LEAVE_OUT_TIP)
+        .changed()
+    {
+        app.set_leave_out_covered(leave_out);
+    }
+    if leave_out {
+        // Blue, as the Export window's notes are (#893).
+        let blue = crate::theme::tokens(ui).accent;
+        ui.add(
+            egui::Label::new(egui::RichText::new(LEFT_OUT).color(blue))
+                .wrap()
+                .sense(Sense::focusable_noninteractive()),
+        );
+    }
+}
+
+const LEFT_OUT: &str = "Covered lines are left out";
 
 /// Each layer's operation in its colour (#420) and why the preview may look
 /// like the sketch (#423).

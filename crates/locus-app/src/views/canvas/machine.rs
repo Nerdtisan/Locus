@@ -257,7 +257,20 @@ pub(crate) struct Preview {
     notes: Vec<String>,
     /// The job's place on the bed (#443).
     offset: Vec2,
+    /// Draw lines with a part a fill above hides, left out or not (#958).
+    covered: usize,
 }
+
+/// The tick box of the Export window and the Machine preview pane (#877,
+/// #958): one setting.
+pub(crate) const LEAVE_OUT: &str = "Leave out covered lines";
+
+/// What that box does, said when it is hovered in either place.
+pub(crate) const LEAVE_OUT_TIP: &str = "Trim the parts of Draw lines that filled shapes on layers \
+    above hide. In DXF, plotter files and exports for a machine, lines stop at the shape's edge. \
+    SVG, PDF and PNG with no machine keep a line wherever part of its width shows: choose your \
+    machine to leave them out completely. Your drawing is not changed. Cut, Score and Engrave \
+    lines are always written in full.";
 
 /// The preview of `prepared`, which was made from `doc` and `profile` with no
 /// auto-fixes and gradients as gradients.
@@ -275,6 +288,7 @@ pub(crate) fn preview_of(
         paths: Arc::new(paths_under(&model, &prepared.under)),
         notes: said,
         offset: locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o),
+        covered: prepared.covered,
     }
 }
 
@@ -627,6 +641,7 @@ impl AppState {
         self.view.machine = Arc::default();
         self.view.machine_notes = Vec::new();
         self.view.machine_offset = Vec2::ZERO;
+        self.view.machine_covered = 0;
     }
 
     /// Show `preview`, made from the drawing, the preview's profile and the
@@ -638,6 +653,7 @@ impl AppState {
             self.view.machine = preview.paths.clone();
             self.view.machine_notes.clone_from(&preview.notes);
             self.view.machine_offset = preview.offset;
+            self.view.machine_covered = preview.covered;
         }
     }
 
