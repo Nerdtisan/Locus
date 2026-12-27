@@ -275,21 +275,54 @@ pub(crate) fn quantise(
     let n = px.rgb.len();
     let mut centres = seeds(px, k);
     let mut labels = vec![0u8; n];
-    let mut sizes = kmeans(px, &mut centres, &mut labels, budget)?;
+    let mut sizes = kmeans(px, &mut centres, 0, &mut labels, budget)?;
     // Each repair puts one missed colour in, so k bound them.
     budget.spend(n)?;
     let bins = Bins::of(px);
     for _ in 0..k {
-        if !repair(&bins, &mut centres, &sizes, n) {
+        if !repair(&bins, &mut centres, 0, &sizes, n) {
             break;
         }
-        sizes = kmeans(px, &mut centres, &mut labels, budget)?;
+        sizes = kmeans(px, &mut centres, 0, &mut labels, budget)?;
     }
-    let colours = centres
+    Ok((bytes(&centres), labels))
+}
+
+fn bytes(centres: &[[f64; 3]]) -> Vec<[u8; 3]> {
+    centres
         .iter()
         .map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8))
-        .collect();
-    Ok((colours, labels))
+        .collect()
+}
+
+/// As [`quantise`], with `fixed` colours first and left as they are (#921):
+/// the other `k - fixed.len()` are found among what they leave. Each pixel
+/// goes to the nearest of them all. `fixed` is not empty.
+pub(crate) fn quantise_with(
+    px: &Pixels,
+    k: usize,
+    fixed: &[[u8; 3]],
+    budget: &mut Budget,
+) -> Result<(Vec<[u8; 3]>, Vec<u8>), TraceError> {
+    let held = fixed.len().min(crate::MAX_COLOURS);
+    let k = k.clamp(held, crate::MAX_COLOURS);
+    let n = px.rgb.len();
+    let mut centres: Vec<[f64; 3]> = fixed[..held].iter().map(|c| c.map(f64::from)).collect();
+    budget.spend(n)?;
+    let bins = Bins::of(px);
+    while centres.len() < k {
+        budget.spend(bins.count.len())?;
+        centres.push(bins.farthest(&centres, colour_floor(n)));
+    }
+    let mut labels = vec![0u8; n];
+    let mut sizes = kmeans(px, &mut centres, held, &mut labels, budget)?;
+    for _ in held..k {
+        if !repair(&bins, &mut centres, held, &sizes, n) {
+            break;
+        }
+        sizes = kmeans(px, &mut centres, held, &mut labels, budget)?;
+    }
+    Ok((bytes(&centres), labels))
 }
 
 /// `k` starting centres spread along the luminance order.
@@ -307,9 +340,11 @@ fn seeds(px: &Pixels, k: usize) -> Vec<[f64; 3]> {
 }
 
 /// Lloyd's rounds from `centres` (at most 16); the size of each cluster.
+/// The first `held` centres don't move.
 fn kmeans(
     px: &Pixels,
     centres: &mut [[f64; 3]],
+    held: usize,
     labels: &mut [u8],
     budget: &mut Budget,
 ) -> Result<Vec<usize>, TraceError> {
@@ -334,7 +369,7 @@ fn kmeans(
             s[2] += p[2];
             s[3] += 1.0;
         }
-        for (c, s) in centres.iter_mut().zip(&sums) {
+        for (c, s) in centres.iter_mut().zip(&sums).skip(held) {
             if s[3] > 0.0 {
                 *c = [s[0] / s[3], s[1] / s[3], s[2] / s[3]];
             }
@@ -374,6 +409,26 @@ impl Bins {
             .collect();
         Self { count, mean }
     }
+
+    /// The colour most worth a centre of its own: its pixels times their
+    /// squared distance to the nearest centre, from `floor` pixels up if
+    /// there is one that big and not yet a centre.
+    fn farthest(&self, centres: &[[f64; 3]], floor: usize) -> [f64; 3] {
+        let mut best = (0.0, 0.0, [0.0; 3]);
+        for (b, c) in self.count.iter().enumerate().filter(|(_, c)| **c > 0) {
+            let m = &self.mean[b];
+            let d = centres
+                .iter()
+                .map(|ce| dist2(m, ce))
+                .fold(f64::MAX, f64::min);
+            let gain = *c as f64 * d;
+            let big = if *c >= floor { gain } else { 0.0 };
+            if (big, gain) > (best.0, best.1) {
+                best = (big, gain, *m);
+            }
+        }
+        best.2
+    }
 }
 
 /// Fewest pixels (of `n`) a colour needs to count as one: specks and the
@@ -387,14 +442,14 @@ fn colour_floor(n: usize) -> usize {
 /// be from every centre to be missed.
 const MISSED_DIST: f64 = 64.0;
 
-/// Moves one centre onto a colour the result misses, when that is worth
+/// Moves one centre (not one of the first `held`) onto a colour the result misses, when that is worth
 /// more than the centre it takes from: the missed colour's pixels times
 /// their squared distance to the nearest centre against the same for the
 /// centre that is missed least (the pixels it holds times the squared
 /// distance to the centre nearest it), so a bigger distinct colour is never
 /// given up for a smaller one. Ties go to the lower index. Returns whether
 /// a centre moved.
-fn repair(bins: &Bins, centres: &mut [[f64; 3]], sizes: &[usize], n: usize) -> bool {
+fn repair(bins: &Bins, centres: &mut [[f64; 3]], held: usize, sizes: &[usize], n: usize) -> bool {
     let floor = colour_floor(n);
     let mut want: Option<(f64, usize)> = None;
     for (b, c) in bins.count.iter().enumerate() {
@@ -418,7 +473,7 @@ fn repair(bins: &Bins, centres: &mut [[f64; 3]], sizes: &[usize], n: usize) -> b
         return false;
     };
     let mut drop: Option<(f64, usize)> = None;
-    for i in 0..centres.len() {
+    for i in held..centres.len() {
         let near = (0..centres.len())
             .filter(|j| *j != i)
             .map(|j| dist2(&centres[i], &centres[j]))
@@ -468,7 +523,7 @@ mod tests {
         let mut budget = Budget::new(u64::MAX);
         let mut centres = seeds(px, k);
         let mut labels = vec![0u8; px.rgb.len()];
-        kmeans(px, &mut centres, &mut labels, &mut budget).unwrap_or_else(|_| unreachable!());
+        kmeans(px, &mut centres, 0, &mut labels, &mut budget).unwrap_or_else(|_| unreachable!());
         let colours = centres
             .iter()
             .map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8))

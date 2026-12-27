@@ -380,6 +380,7 @@ mod choosing {
             60,
             rgba,
             count,
+            &[],
             Filters::default(),
             &Limits::default(),
             &mut Budget::new(u64::MAX),
@@ -516,7 +517,7 @@ mod choosing {
         let rgba = image(ring);
         let off = Filters::default();
         let limits = Limits::default();
-        let short = find_colours(60, 60, &rgba, 2, off, &limits, &mut Budget::new(100));
+        let short = find_colours(60, 60, &rgba, 2, &[], off, &limits, &mut Budget::new(100));
         assert_eq!(short.unwrap_err(), TraceError::Budget);
         let p = palette(&rgba, 2);
         let params = Params {
@@ -526,6 +527,125 @@ mod choosing {
         };
         let short = trace_palette(&p, &params, &Limits::default(), &mut Budget::new(100));
         assert_eq!(short.unwrap_err(), TraceError::Budget);
+    }
+
+    fn with_picked(rgba: &[u8], count: u8, picked: &[[u8; 3]]) -> Palette {
+        find_colours(
+            60,
+            60,
+            rgba,
+            count,
+            picked,
+            Filters::default(),
+            &Limits::default(),
+            &mut Budget::new(u64::MAX),
+        )
+        .unwrap()
+    }
+
+    fn colours(p: &Palette) -> Vec<([u8; 3], bool)> {
+        p.found().iter().map(|f| (f.colour, f.picked)).collect()
+    }
+
+    fn rgb(c: [u8; 4]) -> [u8; 3] {
+        [c[0], c[1], c[2]]
+    }
+
+    #[test]
+    fn picked_colours_come_first_and_count_towards_the_number() {
+        let rgba = image(touching);
+        // A colour that isn't in the picture stays as it was typed.
+        let typed = [200, 40, 40];
+        let p = with_picked(&rgba, 3, &[typed]);
+        assert_eq!(colours(&p)[0], (typed, true));
+        let found: Vec<[u8; 3]> = p.found()[1..].iter().map(|f| f.colour).collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&rgb(WHITE)) && found.contains(&rgb(BLUE)));
+        // The red goes to the picked colour, its nearest.
+        assert_eq!(traced(&p, None, None).groups.len(), 2, "white is off");
+    }
+
+    #[test]
+    fn as_many_as_were_picked_trace_with_only_those() {
+        let rgba = image(touching);
+        let picked = [rgb(RED), rgb(BLUE)];
+        let p = with_picked(&rgba, 2, &picked);
+        assert_eq!(colours(&p), [(rgb(RED), true), (rgb(BLUE), true)]);
+        // A picked colour is never taken for the background.
+        assert_eq!(p.background(), 0);
+        let one = with_picked(&rgba, 1, &[rgb(WHITE)]);
+        assert_eq!(colours(&one), [(rgb(WHITE), true)]);
+        assert_eq!(one.background(), 0);
+        assert_eq!(traced(&one, None, None).segments(), 4, "the whole page");
+    }
+
+    #[test]
+    fn a_small_detail_automatic_finding_misses_is_kept_once_picked() {
+        const GREEN: [u8; 4] = [30, 160, 60, 255];
+        // A dot of 9 pixels in 3600: too small to be found.
+        let rgba = image(|x, y| {
+            if (2..5).contains(&x) && (2..5).contains(&y) {
+                GREEN
+            } else {
+                touching(x, y)
+            }
+        });
+        assert!(!colours(&palette(&rgba, 4)).contains(&(rgb(GREEN), false)));
+        let p = with_picked(&rgba, 4, &[rgb(GREEN)]);
+        assert_eq!(colours(&p)[0], (rgb(GREEN), true));
+        assert_eq!(p.found().len(), 4);
+    }
+
+    #[test]
+    fn the_picked_list_takes_sixteen_and_each_colour_once() {
+        let mut p = crate::Picked::default();
+        for i in 0..16 {
+            assert!(p.add([i * 15, 0, 0]));
+        }
+        assert!(p.add([2, 1, 0]), "all but the first: there already");
+        assert_eq!(p.as_slice().len(), 16);
+        assert!(!p.add([0, 200, 0]), "no room");
+        p.remove(0);
+        p.remove(99);
+        assert_eq!(p.as_slice().len(), 15);
+        assert_eq!(p.as_slice()[0], [15, 0, 0]);
+        let mut a = crate::Picked::default();
+        a.add([9, 9, 9]);
+        a.remove(0);
+        assert_eq!(a, crate::Picked::default());
+    }
+
+    #[test]
+    fn a_sample_is_the_middle_of_the_five_by_five_inside_the_picture() {
+        // Black on the left of x = 10, white from there, a red speck, and a
+        // see-through bottom half.
+        let rgba = image(|x, y| match (x, y) {
+            (_, 30..) => CLEAR,
+            (20, 20) => RED,
+            (..10, _) => [0, 0, 0, 255],
+            _ => WHITE,
+        });
+        let s = crate::Sampler::new(
+            60,
+            60,
+            &rgba,
+            Filters::default(),
+            &Limits::default(),
+            &mut Budget::new(u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(s.at(20.5, 20.5), Some([255; 3]), "no speck");
+        assert_eq!(s.at(10.5, 5.5), Some([255; 3]), "no mixed colour");
+        assert_eq!(s.at(9.5, 5.5), Some([0; 3]));
+        assert_eq!(s.at(0.0, 0.0), Some([0; 3]), "the corner");
+        assert_eq!(
+            s.at(40.5, 29.5),
+            Some([255; 3]),
+            "see-through doesn't count"
+        );
+        assert_eq!(s.at(40.5, 30.5), None, "a see-through spot");
+        assert_eq!(s.at(-0.5, 5.0), None);
+        assert_eq!(s.at(60.0, 5.0), None);
     }
 
     /// A low pass takes noise out, and a high pass finds a square on paper

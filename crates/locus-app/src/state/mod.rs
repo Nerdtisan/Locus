@@ -132,6 +132,7 @@ impl AppState {
 
     pub fn set_tool(&mut self, tool: Tool) {
         self.accept_place();
+        self.tools.trace.stop_dropping();
         let layer = self.active_layer();
         self.tools.host.set_draw(tool, layer);
         self.tools.typed.clear();
@@ -160,6 +161,7 @@ impl AppState {
     pub fn set_modify(&mut self, m: Modify) {
         // Switching between Move, Rotate and Scale keeps the values and the
         // pivot, as the dialog's mode switch does (design §6.7).
+        self.tools.trace.stop_dropping();
         let was_transform = matches!(self.modify(), Some(Modify::Transform(_)));
         // The Width tool edits the selected stroke, so it needs one first
         // (#426, design §4); the tool you were in stays when it can't start.

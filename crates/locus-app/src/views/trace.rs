@@ -22,8 +22,8 @@ use locus_doc::reference::{ImportShape, ShapeGroup, ShapeTarget, shapes_command}
 use locus_doc::{LayerId, Operation, RefImage};
 use locus_geom::Vec2;
 use locus_trace::{
-    Budget, CurveParams, Filters, Limits, MAX_RADIUS, Mode, Outer, Palette, Params, Picture, Seg,
-    TraceError, Traced,
+    Budget, CurveParams, Filters, Limits, MAX_COLOURS, MAX_RADIUS, Mode, Outer, Palette, Params,
+    Picked, Picture, Sampler, Seg, TraceError, Traced,
 };
 use std::sync::Arc;
 
@@ -62,6 +62,9 @@ pub(crate) struct Settings {
     pub tolerance: f64,
     /// Joining smooth curves, as Potrace's `opttolerance`, px (#505).
     pub simplify: f64,
+    /// Colours taken from the picture or typed in (#921). `colours`
+    /// counts them.
+    pub picked: Picked,
     /// Find colours was pressed: list them, to tick and untick (#858).
     pub choose: bool,
     /// Colours left out; `None`: the background found (#858).
@@ -88,6 +91,7 @@ impl Default for Settings {
             corners: 1.0,
             tolerance: 0.5,
             simplify: 0.2,
+            picked: Picked::default(),
             choose: false,
             off: None,
             outer: false,
@@ -106,12 +110,23 @@ impl Settings {
     /// too: with the page traced as a colour, its edge would be the
     /// picture's frame.
     fn chooses(&self) -> bool {
-        self.kind == Kind::Colours && (self.choose || self.outer)
+        self.kind == Kind::Colours
+            && (self.choose || self.outer || !self.picked.as_slice().is_empty())
     }
 
     /// One new layer for each colour, not one layer for the lot.
     pub(crate) fn layer_per_colour(&self) -> bool {
         self.kind == Kind::Colours && !(self.outer && self.outer_kind == Outer::Around)
+    }
+
+    /// The fewest and most colours that can be asked for: never fewer than
+    /// have been picked.
+    fn counts(&self) -> std::ops::RangeInclusive<u8> {
+        let least = match self.picked.as_slice().len() {
+            0 => 2,
+            n => n as u8,
+        };
+        least..=MAX_COLOURS as u8
     }
 
     fn filters(&self) -> Filters {
@@ -128,7 +143,9 @@ impl Settings {
                 Kind::Threshold => Mode::Threshold { level: self.level },
                 Kind::Edges => Mode::Edges { level: self.level },
                 Kind::Colours => Mode::Colours {
-                    count: self.colours.clamp(2, locus_trace::MAX_COLOURS as u8),
+                    count: self
+                        .colours
+                        .clamp(*self.counts().start(), MAX_COLOURS as u8),
                 },
                 Kind::Centreline => Mode::Centreline { level: self.level },
             },
@@ -176,8 +193,34 @@ type Ran = (
 );
 
 /// What a search for colours depends on: the reference, its picture, how
-/// many were asked for and the filters run first.
-type Searched = (LayerId, usize, u8, Filters);
+/// many were asked for, the filters run first and the colours picked.
+type Searched = (LayerId, usize, u8, Filters, Picked);
+
+/// What the picture to pick from depends on: the reference, its picture and
+/// the filters.
+type Sampled = (LayerId, usize, Filters);
+
+/// The picture the eyedropper takes colours from (#921).
+enum Sampling {
+    #[cfg(not(target_arch = "wasm32"))]
+    Building(std::sync::mpsc::Receiver<Option<Sampler>>),
+    Ready(Sampler),
+    Failed,
+}
+
+/// The picture as `filters` leave it, the one the trace uses.
+fn sampler(bytes: &[u8], filters: Filters) -> Option<Sampler> {
+    let img = locus_import::raster::decode(bytes).ok()?;
+    Sampler::new(
+        img.width,
+        img.height,
+        &img.pixels,
+        filters,
+        &Limits::default(),
+        &mut Budget::new(locus_trace::DEFAULT_STEPS),
+    )
+    .ok()
+}
 
 /// The open dialog's state (never part of the document, SPEC §11).
 #[derive(Default)]
@@ -201,6 +244,17 @@ pub struct TraceUi {
     picture: Option<Picture>,
     /// The solid preview, and how much of the source it covers.
     texture: Option<(egui::TextureHandle, Vec2)>,
+    /// The eyedropper is on (#921).
+    dropper: bool,
+    sampling: Option<(Sampled, Sampling)>,
+    /// Where the pointer is on the canvas, and the colour under it.
+    swatch: Option<(egui::Pos2, [u8; 3])>,
+    /// Why the last pick added nothing.
+    refused: Option<&'static str>,
+    /// What is typed in "Add colour".
+    hex: String,
+    /// The window is being kept above the main one, to pick from it.
+    on_top: bool,
 }
 
 impl std::fmt::Debug for TraceUi {
@@ -222,6 +276,46 @@ impl TraceUi {
         self.started = None;
         self.picture = None;
         self.texture = None;
+    }
+
+    /// Is the eyedropper taking the pointer on the canvas?
+    pub(crate) fn dropping(&self) -> bool {
+        self.dropper && self.source.is_some() && self.settings.kind == Kind::Colours
+    }
+
+    pub(crate) fn swatch_off(&mut self) {
+        self.swatch = None;
+    }
+
+    pub(crate) fn stop_dropping(&mut self) {
+        self.dropper = false;
+        self.swatch = None;
+        self.refused = None;
+    }
+
+    /// Add a picked or typed colour. Returns why it wasn't, if it wasn't.
+    fn pick(&mut self, colour: [u8; 3]) -> Option<&'static str> {
+        let s = &mut self.settings;
+        self.refused = if s.picked.position(colour).is_some() {
+            Some("That colour is already picked")
+        } else if !s.picked.add(colour) {
+            Some("16 colours at most: remove one first")
+        } else {
+            self.picked_changed();
+            None
+        };
+        self.refused
+    }
+
+    /// The colours are numbered afresh, so the ticks go.
+    fn picked_changed(&mut self) {
+        let s = &mut self.settings;
+        s.colours = s.colours.clamp(*s.counts().start(), MAX_COLOURS as u8);
+        // The list stays, if only to remove from.
+        s.choose = true;
+        if s.off.take().is_some() {
+            self.reset = Some("Ticks reset: the picked colours changed");
+        }
     }
 
     /// The colours found for what the dialog now asks.
@@ -283,6 +377,7 @@ fn run_chosen(
     bytes: &[u8],
     params: &Params,
     cached: Option<Arc<Palette>>,
+    picked: &[[u8; 3]],
     cancel: &mut dyn FnMut() -> bool,
 ) -> Ran {
     let limits = Limits::default();
@@ -310,6 +405,7 @@ fn run_chosen(
                 img.height,
                 &img.pixels,
                 count,
+                picked,
                 params.filters,
                 &limits,
                 &mut budget,
@@ -361,7 +457,13 @@ fn work(
     cancel: &mut dyn FnMut() -> bool,
 ) -> Ran {
     let (result, palette, _) = if settings.chooses() {
-        run_chosen(&img.data, params, cached, cancel)
+        run_chosen(
+            &img.data,
+            params,
+            cached,
+            settings.picked.as_slice(),
+            cancel,
+        )
     } else {
         (run(&img.data, params, cancel), None, None)
     };
@@ -441,8 +543,13 @@ impl AppState {
                 // The ticks were for the picture they were made on.
                 self.tools.trace.settings.choose = false;
                 self.tools.trace.settings.off = None;
+                self.tools.trace.settings.picked = Picked::default();
                 self.tools.trace.palette = None;
                 self.tools.trace.reset = None;
+                self.tools.trace.stop_dropping();
+                self.tools.trace.sampling = None;
+                self.tools.trace.hex.clear();
+                self.tools.trace.on_top = false;
             }
             None => {
                 self.doc.notice = Some("Insert an image reference first, then trace it".to_owned());
@@ -480,6 +587,7 @@ impl AppState {
                 img.data.as_ptr() as usize,
                 settings.colours,
                 settings.filters(),
+                settings.picked,
             );
             self.tools.trace.searching = Some(key);
             let cached = self
@@ -570,6 +678,12 @@ impl AppState {
             .resizable(false)
             .default_size([440.0, 560.0])
             .show(ctx, |ui| {
+                // Esc puts the eyedropper away first, and only that.
+                if t.dropper
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    t.stop_dropping();
+                }
                 egui::Frame::new().inner_margin(MARGIN).show(ui, |ui| {
                     ui.set_width(WIDTH);
                     ui.spacing_mut().item_spacing.y = 8.0;
@@ -580,6 +694,7 @@ impl AppState {
                         .show(ui, |ui| {
                             crate::theme::follow_focus_in(ui, |ui| {
                                 let filtered = t.settings.filters();
+                                let source = t.source;
                                 picture_group(ui, t, &images, pixel);
                                 clean_up_group(ui, &mut t.settings);
                                 shapes_group(ui, &mut t.settings);
@@ -589,6 +704,14 @@ impl AppState {
                                     && t.settings.off.take().is_some()
                                 {
                                     t.reset = Some("Ticks reset: the filters changed");
+                                }
+                                // Picked colours are one picture's.
+                                if t.source != source {
+                                    t.settings.picked = Picked::default();
+                                    t.stop_dropping();
+                                }
+                                if t.settings.kind != Kind::Colours {
+                                    t.stop_dropping();
                                 }
                             });
                         });
@@ -616,6 +739,10 @@ impl AppState {
                         status += "\n";
                         status += said;
                     }
+                    if let Some(said) = t.refused {
+                        status += "\n";
+                        status += said;
+                    }
                     // Only an image scaled to almost nothing (#810). Said here,
                     // where a second line moves nothing (#906).
                     if let Some(Job::Done(tr)) = &t.job
@@ -635,6 +762,20 @@ impl AppState {
                         _ => Err("Still tracing"),
                     };
                     answer = footer_beside(ui, &status, "Trace", "Cancel", Confirm::Primary, ready);
+                    // In a window of its own it would go behind the main
+                    // one as the picture is clicked.
+                    if t.on_top != t.dropper {
+                        t.on_top = t.dropper;
+                        let level = if t.dropper {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        };
+                        if !ui.ctx().embed_viewports() {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                        }
+                    }
                 });
             });
         if answer == Some(Answer::Confirm) {
@@ -677,12 +818,141 @@ impl AppState {
         }
     }
 
+    /// The eyedropper on the canvas (#921): the colour under the pointer,
+    /// and a click that takes it. Nothing is selected or drawn.
+    pub(crate) fn dropper_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) {
+        self.tools.trace.swatch = None;
+        let Some(source) = self.tools.trace.source else {
+            return;
+        };
+        let Some(img) = self.doc.sketcher.document().image(source) else {
+            return;
+        };
+        let filters = self.tools.trace.settings.filters();
+        let key = (source, img.data.as_ptr() as usize, filters);
+        if self
+            .tools
+            .trace
+            .sampling
+            .as_ref()
+            .is_none_or(|s| s.0 != key)
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let job = {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (data, ctx) = (img.data.clone(), ui.ctx().clone());
+                let spawned = std::thread::Builder::new()
+                    .name("locus-sample".to_owned())
+                    .spawn(move || {
+                        let _ = tx.send(sampler(&data, filters));
+                        ctx.request_repaint();
+                    });
+                match spawned {
+                    Ok(_) => Sampling::Building(rx),
+                    Err(_) => Sampling::Failed,
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let job = sampler(&img.data, filters).map_or(Sampling::Failed, Sampling::Ready);
+            self.tools.trace.sampling = Some((key, job));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((_, job)) = &mut self.tools.trace.sampling
+            && let Sampling::Building(rx) = job
+        {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(Some(s)) => *job = Sampling::Ready(s),
+                Ok(None) | Err(TryRecvError::Disconnected) => *job = Sampling::Failed,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let Some(pointer) = resp.hover_pos() else {
+            return;
+        };
+        let at = img.world_to_pixel(self.view.camera.to_world(pointer, rect));
+        let inside = at.x >= 0.0
+            && at.y >= 0.0
+            && at.x < f64::from(img.width_px)
+            && at.y < f64::from(img.height_px);
+        let ready = match self.tools.trace.sampling.as_ref().map(|s| &s.1) {
+            Some(Sampling::Ready(s)) => Some(s),
+            _ => None,
+        };
+        let colour = ready.filter(|_| inside).and_then(|s| s.at(at.x, at.y));
+        let see_through = inside && ready.is_some() && colour.is_none();
+        ui.ctx().set_cursor_icon(match (inside, ready.is_some()) {
+            (true, true) => egui::CursorIcon::Crosshair,
+            (true, false) => egui::CursorIcon::Progress,
+            (false, _) => egui::CursorIcon::NotAllowed,
+        });
+        self.tools.trace.swatch = colour.map(|c| (pointer, c));
+        if !resp.clicked_by(egui::PointerButton::Primary) {
+            return;
+        }
+        let said = match colour {
+            Some(c) => self.tools.trace.pick(c),
+            None if see_through => {
+                let said = "That spot is see-through: no colour there";
+                self.tools.trace.refused = Some(said);
+                Some(said)
+            }
+            None => return,
+        };
+        self.doc.notice = said.map(str::to_owned);
+        // The window shows the list.
+        ui.ctx().request_repaint();
+    }
+
+    /// The colour the eyedropper would take, beside the pointer.
+    pub(crate) fn draw_swatch(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let t = &self.tools.trace;
+        let Some((at, [r, g, b])) = t.swatch.filter(|_| t.dropping()) else {
+            return;
+        };
+        let text = painter.layout_no_wrap(
+            format!("#{r:02x}{g:02x}{b:02x}"),
+            egui::FontId::monospace(12.0),
+            painter.ctx().global_style().visuals.strong_text_color(),
+        );
+        let size = vec2(34.0 + text.size().x + 6.0, 34.0);
+        // Below and right of the pointer, or on its other side at an edge.
+        let mut min = at + vec2(14.0, 14.0);
+        if min.x + size.x > rect.right() {
+            min.x = at.x - 14.0 - size.x;
+        }
+        if min.y + size.y > rect.bottom() {
+            min.y = at.y - 14.0 - size.y;
+        }
+        let back = egui::Rect::from_min_size(min, size);
+        let visuals = painter.ctx().global_style().visuals.clone();
+        painter.rect_filled(back, 4.0, visuals.window_fill);
+        painter.rect_stroke(back, 4.0, visuals.window_stroke, egui::StrokeKind::Inside);
+        let swatch = egui::Rect::from_min_size(min + vec2(4.0, 4.0), vec2(26.0, 26.0));
+        painter.rect_filled(swatch, 2.0, Color32::from_rgb(r, g, b));
+        painter.rect_stroke(
+            swatch,
+            2.0,
+            visuals.widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(swatch.right() + 6.0, back.center().y - text.size().y / 2.0),
+            text,
+            visuals.strong_text_color(),
+        );
+    }
+
     /// The finished trace drawn over its reference (the dialog's preview).
     pub(crate) fn draw_trace_preview(&self, frame: &Frame<'_>) {
         let t = &self.tools.trace;
         let (Some(source), Some(traced)) = (t.source, t.done()) else {
             return;
         };
+        // The picture itself has to show while picking from it.
+        if t.dropping() {
+            return;
+        }
         let Some(img) = self.doc.sketcher.document().image(source) else {
             return;
         };
@@ -1035,6 +1305,71 @@ fn result_group(ui: &mut Ui, t: &mut TraceUi, drawing: &[(LayerId, String)]) {
     });
 }
 
+/// `#rrggbb`, with or without the `#`, or the short `#rgb`.
+fn parse_hex(text: &str) -> Option<[u8; 3]> {
+    let t = text.trim();
+    let t = t.strip_prefix('#').unwrap_or(t);
+    if !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pair = |i: usize| u8::from_str_radix(t.get(i..i + 2)?, 16).ok();
+    let one = |i: usize| {
+        u8::from_str_radix(t.get(i..i + 1)?, 16)
+            .ok()
+            .map(|v| v * 17)
+    };
+    match t.len() {
+        6 => Some([pair(0)?, pair(2)?, pair(4)?]),
+        3 => Some([one(0)?, one(1)?, one(2)?]),
+        _ => None,
+    }
+}
+
+/// "Pick colour" and "Add colour" (#921).
+fn pick_rows(ui: &mut Ui, t: &mut TraceUi) {
+    row(ui, "", |ui| {
+        if !t.settings.chooses()
+            && ui
+                .button("Find colours")
+                .on_hover_text("List the picture's colours, to leave some out")
+                .clicked()
+        {
+            t.settings.choose = true;
+        }
+        let r = ui
+            .add(egui::Button::new("Pick colour").selected(t.dropper))
+            .on_hover_text("Click the picture to add the colour there; Esc stops");
+        if r.clicked() {
+            if t.dropper {
+                t.stop_dropping();
+            } else {
+                t.dropper = true;
+                t.refused = None;
+            }
+        }
+    });
+    row(ui, "Add colour", |ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut t.hex)
+                .hint_text("#rrggbb")
+                .char_limit(7)
+                .desired_width(88.0),
+        );
+        let field = named(field, "Add colour, hex code");
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let typed = parse_hex(&t.hex);
+        let add = ui
+            .add_enabled(typed.is_some(), egui::Button::new("Add"))
+            .on_disabled_hover_text("Type six hex digits, like #1a2b3c");
+        if (add.clicked() || enter)
+            && let Some(colour) = typed
+            && t.pick(colour).is_none()
+        {
+            t.hex.clear();
+        }
+    });
+}
+
 /// The number of colours, and once found, the colours to tick (#858).
 fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     let s = &mut t.settings;
@@ -1044,7 +1379,7 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     } else {
         "How many colours to tell apart"
     };
-    let range = 2..=locus_trace::MAX_COLOURS as u8;
+    let range = s.counts();
     let mut value = s.colours;
     ui.horizontal(|ui| {
         let left = Layout::left_to_right(Align::Center);
@@ -1063,16 +1398,8 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     if s.colours != before && s.off.take().is_some() {
         t.reset = Some("Ticks reset: new number of colours");
     }
-    if !s.chooses() {
-        row(ui, "", |ui| {
-            if ui
-                .button("Find colours")
-                .on_hover_text("List the picture's colours, to leave some out")
-                .clicked()
-            {
-                s.choose = true;
-            }
-        });
+    pick_rows(ui, t);
+    if !t.settings.chooses() {
         return;
     }
     let Some(palette) = t
@@ -1082,6 +1409,7 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
             Some(*key) == t.searching
                 && key.2 == t.settings.colours
                 && key.3 == t.settings.filters()
+                && key.4 == t.settings.picked
         })
         .map(|(_, p)| p.clone())
     else {
@@ -1097,6 +1425,7 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
 fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
     let mut off = t.settings.off.unwrap_or_else(|| palette.background());
     let cells: Vec<_> = palette.found().iter().enumerate().collect();
+    let mut remove = None;
     let height = ui.spacing().interact_size.y;
     let gap = 4.0;
     let rows = cells.len().div_ceil(GRID_COLUMNS).min(GRID_ROWS);
@@ -1133,10 +1462,43 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
                                         ui.visuals().widgets.noninteractive.bg_stroke,
                                         egui::StrokeKind::Inside,
                                     );
+                                    if f.picked {
+                                        // A small eyedropper on the swatch, to
+                                        // show on it light or dark.
+                                        let light = 299 * u32::from(r)
+                                            + 587 * u32::from(g)
+                                            + 114 * u32::from(b)
+                                            > 128_000;
+                                        let ink = if light {
+                                            Color32::BLACK
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        crate::views::icons::paint(
+                                            ui.painter(),
+                                            swatch.shrink(1.0),
+                                            "ui.eyedropper",
+                                            "",
+                                            ink,
+                                        );
+                                    }
                                     let bit = 1 << f.number;
                                     let mut on = off & bit == 0;
                                     let name = format!("{} #{r:02x}{g:02x}{b:02x}", i + 1);
-                                    if crate::theme::checkbox(ui, &mut on, name).changed() {
+                                    let ticked = crate::theme::checkbox(ui, &mut on, name.as_str());
+                                    if f.picked {
+                                        ticked.ctx.accesskit_node_builder(ticked.id, |n| {
+                                            n.set_description("Picked colour");
+                                        });
+                                        let x = ui
+                                            .add(egui::Button::new("×").small().frame(false))
+                                            .on_hover_text("Remove this picked colour");
+                                        let said = format!("Remove #{r:02x}{g:02x}{b:02x}");
+                                        if named(x, &said).clicked() {
+                                            remove = t.settings.picked.position(f.colour);
+                                        }
+                                    }
+                                    if ticked.changed() {
                                         off ^= bit;
                                         t.settings.off = Some(off);
                                         // The list stays if Outer edge only,
@@ -1151,6 +1513,11 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
                 });
             });
     });
+    if let Some(i) = remove {
+        t.settings.picked.remove(i);
+        t.refused = None;
+        t.picked_changed();
+    }
 }
 
 /// One filter: its tick box, and its radius.
@@ -1928,5 +2295,277 @@ mod tests {
             .find(|t| t.starts_with("16 "))
             .unwrap();
         assert!(w.bounds(&last).y1 < w.bounds("Trace").y0, "in view");
+    }
+
+    const RED: [u8; 3] = [210, 30, 30];
+    const GREEN: [u8; 3] = [30, 150, 60];
+    const BLUE: [u8; 3] = [30, 60, 200];
+
+    /// Red top left, green top right, blue bottom left and a see-through
+    /// bottom right, each 20 × 20.
+    fn quarters_png() -> Vec<u8> {
+        let mut img = image::RgbaImage::new(40, 40);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let ([r, g, b], a) = match (x < 20, y < 20) {
+                (true, true) => (RED, 255),
+                (false, true) => (GREEN, 255),
+                (true, false) => (BLUE, 255),
+                (false, false) => ([0; 3], 0),
+            };
+            *p = image::Rgba([r, g, b, a]);
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// The canvas, with the eyedropper on.
+    struct Canvas {
+        app: AppState,
+        ctx: egui::Context,
+    }
+
+    impl Canvas {
+        fn new() -> Self {
+            let mut app = AppState::default();
+            app.load(locus_doc::Document::new());
+            let (cmd, _) = locus_import::reference_command_at(
+                app.document(),
+                "p.png",
+                &quarters_png(),
+                Vec2::ZERO,
+            )
+            .unwrap();
+            app.apply(&cmd).unwrap();
+            app.open_trace(None);
+            app.tools.trace.settings.kind = Kind::Colours;
+            app.tools.trace.dropper = true;
+            let mut c = Self {
+                app,
+                ctx: egui::Context::default(),
+            };
+            c.frame(Vec::new());
+            c.app.view.auto_fit = false;
+            c.app.view.camera.center = Vec2::ZERO;
+            c.app.view.camera.pt_per_mm = 20.0;
+            c.frame(Vec::new());
+            c
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let app = &mut self.app;
+            let out = self
+                .ctx
+                .run_ui(input, |ui| app.canvas_ui(ui, &settings, &mut status));
+            crate::testutil::Cleared::cleared(out);
+        }
+
+        fn layer(&self) -> LayerId {
+            *self.app.document().images().keys().next().unwrap()
+        }
+
+        /// Where the picture's pixel `p` is on screen.
+        fn screen(&self, p: Vec2) -> egui::Pos2 {
+            let img = self.app.document().image(self.layer()).unwrap();
+            let w = img.pixel_to_world(p);
+            self.app.view.camera.to_screen(w, self.app.view.rect)
+        }
+
+        fn point_at(&mut self, at: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..1000 {
+                self.frame(Vec::new());
+                let building = !matches!(
+                    self.app.tools.trace.sampling,
+                    Some((_, Sampling::Ready(_) | Sampling::Failed))
+                );
+                if !building {
+                    self.frame(Vec::new());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the picture was never read");
+        }
+
+        fn click(&mut self, pixel: Vec2) {
+            let at = self.screen(pixel);
+            self.point_at(at);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn picked(&self) -> &[[u8; 3]] {
+            self.app.tools.trace.settings.picked.as_slice()
+        }
+    }
+
+    #[test]
+    fn a_click_takes_the_colour_under_the_pointer_however_the_picture_lies() {
+        use locus_doc::transform::Transform;
+        let turn = |angle| Transform::Rotate {
+            center: Vec2::ZERO,
+            angle,
+        };
+        let steps = [
+            Transform::Move(Vec2::new(7.0, -4.0)),
+            turn(2.0),
+            Transform::Scale {
+                center: Vec2::ZERO,
+                factor: 1.5,
+            },
+            Transform::Stretch {
+                center: Vec2::ZERO,
+                sx: 0.5,
+                sy: 1.25,
+                angle: 2.0,
+            },
+        ];
+        let mut c = Canvas::new();
+        for (step, transform) in steps.into_iter().enumerate() {
+            let layer = c.layer();
+            c.app
+                .apply(&locus_doc::Command::TransformReference { layer, transform })
+                .unwrap();
+            c.app.tools.trace.settings.picked = Picked::default();
+            let held = c.app.document().entities().len();
+            for p in [(10.0, 10.0), (30.0, 10.0), (10.0, 30.0)] {
+                c.click(Vec2::new(p.0, p.1));
+            }
+            assert_eq!(c.picked(), [RED, GREEN, BLUE], "step {step}");
+            assert!(c.app.tools.trace.dropper, "it stays on for the next");
+            assert!(c.app.selection.items.is_empty());
+            assert_eq!(c.app.document().entities().len(), held);
+        }
+    }
+
+    #[test]
+    fn a_repeat_or_a_see_through_spot_adds_nothing_and_says_so() {
+        let mut c = Canvas::new();
+        c.click(Vec2::new(10.0, 10.0));
+        c.click(Vec2::new(12.0, 8.0));
+        assert_eq!(c.picked(), [RED]);
+        assert_eq!(
+            c.app.doc.notice.as_deref(),
+            Some("That colour is already picked")
+        );
+        c.click(Vec2::new(30.0, 30.0));
+        assert_eq!(c.picked(), [RED]);
+        assert!(c.app.doc.notice.as_deref().unwrap().contains("see-through"));
+    }
+
+    #[test]
+    fn esc_on_the_canvas_only_puts_the_eyedropper_away() {
+        let mut c = Canvas::new();
+        c.click(Vec2::new(10.0, 10.0));
+        let settings = c.app.tools.trace.settings;
+        for pressed in [true, false] {
+            c.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(!c.app.tools.trace.dropper);
+        assert!(c.app.tools.trace.source.is_some());
+        assert_eq!(c.app.tools.trace.settings, settings);
+    }
+
+    #[test]
+    fn esc_in_the_window_puts_the_eyedropper_away_before_it_closes_anything() {
+        let mut w = Window::new(&quarters_png());
+        w.press("Pick colour");
+        assert!(w.app.tools.trace.dropper);
+        // Off any button, where Esc would cancel the window.
+        w.ctx.memory_mut(|m| {
+            if let Some(f) = m.focused() {
+                m.surrender_focus(f);
+            }
+        });
+        w.key(egui::Key::Escape);
+        assert!(!w.app.tools.trace.dropper);
+        assert!(w.app.tools.trace.source.is_some());
+    }
+
+    /// The colours listed, by number; not their remove buttons.
+    fn grid(w: &Window) -> Vec<String> {
+        let mut names = w.ticks();
+        names.retain(|n| !n.starts_with("Remove"));
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn picked_colours_are_listed_first_kept_and_removed() {
+        let mut w = Window::new(&quarters_png());
+        let typed = [1, 2, 3];
+        assert_eq!(w.app.tools.trace.pick(typed), None);
+        w.settle();
+        assert_eq!(grid(&w)[0], "1 #010203");
+        assert_eq!(grid(&w).len(), 3, "{:?}", grid(&w));
+        // The filters and Find colours leave them.
+        w.app.tools.trace.settings.low = true;
+        w.settle();
+        w.app.tools.trace.settings.choose = true;
+        w.settle();
+        assert_eq!(w.app.tools.trace.settings.picked.as_slice(), [typed]);
+        assert_eq!(grid(&w)[0], "1 #010203");
+        // As many as were picked: only those, and never fewer.
+        for c in [RED, GREEN] {
+            w.app.tools.trace.pick(c);
+        }
+        w.settle();
+        assert_eq!(w.app.tools.trace.settings.counts(), 3..=16);
+        assert_eq!(grid(&w).len(), 3, "{:?}", grid(&w));
+        w.press("Remove #010203");
+        assert_eq!(w.app.tools.trace.settings.picked.as_slice(), [RED, GREEN]);
+        assert_eq!(w.app.tools.trace.settings.colours, 3);
+        assert_eq!(grid(&w).len(), 3, "one is found again");
+    }
+
+    #[test]
+    fn a_hex_code_typed_from_the_keyboard_is_added() {
+        let mut w = Window::new(&quarters_png());
+        for _ in 0..60 {
+            if w.nodes.iter().any(|n| n.1 && n.0 == "Add colour, hex code") {
+                break;
+            }
+            w.key(egui::Key::Tab);
+        }
+        w.frame(vec![egui::Event::Text("#1A2b3C".to_owned())]);
+        w.key(egui::Key::Enter);
+        assert_eq!(
+            w.app.tools.trace.settings.picked.as_slice(),
+            [[0x1a, 0x2b, 0x3c]]
+        );
+        assert!(w.app.tools.trace.hex.is_empty());
+        assert!(w.app.tools.trace.source.is_some(), "Enter traced nothing");
+    }
+
+    #[test]
+    fn hex_codes_are_read_with_or_without_the_hash() {
+        assert_eq!(parse_hex(" #ff8000 "), Some([255, 128, 0]));
+        assert_eq!(parse_hex("ABC"), Some([170, 187, 204]));
+        for bad in ["", "#12345", "#gggggg", "+12345", "ff80001", "é1234"] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
     }
 }

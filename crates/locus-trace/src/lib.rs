@@ -28,7 +28,7 @@ pub use bitmap::{Bitmap, otsu};
 pub use curve::CurveParams;
 pub use decompose::{LatticePath, decompose};
 pub use filter::{Filters, MAX_RADIUS, apply as apply_filters};
-pub use palette::{Found, Palette, find_colours, trace_palette};
+pub use palette::{Found, Palette, Picked, Sampler, find_colours, trace_palette};
 pub use picture::{MAX_PICTURE_SIDE, Picture, dark_picture, fill_picture};
 
 use locus_geom::Vec2;
