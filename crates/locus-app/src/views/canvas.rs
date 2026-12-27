@@ -1398,9 +1398,8 @@ impl AppState {
             let to = self.drag_snap(self.view.camera.to_world(p, rect), snap);
             match self.doc.sketcher.drag_to(to) {
                 Ok(f) if f.converged => {
-                    // Keep the selection: rebuild() prunes it by id, and a
-                    // drag never removes entities.
-                    self.rebuild();
+                    // A drag never removes entities, so the selection stays.
+                    self.rebuild_moved(&f.moved);
                 }
                 Ok(_) => {}
                 Err(e) => {

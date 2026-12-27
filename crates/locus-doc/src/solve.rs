@@ -82,7 +82,7 @@ impl SolveState {
 }
 
 /// What one drag frame achieved (#71).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DragFrame {
     /// The dragged point reached the cursor. False when the constraints stop
     /// it (a fully constrained point doesn't move, §5): it then sits as near
@@ -91,6 +91,9 @@ pub struct DragFrame {
     /// Every driving constraint held. When false the frame was **not**
     /// applied and the geometry is as it was after the last good frame.
     pub converged: bool,
+    /// The points that moved and circles whose radius changed this frame,
+    /// for a display that only remakes what did (#732).
+    pub moved: Vec<EntityId>,
 }
 
 /// A drag in progress: the cached solver input stays warm between frames, and
@@ -472,6 +475,7 @@ impl Sketcher {
         let frame = DragFrame {
             at_target: report.at_target,
             converged: report.converged,
+            moved: Vec::new(),
         };
         if !report.converged {
             return Ok(frame);
@@ -487,8 +491,8 @@ impl Sketcher {
             radii: radii(&drag.low),
             driven: edge_driven(self.editor.document(), &report.driven),
         };
-        self.editor.apply_solution_unrecorded(&sol)?;
-        Ok(frame)
+        let moved = self.editor.apply_solution_unrecorded(&sol)?;
+        Ok(DragFrame { moved, ..frame })
     }
 
     /// Finish the drag: everything it changed becomes **one** undo step, so

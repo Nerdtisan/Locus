@@ -1111,6 +1111,27 @@ impl AppState {
         self.refresh_machine();
     }
 
+    /// [`Self::rebuild`] after a drag frame: only what `moved` is remade,
+    /// where the scene can tell what that is (#732). The release still
+    /// rebuilds everything.
+    pub(crate) fn rebuild_moved(&mut self, moved: &[EntityId]) {
+        if self.doc.sketcher.regions_pending()
+            || !self.doc.scene.patch(
+                self.doc.sketcher.document(),
+                self.view.display.construction,
+                moved,
+                self.doc.sketcher.regions(),
+            )
+        {
+            self.rebuild();
+            return;
+        }
+        self.doc.scene_stamp += 1;
+        self.selection.hover = None;
+        self.retain_regions();
+        self.refresh_machine();
+    }
+
     /// What [`Self::rebuild`] left for the regions, once they are worked out
     /// (by the pause, or by anything that needed them first), and the pause
     /// itself: called every frame with the clock and the pointer (#795).
