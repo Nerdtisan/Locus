@@ -1042,9 +1042,13 @@ mod tests {
     }
 
     fn press_enter(c: &mut AppState, ctx: &egui::Context) {
+        press(c, ctx, egui::Key::Enter);
+    }
+
+    fn press(c: &mut AppState, ctx: &egui::Context, key: egui::Key) {
         for pressed in [true, false] {
             let key = egui::Event::Key {
-                key: egui::Key::Enter,
+                key,
                 physical_key: None,
                 pressed,
                 repeat: false,
@@ -1219,5 +1223,34 @@ mod tests {
         frame(&mut c, &ctx, vec![egui::Event::PointerGone]);
         press_enter(&mut c, &ctx);
         assert!(points(&c).len() > before, "{:?}", c.doc.notice);
+    }
+
+    /// #962: with the drawing holding the keyboard, Esc cancels just the
+    /// move, turn or scale; the selection stays, also when a second Esc
+    /// closes the tool.
+    #[test]
+    fn esc_cancels_the_move_and_keeps_the_selection() {
+        for mode in [
+            TransformMode::Move,
+            TransformMode::Rotate,
+            TransformMode::Scale,
+        ] {
+            let (mut c, ctx) = selected_rectangle();
+            let before = points(&c);
+            c.set_modify(Modify::Transform(mode));
+            c.tools.transform.set_typed(mode, 3.0);
+            c.view.focus_canvas = true;
+            frame(&mut c, &ctx, Vec::new());
+
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert!(c.tools.transform.is_identity(mode), "{mode:?}");
+            assert_eq!(c.modify(), Some(Modify::Transform(mode)), "{mode:?}");
+            assert_eq!(c.selection.items.iter().count(), 4, "{mode:?}");
+
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert_eq!(c.modify(), None, "{mode:?}");
+            assert_eq!(c.selection.items.iter().count(), 4, "{mode:?}");
+            assert_eq!(points(&c), before, "{mode:?}");
+        }
     }
 }
