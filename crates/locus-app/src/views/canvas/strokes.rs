@@ -115,6 +115,65 @@ impl Drawn {
     }
 }
 
+/// A Bézier's control points, to the bit.
+type Curve = [u64; 8];
+
+/// Each Bézier's pieces as [`segs`] fits them, kept while the curve is drawn:
+/// fitting a large trace again took over a second after every edit (#732).
+/// Keyed by the curve's own points, so no other curve can be given them.
+#[derive(Debug, Default)]
+struct Fits {
+    /// Those the last refresh used.
+    now: HashMap<Curve, Box<[Seg]>>,
+    /// Those the refresh before used and the last one did not, so that an
+    /// Undo straight after a change finds them.
+    before: HashMap<Curve, Box<[Seg]>>,
+    /// `before` as it was, while a refresh runs: that Undo's own refresh
+    /// looks here.
+    older: HashMap<Curve, Box<[Seg]>>,
+    /// Curves fitted by the last refresh.
+    #[cfg(test)]
+    made: usize,
+}
+
+impl Fits {
+    fn begin(&mut self) {
+        self.older = std::mem::take(&mut self.before);
+        self.before = std::mem::take(&mut self.now);
+        #[cfg(test)]
+        {
+            self.made = 0;
+        }
+    }
+
+    /// Drops what neither this refresh nor the one before used.
+    fn end(&mut self) {
+        self.older = HashMap::new();
+    }
+
+    /// [`segs`] of `shape`.
+    fn segs(&mut self, shape: &Shape) -> Vec<Seg> {
+        let Shape::Cubic(c) = shape else {
+            return segs(shape);
+        };
+        let [a, b, c, d] = [c.p0, c.c0, c.c1, c.p1].map(|p| [p.x.to_bits(), p.y.to_bits()]);
+        let key = [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]];
+        self.now
+            .entry(key)
+            .or_insert_with(|| {
+                let kept = self.before.remove(&key);
+                kept.or_else(|| self.older.remove(&key)).unwrap_or_else(|| {
+                    #[cfg(test)]
+                    {
+                        self.made += 1;
+                    }
+                    segs(shape).into_boxed_slice()
+                })
+            })
+            .to_vec()
+    }
+}
+
 /// Triangles of the stroke preview, cached per scene and per object.
 #[derive(Debug, Default)]
 pub(crate) struct StrokeMesh {
@@ -125,6 +184,8 @@ pub(crate) struct StrokeMesh {
     /// Where see-through strokes of one path overlap, on layers shown, while
     /// the document keeps overlaps (#619).
     joints: Vec<Vec2>,
+    /// The Béziers' arcs, so that only a changed curve is fitted again.
+    fits: Fits,
 }
 
 pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
@@ -162,6 +223,11 @@ pub(crate) fn segs(shape: &Shape) -> Vec<Seg> {
 }
 
 impl StrokeMesh {
+    /// Lets go of the arcs: the next drawing's curves are its own.
+    pub(crate) fn forget_fits(&mut self) {
+        self.fits = Fits::default();
+    }
+
     /// Brings the triangles up to date: Draw layers with each object's width
     /// and line style; Cut layers with their kerf as a round beam (as before
     /// M6). Objects that didn't change keep theirs.
@@ -191,7 +257,9 @@ impl StrokeMesh {
             );
         }
         let mut groups: HashMap<EntityId, usize> = HashMap::new();
-        let mut objects = objects(doc, scene, strokes);
+        self.fits.begin();
+        let mut objects = objects(doc, scene, strokes, &mut self.fits);
+        self.fits.end();
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
         for (id, layer, style, mut of) in objects {
             let Some(l) = doc.layer(layer) else { continue };
@@ -340,6 +408,7 @@ fn objects(
     doc: &Document,
     scene: &Scene,
     strokes: Vec<DocStroke>,
+    fits: &mut Fits,
 ) -> Vec<(EntityId, LayerId, Style, Of)> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
@@ -359,11 +428,11 @@ fn objects(
             continue;
         }
         if let Some(left) = scene.replaced.kept.get(&item.id) {
-            let left = left.iter().map(|s| segs(&Shape::from(*s))).collect();
+            let left = left.iter().map(|s| fits.segs(&Shape::from(*s))).collect();
             cut.insert(item.id, left);
             continue;
         }
-        let s = segs(&item.shape);
+        let s = fits.segs(&item.shape);
         if s.is_empty() {
             continue;
         }
@@ -771,6 +840,129 @@ mod tests {
             0,
             "a Draw layer has no kerf"
         );
+    }
+
+    /// `n` Béziers apart from each other, with each one's points and itself.
+    fn beziers(n: u32) -> (Editor, Vec<([EntityId; 4], EntityId)>) {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let curves = (0..n)
+            .map(|i| {
+                let y = f64::from(i) * 20.0;
+                let at = [(0.0, 0.0), (3.0, 9.0), (7.0, -9.0), (10.0, 0.0)];
+                let [start, start_ctrl, end_ctrl, end] = at.map(|(x, dy)| {
+                    add(Geom::Point {
+                        pos: Vec2::new(x, y + dy),
+                    })
+                });
+                let curve = add(Geom::Bezier {
+                    start,
+                    start_ctrl,
+                    end_ctrl,
+                    end,
+                });
+                ([start, start_ctrl, end_ctrl, end], curve)
+            })
+            .collect();
+        (ed, curves)
+    }
+
+    /// Refreshes `m`, checks it against a mesh made from nothing, and says
+    /// how many curves it fitted.
+    fn fitted(m: &mut StrokeMesh, ed: &Editor, stamp: &mut u64) -> usize {
+        *stamp += 1;
+        let scene = scene_of(ed.document());
+        m.refresh(*stamp, ed.document(), &scene);
+        let made = m.fits.made;
+        let kept: Vec<_> = m
+            .parts(false, f64::INFINITY)
+            .flat_map(|(t, _)| t.to_vec())
+            .collect();
+        assert_eq!(kept, triangles(ed.document(), &scene));
+        made
+    }
+
+    /// #732: after an edit only the curves that changed are fitted with arcs
+    /// again, and the triangles are those of fitting all of them.
+    #[test]
+    fn only_changed_curves_are_fitted_again() {
+        let (mut ed, curves) = beziers(40);
+        let (mut m, mut stamp) = (StrokeMesh::default(), 0);
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 40);
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 0, "nothing changed");
+        let to = |x, y| Geom::Point {
+            pos: Vec2::new(x, y),
+        };
+        // A control point moved: one curve is reshaped.
+        let ctrl = curves[3].0[1];
+        ed.apply(&Command::ModifyEntity {
+            id: ctrl,
+            geom: to(4.0, 75.0),
+        })
+        .unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 1, "reshaped");
+        ed.undo().unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 0, "its arcs were kept");
+        // A whole curve moved.
+        let moved = [(1.0, 1.0), (4.0, 10.0), (8.0, -8.0), (11.0, 1.0)];
+        ed.apply(&Command::Compound {
+            label: "Move".to_owned(),
+            commands: curves[0]
+                .0
+                .iter()
+                .zip(moved)
+                .map(|(id, (x, y))| Command::ModifyEntity {
+                    id: *id,
+                    geom: to(x, y),
+                })
+                .collect(),
+        })
+        .unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 1, "moved");
+        ed.apply(&Command::DeleteEntity { id: curves[7].1 })
+            .unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 0, "deleted");
+        ed.undo().unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 0, "and back");
+        // Gone for longer than that, its arcs are dropped.
+        ed.apply(&Command::DeleteEntity { id: curves[7].1 })
+            .unwrap();
+        fitted(&mut m, &ed, &mut stamp);
+        fitted(&mut m, &ed, &mut stamp);
+        assert_eq!(m.fits.now.len() + m.fits.before.len(), 39);
+        ed.undo().unwrap();
+        assert_eq!(fitted(&mut m, &ed, &mut stamp), 1);
+    }
+
+    /// #732: another drawing, with the same ids, gets its own arcs.
+    #[test]
+    fn another_drawing_gets_its_own_arcs() {
+        let (first, _) = beziers(5);
+        let (mut other, curves) = beziers(8);
+        other
+            .apply(&Command::ModifyEntity {
+                id: curves[2].0[2],
+                geom: Geom::Point {
+                    pos: Vec2::new(6.0, 25.0),
+                },
+            })
+            .unwrap();
+        let (mut m, mut stamp) = (StrokeMesh::default(), 0);
+        fitted(&mut m, &first, &mut stamp);
+        // Curves that are the same to the bit keep theirs; the rest are new.
+        assert_eq!(fitted(&mut m, &other, &mut stamp), 4);
+        m.forget_fits();
+        assert_eq!(fitted(&mut m, &other, &mut stamp), 8);
     }
 
     /// A 10 mm line, 2 mm wide, with square caps: the preview reaches 1 mm
