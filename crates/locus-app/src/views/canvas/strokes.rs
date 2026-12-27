@@ -1584,6 +1584,100 @@ mod tests {
         assert_eq!(at(1.0).1, far);
     }
 
+    /// #732: the tolerance is of real pixels, so at 200 % scaling a circle
+    /// is no more cornered than at 100 %.
+    #[test]
+    fn hairlines_are_flattened_for_real_pixels() {
+        use crate::state::AppState;
+        use crate::testutil::Cleared as _;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let layer = Document::default_layer();
+        let center = EntityId::new(c.document().next_id());
+        let thin = Style {
+            width: 0.01,
+            ..Style::default()
+        };
+        for (style, geom) in [
+            (Style::default(), Geom::Point { pos: Vec2::ZERO }),
+            (
+                thin,
+                Geom::Circle {
+                    center,
+                    radius: 40.0,
+                },
+            ),
+        ] {
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            }));
+        }
+        assert!(c.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        }));
+        c.set_stroke_preview(true);
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::ZERO;
+        c.view.camera.pt_per_mm = 4.0;
+        // The hairline's points, and the most a chord of it strays from the
+        // circle, in real pixels.
+        let drawn = |c: &mut AppState, ppp: f32| {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut out = None;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let settings = crate::settings::Settings::default();
+                let mut status = crate::app::Status::default();
+                out = Some(
+                    ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                        .cleared(),
+                );
+            }
+            let at = c.view.camera.to_screen(Vec2::ZERO, c.view.rect);
+            let r = 40.0 * c.view.camera.pt_per_mm as f32;
+            let lines: Vec<Vec<egui::Pos2>> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p)
+                        if matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c.a() < 30) =>
+                    {
+                        Some(p.points.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            // The painter may cut the circle into several runs.
+            assert!(!lines.is_empty(), "a hairline at {ppp}");
+            let sag = lines
+                .iter()
+                .flat_map(|l| l.windows(2))
+                .map(|w| r - (w[0] + (w[1] - w[0]) * 0.5).distance(at))
+                .fold(0.0, f32::max);
+            (sag * ppp, lines.iter().map(Vec::len).sum::<usize>())
+        };
+        let (sag, at_one) = drawn(&mut c, 1.0);
+        assert!(sag <= 0.26, "{sag} px at 100 %");
+        let (sag, at_two) = drawn(&mut c, 2.0);
+        assert!(sag <= 0.26, "{sag} px at 200 %");
+        assert!(at_two > at_one, "{at_two} points, {at_one} at 100 %");
+    }
+
     /// #617: the canvas loses no line at 3 to 40 px/mm: a 0.1 mm line, a
     /// dashed 0.2 mm line, and Rope and Frame, flat and slanted. No pixel a
     /// quarter covered or more is left blank with the window's samples.
