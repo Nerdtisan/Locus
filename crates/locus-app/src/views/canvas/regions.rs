@@ -3695,6 +3695,116 @@ mod tests {
         c
     }
 
+    /// #942: a shape joined the way the app joins it comes through Insert
+    /// joined, filled and still following its circles.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_inserted_joined_shape_stays_joined_and_editable() {
+        use locus_doc::{Geom, Style, region_fill::RegionFill};
+        const RED: [u8; 3] = [200, 30, 30];
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let layer = c.active_layer();
+        let add = |c: &mut AppState, geom| {
+            let cmd = Command::AddEntity {
+                layer,
+                construction: false,
+                style: Style::default(),
+                geom,
+            };
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        };
+        for x in [24.0, 36.0] {
+            let pos = Vec2::new(x, 16.0);
+            let center = add(&mut c, Geom::Point { pos });
+            add(
+                &mut c,
+                Geom::Circle {
+                    center,
+                    radius: 9.0,
+                },
+            );
+        }
+        c.rebuild();
+        // The two circles are picked and joined, as from the Regions panel.
+        let regions = c.regions().iter().map(|r| r.key.clone()).collect();
+        c.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill::colour(RED)),
+        });
+        c.rebuild();
+        for x in [18.0, 42.0] {
+            let area = c.region_at(Vec2::new(x, 16.0)).unwrap();
+            c.selection.regions.selected.insert(area);
+        }
+        c.start_combine(BoolOp::Union);
+
+        // The joined area of two circles of radius 9, `d` apart.
+        let union = |d: f64| {
+            let r: f64 = 9.0;
+            let lens =
+                2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+            2.0 * std::f64::consts::PI * r * r - lens
+        };
+        // One outline, filled, its sources not drawn, following them.
+        let joined = |c: &AppState, want: f64| {
+            let doc = c.document();
+            let (&id, b) = doc.booleans().iter().next().unwrap();
+            assert!(b.follow.is_some());
+            assert!(b.targets.iter().all(|k| c.region(k).is_some()), "{b:?}");
+            let results = c.doc.sketcher.boolean_results();
+            let area = results[&id].as_ref().unwrap();
+            assert!((area.area() - want).abs() < 1e-3, "{}", area.area());
+            let keys = locus_doc::boolean::result_regions(id, area);
+            assert_eq!(keys.len(), 1, "one outline");
+            let fill = c.resolved_fill(&keys[0].key).unwrap();
+            assert_eq!(fill, RegionFill::colour(RED));
+            assert!(!c.doc.scene.replaced.curves.is_empty());
+        };
+        joined(&c, union(12.0));
+        let text = locus_doc::file::save(c.document()).unwrap();
+        // The ID counter is never turned back by Undo.
+        let contents = |c: &AppState| {
+            let text = locus_doc::file::save(c.document()).unwrap();
+            let kept = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("next_id:"));
+            kept.collect::<Vec<_>>().join("\n")
+        };
+
+        // Into a drawing with something of its own, so every ID moves.
+        c.load(locus_doc::Document::new());
+        let pos = Vec2::new(-50.0, -50.0);
+        add(&mut c, Geom::Point { pos });
+        c.rebuild();
+        let before = contents(&c);
+        assert!(c.apply_reporting(&Command::InsertDrawing { text }));
+        c.rebuild();
+        joined(&c, union(12.0));
+        let inserted = contents(&c);
+
+        // Moving a circle of the copy moves the joined shape with it.
+        let entities = c.document().entities();
+        let center = entities
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Point { pos } if pos.x > 30.0))
+            .map(|(id, _)| id)
+            .next()
+            .unwrap();
+        let pos = Vec2::new(38.0, 16.0);
+        assert!(c.apply_reporting(&Command::ModifyEntity {
+            id: center,
+            geom: Geom::Point { pos },
+        }));
+        c.rebuild();
+        joined(&c, union(14.0));
+
+        c.undo();
+        assert_eq!(contents(&c), inserted);
+        c.undo();
+        assert_eq!(contents(&c), before);
+    }
+
     /// The text the Regions panel shows.
     fn panel_text(c: &mut AppState) -> String {
         let ctx = egui::Context::default();
