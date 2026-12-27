@@ -231,6 +231,24 @@ fn offer_row(
     answer
 }
 
+/// The drawing as last saved or opened, and whether the one at a revision
+/// differs from it: comparing the two takes milliseconds on a large drawing,
+/// and every frame asks (#732). A new one has no answer yet.
+#[derive(Debug)]
+struct Saved {
+    doc: Document,
+    answer: std::cell::Cell<Option<(u64, bool)>>,
+}
+
+impl From<Document> for Saved {
+    fn from(doc: Document) -> Self {
+        Self {
+            doc,
+            answer: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FileIo {
     /// Where the open document was loaded from / last saved to (desktop).
@@ -240,7 +258,7 @@ pub struct FileIo {
     /// The first frame adopts the canvas's starting document as the baseline.
     started: bool,
     /// The document as last saved or loaded; the document is dirty when it differs.
-    baseline: Document,
+    baseline: Saved,
     recent: Vec<PathBuf>,
     error: Option<String>,
     notice: Option<String>,
@@ -378,7 +396,7 @@ impl FileIo {
             path: None,
             name: None,
             started: false,
-            baseline: Document::new(),
+            baseline: Document::new().into(),
             recent: recent.into_iter().take(MAX_RECENT).collect(),
             error: None,
             notice: None,
@@ -533,7 +551,7 @@ impl FileIo {
             now,
             seen,
             holding,
-            || !doc.same_content(baseline),
+            || !doc.same_content(&baseline.doc),
             || {
                 let about = recovery::About {
                     name: name.clone(),
@@ -583,7 +601,7 @@ impl FileIo {
                 self.was_at = left.about.path;
                 // Unsaved: the user says where it goes. And the first frame
                 // mustn't take it for what was saved.
-                self.baseline = Document::new();
+                self.baseline = Document::new().into();
                 self.started = true;
                 if let Some(r) = self.recorder.as_mut() {
                     r.retire(left.copy, lock);
@@ -801,7 +819,15 @@ impl FileIo {
     }
 
     fn dirty(&self, canvas: &AppState) -> bool {
-        !canvas.document().same_content(&self.baseline)
+        let revision = canvas.doc.sketcher.revision();
+        if let Some((of, dirty)) = self.baseline.answer.get()
+            && of == revision
+        {
+            return dirty;
+        }
+        let dirty = !canvas.document().same_content(&self.baseline.doc);
+        self.baseline.answer.set(Some((revision, dirty)));
+        dirty
     }
 
     /// Opens a drawing named on the command line (a file-association
@@ -822,7 +848,7 @@ impl FileIo {
         use egui::{Key, KeyboardShortcut, Modifiers};
         if !self.started {
             self.started = true;
-            self.baseline = canvas.document().clone();
+            self.baseline = canvas.document().clone().into();
         }
         // Shift+S is consumed first: egui lets Ctrl+S match Ctrl+Shift+S too.
         let (open, save_as, save) = ctx.input_mut(|i| {
@@ -1137,7 +1163,7 @@ impl FileIo {
         canvas.load(doc);
         // An opened file shows its content; New centres the origin (#366).
         canvas.request_fit();
-        self.baseline = canvas.document().clone();
+        self.baseline = canvas.document().clone().into();
         self.path = path;
         self.name = name;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1476,7 +1502,7 @@ impl FileIo {
         let name = self.name.clone().unwrap_or_else(untitled);
         web::Web::download(&name, text.as_bytes(), "application/octet-stream");
         self.name = Some(name);
-        self.baseline = canvas.document().clone();
+        self.baseline = canvas.document().clone().into();
         self.done = Some("Saved: the browser is downloading the file".to_owned());
         true
     }
@@ -1503,7 +1529,7 @@ impl FileIo {
         };
         match write_document(&path, canvas.document()) {
             Ok(()) => {
-                self.baseline = canvas.document().clone();
+                self.baseline = canvas.document().clone().into();
                 self.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.path = Some(path.clone());
                 self.remember(path);
@@ -2064,7 +2090,7 @@ impl FileIo {
                         Some(Ok((doc, _))) if untouched => {
                             canvas.load(doc);
                             // Never downloaded: stays "unsaved" so the guard applies.
-                            self.baseline = Document::new();
+                            self.baseline = Document::new().into();
                             self.web.mark_saved(canvas.document());
                             self.notice = Some(
                                 "Restored your autosaved sketch from this browser.".to_owned(),
@@ -2958,6 +2984,101 @@ mod tests {
         assert_eq!(files.start_folder(), None);
     }
 
+    /// #732: the unsaved mark keeps its answer between changes, so every
+    /// way the drawing or the saved copy can change has to ask again. A kept
+    /// "not changed" would lose work.
+    #[test]
+    fn the_kept_unsaved_answer_follows_every_change() {
+        let dir = scratch("kept-answer");
+        let ctx = egui::Context::default();
+        let mut files = FileIo::new(&ctx, None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        files.baseline = canvas.document().clone().into();
+        files.path = Some(dir.join("drawing.lcs"));
+        // Asked twice, so the second is the kept answer.
+        fn ask(files: &FileIo, canvas: &AppState, want: bool, after: &str) {
+            assert_eq!(files.dirty(canvas), want, "{after}");
+            assert_eq!(files.dirty(canvas), want, "{after}, asked again");
+        }
+        let point = |canvas: &mut AppState, x| {
+            let id = locus_doc::EntityId::new(canvas.document().next_id());
+            assert!(canvas.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, 40.0),
+                },
+            }));
+            id
+        };
+        ask(&files, &canvas, false, "opening");
+        let p = point(&mut canvas, 1.0);
+        ask(&files, &canvas, true, "a change");
+        assert!(files.save(&canvas, false));
+        ask(&files, &canvas, false, "save");
+        point(&mut canvas, 2.0);
+        ask(&files, &canvas, true, "a change after saving");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo");
+        canvas.redo();
+        ask(&files, &canvas, true, "redo");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo again");
+
+        // A drag still held, then called off.
+        let from = canvas.document().point_pos(p).unwrap();
+        assert!(canvas.begin_drag(p, from));
+        ask(&files, &canvas, false, "a press that hasn't moved");
+        canvas
+            .doc
+            .sketcher
+            .drag_to(from + Vec2::new(5.0, 5.0))
+            .unwrap();
+        ask(&files, &canvas, true, "an open drag");
+        canvas.doc.sketcher.cancel_drag();
+        ask(&files, &canvas, false, "a cancelled drag");
+
+        // An insert being placed, then taken back as Esc does.
+        let inserted = locus_doc::file::save(&sample()).unwrap();
+        canvas.begin_place(inserted).unwrap();
+        ask(&files, &canvas, true, "placing");
+        canvas.cancel_place();
+        ask(&files, &canvas, false, "the placing cancelled");
+
+        files.perform(&ctx, &mut canvas, Action::New);
+        ask(&files, &canvas, false, "New");
+        point(&mut canvas, 3.0);
+        ask(&files, &canvas, true, "a change after New");
+
+        files.open_path(&mut canvas, dir.join("drawing.lcs"));
+        ask(&files, &canvas, false, "Open");
+        point(&mut canvas, 4.0);
+        ask(&files, &canvas, true, "a change after Open");
+        canvas.undo();
+        ask(&files, &canvas, false, "undo after Open");
+
+        // Recovered work is unsaved until it is saved.
+        let copy = dir.join("copy.lcs");
+        std::fs::write(&copy, locus_doc::file::save(&sample()).unwrap()).unwrap();
+        let left = recovery::Leftover {
+            copy,
+            about: recovery::About {
+                name: None,
+                path: None,
+                written: 0,
+            },
+            file_is_newer: false,
+        };
+        assert!(files.recover(&mut canvas, left));
+        ask(&files, &canvas, true, "a recovery copy");
+        files.path = Some(dir.join("kept.lcs"));
+        assert!(files.save(&canvas, false));
+        ask(&files, &canvas, false, "saving what was recovered");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #964: undoing or redoing back to what was saved clears the unsaved
     /// dot, and leaving it brings it back.
     #[test]
@@ -2966,7 +3087,7 @@ mod tests {
         let mut files = FileIo::new(&egui::Context::default(), None);
         let mut canvas = AppState::default();
         canvas.load(sample());
-        files.baseline = canvas.document().clone();
+        files.baseline = canvas.document().clone().into();
         files.path = Some(dir.join("drawing.lcs"));
         let point = |canvas: &mut AppState, x| {
             canvas.apply_reporting(&Command::AddEntity {
@@ -3070,12 +3191,12 @@ mod tests {
         let ctx = egui::Context::default();
         let canvas = AppState::default();
         let mut files = FileIo::new(&ctx, None);
-        files.baseline = canvas.document().clone(); // clean
+        files.baseline = canvas.document().clone().into(); // clean
         let cmds = logic_close(&ctx, &mut files, &canvas);
         assert!(files.pending.is_none(), "a clean document closes");
         assert!(!cmds.contains(&egui::ViewportCommand::CancelClose));
 
-        files.baseline = sample(); // differs from the canvas: unsaved changes
+        files.baseline = sample().into(); // differs from the canvas: unsaved changes
         let cmds = logic_close(&ctx, &mut files, &canvas);
         assert!(matches!(files.pending, Some(Action::Quit)));
         for c in [
@@ -3087,7 +3208,7 @@ mod tests {
         }
 
         let mut files = FileIo::new(&ctx, None);
-        files.baseline = sample();
+        files.baseline = sample().into();
         files.allow_close = true;
         let cmds = logic_close(&ctx, &mut files, &canvas);
         assert!(files.pending.is_none());

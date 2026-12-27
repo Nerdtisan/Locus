@@ -7,7 +7,7 @@
 //! covered once (#600); so do the strokes of one path whose style changes
 //! along it, together (#619).
 
-use crate::scene::{Scene, Shape};
+use crate::scene::{Item, Patched, Scene, Shape};
 use egui::Color32;
 use locus_doc::Stroke as StrokeColour;
 use locus_doc::strokes::DocStroke;
@@ -15,11 +15,19 @@ use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
 use locus_stroke::{Chain, Limits, chains};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// World tolerance of the canvas mesh, mm: under half a pixel up to
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
 const TOL: f64 = 0.005;
+
+/// The tolerance a hairline's centreline is flattened to at `px_per_mm`, mm:
+/// under a quarter of a pixel, never finer than [`TOL`]. Thousands of small
+/// circles at the mesh's own tolerance made 450,000 points to tessellate
+/// every frame (#732). A power of two, so a small zoom keeps the lines made.
+fn hair_tol(px_per_mm: f64) -> f64 {
+    (0.25 / px_per_mm).log2().floor().exp2().max(TOL)
+}
 
 /// Narrower than this many pixels, a plain or dashed stroke shows as a
 /// one-pixel line faded by its width (#617): its triangles would fall
@@ -70,6 +78,10 @@ impl Of {
 #[derive(Debug, Clone)]
 struct Drawn {
     of: Vec<Of>,
+    /// For each of `of`: the scene items its one chain runs along, each
+    /// backwards or not. Empty for text, cut curves and joined shapes,
+    /// which only a refresh can make.
+    from: Vec<Vec<(usize, bool)>>,
     /// The triangles of those `meshed`, every point covered once.
     tris: Tris,
     /// Which of `of` the triangles are of: hairlines are drawn as lines.
@@ -80,8 +92,9 @@ struct Drawn {
     ink: bool,
     layer: LayerId,
     /// Each one's centrelines (dashes apart) in world mm, made the first
-    /// time it shows as a hairline.
+    /// time it shows as a hairline, to `centre_tol`.
     centre: Vec<Option<Vec<Vec<Vec2>>>>,
+    centre_tol: f64,
 }
 
 impl Drawn {
@@ -174,6 +187,19 @@ impl Fits {
     }
 }
 
+/// One stroke to draw: its first curve, layer, style, what its triangles are
+/// made of, and the scene items its chain runs along.
+type Stroked = (EntityId, LayerId, Style, Of, Vec<(usize, bool)>);
+
+/// Does the preview stroke `item`'s curve? A boolean's replaced sources
+/// (#602) aren't stroked, nor is an outline the user hid (#698).
+fn stroked(doc: &Document, scene: &Scene, item: &Item) -> bool {
+    !(item.construction
+        || scene.replaced.curves.contains(&item.id)
+        || scene.unstroked.contains(&item.id)
+        || doc.stroke_width(item.id) <= 0.0)
+}
+
 /// Triangles of the stroke preview, cached per scene and per object.
 #[derive(Debug, Default)]
 pub(crate) struct StrokeMesh {
@@ -184,6 +210,8 @@ pub(crate) struct StrokeMesh {
     /// Where see-through strokes of one path overlap, on layers shown, while
     /// the document keeps overlaps (#619).
     joints: Vec<Vec2>,
+    /// Where each scene item's chain is, in `drawn` and in its `of`.
+    at: HashMap<usize, (usize, usize)>,
     /// The Béziers' arcs, so that only a changed curve is fitted again.
     fits: Fits,
 }
@@ -261,7 +289,7 @@ impl StrokeMesh {
         let mut objects = objects(doc, scene, strokes, &mut self.fits);
         self.fits.end();
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
-        for (id, layer, style, mut of) in objects {
+        for (id, layer, style, mut of, from) in objects {
             let Some(l) = doc.layer(layer) else { continue };
             let colour = match style.stroke {
                 StrokeColour::ByLayer => l.colour,
@@ -275,12 +303,14 @@ impl StrokeMesh {
             if let Some(g) = merged.get(&id) {
                 if let Some((_, d)) = groups.get(g).and_then(|i| self.drawn.get_mut(*i)) {
                     d.of.push(of);
+                    d.from.push(from);
                     continue;
                 }
                 groups.insert(*g, self.drawn.len());
             }
             let drawn = Drawn {
                 of: vec![of],
+                from: vec![from],
                 tris: Vec::new(),
                 meshed: Vec::new(),
                 colour,
@@ -288,6 +318,7 @@ impl StrokeMesh {
                 ink: matches!(l.operation, Operation::Draw),
                 layer,
                 centre: Vec::new(),
+                centre_tol: 0.0,
             };
             self.drawn.push((id, drawn));
         }
@@ -295,10 +326,101 @@ impl StrokeMesh {
             match was.remove(id) {
                 Some(old) if old.of == d.of => {
                     (d.tris, d.meshed, d.centre) = (old.tris, old.meshed, old.centre);
+                    d.centre_tol = old.centre_tol;
                 }
                 _ => d.centre.resize(d.of.len(), None),
             }
         }
+        self.at.clear();
+        for (i, (_, d)) in self.drawn.iter().enumerate() {
+            for (o, from) in d.from.iter().enumerate() {
+                self.at.extend(from.iter().map(|&(item, _)| (item, (i, o))));
+            }
+        }
+    }
+
+    /// [`refresh`](Self::refresh) after a drag frame that only reshaped the
+    /// scene's `patched` items (#732): the strokes running along them are
+    /// made again, and no others are looked at.
+    ///
+    /// False when it can't tell, leaving the bands as they were, for the
+    /// next refresh to make them all.
+    pub(crate) fn patch(
+        &mut self,
+        was: u64,
+        stamp: u64,
+        doc: &Document,
+        scene: &Scene,
+        patched: &Patched,
+    ) -> bool {
+        // Joints are marked where the strokes are, so they move too.
+        if self.stamp != Some(was) || patched.joined || !self.joints.is_empty() {
+            return false;
+        }
+        let mut moved = BTreeSet::new();
+        for &i in &patched.items {
+            let item = &scene.items[i];
+            if matches!(item.shape, Shape::Point(_)) {
+                continue;
+            }
+            match self.at.get(&i) {
+                Some(&at) => {
+                    moved.insert(at);
+                }
+                // Stroked, but not by a chain made of items.
+                None if stroked(doc, scene, item) => return false,
+                None => {}
+            }
+        }
+        let mut chains = Vec::with_capacity(moved.len());
+        for (i, o) in moved {
+            let mut segs = Vec::new();
+            for &(item, back) in &self.drawn[i].1.from[o] {
+                let piece = self.fits.segs(&scene.items[item].shape);
+                // A curve dragged to nothing drops out of its stroke.
+                if piece.is_empty() {
+                    return false;
+                }
+                if back {
+                    segs.extend(piece.iter().rev().map(Seg::reversed));
+                } else {
+                    segs.extend(piece);
+                }
+            }
+            chains.push((i, o, segs));
+        }
+        for (i, o, segs) in chains {
+            let d = &mut self.drawn[i].1;
+            if let Some(chain) = d.of[o].chains.first_mut() {
+                chain.segs = segs;
+            }
+            d.meshed.clear();
+            d.tris.clear();
+            d.centre[o] = None;
+        }
+        self.stamp = Some(stamp);
+        true
+    }
+
+    /// Are the bands those of the scene with this stamp?
+    #[cfg(test)]
+    pub(crate) fn is_of(&self, stamp: u64) -> bool {
+        self.stamp == Some(stamp)
+    }
+
+    /// Everything drawn at `px_per_mm`, to compare.
+    #[cfg(test)]
+    pub(crate) fn drawn_at(&mut self, px_per_mm: f64) -> String {
+        let tris: Vec<_> = self
+            .parts(false, px_per_mm)
+            .map(|(t, c)| (t.to_vec(), c))
+            .collect();
+        let hair: Vec<_> = self
+            .hairlines(false, px_per_mm, |_| true)
+            .into_iter()
+            .map(|(l, c)| (l.to_vec(), c))
+            .collect();
+        format!("{tris:?}{hair:?}")
     }
 
     /// The triangles by colour, in paint order; only kerfs when `kerfs`.
@@ -352,16 +474,21 @@ impl StrokeMesh {
         keep: impl Fn(LayerId) -> bool,
     ) -> Vec<(&[Vec<Vec2>], Color32)> {
         let mut out = Vec::new();
+        let tol = hair_tol(px_per_mm);
         for (_, d) in &mut self.drawn {
             if (kerfs && d.ink) || !keep(d.layer) {
                 continue;
             }
             let ([r, g, b], opacity) = (d.colour, d.alpha());
+            if d.centre_tol != tol {
+                d.centre.iter_mut().for_each(|c| *c = None);
+                d.centre_tol = tol;
+            }
             for (of, centre) in d.of.iter().zip(&mut d.centre) {
                 if !of.hairline(px_per_mm) {
                     continue;
                 }
-                let centre = centre.get_or_insert_with(|| centrelines(of));
+                let centre = centre.get_or_insert_with(|| centrelines(of, tol));
                 let a = (of.width * px_per_mm / HAIRLINE_PX).clamp(0.0, 1.0);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let a = (a * opacity * 255.0).round() as u8;
@@ -375,8 +502,9 @@ impl StrokeMesh {
     }
 }
 
-/// An object's centrelines in world mm: its dashes, or its whole paths.
-fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
+/// An object's centrelines in world mm, to `tol`: its dashes, or its whole
+/// paths.
+fn centrelines(of: &Of, tol: f64) -> Vec<Vec<Vec2>> {
     let limits = Limits::default();
     let mut out = Vec::new();
     for c in &of.chains {
@@ -387,7 +515,7 @@ fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
         for r in runs {
             let mut pts: Vec<Vec2> = Vec::new();
             for seg in &r.segs {
-                seg.flatten_into(TOL, &mut pts);
+                seg.flatten_into(tol, &mut pts);
             }
             // `flatten_into` leaves each piece's end to the next one.
             if let Some(last) = r.segs.last() {
@@ -409,22 +537,16 @@ fn objects(
     scene: &Scene,
     strokes: Vec<DocStroke>,
     fits: &mut Fits,
-) -> Vec<(EntityId, LayerId, Style, Of)> {
+) -> Vec<Stroked> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
-    let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
+    let mut shown: HashMap<EntityId, (usize, Vec<Seg>)> = HashMap::new();
     let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     // Curves a boolean replaces in part (#866): each stretch left is a
     // stroke's chain of its own, so dashes start again at the cut.
     let mut cut: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
-    for item in &scene.items {
-        // A boolean's replaced sources (#602) aren't stroked.
-        // Nor is an outline the user hid (#698).
-        if item.construction
-            || scene.replaced.curves.contains(&item.id)
-            || scene.unstroked.contains(&item.id)
-            || doc.stroke_width(item.id) <= 0.0
-        {
+    for (i, item) in scene.items.iter().enumerate() {
+        if !stroked(doc, scene, item) {
             continue;
         }
         if let Some(left) = scene.replaced.kept.get(&item.id) {
@@ -439,7 +561,7 @@ fn objects(
         if item.text {
             text.entry(item.id).or_default().push(s);
         } else {
-            shown.insert(item.id, s);
+            shown.insert(item.id, (i, s));
         }
     }
     let line_of = |layer: LayerId, style: &Style| match doc.layer(layer).map(|l| &l.operation) {
@@ -453,8 +575,12 @@ fn objects(
             closed: s.closed,
         };
         let (mut width, mut first) = (0.0, None);
+        let mut from = Vec::new();
         for (id, back) in &s.curves {
-            let Some(segs) = shown.get(id) else { continue };
+            let Some((item, segs)) = shown.get(id) else {
+                continue;
+            };
+            from.push((*item, *back));
             first.get_or_insert(*id);
             width = doc.stroke_width(*id);
             if *back {
@@ -466,7 +592,7 @@ fn objects(
         // A layer is shown or hidden whole, and so is a stroke.
         if let Some(id) = first {
             let of = Of::new(width, line_of(s.layer, &s.style), vec![chain]);
-            out.push((id, s.layer, s.style, of));
+            out.push((id, s.layer, s.style, of, from));
         }
     }
     for (id, items) in text {
@@ -477,7 +603,7 @@ fn objects(
             line_of(e.layer, &style),
             chains(items),
         );
-        out.push((id, e.layer, style, of));
+        out.push((id, e.layer, style, of, Vec::new()));
     }
     for (id, stretches) in cut {
         let Some(e) = doc.entity(id) else { continue };
@@ -490,7 +616,7 @@ fn objects(
             })
             .collect();
         let of = Of::new(doc.stroke_width(id), line_of(e.layer, &style), chains);
-        out.push((id, e.layer, style, of));
+        out.push((id, e.layer, style, of, Vec::new()));
     }
     // Booleans' results (#602), each one object in its own style.
     for r in scene.results.iter().filter(|r| !r.style.stroke_off) {
@@ -500,7 +626,7 @@ fn objects(
             .map(locus_export::pipeline::path_chain)
             .collect();
         let of = Of::new(r.style.width, line_of(r.layer, &r.style), chains);
-        out.push((r.tag, r.layer, r.style.clone(), of));
+        out.push((r.tag, r.layer, r.style.clone(), of, Vec::new()));
     }
     out
 }
@@ -1401,6 +1527,159 @@ mod tests {
         // At 20 px/mm both are triangles again.
         assert!(m.hairlines(false, 20.0, |_| true).is_empty());
         assert_eq!(m.parts(false, 20.0).count(), 2);
+    }
+
+    /// #732: a hairline is flattened for the screen, not to the mesh's
+    /// tolerance: thousands of small circles are tessellated every frame.
+    #[test]
+    fn hairlines_have_only_the_points_the_screen_shows() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        })
+        .unwrap();
+        let add = |ed: &mut Editor, style: Style, geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(&mut ed, Style::default(), Geom::Point { pos: Vec2::ZERO });
+        let thin = Style {
+            width: 0.01,
+            ..Style::default()
+        };
+        add(
+            &mut ed,
+            thin,
+            Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        );
+        let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
+        let mut m = StrokeMesh::default();
+        m.refresh(1, ed.document(), &scene);
+        // The most a chord of the circle's hairline strays from it, in
+        // pixels, and how many points it has.
+        let mut at = |px_per_mm: f64| {
+            let hair = m.hairlines(false, px_per_mm, |_| true);
+            let pts = &hair[0].0[0];
+            let sag = pts
+                .windows(2)
+                .map(|w| 5.0 - ((w[0] + w[1]) * 0.5).length())
+                .fold(0.0, f64::max);
+            (sag * px_per_mm, pts.len())
+        };
+        let (sag, far) = at(1.0);
+        assert!(sag <= 0.25 && far <= 20, "{sag} px, {far} points");
+        // Zoomed in, the same circle is made again, with more.
+        let (sag, near) = at(40.0);
+        assert!(sag <= 0.25 && near > far, "{sag} px, {near} points");
+        assert_eq!(at(1.0).1, far);
+    }
+
+    /// #732: the tolerance is of real pixels, so at 200 % scaling a circle
+    /// is no more cornered than at 100 %.
+    #[test]
+    fn hairlines_are_flattened_for_real_pixels() {
+        use crate::state::AppState;
+        use crate::testutil::Cleared as _;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let layer = Document::default_layer();
+        let center = EntityId::new(c.document().next_id());
+        let thin = Style {
+            width: 0.01,
+            ..Style::default()
+        };
+        for (style, geom) in [
+            (Style::default(), Geom::Point { pos: Vec2::ZERO }),
+            (
+                thin,
+                Geom::Circle {
+                    center,
+                    radius: 40.0,
+                },
+            ),
+        ] {
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            }));
+        }
+        assert!(c.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        }));
+        c.set_stroke_preview(true);
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::ZERO;
+        c.view.camera.pt_per_mm = 4.0;
+        // The hairline's points, and the most a chord of it strays from the
+        // circle, in real pixels.
+        let drawn = |c: &mut AppState, ppp: f32| {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let mut out = None;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let settings = crate::settings::Settings::default();
+                let mut status = crate::app::Status::default();
+                out = Some(
+                    ctx.run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                        .cleared(),
+                );
+            }
+            let at = c.view.camera.to_screen(Vec2::ZERO, c.view.rect);
+            let r = 40.0 * c.view.camera.pt_per_mm as f32;
+            let lines: Vec<Vec<egui::Pos2>> = out
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p)
+                        if matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if c.a() < 30) =>
+                    {
+                        Some(p.points.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            // The painter may cut the circle into several runs.
+            assert!(!lines.is_empty(), "a hairline at {ppp}");
+            let sag = lines
+                .iter()
+                .flat_map(|l| l.windows(2))
+                .map(|w| r - (w[0] + (w[1] - w[0]) * 0.5).distance(at))
+                .fold(0.0, f32::max);
+            (sag * ppp, lines.iter().map(Vec::len).sum::<usize>())
+        };
+        let (sag, at_one) = drawn(&mut c, 1.0);
+        assert!(sag <= 0.26, "{sag} px at 100 %");
+        let (sag, at_two) = drawn(&mut c, 2.0);
+        assert!(sag <= 0.26, "{sag} px at 200 %");
+        assert!(at_two > at_one, "{at_two} points, {at_one} at 100 %");
     }
 
     /// #617: the canvas loses no line at 3 to 40 px/mm: a 0.1 mm line, a
