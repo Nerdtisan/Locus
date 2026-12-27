@@ -17,14 +17,14 @@ Decisions taken on **2026-11-04** after reviewing the initial brainstorm. Where 
 | Solver | Pure Rust only (SolidCraft extract, another Rust GCS, or our own). libslvs/PlaneGCS spikes dropped because they block wasm. Backend chosen 2026-11-04 by [ADR 0002](adr/0002-solver-backend.md) (`ezpz`), then superseded the same day by [ADR 0007](adr/0007-solver-backend-without-paste.md): the owner declined ezpz's `paste` advisory (RUSTSEC-2024-0436), so `locus-solver` owns the whole solver (sparse Levenberg–Marquardt, own sparse LDLᵀ, own Jacobian-rank DOF/redundancy analysis), with no third-party dependencies. |
 | Toolchain | Both: Parchment-style Docker dev container (Linux build/test, Windows cross-compile, `wasm32` + `trunk`), plus a native macOS runner in CI. No host Rust toolchain. |
 | Rust version | Always the latest stable Rust (1.99 today) and the newest edition (2024). `rust-version`, the dev container and the macOS CI job move together; no separate MSRV (decided 2026-11-04). |
-| Naming | App **Locus**: `locus-*` crates, GUI binary `locus`, headless CLI binary `locus-cli` (decided 2026-11-04, PR #78), `.locus` files, `.locusplugin` archives, WIT package `locus:plugin@1.0.0`. Replaces the earlier placeholder name. |
+| Naming | App **Locus**: `locus-*` crates, GUI binary `locus`, headless CLI binary `locus-cli` (decided 2026-11-04, PR #78), `.lcs` drawings (`.locus` until #943 and still taken), `.locusplugin` archives, WIT package `locus:plugin@1.0.0`. Replaces the earlier placeholder name. |
 | Licence | As §2 / §15.6: AGPL-3.0-or-later core, MIT OR Apache-2.0 `locus-plugin-api`, CLA, plugin exception, `cargo-deny`. MPL-2.0 dependencies allowed (decided 2026-11-04, PR #80). |
 | Web hosting | GitHub Pages (https://nerdtisan.github.io/Locus/), deployed only from `main`; PRs and `dev` build the web app without publishing (decided 2026-11-04, #38). Browser open/download plus OPFS/IndexedDB autosave. |
 | Packaging | Windows Inno Setup + portable zip, macOS `.dmg`, Linux AppImage, Flatpak and `.deb`. |
 | Input | Mouse + keyboard first; touch/pen is an M4 epic. |
 | Fonts | `skrifa` + `harfrust` instead of the unmaintained `ttf-parser` / `rustybuzz` (decided 2026-11-04). |
 | Entity IDs | Document-scoped monotonic `u64` (`next_id` saved in the file, never reused); plugins and paste/import get IDs remapped by the host. [ADR-0003](adr/0003-entity-ids.md), 2026-11-04. |
-| File format | `.locus` is RON (`ron` 0.12), `BTreeMap`-ordered, finite floats only; JSON only as an export view. [ADR-0004](adr/0004-file-format.md), 2026-11-04. |
+| File format | A drawing file is RON (`ron` 0.12), `BTreeMap`-ordered, finite floats only; JSON only as an export view. [ADR-0004](adr/0004-file-format.md), 2026-11-04. |
 | MCP SDK | `rmcp` 3.8; target MCP revision 2026-07-28, also accept 2025-11-25 clients. [ADR-0005](adr/0005-mcp-sdk.md), 2026-11-04. |
 | MCP network clients | Opt-in **Allow network clients** setting, off by default: also bind one chosen private IPv4 address and accept only allowlisted private clients (empty list by default). Token, `Origin` refusal, scopes and approvals unchanged; plain HTTP, so the UI recommends an SSH tunnel or Tailscale instead (§16.4). A deliberate change to loopback-only, owner decision 2026-11-12, #272. |
 | MCP Docker clients | Opt-in **Allow Docker clients** setting, off by default: the HTTP server also accepts `Host: host.docker.internal`, so clients in Docker Desktop (e.g. Open WebUI) can connect. Still bound to 127.0.0.1, token and `Origin` refusal unchanged (§16.4). Owner decision 2026-11-12, #270. |
@@ -419,7 +419,7 @@ Export is always one-way. Native file is the source of truth.
 
 ## 10. Native file format
 
-- Extension: `.locus`.
+- Extension: `.lcs`; `.locus`, the first one, is still opened and saved (#943). The contents are the same, so either can be renamed to the other. A new drawing is saved as `.lcs`; a drawing opened from a `.locus` file keeps writing that file.
 - Human-readable **RON** for clean git diffs and easy debugging ([ADR-0004](adr/0004-file-format.md); JSON only as an export view).
 - Top-level: `format_version`, `units`, `next_id` (ID counter, [ADR-0003](adr/0003-entity-ids.md)), `parameters`, `layers`, `entities`, `constraints`, `booleans` (boolean recipes over region keys, format v3, #123; regions themselves are derived and not stored), `view` (optional, can be ignored by diff tools).
 - Entities carry their style (format v13, #287): omitted while it is the default, so points and unstyled curves add nothing to the file.

@@ -92,7 +92,7 @@ impl Web {
     /// Show the browser's file picker.
     pub fn pick(&self) {
         self.spawn(async {
-            let res = match pick_text(".locus").await {
+            let res = match pick_text(".lcs,.locus").await {
                 Ok(v) => match v.as_string() {
                     None => Ok(None),
                     Some(json) => parse_picked(&json).map(Some),

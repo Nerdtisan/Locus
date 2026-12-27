@@ -784,7 +784,7 @@ impl FileIo {
         canvas.document() != &self.baseline
     }
 
-    /// Opens a `.locus` file named on the command line (a file-association
+    /// Opens a drawing named on the command line (a file-association
     /// double-click, packaging #245). Nothing is open yet, so no guard is
     /// needed; a bad file shows the usual error dialog.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1404,10 +1404,7 @@ impl FileIo {
                 return false;
             }
         };
-        let name = self
-            .name
-            .clone()
-            .unwrap_or_else(|| "untitled.locus".to_owned());
+        let name = self.name.clone().unwrap_or_else(untitled);
         web::Web::download(&name, text.as_bytes(), "application/octet-stream");
         self.name = Some(name);
         self.baseline = canvas.document().clone();
@@ -1421,9 +1418,16 @@ impl FileIo {
         let path = match (&self.path, force_dialog) {
             (Some(p), false) => p.clone(),
             _ => {
-                let name = self.name.as_deref().unwrap_or("untitled.locus");
+                // With a path this is Save As, which offers the new ending.
+                // Without one, a recovered `.locus` drawing keeps its name,
+                // so that it goes back over its own file (#943).
+                let name = match (&self.path, &self.name) {
+                    (Some(_), Some(name)) => save_as_name(name),
+                    (None, Some(name)) => name.clone(),
+                    (_, None) => untitled(),
+                };
                 let folder = self.was_at.as_deref().and_then(Path::parent);
-                let Some(p) = pick_save_in(folder, name, "locus", "Locus document") else {
+                let Some(p) = pick_save_drawing(folder, &name) else {
                     return false;
                 };
                 p
@@ -2621,8 +2625,72 @@ fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_open() -> Option<PathBuf> {
     crate::owner::file_dialog()
-        .add_filter("Locus document", &["locus"])
+        .add_filter(FILTER, &open_extensions())
         .pick_file()
+}
+
+/// The file windows' name for drawings (§10).
+#[cfg(not(target_arch = "wasm32"))]
+const FILTER: &str = "Locus drawing";
+
+/// Open's filter: both endings. Linux file windows match capitals exactly.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_extensions() -> Vec<String> {
+    let mut all: Vec<String> = locus_doc::file::EXTENSIONS
+        .iter()
+        .map(|&e| e.to_owned())
+        .collect();
+    if cfg!(target_os = "linux") {
+        all.extend(locus_doc::file::EXTENSIONS.map(str::to_ascii_uppercase));
+    }
+    all
+}
+
+/// Save for a drawing: `.lcs` unless another ending is typed or chosen. The
+/// first choice lists both, so a typed `.locus` is left as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_save_drawing(folder: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let mut dialog = crate::owner::file_dialog();
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    let path = dialog
+        .add_filter(FILTER, &locus_doc::file::EXTENSIONS)
+        .add_filter(
+            "Locus drawing, .locus ending",
+            &locus_doc::file::EXTENSIONS[1..],
+        )
+        .set_file_name(name)
+        .save_file()?;
+    Some(with_ending(path, locus_doc::file::EXTENSION))
+}
+
+/// A name typed with no ending gets `ext`; some platforms don't add it.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_ending(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_none() {
+        path.with_extension(ext)
+    } else {
+        path
+    }
+}
+
+/// What Save As offers for the drawing called `name`.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_as_name(name: &str) -> String {
+    let path = Path::new(name);
+    if locus_doc::file::is_drawing(path) {
+        path.with_extension(locus_doc::file::EXTENSION)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The name of a drawing never saved.
+fn untitled() -> String {
+    format!("untitled.{}", locus_doc::file::EXTENSION)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2641,15 +2709,10 @@ fn pick_save_in(folder: Option<&Path>, name: &str, ext: &str, filter: &str) -> O
         .add_filter(filter, &[ext])
         .set_file_name(name)
         .save_file()?;
-    // Some platforms don't append the filter's extension.
-    Some(if path.extension().is_none() {
-        path.with_extension(ext)
-    } else {
-        path
-    })
+    Some(with_ending(path, ext))
 }
 
-/// Parse `.locus` text to open it. A picture's SVG that fails the #673
+/// Parse drawing text to open it. A picture's SVG that fails the #673
 /// checks again (the file is untrusted) is dropped, not the file: the
 /// picture shows at normal quality, with a note saying so (#682).
 fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::file::FileError> {
@@ -2669,7 +2732,7 @@ fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::f
     Ok((doc, note))
 }
 
-/// Read and parse a `.locus` file, with [`parse_document`]'s note. Messages
+/// Read and parse a drawing file, with [`parse_document`]'s note. Messages
 /// are safe to show (no paths).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_document(path: &Path) -> Result<(Document, Option<String>), String> {
@@ -2909,6 +2972,45 @@ mod tests {
         assert!(!files.save(&canvas, false));
         assert_eq!(files.take_done(), None);
         assert!(files.error.is_some());
+    }
+
+    /// #943: saving a drawing opened from a `.locus` file writes that file and
+    /// no other; only Save As offers the new ending.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_locus_drawing_saved_again_stays_one_file() {
+        let dir = scratch("endings");
+        let old = dir.join("plate.locus");
+        write_document(&old, &sample()).unwrap();
+        let mut canvas = AppState::default();
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        files.open_path(&mut canvas, old.clone());
+        assert!(files.save(&canvas, false));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["plate.locus"]);
+        assert_eq!(files.path.as_deref(), Some(old.as_path()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_drawing_is_named_lcs_unless_another_ending_is_typed() {
+        assert_eq!(untitled(), "untitled.lcs");
+        assert_eq!(save_as_name("plate.locus"), "plate.lcs");
+        assert_eq!(save_as_name("Plate.LOCUS"), "Plate.lcs");
+        assert_eq!(save_as_name("plate.lcs"), "plate.lcs");
+        assert_eq!(save_as_name("plate.v2"), "plate.v2");
+        for (typed, saved) in [
+            ("plate", "plate.lcs"),
+            ("plate.locus", "plate.locus"),
+            ("plate.lcs", "plate.lcs"),
+        ] {
+            assert_eq!(with_ending(typed.into(), "lcs"), PathBuf::from(saved));
+        }
+        let open = open_extensions();
+        assert!(open.iter().any(|e| e == "lcs") && open.iter().any(|e| e == "locus"));
     }
 
     /// #838: an inserted image is centred on the origin, and all of it is on

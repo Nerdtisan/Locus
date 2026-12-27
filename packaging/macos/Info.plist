@@ -37,7 +37,7 @@
       <key>UTTypeDescription</key><string>Locus document</string>
       <key>UTTypeConformsTo</key><array><string>public.data</string></array>
       <key>UTTypeTagSpecification</key>
-      <dict><key>public.filename-extension</key><array><string>locus</string></array></dict>
+      <dict><key>public.filename-extension</key><array><string>lcs</string><string>locus</string></array></dict>
     </dict>
     <dict>
       <key>UTTypeIdentifier</key><string>io.github.nerdtisan.locus.plugin</string>
