@@ -917,6 +917,16 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: impl Into<WidgetText>) ->
 /// with the accent. Returns the option clicked, if it differs from
 /// `current`.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &str)]) -> Option<T> {
+    segmented_clicked(ui, current, options).filter(|v| *v != current)
+}
+
+/// [`segmented`], for a control where clicking what is already chosen means
+/// something too (#980).
+pub fn segmented_clicked<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    options: &[(T, &str)],
+) -> Option<T> {
     let t = tokens(ui);
     let mut picked = None;
     let n = options.len();
@@ -943,7 +953,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &s
                 .corner_radius(corner)
                 .min_size(vec2(0.0, 20.0));
             let resp = ui.add(b);
-            if resp.clicked() && !on {
+            if resp.clicked() {
                 picked = Some(v);
             }
             rects.push(resp.rect);

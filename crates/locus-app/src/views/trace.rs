@@ -318,6 +318,11 @@ enum Sampling {
     Failed,
 }
 
+/// How far the picture fades behind outlines (#980).
+const VEIL: f32 = 0.7;
+/// The width of an outline's edge, in points.
+const CASED: f32 = 3.6;
+
 /// The picture as `filters` leave it, the one the trace uses.
 fn sampler(bytes: &[u8], filters: Filters) -> Option<Sampler> {
     let img = locus_import::raster::decode(bytes).ok()?;
@@ -359,6 +364,8 @@ pub struct TraceUi {
     sampling: Option<(Sampled, Sampling)>,
     /// Where the pointer is on the canvas, and the colour under it.
     swatch: Option<(egui::Pos2, [u8; 3])>,
+    /// The pointer is over the picture, with the eyedropper on (#980).
+    over_picture: bool,
     /// Why the last pick added nothing, or what made room for it.
     refused: Option<String>,
     /// What is typed in "Add colour".
@@ -395,11 +402,12 @@ impl TraceUi {
 
     pub(crate) fn swatch_off(&mut self) {
         self.swatch = None;
+        self.over_picture = false;
     }
 
     pub(crate) fn stop_dropping(&mut self) {
         self.dropper = false;
-        self.swatch = None;
+        self.swatch_off();
         self.refused = None;
     }
 
@@ -972,7 +980,7 @@ impl AppState {
     /// The eyedropper on the canvas (#921): the colour under the pointer,
     /// and a click that takes it. Nothing is selected or drawn.
     pub(crate) fn dropper_input(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) {
-        self.tools.trace.swatch = None;
+        self.tools.trace.swatch_off();
         let Some(source) = self.tools.trace.source else {
             return;
         };
@@ -1031,6 +1039,7 @@ impl AppState {
             _ => None,
         };
         let colour = ready.filter(|_| inside).and_then(|s| s.at(at.x, at.y));
+        self.tools.trace.over_picture = inside;
         let see_through = inside && ready.is_some() && colour.is_none();
         ui.ctx().set_cursor_icon(match (inside, ready.is_some()) {
             (true, true) => egui::CursorIcon::Crosshair,
@@ -1094,17 +1103,53 @@ impl AppState {
         );
     }
 
+    /// The finished trace and its picture, while the preview is shown.
+    fn previewed(&self) -> Option<(&Traced, LayerId, &RefImage)> {
+        let t = &self.tools.trace;
+        // The picture itself has to show while picking from it (#980).
+        if t.dropping() && t.over_picture {
+            return None;
+        }
+        let source = t.source?;
+        let img = self.doc.sketcher.document().image(source)?;
+        Some((t.done()?, source, img))
+    }
+
+    /// What stands between the picture and its preview (#980): the picture
+    /// fades back behind outlines, and is covered behind solid areas. Under
+    /// the sketch, and only on screen: the picture's own opacity stays.
+    pub(crate) fn draw_trace_backdrop(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        pal: &crate::render::Palette,
+    ) {
+        let Some((_, source, img)) = self.previewed() else {
+            return;
+        };
+        let doc = self.doc.sketcher.document();
+        if !doc.layer(source).is_some_and(|l| l.visible) {
+            return;
+        }
+        let (w, h) = (f64::from(img.width_px), f64::from(img.height_px));
+        let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| {
+            self.view
+                .camera
+                .to_screen(img.pixel_to_world(Vec2::new(x, y)), rect)
+        });
+        let solid = self.tools.trace.texture.is_some();
+        let veil = if solid { 1.0 } else { VEIL };
+        painter.add(egui::Shape::convex_polygon(
+            corners.to_vec(),
+            pal.background.gamma_multiply(veil),
+            Stroke::NONE,
+        ));
+    }
+
     /// The finished trace drawn over its reference (the dialog's preview).
     pub(crate) fn draw_trace_preview(&self, frame: &Frame<'_>) {
         let t = &self.tools.trace;
-        let (Some(source), Some(traced)) = (t.source, t.done()) else {
-            return;
-        };
-        // The picture itself has to show while picking from it.
-        if t.dropping() {
-            return;
-        }
-        let Some(img) = self.doc.sketcher.document().image(source) else {
+        let Some((traced, _, img)) = self.previewed() else {
             return;
         };
         let s = |p: Vec2| frame.view.to_screen(img.pixel_to_world(p), frame.rect);
@@ -1126,24 +1171,35 @@ impl AppState {
             }
             mesh.indices.extend([0, 1, 2, 0, 2, 3]);
             frame.painter.add(egui::Shape::mesh(mesh));
-            // Centreline makes lines, not areas: they go on top.
-            if !centreline {
-                return;
-            }
         }
-        for g in &traced.groups {
-            let c = if t.settings.layer_per_colour() {
-                Color32::from_rgb(g.colour[0], g.colour[1], g.colour[2])
-            } else {
-                frame.pal.selected
-            };
-            let stroke = Stroke::new(1.2, c);
-            for seg in g.paths.iter().flat_map(|p| &p.segments) {
-                let pts: Vec<egui::Pos2> = match *seg {
-                    Seg::Line(a, b) => vec![s(a), s(b)],
-                    Seg::Cubic(..) => (0..=12).map(|k| s(seg.at(f64::from(k) / 12.0))).collect(),
-                };
-                frame.painter.add(egui::Shape::line(pts, stroke));
+        let lines: Vec<Vec<egui::Pos2>> = traced
+            .groups
+            .iter()
+            .flat_map(|g| &g.paths)
+            .flat_map(|p| &p.segments)
+            .map(|seg| match *seg {
+                Seg::Line(a, b) => vec![s(a), s(b)],
+                Seg::Cubic(..) => (0..=12).map(|k| s(seg.at(f64::from(k) / 12.0))).collect(),
+            })
+            .collect();
+        let ink = frame.pal.constrained;
+        // Areas get a thin edge, so that one the colour of the canvas still
+        // shows. Centreline makes lines, not areas.
+        if t.texture.is_some() && t.settings.kind != Kind::Centreline {
+            let edge = Stroke::new(1.0, ink.gamma_multiply(0.6));
+            for pts in lines {
+                frame.painter.add(egui::Shape::line(pts, edge));
+            }
+            return;
+        }
+        // A line with an edge of the opposite shade shows on any picture.
+        // Every edge first, so none cuts a neighbouring line.
+        for stroke in [
+            Stroke::new(CASED, frame.pal.background),
+            Stroke::new(1.4, ink),
+        ] {
+            for pts in &lines {
+                frame.painter.add(egui::Shape::line(pts.clone(), stroke));
             }
         }
     }
@@ -1448,10 +1504,14 @@ fn result_group(ui: &mut Ui, t: &mut TraceUi, drawing: &[(LayerId, String)]) {
         });
     }
     row(ui, "Preview", |ui| {
-        if let Some(solid) =
-            crate::theme::segmented(ui, t.settings.solid, &[(false, "Outline"), (true, "Solid")])
-        {
+        if let Some(solid) = crate::theme::segmented_clicked(
+            ui,
+            t.settings.solid,
+            &[(false, "Outline"), (true, "Solid")],
+        ) {
             t.settings.solid = solid;
+            // Asked to see the preview (#980).
+            t.stop_dropping();
         }
     });
 }
@@ -2488,6 +2548,8 @@ mod tests {
     struct Canvas {
         app: AppState,
         ctx: egui::Context,
+        /// What the last frame drew.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Canvas {
@@ -2508,6 +2570,7 @@ mod tests {
             let mut c = Self {
                 app,
                 ctx: egui::Context::default(),
+                shapes: Vec::new(),
             };
             c.frame(Vec::new());
             c.app.view.auto_fit = false;
@@ -2532,7 +2595,7 @@ mod tests {
             let out = self
                 .ctx
                 .run_ui(input, |ui| app.canvas_ui(ui, &settings, &mut status));
-            crate::testutil::Cleared::cleared(out);
+            self.shapes = crate::testutil::Cleared::cleared(out).shapes;
         }
 
         fn layer(&self) -> LayerId {
@@ -2764,5 +2827,84 @@ mod tests {
         s.unpick(0);
         assert_eq!(s.colours, 7, "changed since");
         assert_eq!((s.held, s.only, s.fill), (None, false, false));
+    }
+
+    /// Trace and draw until the preview is ready.
+    fn traced(c: &mut Canvas) {
+        for _ in 0..1000 {
+            c.app.trace_tick(&c.ctx);
+            if c.app.tools.trace.done().is_some() {
+                c.frame(Vec::new());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("no trace");
+    }
+
+    /// How many outline edges the last frame drew.
+    fn edges(c: &Canvas) -> usize {
+        c.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(p) if p.stroke.width == CASED))
+            .count()
+    }
+
+    #[test]
+    fn the_preview_hides_only_while_the_pointer_is_on_the_picture_picking() {
+        let mut c = Canvas::new();
+        traced(&mut c);
+        assert!(edges(&c) > 0, "nothing pointed at");
+        c.point_at(c.screen(Vec2::new(10.0, 10.0)));
+        assert_eq!(edges(&c), 0, "on the picture");
+        c.point_at(c.screen(Vec2::new(-20.0, 10.0)));
+        assert!(edges(&c) > 0, "beside the picture");
+        c.point_at(c.screen(Vec2::new(10.0, 10.0)));
+        c.frame(vec![egui::Event::PointerGone]);
+        assert!(edges(&c) > 0, "off the canvas");
+        c.app.tools.trace.stop_dropping();
+        c.point_at(c.screen(Vec2::new(10.0, 10.0)));
+        assert!(edges(&c) > 0, "not picking");
+    }
+
+    #[test]
+    fn the_picture_fades_behind_outlines_and_is_covered_behind_solids() {
+        let mut c = Canvas::new();
+        c.app.tools.trace.dropper = false;
+        let alpha = |c: &Canvas| {
+            c.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Path(p) if p.closed && p.points.len() == 4 => Some(p.fill.a()),
+                _ => None,
+            })
+        };
+        let opacity = |c: &Canvas| c.app.document().image(c.layer()).unwrap().placement.opacity;
+        let was = opacity(&c);
+        traced(&mut c);
+        assert!(
+            alpha(&c).is_some_and(|a| a > 0 && a < 255),
+            "{:?}",
+            alpha(&c)
+        );
+        c.app.tools.trace.settings.solid = true;
+        c.app.tools.trace.cancel();
+        traced(&mut c);
+        c.frame(Vec::new());
+        assert_eq!(alpha(&c), Some(255));
+        assert_eq!(opacity(&c), was);
+        c.app.tools.trace.source = None;
+        c.frame(Vec::new());
+        assert_eq!((alpha(&c), edges(&c)), (None, 0), "closed");
+    }
+
+    #[test]
+    fn choosing_outline_or_solid_puts_the_eyedropper_away() {
+        let mut w = Window::new(&quarters_png());
+        for (choice, solid) in [("Solid", true), ("Solid", true), ("Outline", false)] {
+            w.app.tools.trace.dropper = true;
+            w.settle();
+            w.press(choice);
+            assert!(!w.app.tools.trace.dropper, "{choice}");
+            assert_eq!(w.app.tools.trace.settings.solid, solid);
+        }
     }
 }
