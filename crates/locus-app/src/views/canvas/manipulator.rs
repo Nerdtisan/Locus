@@ -375,7 +375,9 @@ impl AppState {
         if !on_grip {
             // Clicking or boxing away from an inserted drawing keeps it
             // where it is (#942).
-            if self.tools.placing.is_some() && (resp.clicked() || resp.drag_started()) {
+            if self.tools.placing.is_some()
+                && (resp.clicked() || resp.drag_started_by(PointerButton::Primary))
+            {
                 let at = super::press_pos(ui, resp).map(world);
                 let tol = self.pick_tol();
                 let on = at.and_then(|w| hit::pick(&self.doc.scene.items, w, tol));

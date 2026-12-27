@@ -542,6 +542,104 @@ mod tests {
         assert_eq!(c.document().entities().len(), count);
     }
 
+    /// #968: looking around isn't clicking away. Middle and right drags,
+    /// the wheel, the Pan tool, Space + drag and the zoom commands leave it
+    /// being placed, with the panel's distances as they were.
+    #[test]
+    fn panning_and_zooming_leave_it_being_placed() {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let other = rectangle(Vec2::ZERO, Vec2::new(8.0, 8.0));
+        let (mut c, ctx) = open();
+        c.begin_place(text_of(&other)).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        (c.tools.transform.dx, c.tools.transform.dy) = (3.0, -2.0);
+        let at = c.view.rect.left_bottom() + egui::vec2(40.0, -200.0);
+        let button = |c: &mut AppState, pos, button, pressed| {
+            let e = egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(c, &ctx, vec![e]);
+        };
+        let drag = |c: &mut AppState, which| {
+            let to = at + egui::vec2(60.0, -30.0);
+            frame(c, &ctx, vec![egui::Event::PointerMoved(at)]);
+            button(c, at, which, true);
+            frame(c, &ctx, vec![egui::Event::PointerMoved(to)]);
+            frame(c, &ctx, vec![egui::Event::PointerMoved(to)]);
+            button(c, to, which, false);
+            c.view.marking = None;
+            frame(c, &ctx, Vec::new());
+        };
+        let still = |c: &AppState, what: &str| {
+            assert!(placing_tool(c), "{what}");
+            let t = &c.tools.transform;
+            assert_eq!((t.dx, t.dy), (3.0, -2.0), "{what}");
+        };
+
+        let centre = c.view.camera.center;
+        drag(&mut c, Middle);
+        still(&c, "middle drag");
+        assert!(c.view.camera.center != centre, "it panned");
+        drag(&mut c, Secondary);
+        still(&c, "right drag");
+        frame(&mut c, &ctx, vec![egui::Event::PointerMoved(at)]);
+        button(&mut c, at, Secondary, true);
+        button(&mut c, at, Secondary, false);
+        c.view.marking = None;
+        frame(&mut c, &ctx, Vec::new());
+        still(&c, "right click");
+
+        let zoom = c.view.camera.pt_per_mm;
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Wheel,
+        };
+        frame(&mut c, &ctx, vec![wheel]);
+        for _ in 0..10 {
+            frame(&mut c, &ctx, Vec::new());
+        }
+        assert!(c.view.camera.pt_per_mm != zoom, "it zoomed");
+        still(&c, "wheel");
+
+        let registry = crate::actions::Registry::default();
+        let mut settings = crate::settings::Settings::default();
+        for id in ["view.zoom_in", "view.zoom_out", "view.pan"] {
+            let mut cx = crate::actions::Cx {
+                state: &mut c,
+                settings: &mut settings,
+                plugins: None,
+            };
+            registry.run(registry.get(id).unwrap(), &mut cx);
+            frame(&mut c, &ctx, Vec::new());
+            still(&c, id);
+        }
+        assert!(c.view.pan_mode);
+        drag(&mut c, Primary);
+        still(&c, "Pan tool");
+        c.view.pan_mode = false;
+        press_and_hold(&mut c, &ctx, egui::Key::Space, true);
+        drag(&mut c, Primary);
+        press_and_hold(&mut c, &ctx, egui::Key::Space, false);
+        still(&c, "Space drag");
+    }
+
+    fn press_and_hold(c: &mut AppState, ctx: &egui::Context, key: egui::Key, pressed: bool) {
+        let e = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(c, ctx, vec![e]);
+    }
+
     /// #942: one bigger than the view zooms out about the middle, just
     /// enough, and never pans.
     #[test]
