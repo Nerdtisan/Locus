@@ -713,6 +713,10 @@ pub(crate) fn groups(
 impl AppState {
     /// Open the dialog on `layer`'s image, or the first visible image.
     pub(crate) fn open_trace(&mut self, layer: Option<LayerId>) {
+        // A picture just inserted stays where it is (#984).
+        if self.tools.placing.is_some() {
+            self.set_tool(crate::tools::Tool::Select);
+        }
         let doc = self.doc.sketcher.document();
         let source = layer
             .filter(|l| doc.image(*l).is_some())

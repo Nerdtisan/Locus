@@ -1028,18 +1028,18 @@ impl AppState {
             self.cancel_place();
             self.set_tool(Tool::Select);
             let left = self.doc.sketcher.editor().undo_len();
-            self.say(history_said("Undid", &label, left, "undo"));
+            self.say_history(history_said("Undid", &label, left, "undo"));
             return Some(label);
         }
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.undo() else {
-            self.say("Nothing to undo".to_owned());
+            self.say_history("Nothing to undo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().undo_len();
-        self.say(history_said("Undid", &label, left, "undo"));
+        self.say_history(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
@@ -1047,12 +1047,12 @@ impl AppState {
         self.accept_place();
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.redo() else {
-            self.say("Nothing to redo".to_owned());
+            self.say_history("Nothing to redo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().redo_len();
-        self.say(history_said("Redid", &label, left, "redo"));
+        self.say_history(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 
@@ -1101,7 +1101,29 @@ impl AppState {
         }
     }
 
+    /// [`Self::say`] an undo or redo message, which [`Self::rebuild`] drops
+    /// once something else has changed (#790).
+    fn say_history(&mut self, text: String) {
+        let editor = self.doc.sketcher.editor();
+        self.doc.history_said = Some((text.clone(), editor.undo_len(), editor.redo_len()));
+        self.say(text);
+    }
+
+    fn drop_old_history(&mut self) {
+        let Some((text, undo, redo)) = &self.doc.history_said else {
+            return;
+        };
+        let editor = self.doc.sketcher.editor();
+        if (editor.undo_len(), editor.redo_len()) != (*undo, *redo) {
+            if self.doc.notice.as_ref() == Some(text) {
+                self.doc.notice = None;
+            }
+            self.doc.history_said = None;
+        }
+    }
+
     pub(crate) fn rebuild(&mut self) {
+        self.drop_old_history();
         self.doc.scene_stamp += 1;
         self.doc.scene = Scene::build_showing(
             self.doc.sketcher.document(),
@@ -1280,10 +1302,20 @@ impl AppState {
 
     /// World bounds of the content; a sheet-sized default while empty.
     pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
+        let doc = self.doc.sketcher.document();
+        // Pictures count, as far as they are on show (#988).
+        let pictures = doc
+            .images()
+            .iter()
+            .filter(|(l, _)| doc.layer(**l).is_some_and(|l| l.visible))
+            .map(|(_, i)| i.bounds());
         let (lo, hi) = self
             .doc
             .scene
             .bounds
+            .into_iter()
+            .chain(pictures)
+            .reduce(locus_geom::Aabb::union)
             .map_or((Vec2::new(0.0, 0.0), Vec2::new(300.0, 200.0)), |b| {
                 (b.min, b.max)
             });
