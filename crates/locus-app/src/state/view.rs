@@ -9,6 +9,9 @@ use egui::Pos2;
 use locus_doc::{ConstraintId, RecipeId};
 
 pub struct ViewState {
+    /// Copies of unsaved work that could be offered (#946), kept by the file
+    /// side for the command search.
+    pub(crate) unsaved_work: usize,
     /// The pane Ctrl+F6 moved to: it takes the keyboard focus when drawn (#642).
     pub(crate) focus_pane: Option<crate::layout::Tab>,
     /// The points Ctrl+] / Ctrl+[ walk through, from the object they started
@@ -157,6 +160,7 @@ pub struct Marking {
 impl Default for ViewState {
     fn default() -> Self {
         Self {
+            unsaved_work: 0,
             focus_pane: None,
             point_walk: Vec::new(),
             canvas_id: None,
