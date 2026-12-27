@@ -96,7 +96,11 @@ pub fn pick_curve(items: &[Item], p: Vec2, tol: f64) -> Option<EntityId> {
 
 /// The nearest point entity within `tol` mm of `p`, with its position: the
 /// snap target for drawing tools (#68).
-pub fn pick_point(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+pub fn pick_point<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    p: Vec2,
+    tol: f64,
+) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
     for item in items {
         let Shape::Point(q) = item.shape else {

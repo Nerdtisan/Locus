@@ -1778,15 +1778,7 @@ impl AppState {
             ds.pick = None;
             return world;
         }
-        let items: Vec<crate::scene::Item> = self
-            .doc
-            .scene
-            .items
-            .iter()
-            .filter(|i| !ds.skip.contains(&i.id))
-            .cloned()
-            .collect();
-        let pick = crate::infer::infer(&items, opts, Tool::Select, None, true, world);
+        let pick = crate::infer::infer_drag(&self.doc.scene.items, &ds.skip, opts, world);
         ds.pick = Some(pick);
         pick.pos
     }
