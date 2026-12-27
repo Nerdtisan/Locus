@@ -35,6 +35,9 @@ const MARGIN: i8 = 16;
 const GRID_COLUMNS: usize = 3;
 const GRID_ROWS: usize = 4;
 const GRID_GAP: f32 = 8.0;
+/// What the window needs besides its settings: title bar, status, buttons,
+/// margins and the taskbar (#979).
+const AROUND: f32 = 230.0;
 /// The column of labels, and the one of number boxes at the right.
 const LABEL: f32 = 128.0;
 const NUMBER: f32 = 64.0;
@@ -791,9 +794,8 @@ impl AppState {
             .source
             .and_then(|l| doc.image(l))
             .map(|img| img.placement.pixel());
-        // The settings scroll in a window as tall as the main one allows;
-        // the status and the buttons stay below them.
-        let tallest = (ctx.content_rect().height() - 230.0).max(120.0);
+        // In a window of the app's own, the main one is all the room there is.
+        let inside = ctx.content_rect().height();
         // The window opens clear of the picture.
         let view = self.view.rect;
         let avoid = self
@@ -830,13 +832,30 @@ impl AppState {
                     t.stop_dropping();
                 }
                 egui::Frame::new().inner_margin(MARGIN).show(ui, |ui| {
-                    ui.set_width(WIDTH);
                     ui.spacing_mut().item_spacing.y = 8.0;
+                    // The scroll bar has a gutter to itself (#979).
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    ui.set_width(WIDTH + ui.spacing().scroll.allocated_width());
+                    // The window grows with its settings while the screen has
+                    // room, and only then do they scroll; the status and the
+                    // buttons stay below them.
+                    let screen = (!ui.ctx().embed_viewports())
+                        .then(|| {
+                            ui.input(|i| {
+                                let v = i.viewport();
+                                let top = v.outer_rect.map_or(0.0, |r| r.min.y);
+                                v.monitor_size.map(|m| (m.y, top))
+                            })
+                        })
+                        .flatten();
+                    let (screen, top) = screen.unwrap_or((inside, 0.0));
+                    let tallest = tallest(screen, top);
                     egui::ScrollArea::vertical()
                         .max_height(tallest)
                         .min_scrolled_height(tallest)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            ui.set_width(WIDTH);
                             crate::theme::follow_focus_in(ui, |ui| {
                                 let filtered = t.settings.filters();
                                 let source = t.source;
@@ -912,7 +931,11 @@ impl AppState {
                         Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
                         _ => Err("Still tracing"),
                     };
-                    answer = footer_beside(ui, &status, "Trace", "Cancel", Confirm::Primary, ready);
+                    ui.scope(|ui| {
+                        ui.set_width(WIDTH);
+                        answer =
+                            footer_beside(ui, &status, "Trace", "Cancel", Confirm::Primary, ready);
+                    });
                     // In a window of its own it would go behind the main
                     // one as the picture is clicked.
                     if t.on_top != t.dropper {
@@ -1150,6 +1173,13 @@ impl AppState {
 }
 
 /// A group's bold heading, with a line between it and the one before.
+/// How tall the settings may be before they scroll, on a screen `screen`
+/// tall with the window's top at `top`. A top from a second monitor says
+/// little, so it never takes more than a quarter of the room.
+fn tallest(screen: f32, top: f32) -> f32 {
+    (screen - top.clamp(0.0, screen / 4.0) - AROUND).max(120.0)
+}
+
 fn heading(ui: &mut Ui, title: &str) {
     let r = ui.label(RichText::new(title).strong());
     ui.ctx().accesskit_node_builder(r.id, |n| {
@@ -1595,8 +1625,18 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
     let gap = 4.0;
     let rows = cells.len().div_ceil(GRID_COLUMNS).min(GRID_ROWS);
     let tall = rows as f32 * height + rows.saturating_sub(1) as f32 * gap;
-    let width = (WIDTH - (GRID_COLUMNS - 1) as f32 * GRID_GAP) / GRID_COLUMNS as f32;
+    // More rows than show: the list's own bar takes room from its columns.
+    // It keeps the app's usual bar, not the window's solid one, which would
+    // leave the hex codes too little.
+    let scroll = ui.ctx().global_style().spacing.scroll;
+    let bar = if cells.len().div_ceil(GRID_COLUMNS) > GRID_ROWS {
+        scroll.allocated_width()
+    } else {
+        0.0
+    };
+    let width = (WIDTH - bar - (GRID_COLUMNS - 1) as f32 * GRID_GAP) / GRID_COLUMNS as f32;
     ui.scope(|ui| {
+        ui.spacing_mut().scroll = scroll;
         ui.spacing_mut().item_spacing = vec2(GRID_GAP, gap);
         egui::ScrollArea::vertical()
             .id_salt("trace-colours")
@@ -2043,6 +2083,42 @@ mod tests {
                 .and_then(egui::accesskit::Node::bounds)
                 .unwrap_or_else(|| panic!("no {name}: {:?}", self.nodes))
         }
+    }
+
+    /// #979: with room on the screen nothing scrolls away, few colours or
+    /// many, and the scroll bar's gutter is beside the controls.
+    #[test]
+    fn the_window_grows_to_show_the_result_group() {
+        for colours in [5, 16] {
+            let mut w = Window::new(&blocks_png());
+            w.height = 1100.0;
+            w.app.tools.trace.settings.colours = colours;
+            w.app.tools.trace.settings.choose = true;
+            for _ in 0..4 {
+                w.settle();
+            }
+            let trace = w.bounds("Trace");
+            assert!(w.bounds("Preview").y1 < trace.y0, "{colours}");
+            let settings = w.tree.iter().filter(|n| {
+                matches!(
+                    n.role(),
+                    egui::accesskit::Role::CheckBox | egui::accesskit::Role::SpinButton
+                )
+            });
+            for r in settings.filter_map(egui::accesskit::Node::bounds) {
+                assert!(r.x1 <= trace.x1 + 1.0, "{colours}: {r:?} {trace:?}");
+            }
+        }
+    }
+
+    /// #979: the settings may be as tall as the screen leaves, not as the
+    /// main window does.
+    #[test]
+    fn the_settings_scroll_only_when_the_screen_is_full() {
+        assert_eq!(tallest(1440.0, 200.0), 1010.0);
+        assert_eq!(tallest(1080.0, -900.0), 850.0);
+        assert_eq!(tallest(1080.0, 2000.0), 580.0);
+        assert_eq!(tallest(200.0, 0.0), 120.0);
     }
 
     /// #906: the settings are in four headed groups, in every mode; their
