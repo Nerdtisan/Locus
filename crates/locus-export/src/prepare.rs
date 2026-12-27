@@ -105,7 +105,7 @@ pub fn prepare_export(
 ) -> Prepared {
     let machine = profile.filter(|p| p.is_machine());
     let leave_out = match leave_out.into() {
-        LeaveOut::Hidden if machine.is_some() => LeaveOut::AtTheEdge,
+        LeaveOut::Hidden | LeaveOut::HiddenInPixels if machine.is_some() => LeaveOut::AtTheEdge,
         other => other,
     };
     let rule = Rule::Machine {
@@ -173,8 +173,9 @@ pub fn prepare_export(
     // A picture is trimmed after the checks, which are about the drawing's
     // own paths (#877). A machine's file is never one a plotter fills here.
     let mut left_under = 0;
-    if leave_out == LeaveOut::Hidden {
-        let picture = work_out(&model, Rule::Picture);
+    if matches!(leave_out, LeaveOut::Hidden | LeaveOut::HiddenInPixels) {
+        let square = leave_out == LeaveOut::Hidden;
+        let picture = work_out(&model, Rule::Picture { square });
         left_under = hidden.left_by(&picture);
         picture.apply(&mut model);
     }

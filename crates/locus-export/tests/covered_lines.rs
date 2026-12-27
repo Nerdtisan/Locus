@@ -9,7 +9,9 @@ use locus_doc::layer_links::BlendMode;
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{Command, Document, Editor, Geom, LayerId, LayerProps, OperationKind, Style};
 use locus_export::pipeline::ExportModel;
-use locus_export::{GradientsAs, IssueKind, Prepared, prepare, prepare_export, to_svg_model};
+use locus_export::{
+    GradientsAs, IssueKind, LeaveOut, Prepared, prepare, prepare_export, to_svg_model,
+};
 use locus_geom::Vec2;
 use proptest::prelude::*;
 
@@ -126,7 +128,14 @@ fn set(ed: &mut Editor, id: LayerId, props: LayerProps) {
 }
 
 fn ready(ed: &Editor, leave_out: bool) -> Prepared {
-    prepare_export(ed.document(), false, None, GradientsAs::Gradient, leave_out)
+    // The whole-width rule, a picture in pixels; `covered_square.rs` has the
+    // vector picture's.
+    let rule = if leave_out {
+        LeaveOut::HiddenInPixels
+    } else {
+        LeaveOut::Nothing
+    };
+    prepare_export(ed.document(), false, None, GradientsAs::Gradient, rule)
 }
 
 fn length(m: &ExportModel, layer: LayerId) -> f64 {
