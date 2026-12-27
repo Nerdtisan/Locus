@@ -1,6 +1,6 @@
 # ADR-0025: Search for areas again only around an edit
 
-- **Status:** Accepted on 2026-12-23. Stage 1 (additions) is built; stage 2 (removals and changes) is not
+- **Status:** Accepted on 2026-12-23. Both stages are built: additions (stage 1), removals and changes (stage 2)
 - **Date:** 2026-12-23
 - **Spec:** `docs/SPEC.md §6.3`, `§12.20`
 - **Issue:** Nerdtisan/Locus#811
@@ -74,8 +74,7 @@ An outline that is the outside of a component is a hole of the smallest area of 
 
 - there are no kept areas for the layer: document opened, layer shown again, layer newly given curves;
 - more than half the layer's curves are added, or the curves to search are more than half;
-- the short-piece case above;
-- in stage 1 only: any curve was removed or changed.
+- the short-piece case above, before or after the edit.
 
 Layers with cutters keep their own areas this way; the pieces the cutters divide them into are still searched in full. (Those pieces were reused while the layer's and cutters' curves together read the same, so moving a curve from the layer to its cutter could leave stale pieces. Stage 1 compares the two lists apart.) Text areas and booleans are built from the areas afterwards and need no change. Each of many layers is compared and searched on its own.
 
@@ -137,6 +136,20 @@ Linux release, one 4-core container, assembly of kept and new areas included (it
 
 Windows, and the whole-frame pause, were not measured.
 
+## Stage 2 as built
+
+A changed entity's old groups are searched as well as the groups its new curves reach. A rectangle on the trace's layer (219,473 curves), whole frame, Linux release, one 4-core container, three drags each, in the middle of the trace and beside it:
+
+| Frame (ms) | Before stage 2 | With it |
+|---|---|---|
+| Place the rectangle (stage 1) | 160 | 170 |
+| Let go after a drag | 780 to 830 | 240 to 270 |
+| Undo | 720 to 790 | 170 to 200 |
+| Redo | 730 to 850 | 170 to 220 |
+| Delete it | 770 to 830 | 200 to 230 |
+
+The region search in those frames fell from about 600 ms to 3 to 13 ms. Windows was not measured.
+
 ## Decision
 
 Option C: keep the groups of each layer, compare curves to find what changed, and search only the groups reached. Stage 1 handles additions; stage 2 removals and changes, which covers move, reshape, delete, undo and redo.
@@ -144,7 +157,7 @@ Option C: keep the groups of each layer, compare curves to find what changed, an
 ## Testing
 
 - **The full search is the oracle.** `detect` stays as it is and is what the incremental result is compared with: `==` on `Vec<Region>`, so loops, holes, keys and order, bit for bit.
-- **Property tests** (`proptest`, already a dev-dependency): in `locus-region`, addition after addition of lines, arcs, circles and rectangles, including touching, coincident, nested, near-`SNAP` and short pieces, with new entities anywhere in the order (256 cases by default; run once by hand with 300,000). In `locus-doc`, editing sessions through real commands: shapes added, moved between layers, made construction, a layer's operation, visibility and cutters changed, undo and redo (48 cases by default, or `PROPTEST_CASES`; run once by hand with 20,000). Compared after every step. Stage 2 adds move, reshape and delete.
+- **Property tests** (`proptest`, already a dev-dependency): in `locus-region`, addition after addition of lines, arcs, circles and rectangles, including touching, coincident, nested, near-`SNAP` and short pieces, with new entities anywhere in the order (256 cases by default; run once by hand with 300,000). Stage 2 removes, moves, replaces and undoes curves in the same test, also run with 300,000. In `locus-doc`, editing sessions through real commands: shapes added, moved between layers, made construction, a layer's operation, visibility and cutters changed, undo and redo (48 cases by default, or `PROPTEST_CASES`; run once by hand with 20,000). Compared after every step. Stage 2 adds point moves, drags through the solver, radius changes and deletes (run once by hand with 20,000).
 - **Named cases:** hole gained and lost; areas joined and split; a shape around everything; a line across everything; equal centroids; coincident edges from two entities; a cut layer; text on the layer; several layers in one command.
 - **Debug builds** also run the full search on layers of up to 20,000 curves and compare. On a mismatch nothing panics: the full result is used, that layer's cache is dropped, and a counter on the `Sketcher` goes up. The app logs the count with `tracing::error!` (no geometry, ids or names); tests require zero. The app installs no log subscriber today, so that line is not written anywhere: the notice below is what a person sees.
 

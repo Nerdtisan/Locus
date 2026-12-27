@@ -175,34 +175,39 @@ impl Kept {
     }
 
     /// The areas of `now`, given `regions` of `was` from the search that
-    /// made this. `None` when the edit has to be searched in full
-    /// ([`Self::search`]): a curve was removed or changed, more than half
-    /// the curves would be searched, or short pieces are at the edit.
+    /// made this: the groups that lost or changed a curve, and those new
+    /// curves come within reach of, are searched again. `None` when the edit
+    /// has to be searched in full ([`Self::search`]): more than half the
+    /// curves would be searched, or short pieces are at the edit.
     #[must_use]
-    pub fn add(
+    pub fn update(
         mut self,
         was: &[Curve],
         regions: Vec<Region>,
         now: &[Curve],
     ) -> Option<(Vec<Region>, Self)> {
-        let added = added(was, now)?;
-        if added.is_empty() {
+        let Changed { old, new: added } = changed(was, now);
+        if added.is_empty() && old.is_empty() {
             return Some((regions, self));
         }
         if added.len() * 2 > now.len() {
             return None;
         }
         // A short piece at or beside the edit joins its neighbours
-        // differently than before.
-        if added.iter().any(|&i| {
-            now[i.saturating_sub(1)..(i + 2).min(now.len())]
-                .iter()
-                .any(short)
-        }) {
+        // differently than before, or did.
+        let beside_short = |all: &[Curve], at: &[usize]| {
+            at.iter().any(|&i| {
+                all[i.saturating_sub(1)..(i + 2).min(all.len())]
+                    .iter()
+                    .any(short)
+            })
+        };
+        if beside_short(now, &added) || beside_short(was, &old) {
             return None;
         }
         let new: Vec<Edge> = added.iter().filter_map(|&i| now[i].to_edge()).collect();
-        let touched = self.touched(was, &Newcomers::new(&new));
+        let mut touched = self.touched(was, &Newcomers::new(&new));
+        touched.extend(old.iter().filter_map(|&i| self.group_of(was[i].key)));
 
         let mut wanted: HashSet<u64> = added.iter().map(|&i| now[i].key).collect();
         wanted.extend(
@@ -558,36 +563,34 @@ impl Kept {
     }
 }
 
-/// The places in `now` of the curves `was` doesn't have; `None` when a curve
-/// of `was` is gone or changed.
-fn added(was: &[Curve], now: &[Curve]) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
+/// The curves of the sources whose curves differ: where they are in the old
+/// list and in the new one.
+struct Changed {
+    old: Vec<usize>,
+    new: Vec<usize>,
+}
+
+/// Both lists have the curves of one source together, sources ascending.
+fn changed(was: &[Curve], now: &[Curve]) -> Changed {
+    let mut out = Changed {
+        old: Vec::new(),
+        new: Vec::new(),
+    };
     let (mut a, mut b) = (0, 0);
-    while b < now.len() {
-        let key = now[b].key;
-        if was.get(a).is_some_and(|c| c.key < key) {
-            return None;
+    while a < was.len() || b < now.len() {
+        let next = [was.get(a), now.get(b)];
+        let Some(key) = next.into_iter().flatten().map(|c| c.key).min() else {
+            break;
+        };
+        let of_key = |all: &[Curve]| all.iter().take_while(|c| c.key == key).count();
+        let (a_end, b_end) = (a + of_key(&was[a..]), b + of_key(&now[b..]));
+        if was[a..a_end] != now[b..b_end] {
+            out.old.extend(a..a_end);
+            out.new.extend(b..b_end);
         }
-        if was.get(a).is_some_and(|c| c.key == key) {
-            // The same source: the same curves, no more and no fewer.
-            while now.get(b).is_some_and(|c| c.key == key) {
-                if was.get(a) != Some(&now[b]) {
-                    return None;
-                }
-                a += 1;
-                b += 1;
-            }
-            if was.get(a).is_some_and(|c| c.key == key) {
-                return None;
-            }
-        } else {
-            while now.get(b).is_some_and(|c| c.key == key) {
-                out.push(b);
-                b += 1;
-            }
-        }
+        (a, b) = (a_end, b_end);
     }
-    (a == was.len()).then_some(out)
+    out
 }
 
 #[cfg(test)]
@@ -618,20 +621,39 @@ mod tests {
             .collect()
     }
 
-    /// Adds `more` to `was` (in source order), searching around it, and
-    /// holds the result to a full search. Returns whether it did search
-    /// only around.
-    fn add(state: &mut (Vec<Curve>, Vec<Region>, Kept), more: &[Curve]) -> bool {
+    type State = (Vec<Curve>, Vec<Region>, Kept);
+
+    /// Makes the curves `now`, searching around the difference, and holds the
+    /// result to a full search. Returns whether it did search only around.
+    fn to(state: &mut State, mut now: Vec<Curve>) -> bool {
         let (was, regions, kept) = std::mem::take(state);
-        let mut now = was.clone();
-        now.extend_from_slice(more);
         now.sort_by_key(|c| c.key);
-        let around = kept.add(&was, regions, &now);
+        let around = kept.update(&was, regions, &now);
         let did = around.is_some();
         let (regions, kept) = around.unwrap_or_else(|| Kept::search(&now));
-        assert_eq!(regions, detect(&now), "{now:?}");
+        assert_eq!(regions, detect(&now), "{was:?} -> {now:?}");
         *state = (now, regions, kept);
         did
+    }
+
+    fn add(state: &mut State, more: &[Curve]) -> bool {
+        let mut now = state.0.clone();
+        now.extend_from_slice(more);
+        to(state, now)
+    }
+
+    fn remove(state: &mut State, keys: &[u64]) -> bool {
+        let mut now = state.0.clone();
+        now.retain(|c| !keys.contains(&c.key));
+        to(state, now)
+    }
+
+    /// Puts `with` in place of the curves of their sources.
+    fn change(state: &mut State, with: &[Curve]) -> bool {
+        let mut now = state.0.clone();
+        now.retain(|c| with.iter().all(|w| w.key != c.key));
+        now.extend_from_slice(with);
+        to(state, now)
     }
 
     fn start(curves: Vec<Curve>) -> (Vec<Curve>, Vec<Region>, Kept) {
@@ -729,17 +751,54 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_or_changed_curve_is_not_an_addition() {
-        let (curves, regions, kept) = start(squares());
-        let fewer = curves[1..].to_vec();
-        assert!(kept.clone().add(&curves, regions.clone(), &fewer).is_none());
-        let mut moved = curves.clone();
-        moved[3] = line(3, (0.0, 0.5), (0.0, 10.0));
-        assert!(kept.clone().add(&curves, regions.clone(), &moved).is_none());
-        // More curves of a source that was there.
-        let mut grown = curves.clone();
-        grown.insert(1, line(0, (0.0, 0.0), (10.0, 10.0)));
-        assert!(kept.add(&curves, regions, &grown).is_none());
+    fn removals_lose_holes_and_split_areas() {
+        let mut s = start(squares());
+        assert!(add(&mut s, &rect(500, 2.0, 2.0, 4.0, 4.0)));
+        assert!(add(&mut s, &[line(600, (5.0, -5.0), (45.0, 15.0))]));
+        // The joining line goes: two groups again.
+        assert!(remove(&mut s, &[600]));
+        // The hole goes, then a side of the square around where it was.
+        assert!(remove(&mut s, &[500, 501, 502, 503]));
+        assert!(remove(&mut s, &[1]));
+    }
+
+    #[test]
+    fn a_shape_around_others_moves_and_goes() {
+        let mut s = start(squares());
+        assert!(add(&mut s, &rect(500, -5.0, -5.0, 40.0, 20.0)));
+        // Moved onto two other squares: the first two lose their host.
+        assert!(change(&mut s, &rect(500, 95.0, -5.0, 40.0, 20.0)));
+        // Reshaped to cross a square.
+        assert!(change(&mut s, &rect(500, 95.0, -5.0, 30.0, 20.0)));
+        assert!(remove(&mut s, &[500, 501, 502, 503]));
+    }
+
+    #[test]
+    fn a_curve_of_several_changes_or_loses_one() {
+        let mut s = start(squares());
+        let mut fewer = s.0.clone();
+        // Two curves of one source, as a Bezier's arcs are.
+        assert!(add(
+            &mut s,
+            &[
+                line(500, (300.0, 0.0), (310.0, 0.0)),
+                line(500, (310.0, 0.0), (300.0, 9.0)),
+                line(501, (300.0, 9.0), (300.0, 0.0)),
+            ]
+        ));
+        fewer.clone_from(&s.0);
+        fewer.remove(fewer.len() - 2);
+        assert!(to(&mut s, fewer));
+    }
+
+    #[test]
+    fn short_pieces_removed_near_an_edit_are_searched_in_full() {
+        let mut curves = squares();
+        curves.push(line(2000, (400.0, 0.0), (400.000_000_6, 0.0)));
+        curves.push(line(2001, (400.000_000_6, 0.0), (400.000_001_4, 0.0)));
+        curves.extend(rect(2010, 410.0, 0.0, 5.0, 5.0));
+        let mut s = start(curves);
+        assert!(!remove(&mut s, &[2001]));
     }
 
     /// Curves on a small grid, so that they cross, touch, lie on each other
@@ -810,17 +869,87 @@ mod tests {
         out
     }
 
+    #[derive(Debug, Clone)]
+    enum Step {
+        Add(Vec<(Vec<Shape>, u8, u32)>),
+        Remove(u16, u8),
+        Move(u16, u8, i8, i8),
+        Replace(u16, (Vec<Shape>, u8, u32)),
+        Undo(u8),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            3 => prop::collection::vec(placed(), 1..3).prop_map(Step::Add),
+            2 => (any::<u16>(), 1..5u8).prop_map(|(i, n)| Step::Remove(i, n)),
+            // By whole squares of the grid, and to other cells of the sheet.
+            3 => (any::<u16>(), 1..5u8, -3..4i8, -3..4i8)
+                .prop_map(|(i, n, x, y)| Step::Move(i, n, x, y)),
+            1 => (any::<u16>(), 1..3u8, -40..41i8)
+                .prop_map(|(i, n, x)| Step::Move(i, n, x, 0)),
+            2 => (any::<u16>(), placed()).prop_map(|(i, p)| Step::Replace(i, p)),
+            2 => (1..4u8).prop_map(Step::Undo),
+        ]
+    }
+
+    fn moved(shape: Shape, by: Vec2) -> Shape {
+        match shape {
+            Shape::Line(l) => Shape::Line(Line::new(l.a + by, l.b + by)),
+            Shape::Circle(c) => Shape::Circle(Circle::new(c.center + by, c.radius)),
+            Shape::Arc(a) => Shape::Arc(Arc {
+                center: a.center + by,
+                start: a.start + by,
+                end: a.end + by,
+            }),
+        }
+    }
+
     proptest! {
-        /// Addition after addition, the areas are those of a full search.
+        /// Edit after edit (curves added, removed, moved and replaced, and
+        /// taken back), the areas are those of a full search.
         #[test]
-        fn additions_match_a_full_search(
+        fn edits_match_a_full_search(
             first in prop::collection::vec(placed(), 0..30),
-            steps in prop::collection::vec(prop::collection::vec(placed(), 1..3), 1..6),
+            steps in prop::collection::vec(step(), 1..8),
         ) {
             let mut n = 0;
             let mut s = start(curves(first, &mut n));
+            let mut undo = vec![s.0.clone()];
             for step in steps {
-                add(&mut s, &curves(step, &mut n));
+                let mut now = s.0.clone();
+                let pick = |i: u16| usize::from(i) % now.len().max(1);
+                match step {
+                    Step::Add(more) => now.extend(curves(more, &mut n)),
+                    Step::Remove(i, many) => {
+                        let from = pick(i).min(now.len());
+                        now.drain(from..(from + usize::from(many)).min(now.len()));
+                    }
+                    Step::Move(i, many, x, y) => {
+                        let from = pick(i).min(now.len());
+                        let to = (from + usize::from(many)).min(now.len());
+                        let by = Vec2::new(f64::from(x), f64::from(y));
+                        for c in &mut now[from..to] {
+                            c.shape = moved(c.shape, by);
+                        }
+                    }
+                    Step::Replace(i, with) => {
+                        if let Some(key) = now.get(pick(i)).map(|c| c.key) {
+                            // Its old curves go, the new ones take its key.
+                            now.retain(|c| c.key != key);
+                            now.extend(
+                                curves(vec![with], &mut n)
+                                    .into_iter()
+                                    .map(|c| Curve { key, ..c }),
+                            );
+                        }
+                    }
+                    Step::Undo(back) => {
+                        let at = undo.len().saturating_sub(usize::from(back) + 1);
+                        now.clone_from(&undo[at]);
+                    }
+                }
+                to(&mut s, now);
+                undo.push(s.0.clone());
             }
         }
     }
