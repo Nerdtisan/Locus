@@ -4,6 +4,7 @@
   <mime-type type="application/x-locus">
     <comment>Locus document</comment>
     <icon name="locus"/>
+    <glob pattern="*.lcs"/>
     <glob pattern="*.locus"/>
   </mime-type>
   <mime-type type="application/x-locusplugin">

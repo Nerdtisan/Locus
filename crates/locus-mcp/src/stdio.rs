@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The stdio transport (SPEC §16.2): `locus-cli mcp --doc file.locus`.
+//! The stdio transport (SPEC §16.2): `locus-cli mcp --doc file.lcs`.
 //! stdout carries only protocol messages; nothing else is printed there.
 
 use crate::server::LocusServer;

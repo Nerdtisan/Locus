@@ -363,7 +363,7 @@ impl LocusServer {
     fn resources() -> Vec<Resource> {
         vec![
             Resource::new(DOCUMENT_URI, "document")
-                .with_description("The current document as a .locus (RON) snapshot")
+                .with_description("The current document as a drawing file (RON) snapshot")
                 .with_mime_type("text/plain"),
             Resource::new(LAYERS_URI, "layers")
                 .with_description("The layer list")

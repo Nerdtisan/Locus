@@ -15,10 +15,10 @@ mod plugin;
 
 const USAGE: &str = "\
 usage:
-  locus-cli info <file.locus>
-  locus-cli validate <file.locus> [--fix] [--plugin <file.locusplugin>]... [--plugins <dir>]
+  locus-cli info <file.lcs>
+  locus-cli validate <file.lcs> [--fix] [--plugin <file.locusplugin>]... [--plugins <dir>]
   locus-cli profiles
-  locus-cli export <file.locus> (--format <id> | --profile <id> | --profile-file <profile.json>) [--per-layer]
+  locus-cli export <file.lcs> (--format <id> | --profile <id> | --profile-file <profile.json>) [--per-layer]
                    --out <file> [--fix] [--force]
                    [--dpi <n> | --width-px <n>] [--background transparent|white]
                    [--gradients gradient|lines|both]
@@ -27,7 +27,7 @@ usage:
                         [--readme <README.md>] [--icon <icon.png>]
   locus-cli plugin run <file.locusplugin | id> [--params <params.ron>] --out <file>
                        [--format svg|pdf|dxf] [--plugins <dir>] [--force]
-  locus-cli mcp --doc <file.locus> [--scopes read,write,export] [--plugins <dir>]
+  locus-cli mcp --doc <file.lcs> [--scopes read,write,export] [--plugins <dir>]
 
 profiles lists the built-in machine profiles (SPEC §7). export --profile applies one:
 its format, colours and bed check; --profile-file loads one from a .json file.
@@ -43,6 +43,7 @@ background (default transparent). They apply to --format png only.
 --gradients (svg, pdf, png) writes each gradient as it says (the default), as the
 hatch lines of its own hatch settings, or both; a gradient with no hatch settings
 stays a gradient, and a warning says how many.
+A drawing may end in .lcs or .locus.
 plugin pack wraps a wasm32 build of a plugin into a checked .locusplugin.
 plugin run runs a generator headlessly and exports its output; params.ron is
 `(key: value, ...)`, and keys left out take the plugin's defaults.
