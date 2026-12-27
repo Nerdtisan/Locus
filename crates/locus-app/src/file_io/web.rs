@@ -37,6 +37,8 @@ pub enum Msg {
     /// File ▸ Import reference…: an SVG, DXF, PNG or JPEG, name and bytes
     /// (#243, #390).
     PickedReference(Result<Option<(String, Vec<u8>)>, String>),
+    /// Insert ▸ Locus drawing…: its name and text (#942).
+    PickedDrawing(Result<Option<(String, String)>, String>),
     /// File ▸ Machine profiles ▸ Import: a profile `.json` (#286).
     PickedProfile(Result<Option<(String, String)>, String>),
     /// A `.locusbrush` file's name and text (#435).
@@ -100,6 +102,20 @@ impl Web {
                 Err(_) => Err("Could not open the file picker.".to_owned()),
             };
             Msg::Picked(res)
+        });
+    }
+
+    /// Show the file picker for a drawing to insert (#942).
+    pub fn pick_drawing(&self) {
+        self.spawn(async {
+            let res = match pick_text(".lcs,.locus").await {
+                Ok(v) => match v.as_string() {
+                    None => Ok(None),
+                    Some(json) => parse_picked(&json).map(Some),
+                },
+                Err(_) => Err("Could not open the file picker.".to_owned()),
+            };
+            Msg::PickedDrawing(res)
         });
     }
 

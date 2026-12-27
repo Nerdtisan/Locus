@@ -481,7 +481,8 @@ impl AppState {
             self.tools.pattern.cancel_pick();
             return;
         }
-        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        let (esc, enter) =
+            super::dialog::esc_enter(ui.ctx(), super::dialog::at_canvas(resp), self.view.esc_here);
         if esc {
             if !self.tools.pattern.cancel_pick() {
                 self.set_tool(crate::tools::Tool::Select);

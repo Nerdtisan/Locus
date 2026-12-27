@@ -1290,6 +1290,40 @@ impl FileIo {
         self.web.pick_reference(kind.accept());
     }
 
+    /// Insert ▸ Locus drawing… (#942): another drawing added to this one, as
+    /// one undo step. It is read as Open reads it, and only read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_insert_drawing(&mut self, canvas: &mut AppState) {
+        let Some(path) = pick_open() else {
+            return;
+        };
+        match read_document(&path) {
+            Ok((doc, note)) => self.insert_drawing(canvas, &doc, note),
+            Err(msg) => self.error = Some(msg),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin_insert_drawing(&mut self, _canvas: &mut AppState) {
+        self.web.pick_drawing();
+    }
+
+    /// The command is sent the drawing as read, so a picture that failed the
+    /// check in reading is already gone from it.
+    fn insert_drawing(&mut self, canvas: &mut AppState, doc: &Document, note: Option<String>) {
+        let result = locus_doc::file::save(doc)
+            .map_err(|e| e.to_string())
+            .and_then(|text| canvas.begin_place(text).map_err(|e| e.to_string()));
+        match result {
+            Ok(applied) => {
+                if let Some(line) = insert_line(applied.inserted.as_ref(), note) {
+                    canvas.say(line);
+                }
+            }
+            Err(e) => self.error = Some(format!("Could not insert the drawing: {e}.")),
+        }
+    }
+
     /// Import `bytes`, or ask first when the document would keep a smaller
     /// copy of an image (#533).
     fn take_reference(&mut self, canvas: &mut AppState, name: String, bytes: Vec<u8>) {
@@ -1975,6 +2009,12 @@ impl FileIo {
                     self.take_reference(canvas, name, bytes);
                 }
                 web::Msg::PickedReference(Ok(None)) => {}
+                web::Msg::PickedDrawing(Ok(Some((_, text)))) => match parse_document(&text) {
+                    Ok((doc, note)) => self.insert_drawing(canvas, &doc, note),
+                    Err(e) => self.error = Some(format!("Could not open the file: {e}.")),
+                },
+                web::Msg::PickedDrawing(Ok(None)) => {}
+                web::Msg::PickedDrawing(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedProfile(Ok(Some((_, text)))) => {
                     match profiles::import(&text, settings) {
                         Ok(id) => self.profiles.imported(id),
@@ -2712,6 +2752,47 @@ fn pick_save_in(folder: Option<&Path>, name: &str, ext: &str, filter: &str) -> O
     Some(with_ending(path, ext))
 }
 
+/// The one line said after an insert: whatever was changed on the way in,
+/// or nothing.
+fn insert_line(
+    notes: Option<&locus_doc::insert::InsertNotes>,
+    note: Option<String>,
+) -> Option<String> {
+    let count = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    let mut parts = Vec::new();
+    if let Some(n) = notes {
+        parts.extend(count(n.renamed_layers, "layer renamed", "layers renamed"));
+        for (old, new) in n.renamed_parameters.iter().take(3) {
+            parts.push(format!("parameter {old} is now {new}"));
+        }
+        parts.extend(count(
+            n.renamed_parameters.len().saturating_sub(3),
+            "more parameter renamed",
+            "more parameters renamed",
+        ));
+        parts.extend(count(n.renamed_brushes, "brush renamed", "brushes renamed"));
+        parts.extend(count(n.fixed_points, "fixed point", "fixed points"));
+        if n.other_machine {
+            parts.push("this drawing's machine is kept".to_owned());
+        }
+        if n.layers_interact_differs {
+            parts.push("layers cut each other as set here".to_owned());
+        }
+        if n.keep_overlaps_differs {
+            parts.push("stroke overlaps follow this drawing".to_owned());
+        }
+    }
+    let mut line = (!parts.is_empty()).then(|| format!("Inserted: {}.", parts.join("; ")));
+    if let Some(note) = note {
+        line = Some(line.map_or_else(|| note.clone(), |l| format!("{l} {note}")));
+    }
+    line
+}
+
 /// Parse drawing text to open it. A picture's SVG that fails the #673
 /// checks again (the file is untrusted) is dropped, not the file: the
 /// picture shows at normal quality, with a note saying so (#682).
@@ -3011,6 +3092,53 @@ mod tests {
         }
         let open = open_extensions();
         assert!(open.iter().any(|e| e == "lcs") && open.iter().any(|e| e == "locus"));
+    }
+
+    /// #942: what came in is selected, one line says what changed, and a
+    /// drawing that can't be used leaves this one as it was.
+    #[test]
+    fn an_inserted_drawing_is_selected_and_said_in_one_line() {
+        let ctx = egui::Context::default();
+        let mut files = FileIo::new(&ctx, None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        let before = canvas.document().entities().len();
+        files.insert_drawing(&mut canvas, &sample(), None);
+        let added = canvas.document().entities().len() - before;
+        assert_eq!(added, sample().entities().len());
+        assert_eq!(canvas.selection.items.len(), added);
+        assert!(files.error.is_none());
+        let said = canvas.doc.notice.clone().expect("the rename is said");
+        assert!(said.starts_with("Inserted: "), "{said}");
+        assert!(!said.contains('\n'), "{said}");
+        canvas.undo();
+        assert_eq!(canvas.document().entities().len(), before);
+
+        let held = canvas.document().clone();
+        files.insert_drawing(&mut canvas, &Document::new(), None);
+        assert_eq!(*canvas.document(), held);
+        let error = files.error.take().expect("the refusal is shown");
+        assert!(
+            error.starts_with("Could not insert the drawing:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_when_nothing_was_changed() {
+        let none = locus_doc::insert::InsertNotes::default();
+        assert_eq!(insert_line(Some(&none), None), None);
+        let notes = locus_doc::insert::InsertNotes {
+            renamed_layers: 2,
+            renamed_parameters: vec![("w".to_owned(), "w_2".to_owned())],
+            fixed_points: 1,
+            other_machine: true,
+            ..none
+        };
+        assert_eq!(
+            insert_line(Some(&notes), None).unwrap(),
+            "Inserted: 2 layers renamed; parameter w is now w_2; 1 fixed point; this drawing's machine is kept."
+        );
     }
 
     /// #838: an inserted image is centred on the origin, and all of it is on

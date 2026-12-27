@@ -117,7 +117,8 @@ impl AppState {
         rect: Rect,
         units: Units,
     ) {
-        let (esc, enter) = super::dialog::esc_enter(ui.ctx(), resp.hovered(), self.view.esc_here);
+        let (esc, enter) =
+            super::dialog::esc_enter(ui.ctx(), super::dialog::at_canvas(resp), self.view.esc_here);
         if esc {
             if self.tools.mirror.picking && self.tools.mirror.axis.is_some() {
                 self.tools.mirror.picking = false;

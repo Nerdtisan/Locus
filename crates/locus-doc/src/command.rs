@@ -361,6 +361,16 @@ pub enum Command {
         #[serde(default)]
         mode: crate::expand::ExpandMode,
     },
+    /// Another drawing, as its file's text, added to this one (#942,
+    /// [`crate::insert`]). For the person at the app only: MCP and plugins
+    /// refuse it (see [`Command::inserts_a_drawing`]).
+    InsertDrawing {
+        text: String,
+        /// How far everything in it moves on the way in, mm; nothing, at
+        /// its own coordinates, when a command doesn't say.
+        #[serde(default, skip_serializing_if = "is_origin")]
+        offset: Vec2,
+    },
     /// Several commands as one labelled, atomic, single-step undo.
     Compound {
         label: String,
@@ -376,6 +386,11 @@ pub enum Command {
 
 /// What an object is called in an undo label: the words the Objects list
 /// uses for each kind (#642), so the two places never disagree.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_origin(v: &Vec2) -> bool {
+    *v == Vec2::ZERO
+}
+
 fn kind_word(kind: EntityKind) -> &'static str {
     match kind {
         EntityKind::Point => "point",
@@ -388,6 +403,17 @@ fn kind_word(kind: EntityKind) -> &'static str {
 }
 
 impl Command {
+    /// Whether this is, or holds, [`Command::InsertDrawing`]. A client that
+    /// takes commands on someone else's behalf refuses those (#942).
+    #[must_use]
+    pub fn inserts_a_drawing(&self) -> bool {
+        match self {
+            Command::InsertDrawing { .. } => true,
+            Command::Compound { commands, .. } => commands.iter().any(Command::inserts_a_drawing),
+            _ => false,
+        }
+    }
+
     /// Undo-menu label. It is said aloud ("Undid Add line"), so it names
     /// what the person did, not the data model (no "entity", #642).
     #[must_use]
@@ -476,6 +502,7 @@ impl Command {
             }
             .to_owned(),
             Command::ExpandStyle { .. } => "Expand to geometry".to_owned(),
+            Command::InsertDrawing { .. } => "Insert drawing".to_owned(),
             Command::Compound { label, .. } => label.clone(),
             Command::ApplySolution { .. } => "Apply solution".to_owned(),
         }
@@ -491,6 +518,8 @@ pub struct Applied {
     pub booleans: Vec<BooleanId>,
     pub recipes: Vec<RecipeId>,
     pub brushes: Vec<BrushId>,
+    /// What [`Command::InsertDrawing`] changed on the way in.
+    pub inserted: Option<crate::insert::InsertNotes>,
 }
 
 /// New values for a layer's editable properties; `None` leaves a field alone.
@@ -694,6 +723,8 @@ pub(crate) enum SolvePhase {
 struct Transaction {
     label: String,
     patches: Vec<Patch>,
+    /// The ID counter before the step, for [`Editor::take_back`].
+    next_before: Option<u64>,
 }
 
 /// Apply `cmd`, recording reversible changes in `patches`. On error the caller
@@ -1550,6 +1581,9 @@ fn exec(
             if let Some(d) = delete {
                 exec(doc, &d, patches, &mut Applied::default())?;
             }
+        }
+        Command::InsertDrawing { text, offset } => {
+            out.inserted = Some(crate::insert::insert(doc, text, *offset, patches, out)?);
         }
         Command::Compound { commands, .. } => {
             for c in commands {
@@ -2797,6 +2831,7 @@ impl Editor {
         let mut patches = Vec::new();
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
+        let next_before = self.doc.next_id;
         if let Err(e) = exec(&mut self.doc, cmd, &mut patches, &mut out).and_then(|()| {
             follow_mirrors(&mut self.doc, &mut patches);
             regenerate_all(&mut self.doc, &mut patches, self.runner.as_deref())
@@ -2819,6 +2854,7 @@ impl Editor {
             self.undo.push(Transaction {
                 label: cmd.label(),
                 patches,
+                next_before: Some(next_before),
             });
             self.redo.clear();
             if self.undo.len() > MAX_HISTORY {
@@ -2902,6 +2938,23 @@ impl Editor {
         Ok(label)
     }
 
+    /// Undo the last step as if it had never been made: nothing to redo, and
+    /// the ID counter goes back, so the document is as it was and the same
+    /// command gives the same IDs. For a step still being set up, an inserted
+    /// drawing that is being placed (#942).
+    ///
+    /// # Errors
+    /// [`DocError::NothingToDo`] when there is nothing to undo.
+    pub fn take_back(&mut self) -> Result<(), DocError> {
+        let next = self.undo.last().and_then(|t| t.next_before);
+        self.undo()?;
+        self.redo.pop();
+        if let Some(next) = next {
+            self.doc.next_id = next;
+        }
+        Ok(())
+    }
+
     /// How many steps undo would go back, and redo forward (#642: said
     /// after each, so a screen reader hears where it is in the history).
     #[must_use]
@@ -2944,6 +2997,7 @@ impl Editor {
         mut solve: impl FnMut(&Document, SolvePhase) -> Result<Option<Solution>, DocError>,
     ) -> Result<Applied, DocError> {
         self.stepped = false;
+        let next_before = self.doc.next_id;
         let mut patches = Vec::new();
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
@@ -2983,6 +3037,7 @@ impl Editor {
             self.undo.push(Transaction {
                 label: cmd.label(),
                 patches,
+                next_before: Some(next_before),
             });
             self.redo.clear();
             self.stepped = true;
@@ -3047,6 +3102,7 @@ impl Editor {
             self.undo.push(Transaction {
                 label: label.to_owned(),
                 patches,
+                next_before: None,
             });
             self.redo.clear();
         }
@@ -3165,6 +3221,7 @@ impl Editor {
             None => self.undo.push(Transaction {
                 label: "Regenerate".to_owned(),
                 patches,
+                next_before: None,
             }),
         }
         Ok(())
