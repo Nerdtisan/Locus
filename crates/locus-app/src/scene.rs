@@ -37,6 +37,9 @@ pub struct Item {
     pub id: EntityId,
     pub shape: Shape,
     pub construction: bool,
+    /// On a locked layer: it gives way to anything that can be changed when
+    /// picking, and a sweep leaves it out (§4, #950).
+    pub locked: bool,
     /// Drawn in the fully-constrained colour (SPEC §5): see [`Scene::build`].
     pub constrained: bool,
     /// A point that belongs to a line, circle or arc (an endpoint or centre).
@@ -360,6 +363,7 @@ impl Scene {
                                 id,
                                 shape,
                                 construction,
+                                locked: doc.layer(e.layer).is_some_and(|l| l.locked),
                                 constrained,
                                 owned_point: false,
                                 derived_point: false,
@@ -397,6 +401,7 @@ impl Scene {
                 id,
                 shape,
                 construction: e.construction,
+                locked: doc.layer(e.layer).is_some_and(|l| l.locked),
                 constrained,
                 owned_point: matches!(shape, Shape::Point(_)) && owned.contains(&id),
                 derived_point: matches!(shape, Shape::Point(_)) && derived.contains(&id),

@@ -453,6 +453,7 @@ mod tests {
             bbox: shape.bbox(),
             shape,
             construction: false,
+            locked: false,
             constrained: false,
             owned_point: false,
             derived_point: false,
