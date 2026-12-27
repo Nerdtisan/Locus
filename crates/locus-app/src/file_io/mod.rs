@@ -681,6 +681,9 @@ impl FileIo {
         let has_copies = !self.offered.is_empty();
         let asking = self.discarding.clone();
         let focus = std::mem::take(&mut self.discard_focus);
+        // Only a text box drawn this frame can have had the keyboard: one
+        // that went with its window mustn't hold Esc in the next (#946).
+        self.report_shown.typing = false;
         crate::dialog::Dialog::new(title)
             .front(std::mem::take(&mut self.offer_front))
             .short()
@@ -5792,6 +5795,72 @@ mod recovery_offer_tests {
         r.frames(3);
         r.press("Open sample.locus");
         assert_eq!(r.canvas.view.unsaved_work, 0, "the entry goes");
+    }
+
+    /// #946: the report window closed while its text box had the keyboard
+    /// left Esc dead in the next window.
+    #[test]
+    fn esc_closes_the_window_after_typing_in_the_report() {
+        let mut r = Rig::new("stuck-esc");
+        r.press("Report this problem");
+        r.frames(10);
+        let id = r
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::MultilineTextInput)
+            .map(|(id, _)| *id)
+            .unwrap();
+        r.frame(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            },
+        )]);
+        r.frame(vec![egui::Event::Text("made-up words".to_owned())]);
+        r.frames(3);
+        assert!(r.files.report_shown.typing, "the box has the keyboard");
+        r.press("Not now");
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        assert!(r.has("Open sample.locus"));
+        key(&mut r, egui::Key::Escape);
+        assert!(!r.has("Open sample.locus"));
+    }
+
+    /// #946: an unfolded report doesn't open the next crash window unfolded;
+    /// within a window it folds as usual, and Help always opens it.
+    #[test]
+    fn each_new_crash_window_starts_with_the_report_folded() {
+        let mut r = Rig::new("fold");
+        r.press("Report this problem");
+        r.frames(10);
+        assert!(r.has("Report on GitHub"));
+        r.press("Report this problem");
+        r.frames(10);
+        assert!(!r.has("Report on GitHub"), "folds again");
+        r.press("Report this problem");
+        r.frames(10);
+        r.press("Not now");
+        // The next start, remembering what egui remembered.
+        std::fs::copy(r.old(), r.data.join(recovery::FOLDER).join("3.locus")).unwrap();
+        r.files.finish_recovery(&r.canvas);
+        r.files = FileIo::new(&r.ctx, None);
+        r.files.start_recovery(&r.ctx, &mut r.canvas, &r.data, None);
+        r.frames(10);
+        assert!(r.has("Report this problem"));
+        assert!(!r.has("Report on GitHub"), "folded");
+        r.press("Not now");
+        for _ in 0..2 {
+            r.files.report_a_problem(Some(r.data.clone()));
+            r.frames(10);
+            assert!(r.has("Report on GitHub"), "asked for, so unfolded");
+            r.press("Report this problem");
+            r.frames(10);
+            r.press("Close");
+        }
+        r.close();
     }
 
     /// The count goes with the last copy discarded, and a copy opened in a
