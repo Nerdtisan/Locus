@@ -165,23 +165,61 @@ fn flatten(segs: &[Seg]) -> Vec<Vec2> {
     pts
 }
 
+/// A box holding `shape`; a cubic lies within its control points'.
+fn extent(shape: &Shape) -> Option<Aabb> {
+    match shape {
+        Shape::Point(_) => None,
+        Shape::Line(l) => Some(l.bbox()),
+        Shape::Arc(a) => Some(a.bbox()),
+        Shape::Circle(c) => Some(c.bbox()),
+        Shape::Cubic(c) => [c.p0, c.c0, c.c1, c.p1]
+            .map(|p| Aabb::from_points(p, p))
+            .into_iter()
+            .reduce(Aabb::union),
+    }
+}
+
+/// `shape` as a chain within [`SAG`] of it. A cubic is flattened as it is:
+/// fitting it with arcs first, as strokes are, cost a second on a large
+/// traced drawing after every edit (#732).
+fn chain(shape: &Shape) -> Vec<Vec2> {
+    match shape {
+        Shape::Cubic(c) => c.flatten(SAG),
+        _ => flatten(&super::strokes::segs(shape)),
+    }
+}
+
+/// What shows of `shape`, drawn in `band`, when an area above covers part of
+/// it. The sketch's thin line is all that is cut, so only an area meeting the
+/// shape's own box can matter: nothing else is flattened.
+fn clip(shape: &Shape, band: usize, areas: &[Area]) -> Option<Vec<Vec<Vec2>>> {
+    let bbox = extent(shape)?;
+    let over: Vec<&Area> = areas
+        .iter()
+        .filter(|a| a.band > band && touch(&a.bbox, &bbox))
+        .collect();
+    if over.is_empty() {
+        return None;
+    }
+    outside(&chain(shape), &over)
+}
+
 /// Every curve the sketch draws, with its layer.
 fn curves<'a>(
     doc: &'a locus_doc::Document,
     scene: &'a Scene,
-) -> impl Iterator<Item = (Curve, LayerId, Vec<Seg>)> + 'a {
-    let segs = super::strokes::segs;
+) -> impl Iterator<Item = (Curve, LayerId, Shape)> + 'a {
     let layer = |id| doc.entity(id).map(|e| e.layer);
     let items = scene
         .items
         .iter()
         .filter(|i: &&Item| !matches!(i.shape, Shape::Point(_)) && i.handle.is_none())
-        .filter_map(move |i| Some((Curve::Item(i.id), layer(i.id)?, segs(&i.shape))));
+        .filter_map(move |i| Some((Curve::Item(i.id), layer(i.id)?, i.shape)));
     let left = scene.replaced.kept.iter().flat_map(move |(id, left)| {
         layer(*id).into_iter().flat_map(move |l| {
             left.iter()
                 .enumerate()
-                .map(move |(n, s)| (Curve::Left(*id, n), l, segs(&Shape::from(*s))))
+                .map(move |(n, s)| (Curve::Left(*id, n), l, Shape::from(*s)))
         })
     });
     let results = scene.results.iter().flat_map(move |r| {
@@ -189,7 +227,7 @@ fn curves<'a>(
             path.segs
                 .iter()
                 .enumerate()
-                .map(move |(n, s)| (Curve::Result(r.tag, p, n), r.layer, segs(&drawn(s.shape))))
+                .map(move |(n, s)| (Curve::Result(r.tag, p, n), r.layer, drawn(s.shape)))
         })
     });
     items.chain(left).chain(results)
@@ -270,12 +308,11 @@ impl AppState {
                 })
             })
             .collect();
-        for (curve, layer, segs) in curves(doc, &self.doc.scene) {
+        for (curve, layer, shape) in curves(doc, &self.doc.scene) {
             let Some(&band) = cover.band.get(&layer) else {
                 continue;
             };
-            let over: Vec<&Area> = areas.iter().filter(|a| a.band > band).collect();
-            if let Some(runs) = outside(&flatten(&segs), &over) {
+            if let Some(runs) = clip(&shape, band, &areas) {
                 cover.clipped.insert(curve, runs);
             }
         }
@@ -289,6 +326,7 @@ mod tests {
     use super::*;
     use locus_doc::region_fill::RegionFill;
     use locus_doc::{Command, Geom, LayerProps, OperationKind};
+    use locus_geom::{Arc, Circle, Cubic, Line};
 
     fn square(lo: f64, hi: f64) -> Vec<Vec2> {
         [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]
@@ -420,6 +458,311 @@ mod tests {
         assert_eq!(shows(&mut c, line), Some(vec![(0.0, 10.0)]));
     }
 
+    /// Numbers in `0..1`, the same on every run.
+    struct Rand(u64);
+
+    impl Rand {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn point(&mut self) -> Vec2 {
+            Vec2::new(self.next() * 40.0, self.next() * 40.0)
+        }
+    }
+
+    fn round(center: Vec2, radius: f64) -> Vec<Vec2> {
+        chain(&Shape::Circle(Circle { center, radius }))
+    }
+
+    fn area(band: usize, rings: Vec<Vec<Vec2>>) -> Area {
+        let bbox = rings[0]
+            .iter()
+            .map(|p| Aabb::from_points(*p, *p))
+            .reduce(Aabb::union)
+            .unwrap();
+        Area { band, rings, bbox }
+    }
+
+    fn random_area(r: &mut Rand) -> Area {
+        let band = 1 + (r.next() * 3.0) as usize;
+        let (c, size) = (r.point(), 2.0 + r.next() * 10.0);
+        let ring = |half: f64, circle: bool| {
+            if circle {
+                round(c, half)
+            } else {
+                let d = Vec2::new(half, half);
+                let (lo, hi) = (c - d, c + d);
+                vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
+            }
+        };
+        let circle = r.next() < 0.5;
+        let mut rings = vec![ring(size, circle)];
+        // A hole.
+        if r.next() < 0.4 {
+            rings.push(ring(size * (0.2 + 0.6 * r.next()), r.next() < 0.5));
+        }
+        area(band, rings)
+    }
+
+    fn cubic(p: [(f64, f64); 4]) -> Shape {
+        let [p0, c0, c1, p1] = p.map(|(x, y)| Vec2::new(x, y));
+        Shape::Cubic(Cubic { p0, c0, c1, p1 })
+    }
+
+    fn random_shape(r: &mut Rand) -> Shape {
+        match (r.next() * 5.0) as usize {
+            0 => Shape::Line(Line {
+                a: r.point(),
+                b: r.point(),
+            }),
+            1 => Shape::Circle(Circle {
+                center: r.point(),
+                radius: 0.5 + r.next() * 8.0,
+            }),
+            2 => {
+                let (c, rad) = (r.point(), 0.5 + r.next() * 8.0);
+                let at = |a: f64| c + Vec2::new(a.cos(), a.sin()) * rad;
+                let a = r.next() * core::f64::consts::TAU;
+                Shape::Arc(Arc {
+                    center: c,
+                    start: at(a),
+                    end: at(a + 0.1 + r.next() * 6.0),
+                })
+            }
+            // A quarter of an ellipse, as the oval tool's Béziers are.
+            3 => {
+                let (c, a, b) = (r.point(), 1.0 + r.next() * 10.0, 1.0 + r.next() * 10.0);
+                let k = 0.552_284_749_8;
+                cubic([
+                    (c.x + a, c.y),
+                    (c.x + a, c.y + k * b),
+                    (c.x + k * a, c.y + b),
+                    (c.x, c.y + b),
+                ])
+            }
+            _ => Shape::Cubic(Cubic {
+                p0: r.point(),
+                c0: r.point(),
+                c1: r.point(),
+                p1: r.point(),
+            }),
+        }
+    }
+
+    /// The two approximations of the old way (arcs within 0.005 mm, then
+    /// chords within 0.005 mm) and this one's.
+    const NEAR: f64 = 0.0151;
+
+    fn to_chain(q: Vec2, runs: &[Vec<Vec2>]) -> f64 {
+        runs.iter()
+            .flat_map(|r| r.windows(2))
+            .map(|w| Line { a: w[0], b: w[1] }.distance_to(q))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Every point `from` shows is shown by `to`, or lies on a cover's edge,
+    /// where the two may differ about a line touching or running along it.
+    fn shown_by(from: &[Vec<Vec2>], to: &[Vec<Vec2>], areas: &[Area]) -> Result<(), Vec2> {
+        for w in from.iter().flat_map(|r| r.windows(2)) {
+            let n = (w[0].distance(w[1]) / 0.05).ceil().max(1.0);
+            for i in 0..=n as usize {
+                let q = w[0] + (w[1] - w[0]) * (i as f64 / n);
+                if to_chain(q, to) <= NEAR {
+                    continue;
+                }
+                let edge = areas
+                    .iter()
+                    .flat_map(|a| &a.rings)
+                    .flat_map(|ring| {
+                        (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
+                    })
+                    .map(|(a, b)| Line { a, b }.distance_to(q))
+                    .fold(f64::INFINITY, f64::min);
+                if edge > NEAR {
+                    return Err(q);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// As it was worked out before #732: every curve through the arcs.
+    fn same_as_before(shape: &Shape, band: usize, areas: &[Area], case: &str) -> bool {
+        let over: Vec<&Area> = areas.iter().filter(|a| a.band > band).collect();
+        let fitted = flatten(&super::super::strokes::segs(shape));
+        let was = outside(&fitted, &over);
+        let now = clip(shape, band, areas);
+        let cut = was.is_some() || now.is_some();
+        let was = was.unwrap_or_else(|| vec![fitted]);
+        let now = now.unwrap_or_else(|| vec![chain(shape)]);
+        for (from, to) in [(&was, &now), (&now, &was)] {
+            if let Err(q) = shown_by(from, to, areas) {
+                panic!("{case}: {shape:?} differs at {q:?}");
+            }
+        }
+        cut
+    }
+
+    #[test]
+    fn covered_stretches_are_as_before_on_random_shapes() {
+        let mut r = Rand(0x9e37_79b9_7f4a_7c15);
+        let mut cut = 0;
+        for case in 0..4000 {
+            let areas: Vec<Area> = (0..1 + (r.next() * 4.0) as usize)
+                .map(|_| random_area(&mut r))
+                .collect();
+            let shape = random_shape(&mut r);
+            let band = (r.next() * 3.0) as usize;
+            cut += usize::from(same_as_before(&shape, band, &areas, &case.to_string()));
+        }
+        assert!(cut > 800, "only {cut} cases covered anything");
+    }
+
+    #[test]
+    fn covered_stretches_are_as_before_at_the_edges() {
+        let square = |lo: f64, hi: f64| {
+            vec![
+                Vec2::new(lo, lo),
+                Vec2::new(hi, lo),
+                Vec2::new(hi, hi),
+                Vec2::new(lo, hi),
+            ]
+        };
+        let areas = [area(1, vec![square(10.0, 30.0), square(18.0, 22.0)])];
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            Shape::Line(Line {
+                a: Vec2::new(a.0, a.1),
+                b: Vec2::new(b.0, b.1),
+            })
+        };
+        let circle = |x: f64, y: f64, radius: f64| {
+            Shape::Circle(Circle {
+                center: Vec2::new(x, y),
+                radius,
+            })
+        };
+        for (name, shape) in [
+            ("line along an edge", line((0.0, 10.0), (40.0, 10.0))),
+            (
+                "cubic along an edge",
+                cubic([(0.0, 30.0), (10.0, 30.0), (30.0, 30.0), (40.0, 30.0)]),
+            ),
+            (
+                "cubic touching an edge",
+                cubic([
+                    (5.0, 2.0),
+                    (15.0, 12.666_666_666_666_666),
+                    (25.0, 12.666_666_666_666_666),
+                    (35.0, 2.0),
+                ]),
+            ),
+            ("circle touching an edge", circle(20.0, 5.0, 5.0)),
+            (
+                "wholly inside",
+                cubic([(11.0, 11.0), (13.0, 16.0), (15.0, 16.0), (17.0, 11.0)]),
+            ),
+            (
+                "wholly outside",
+                cubic([(31.0, 0.0), (33.0, 5.0), (37.0, 5.0), (39.0, 0.0)]),
+            ),
+            ("inside the hole", circle(20.0, 20.0, 1.0)),
+            ("across the hole", line((12.0, 20.0), (28.0, 20.0))),
+            (
+                "box meets the cover, curve does not",
+                cubic([(0.0, 31.0), (0.0, 45.0), (35.0, 45.0), (35.0, 31.0)]),
+            ),
+        ] {
+            same_as_before(&shape, 0, &areas, name);
+        }
+        let hidden = clip(&circle(20.0, 20.0, 5.0), 0, &areas);
+        assert_eq!(hidden, Some(Vec::new()));
+        assert_eq!(
+            clip(&circle(20.0, 20.0, 1.0), 0, &areas),
+            None,
+            "in the hole"
+        );
+        assert_eq!(
+            clip(&circle(20.0, 20.0, 5.0), 1, &areas),
+            None,
+            "not above it"
+        );
+    }
+
+    #[test]
+    fn a_curve_is_cut_under_a_joined_shape() {
+        let (mut c, _, top) = stacked();
+        // A second square over the first of the covering layer, joined to it.
+        square_on(&mut c, top, 20.0, 40.0);
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let boolean = locus_doc::Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![at(&c, 12.0, 28.0)],
+            tools: vec![at(&c, 38.0, 38.0)],
+            result: None,
+            follow: None,
+            picked: None,
+        };
+        c.doc
+            .sketcher
+            .apply(&Command::AddBoolean { boolean })
+            .unwrap();
+        let regions: Vec<_> = locus_doc::regions::regions(c.doc.sketcher.document())
+            .into_iter()
+            .filter(|r| locus_doc::regions::layer_of(c.doc.sketcher.document(), r) == Some(top))
+            .map(|r| r.key)
+            .collect();
+        c.doc
+            .sketcher
+            .apply(&Command::SetRegionFill {
+                regions,
+                fill: Some(RegionFill::colour([0, 255, 255])),
+            })
+            .unwrap();
+        let mut point = |x: f64, y: f64| {
+            c.doc
+                .sketcher
+                .apply(&Command::AddEntity {
+                    layer: locus_doc::Document::default_layer(),
+                    construction: false,
+                    geom: Geom::Point {
+                        pos: Vec2::new(x, y),
+                    },
+                    style: Default::default(),
+                })
+                .unwrap()
+                .entities[0]
+        };
+        let [p0, c0, c1, p1] =
+            [(0.0, 25.0), (15.0, 27.0), (30.0, 23.0), (50.0, 25.0)].map(|(x, y)| point(x, y));
+        let curve = c
+            .doc
+            .sketcher
+            .apply(&Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                geom: Geom::Bezier {
+                    start: p0,
+                    start_ctrl: c0,
+                    end_ctrl: c1,
+                    end: p1,
+                },
+                style: Default::default(),
+            })
+            .unwrap()
+            .entities[0];
+        c.rebuild();
+        c.refresh_cover(true);
+        let runs = c.view.cover.shows(Curve::Item(curve)).unwrap();
+        // Shown before the first square and after the second, nowhere between.
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!((runs[0].last().unwrap().x - 10.0).abs() < NEAR, "{runs:?}");
+        assert!((runs[1][0].x - 40.0).abs() < NEAR, "{runs:?}");
+    }
+
     /// Timing, not a check: frames and an export of about 24,000 curves,
     /// with a filled cover over half of them, off and on.
     /// `cargo test --release -p locus-app -- --ignored cover_timing --nocapture`
@@ -432,7 +775,9 @@ mod tests {
         );
         for i in 0..6000 {
             let (x, y) = (i % 80 * 10, i / 80 * 10);
-            svg += &format!(r#"<path d="M{x} {y}h7v7h-7z" fill="none" stroke="black"/>"#);
+            svg += &format!(
+                r#"<path d="M{x} {y}c2 -1 5 1 7 0c1 2 -1 5 0 7c-2 1 -5 -1 -7 0c-1 -2 1 -5 0 -7z" fill="none" stroke="black"/>"#
+            );
         }
         svg += "</svg>";
         let mut c = AppState::default();
@@ -477,6 +822,27 @@ mod tests {
             center,
             radius: 300.0,
         });
+        let other = add(Geom::Point {
+            pos: Vec2::new(420.0, 375.0),
+        });
+        add(Geom::Circle {
+            center: other,
+            radius: 200.0,
+        });
+        let at = |c: &AppState, x: f64| c.region_at(Vec2::new(x, 375.0)).unwrap();
+        c.rebuild();
+        let boolean = locus_doc::Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![at(&c, -50.0)],
+            tools: vec![at(&c, 600.0)],
+            result: None,
+            follow: None,
+            picked: None,
+        };
+        c.doc
+            .sketcher
+            .apply(&Command::AddBoolean { boolean })
+            .unwrap();
         let regions = locus_doc::regions::regions(c.doc.sketcher.document())
             .into_iter()
             .filter(|r| locus_doc::regions::layer_of(c.doc.sketcher.document(), r) == Some(top))

@@ -83,6 +83,8 @@ pub struct ViewState {
     pub(crate) machine: std::sync::Arc<Vec<MachinePath>>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
+    /// Lines with a covered part in the drawing the preview shows (#958).
+    pub(crate) machine_covered: usize,
     /// The document's profile as the preview last used it (#423).
     pub(crate) machine_profile: Option<locus_export::MachineProfile>,
     /// The job placement the preview's paths were made with (#443): the
@@ -191,6 +193,7 @@ impl Default for ViewState {
             machine_says: false,
             machine: std::sync::Arc::default(),
             machine_notes: Vec::new(),
+            machine_covered: 0,
             machine_profile: None,
             machine_offset: locus_geom::Vec2::ZERO,
             profile_offer: None,
