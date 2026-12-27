@@ -722,6 +722,49 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.line((8.0, 10.0), (8.0, 14.5));
         }
         // ── App bar (#324) ──
+        "file.new" => {
+            // A blank sheet with its corner turned.
+            d.poly(
+                &[
+                    (3.0, 2.0),
+                    (10.0, 2.0),
+                    (13.0, 5.0),
+                    (13.0, 14.0),
+                    (3.0, 14.0),
+                ],
+                true,
+            );
+            d.line((10.0, 2.0), (10.0, 5.0));
+            d.line((10.0, 5.0), (13.0, 5.0));
+        }
+        "file.open" => {
+            // A folder.
+            d.poly(
+                &[
+                    (2.0, 4.0),
+                    (6.0, 4.0),
+                    (8.0, 6.0),
+                    (14.0, 6.0),
+                    (14.0, 13.0),
+                    (2.0, 13.0),
+                ],
+                true,
+            );
+        }
+        "file.save_as" => {
+            // A disk with a plus.
+            d.rect(2.0, 2.0, 11.0, 11.0);
+            d.rect(4.0, 2.0, 8.0, 5.0);
+            d.line((10.0, 12.5), (15.0, 12.5));
+            d.line((12.5, 10.0), (12.5, 15.0));
+        }
+        "file.import_reference" => {
+            // A picture: a frame, a sun and a hill.
+            d.rect(2.0, 3.0, 14.0, 13.0);
+            d.dot((5.5, 6.0));
+            d.line((3.0, 12.0), (8.0, 8.0));
+            d.line((8.0, 8.0), (13.0, 12.0));
+        }
         "file.save" => {
             // A floppy disk.
             d.poly(
@@ -850,6 +893,22 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             );
             d.line((8.0, 4.5), (8.0, 7.5));
             d.dot((8.0, 9.0));
+        }
+        "file.unsaved" => {
+            // A sheet with an arrow back to it.
+            d.poly(
+                &[
+                    (4.0, 2.0),
+                    (10.0, 2.0),
+                    (13.0, 5.0),
+                    (13.0, 14.0),
+                    (4.0, 14.0),
+                ],
+                true,
+            );
+            d.line((10.5, 9.5), (6.5, 9.5));
+            d.line((6.5, 9.5), (8.5, 7.5));
+            d.line((6.5, 9.5), (8.5, 11.5));
         }
         "ui.add" => {
             d.line((8.0, 3.0), (8.0, 13.0));

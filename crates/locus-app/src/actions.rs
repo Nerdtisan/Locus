@@ -225,6 +225,8 @@ pub enum Shell {
     ToggleShortcuts,
     /// The report window, by hand (#927).
     ReportProblem,
+    /// The unsaved work window again (#946).
+    UnsavedWork,
     /// Show or hide the Brushes pane (#435).
     ToggleBrushes,
     /// Show or hide the Colours pane (#623).
@@ -254,8 +256,12 @@ pub enum Shell {
     Mcp,
     /// The Preferences window (#565).
     Preferences,
-    /// Save the document (the app bar's Save, #324).
+    /// File ▸ New, Open…, Save and Save As… (the app bar's Save, #324; the
+    /// command search's, #946).
+    New,
+    Open,
     Save,
+    SaveAs,
     /// Open tool search at the pointer (S, design §6.1, #324).
     ToolSearch,
     /// Open the marking menu from the keyboard (#722).
@@ -1233,6 +1239,50 @@ pub static BUILTIN: &[Action] = &[
     ),
     // ── App bar (#324, design §2, §6.1) ──
     a(
+        "file.new",
+        "New",
+        Group::File,
+        &["blank", "clear"],
+        "Start a new sketch",
+        // The file keys are handled in `file_io`.
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::New),
+    ),
+    a(
+        "file.open",
+        "Open…",
+        Group::File,
+        &["load", "file"],
+        "Open a saved sketch (Ctrl+O)",
+        // The file keys are handled in `file_io`.
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::Open),
+    ),
+    a(
+        "file.save_as",
+        "Save As…",
+        Group::File,
+        &["copy", "rename"],
+        "Save under another name (Ctrl+Shift+S)",
+        // The file keys are handled in `file_io`.
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::SaveAs),
+    ),
+    a(
+        "file.import_reference",
+        "Import reference…",
+        Group::File,
+        &["trace", "picture", "image", "svg", "dxf"],
+        "Add a picture or drawing to trace over; it is never exported",
+        // The file keys are handled in `file_io`.
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::InsertReference(crate::file_io::Insert::Any)),
+    ),
+    a(
         "file.save",
         "Save",
         Group::File,
@@ -1242,6 +1292,17 @@ pub static BUILTIN: &[Action] = &[
         &[],
         KeyScope::Global,
         Op::Shell(Shell::Save),
+    ),
+    #[cfg(not(target_arch = "wasm32"))]
+    a(
+        "file.unsaved",
+        "Unsaved work…",
+        Group::File,
+        &["recover", "recovery", "restore", "copy", "crash"],
+        "Bring back the copies of work that wasn't saved",
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::UnsavedWork),
     ),
     a(
         "view.tool_search",
@@ -1728,6 +1789,10 @@ impl Registry {
                 kind: PluginKind::Modifier,
                 ..
             } => Enabled::when(!canvas.selected_curves().is_empty(), a.hint.clone()),
+            Op::Shell(Shell::UnsavedWork) => Enabled::when(
+                canvas.view.unsaved_work > 0,
+                "No unsaved work to bring back",
+            ),
             Op::Shell(Shell::Mcp) => Enabled::when(
                 !cfg!(target_arch = "wasm32"),
                 "The MCP server runs in the desktop app (SPEC §16)",
