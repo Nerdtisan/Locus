@@ -1313,11 +1313,7 @@ impl FileIo {
     fn insert_drawing(&mut self, canvas: &mut AppState, doc: &Document, note: Option<String>) {
         let result = locus_doc::file::save(doc)
             .map_err(|e| e.to_string())
-            .and_then(|text| {
-                canvas
-                    .apply_inserted(&locus_doc::Command::InsertDrawing { text })
-                    .map_err(|e| e.to_string())
-            });
+            .and_then(|text| canvas.begin_place(text).map_err(|e| e.to_string()));
         match result {
             Ok(applied) => {
                 if let Some(line) = insert_line(applied.inserted.as_ref(), note) {
@@ -3125,55 +3121,6 @@ mod tests {
             error.starts_with("Could not insert the drawing:"),
             "{error}"
         );
-    }
-
-    /// #942, as #838 does for a picture: what came in is all on show, and
-    /// the view moves only if it wasn't; Undo leaves the view alone.
-    #[test]
-    fn an_inserted_drawing_is_brought_into_view_only_when_off_it() {
-        let ctx = egui::Context::default();
-        let settings = Settings::default();
-        let frame = |c: &mut AppState| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(800.0, 600.0),
-                )),
-                ..egui::RawInput::default()
-            };
-            let mut status = crate::app::Status::default();
-            let _ = ctx
-                .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
-                .cleared();
-        };
-        for (what, to, stays) in [
-            ("on show", (30.0, 20.0), true),
-            ("off", (900.0, -400.0), false),
-        ] {
-            let mut canvas = AppState::default();
-            canvas.load(Document::new());
-            frame(&mut canvas);
-            canvas.view.auto_fit = false;
-            canvas.view.camera.center = locus_geom::Vec2::new(to.0, to.1);
-            canvas.view.camera.pt_per_mm = 4.0;
-            let before = canvas.view.camera;
-            let mut files = FileIo::new(&ctx, None);
-            files.insert_drawing(&mut canvas, &sample(), None);
-            frame(&mut canvas);
-            frame(&mut canvas);
-            let rect = canvas.view.rect;
-            for item in &canvas.doc.scene.items {
-                for corner in [item.bbox.min, item.bbox.max] {
-                    let at = canvas.view.camera.to_screen(corner, rect);
-                    assert!(rect.contains(at), "{what}: {at:?} is off {rect:?}");
-                }
-            }
-            assert_eq!(canvas.view.camera == before, stays, "{what}");
-            let shown = canvas.view.camera;
-            canvas.undo();
-            frame(&mut canvas);
-            assert!(canvas.view.camera == shown, "{what}: undo moved the view");
-        }
     }
 
     #[test]

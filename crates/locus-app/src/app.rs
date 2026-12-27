@@ -566,6 +566,8 @@ impl App {
             ) {
                 crate::dialog::window_coming(ctx);
             }
+            // A file is saved, exported or inserted as it is shown (#942).
+            self.state.accept_place();
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1512,6 +1514,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if ctx.input(|i| i.raw.viewport().close_requested()) {
+                self.state.accept_place();
+            }
             self.files.close_requested(ctx, &self.state);
             self.files.recovery_tick(ctx, &mut self.state);
         }

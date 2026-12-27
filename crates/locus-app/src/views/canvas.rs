@@ -46,6 +46,8 @@ mod path_pattern_tool;
 mod path_text_tool;
 mod pattern_labels;
 mod pattern_tool;
+mod place;
+pub(crate) use place::Placing;
 pub mod plugin_objects;
 mod polygon_dialog;
 mod regions;

@@ -394,7 +394,10 @@ fn a_drawing_with_every_kind_inserted_twice_exports_as_alone() {
     let text = locus_doc::file::save(&source).unwrap();
     let mut ed = Editor::new(Document::new());
     let before = contents(ed.document());
-    let insert = Command::InsertDrawing { text };
+    let insert = Command::InsertDrawing {
+        text,
+        offset: Default::default(),
+    };
     ed.apply(&insert).unwrap();
     assert_eq!(paths(ed.document(), "Layer 1 2"), alone);
     let once = contents(ed.document());
@@ -460,6 +463,7 @@ fn an_inserted_covering_layer_hides_the_lines_it_is_over() {
     assert_eq!(under(open.0.document()), [0, 0, 0], "the line shows");
     open.run(&Command::InsertDrawing {
         text: locus_doc::file::save(other.0.document()).unwrap(),
+        offset: Default::default(),
     });
     assert_eq!(under(open.0.document()), [0, 255, 255], "covered");
 }

@@ -23,6 +23,7 @@ use crate::follow::{Follow, Source};
 use crate::ids::{BooleanId, BrushId, ConstraintId, EntityId, LayerId, MAX_ID, RecipeId};
 use crate::recipe::{Axis, LinearDir, Recipe, RecipeKind};
 use crate::{expr, params};
+use locus_geom::Vec2;
 use locus_region::RegionKey;
 
 /// What changed on the way in, for the one line the user is told.
@@ -358,9 +359,18 @@ fn boolean(mut b: Boolean, by: Shift, brushes: &BTreeMap<u64, u64>) -> Boolean {
 pub(crate) fn insert(
     doc: &mut Document,
     text: &str,
+    offset: Vec2,
     patches: &mut Vec<Patch>,
     out: &mut Applied,
 ) -> Result<InsertNotes, DocError> {
+    for v in [offset.x, offset.y] {
+        if !v.is_finite() {
+            return Err(DocError::BadValue {
+                what: "offset",
+                value: v,
+            });
+        }
+    }
     let incoming = crate::file::load(text).map_err(|e| invalid(e.to_string()))?;
     // Both drawings' contents, embedded pictures included, have to fit in
     // one file that Open will take. Checked before anything is copied.
@@ -498,13 +508,20 @@ pub(crate) fn insert(
 
     for (id, e) in incoming.entities.iter() {
         let new = EntityId::new(by.raw(id.get()));
+        let mut e = entity(e.clone(), by, &brushes);
+        // Every page position is a point's, a picture's or a modifier's
+        // cached output; all else refers to IDs or is relative. All of it
+        // moves together, so every constraint still holds.
+        if let Geom::Point { pos } = &mut e.geom {
+            *pos += offset;
+        }
         record(
             doc,
             patches,
             Patch::Entity {
                 id: new,
                 before: None,
-                after: Some(entity(e.clone(), by, &brushes)),
+                after: Some(e),
             },
         );
         out.entities.push(new);
@@ -539,13 +556,26 @@ pub(crate) fn insert(
     features.extend(incoming.recipe_order().into_iter().map(|r| by.recipe(r)));
     for (id, r) in &incoming.recipes {
         let new = by.recipe(*id);
+        let mut r = recipe(r.clone(), by, &names);
+        if let RecipeKind::Modified {
+            input_hash, output, ..
+        } = &mut r.kind
+        {
+            output.points.iter_mut().for_each(|p| *p += offset);
+            // One that was up to date stays so: its input moved with it.
+            if !crate::generated::is_stale(&incoming, *id)
+                && let Ok(input) = crate::generated::modifier_input(doc, &r.sources)
+            {
+                *input_hash = crate::generated::input_hash(&input);
+            }
+        }
         record(
             doc,
             patches,
             Patch::Recipe {
                 id: new,
                 before: None,
-                after: Some(recipe(r.clone(), by, &names)),
+                after: Some(r),
             },
         );
         out.recipes.push(new);
@@ -581,7 +611,11 @@ pub(crate) fn insert(
             Patch::Image {
                 layer: by.layer(*layer),
                 before: None,
-                after: Some(image.clone()),
+                after: Some({
+                    let mut image = image.clone();
+                    image.placement.origin += offset;
+                    image
+                }),
             },
         );
     }
@@ -615,7 +649,6 @@ mod tests {
     use crate::command::{Command, Editor, LayerProps};
     use crate::image::{ImageFormat, ImagePlacement, RefImage};
     use crate::operation::{Operation, OperationKind};
-    use locus_geom::Vec2;
     use locus_stroke::{Brush, BrushKind, Variation};
 
     const L: LayerId = Document::default_layer();
@@ -657,6 +690,7 @@ mod tests {
     fn insert_of(ed: &Editor) -> Command {
         Command::InsertDrawing {
             text: crate::file::save(ed.document()).unwrap(),
+            offset: Vec2::ZERO,
         }
     }
 
@@ -923,7 +957,13 @@ mod tests {
             newer,
             crate::file::save(&Document::new()).unwrap(),
         ] {
-            refused(&mut open, &Command::InsertDrawing { text });
+            refused(
+                &mut open,
+                &Command::InsertDrawing {
+                    text,
+                    offset: Vec2::ZERO,
+                },
+            );
         }
     }
 
@@ -931,6 +971,7 @@ mod tests {
     fn a_command_holding_an_insert_says_so() {
         let insert = Command::InsertDrawing {
             text: String::new(),
+            offset: Default::default(),
         };
         let held = |c: Command| Command::Compound {
             label: "x".to_owned(),
@@ -939,5 +980,60 @@ mod tests {
         assert!(insert.inserts_a_drawing());
         assert!(held(held(insert)).inserts_a_drawing());
         assert!(!held(Command::SetKeepOverlaps { on: true }).inserts_a_drawing());
+    }
+
+    /// #942: the offset moves every point and picture, pinned ones too, and
+    /// a command without one reads as none.
+    #[test]
+    fn the_offset_moves_points_and_pictures_and_defaults_to_none() {
+        let mut other = drawing();
+        let p = point(&mut other, L);
+        run(
+            &mut other,
+            Command::AddConstraint {
+                constraint: Constraint::Fix { point: p },
+            },
+        );
+        let text = crate::file::save(other.document()).unwrap();
+        let by = Vec2::new(12.0, -7.0);
+        let mut open = Editor::new(Document::new());
+        let applied = open
+            .apply(&Command::InsertDrawing {
+                text: text.clone(),
+                offset: by,
+            })
+            .unwrap();
+        for id in applied.entities {
+            assert!(matches!(
+                open.document().entity(id).unwrap().geom,
+                Geom::Point { pos } if pos == by
+            ));
+        }
+        let old: Command = ron::from_str("InsertDrawing(text: \"x\")").unwrap();
+        assert_eq!(
+            old,
+            Command::InsertDrawing {
+                text: "x".to_owned(),
+                offset: Vec2::ZERO,
+            }
+        );
+    }
+
+    /// #942: taking a step back leaves the document as it was, ID counter
+    /// included, with nothing to redo.
+    #[test]
+    fn taking_the_insert_back_leaves_no_trace() {
+        let other = drawing();
+        let mut open = drawing();
+        let before = open.document().clone();
+        open.apply(&insert_of(&other)).unwrap();
+        open.take_back().unwrap();
+        assert_eq!(*open.document(), before);
+        assert_eq!(open.redo_len(), 0);
+        // And through the solving path, which the app uses.
+        let mut sketcher = crate::Sketcher::new(before.clone());
+        sketcher.apply(&insert_of(&other)).unwrap();
+        sketcher.take_back().unwrap();
+        assert_eq!(*sketcher.document(), before);
     }
 }

@@ -783,6 +783,7 @@ mod tests {
         };
         let insert = Command::InsertDrawing {
             text: String::new(),
+            offset: Default::default(),
         };
         let err = ws.apply(&insert).unwrap_err().to_string();
         assert!(err.contains(locus_mcp::NO_DRAWING_INSERT), "{err}");

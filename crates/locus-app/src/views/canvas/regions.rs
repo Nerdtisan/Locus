@@ -3778,7 +3778,10 @@ mod tests {
         add(&mut c, Geom::Point { pos });
         c.rebuild();
         let before = contents(&c);
-        assert!(c.apply_reporting(&Command::InsertDrawing { text }));
+        assert!(c.apply_reporting(&Command::InsertDrawing {
+            text,
+            offset: Default::default()
+        }));
         c.rebuild();
         joined(&c, union(12.0));
         let inserted = contents(&c);

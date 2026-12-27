@@ -317,6 +317,18 @@ impl Sketcher {
         Ok(label)
     }
 
+    /// [`Editor::take_back`], re-solved.
+    ///
+    /// # Errors
+    /// [`DocError::NothingToDo`] when there is nothing to undo; refused
+    /// mid-drag.
+    pub fn take_back(&mut self) -> Result<(), DocError> {
+        self.not_dragging()?;
+        self.editor.take_back()?;
+        self.refresh();
+        Ok(())
+    }
+
     /// Redo the last undone step.
     ///
     /// # Errors

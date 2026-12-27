@@ -92,6 +92,8 @@ impl AppState {
 
     /// Replace the document (new / sample). Clears the undo history.
     pub fn load(&mut self, doc: Document) {
+        // Whatever was being placed goes with the drawing it was in.
+        self.tools.placing = None;
         self.doc.sketcher = Sketcher::new(doc);
         self.doc
             .sketcher
@@ -127,6 +129,7 @@ impl AppState {
     }
 
     pub fn set_tool(&mut self, tool: Tool) {
+        self.accept_place();
         let layer = self.active_layer();
         self.tools.host.set_draw(tool, layer);
         self.tools.typed.clear();
@@ -761,6 +764,7 @@ impl AppState {
     /// solver's pre-check refuses is kept as a [`Refusal`]: the conflicting
     /// set is highlighted and a dimension can be added as driven (#72).
     pub(crate) fn apply_reporting(&mut self, cmd: &Command) -> bool {
+        self.accept_place();
         // A covering layer leaving Draw says what became of the option (#875).
         let covered = match cmd {
             Command::SetLayerProps { id, props } if props.operation.is_some() => self
@@ -978,6 +982,7 @@ impl AppState {
     /// Run a command and refresh the derived scene.
     #[allow(dead_code)] // first caller: the sketch tools (#68)
     pub fn apply(&mut self, cmd: &Command) -> Result<(), DocError> {
+        self.accept_place();
         self.doc.sketcher.apply(cmd)?;
         self.rebuild();
         Ok(())
@@ -987,6 +992,7 @@ impl AppState {
     /// content, so that an image already on show stays where the user sees
     /// it; one that isn't all on show is brought into view by the next frame.
     pub fn apply_placed(&mut self, cmd: &Command) -> Result<(), DocError> {
+        self.accept_place();
         self.apply(cmd)?;
         self.view.auto_fit = false;
         if let Command::Compound { commands, .. } = cmd {
@@ -998,50 +1004,12 @@ impl AppState {
         Ok(())
     }
 
-    /// [`Self::apply`] for an inserted drawing (#942): what came in is
-    /// selected, apart from anything on a locked layer. As with a picture
-    /// (#838), the view moves only if it isn't all on show.
-    pub fn apply_inserted(&mut self, cmd: &Command) -> Result<locus_doc::Applied, DocError> {
-        let applied = self.doc.sketcher.apply(cmd)?;
-        self.rebuild();
-        self.view.auto_fit = false;
-        let doc = self.doc.sketcher.document();
-        let open: Vec<_> = applied
-            .entities
-            .iter()
-            .copied()
-            .filter(|id| {
-                doc.entity(*id)
-                    .and_then(|e| doc.layer(e.layer))
-                    .is_some_and(|l| l.visible && !l.locked)
-            })
-            .collect();
-        let came: std::collections::HashSet<_> = applied.entities.iter().copied().collect();
-        let pictures = applied
-            .layers
-            .iter()
-            .filter(|id| doc.layer(**id).is_some_and(|l| l.visible))
-            .filter_map(|id| doc.images().get(id))
-            .map(locus_doc::RefImage::bounds);
-        self.view.reveal = self
-            .doc
-            .scene
-            .items
-            .iter()
-            .filter(|i| came.contains(&i.id))
-            .map(|i| i.bbox)
-            .chain(pictures)
-            .reduce(locus_geom::Aabb::union);
-        self.clear_selection();
-        self.select_entities(&open);
-        Ok(applied)
-    }
-
     /// [`Self::apply`] for a painted stroke: the regions are worked out a
     /// moment later, when the pointer rests ([`Self::drive_regions`]), not in
     /// the frame the stroke is let go in (#795). The document and undo step
     /// are the same.
     pub fn apply_stroke(&mut self, cmd: &Command) -> Result<(), DocError> {
+        self.accept_place();
         self.doc.sketcher.apply_deferred(cmd)?;
         self.doc.defer_since = None;
         self.rebuild();
@@ -1050,6 +1018,15 @@ impl AppState {
 
     /// Undo the last step (SPEC §11); returns its label.
     pub fn undo(&mut self) -> Option<String> {
+        // While a drawing is being placed, Undo takes it back (#942).
+        if self.tools.placing.is_some() {
+            let label = self.doc.sketcher.editor().undo_label()?.to_owned();
+            self.cancel_place();
+            self.set_tool(Tool::Select);
+            let left = self.doc.sketcher.editor().undo_len();
+            self.say(history_said("Undid", &label, left, "undo"));
+            return Some(label);
+        }
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.undo() else {
@@ -1063,6 +1040,7 @@ impl AppState {
     }
 
     pub fn redo(&mut self) -> Option<String> {
+        self.accept_place();
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.redo() else {
             self.say("Nothing to redo".to_owned());
@@ -1076,6 +1054,7 @@ impl AppState {
 
     /// Jump to step `step` of the history (#446): one batch, one re-solve.
     pub fn history_go(&mut self, step: usize) {
+        self.accept_place();
         self.tools.host.tool_mut().reset();
         match self.doc.sketcher.go_to(step) {
             Ok(0) => {}

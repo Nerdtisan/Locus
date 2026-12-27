@@ -232,6 +232,7 @@ mod tests {
         let mut ws = Headless::new(locus_doc::Document::new());
         let insert = Command::InsertDrawing {
             text: locus_doc::file::save(&locus_doc::Document::new()).unwrap(),
+            offset: Default::default(),
         };
         let held = Command::Compound {
             label: "AI: x".to_owned(),

@@ -373,6 +373,17 @@ impl AppState {
             .and_then(|o| gizmo.grip_at(o))
             .is_some();
         if !on_grip {
+            // Clicking or boxing away from an inserted drawing keeps it
+            // where it is (#942).
+            if self.tools.placing.is_some() && (resp.clicked() || resp.drag_started()) {
+                let at = super::press_pos(ui, resp).map(world);
+                let tol = self.pick_tol();
+                let on = at.and_then(|w| hit::pick(&self.doc.scene.items, w, tol));
+                if on.is_some_and(|id| self.selection.items.contains(id)) {
+                    return;
+                }
+                self.set_tool(Tool::Select);
+            }
             self.pick_and_select(ui, resp, rect, units, false);
         }
     }
@@ -387,6 +398,9 @@ impl AppState {
                 (v.dx, v.dy, v.angle_deg, v.factor, v.factor_y, v.pivot);
         } else if !self.tools.typed.is_empty() {
             self.tools.typed.clear();
+        } else if self.tools.placing.is_some() {
+            self.cancel_place();
+            self.set_tool(Tool::Select);
         } else if mode.is_some_and(|m| !t.is_identity(m)) || t.pivot.is_some() {
             t.reset();
         } else {
@@ -419,6 +433,11 @@ impl AppState {
     /// OK / Enter: apply as one undo step, then back to Select with the
     /// result still selected (Fusion closes the dialog on OK).
     pub(crate) fn transform_ok(&mut self, mode: TransformMode, units: Units) {
+        // Placing an inserted drawing: OK keeps it, moved or not (#942).
+        if self.tools.placing.is_some() {
+            self.set_tool(Tool::Select);
+            return;
+        }
         if !self.can_transform() {
             self.doc.notice = Some("Select geometry first".to_owned());
             return;
@@ -532,6 +551,8 @@ impl AppState {
             .then(|| self.pattern_mode())
             .flatten();
         let has_target = selected > 0 || reference.is_some();
+        let placing = self.tools.placing.is_some() && mode == TransformMode::Move;
+        let mut original = false;
         let mut clear = false;
         let icon = match mode {
             TransformMode::Move => "modify.move",
@@ -669,7 +690,15 @@ impl AppState {
                         }
                     }
                 }
-                if reference.is_none() {
+                if placing {
+                    dialog::row(ui, "", |ui| {
+                        original = ui
+                            .button("Original position")
+                            .on_hover_text("Put it at its own coordinates")
+                            .clicked();
+                    });
+                    ui.weak("OK, Enter or clicking away places it. Esc or Cancel removes it.");
+                } else if reference.is_none() {
                     dialog::row(ui, "", |ui| {
                         crate::theme::checkbox(ui, &mut t.copy, "Create copy")
                     });
@@ -684,7 +713,11 @@ impl AppState {
                 );
             },
         );
+        if original {
+            self.place_at_original();
+        }
         if clear {
+            self.accept_place();
             self.clear_selection();
         }
         if let Some(m) = next {
@@ -692,6 +725,7 @@ impl AppState {
         } else if ok {
             self.transform_ok(mode, units);
         } else if cancel {
+            self.cancel_place();
             self.tools.transform.reset();
             self.set_tool(Tool::Select);
         }
