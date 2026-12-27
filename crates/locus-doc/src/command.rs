@@ -1685,6 +1685,14 @@ fn exec(
                 .ok_or(DocError::UnknownBoolean(*id))?
                 .clone();
             crate::boolean::check_chain(doc, *id, boolean)?;
+            let changed = before.targets != boolean.targets
+                || before.tools != boolean.tools
+                || before.follow != boolean.follow;
+            let boolean = &if changed {
+                crate::depends::without_own(doc, *id, boolean)?
+            } else {
+                boolean.clone()
+            };
             // The picks are read again when they change, and for an older
             // file that has none.
             let mut after = boolean.clone();
@@ -1693,17 +1701,6 @@ fn exec(
                 Some(p) if same => Some(p.clone()),
                 _ => Some(crate::cut_lines::picks(doc, boolean)),
             };
-            // A source added now that the shape's own offset drew is a loop,
-            // whatever pieces of it the shape has absorbed already (#939).
-            let own = crate::depends::made_from_shape(doc, *id);
-            let adds_own = after.targets.iter().chain(&after.tools).any(|k| {
-                !before.targets.contains(k)
-                    && !before.tools.contains(k)
-                    && k.bounds.iter().any(|c| own.contains(c))
-            });
-            if adds_own {
-                return Err(DocError::Invalid(crate::depends::LOOP.to_owned()));
-            }
             if before != after {
                 let p = Patch::Boolean {
                     id: *id,

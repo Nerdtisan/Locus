@@ -9,9 +9,11 @@
 
 use crate::boolean::{Boolean, result_of};
 use crate::document::Document;
+use crate::error::DocError;
 use crate::follow::Source;
 use crate::ids::{BooleanId, EntityId, RecipeId};
 use crate::recipe::RecipeKind;
+use crate::region_fill::interior_point;
 use locus_region::RegionKey;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,6 +51,71 @@ pub(crate) fn made_from_shape(doc: &Document, id: BooleanId) -> BTreeSet<u64> {
         .filter(|(rid, _)| reaches(doc, &driven, Node::Recipe(**rid), Node::Boolean(id)))
         .flat_map(|(_, r)| r.instances().map(EntityId::get))
         .collect()
+}
+
+/// `b`, an edit of joined shape `id`, as it would be had the shape no offset
+/// (#939): a piece its offset cut off an area is that area, and the offset's
+/// own outlines are not followed.
+///
+/// # Errors
+/// [`DocError::Invalid`] ([`LOOP`]) when a pick is an area that only the
+/// offset makes.
+pub(crate) fn without_own(doc: &Document, id: BooleanId, b: &Boolean) -> Result<Boolean, DocError> {
+    let own = made_from_shape(doc, id);
+    let mut b = b.clone();
+    if own.is_empty() {
+        return Ok(b);
+    }
+    if let Some(f) = &mut b.follow {
+        for side in [&mut f.targets, &mut f.tools] {
+            side.retain_mut(|s| match s {
+                Source::Shape { outline, holes } => {
+                    holes.retain(|h| !h.iter().all(|c| own.contains(c)));
+                    !outline.iter().all(|c| own.contains(c))
+                }
+                Source::Region(_) => true,
+            });
+        }
+    }
+    let cut = |k: &RegionKey| k.bounds.iter().any(|c| own.contains(c));
+    if !b.targets.iter().chain(&b.tools).any(cut) {
+        return Ok(b);
+    }
+    let looped = || DocError::Invalid(LOOP.to_owned());
+    let now = crate::regions::regions(doc);
+    let mut bare = doc.clone();
+    for c in &own {
+        bare.entities.remove(EntityId::new(*c));
+    }
+    let clean = crate::regions::regions(&bare);
+    for side in [&mut b.targets, &mut b.tools] {
+        let mut out: Vec<RegionKey> = Vec::new();
+        for k in side.iter() {
+            let k = if cut(k) {
+                let piece = now.iter().find(|r| r.key == *k).ok_or_else(looped)?;
+                let at = interior_point(piece).ok_or_else(looped)?;
+                let layer = crate::regions::layer_of(doc, piece);
+                clean
+                    .iter()
+                    .filter(|r| {
+                        result_of(&bare, &r.key).is_none()
+                            && crate::regions::layer_of(&bare, r) == layer
+                            && r.contains(at)
+                    })
+                    .min_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))
+                    .ok_or_else(looped)?
+                    .key
+                    .clone()
+            } else {
+                k.clone()
+            };
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        *side = out;
+    }
+    Ok(b)
 }
 
 /// Whether `from` is made, through one or more steps, from `target`.

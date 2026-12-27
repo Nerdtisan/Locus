@@ -9,7 +9,7 @@ use locus_doc::region_fill::RegionFill;
 use locus_doc::style::{Fill, Stroke};
 use locus_doc::{Boolean, Command, Document, EntityId, Geom, RecipeId, Sketcher};
 use locus_geom::Vec2;
-use locus_region::{BoolOp, RegionKey};
+use locus_region::{Area, BoolOp, Join, RegionKey};
 
 fn add(s: &mut Sketcher, geom: Geom) -> EntityId {
     s.apply(&Command::AddEntity {
@@ -331,5 +331,226 @@ fn the_offset_goes_with_its_shape_and_undo_brings_it_back() {
         assert!(copies.iter().all(|e| s.document().entity(*e).is_none()));
         s.undo().unwrap();
         assert_eq!(s.document(), &before);
+    }
+}
+
+fn length(s: &Sketcher, id: RecipeId) -> f64 {
+    let doc = s.document();
+    let at = |p| doc.point_pos(p).unwrap();
+    doc.recipe(id)
+        .unwrap()
+        .instances()
+        .filter_map(|e| doc.entity(e))
+        .map(|e| match e.geom {
+            Geom::Line { start, end } => at(start).distance(at(end)),
+            Geom::Circle { radius, .. } => core::f64::consts::TAU * radius,
+            Geom::Arc { center, start, end } => {
+                let (c, a, b) = (at(center), at(start), at(end));
+                let turn = (b - c).y.atan2((b - c).x) - (a - c).y.atan2((a - c).x);
+                c.distance(a) * turn.rem_euclid(core::f64::consts::TAU)
+            }
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// The offset is the offset of the shape as it is now, and another edit
+/// elsewhere writes nothing new.
+#[track_caller]
+fn check(s: &mut Sketcher, of: locus_doc::BooleanId, id: RecipeId, distance: f64) {
+    // With no shape (areas that moved apart, not followed) the last copies
+    // stay, and say why.
+    if s.boolean_results()[&of].is_err() {
+        assert!(s.editor().recipe_failures().contains_key(&id));
+        assert!(s.document().recipe(id).unwrap().active > 0);
+        return;
+    }
+    let why = s.editor().recipe_failures();
+    assert!(why.is_empty(), "{why:?}");
+    let shape: Area = s.boolean_results()[&of].clone().unwrap();
+    let want: f64 = locus_region::offset(&shape, distance, Join::Miter { limit: 4.0 })
+        .loops
+        .iter()
+        .flat_map(|l| &l.edges)
+        .map(|e| e.seg.length())
+        .sum();
+    let got = length(s, id);
+    assert!(
+        (got - want).abs() < 1e-6,
+        "offset {got}, the shape's {want}"
+    );
+    let copies = s.document().recipe(id).unwrap().clone();
+    let made: Vec<_> = copies
+        .instances()
+        .map(|e| s.document().entity(e).cloned())
+        .collect();
+    pt(s, 500.0, 500.0);
+    assert_eq!(s.document().recipe(id), Some(&copies));
+    let again: Vec<_> = copies
+        .instances()
+        .map(|e| s.document().entity(e).cloned())
+        .collect();
+    assert_eq!(made, again);
+}
+
+/// Two 10 mm circles 12 mm apart, joined, offset by `distance`:
+/// (sketcher, the circles' centres, the shape, the offset).
+fn pair(distance: f64, follow: bool) -> (Sketcher, [EntityId; 2], locus_doc::BooleanId, RecipeId) {
+    let mut s = Sketcher::new(Document::new());
+    let (_, a) = circle(&mut s, 0.0, 10.0);
+    let (_, b) = circle(&mut s, 12.0, 10.0);
+    let keys = s.regions().iter().map(|r| r.key.clone()).collect();
+    let of = union(&mut s, keys);
+    if follow {
+        s.apply(&Command::SetBooleanFollow { id: of, on: true })
+            .unwrap();
+    }
+    let id = s
+        .apply(&Command::AddRecipe {
+            kind: RecipeKind::Offset {
+                distance,
+                sharp: true,
+                expr: None,
+                of: Some(of),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap()
+        .recipes[0];
+    (s, [a, b], of, id)
+}
+
+fn move_to(s: &mut Sketcher, point: EntityId, x: f64, y: f64) {
+    s.apply(&Command::ModifyEntity {
+        id: point,
+        geom: Geom::Point {
+            pos: Vec2::new(x, y),
+        },
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_union_made_a_subtraction_takes_its_offset_with_it() {
+    for distance in [1.0, -1.0] {
+        let (mut s, _, of, id) = pair(distance, false);
+        check(&mut s, of, id, distance);
+        let at = |x: f64| {
+            s.regions()
+                .iter()
+                .filter(|r| {
+                    r.contains(Vec2::new(x, 0.0))
+                        && locus_doc::boolean::result_of(s.document(), &r.key).is_none()
+                })
+                .map(|r| r.key.clone())
+                .next()
+                .unwrap()
+        };
+        let mut b = s.document().boolean(of).unwrap().clone();
+        let lens = at(6.0);
+        b.op = BoolOp::Subtract;
+        b.targets = vec![at(-6.0), lens.clone()];
+        b.tools = vec![at(18.0), lens];
+        s.apply(&Command::EditBoolean { id: of, boolean: b })
+            .unwrap();
+        check(&mut s, of, id, distance);
+    }
+}
+
+#[test]
+fn a_shape_that_splits_in_two_is_offset_in_two() {
+    let follow = true;
+    {
+        for distance in [1.0, -1.0] {
+            let (mut s, [_, b], of, id) = pair(distance, follow);
+            move_to(&mut s, b, 40.0, 0.0);
+            check(&mut s, of, id, distance);
+            assert_eq!(
+                radii(&s, id),
+                [10.0 + distance, 10.0 + distance],
+                "follow {follow}"
+            );
+            move_to(&mut s, b, 12.0, 0.0);
+            check(&mut s, of, id, distance);
+        }
+    }
+}
+
+#[test]
+fn following_on_and_off_keeps_the_offset_right() {
+    for distance in [1.0, -1.0] {
+        let (mut s, [_, b], of, id) = pair(distance, true);
+        for (on, x) in [(false, 14.0), (true, 9.0), (false, 13.0)] {
+            s.apply(&Command::SetBooleanFollow { id: of, on }).unwrap();
+            move_to(&mut s, b, x, 1.0);
+            check(&mut s, of, id, distance);
+        }
+    }
+}
+
+/// The offset's own lines are good sources for another joined shape.
+#[test]
+fn a_shape_made_of_the_offset_follows_through() {
+    let (mut s, [_, b], of, id) = pair(1.0, false);
+    let outline: Vec<u64> = s
+        .document()
+        .recipe(id)
+        .unwrap()
+        .instances()
+        .map(EntityId::get)
+        .collect();
+    let keys = s
+        .regions()
+        .iter()
+        .filter(|r| r.key.bounds.iter().all(|c| outline.contains(c)))
+        .map(|r| r.key.clone())
+        .collect::<Vec<_>>();
+    assert!(!keys.is_empty());
+    let outer = union(&mut s, keys);
+    let second = s
+        .apply(&Command::AddRecipe {
+            kind: RecipeKind::Offset {
+                distance: 2.0,
+                sharp: true,
+                expr: None,
+                of: Some(outer),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap()
+        .recipes[0];
+    check(&mut s, outer, second, 2.0);
+    move_to(&mut s, b, 14.0, 0.0);
+    check(&mut s, of, id, 1.0);
+    check(&mut s, outer, second, 2.0);
+}
+
+#[test]
+fn many_edits_with_undo_and_redo_stay_in_step() {
+    let mut seed = 7_u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    for (distance, follow) in [(1.5, false), (-1.5, false), (1.5, true), (-1.5, true)] {
+        let (mut s, centres, of, id) = pair(distance, follow);
+        for _ in 0..40 {
+            let before = s.document().clone();
+            let which = centres[next(2) as usize];
+            let (x, y) = (next(15) as f64, next(7) as f64);
+            move_to(&mut s, which, x, y);
+            let after = s.document().clone();
+            check(&mut s, of, id, distance);
+            if next(3) == 0 {
+                // The far point `check` added (with a shape), then the move.
+                if s.boolean_results()[&of].is_ok() {
+                    s.undo().unwrap();
+                }
+                s.undo().unwrap();
+                assert_eq!(s.document().entities(), before.entities());
+                s.redo().unwrap();
+                assert_eq!(s.document().entities(), after.entities());
+            }
+        }
     }
 }
