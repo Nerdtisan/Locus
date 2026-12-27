@@ -210,6 +210,7 @@ impl AppState {
                 distance,
                 sharp: e.sharp,
                 expr: expr.clone(),
+                of: None,
             },
         );
         if now == Some(e.distance) {
@@ -221,6 +222,7 @@ impl AppState {
                 distance: e.distance,
                 sharp: e.sharp,
                 expr: None,
+                of: None,
             },
         })
     }
@@ -420,6 +422,7 @@ mod tests {
                 distance: 3.0,
                 sharp: true,
                 expr: Some("gap".to_owned()),
+                of: None,
             },
         }));
         c.set_tool(Tool::Select);

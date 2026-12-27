@@ -962,6 +962,7 @@ mod pattern_tests {
             distance,
             sharp: true,
             expr: None,
+            of: None,
         }
     }
 
@@ -1108,6 +1109,7 @@ mod pattern_tests {
                         distance: 1.0,
                         sharp: false,
                         expr: None,
+                        of: None,
                     },
                 })
                 .unwrap();

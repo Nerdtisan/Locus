@@ -74,6 +74,7 @@ pub(super) fn offset_shapes(
             distance,
             sharp,
             expr: None,
+            of: None,
         },
         sources: sources.to_vec(),
     };
@@ -291,6 +292,7 @@ impl AppState {
                 distance,
                 sharp: self.tools.corner.sharp,
                 expr,
+                of: None,
             },
             sources: draft.sources,
         };

@@ -475,7 +475,12 @@ pub(crate) fn regenerate(
     let Some(r) = doc.recipe(rid).cloned() else {
         return Ok(());
     };
-    let RecipeKind::Offset { sharp, .. } = r.kind else {
+    // A joined shape's offset is made from the regions, which only the
+    // sketcher holds (#939).
+    let RecipeKind::Offset {
+        sharp, of: None, ..
+    } = r.kind
+    else {
         return Ok(());
     };
     let d = distance(doc, &r.kind).unwrap_or(0.0);
@@ -690,6 +695,7 @@ mod tests {
             distance: d,
             sharp,
             expr: None,
+            of: None,
         }
     }
 
@@ -713,6 +719,7 @@ mod tests {
             distance: 1.0,
             sharp: true,
             expr: Some(expr.to_owned()),
+            of: None,
         };
         let (d, l, _) = rect();
         let mut sk = Sketcher::new(d);
@@ -748,6 +755,7 @@ mod tests {
                 distance: 1.0,
                 sharp: false,
                 expr: Some("spattern".to_owned()),
+                of: None,
             },
         })
         .unwrap();
@@ -987,6 +995,7 @@ mod tests {
                 distance: 1.0,
                 sharp: true,
                 expr: Some("kerf * 4".to_owned()),
+                of: None,
             },
             sources: l,
         })

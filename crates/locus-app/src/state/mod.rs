@@ -2735,6 +2735,7 @@ mod tests {
             distance: d,
             sharp: true,
             expr: None,
+            of: None,
         };
         assert!(c.apply_reporting(&Command::AddRecipe {
             kind: kind(2.0),
