@@ -29,6 +29,16 @@ fn over_id() -> egui::Id {
     egui::Id::unique("command-dialog-over")
 }
 
+/// Where [`command_dialog`] notes the room it takes.
+fn rect_id() -> egui::Id {
+    egui::Id::unique("command-dialog-rect")
+}
+
+/// The part of the screen the dialog last drawn covers.
+pub(crate) fn panel_rect(ctx: &egui::Context) -> Option<Rect> {
+    ctx.data(|d| d.get_temp(rect_id()))
+}
+
 /// Whether the drawing is where a key press is meant: the pointer is on it,
 /// or it has the keyboard, as it does after a handle is dragged, wherever
 /// the pointer then rests (#962).
@@ -118,7 +128,10 @@ pub(crate) fn command_dialog<R>(
                 .inner
         });
     let over = area.response.contains_pointer();
-    ui.ctx().data_mut(|d| d.insert_temp(over_id(), over));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(over_id(), over);
+        d.insert_temp(rect_id(), area.response.rect);
+    });
     area.inner
 }
 
