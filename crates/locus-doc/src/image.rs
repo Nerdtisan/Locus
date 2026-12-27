@@ -211,6 +211,20 @@ impl RefImage {
         .point(local)
     }
 
+    /// The image pixel coordinates of `w`, mm, on the page: the reverse of
+    /// [`RefImage::pixel_to_world`] (the eyedropper, #921).
+    #[must_use]
+    pub fn world_to_pixel(&self, w: Vec2) -> Vec2 {
+        let px = self.placement.pixel();
+        let local = crate::transform::Transform::Rotate {
+            center: self.centre(),
+            angle: -self.placement.rotation,
+        }
+        .point(w)
+            - self.placement.origin;
+        Vec2::new(local.x / px.x, f64::from(self.height_px) - local.y / px.y)
+    }
+
     /// Whether the drawn image covers `w`.
     #[must_use]
     pub fn contains(&self, w: Vec2) -> bool {
@@ -630,6 +644,12 @@ mod tests {
         assert!(img.pixel_to_world(Vec2::new(0.0, h)).distance(bl2) < 1e-12);
         assert!(img.pixel_to_world(Vec2::new(w, 0.0)).distance(tr2) < 1e-12);
         let _ = (bl, tr);
+        // And back again, pixels of two sizes too (#921).
+        img.placement.mm_per_px_y = Some(5.0);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(0.5, 1.5), Vec2::new(w, h)] {
+            let back = img.world_to_pixel(img.pixel_to_world(p));
+            assert!(back.distance(p) < 1e-9, "{p:?} {back:?}");
+        }
     }
 
     /// A turned image covers its turned corners, not its old box.
