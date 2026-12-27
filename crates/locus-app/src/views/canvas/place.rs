@@ -88,6 +88,9 @@ pub(crate) struct Placing {
     /// The undo depth with it in: at any other, something else has happened
     /// and the step is left alone.
     depth: usize,
+    /// Dialog frames still to draw before the view is fitted beside the Move
+    /// panel, whose room is not known until it has been drawn; 0 for none.
+    unframed: u8,
 }
 
 impl AppState {
@@ -132,7 +135,7 @@ impl AppState {
     /// Put an SVG or DXF file's `shapes` on their own locked Reference layer
     /// called `name`, and start placing it (#954). An empty drawing has
     /// nothing to place it against: it keeps the file's coordinates and the
-    /// view is fitted to it.
+    /// view is fitted to it, clear of the Move panel.
     pub(crate) fn begin_place_reference(
         &mut self,
         name: String,
@@ -148,17 +151,12 @@ impl AppState {
             .filter_map(ImportShape::bbox)
             .reduce(Aabb::union);
         let source = Source::Reference { name, shapes };
-        if empty {
-            self.apply_source(&source, Vec2::ZERO)?;
-            self.rebuild();
-            self.request_fit();
-            return Ok(());
-        }
         self.view.auto_fit = false;
         let large = bounds.filter(|_| count > PREVIEW_LIMIT);
         // Where it goes is known from the shapes, so it goes in once: adding
         // thousands of curves takes seconds.
         let mut offset = bounds
+            .filter(|_| !empty)
             .and_then(|b| self.to_view_middle(b))
             .unwrap_or(Vec2::ZERO);
         let mut applied = match self.apply_source(&source, offset) {
@@ -171,16 +169,26 @@ impl AppState {
             Err(e) => return Err(e),
         };
         self.rebuild();
-        if large.is_none() {
+        if !empty && large.is_none() {
             let by = self.stepped_aside(&applied, offset, offset);
             self.move_in(&source, &mut applied, &mut offset, by)?;
         }
         if let Some(b) = self.came_bounds(&applied) {
-            self.zoom_to_hold(b);
+            if empty {
+                self.fit_clear_of(b, None);
+            } else {
+                self.zoom_to_hold(b);
+            }
         }
         self.clear_selection();
         self.view.browser_layer = Some(layer);
         self.open_move(source, offset, Some(layer), large);
+        if let Some(p) = &mut self.tools.placing
+            && empty
+        {
+            // The first drawing of a panel only measures it.
+            p.unframed = 2;
+        }
         if large.is_some() {
             self.say(format!(
                 "{count} shapes are too many to preview: a box shows where they will go."
@@ -242,7 +250,36 @@ impl AppState {
             layer,
             large,
             depth: self.doc.sketcher.editor().undo_len(),
+            unframed: 0,
         });
+    }
+
+    /// Whether what is being placed is already at its own coordinates.
+    pub(crate) fn placed_at_original(&self) -> bool {
+        let t = &self.tools.transform;
+        let by = Vec2::new(t.dx, t.dy);
+        self.tools
+            .placing
+            .as_ref()
+            .is_some_and(|p| p.offset + by == Vec2::ZERO)
+    }
+
+    /// Call each time the Move dialog has been drawn: fits the view beside
+    /// it, once, for an import into an empty drawing.
+    pub(crate) fn frame_import(&mut self, ctx: &egui::Context, panel: Option<Rect>) {
+        let Some(p) = &mut self.tools.placing else {
+            return;
+        };
+        if p.unframed == 0 {
+            return;
+        }
+        p.unframed -= 1;
+        ctx.request_repaint();
+        if p.unframed == 0
+            && let Some(b) = self.doc.scene.bounds
+        {
+            self.fit_clear_of(b, panel);
+        }
     }
 
     /// The box to show, moved as the drawing would be, when what is being
@@ -394,6 +431,15 @@ impl AppState {
     /// left of it or below it, whichever shows it larger. Zooms out and
     /// pans as needed, never in, and not at all if it is already there.
     fn frame_clear_of(&mut self, b: Aabb, panel: Option<Rect>) {
+        self.frame_beside(b, panel, false);
+    }
+
+    /// As [`Self::frame_clear_of`], but fitted: zoomed in too.
+    fn fit_clear_of(&mut self, b: Aabb, panel: Option<Rect>) {
+        self.frame_beside(b, panel, true);
+    }
+
+    fn frame_beside(&mut self, b: Aabb, panel: Option<Rect>, fit: bool) {
         let rect = self.view.rect;
         if rect.width() <= 10.0 {
             return;
@@ -424,7 +470,7 @@ impl AppState {
             self.view.camera.to_screen(b.min, rect),
             self.view.camera.to_screen(b.max, rect),
         );
-        if free.iter().any(|r| shown(r).contains_rect(now)) {
+        if !fit && free.iter().any(|r| shown(r).contains_rect(now)) {
             return;
         }
         let Some(room) = free
@@ -435,7 +481,12 @@ impl AppState {
             return;
         };
         let (lo, hi) = crate::view::View::zoom_limits(rect);
-        let k = zoom_for(room).min(self.view.camera.pt_per_mm).clamp(lo, hi);
+        let most = if fit {
+            f64::INFINITY
+        } else {
+            self.view.camera.pt_per_mm
+        };
+        let k = zoom_for(room).min(most).clamp(lo, hi);
         let off = room.center() - rect.center();
         self.view.camera.pt_per_mm = k;
         self.view.camera.center =
@@ -1022,26 +1073,48 @@ mod tests {
         assert!(reference_box(&c).min.distance(at) < 1e-9);
     }
 
-    /// #954: into an empty drawing the file keeps its coordinates, with no
-    /// placing, and the view is fitted to it.
+    /// #954: into an empty drawing the file keeps its coordinates, with Move
+    /// open and the view fitted to it, clear of the panel.
     #[test]
     fn an_import_into_an_empty_drawing_keeps_its_coordinates() {
+        let size = Vec2::new(24.0, 14.0);
+        for at in [Vec2::new(600.0, 300.0), Vec2::new(-12.0, -7.0)] {
+            for screen in [SCREEN, egui::vec2(640.0, 460.0)] {
+                let (mut c, ctx) = open();
+                c.load(Document::new());
+                frame_on(&mut c, &ctx, screen, Vec::new());
+                c.begin_place_reference("t.svg".into(), box_shapes(at))
+                    .unwrap();
+                for _ in 0..3 {
+                    frame_on(&mut c, &ctx, screen, Vec::new());
+                }
+                assert!(placing_tool(&c) && c.placed_at_original());
+                assert!(reference_box(&c).min.distance(at) < 1e-9);
+                let panel = super::super::dialog::panel_rect(&ctx).unwrap();
+                let seen = Rect::from_two_pos(
+                    c.view.camera.to_screen(at, c.view.rect),
+                    c.view.camera.to_screen(at + size, c.view.rect),
+                );
+                assert!(c.view.rect.contains_rect(seen), "{screen:?} {seen:?}");
+                assert!(!panel.intersects(seen), "{screen:?} {seen:?} {panel:?}");
+                assert!(seen.width() > 100.0, "fitted, not left small: {seen:?}");
+            }
+        }
+    }
+
+    /// Esc takes an import into an empty drawing back out.
+    #[test]
+    fn esc_removes_an_import_into_an_empty_drawing() {
         let (mut c, ctx) = open();
         c.load(Document::new());
         frame(&mut c, &ctx, Vec::new());
-        let at = Vec2::new(600.0, 300.0);
-        c.begin_place_reference("t.svg".into(), box_shapes(at))
+        let before = held(c.doc.sketcher.document());
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::new(60.0, 30.0)))
             .unwrap();
         frame(&mut c, &ctx, Vec::new());
-        assert!(c.tools.placing.is_none());
-        assert!(reference_box(&c).min.distance(at) < 1e-9);
-        let seen = Rect::from_two_pos(
-            c.view.camera.to_screen(at, c.view.rect),
-            c.view
-                .camera
-                .to_screen(at + Vec2::new(24.0, 14.0), c.view.rect),
-        );
-        assert!(c.view.rect.contains_rect(seen), "in view");
+        press(&mut c, &ctx, egui::Key::Escape);
+        assert!(!placing_tool(&c));
+        assert_eq!(held(c.doc.sketcher.document()), before);
     }
 
     /// #954: a second copy of the same file doesn't lie on the first.

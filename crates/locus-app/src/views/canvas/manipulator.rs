@@ -574,6 +574,7 @@ impl AppState {
         let has_target = selected > 0 || reference.is_some();
         let placing = self.tools.placing.is_some() && mode == TransformMode::Move;
         let mut original = false;
+        let at_original = self.placed_at_original();
         let mut clear = false;
         let icon = match mode {
             TransformMode::Move => "modify.move",
@@ -714,7 +715,7 @@ impl AppState {
                 if placing {
                     dialog::row(ui, "", |ui| {
                         original = ui
-                            .button("Original position")
+                            .add_enabled(!at_original, egui::Button::new("Original position"))
                             .on_hover_text("Put it at its own coordinates")
                             .clicked();
                     });
@@ -734,6 +735,7 @@ impl AppState {
                 );
             },
         );
+        self.frame_import(ui.ctx(), dialog::panel_rect(ui.ctx()));
         if original {
             self.place_at_original(dialog::panel_rect(ui.ctx()));
         }
