@@ -322,10 +322,14 @@ impl AppState {
             );
             crate::theme::named(combo, "Blending")
         });
-        // Held while it is dragged or typed: one undo step.
-        let key = egui::Id::unique(("layer-opacity", id));
-        let held: Option<f64> = ui.data(|d| d.get_temp(key));
-        let mut pct = held.unwrap_or(l.opacity * 100.0);
+        if blend != l.blend {
+            self.apply_reporting(&Command::SetLayerBlend {
+                id,
+                blend,
+                opacity: l.opacity,
+            });
+        }
+        let mut pct = l.opacity * 100.0;
         let r = row(ui, "Opacity", |ui| {
             ui.add(
                 egui::DragValue::new(&mut pct)
@@ -334,16 +338,11 @@ impl AppState {
                     .suffix(" %"),
             )
         });
-        let opacity = if r.dragged() || r.has_focus() {
-            ui.data_mut(|d| d.insert_temp(key, pct));
-            l.opacity
-        } else {
-            ui.data_mut(|d| d.remove::<f64>(key));
-            (pct / 100.0).clamp(0.0, 1.0)
-        };
-        if blend != l.blend || (opacity - l.opacity).abs() > 1e-9 {
-            self.apply_reporting(&Command::SetLayerBlend { id, blend, opacity });
-        }
+        let want = (pct / 100.0).clamp(0.0, 1.0);
+        let key = egui::Id::unique(("layer-opacity", id));
+        self.apply_live(ui, &r, key, l.opacity, want, |opacity| {
+            Command::SetLayerBlend { id, blend, opacity }
+        });
         let mut cover = l.cover_below;
         let ticked = row(ui, "Covering", |ui| {
             crate::theme::checkbox(ui, &mut cover, "Cover layers below")
@@ -360,6 +359,48 @@ impl AppState {
                     ..locus_doc::LayerProps::default()
                 },
             });
+        }
+    }
+
+    /// Apply a slider's or number's value as it moves, so that it is seen at
+    /// once, with the whole gesture one undo step (#972). `now` is what the
+    /// document holds and `want` what the control says.
+    fn apply_live(
+        &mut self,
+        ui: &egui::Ui,
+        r: &egui::Response,
+        key: egui::Id,
+        now: f64,
+        want: f64,
+        cmd: impl Fn(f64) -> locus_doc::Command,
+    ) {
+        // The undo depth after our last step, its value and the one before.
+        let held: Option<(usize, f64, f64)> = ui.data(|d| d.get_temp(key));
+        let begun = r.drag_started() || ui.input(|i| i.pointer.any_pressed());
+        let held = held.filter(|_| !begun && (r.has_focus() || r.dragged() || r.changed()));
+        if held.is_none() {
+            ui.data_mut(|d| d.remove::<(usize, f64, f64)>(key));
+        }
+        if !r.changed() || (want - now).abs() <= 1e-9 {
+            return;
+        }
+        // Take our own last step back, so that this one replaces it.
+        let before = match held {
+            Some((depth, value, before))
+                if depth == self.doc.sketcher.editor().undo_len()
+                    && value == now
+                    && self.doc.sketcher.take_back().is_ok() =>
+            {
+                before
+            }
+            _ => now,
+        };
+        if (want - before).abs() <= 1e-9 {
+            ui.data_mut(|d| d.remove::<(usize, f64, f64)>(key));
+            self.rebuild();
+        } else if self.apply_reporting(&cmd(want)) {
+            let depth = self.doc.sketcher.editor().undo_len();
+            ui.data_mut(|d| d.insert_temp(key, (depth, want, before)));
         }
     }
 
@@ -658,33 +699,39 @@ impl AppState {
         self.image_section(ui, id);
     }
 
-    /// A reference image's opacity and size (#390). An edit is held while
-    /// the slider is dragged or the field typed in, then applied as one
-    /// command (SPEC §11), as the style fields are.
+    /// A reference image's opacity and size (#390). Opacity is applied as the
+    /// slider moves (#972); a size or position is held while the field is
+    /// dragged or typed in, then applied as one command (SPEC §11).
     fn image_section(&mut self, ui: &mut egui::Ui, id: locus_doc::LayerId) {
         use crate::views::canvas::dialog::row;
-        use locus_doc::ImagePlacement;
         let Some(img) = self.doc.sketcher.document().image(id).cloned() else {
             return;
         };
-        let key = egui::Id::unique(("image-placement", id.get()));
-        let pending: Option<ImagePlacement> = ui.data(|d| d.get_temp(key));
-        let mut p = pending.unwrap_or(img.placement);
         section(ui, "Image", |_| {});
         row(ui, "Pixels", |ui| {
             ui.label(format!("{} × {} px", img.width_px, img.height_px))
         });
-        let mut opacity = p.opacity * 100.0;
-        let moved = row(ui, "Opacity", |ui| {
+        let mut opacity = img.placement.opacity * 100.0;
+        let r = row(ui, "Opacity", |ui| {
             crate::theme::slider(
                 ui,
-                egui::Slider::new(&mut opacity, 0.0..=100.0).suffix(" %"),
+                egui::Slider::new(&mut opacity, 0.0..=100.0)
+                    .update_while_editing(false)
+                    .suffix(" %"),
             )
-            .changed()
         });
-        if moved {
-            p.opacity = (opacity / 100.0).clamp(0.0, 1.0);
-        }
+        let key = egui::Id::unique(("image-opacity", id.get()));
+        let want = (opacity / 100.0).clamp(0.0, 1.0);
+        let placement = img.placement;
+        self.apply_live(ui, &r, key, placement.opacity, want, |opacity| {
+            Command::SetImagePlacement {
+                layer: id,
+                placement: locus_doc::ImagePlacement {
+                    opacity,
+                    ..placement
+                },
+            }
+        });
         // Size (#463): Uniform keeps the aspect; off, Width and Height are
         // free. A typed size scales about the same pivot as Calibrate
         // (#468): the centre by default, or the anchor corner.
@@ -753,17 +800,6 @@ impl AppState {
                     transform,
                 });
             }
-        }
-        if p == img.placement {
-            ui.data_mut(|d| d.remove::<ImagePlacement>(key));
-        } else if settled {
-            ui.data_mut(|d| d.remove::<ImagePlacement>(key));
-            self.apply_reporting(&Command::SetImagePlacement {
-                layer: id,
-                placement: p,
-            });
-        } else {
-            ui.data_mut(|d| d.insert_temp(key, p));
         }
     }
 
@@ -1594,6 +1630,103 @@ mod tests {
                 .iter()
                 .all(|(_, e)| e.style.fill == Fill::None)
         );
+    }
+
+    /// #972: dragging an opacity changes the document at once, and letting
+    /// go leaves one undo step, with the focus still where it was.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn a_dragged_opacity_shows_at_once_and_is_one_undo_step() {
+        use egui::accesskit::Role;
+        for picture in [true, false] {
+            let mut state = AppState::default();
+            state.load(locus_doc::Document::new());
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(4, 4)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let layer = if picture {
+                let (cmd, _) = locus_import::reference_command_at(
+                    state.document(),
+                    "p.png",
+                    png.get_ref(),
+                    Vec2::ZERO,
+                )
+                .unwrap();
+                state.apply(&cmd).unwrap();
+                *state.document().images().keys().next().unwrap()
+            } else {
+                locus_doc::Document::default_layer()
+            };
+            state.view.browser_layer = Some(layer);
+            let value = |state: &AppState| {
+                let doc = state.document();
+                if picture {
+                    doc.image(layer).unwrap().placement.opacity
+                } else {
+                    doc.layer(layer).unwrap().opacity
+                }
+            };
+            let mut settings = Settings::default();
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut frame = |state: &mut AppState, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 2000.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| state.properties_ui(ui, &mut settings))
+                    .cleared()
+            };
+            let _ = frame(&mut state, Vec::new());
+            let out = frame(&mut state, Vec::new());
+            let tree = out.platform_output.accesskit_update.expect("accesskit");
+            let role = if picture {
+                Role::Slider
+            } else {
+                Role::SpinButton
+            };
+            let b = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == role)
+                .and_then(|(_, n)| n.bounds())
+                .expect("the opacity control");
+            let at = |x: f64| egui::pos2(x as f32, ((b.y0 + b.y1) / 2.0) as f32);
+            // The slider starts at its rail; the number where it is.
+            let from = if picture {
+                b.x0 + 40.0
+            } else {
+                (b.x0 + b.x1) / 2.0
+            };
+            let (start, undo) = (value(&state), state.doc.sketcher.editor().undo_len());
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(&mut state, vec![egui::Event::PointerMoved(at(from))]);
+            let _ = frame(&mut state, vec![button(at(from), true)]);
+            for k in 1..=4 {
+                let to = at(from - f64::from(k) * 8.0);
+                let _ = frame(&mut state, vec![egui::Event::PointerMoved(to)]);
+            }
+            assert_ne!(value(&state), start, "seen while dragging: {picture}");
+            let _ = frame(&mut state, vec![button(at(from - 32.0), false)]);
+            let _ = frame(&mut state, Vec::new());
+            assert_eq!(
+                state.doc.sketcher.editor().undo_len(),
+                undo + 1,
+                "one step: {picture}"
+            );
+            state.undo();
+            assert_eq!(value(&state), start, "{picture}");
+        }
     }
 
     fn frame_again(state: &mut AppState, settings: &mut Settings, ctx: &egui::Context) {
