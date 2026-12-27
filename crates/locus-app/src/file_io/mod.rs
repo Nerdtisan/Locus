@@ -144,6 +144,78 @@ pub(crate) struct LeftOut {
     pub(crate) full: String,
 }
 
+/// The unsaved work window's width, and the room its buttons take.
+#[cfg(not(target_arch = "wasm32"))]
+const OFFER_WIDTH: f32 = 420.0;
+#[cfg(not(target_arch = "wasm32"))]
+const ROW_BUTTONS: f32 = 140.0;
+
+/// What was asked for on one row.
+#[cfg(not(target_arch = "wasm32"))]
+enum Row {
+    Open,
+    Ask,
+    Delete,
+    Keep,
+}
+
+/// One kept drawing in its frame: name and age, then Discard and Open, or
+/// the question about deleting it, with the keyboard on "Keep it".
+#[cfg(not(target_arch = "wasm32"))]
+fn offer_row(
+    ui: &mut egui::Ui,
+    left: &recovery::Leftover,
+    now: u64,
+    asked: bool,
+    focus: bool,
+) -> Option<Row> {
+    let name = left.about.name.as_deref().unwrap_or("Never saved");
+    let mut answer = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ROW_BUTTONS).max(0.0);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                // Shortened to fit, and whole when pointed at.
+                ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+                ui.weak(format!("Copied {}", recovery::ago(left.about.written, now)));
+                if left.file_is_newer {
+                    ui.label("Your saved file is newer than this copy.");
+                }
+                if asked {
+                    ui.label("Delete this copy for good?");
+                }
+            });
+            if asked {
+                let b = ui.button("Delete");
+                if crate::theme::named(b, &format!("Delete {name} for good")).clicked() {
+                    answer = Some(Row::Delete);
+                }
+                let b = ui.button("Keep it");
+                if focus {
+                    b.request_focus();
+                }
+                if crate::theme::named(b, &format!("Keep {name}")).clicked() {
+                    answer = Some(Row::Keep);
+                }
+            } else {
+                let b = ui.button("Discard");
+                if crate::theme::named(b, &format!("Discard {name}")).clicked() {
+                    answer = Some(Row::Ask);
+                }
+                let t = crate::theme::tokens(ui);
+                let text = egui::RichText::new("Open").color(t.accent_ink);
+                let b = ui.add(egui::Button::new(text).fill(t.accent));
+                if crate::theme::named(b, &format!("Open {name}")).clicked() {
+                    answer = Some(Row::Open);
+                }
+            }
+        });
+    });
+    answer
+}
+
 #[derive(Debug)]
 pub struct FileIo {
     /// Where the open document was loaded from / last saved to (desktop).
@@ -218,6 +290,18 @@ pub struct FileIo {
     /// written to without the user choosing it in the dialog.
     #[cfg(not(target_arch = "wasm32"))]
     was_at: Option<PathBuf>,
+    /// Where this run looks for left-over copies.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_folder: Option<PathBuf>,
+    /// How many copies could be offered, for the File menu (#946).
+    #[cfg(not(target_arch = "wasm32"))]
+    kept: usize,
+    /// Copies given to a new window, which may not have claimed them yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    handed: Vec<PathBuf>,
+    /// The last pass the File menu was drawn in, to tell when it opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    menu_pass: u64,
     /// The offer is new: bring it to the front.
     #[cfg(not(target_arch = "wasm32"))]
     offer_front: bool,
@@ -307,6 +391,14 @@ impl FileIo {
             #[cfg(not(target_arch = "wasm32"))]
             offered: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            recovery_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            kept: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            handed: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            menu_pass: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             report: None,
             #[cfg(not(target_arch = "wasm32"))]
             report_shown: Default::default(),
@@ -386,6 +478,7 @@ impl FileIo {
         asked: Option<PathBuf>,
     ) {
         let folder = data.join(recovery::FOLDER);
+        self.recovery_folder = Some(folder.clone());
         let waker = ctx.clone();
         self.recorder = recovery::Recorder::start(folder.clone(), move || waker.request_repaint());
         match asked {
@@ -396,6 +489,7 @@ impl FileIo {
             Some(_) => {}
             None => {
                 self.offered = recovery::leftovers(&folder);
+                self.kept = self.offered.len();
                 self.report = crate::report::Report::at_start(data, &self.offered);
                 self.offer_front = !self.offered.is_empty() || self.report.is_some();
             }
@@ -504,11 +598,39 @@ impl FileIo {
                 ));
                 return;
             }
+            self.handed.push(left.copy);
             self.opened = Some(format!("{name} in a new window"));
         } else if self.recover(canvas, left) {
             self.opened = Some(name);
         }
         self.offered.remove(k);
+    }
+
+    /// The copies to offer now: none of a running Locus's, this one's
+    /// included, as each holds the lock on its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn left_over(&self) -> Vec<recovery::Leftover> {
+        let mut found = self
+            .recovery_folder
+            .as_deref()
+            .map_or_else(Vec::new, recovery::leftovers);
+        found.retain(|l| !self.handed.contains(&l.copy));
+        found
+    }
+
+    /// File, Unsaved work (#946): the window again, as the folder is now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn show_unsaved(&mut self, canvas: &mut AppState) {
+        self.offered = self.left_over();
+        self.kept = self.offered.len();
+        if self.offered.is_empty() {
+            canvas.say("No unsaved work to bring back.".to_owned());
+            return;
+        }
+        self.report = None;
+        self.opened = None;
+        self.discarding = None;
+        self.offer_front = true;
     }
 
     /// Open a web page of Locus's in the browser. egui's own links do nothing
@@ -556,15 +678,19 @@ impl FileIo {
         let now = recovery::unix_now();
         let (mut open, mut ask, mut delete) = (None, None, None);
         let (mut keep, mut later) = (false, false);
+        let has_copies = !self.offered.is_empty();
         let asking = self.discarding.clone();
         let focus = std::mem::take(&mut self.discard_focus);
+        // Only a text box drawn this frame can have had the keyboard: one
+        // that went with its window mustn't hold Esc in the next (#946).
+        self.report_shown.typing = false;
         crate::dialog::Dialog::new(title)
             .front(std::mem::take(&mut self.offer_front))
             .short()
             .show(ctx, |ui| {
-                if !self.offered.is_empty() {
-                    ui.label("Locus closed before this work was saved.");
-                    ui.label("Open it to carry on, then save it.");
+                ui.set_width(OFFER_WIDTH);
+                if has_copies {
+                    ui.weak("A copy of your work was kept.");
                 }
                 if let Some(name) = &self.opened {
                     if self.offered.is_empty() {
@@ -575,42 +701,16 @@ impl FileIo {
                 }
                 crate::dialog::body(ui, |ui| {
                     for (k, left) in self.offered.iter().enumerate() {
-                        ui.separator();
-                        let name = left.about.name.as_deref().unwrap_or("Never saved");
-                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
-                        ui.weak(format!("Copied {}", recovery::ago(left.about.written, now)));
-                        if left.file_is_newer {
-                            ui.label("Your saved file is newer than this copy.");
-                        }
-                        if asking.as_ref() == Some(&left.copy) {
-                            ui.label("Delete this copy for good?");
-                            ui.horizontal(|ui| {
-                                let b = ui.button("Delete");
-                                let label = format!("Delete {name} for good");
-                                if crate::theme::named(b, &label).clicked() {
-                                    delete = Some(k);
-                                }
-                                let b = ui.button("Keep it");
-                                if focus {
-                                    b.request_focus();
-                                }
-                                keep |= crate::theme::named(b, &format!("Keep {name}")).clicked();
-                            });
-                        } else {
-                            ui.horizontal(|ui| {
-                                let b = ui.button("Open it");
-                                if crate::theme::named(b, &format!("Open {name}")).clicked() {
-                                    open = Some(k);
-                                }
-                                let b = ui.button("Discard");
-                                if crate::theme::named(b, &format!("Discard {name}")).clicked() {
-                                    ask = Some(k);
-                                }
-                            });
+                        let asked = asking.as_ref() == Some(&left.copy);
+                        match offer_row(ui, left, now, asked, focus) {
+                            Some(Row::Open) => open = Some(k),
+                            Some(Row::Ask) => ask = Some(k),
+                            Some(Row::Delete) => delete = Some(k),
+                            Some(Row::Keep) => keep = true,
+                            None => {}
                         }
                     }
                     if let Some(report) = self.report.as_mut() {
-                        ui.separator();
                         crate::report::section(
                             ui,
                             report,
@@ -620,18 +720,29 @@ impl FileIo {
                     }
                 });
                 ui.separator();
-                // The safe button: nothing is opened or deleted.
-                let not_now = ui.button(if close { "Close" } else { "Not now" });
-                if asking.is_none() {
-                    crate::dialog::focus_when_opens(ui, &not_now);
-                }
+                let mut not_now = None;
+                ui.horizontal(|ui| {
+                    if has_copies {
+                        ui.weak("Later: File > Unsaved work");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // The safe button: nothing is opened or deleted.
+                        not_now = Some(ui.button(if close { "Close" } else { "Not now" }));
+                    });
+                });
+                let not_now = not_now.is_some_and(|not_now| {
+                    if asking.is_none() {
+                        crate::dialog::focus_when_opens(ui, &not_now);
+                    }
+                    not_now.clicked()
+                });
                 let kind = crate::dialog::Confirm::Destructive;
                 let esc = crate::dialog::keys(ui, kind, false).is_some();
                 // While the question is up, Esc answers it.
                 keep |= esc && asking.is_some();
                 // Esc in the text box leaves the box, not the window.
                 let esc = esc && !self.report_shown.typing;
-                later = not_now.clicked() || (esc && asking.is_none());
+                later = not_now || (esc && asking.is_none());
             });
         if let Some(k) = ask {
             self.discarding = Some(self.offered[k].copy.clone());
@@ -650,15 +761,21 @@ impl FileIo {
                 recovery::discard(&copy);
             }
             self.close_report_if_done();
+            self.kept = self.offered.len();
         }
         if later {
             self.discarding = None;
+            // Still on disk, and File has the way back.
+            if has_copies {
+                self.kept = self.offered.len();
+            }
             self.offered.clear();
             self.report = None;
         }
         if let Some(k) = open {
             self.discarding = None;
             self.open_copy(canvas, k);
+            self.kept = self.offered.len();
             self.close_report_if_done();
         }
     }
@@ -710,6 +827,11 @@ impl FileIo {
         #[cfg(target_arch = "wasm32")]
         self.web_update(ctx, canvas, settings);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            canvas.view.unsaved_work = self.kept;
+        }
+
         self.sync_title(ctx, canvas);
         self.dialogs(ctx, canvas, settings);
     }
@@ -739,6 +861,21 @@ impl FileIo {
     /// The app bar's Save (#324): as File ▸ Save.
     pub fn save_now(&mut self, canvas: &AppState) {
         self.save(canvas, false);
+    }
+
+    /// File ▸ New from the command search (#946): as the menu, guarded.
+    pub fn new_document(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        self.request(ctx, canvas, Action::New);
+    }
+
+    /// File ▸ Open… from the command search (#946).
+    pub fn open_dialog(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        self.request(ctx, canvas, Action::OpenDialog);
+    }
+
+    /// File ▸ Save As… from the command search (#946).
+    pub fn save_as(&mut self, canvas: &AppState) {
+        self.save(canvas, true);
     }
 
     /// OUTPUT ▸ Export PNG… and File ▸ Export ▸ PNG image… (#332).
@@ -839,6 +976,24 @@ impl FileIo {
                 }
             });
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Read the folder when the menu opens, not while it stays open.
+            let pass = ctx.cumulative_pass_nr();
+            if pass > self.menu_pass + 1 {
+                self.kept = self.left_over().len();
+            }
+            self.menu_pass = pass;
+            if self.kept > 0
+                && ui
+                    .button(format!("Unsaved work ({})…", self.kept))
+                    .clicked()
+            {
+                crate::dialog::window_coming(&ctx);
+                self.show_unsaved(canvas);
+                ui.close();
+            }
+        }
         if ui
             .button("Import reference…")
             .on_hover_text(
@@ -5569,20 +5724,20 @@ mod recovery_offer_tests {
             ADDRESSES.with_borrow_mut(|v| v.push(a.to_owned()));
             Ok(())
         };
-        assert!(r.has("Locus closed unexpectedly") && r.has("Report this"));
+        assert!(r.has("Locus closed unexpectedly") && r.has("Report this problem"));
         assert!(!r.has("Report on GitHub"), "folded");
-        r.press("Report this");
+        r.press("Report this problem");
         r.frames(10);
         let text = r.files.report.as_ref().unwrap().text();
         assert!(r.has(&text), "the whole text is on screen");
         assert!(!text.contains("sample.locus"), "{text}");
-        assert!(r.has("Reports on GitHub are public."));
+        assert!(r.has("Locus sends nothing itself. Reports on GitHub are public."));
         assert!(ADDRESSES.with_borrow(Vec::is_empty));
         r.press("Report on GitHub");
         let want = r.files.report.as_ref().unwrap().address();
         assert_eq!(ADDRESSES.with_borrow(Clone::clone), [want]);
         r.press("Not now");
-        assert!(!r.has("Report this"));
+        assert!(!r.has("Report this problem"));
         assert!(r.old().exists(), "Not now keeps the copy");
     }
 
@@ -5591,14 +5746,14 @@ mod recovery_offer_tests {
     fn opening_the_work_keeps_an_unfolded_report() {
         let mut r = Rig::new("report-folded");
         r.press("Open sample.locus");
-        assert!(!r.has("Report this"));
+        assert!(!r.has("Report this problem"));
         let mut r = Rig::new("report-open");
-        r.press("Report this");
+        r.press("Report this problem");
         r.press("Open sample.locus");
-        assert!(r.has("Report this") && r.has("Close"));
+        assert!(r.has("Report this problem") && r.has("Close"));
         assert!(r.has("Opened sample.locus."));
         r.press("Close");
-        assert!(!r.has("Report this"));
+        assert!(!r.has("Report this problem"));
     }
 
     #[test]
@@ -5621,6 +5776,246 @@ mod recovery_offer_tests {
         assert!(!r.has("Not now"));
         r.close();
         assert!(r.old().exists(), "offered again next time");
+    }
+
+    fn key(r: &mut Rig, key: egui::Key) {
+        for pressed in [true, false] {
+            r.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        r.frames(3);
+    }
+
+    /// #946: after Not now or Esc, File brings the copy back.
+    #[test]
+    fn the_window_can_be_brought_back() {
+        let mut r = Rig::new("back");
+        assert!(r.has("Later: File > Unsaved work"));
+        assert!(r.has("A copy of your work was kept."));
+        r.press("Not now");
+        assert_eq!(r.canvas.view.unsaved_work, 1);
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        assert!(r.has("Unsaved work found") && r.has("Open sample.locus"));
+        assert!(!r.has("Report this problem"), "no crash report this way");
+        assert_eq!(r.focused(), Some("Not now"));
+        key(&mut r, egui::Key::Escape);
+        assert!(!r.has("Open sample.locus"));
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        r.press("Open sample.locus");
+        assert_eq!(r.canvas.view.unsaved_work, 0, "the entry goes");
+    }
+
+    /// #946: the report window closed while its text box had the keyboard
+    /// left Esc dead in the next window.
+    #[test]
+    fn esc_closes_the_window_after_typing_in_the_report() {
+        let mut r = Rig::new("stuck-esc");
+        r.press("Report this problem");
+        r.frames(10);
+        let id = r
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::MultilineTextInput)
+            .map(|(id, _)| *id)
+            .unwrap();
+        r.frame(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: id,
+                data: None,
+            },
+        )]);
+        r.frame(vec![egui::Event::Text("made-up words".to_owned())]);
+        r.frames(3);
+        assert!(r.files.report_shown.typing, "the box has the keyboard");
+        r.press("Not now");
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        assert!(r.has("Open sample.locus"));
+        key(&mut r, egui::Key::Escape);
+        assert!(!r.has("Open sample.locus"));
+    }
+
+    /// #946: an unfolded report doesn't open the next crash window unfolded;
+    /// within a window it folds as usual, and Help always opens it.
+    #[test]
+    fn each_new_crash_window_starts_with_the_report_folded() {
+        let mut r = Rig::new("fold");
+        r.press("Report this problem");
+        r.frames(10);
+        assert!(r.has("Report on GitHub"));
+        r.press("Report this problem");
+        r.frames(10);
+        assert!(!r.has("Report on GitHub"), "folds again");
+        r.press("Report this problem");
+        r.frames(10);
+        r.press("Not now");
+        // The next start, remembering what egui remembered.
+        std::fs::copy(r.old(), r.data.join(recovery::FOLDER).join("3.locus")).unwrap();
+        r.files.finish_recovery(&r.canvas);
+        r.files = FileIo::new(&r.ctx, None);
+        r.files.start_recovery(&r.ctx, &mut r.canvas, &r.data, None);
+        r.frames(10);
+        assert!(r.has("Report this problem"));
+        assert!(!r.has("Report on GitHub"), "folded");
+        r.press("Not now");
+        for _ in 0..2 {
+            r.files.report_a_problem(Some(r.data.clone()));
+            r.frames(10);
+            assert!(r.has("Report on GitHub"), "asked for, so unfolded");
+            r.press("Report this problem");
+            r.frames(10);
+            r.press("Close");
+        }
+        r.close();
+    }
+
+    /// The count goes with the last copy discarded, and a copy opened in a
+    /// new window, or held by another Locus, isn't offered again.
+    #[test]
+    fn what_is_gone_or_taken_is_not_offered() {
+        let mut r = Rig::new("taken");
+        r.press("Not now");
+        let lock = recovery::claim(&r.old()).unwrap();
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        assert!(!r.has("Open sample.locus"), "another window has it");
+        assert_eq!(r.canvas.view.unsaved_work, 0);
+        drop(lock);
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        r.press("Discard sample.locus");
+        r.press("Delete sample.locus for good");
+        assert_eq!(r.canvas.view.unsaved_work, 0);
+
+        let mut r = Rig::new("handed");
+        r.canvas.load(crate::demo::sketch());
+        r.files.name = Some("mine".to_owned());
+        r.press("Open sample.locus");
+        assert_eq!(WINDOWS.with_borrow(Vec::len), 1);
+        r.files.show_unsaved(&mut r.canvas);
+        r.frames(3);
+        assert!(!r.has("Open sample.locus"), "the new window's now");
+    }
+
+    /// The File menu shows the entry with its count only while there is one.
+    #[test]
+    fn the_file_menu_counts_what_is_kept() {
+        let mut r = Rig::new("menu");
+        r.press("Not now");
+        let menu = |r: &mut Rig| {
+            r.time += 0.1;
+            let input = egui::RawInput {
+                time: Some(r.time),
+                ..Default::default()
+            };
+            let (files, canvas, settings) = (&mut r.files, &mut r.canvas, &r.settings);
+            let out = r
+                .ctx
+                .run_ui(input, |ui| files.file_menu(ui, canvas, settings))
+                .cleared();
+            out.platform_output.accesskit_update.map(|u| {
+                u.nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label())
+                    .find(|l| l.starts_with("Unsaved work"))
+                    .map(str::to_owned)
+            })
+        };
+        r.ctx.run_ui(egui::RawInput::default(), |_| {}).cleared();
+        r.ctx.run_ui(egui::RawInput::default(), |_| {}).cleared();
+        assert_eq!(menu(&mut r).unwrap().as_deref(), Some("Unsaved work (1)…"));
+        recovery::discard(&r.old());
+        r.ctx.run_ui(egui::RawInput::default(), |_| {}).cleared();
+        r.ctx.run_ui(egui::RawInput::default(), |_| {}).cleared();
+        assert_eq!(menu(&mut r).unwrap(), None, "read again as it opens");
+    }
+
+    /// Several drawings, a very long name and a long description: every
+    /// button stays inside the window and the box keeps its height, in every
+    /// theme.
+    #[test]
+    fn the_window_holds_its_shape_in_every_theme() {
+        use egui::{Theme, ThemePreference};
+        for (theme, high) in [
+            (Theme::Light, false),
+            (Theme::Dark, false),
+            (Theme::Light, true),
+            (Theme::Dark, true),
+        ] {
+            let mut r = Rig::new(&format!("themes-{theme:?}-{high}"));
+            crate::fonts::install(&r.ctx);
+            crate::theme::install(&r.ctx);
+            r.ctx.set_theme(ThemePreference::from(theme));
+            crate::theme::set_high_contrast(&r.ctx, high);
+            r.second();
+            let long = "a-very-long-drawing-name-".repeat(12) + ".locus";
+            r.files.offered[0].about.name = Some(long.clone());
+            r.press("Report this problem");
+            r.frames(20);
+            let at = |r: &Rig, label: &str| {
+                r.nodes
+                    .iter()
+                    .find(|(_, n)| n.label().or(n.value()) == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("no {label}"))
+            };
+            let what = format!("{theme:?} {high}");
+            let edge = at(&r, "Not now").x1;
+            for name in [long.as_str(), "Never saved"] {
+                let (discard, open) = (
+                    at(&r, &format!("Discard {name}")),
+                    at(&r, &format!("Open {name}")),
+                );
+                assert!(
+                    discard.x1 < open.x0 && open.x1 <= edge + 1.0,
+                    "{what} {discard:?} {open:?} {edge}"
+                );
+                assert!((discard.y0 - open.y0).abs() < 1.0, "{what}");
+            }
+            let tall =
+                |r: &Rig| at(r, "What the report says").y0 - at(r, "What were you doing?").y1;
+            let before = tall(&r);
+            r.files.report.as_mut().unwrap().doing = "a line of made-up text\n".repeat(80);
+            r.frames(20);
+            let after = tall(&r);
+            assert!((after - before).abs() < 1.0, "{what} {before} {after}");
+        }
+    }
+
+    /// Tab goes down the rows, Discard then Open, to the report and Not now.
+    #[test]
+    fn tab_goes_in_reading_order() {
+        let mut r = Rig::new("tab");
+        r.second();
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            key(&mut r, egui::Key::Tab);
+            seen.extend(r.focused().map(str::to_owned));
+        }
+        let from = seen
+            .iter()
+            .position(|s| s == "Discard sample.locus")
+            .unwrap();
+        seen.rotate_left(from);
+        assert_eq!(
+            seen[..4],
+            [
+                "Discard sample.locus",
+                "Open sample.locus",
+                "Discard Never saved",
+                "Open Never saved"
+            ],
+            "{seen:?}"
+        );
     }
 
     /// Discard asks first, with the keyboard on the safe answer.

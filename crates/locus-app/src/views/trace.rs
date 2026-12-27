@@ -31,6 +31,10 @@ use std::sync::Arc;
 const WIDTH: f32 = 392.0;
 /// The margin inside the dialog's own, which makes 24.
 const MARGIN: i8 = 16;
+/// The colour grid (#920): three across fits the hex codes; four rows show.
+const GRID_COLUMNS: usize = 3;
+const GRID_ROWS: usize = 4;
+const GRID_GAP: f32 = 8.0;
 /// The column of labels, and the one of number boxes at the right.
 const LABEL: f32 = 128.0;
 const NUMBER: f32 = 64.0;
@@ -584,8 +588,7 @@ impl AppState {
                                 if t.settings.filters() != filtered
                                     && t.settings.off.take().is_some()
                                 {
-                                    t.reset =
-                                        Some("The ticks were reset because the filters changed");
+                                    t.reset = Some("Ticks reset: the filters changed");
                                 }
                             });
                         });
@@ -605,6 +608,14 @@ impl AppState {
                             )
                         }
                     };
+                    // Said here, where it takes no room of its own (#920).
+                    if let Some(said) = t.reset
+                        && !t.none_ticked()
+                        && t.settings.kind == Kind::Colours
+                    {
+                        status += "\n";
+                        status += said;
+                    }
                     // Only an image scaled to almost nothing (#810). Said here,
                     // where a second line moves nothing (#906).
                     if let Some(Job::Done(tr)) = &t.job
@@ -1050,7 +1061,7 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     });
     s.colours = value;
     if s.colours != before && s.off.take().is_some() {
-        t.reset = Some("The ticks were reset for the new number of colours");
+        t.reset = Some("Ticks reset: new number of colours");
     }
     if !s.chooses() {
         row(ui, "", |ui| {
@@ -1077,41 +1088,68 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
         row(ui, "", weak("Finding colours…"));
         return;
     };
+    colour_grid(ui, t, &palette);
+}
+
+/// The colours to tick, across and then down (#920). Past [`GRID_ROWS`] rows
+/// the grid scrolls inside itself. Each cell leaves room at its right for a
+/// remove button (#921).
+fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
     let mut off = t.settings.off.unwrap_or_else(|| palette.background());
-    for (i, f) in palette.found().iter().enumerate() {
-        row(ui, "", |ui| {
-            let [r, g, b] = f.colour;
-            let side = ui.spacing().interact_size.y * 0.8;
-            let (swatch, _) = ui.allocate_exact_size(vec2(side, side), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(swatch, 2.0, Color32::from_rgb(r, g, b));
-            ui.painter().rect_stroke(
-                swatch,
-                2.0,
-                ui.visuals().widgets.noninteractive.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-            let bit = 1 << f.number;
-            let mut on = off & bit == 0;
-            let name = format!("{} #{r:02x}{g:02x}{b:02x}", i + 1);
-            if crate::theme::checkbox(ui, &mut on, name).changed() {
-                off ^= bit;
-                t.settings.off = Some(off);
-                // The list stays if Outer edge only, which showed it, goes.
-                t.settings.choose = true;
-                t.reset = None;
-            }
-        });
-    }
-    // Always here, so that saying something moves nothing below it (#906).
-    let said = if t.none_ticked() {
-        "Tick at least one colour"
-    } else {
-        t.reset.unwrap_or("")
-    };
-    // Across the window, so the longest fits without widening it.
-    cell(ui, WIDTH, Layout::left_to_right(Align::Center), |ui| {
-        ui.add(egui::Label::new(RichText::new(said).weak()).wrap());
+    let cells: Vec<_> = palette.found().iter().enumerate().collect();
+    let height = ui.spacing().interact_size.y;
+    let gap = 4.0;
+    let rows = cells.len().div_ceil(GRID_COLUMNS).min(GRID_ROWS);
+    let tall = rows as f32 * height + rows.saturating_sub(1) as f32 * gap;
+    let width = (WIDTH - (GRID_COLUMNS - 1) as f32 * GRID_GAP) / GRID_COLUMNS as f32;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(GRID_GAP, gap);
+        egui::ScrollArea::vertical()
+            .id_salt("trace-colours")
+            .max_height(tall)
+            .min_scrolled_height(tall)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                crate::theme::follow_focus_in(ui, |ui| {
+                    for across in cells.chunks(GRID_COLUMNS) {
+                        ui.horizontal(|ui| {
+                            for &(i, f) in across {
+                                cell(ui, width, Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let [r, g, b] = f.colour;
+                                    let side = height * 0.8;
+                                    let (swatch, _) = ui.allocate_exact_size(
+                                        vec2(side, side),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        swatch,
+                                        2.0,
+                                        Color32::from_rgb(r, g, b),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        swatch,
+                                        2.0,
+                                        ui.visuals().widgets.noninteractive.bg_stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let bit = 1 << f.number;
+                                    let mut on = off & bit == 0;
+                                    let name = format!("{} #{r:02x}{g:02x}{b:02x}", i + 1);
+                                    if crate::theme::checkbox(ui, &mut on, name).changed() {
+                                        off ^= bit;
+                                        t.settings.off = Some(off);
+                                        // The list stays if Outer edge only,
+                                        // which showed it, goes.
+                                        t.settings.choose = true;
+                                        t.reset = None;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            });
     });
 }
 
@@ -1613,12 +1651,15 @@ mod tests {
                 continue;
             }
             for said in [
-                "The ticks were reset because the filters changed",
-                "The ticks were reset for the new number of colours",
+                "Ticks reset: the filters changed",
+                "Ticks reset: new number of colours",
             ] {
                 w.app.tools.trace.reset = Some(said);
                 same(&mut w, said);
-                assert!(w.nodes.iter().any(|n| n.0 == said), "{said} isn't shown");
+                assert!(
+                    w.nodes.iter().any(|n| n.0.contains(said)),
+                    "{said} isn't shown"
+                );
             }
             w.app.tools.trace.settings.off = Some(u16::MAX);
             w.settle();
@@ -1721,11 +1762,7 @@ mod tests {
         w.key(egui::Key::ArrowRight);
         assert_eq!(w.app.tools.trace.settings.colours, 4, "{:?}", w.nodes);
         assert_eq!(w.app.tools.trace.settings.off, None);
-        assert!(
-            w.nodes
-                .iter()
-                .any(|n| n.0.starts_with("The ticks were reset"))
-        );
+        assert!(w.nodes.iter().any(|n| n.0.contains("Ticks reset:")));
         w.press("Trace");
         let doc = w.app.document();
         let names: Vec<_> = doc
@@ -1759,7 +1796,7 @@ mod tests {
         assert!(
             w.nodes
                 .iter()
-                .any(|n| n.0 == "The ticks were reset because the filters changed"),
+                .any(|n| n.0.contains("Ticks reset: the filters changed")),
             "{:?}",
             w.nodes
         );
@@ -1796,5 +1833,100 @@ mod tests {
             "Trace ends at {}",
             w.trace_bottom
         );
+    }
+
+    /// `count` flat squares, each a colour of its own.
+    fn squares_png(count: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(40 * count, 40, |x, _| {
+            let i = x / 40;
+            image::Rgba([(i % 4 * 70) as u8, (i / 4 % 4 * 70) as u8, 30, 255])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// #920: the colours go across, then down, three to a row, with nothing
+    /// overlapping or cut off, room left in each cell, and a steady height
+    /// past four rows, in every theme.
+    #[test]
+    fn the_colours_are_a_grid_in_every_theme() {
+        use egui::{Theme, ThemePreference};
+        for (theme, high) in [
+            (Theme::Light, false),
+            (Theme::Dark, false),
+            (Theme::Light, true),
+            (Theme::Dark, true),
+        ] {
+            let mut grid_height = Vec::new();
+            for count in [2_u32, 4, 8, 12, 16] {
+                let mut w = Window::new(&squares_png(count));
+                crate::fonts::install(&w.ctx);
+                crate::theme::install(&w.ctx);
+                w.ctx.set_theme(ThemePreference::from(theme));
+                crate::theme::set_high_contrast(&w.ctx, high);
+                w.height = 900.0;
+                w.app.tools.trace.settings.colours = count as u8;
+                w.app.tools.trace.settings.choose = true;
+                w.settle();
+                w.settle();
+                let what = format!("{theme:?} high={high} {count}");
+                // By number: the tree lists nodes in no order.
+                let mut ticks = w.ticks();
+                assert_eq!(ticks.len(), count as usize, "{what}");
+                ticks.sort_by_key(|t| t.split(' ').next().unwrap().parse::<u32>().unwrap());
+                let at: Vec<_> = ticks.iter().map(|t| w.bounds(t)).collect();
+                for (i, b) in at.iter().enumerate() {
+                    if i % 3 == 0 {
+                        if i > 0 {
+                            assert!(b.y0 >= at[i - 3].y1, "{what}: row below {i}");
+                            assert!((b.x0 - at[0].x0).abs() < 1.0, "{what}: column {i}");
+                        }
+                    } else {
+                        assert!((b.y0 - at[i - 1].y0).abs() < 1.0, "{what}: across {i}");
+                        // The next swatch starts 18 before its tick box.
+                        let room = b.x0 - at[i - 1].x1 - 24.0;
+                        assert!(room >= 18.0, "{what}: {room} beside {i}");
+                    }
+                }
+                let trace = w.bounds("Trace");
+                assert!(at.iter().all(|b| b.x1 <= trace.x1 + 1.0), "{what}: cut off");
+                grid_height.push(w.trace_bottom);
+            }
+            assert!(
+                (grid_height[3] - grid_height[4]).abs() < 1.0,
+                "{theme:?} {high}: past four rows the height holds: {grid_height:?}"
+            );
+        }
+    }
+
+    /// #920: Tab reaches every colour in reading order, and the grid scrolls
+    /// to the one that has the keyboard.
+    #[test]
+    fn tab_goes_through_the_grid_in_order() {
+        let mut w = Window::new(&squares_png(16));
+        w.height = 900.0;
+        w.app.tools.trace.settings.colours = 16;
+        w.app.tools.trace.settings.choose = true;
+        w.settle();
+        w.settle();
+        let mut seen = Vec::new();
+        for _ in 0..80 {
+            w.key(egui::Key::Tab);
+            if let Some(n) = w.nodes.iter().find(|n| n.1 && n.0.contains(" #")) {
+                let number: u32 = n.0.split(' ').next().unwrap().parse().unwrap();
+                seen.push(number);
+                if number == 16 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, (1..=16).collect::<Vec<u32>>());
+        let last = w
+            .ticks()
+            .into_iter()
+            .find(|t| t.starts_with("16 "))
+            .unwrap();
+        assert!(w.bounds(&last).y1 < w.bounds("Trace").y0, "in view");
     }
 }
