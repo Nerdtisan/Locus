@@ -70,7 +70,8 @@ pub(crate) use group_drag::{GroupDrag, MoveWithout};
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{
-    MachinePath, Preview, UPDATING, hatch_ignored, legend, paths as machine_paths, preview_of,
+    LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, Preview, UPDATING, hatch_ignored, legend,
+    paths as machine_paths, preview_of,
 };
 pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;

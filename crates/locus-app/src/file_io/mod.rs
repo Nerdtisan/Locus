@@ -23,6 +23,7 @@ pub(crate) mod work;
 
 use crate::settings::Settings;
 use crate::state::AppState;
+use crate::views::canvas::{LEAVE_OUT, LEAVE_OUT_TIP};
 use locus_doc::{Document, EntityId, OperationKind};
 use locus_export::MachineProfile;
 use locus_export::{Prepared, Severity};
@@ -1706,17 +1707,8 @@ impl FileIo {
                     // Beside the note about them (#877).
                     if shown.covered > 0 {
                         let mut leave_out = canvas.view.leave_out_covered;
-                        if crate::theme::checkbox(ui, &mut leave_out, "Leave out covered lines")
-                            .on_hover_text(
-                                "Trim the parts of Draw lines that filled shapes on layers \
-                                 above hide. In DXF, plotter files and exports for a \
-                                 machine, lines stop at the shape's edge. In SVG and PDF \
-                                 with no machine the picture stays the same: a line stops \
-                                 at the edge, or runs a little way under the shape where \
-                                 that is needed. PNG keeps a line wherever part of its \
-                                 width shows. Your drawing is not changed. Cut, Score and \
-                                 Engrave lines are always written in full.",
-                            )
+                        if crate::theme::checkbox(ui, &mut leave_out, LEAVE_OUT)
+                            .on_hover_text(LEAVE_OUT_TIP)
                             .changed()
                         {
                             canvas.set_leave_out_covered(leave_out);
@@ -3913,6 +3905,83 @@ mod tests {
         files.close_export();
         export_frame(&ctx, &mut files, &mut canvas, Vec::new());
         assert_eq!(canvas.view.machine.len(), shapes);
+    }
+
+    /// #958: the Machine preview pane has the box too, only while something
+    /// is covered; it is the Export window's setting, and says when it
+    /// leaves lines out.
+    #[test]
+    fn the_preview_pane_has_the_same_box_and_says_when_it_leaves_lines_out() {
+        const NOTE: &str = "Covered lines are left out";
+        let settings = Settings::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut pane = crate::views::machine_panel::MachinePanel::default();
+        let mut draw = |canvas: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                pane.ui(ui, canvas, &settings);
+            })
+            .cleared()
+            .platform_output
+            .accesskit_update
+            .map_or_else(Vec::new, |u| u.nodes)
+        };
+        let ticked = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+            named(nodes, LEAVE_OUT).expect("the box").1.toggled()
+                == Some(egui::accesskit::Toggled::True)
+        };
+        let noted = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+            nodes.iter().any(|(_, n)| n.value() == Some(NOTE))
+        };
+
+        // Nothing covered: no box, even with the setting on.
+        let mut plain = AppState::default();
+        plain.set_leave_out_covered(true);
+        plain.set_machine_preview(true);
+        let nodes = draw(&mut plain, Vec::new());
+        assert!(named(&nodes, LEAVE_OUT).is_none() && !noted(&nodes));
+
+        // No machine chosen.
+        let mut canvas = a_line_under_a_cover();
+        canvas.set_machine_preview(true);
+        let shapes = canvas.view.machine.len();
+        let nodes = draw(&mut canvas, Vec::new());
+        assert!(!ticked(&nodes) && !noted(&nodes));
+        let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: named(&nodes, LEAVE_OUT).expect("the box").0,
+            data: None,
+        });
+        draw(&mut canvas, vec![click]);
+        assert!(canvas.view.leave_out_covered);
+        assert!(canvas.view.machine_stale, "made again");
+        canvas.refresh_machine();
+        assert_eq!(canvas.view.machine.len(), shapes + 1, "cut in two");
+        let nodes = draw(&mut canvas, Vec::new());
+        assert!(ticked(&nodes) && noted(&nodes));
+
+        // The Export window shows it ticked, and unticking it there unticks
+        // it here.
+        let mut files = FileIo::new(&ctx, None);
+        files.open_export(&canvas, &settings);
+        let mut window = Vec::new();
+        for _ in 0..3 {
+            window = export_frame(&ctx, &mut files, &mut canvas, Vec::new());
+        }
+        assert!(ticked(&window));
+        press(&ctx, &mut files, &mut canvas, LEAVE_OUT);
+        assert!(!canvas.view.leave_out_covered);
+        let nodes = draw(&mut canvas, Vec::new());
+        assert!(!ticked(&nodes) && !noted(&nodes));
     }
 
     /// #877: the note about hidden ends is for an SVG or PDF with no machine
