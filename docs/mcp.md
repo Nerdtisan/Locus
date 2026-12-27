@@ -6,7 +6,7 @@ Two ways to connect (SPEC §16.2):
 
 | | **App (HTTP)** | **Headless (stdio)** |
 |---|---|---|
-| Runs | inside the open Locus window | `locus-cli mcp --doc file.locus` |
+| Runs | inside the open Locus window | `locus-cli mcp --doc file.lcs` |
 | You see edits live | yes | no (open the file afterwards) |
 | Address | `http://127.0.0.1:47811/mcp` + bearer token | the client starts the process |
 | Asks before changes | yes (your choice of mode) | no: the `--scopes` you pass are the permission |
@@ -36,11 +36,11 @@ The token is made fresh **each time the server starts** (turning it on, or launc
 ## Headless: `locus-cli mcp`
 
 ```
-locus-cli mcp --doc drawing.locus [--scopes read,write,export] [--plugins <dir>]
+locus-cli mcp --doc drawing.lcs [--scopes read,write,export] [--plugins <dir>]
 ```
 
 - `--scopes` defaults to `read`. Add `write` to let the AI edit, `export` to let it export. There is no prompt: passing a scope is your permission for that session.
-- With `write`, a `save` tool writes `drawing.locus` (temp file + rename, so a failed save never damages it). If the file doesn't exist yet, the session starts with a new document.
+- With `write`, a `save` tool writes `drawing.lcs` (temp file + rename, so a failed save never damages it). If the file doesn't exist yet, the session starts with a new document.
 - `export` returns the file's contents to the client; it never writes a file.
 - `--plugins <dir>` makes installed generator, modifier and exporter plugins available.
 
@@ -59,7 +59,7 @@ claude mcp add --transport http locus http://127.0.0.1:47811/mcp --header "Autho
 Headless, on a file:
 
 ```
-claude mcp add locus -- locus-cli mcp --doc /path/to/drawing.locus --scopes read,write
+claude mcp add locus -- locus-cli mcp --doc /path/to/drawing.lcs --scopes read,write
 ```
 
 Or in a project's `.mcp.json`:
@@ -85,7 +85,7 @@ Claude Desktop's config file runs local servers over stdio, so use the headless 
   "mcpServers": {
     "locus": {
       "command": "C:\\path\\to\\locus-cli.exe",
-      "args": ["mcp", "--doc", "C:\\Users\\you\\Documents\\drawing.locus", "--scopes", "read,write,export"]
+      "args": ["mcp", "--doc", "C:\\Users\\you\\Documents\\drawing.lcs", "--scopes", "read,write,export"]
     }
   }
 }
@@ -115,7 +115,7 @@ or headless:
   "mcpServers": {
     "locus": {
       "command": "locus-cli",
-      "args": ["mcp", "--doc", "/path/to/drawing.locus", "--scopes", "read,write"]
+      "args": ["mcp", "--doc", "/path/to/drawing.lcs", "--scopes", "read,write"]
     }
   }
 }
@@ -200,7 +200,7 @@ Units are millimetres; **angles in tool arguments and results are degrees**. Poi
 | `save` | write | Headless only: save to the `--doc` file |
 | `export` | export | `svg`, `pdf`, `dxf` or a plugin format; returns the file |
 
-Resources: `locus://document` (the `.locus` text), `locus://layers`, `locus://plugins`.
+Resources: `locus://document` (the drawing file's text), `locus://layers`, `locus://plugins`.
 
 Example `add_entities` call: a 40 × 20 rectangle with its constraints, in one undo step:
 

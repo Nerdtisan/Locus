@@ -1,3 +1,4 @@
+*.lcs text eol=lf
 *.locus text eol=lf
 # PDF xref offsets are byte positions: never rewrite line endings.
 crates/*/tests/fixtures/**/*.pdf binary

@@ -120,6 +120,20 @@ const MAX_RECENT: usize = 10;
 
 /// Something that replaces the open document, so it needs the
 /// unsaved-changes guard first.
+/// An answered "Unsaved changes" question, done two frames later (#957). A
+/// file window holds up the frame that opens it, so one opened from the
+/// frame that drew the question leaves the question painted behind it, and
+/// still there after a file is chosen, as if it were being asked again.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Answered {
+    action: Action,
+    /// The drawing as it was when the answer was given.
+    held: Box<Document>,
+    /// A frame without the question has been drawn.
+    cleared: bool,
+}
+
 #[derive(Debug)]
 enum Action {
     New,
@@ -246,6 +260,9 @@ pub struct FileIo {
     /// A large image waiting for "Import downsampled" (#533).
     large_image: Option<LargeImage>,
     pending: Option<Action>,
+    /// What the question was answered to go on with (#957).
+    #[cfg(not(target_arch = "wasm32"))]
+    answered: Option<Answered>,
     /// The user just asked again: bring the question to the front (#712).
     pending_front: bool,
     /// The open pre-export panel (SPEC §8 Validation, #128).
@@ -372,6 +389,8 @@ impl FileIo {
             reference_kind: Insert::Any,
             large_image: None,
             pending: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            answered: None,
             pending_front: false,
             export: None,
             export_front: false,
@@ -785,7 +804,7 @@ impl FileIo {
         canvas.document() != &self.baseline
     }
 
-    /// Opens a `.locus` file named on the command line (a file-association
+    /// Opens a drawing named on the command line (a file-association
     /// double-click, packaging #245). Nothing is open yet, so no guard is
     /// needed; a bad file shows the usual error dialog.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1291,6 +1310,40 @@ impl FileIo {
         self.web.pick_reference(kind.accept());
     }
 
+    /// Insert ▸ Locus drawing… (#942): another drawing added to this one, as
+    /// one undo step. It is read as Open reads it, and only read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_insert_drawing(&mut self, canvas: &mut AppState) {
+        let Some(path) = pick_open() else {
+            return;
+        };
+        match read_document(&path) {
+            Ok((doc, note)) => self.insert_drawing(canvas, &doc, note),
+            Err(msg) => self.error = Some(msg),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin_insert_drawing(&mut self, _canvas: &mut AppState) {
+        self.web.pick_drawing();
+    }
+
+    /// The command is sent the drawing as read, so a picture that failed the
+    /// check in reading is already gone from it.
+    fn insert_drawing(&mut self, canvas: &mut AppState, doc: &Document, note: Option<String>) {
+        let result = locus_doc::file::save(doc)
+            .map_err(|e| e.to_string())
+            .and_then(|text| canvas.begin_place(text).map_err(|e| e.to_string()));
+        match result {
+            Ok(applied) => {
+                if let Some(line) = insert_line(applied.inserted.as_ref(), note) {
+                    canvas.say(line);
+                }
+            }
+            Err(e) => self.error = Some(format!("Could not insert the drawing: {e}.")),
+        }
+    }
+
     /// Import `bytes`, or ask first when the document would keep a smaller
     /// copy of an image (#533).
     fn take_reference(&mut self, canvas: &mut AppState, name: String, bytes: Vec<u8>) {
@@ -1405,10 +1458,7 @@ impl FileIo {
                 return false;
             }
         };
-        let name = self
-            .name
-            .clone()
-            .unwrap_or_else(|| "untitled.locus".to_owned());
+        let name = self.name.clone().unwrap_or_else(untitled);
         web::Web::download(&name, text.as_bytes(), "application/octet-stream");
         self.name = Some(name);
         self.baseline = canvas.document().clone();
@@ -1422,9 +1472,16 @@ impl FileIo {
         let path = match (&self.path, force_dialog) {
             (Some(p), false) => p.clone(),
             _ => {
-                let name = self.name.as_deref().unwrap_or("untitled.locus");
+                // With a path this is Save As, which offers the new ending.
+                // Without one, a recovered `.locus` drawing keeps its name,
+                // so that it goes back over its own file (#943).
+                let name = match (&self.path, &self.name) {
+                    (Some(_), Some(name)) => save_as_name(name),
+                    (None, Some(name)) => name.clone(),
+                    (_, None) => untitled(),
+                };
                 let folder = self.was_at.as_deref().and_then(Path::parent);
-                let Some(p) = pick_save_in(folder, name, "locus", "Locus document") else {
+                let Some(p) = pick_save_drawing(folder, &name) else {
                     return false;
                 };
                 p
@@ -1963,6 +2020,12 @@ impl FileIo {
                     self.take_reference(canvas, name, bytes);
                 }
                 web::Msg::PickedReference(Ok(None)) => {}
+                web::Msg::PickedDrawing(Ok(Some((_, text)))) => match parse_document(&text) {
+                    Ok((doc, note)) => self.insert_drawing(canvas, &doc, note),
+                    Err(e) => self.error = Some(format!("Could not open the file: {e}.")),
+                },
+                web::Msg::PickedDrawing(Ok(None)) => {}
+                web::Msg::PickedDrawing(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedProfile(Ok(Some((_, text)))) => {
                     match profiles::import(&text, settings) {
                         Ok(id) => self.profiles.imported(id),
@@ -2004,7 +2067,43 @@ impl FileIo {
         self.web.tick_autosave(now, canvas.document());
     }
 
+    /// Go on with what "Unsaved changes" was asked about.
+    fn answer(&mut self, ctx: &egui::Context, canvas: &mut AppState, action: Action) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = canvas;
+            self.answered = Some(Answered {
+                action,
+                held: Box::new(canvas.document().clone()),
+                cleared: false,
+            });
+            ctx.request_repaint();
+        }
+        // The browser's file picker needs the click itself.
+        #[cfg(target_arch = "wasm32")]
+        self.perform(ctx, canvas, action);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_answer(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        let Some(mut answered) = self.answered.take() else {
+            return;
+        };
+        if !answered.cleared {
+            answered.cleared = true;
+            self.answered = Some(answered);
+            ctx.request_repaint();
+        } else if *canvas.document() != *answered.held {
+            // Changed since the answer, by an MCP client say: ask again.
+            self.request(ctx, canvas, answered.action);
+        } else {
+            self.perform(ctx, canvas, answered.action);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context, canvas: &mut AppState, settings: &mut Settings) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_answer(ctx, canvas);
         self.export_panel(ctx, canvas, settings);
         self.profile_manager(ctx, settings);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2041,7 +2140,7 @@ impl FileIo {
                     || (!matches!(action, Action::Quit) || self.profiles.save_edits(settings))
                         && (!self.dirty(canvas) || self.save(canvas, false)))
             {
-                self.perform(ctx, canvas, action);
+                self.answer(ctx, canvas, action);
             }
         }
         if let Some(msg) = self.notice.clone() {
@@ -2613,8 +2712,72 @@ fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_open() -> Option<PathBuf> {
     crate::owner::file_dialog()
-        .add_filter("Locus document", &["locus"])
+        .add_filter(FILTER, &open_extensions())
         .pick_file()
+}
+
+/// The file windows' name for drawings (§10).
+#[cfg(not(target_arch = "wasm32"))]
+const FILTER: &str = "Locus drawing";
+
+/// Open's filter: both endings. Linux file windows match capitals exactly.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_extensions() -> Vec<String> {
+    let mut all: Vec<String> = locus_doc::file::EXTENSIONS
+        .iter()
+        .map(|&e| e.to_owned())
+        .collect();
+    if cfg!(target_os = "linux") {
+        all.extend(locus_doc::file::EXTENSIONS.map(str::to_ascii_uppercase));
+    }
+    all
+}
+
+/// Save for a drawing: `.lcs` unless another ending is typed or chosen. The
+/// first choice lists both, so a typed `.locus` is left as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_save_drawing(folder: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let mut dialog = crate::owner::file_dialog();
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    let path = dialog
+        .add_filter(FILTER, &locus_doc::file::EXTENSIONS)
+        .add_filter(
+            "Locus drawing, .locus ending",
+            &locus_doc::file::EXTENSIONS[1..],
+        )
+        .set_file_name(name)
+        .save_file()?;
+    Some(with_ending(path, locus_doc::file::EXTENSION))
+}
+
+/// A name typed with no ending gets `ext`; some platforms don't add it.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_ending(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_none() {
+        path.with_extension(ext)
+    } else {
+        path
+    }
+}
+
+/// What Save As offers for the drawing called `name`.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_as_name(name: &str) -> String {
+    let path = Path::new(name);
+    if locus_doc::file::is_drawing(path) {
+        path.with_extension(locus_doc::file::EXTENSION)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The name of a drawing never saved.
+fn untitled() -> String {
+    format!("untitled.{}", locus_doc::file::EXTENSION)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2633,15 +2796,51 @@ fn pick_save_in(folder: Option<&Path>, name: &str, ext: &str, filter: &str) -> O
         .add_filter(filter, &[ext])
         .set_file_name(name)
         .save_file()?;
-    // Some platforms don't append the filter's extension.
-    Some(if path.extension().is_none() {
-        path.with_extension(ext)
-    } else {
-        path
-    })
+    Some(with_ending(path, ext))
 }
 
-/// Parse `.locus` text to open it. A picture's SVG that fails the #673
+/// The one line said after an insert: whatever was changed on the way in,
+/// or nothing.
+fn insert_line(
+    notes: Option<&locus_doc::insert::InsertNotes>,
+    note: Option<String>,
+) -> Option<String> {
+    let count = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    let mut parts = Vec::new();
+    if let Some(n) = notes {
+        parts.extend(count(n.renamed_layers, "layer renamed", "layers renamed"));
+        for (old, new) in n.renamed_parameters.iter().take(3) {
+            parts.push(format!("parameter {old} is now {new}"));
+        }
+        parts.extend(count(
+            n.renamed_parameters.len().saturating_sub(3),
+            "more parameter renamed",
+            "more parameters renamed",
+        ));
+        parts.extend(count(n.renamed_brushes, "brush renamed", "brushes renamed"));
+        parts.extend(count(n.fixed_points, "fixed point", "fixed points"));
+        if n.other_machine {
+            parts.push("this drawing's machine is kept".to_owned());
+        }
+        if n.layers_interact_differs {
+            parts.push("layers cut each other as set here".to_owned());
+        }
+        if n.keep_overlaps_differs {
+            parts.push("stroke overlaps follow this drawing".to_owned());
+        }
+    }
+    let mut line = (!parts.is_empty()).then(|| format!("Inserted: {}.", parts.join("; ")));
+    if let Some(note) = note {
+        line = Some(line.map_or_else(|| note.clone(), |l| format!("{l} {note}")));
+    }
+    line
+}
+
+/// Parse drawing text to open it. A picture's SVG that fails the #673
 /// checks again (the file is untrusted) is dropped, not the file: the
 /// picture shows at normal quality, with a note saying so (#682).
 fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::file::FileError> {
@@ -2661,7 +2860,7 @@ fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::f
     Ok((doc, note))
 }
 
-/// Read and parse a `.locus` file, with [`parse_document`]'s note. Messages
+/// Read and parse a drawing file, with [`parse_document`]'s note. Messages
 /// are safe to show (no paths).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_document(path: &Path) -> Result<(Document, Option<String>), String> {
@@ -2903,6 +3102,92 @@ mod tests {
         assert!(files.error.is_some());
     }
 
+    /// #943: saving a drawing opened from a `.locus` file writes that file and
+    /// no other; only Save As offers the new ending.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_locus_drawing_saved_again_stays_one_file() {
+        let dir = scratch("endings");
+        let old = dir.join("plate.locus");
+        write_document(&old, &sample()).unwrap();
+        let mut canvas = AppState::default();
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        files.open_path(&mut canvas, old.clone());
+        assert!(files.save(&canvas, false));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["plate.locus"]);
+        assert_eq!(files.path.as_deref(), Some(old.as_path()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_drawing_is_named_lcs_unless_another_ending_is_typed() {
+        assert_eq!(untitled(), "untitled.lcs");
+        assert_eq!(save_as_name("plate.locus"), "plate.lcs");
+        assert_eq!(save_as_name("Plate.LOCUS"), "Plate.lcs");
+        assert_eq!(save_as_name("plate.lcs"), "plate.lcs");
+        assert_eq!(save_as_name("plate.v2"), "plate.v2");
+        for (typed, saved) in [
+            ("plate", "plate.lcs"),
+            ("plate.locus", "plate.locus"),
+            ("plate.lcs", "plate.lcs"),
+        ] {
+            assert_eq!(with_ending(typed.into(), "lcs"), PathBuf::from(saved));
+        }
+        let open = open_extensions();
+        assert!(open.iter().any(|e| e == "lcs") && open.iter().any(|e| e == "locus"));
+    }
+
+    /// #942: what came in is selected, one line says what changed, and a
+    /// drawing that can't be used leaves this one as it was.
+    #[test]
+    fn an_inserted_drawing_is_selected_and_said_in_one_line() {
+        let ctx = egui::Context::default();
+        let mut files = FileIo::new(&ctx, None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        let before = canvas.document().entities().len();
+        files.insert_drawing(&mut canvas, &sample(), None);
+        let added = canvas.document().entities().len() - before;
+        assert_eq!(added, sample().entities().len());
+        assert_eq!(canvas.selection.items.len(), added);
+        assert!(files.error.is_none());
+        let said = canvas.doc.notice.clone().expect("the rename is said");
+        assert!(said.starts_with("Inserted: "), "{said}");
+        assert!(!said.contains('\n'), "{said}");
+        canvas.undo();
+        assert_eq!(canvas.document().entities().len(), before);
+
+        let held = canvas.document().clone();
+        files.insert_drawing(&mut canvas, &Document::new(), None);
+        assert_eq!(*canvas.document(), held);
+        let error = files.error.take().expect("the refusal is shown");
+        assert!(
+            error.starts_with("Could not insert the drawing:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_when_nothing_was_changed() {
+        let none = locus_doc::insert::InsertNotes::default();
+        assert_eq!(insert_line(Some(&none), None), None);
+        let notes = locus_doc::insert::InsertNotes {
+            renamed_layers: 2,
+            renamed_parameters: vec![("w".to_owned(), "w_2".to_owned())],
+            fixed_points: 1,
+            other_machine: true,
+            ..none
+        };
+        assert_eq!(
+            insert_line(Some(&notes), None).unwrap(),
+            "Inserted: 2 layers renamed; parameter w is now w_2; 1 fixed point; this drawing's machine is kept."
+        );
+    }
+
     /// #838: an inserted image is centred on the origin, and all of it is on
     /// show: the view moves only if it wasn't already.
     #[test]
@@ -3083,6 +3368,79 @@ mod tests {
             geom: Geom::Line { start, end },
         });
         canvas
+    }
+
+    /// #957: the question is asked once, and what was asked about is done
+    /// only after a frame without it; a change made in between asks again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unsaved_changes_are_asked_about_once() {
+        for changed in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut files = FileIo::new(&ctx, None);
+            let mut canvas = AppState::default();
+            canvas.load(sample());
+            let mut settings = Settings::default();
+            let dirty = canvas.document().clone();
+            let mut frame = |files: &mut FileIo, canvas: &mut AppState, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    files.dialogs(&ctx, canvas, &mut settings);
+                })
+                .cleared()
+                .platform_output
+                .accesskit_update
+                .map_or_else(Vec::new, |u| u.nodes)
+            };
+            files.request(&ctx, &mut canvas, Action::New);
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = frame(&mut files, &mut canvas, Vec::new());
+            }
+            let button = named(&nodes, "Don't save").expect("asked").0;
+            let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: button,
+                data: None,
+            });
+            frame(&mut files, &mut canvas, vec![click]);
+            let next = frame(&mut files, &mut canvas, Vec::new());
+            assert!(named(&next, "Don't save").is_none(), "gone first");
+            assert_eq!(*canvas.document(), dirty, "not done yet");
+            if changed {
+                canvas.apply_reporting(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: Geom::Point {
+                        pos: Vec2::new(7.0, 7.0),
+                    },
+                });
+            }
+            let mut asked = 0;
+            for _ in 0..6 {
+                let nodes = frame(&mut files, &mut canvas, Vec::new());
+                asked += usize::from(named(&nodes, "Don't save").is_some());
+            }
+            if changed {
+                assert!(asked > 0, "asked about the new change");
+                assert!(files.pending.is_some());
+                assert_ne!(*canvas.document(), Document::new());
+            } else {
+                assert_eq!(asked, 0, "asked once");
+                assert_eq!(*canvas.document(), Document::new());
+            }
+        }
     }
 
     /// One frame of the export window; the AccessKit nodes it showed.

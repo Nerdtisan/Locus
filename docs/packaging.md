@@ -39,7 +39,7 @@ Artefacts: `Locus-<version>-windows-setup.exe` (Inno Setup 7.1.1) and
 `Locus-<version>-windows-portable.zip` (`locus.exe`, `locus-cli.exe`, licence, notices).
 
 The installer is **per-user** (no admin rights; installs to `%LOCALAPPDATA%\Programs\Locus`),
-adds a Start menu entry, registers the `.locus` and `.locusplugin` file types under
+adds a Start menu entry, registers the `.lcs`, `.locus` and `.locusplugin` file types under
 `HKCU\Software\Classes`, and has an uninstaller (Settings > Apps) that removes the files and the
 registry keys. Double-clicking a `.locus` file runs `locus.exe "<file>"`, which opens it.
 `.locusplugin` is registered so Windows recognises the type; the app does not yet install a plugin
@@ -59,7 +59,7 @@ file gains reputation, and disappears with an Authenticode certificate (see Sign
 
 Artefact: `Locus-<version>-macos-universal.dmg` containing `Locus.app` (arm64 + x86_64, built
 natively on a macOS runner and joined with `lipo`), an `Applications` shortcut and a short
-"READ ME FIRST". The bundle has an icon, an `Info.plist` declaring the `.locus` document type
+"READ ME FIRST". The bundle has an icon, an `Info.plist` declaring the `.lcs` / `.locus` document type
 (UTI `io.github.nerdtisan.locus.document`) and `.locusplugin`, and carries `locus-cli` in
 `Contents/Resources`. It is ad-hoc signed (required for arm64 to run) but **not** Developer-ID
 signed or notarised; both steps are stubbed in the workflow for a future Apple account
@@ -82,7 +82,7 @@ Privacy & Security > **Open Anyway**; or `xattr -dr com.apple.quarantine /Applic
 
 Artefacts: `Locus-<version>-linux-x86_64.AppImage` (appimagetool 1.9.1) and
 `locus_<version>_amd64.deb`. Both are built from the same staged tree
-(`packaging/linux/stage.sh`): `locus` and `locus-cli`, a desktop entry, MIME types for `.locus`
+(`packaging/linux/stage.sh`): `locus` and `locus-cli`, a desktop entry, MIME types for `.lcs`, `.locus`
 and `.locusplugin`, and the icon (SVG plus 48/256/512 px PNGs). The binaries are built in the
 Debian 12 dev container, so they need glibc 2.36 or newer.
 

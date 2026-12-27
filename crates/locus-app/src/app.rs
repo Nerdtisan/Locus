@@ -294,7 +294,7 @@ impl App {
         }
     }
 
-    /// Opens the first command-line argument that names a `.locus` file, as
+    /// Opens the first command-line argument that names a drawing file, as
     /// the OS passes one on a file-association double-click (packaging #245).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_startup_file(&mut self, args: impl Iterator<Item = String>) {
@@ -566,6 +566,8 @@ impl App {
             ) {
                 crate::dialog::window_coming(ctx);
             }
+            // A file is saved, exported or inserted as it is shown (#942).
+            self.state.accept_place();
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -607,6 +609,7 @@ impl App {
                 Shell::InsertReference(kind) => {
                     self.files.begin_import_reference(&mut self.state, kind);
                 }
+                Shell::InsertDrawing => self.files.begin_insert_drawing(&mut self.state),
                 Shell::InstallPlugin => self.plugins.open_install(),
                 Shell::PluginManager => self.plugins.open_manager(),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1511,6 +1514,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if ctx.input(|i| i.raw.viewport().close_requested()) {
+                self.state.accept_place();
+            }
             self.files.close_requested(ctx, &self.state);
             self.files.recovery_tick(ctx, &mut self.state);
         }
@@ -2446,7 +2452,7 @@ fn recovery_asked(args: impl Iterator<Item = String>) -> Option<std::path::PathB
         .map(std::path::PathBuf::from)
 }
 
-/// The first argument (after the program name) naming a `.locus` file.
+/// The first argument (after the program name) naming a drawing file (§10).
 #[cfg(not(target_arch = "wasm32"))]
 fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf> {
     let mut args = args.skip(1);
@@ -2458,9 +2464,7 @@ fn startup_file(args: impl Iterator<Item = String>) -> Option<std::path::PathBuf
             continue;
         }
         let p = std::path::PathBuf::from(a);
-        if p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("locus"))
-        {
+        if locus_doc::file::is_drawing(&p) {
             return Some(p);
         }
     }
@@ -2480,11 +2484,15 @@ mod startup_tests {
     }
 
     #[test]
-    fn picks_the_locus_file_and_skips_flags_and_program() {
+    fn picks_the_drawing_and_skips_flags_and_program() {
         let got = startup_file(args(&["locus", "--stress", "dir/Plate.LOCUS", "b.locus"]));
         assert_eq!(got.unwrap().file_name().unwrap(), "Plate.LOCUS");
         assert!(startup_file(args(&["plate.locus"])).is_none()); // argv[0]
-        assert!(startup_file(args(&["locus", "x.svg"])).is_none());
+        assert!(startup_file(args(&["locus", "x.svg", "y.locusbrush"])).is_none());
+        for name in ["a.lcs", "A.LCS", "a.locus"] {
+            let got = startup_file(args(&["locus", name]));
+            assert_eq!(got.unwrap().to_str(), Some(name));
+        }
     }
 
     /// #667: `--data-dir` takes the next argument, even one named `.locus`.

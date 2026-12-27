@@ -36,7 +36,7 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 pub enum FileError {
     #[error("file is too large ({0} bytes)")]
     TooLarge(usize),
-    #[error("not a valid .locus file: {0}")]
+    #[error("not a valid Locus drawing: {0}")]
     Parse(String),
     #[error("file format version {found} is newer than this build understands ({supported})")]
     FutureVersion { found: u32, supported: u32 },
@@ -2407,7 +2407,20 @@ fn v15_to_latest(f: FileV15) -> FileV30 {
     )))))
 }
 
-/// Serialise to `.locus` text.
+/// The ending a new drawing is saved with (§10).
+pub const EXTENSION: &str = "lcs";
+
+/// Every ending a drawing may have, the default first (§10, #943). The
+/// contents are the same whichever it is.
+pub const EXTENSIONS: [&str; 2] = [EXTENSION, "locus"];
+
+/// Whether `path` is named as a drawing, in any capitals.
+pub fn is_drawing(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Serialise to drawing text.
 ///
 /// # Errors
 /// [`FileError::Unsaveable`] if the document holds NaN/inf (ADR-0004 rule 2) or
@@ -2451,7 +2464,7 @@ pub fn save(doc: &Document) -> Result<String, FileError> {
     Ok(text)
 }
 
-/// Parse `.locus` text, migrating older versions, and validate the result.
+/// Parse drawing text, migrating older versions, and validate the result.
 ///
 /// # Errors
 /// A [`FileError`] for malformed, too-new, or internally inconsistent files.
@@ -6453,5 +6466,30 @@ mod tests {
         doc.constraints
             .insert(ConstraintId::new(some_entity.get()), c);
         assert!(matches!(validate(&doc), Err(FileError::Invalid(_))));
+    }
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::is_drawing;
+    use std::path::Path;
+
+    /// #943: both endings, in any capitals, and nothing that only looks alike.
+    #[test]
+    fn drawings_end_in_lcs_or_locus() {
+        for name in ["a.lcs", "a.LCS", "a.locus", "a.Locus", "dir.x/a.b.lcs"] {
+            assert!(is_drawing(Path::new(name)), "{name}");
+        }
+        for name in [
+            "a.locusbrush",
+            "a.locuslib",
+            "a.locusplugin",
+            "a.lcsx",
+            "a.svg",
+            "lcs",
+            ".lcs",
+        ] {
+            assert!(!is_drawing(Path::new(name)), "{name}");
+        }
     }
 }
