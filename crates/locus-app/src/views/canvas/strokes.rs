@@ -21,6 +21,14 @@ use std::collections::{BTreeMap, HashMap};
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
 const TOL: f64 = 0.005;
 
+/// The tolerance a hairline's centreline is flattened to at `px_per_mm`, mm:
+/// under a quarter of a pixel, never finer than [`TOL`]. Thousands of small
+/// circles at the mesh's own tolerance made 450,000 points to tessellate
+/// every frame (#732). A power of two, so a small zoom keeps the lines made.
+fn hair_tol(px_per_mm: f64) -> f64 {
+    (0.25 / px_per_mm).log2().floor().exp2().max(TOL)
+}
+
 /// Narrower than this many pixels, a plain or dashed stroke shows as a
 /// one-pixel line faded by its width (#617): its triangles would fall
 /// between the samples and parts of the line would vanish.
@@ -80,8 +88,9 @@ struct Drawn {
     ink: bool,
     layer: LayerId,
     /// Each one's centrelines (dashes apart) in world mm, made the first
-    /// time it shows as a hairline.
+    /// time it shows as a hairline, to `centre_tol`.
     centre: Vec<Option<Vec<Vec<Vec2>>>>,
+    centre_tol: f64,
 }
 
 impl Drawn {
@@ -288,6 +297,7 @@ impl StrokeMesh {
                 ink: matches!(l.operation, Operation::Draw),
                 layer,
                 centre: Vec::new(),
+                centre_tol: 0.0,
             };
             self.drawn.push((id, drawn));
         }
@@ -295,6 +305,7 @@ impl StrokeMesh {
             match was.remove(id) {
                 Some(old) if old.of == d.of => {
                     (d.tris, d.meshed, d.centre) = (old.tris, old.meshed, old.centre);
+                    d.centre_tol = old.centre_tol;
                 }
                 _ => d.centre.resize(d.of.len(), None),
             }
@@ -352,16 +363,21 @@ impl StrokeMesh {
         keep: impl Fn(LayerId) -> bool,
     ) -> Vec<(&[Vec<Vec2>], Color32)> {
         let mut out = Vec::new();
+        let tol = hair_tol(px_per_mm);
         for (_, d) in &mut self.drawn {
             if (kerfs && d.ink) || !keep(d.layer) {
                 continue;
             }
             let ([r, g, b], opacity) = (d.colour, d.alpha());
+            if d.centre_tol != tol {
+                d.centre.iter_mut().for_each(|c| *c = None);
+                d.centre_tol = tol;
+            }
             for (of, centre) in d.of.iter().zip(&mut d.centre) {
                 if !of.hairline(px_per_mm) {
                     continue;
                 }
-                let centre = centre.get_or_insert_with(|| centrelines(of));
+                let centre = centre.get_or_insert_with(|| centrelines(of, tol));
                 let a = (of.width * px_per_mm / HAIRLINE_PX).clamp(0.0, 1.0);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let a = (a * opacity * 255.0).round() as u8;
@@ -375,8 +391,9 @@ impl StrokeMesh {
     }
 }
 
-/// An object's centrelines in world mm: its dashes, or its whole paths.
-fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
+/// An object's centrelines in world mm, to `tol`: its dashes, or its whole
+/// paths.
+fn centrelines(of: &Of, tol: f64) -> Vec<Vec<Vec2>> {
     let limits = Limits::default();
     let mut out = Vec::new();
     for c in &of.chains {
@@ -387,7 +404,7 @@ fn centrelines(of: &Of) -> Vec<Vec<Vec2>> {
         for r in runs {
             let mut pts: Vec<Vec2> = Vec::new();
             for seg in &r.segs {
-                seg.flatten_into(TOL, &mut pts);
+                seg.flatten_into(tol, &mut pts);
             }
             // `flatten_into` leaves each piece's end to the next one.
             if let Some(last) = r.segs.last() {
@@ -1401,6 +1418,58 @@ mod tests {
         // At 20 px/mm both are triangles again.
         assert!(m.hairlines(false, 20.0, |_| true).is_empty());
         assert_eq!(m.parts(false, 20.0).count(), 2);
+    }
+
+    /// #732: a hairline is flattened for the screen, not to the mesh's
+    /// tolerance: thousands of small circles are tessellated every frame.
+    #[test]
+    fn hairlines_have_only_the_points_the_screen_shows() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(Operation::Draw),
+                ..locus_doc::LayerProps::default()
+            },
+        })
+        .unwrap();
+        let add = |ed: &mut Editor, style: Style, geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style,
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(&mut ed, Style::default(), Geom::Point { pos: Vec2::ZERO });
+        let thin = Style {
+            width: 0.01,
+            ..Style::default()
+        };
+        add(&mut ed, thin, Geom::Circle { center, radius: 5.0 });
+        let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
+        let mut m = StrokeMesh::default();
+        m.refresh(1, ed.document(), &scene);
+        // The most a chord of the circle's hairline strays from it, in
+        // pixels, and how many points it has.
+        let mut at = |px_per_mm: f64| {
+            let hair = m.hairlines(false, px_per_mm, |_| true);
+            let pts = &hair[0].0[0];
+            let sag = pts
+                .windows(2)
+                .map(|w| 5.0 - ((w[0] + w[1]) * 0.5).length())
+                .fold(0.0, f64::max);
+            (sag * px_per_mm, pts.len())
+        };
+        let (sag, far) = at(1.0);
+        assert!(sag <= 0.25 && far <= 20, "{sag} px, {far} points");
+        // Zoomed in, the same circle is made again, with more.
+        let (sag, near) = at(40.0);
+        assert!(sag <= 0.25 && near > far, "{sag} px, {near} points");
+        assert_eq!(at(1.0).1, far);
     }
 
     /// #617: the canvas loses no line at 3 to 40 px/mm: a 0.1 mm line, a
