@@ -238,6 +238,12 @@ impl Sketcher {
         self.editor.document()
     }
 
+    /// [`Editor::revision`].
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.editor.revision()
+    }
+
     /// The editor, for history queries (undo/redo labels).
     #[must_use]
     pub fn editor(&self) -> &Editor {

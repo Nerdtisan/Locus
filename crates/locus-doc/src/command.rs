@@ -2773,10 +2773,39 @@ pub struct History {
     pub current: usize,
 }
 
+/// The editor's document, with a number that changes whenever it is borrowed
+/// to be changed. Mutable access is the only way in, so none is missed.
+#[derive(Debug, Clone)]
+struct Tracked {
+    doc: Document,
+    revision: u64,
+}
+
+/// A number no document has had yet, in any editor.
+fn next_revision() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl std::ops::Deref for Tracked {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.doc
+    }
+}
+
+impl std::ops::DerefMut for Tracked {
+    fn deref_mut(&mut self) -> &mut Document {
+        self.revision = next_revision();
+        &mut self.doc
+    }
+}
+
 /// A document plus its undo/redo history: the only way to change a document.
 #[derive(Debug, Clone)]
 pub struct Editor {
-    doc: Document,
+    doc: Tracked,
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,
     /// Re-runs modifier plugins when their sources change (#184); none in
@@ -2794,7 +2823,10 @@ impl Editor {
     #[must_use]
     pub fn new(doc: Document) -> Self {
         Self {
-            doc,
+            doc: Tracked {
+                doc,
+                revision: next_revision(),
+            },
             undo: Vec::new(),
             redo: Vec::new(),
             runner: None,
@@ -2816,10 +2848,18 @@ impl Editor {
         &self.doc
     }
 
+    /// Two equal numbers mean the same document: every change, and every
+    /// other editor, has its own. So an answer worked out from the whole
+    /// document can be kept while this stays (#732).
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.doc.revision
+    }
+
     /// Give up the history and take the document.
     #[must_use]
     pub fn into_document(self) -> Document {
-        self.doc
+        self.doc.doc
     }
 
     /// Apply a command as one undo step. Atomic: on error the document is
@@ -3062,7 +3102,7 @@ impl Editor {
 
     /// The document as it was before the newest step.
     pub(crate) fn before_step(&self) -> Document {
-        let mut before = self.doc.clone();
+        let mut before = self.doc.doc.clone();
         for p in self.undo.last().iter().flat_map(|t| t.patches.iter().rev()) {
             p.set(&mut before, false);
         }
@@ -3074,6 +3114,7 @@ impl Editor {
     /// redo do. `read` gets a shared borrow, so it can't change what is put
     /// back.
     pub(crate) fn read_before_step<T>(&mut self, read: impl FnOnce(&Document) -> T) -> T {
+        let revision = self.doc.revision;
         let patches = self.undo.last().map_or(&[][..], |t| t.patches.as_slice());
         for p in patches.iter().rev() {
             p.set(&mut self.doc, false);
@@ -3082,6 +3123,8 @@ impl Editor {
         for p in patches {
             p.set(&mut self.doc, true);
         }
+        // All put back: it is the document it was.
+        self.doc.revision = revision;
         out
     }
 
@@ -4175,5 +4218,39 @@ mod tests {
                 assert_ne!(ed.document().recipe_order(), before, "{id:?} moved");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    /// #732: the app keeps an answer while the revision stays.
+    #[test]
+    fn every_change_and_every_editor_has_its_own_revision() {
+        let mut ed = Editor::new(Document::new());
+        assert_ne!(ed.revision(), Editor::new(Document::new()).revision());
+        let mut seen = vec![ed.revision()];
+        let mut next = |ed: &Editor, what: &str| {
+            assert!(!seen.contains(&ed.revision()), "{what}");
+            seen.push(ed.revision());
+        };
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point {
+                pos: locus_geom::Vec2::ZERO,
+            },
+        })
+        .unwrap();
+        next(&ed, "a command");
+        let at = ed.revision();
+        let _ = ed.document().next_id();
+        assert_eq!(ed.revision(), at, "reading");
+        ed.undo().unwrap();
+        next(&ed, "undo");
+        ed.redo().unwrap();
+        next(&ed, "redo");
     }
 }
