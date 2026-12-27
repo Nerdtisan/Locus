@@ -63,7 +63,8 @@ fn radii(s: &Sketcher, id: RecipeId) -> Vec<f64> {
     let mut out: Vec<f64> = r
         .instances()
         .filter_map(|e| match doc.entity(e)?.geom {
-            Geom::Circle { radius, .. } => Some(radius),
+            // Platforms differ in the last digits.
+            Geom::Circle { radius, .. } => Some((radius * 1e9).round() / 1e9),
             _ => None,
         })
         .collect();
