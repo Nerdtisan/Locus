@@ -506,6 +506,47 @@ pub(crate) fn regenerate(
     write_flat(doc, rid, r, layer, style, &out, patches)
 }
 
+/// [`regenerate`] for the offset of a joined shape (#939): `area` is the
+/// shape as it is now, on `layer`. Every outline of it is offset, holes and
+/// all, as text is.
+pub(crate) fn regenerate_joined(
+    doc: &mut Document,
+    rid: RecipeId,
+    area: &Area,
+    layer: crate::ids::LayerId,
+    patches: &mut Vec<Patch>,
+) -> Result<(), DocError> {
+    let Some(r) = doc.recipe(rid).cloned() else {
+        return Ok(());
+    };
+    let RecipeKind::Offset {
+        sharp,
+        of: Some(of),
+        ..
+    } = r.kind
+    else {
+        return Ok(());
+    };
+    let d = distance(doc, &r.kind).unwrap_or(0.0);
+    let out = if r.feature_suppressed || d.abs() <= SOLVER_TOL {
+        Vec::new()
+    } else {
+        let join = if sharp {
+            Join::Miter { limit: MITER_LIMIT }
+        } else {
+            Join::Round
+        };
+        let runs = locus_region::offset(area, d, join).loops;
+        finish(runs.into_iter().map(|l| (l.edges, true)).collect())?
+    };
+    let style = doc
+        .boolean(of)
+        .and_then(|b| b.result.as_ref())
+        .filter(|_| r.offset_style != Some(false))
+        .map_or_else(Style::default, |res| res.style.clone());
+    write_flat(doc, rid, r, layer, style, &out, patches)
+}
+
 /// Writes a flat recipe's instances (an offset, or a plugin object) from
 /// `out`, reusing the IDs in `pool[0]` and allocating more as needed (ADR
 /// 0003: an instance keeps its ID for good). Recorded in `patches`.

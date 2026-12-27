@@ -28,15 +28,44 @@ pub(crate) enum Node {
 /// Whether `start` is made, through any number of steps, from something made
 /// from `start`. Every node is visited once, so a loop elsewhere ends too.
 pub(crate) fn on_itself(doc: &Document, start: Node) -> bool {
+    reaches(doc, &doc.driven_entities(), start, start)
+}
+
+/// The curves made from the joined shape `id`: its offsets' copies and all
+/// that is built on those (#939). The shape ignores them when it looks for
+/// its sources and its holes, or an offset inside it would cut it up, move
+/// it, and be made again.
+pub(crate) fn made_from_shape(doc: &Document, id: BooleanId) -> BTreeSet<u64> {
+    let joined = doc
+        .recipes()
+        .values()
+        .any(|r| matches!(r.kind, RecipeKind::Offset { of: Some(_), .. }));
+    if !joined {
+        return BTreeSet::new();
+    }
     let driven = doc.driven_entities();
-    let mut stack = made_from(doc, &driven, start);
+    doc.recipes()
+        .iter()
+        .filter(|(rid, _)| reaches(doc, &driven, Node::Recipe(**rid), Node::Boolean(id)))
+        .flat_map(|(_, r)| r.instances().map(EntityId::get))
+        .collect()
+}
+
+/// Whether `from` is made, through one or more steps, from `target`.
+fn reaches(
+    doc: &Document,
+    driven: &BTreeMap<EntityId, RecipeId>,
+    from: Node,
+    target: Node,
+) -> bool {
+    let mut stack = made_from(doc, driven, from);
     let mut seen = BTreeSet::new();
     while let Some(next) = stack.pop() {
-        if next == start {
+        if next == target {
             return true;
         }
         if seen.insert(next) {
-            stack.extend(made_from(doc, &driven, next));
+            stack.extend(made_from(doc, driven, next));
         }
     }
     false
@@ -52,7 +81,7 @@ fn made_from(doc: &Document, driven: &BTreeMap<EntityId, RecipeId>, node: Node) 
                 return Vec::new();
             };
             let mut out = Vec::new();
-            for key in keys(b) {
+            for key in picked_from(b) {
                 match result_of(doc, key) {
                     Some(used) => out.push(Node::Boolean(used)),
                     None => out.extend(key.bounds.iter().filter_map(|id| owner(*id))),
@@ -82,27 +111,24 @@ fn made_from(doc: &Document, driven: &BTreeMap<EntityId, RecipeId>, node: Node) 
     }
 }
 
-/// Every region `b` names: its sources, the followed ones that are regions,
-/// and the faces its picks are matched by.
-fn keys(b: &Boolean) -> impl Iterator<Item = &RegionKey> {
-    let followed = b
-        .follow
-        .iter()
-        .flat_map(|f| f.sources())
-        .filter_map(|s| match s {
-            Source::Region(k) => Some(k),
-            Source::Shape { .. } => None,
-        });
-    let picked = b
-        .picked
-        .iter()
-        .flat_map(|p| p.targets.iter().chain(&p.tools))
-        .map(|a| &a.key);
-    b.targets
-        .iter()
-        .chain(&b.tools)
-        .chain(followed)
-        .chain(picked)
+/// The regions that say what `b` was made from. A boolean's `targets` also
+/// name whatever pieces have since been drawn across those, so they count
+/// only where nothing better was kept: a follow keeps its shapes, and a
+/// picked boolean its picks.
+fn picked_from(b: &Boolean) -> Vec<&RegionKey> {
+    if let Some(f) = &b.follow {
+        return f
+            .sources()
+            .filter_map(|s| match s {
+                Source::Region(k) => Some(k),
+                Source::Shape { .. } => None,
+            })
+            .collect();
+    }
+    match &b.picked {
+        Some(p) => p.targets.iter().chain(&p.tools).map(|a| &a.key).collect(),
+        None => b.targets.iter().chain(&b.tools).collect(),
+    }
 }
 
 #[cfg(test)]

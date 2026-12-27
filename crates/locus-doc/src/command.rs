@@ -727,6 +727,10 @@ struct Transaction {
     next_before: Option<u64>,
 }
 
+/// A joined shape as it is now and the layer it is on, or why it has none
+/// (#939).
+pub(crate) type JoinedShape = Result<(locus_region::Area, LayerId), String>;
+
 /// Refuses a change that has made `node` part of what it is made from
 /// (#939). Asked after the change: the caller takes it back on an error.
 fn refuse_loop(doc: &Document, node: crate::depends::Node) -> Result<(), DocError> {
@@ -1634,6 +1638,17 @@ fn exec(
                 Some(p) if same => Some(p.clone()),
                 _ => Some(crate::cut_lines::picks(doc, boolean)),
             };
+            // A source added now that the shape's own offset drew is a loop,
+            // whatever pieces of it the shape has absorbed already (#939).
+            let own = crate::depends::made_from_shape(doc, *id);
+            let adds_own = after.targets.iter().chain(&after.tools).any(|k| {
+                !before.targets.contains(k)
+                    && !before.tools.contains(k)
+                    && k.bounds.iter().any(|c| own.contains(c))
+            });
+            if adds_own {
+                return Err(DocError::Invalid(crate::depends::LOOP.to_owned()));
+            }
             if before != after {
                 let p = Patch::Boolean {
                     id: *id,
@@ -3279,6 +3294,52 @@ impl Editor {
             }),
         }
         Ok(())
+    }
+
+    /// Write the offsets of joined shapes (#939) into the last undo step.
+    /// `shapes` is each such recipe with its shape as it is now and the layer
+    /// that is on, or why there is none; one with no shape, or in a loop,
+    /// keeps its last copies and says why. True when a curve changed.
+    pub(crate) fn joined_into_last(&mut self, shapes: Vec<(RecipeId, JoinedShape)>) -> bool {
+        if !self.stepped {
+            return false;
+        }
+        let Some(t) = self.undo.last_mut() else {
+            return false;
+        };
+        let mark = t.patches.len();
+        for (id, shape) in shapes {
+            let start = t.patches.len();
+            let written = if crate::depends::on_itself(&self.doc, crate::depends::Node::Recipe(id))
+            {
+                Err(crate::depends::LOOP.to_owned())
+            } else {
+                shape.and_then(|(area, layer)| {
+                    crate::offset::regenerate_joined(
+                        &mut self.doc,
+                        id,
+                        &area,
+                        layer,
+                        &mut t.patches,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+            };
+            match written {
+                Ok(()) => {
+                    self.failures.remove(&id);
+                }
+                Err(why) => {
+                    for p in t.patches.drain(start..).rev() {
+                        p.set(&mut self.doc, false);
+                    }
+                    self.failures.insert(id, why);
+                }
+            }
+        }
+        t.patches[mark..]
+            .iter()
+            .any(|p| matches!(p, Patch::Entity { .. }))
     }
 
     /// Write solver output without an undo step, e.g. the first solve after
