@@ -7,7 +7,7 @@
 //! covered once (#600); so do the strokes of one path whose style changes
 //! along it, together (#619).
 
-use crate::scene::{Scene, Shape};
+use crate::scene::{Item, Patched, Scene, Shape};
 use egui::Color32;
 use locus_doc::Stroke as StrokeColour;
 use locus_doc::strokes::DocStroke;
@@ -15,7 +15,7 @@ use locus_doc::{Document, EntityId, LayerId, LineStyle, Operation, Style};
 use locus_geom::{Piece, Vec2};
 use locus_region::Seg;
 use locus_stroke::{Chain, Limits, chains};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// World tolerance of the canvas mesh, mm: under half a pixel up to
 /// 100 px/mm, and cheap (an arc of 50 mm radius is ~220 steps a turn).
@@ -78,6 +78,10 @@ impl Of {
 #[derive(Debug, Clone)]
 struct Drawn {
     of: Vec<Of>,
+    /// For each of `of`: the scene items its one chain runs along, each
+    /// backwards or not. Empty for text, cut curves and joined shapes,
+    /// which only a refresh can make.
+    from: Vec<Vec<(usize, bool)>>,
     /// The triangles of those `meshed`, every point covered once.
     tris: Tris,
     /// Which of `of` the triangles are of: hairlines are drawn as lines.
@@ -183,6 +187,15 @@ impl Fits {
     }
 }
 
+/// Does the preview stroke `item`'s curve? A boolean's replaced sources
+/// (#602) aren't stroked, nor is an outline the user hid (#698).
+fn stroked(doc: &Document, scene: &Scene, item: &Item) -> bool {
+    !(item.construction
+        || scene.replaced.curves.contains(&item.id)
+        || scene.unstroked.contains(&item.id)
+        || doc.stroke_width(item.id) <= 0.0)
+}
+
 /// Triangles of the stroke preview, cached per scene and per object.
 #[derive(Debug, Default)]
 pub(crate) struct StrokeMesh {
@@ -193,6 +206,8 @@ pub(crate) struct StrokeMesh {
     /// Where see-through strokes of one path overlap, on layers shown, while
     /// the document keeps overlaps (#619).
     joints: Vec<Vec2>,
+    /// Where each scene item's chain is, in `drawn` and in its `of`.
+    at: HashMap<usize, (usize, usize)>,
     /// The Béziers' arcs, so that only a changed curve is fitted again.
     fits: Fits,
 }
@@ -270,7 +285,7 @@ impl StrokeMesh {
         let mut objects = objects(doc, scene, strokes, &mut self.fits);
         self.fits.end();
         objects.sort_by_key(|(_, layer, ..)| rank.get(layer).copied());
-        for (id, layer, style, mut of) in objects {
+        for (id, layer, style, mut of, from) in objects {
             let Some(l) = doc.layer(layer) else { continue };
             let colour = match style.stroke {
                 StrokeColour::ByLayer => l.colour,
@@ -284,12 +299,14 @@ impl StrokeMesh {
             if let Some(g) = merged.get(&id) {
                 if let Some((_, d)) = groups.get(g).and_then(|i| self.drawn.get_mut(*i)) {
                     d.of.push(of);
+                    d.from.push(from);
                     continue;
                 }
                 groups.insert(*g, self.drawn.len());
             }
             let drawn = Drawn {
                 of: vec![of],
+                from: vec![from],
                 tris: Vec::new(),
                 meshed: Vec::new(),
                 colour,
@@ -310,6 +327,96 @@ impl StrokeMesh {
                 _ => d.centre.resize(d.of.len(), None),
             }
         }
+        self.at.clear();
+        for (i, (_, d)) in self.drawn.iter().enumerate() {
+            for (o, from) in d.from.iter().enumerate() {
+                self.at.extend(from.iter().map(|&(item, _)| (item, (i, o))));
+            }
+        }
+    }
+
+    /// [`refresh`](Self::refresh) after a drag frame that only reshaped the
+    /// scene's `patched` items (#732): the strokes running along them are
+    /// made again, and no others are looked at.
+    ///
+    /// False when it can't tell, leaving the bands as they were, for the
+    /// next refresh to make them all.
+    pub(crate) fn patch(
+        &mut self,
+        was: u64,
+        stamp: u64,
+        doc: &Document,
+        scene: &Scene,
+        patched: &Patched,
+    ) -> bool {
+        // Joints are marked where the strokes are, so they move too.
+        if self.stamp != Some(was) || patched.joined || !self.joints.is_empty() {
+            return false;
+        }
+        let mut moved = BTreeSet::new();
+        for &i in &patched.items {
+            let item = &scene.items[i];
+            if matches!(item.shape, Shape::Point(_)) {
+                continue;
+            }
+            match self.at.get(&i) {
+                Some(&at) => {
+                    moved.insert(at);
+                }
+                // Stroked, but not by a chain made of items.
+                None if stroked(doc, scene, item) => return false,
+                None => {}
+            }
+        }
+        let mut chains = Vec::with_capacity(moved.len());
+        for (i, o) in moved {
+            let mut segs = Vec::new();
+            for &(item, back) in &self.drawn[i].1.from[o] {
+                let piece = self.fits.segs(&scene.items[item].shape);
+                // A curve dragged to nothing drops out of its stroke.
+                if piece.is_empty() {
+                    return false;
+                }
+                if back {
+                    segs.extend(piece.iter().rev().map(Seg::reversed));
+                } else {
+                    segs.extend(piece);
+                }
+            }
+            chains.push((i, o, segs));
+        }
+        for (i, o, segs) in chains {
+            let d = &mut self.drawn[i].1;
+            if let Some(chain) = d.of[o].chains.first_mut() {
+                chain.segs = segs;
+            }
+            d.meshed.clear();
+            d.tris.clear();
+            d.centre[o] = None;
+        }
+        self.stamp = Some(stamp);
+        true
+    }
+
+    /// Are the bands those of the scene with this stamp?
+    #[cfg(test)]
+    pub(crate) fn is_of(&self, stamp: u64) -> bool {
+        self.stamp == Some(stamp)
+    }
+
+    /// Everything drawn at `px_per_mm`, to compare.
+    #[cfg(test)]
+    pub(crate) fn drawn_at(&mut self, px_per_mm: f64) -> String {
+        let tris: Vec<_> = self
+            .parts(false, px_per_mm)
+            .map(|(t, c)| (t.to_vec(), c))
+            .collect();
+        let hair: Vec<_> = self
+            .hairlines(false, px_per_mm, |_| true)
+            .into_iter()
+            .map(|(l, c)| (l.to_vec(), c))
+            .collect();
+        format!("{tris:?}{hair:?}")
     }
 
     /// The triangles by colour, in paint order; only kerfs when `kerfs`.
@@ -426,22 +533,16 @@ fn objects(
     scene: &Scene,
     strokes: Vec<DocStroke>,
     fits: &mut Fits,
-) -> Vec<(EntityId, LayerId, Style, Of)> {
+) -> Vec<(EntityId, LayerId, Style, Of, Vec<(usize, bool)>)> {
     // Each curve's pieces, as the scene shows it; text apart, whose contours
     // are strokes of their own.
-    let mut shown: HashMap<EntityId, Vec<Seg>> = HashMap::new();
+    let mut shown: HashMap<EntityId, (usize, Vec<Seg>)> = HashMap::new();
     let mut text: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
     // Curves a boolean replaces in part (#866): each stretch left is a
     // stroke's chain of its own, so dashes start again at the cut.
     let mut cut: BTreeMap<EntityId, Vec<Vec<Seg>>> = BTreeMap::new();
-    for item in &scene.items {
-        // A boolean's replaced sources (#602) aren't stroked.
-        // Nor is an outline the user hid (#698).
-        if item.construction
-            || scene.replaced.curves.contains(&item.id)
-            || scene.unstroked.contains(&item.id)
-            || doc.stroke_width(item.id) <= 0.0
-        {
+    for (i, item) in scene.items.iter().enumerate() {
+        if !stroked(doc, scene, item) {
             continue;
         }
         if let Some(left) = scene.replaced.kept.get(&item.id) {
@@ -456,7 +557,7 @@ fn objects(
         if item.text {
             text.entry(item.id).or_default().push(s);
         } else {
-            shown.insert(item.id, s);
+            shown.insert(item.id, (i, s));
         }
     }
     let line_of = |layer: LayerId, style: &Style| match doc.layer(layer).map(|l| &l.operation) {
@@ -470,8 +571,12 @@ fn objects(
             closed: s.closed,
         };
         let (mut width, mut first) = (0.0, None);
+        let mut from = Vec::new();
         for (id, back) in &s.curves {
-            let Some(segs) = shown.get(id) else { continue };
+            let Some((item, segs)) = shown.get(id) else {
+                continue;
+            };
+            from.push((*item, *back));
             first.get_or_insert(*id);
             width = doc.stroke_width(*id);
             if *back {
@@ -483,7 +588,7 @@ fn objects(
         // A layer is shown or hidden whole, and so is a stroke.
         if let Some(id) = first {
             let of = Of::new(width, line_of(s.layer, &s.style), vec![chain]);
-            out.push((id, s.layer, s.style, of));
+            out.push((id, s.layer, s.style, of, from));
         }
     }
     for (id, items) in text {
@@ -494,7 +599,7 @@ fn objects(
             line_of(e.layer, &style),
             chains(items),
         );
-        out.push((id, e.layer, style, of));
+        out.push((id, e.layer, style, of, Vec::new()));
     }
     for (id, stretches) in cut {
         let Some(e) = doc.entity(id) else { continue };
@@ -507,7 +612,7 @@ fn objects(
             })
             .collect();
         let of = Of::new(doc.stroke_width(id), line_of(e.layer, &style), chains);
-        out.push((id, e.layer, style, of));
+        out.push((id, e.layer, style, of, Vec::new()));
     }
     // Booleans' results (#602), each one object in its own style.
     for r in scene.results.iter().filter(|r| !r.style.stroke_off) {
@@ -517,7 +622,7 @@ fn objects(
             .map(locus_export::pipeline::path_chain)
             .collect();
         let of = Of::new(r.style.width, line_of(r.layer, &r.style), chains);
-        out.push((r.tag, r.layer, r.style.clone(), of));
+        out.push((r.tag, r.layer, r.style.clone(), of, Vec::new()));
     }
     out
 }
@@ -1449,7 +1554,14 @@ mod tests {
             width: 0.01,
             ..Style::default()
         };
-        add(&mut ed, thin, Geom::Circle { center, radius: 5.0 });
+        add(
+            &mut ed,
+            thin,
+            Geom::Circle {
+                center,
+                radius: 5.0,
+            },
+        );
         let scene = Scene::build(ed.document(), &BTreeSet::new(), &BTreeSet::new());
         let mut m = StrokeMesh::default();
         m.refresh(1, ed.document(), &scene);
