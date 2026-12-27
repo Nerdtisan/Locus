@@ -119,6 +119,20 @@ const MAX_RECENT: usize = 10;
 
 /// Something that replaces the open document, so it needs the
 /// unsaved-changes guard first.
+/// An answered "Unsaved changes" question, done two frames later (#957). A
+/// file window holds up the frame that opens it, so one opened from the
+/// frame that drew the question leaves the question painted behind it, and
+/// still there after a file is chosen, as if it were being asked again.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Answered {
+    action: Action,
+    /// The drawing as it was when the answer was given.
+    held: Box<Document>,
+    /// A frame without the question has been drawn.
+    cleared: bool,
+}
+
 #[derive(Debug)]
 enum Action {
     New,
@@ -245,6 +259,9 @@ pub struct FileIo {
     /// A large image waiting for "Import downsampled" (#533).
     large_image: Option<LargeImage>,
     pending: Option<Action>,
+    /// What the question was answered to go on with (#957).
+    #[cfg(not(target_arch = "wasm32"))]
+    answered: Option<Answered>,
     /// The user just asked again: bring the question to the front (#712).
     pending_front: bool,
     /// The open pre-export panel (SPEC §8 Validation, #128).
@@ -371,6 +388,8 @@ impl FileIo {
             reference_kind: Insert::Any,
             large_image: None,
             pending: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            answered: None,
             pending_front: false,
             export: None,
             export_front: false,
@@ -2011,7 +2030,43 @@ impl FileIo {
         self.web.tick_autosave(now, canvas.document());
     }
 
+    /// Go on with what "Unsaved changes" was asked about.
+    fn answer(&mut self, ctx: &egui::Context, canvas: &mut AppState, action: Action) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = canvas;
+            self.answered = Some(Answered {
+                action,
+                held: Box::new(canvas.document().clone()),
+                cleared: false,
+            });
+            ctx.request_repaint();
+        }
+        // The browser's file picker needs the click itself.
+        #[cfg(target_arch = "wasm32")]
+        self.perform(ctx, canvas, action);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_answer(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        let Some(mut answered) = self.answered.take() else {
+            return;
+        };
+        if !answered.cleared {
+            answered.cleared = true;
+            self.answered = Some(answered);
+            ctx.request_repaint();
+        } else if *canvas.document() != *answered.held {
+            // Changed since the answer, by an MCP client say: ask again.
+            self.request(ctx, canvas, answered.action);
+        } else {
+            self.perform(ctx, canvas, answered.action);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context, canvas: &mut AppState, settings: &mut Settings) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_answer(ctx, canvas);
         self.export_panel(ctx, canvas, settings);
         self.profile_manager(ctx, settings);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2048,7 +2103,7 @@ impl FileIo {
                     || (!matches!(action, Action::Quit) || self.profiles.save_edits(settings))
                         && (!self.dirty(canvas) || self.save(canvas, false)))
             {
-                self.perform(ctx, canvas, action);
+                self.answer(ctx, canvas, action);
             }
         }
         if let Some(msg) = self.notice.clone() {
@@ -3090,6 +3145,79 @@ mod tests {
             geom: Geom::Line { start, end },
         });
         canvas
+    }
+
+    /// #957: the question is asked once, and what was asked about is done
+    /// only after a frame without it; a change made in between asks again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unsaved_changes_are_asked_about_once() {
+        for changed in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut files = FileIo::new(&ctx, None);
+            let mut canvas = AppState::default();
+            canvas.load(sample());
+            let mut settings = Settings::default();
+            let dirty = canvas.document().clone();
+            let mut frame = |files: &mut FileIo, canvas: &mut AppState, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    files.dialogs(&ctx, canvas, &mut settings);
+                })
+                .cleared()
+                .platform_output
+                .accesskit_update
+                .map_or_else(Vec::new, |u| u.nodes)
+            };
+            files.request(&ctx, &mut canvas, Action::New);
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                nodes = frame(&mut files, &mut canvas, Vec::new());
+            }
+            let button = named(&nodes, "Don't save").expect("asked").0;
+            let click = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: button,
+                data: None,
+            });
+            frame(&mut files, &mut canvas, vec![click]);
+            let next = frame(&mut files, &mut canvas, Vec::new());
+            assert!(named(&next, "Don't save").is_none(), "gone first");
+            assert_eq!(*canvas.document(), dirty, "not done yet");
+            if changed {
+                canvas.apply_reporting(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: Geom::Point {
+                        pos: Vec2::new(7.0, 7.0),
+                    },
+                });
+            }
+            let mut asked = 0;
+            for _ in 0..6 {
+                let nodes = frame(&mut files, &mut canvas, Vec::new());
+                asked += usize::from(named(&nodes, "Don't save").is_some());
+            }
+            if changed {
+                assert!(asked > 0, "asked about the new change");
+                assert!(files.pending.is_some());
+                assert_ne!(*canvas.document(), Document::new());
+            } else {
+                assert_eq!(asked, 0, "asked once");
+                assert_eq!(*canvas.document(), Document::new());
+            }
+        }
     }
 
     /// One frame of the export window; the AccessKit nodes it showed.
