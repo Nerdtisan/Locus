@@ -602,6 +602,7 @@ impl App {
                 Shell::InsertReference(kind) => {
                     self.files.begin_import_reference(&mut self.state, kind);
                 }
+                Shell::InsertDrawing => self.files.begin_insert_drawing(&mut self.state),
                 Shell::InstallPlugin => self.plugins.open_install(),
                 Shell::PluginManager => self.plugins.open_manager(),
                 #[cfg(not(target_arch = "wasm32"))]

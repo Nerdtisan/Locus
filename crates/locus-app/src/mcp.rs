@@ -133,6 +133,11 @@ impl Workspace for CanvasWs<'_> {
     }
 
     fn apply(&mut self, cmd: &Command) -> Result<Applied, DocError> {
+        if cmd.inserts_a_drawing() {
+            return Err(locus_doc::DocError::Invalid(
+                locus_mcp::NO_DRAWING_INSERT.to_owned(),
+            ));
+        }
         self.canvas.apply_ai(cmd)
     }
 
@@ -764,6 +769,23 @@ mod tests {
             docker_url("http://127.0.0.1:47811/mcp"),
             "http://host.docker.internal:47811/mcp"
         );
+    }
+
+    /// #942: the AI's way to the canvas won't take a whole drawing.
+    #[test]
+    fn ai_cannot_insert_a_drawing() {
+        let mut canvas = AppState::default();
+        let exporters = locus_export::Registry::builtin();
+        let mut ws = CanvasWs {
+            canvas: &mut canvas,
+            exporters: &exporters,
+            plugins: None,
+        };
+        let insert = Command::InsertDrawing {
+            text: String::new(),
+        };
+        let err = ws.apply(&insert).unwrap_err().to_string();
+        assert!(err.contains(locus_mcp::NO_DRAWING_INSERT), "{err}");
     }
 
     #[test]

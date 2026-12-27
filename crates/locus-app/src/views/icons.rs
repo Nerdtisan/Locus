@@ -567,7 +567,7 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.rect(1.5, 1.5, 14.5, 14.5);
             d.poly(&[(3.5, 12.0), (6.0, 6.0), (9.0, 10.0), (12.5, 4.0)], false);
         }
-        "insert.svg" | "insert.dxf" | "insert.image" => {
+        "insert.drawing" | "insert.svg" | "insert.dxf" | "insert.image" => {
             // The mockup's import: an arrow down into a tray.
             d.line((8.0, 2.7), (8.0, 10.0));
             d.poly(&[(5.3, 7.3), (8.0, 10.0), (10.7, 7.3)], false);

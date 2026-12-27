@@ -28,8 +28,8 @@ pub mod tools;
 
 pub use error::ToolError;
 pub use host::{
-    ApprovalRequest, Approver, Backend, Headless, LocalBackend, NeverApprove, PluginEntry, Plugins,
-    Workspace,
+    ApprovalRequest, Approver, Backend, Headless, LocalBackend, NO_DRAWING_INSERT, NeverApprove,
+    PluginEntry, Plugins, Workspace,
 };
 pub use policy::{ApprovalMode, Grants, Scope};
 pub use server::{LocusServer, Options};

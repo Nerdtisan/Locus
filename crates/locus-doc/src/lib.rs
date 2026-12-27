@@ -31,6 +31,7 @@ pub mod gradient;
 pub mod holes;
 pub mod ids;
 pub mod image;
+pub mod insert;
 pub mod joins;
 pub mod layer_links;
 pub mod modify;

@@ -998,6 +998,45 @@ impl AppState {
         Ok(())
     }
 
+    /// [`Self::apply`] for an inserted drawing (#942): what came in is
+    /// selected, apart from anything on a locked layer. As with a picture
+    /// (#838), the view moves only if it isn't all on show.
+    pub fn apply_inserted(&mut self, cmd: &Command) -> Result<locus_doc::Applied, DocError> {
+        let applied = self.doc.sketcher.apply(cmd)?;
+        self.rebuild();
+        self.view.auto_fit = false;
+        let doc = self.doc.sketcher.document();
+        let open: Vec<_> = applied
+            .entities
+            .iter()
+            .copied()
+            .filter(|id| {
+                doc.entity(*id)
+                    .and_then(|e| doc.layer(e.layer))
+                    .is_some_and(|l| l.visible && !l.locked)
+            })
+            .collect();
+        let came: std::collections::HashSet<_> = applied.entities.iter().copied().collect();
+        let pictures = applied
+            .layers
+            .iter()
+            .filter(|id| doc.layer(**id).is_some_and(|l| l.visible))
+            .filter_map(|id| doc.images().get(id))
+            .map(locus_doc::RefImage::bounds);
+        self.view.reveal = self
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| came.contains(&i.id))
+            .map(|i| i.bbox)
+            .chain(pictures)
+            .reduce(locus_geom::Aabb::union);
+        self.clear_selection();
+        self.select_entities(&open);
+        Ok(applied)
+    }
+
     /// [`Self::apply`] for a painted stroke: the regions are worked out a
     /// moment later, when the pointer rests ([`Self::drive_regions`]), not in
     /// the frame the stroke is let go in (#795). The document and undo step

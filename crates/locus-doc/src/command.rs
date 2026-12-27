@@ -361,6 +361,12 @@ pub enum Command {
         #[serde(default)]
         mode: crate::expand::ExpandMode,
     },
+    /// Another drawing, as its file's text, added to this one (#942,
+    /// [`crate::insert`]). For the person at the app only: MCP and plugins
+    /// refuse it (see [`Command::inserts_a_drawing`]).
+    InsertDrawing {
+        text: String,
+    },
     /// Several commands as one labelled, atomic, single-step undo.
     Compound {
         label: String,
@@ -388,6 +394,17 @@ fn kind_word(kind: EntityKind) -> &'static str {
 }
 
 impl Command {
+    /// Whether this is, or holds, [`Command::InsertDrawing`]. A client that
+    /// takes commands on someone else's behalf refuses those (#942).
+    #[must_use]
+    pub fn inserts_a_drawing(&self) -> bool {
+        match self {
+            Command::InsertDrawing { .. } => true,
+            Command::Compound { commands, .. } => commands.iter().any(Command::inserts_a_drawing),
+            _ => false,
+        }
+    }
+
     /// Undo-menu label. It is said aloud ("Undid Add line"), so it names
     /// what the person did, not the data model (no "entity", #642).
     #[must_use]
@@ -476,6 +493,7 @@ impl Command {
             }
             .to_owned(),
             Command::ExpandStyle { .. } => "Expand to geometry".to_owned(),
+            Command::InsertDrawing { .. } => "Insert drawing".to_owned(),
             Command::Compound { label, .. } => label.clone(),
             Command::ApplySolution { .. } => "Apply solution".to_owned(),
         }
@@ -491,6 +509,8 @@ pub struct Applied {
     pub booleans: Vec<BooleanId>,
     pub recipes: Vec<RecipeId>,
     pub brushes: Vec<BrushId>,
+    /// What [`Command::InsertDrawing`] changed on the way in.
+    pub inserted: Option<crate::insert::InsertNotes>,
 }
 
 /// New values for a layer's editable properties; `None` leaves a field alone.
@@ -1550,6 +1570,9 @@ fn exec(
             if let Some(d) = delete {
                 exec(doc, &d, patches, &mut Applied::default())?;
             }
+        }
+        Command::InsertDrawing { text } => {
+            out.inserted = Some(crate::insert::insert(doc, text, patches, out)?);
         }
         Command::Compound { commands, .. } => {
             for c in commands {

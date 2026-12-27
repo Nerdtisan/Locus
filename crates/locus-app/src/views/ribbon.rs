@@ -797,6 +797,7 @@ mod tests {
         assert_eq!(
             ids(Group::Insert),
             [
+                "insert.drawing",
                 "insert.svg",
                 "insert.dxf",
                 "insert.image",

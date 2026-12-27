@@ -246,6 +246,8 @@ pub enum Shell {
     /// INSERT ▸ Insert SVG… / Insert DXF… (#386): the file goes in as a
     /// locked reference layer, as File ▸ Import reference… (SPEC §13 M4).
     InsertReference(crate::file_io::Insert),
+    /// Insert ▸ Locus drawing… (#942).
+    InsertDrawing,
     InstallPlugin,
     PluginManager,
     /// INSERT ▸ Auto trace… (#461): the dialog on the picked reference image.
@@ -872,6 +874,16 @@ pub static BUILTIN: &[Action] = &[
         Tool::Measure,
     ),
     // ── Insert ── as locked reference geometry (SPEC §13 M4, #243).
+    a(
+        "insert.drawing",
+        "Insert Locus drawing…",
+        Group::Insert,
+        &["import", "combine", "merge", "lcs", "locus"],
+        "Add another drawing to this one, with its layers. Its shapes stay editable; its file is not changed.",
+        &[],
+        KeyScope::Global,
+        Op::Shell(Shell::InsertDrawing),
+    ),
     a(
         "insert.svg",
         "Insert SVG…",
