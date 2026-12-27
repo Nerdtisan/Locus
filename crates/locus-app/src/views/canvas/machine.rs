@@ -624,6 +624,7 @@ impl AppState {
     pub(crate) fn clear_machine(&mut self) {
         self.view.machine_stale = false;
         self.view.machine_updating = false;
+        self.view.machine_says = false;
         self.view.machine = Arc::default();
         self.view.machine_notes = Vec::new();
         self.view.machine_offset = Vec2::ZERO;
@@ -634,6 +635,7 @@ impl AppState {
     pub(crate) fn show_machine(&mut self, preview: &Preview) {
         self.view.machine_stale = false;
         self.view.machine_updating = false;
+        self.view.machine_says = false;
         if self.view.machine_on {
             self.view.machine = preview.paths.clone();
             self.view.machine_notes.clone_from(&preview.notes);
@@ -641,11 +643,30 @@ impl AppState {
         }
     }
 
+    /// Tell a screen reader, once, that the preview is being worked out
+    /// (#642). From the canvas, which is always there: the pane can be
+    /// closed, and shows nothing without a bed. The node stays while the
+    /// message does, so it is said again only for the next update.
+    pub(crate) fn announce_machine(&self, ui: &egui::Ui) {
+        if !self.view.machine_on || !self.view.machine_says {
+            return;
+        }
+        let id = ui.unique_id().with("machine preview updating");
+        ui.ctx()
+            .accesskit_node_builder(id, |n| n.set_role(egui::accesskit::Role::Label));
+        crate::theme::say_live(
+            ui.ctx(),
+            id,
+            UPDATING.to_owned(),
+            egui::accesskit::Live::Polite,
+        );
+    }
+
     pub(crate) fn draw_machine(&self, painter: &Painter, rect: Rect, dark: bool) {
         if !self.view.machine_on || self.tools.dragging {
             return;
         }
-        if self.view.machine_updating {
+        if self.view.machine_says {
             painter.text(
                 rect.left_top() + egui::vec2(8.0, 8.0),
                 egui::Align2::LEFT_TOP,

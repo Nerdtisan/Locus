@@ -326,13 +326,20 @@ fn a_line_that_only_touches_the_edge_stays() {
 
 /// A picture with no machine is left as b41 wrote it.
 #[test]
-fn a_plain_svg_keeps_what_b41_kept() {
+fn a_picture_in_pixels_keeps_what_b41_kept() {
     let mut ed = new();
     line(&mut ed, LOW, (4.0, 12.0), (44.0, 38.0), &wide(8.0));
     line(&mut ed, LOW, (0.0, 25.0), (50.0, 25.0), &Style::default());
     line(&mut ed, LOW, (20.0, 36.5), (30.0, 36.5), &wide(8.0));
     cover(&mut ed, |ed, id| rect(ed, id, (18.0, 14.0), (32.0, 38.0)));
-    let svg = String::from_utf8(to_svg_model(&ready(&ed, None, true).model)).unwrap();
+    let pixels = prepare_export(
+        ed.document(),
+        false,
+        None,
+        GradientsAs::Gradient,
+        LeaveOut::HiddenInPixels,
+    );
+    let svg = String::from_utf8(to_svg_model(&pixels.model)).unwrap();
     let file = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/covered_b41.svg"
@@ -377,8 +384,8 @@ fn the_ends_a_picture_keeps_are_counted() {
     let on = ready(&ed, None, true);
     assert_eq!((on.covered, on.left_under), (1, 0));
 
-    // Three lines into the cover, one of them too near its edge to trim in a
-    // picture: each keeps something under the fill.
+    // Three lines into the cover. The two that cross it stop at its edges;
+    // the third is too near its edge to trim in a picture.
     let mut ed = new();
     line(&mut ed, LOW, (0.0, 0.0), (30.0, 0.0), &wide(4.0));
     line(&mut ed, LOW, (0.0, 2.0), (30.0, 2.0), &Style::default());
@@ -387,7 +394,7 @@ fn the_ends_a_picture_keeps_are_counted() {
     assert_eq!(ready(&ed, None, false).left_under, 0, "unticked");
     for plain in [None, Some("generic-svg")] {
         let on = ready(&ed, plain, true);
-        assert_eq!((on.covered, on.left_under), (3, 3), "{plain:?}");
+        assert_eq!((on.covered, on.left_under), (3, 1), "{plain:?}");
         assert!(on.under.is_empty());
     }
     for machine in MACHINES.into_iter().chain(["lightburn"]) {

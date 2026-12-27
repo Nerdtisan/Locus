@@ -1710,11 +1710,12 @@ impl FileIo {
                             .on_hover_text(
                                 "Trim the parts of Draw lines that filled shapes on layers \
                                  above hide. In DXF, plotter files and exports for a \
-                                 machine, lines stop at the shape's edge. SVG, PDF and PNG \
-                                 with no machine keep a line wherever part of its width \
-                                 shows: choose your machine to leave them out completely. \
-                                 Your drawing is not changed. Cut, Score and Engrave lines \
-                                 are always written in full.",
+                                 machine, lines stop at the shape's edge. In SVG and PDF \
+                                 with no machine the picture stays the same: a line stops \
+                                 at the edge, or runs a little way under the shape where \
+                                 that is needed. PNG keeps a line wherever part of its \
+                                 width shows. Your drawing is not changed. Cut, Score and \
+                                 Engrave lines are always written in full.",
                             )
                             .changed()
                         {
@@ -3802,7 +3803,12 @@ mod tests {
             canvas.apply_reporting(&Command::AddEntity {
                 layer,
                 construction: false,
-                style: Default::default(),
+                // See-through, so a plain SVG keeps its hidden ends: an
+                // opaque line would stop at the edge.
+                style: locus_doc::Style {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
                 geom,
             });
             ids(canvas)
@@ -4114,6 +4120,105 @@ mod tests {
         t.finish();
         t.canvas.load(Document::new());
         assert!(t.canvas.view.machine.is_empty());
+    }
+
+    /// One frame of the Machine pane, the canvas and the work behind them:
+    /// the "Updating Machine preview…" nodes, as (id, announced).
+    fn updating(
+        t: &mut Threaded,
+        panel: &mut crate::views::machine_panel::MachinePanel,
+        events: Vec<egui::Event>,
+    ) -> Vec<(egui::accesskit::NodeId, bool)> {
+        t.time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 900.0),
+            )),
+            time: Some(t.time),
+            events,
+            ..Default::default()
+        };
+        let (files, canvas, settings) = (&mut t.files, &mut t.canvas, &mut t.settings);
+        let out = t.ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            files.export_panel(&ctx, canvas, settings);
+            ui.allocate_ui(egui::vec2(800.0, 400.0), |ui| {
+                panel.ui(ui, canvas, settings);
+            });
+            canvas.canvas_ui(ui, settings, &mut crate::app::Status::default());
+        });
+        let nodes = out.cleared().platform_output.accesskit_update;
+        nodes
+            .map_or_else(Vec::new, |u| u.nodes)
+            .into_iter()
+            .filter(|(_, n)| n.value() == Some(crate::views::canvas::UPDATING))
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::Label)
+            .map(|(id, n)| (id, n.live() == Some(egui::accesskit::Live::Polite)))
+            .collect()
+    }
+
+    /// The canvas says "Updating Machine preview…" to a screen reader
+    /// whatever the machine; the pane shows it only with a bed to draw; and
+    /// neither under a held button while nothing is running.
+    #[test]
+    fn the_updating_message_follows_the_bed_and_the_drag() {
+        for (profile, bed) in [
+            (None, false),
+            (Some("generic-svg"), false),
+            (Some("lightburn"), true),
+        ] {
+            let mut t = Threaded::new(a_line_under_a_cover());
+            let panel = &mut crate::views::machine_panel::MachinePanel::default();
+            t.canvas.apply_reporting(&Command::SetProfile {
+                id: profile.map(str::to_owned),
+            });
+            t.canvas.sync_machine_profile(&t.settings);
+
+            let go = Threaded::hold();
+            t.canvas.set_machine_preview(true);
+            let mut said = Vec::new();
+            for _ in 0..6 {
+                let now = updating(&mut t, panel, Vec::new());
+                if !now.is_empty() {
+                    let live: Vec<_> = now.iter().filter(|(_, live)| *live).collect();
+                    assert_eq!(live.len(), 1, "{profile:?}");
+                    assert_eq!(now.len(), 1 + usize::from(bed), "{profile:?}: the pane");
+                    said.push(live[0].0);
+                }
+            }
+            assert!(said.len() > 1, "{profile:?}: said");
+            said.dedup();
+            assert_eq!(said.len(), 1, "one node while it lasts: said once");
+            drop(go);
+            t.finish();
+            assert!(updating(&mut t, panel, Vec::new()).is_empty());
+
+            let button = |pressed| {
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(890.0, 890.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            updating(&mut t, panel, button(true));
+            add_circle(&mut t.canvas, 300.0);
+            for _ in 0..6 {
+                let now = updating(&mut t, panel, Vec::new());
+                assert!(now.is_empty(), "{profile:?}: nothing runs yet");
+            }
+            assert!(t.canvas.view.machine_stale);
+            let go = Threaded::hold();
+            updating(&mut t, panel, button(false));
+            for _ in 0..3 {
+                updating(&mut t, panel, Vec::new());
+            }
+            let now = updating(&mut t, panel, Vec::new());
+            assert_eq!(now.len(), 1 + usize::from(bed), "{profile:?}: let go");
+            drop(go);
+            t.finish();
+        }
     }
 
     /// #827: a plugin format goes through the same window and Export anyway,
