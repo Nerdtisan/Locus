@@ -863,6 +863,21 @@ impl FileIo {
         self.save(canvas, false);
     }
 
+    /// File ▸ New from the command search (#946): as the menu, guarded.
+    pub fn new_document(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        self.request(ctx, canvas, Action::New);
+    }
+
+    /// File ▸ Open… from the command search (#946).
+    pub fn open_dialog(&mut self, ctx: &egui::Context, canvas: &mut AppState) {
+        self.request(ctx, canvas, Action::OpenDialog);
+    }
+
+    /// File ▸ Save As… from the command search (#946).
+    pub fn save_as(&mut self, canvas: &AppState) {
+        self.save(canvas, true);
+    }
+
     /// OUTPUT ▸ Export PNG… and File ▸ Export ▸ PNG image… (#332).
     pub fn open_export_png(&mut self, canvas: &AppState, settings: &Settings) {
         self.begin_export("png", canvas, settings);
