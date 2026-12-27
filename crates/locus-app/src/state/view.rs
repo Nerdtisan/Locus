@@ -74,6 +74,9 @@ pub struct ViewState {
     pub(crate) preview_on_worker: bool,
     /// The preview has been out of date long enough to say so.
     pub(crate) machine_updating: bool,
+    /// The preview says so, on the canvas, in the pane and to a screen
+    /// reader: not under a held button while nothing is running.
+    pub(crate) machine_says: bool,
     pub(crate) machine: std::sync::Arc<Vec<MachinePath>>,
     /// Why the preview looks as it does, shown in its legend (#423).
     pub(crate) machine_notes: Vec<String>,
@@ -181,6 +184,7 @@ impl Default for ViewState {
             machine_stale: false,
             preview_on_worker: false,
             machine_updating: false,
+            machine_says: false,
             machine: std::sync::Arc::default(),
             machine_notes: Vec::new(),
             machine_profile: None,
