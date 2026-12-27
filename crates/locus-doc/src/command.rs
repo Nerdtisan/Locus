@@ -3169,14 +3169,19 @@ impl Editor {
         Ok(out)
     }
 
-    /// The entities the newest step changed, when the last command or drag
-    /// made it.
-    pub(crate) fn step_entities(&self) -> BTreeSet<EntityId> {
+    /// How far the newest step has got, for [`Self::step_entities_since`].
+    pub(crate) fn step_mark(&self) -> usize {
+        self.undo.last().map_or(0, |t| t.patches.len())
+    }
+
+    /// The entities the newest step changed after `mark` (all of them from
+    /// 0), when the last command or drag made it.
+    pub(crate) fn step_entities_since(&self, mark: usize) -> BTreeSet<EntityId> {
         self.undo
             .last()
             .filter(|_| self.stepped)
             .into_iter()
-            .flat_map(|t| &t.patches)
+            .flat_map(|t| t.patches.iter().skip(mark))
             .filter_map(|p| match p {
                 Patch::Entity { id, .. } => Some(*id),
                 _ => None,
@@ -3184,10 +3189,12 @@ impl Editor {
             .collect()
     }
 
-    /// The document as it was before the newest step.
-    pub(crate) fn before_step(&self) -> Document {
+    /// The document as it was when the newest step had got as far as `mark`
+    /// (0 for before the step).
+    pub(crate) fn before_since(&self, mark: usize) -> Document {
         let mut before = self.doc.doc.clone();
-        for p in self.undo.last().iter().flat_map(|t| t.patches.iter().rev()) {
+        let patches = self.undo.last().map_or(&[][..], |t| t.patches.as_slice());
+        for p in patches.iter().skip(mark).rev() {
             p.set(&mut before, false);
         }
         before

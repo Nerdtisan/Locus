@@ -736,13 +736,19 @@ impl Sketcher {
         // offsets of shapes made from offsets, and one more lets a shape
         // that moved onto its old offset find itself again.
         let joined = joined_offsets(self.editor.document()).count();
-        let mut curves = self.carry_sources(&before, &places);
+        let mut curves = self.carry_sources(&before, &places, 0);
         for _ in 0..joined.saturating_mul(2) {
+            let mark = self.editor.step_mark();
             if !self.follow_joined() {
                 break;
             }
-            self.refresh();
-            curves = self.carry_sources(&before, &places);
+            // Fills and sources are already where the edit left them, so this
+            // round carries them across the offset's new curves alone: taken
+            // from before the edit again, a pair of faces would swap back.
+            let carried = self.derived.take().map(|d| d.regions).unwrap_or_default();
+            let places = self.places.clone();
+            self.refresh_shapes();
+            curves.extend(self.carry_sources(&carried, &places, mark));
         }
         self.keep_shape_colours((&before, &was_replaced), &curves);
     }
@@ -779,21 +785,22 @@ impl Sketcher {
         self.editor.joined_into_last(shapes)
     }
 
-    /// Fills and boolean sources moved to where the edit left them. Returns
-    /// the curves it changed.
+    /// Fills and boolean sources moved to where the step left them since
+    /// `mark`, when the faces were `before`. Returns the curves changed.
     fn carry_sources(
         &mut self,
         before: &[locus_region::Region],
         places: &crate::follow::Places,
+        mark: usize,
     ) -> std::collections::BTreeSet<u64> {
-        let edited = self.editor.step_entities();
+        let edited = self.editor.step_entities_since(mark);
         let curves = crate::faces::changed_curves(self.editor.document(), &edited);
         // Faces that share their curves keep their fills and sources when
         // their numbers change (#868).
         if !curves.is_empty() {
             let kept = crate::faces::carry(
                 self.editor.document(),
-                || self.editor.before_step(),
+                || self.editor.before_since(mark),
                 before,
                 self.fresh().regions(),
                 &curves,
@@ -801,7 +808,7 @@ impl Sketcher {
             if !kept.fills.is_empty() || !kept.booleans.is_empty() {
                 self.editor.fills_into_last(kept.fills);
                 self.editor.carry_into_last(kept.booleans);
-                self.refresh();
+                self.refresh_shapes();
             }
         }
         if self.editor.document().booleans().is_empty() {
@@ -820,7 +827,7 @@ impl Sketcher {
         ));
         if !moves.is_empty() {
             self.editor.carry_into_last(moves);
-            self.refresh();
+            self.refresh_shapes();
         }
         // Sources picked, not followed, come from the picks, whatever has
         // been drawn since (#868).
@@ -829,7 +836,7 @@ impl Sketcher {
                 crate::faces::from_picks(self.editor.document(), self.fresh().regions(), &curves);
             if !moves.is_empty() {
                 self.editor.carry_into_last(moves);
-                self.refresh();
+                self.refresh_shapes();
             }
         }
         // With the sources found, the results' pieces are final: their
@@ -841,7 +848,7 @@ impl Sketcher {
         );
         if !fills.is_empty() {
             self.editor.fills_into_last(fills);
-            self.refresh();
+            self.refresh_shapes();
         }
         curves
     }
@@ -890,6 +897,10 @@ impl Sketcher {
     /// Solve state and followed outlines: what every edit brings up to date.
     fn refresh_state(&mut self) {
         self.state = analyse(&mut self.solver, self.editor.document());
+        self.refresh_outlines();
+    }
+
+    fn refresh_outlines(&mut self) {
         let doc = self.editor.document();
         let outlines = crate::follow::Outlines::of(doc);
         if outlines != self.outlines {
@@ -900,6 +911,18 @@ impl Sketcher {
 
     fn refresh(&mut self) {
         self.refresh_state();
+        self.refresh_derived();
+    }
+
+    /// [`Self::refresh`] after a change the solver can't see: to booleans'
+    /// sources, to fills, or to offsets' curves, which stay out of it.
+    /// Analysing a big drawing again takes as long as finding its regions.
+    fn refresh_shapes(&mut self) {
+        self.refresh_outlines();
+        self.refresh_derived();
+    }
+
+    fn refresh_derived(&mut self) {
         self.old = None;
         self.derived = std::sync::OnceLock::new();
         let d = self.compute();

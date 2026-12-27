@@ -554,3 +554,20 @@ fn many_edits_with_undo_and_redo_stay_in_step() {
         }
     }
 }
+
+/// The second look after an edit leaves the solver's analysis alone; it must
+/// read the same as one made from scratch.
+#[test]
+fn the_solve_state_is_right_after_the_offset_is_written() {
+    let (mut s, outer, centre, _) = offset_ring();
+    s.apply(&Command::ModifyEntity {
+        id: outer,
+        geom: Geom::Circle {
+            center: centre,
+            radius: 20.0,
+        },
+    })
+    .unwrap();
+    let fresh = Sketcher::new(s.document().clone());
+    assert_eq!(s.state(), fresh.state());
+}
