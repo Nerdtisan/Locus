@@ -727,6 +727,61 @@ struct Transaction {
     next_before: Option<u64>,
 }
 
+/// The offsets of joined shape `id` (#939).
+fn offsets_of(doc: &Document, id: BooleanId) -> Vec<RecipeId> {
+    doc.recipes()
+        .iter()
+        .filter(|(_, r)| matches!(r.kind, RecipeKind::Offset { of, .. } if of == Some(id)))
+        .map(|(rid, _)| *rid)
+        .collect()
+}
+
+/// What an edit of joined shape `id` means for its offsets (#939): with no
+/// shape of its own left they go, and a changed outline style is taken by
+/// the curves that include it (#563).
+fn follow_result(
+    doc: &mut Document,
+    id: BooleanId,
+    patches: &mut Vec<Patch>,
+) -> Result<(), DocError> {
+    let style = doc
+        .boolean(id)
+        .and_then(|b| b.result.as_ref())
+        .map(|r| r.style.clone());
+    for rid in offsets_of(doc, id).into_iter().rev() {
+        let Some(style) = &style else {
+            remove_recipe(doc, rid, patches)?;
+            continue;
+        };
+        let Some(r) = doc.recipe(rid).filter(|r| r.follows_style()) else {
+            continue;
+        };
+        for e in r.instances().collect::<Vec<_>>() {
+            let Some(before) = doc
+                .entity(e)
+                .filter(|x| x.geom.kind() != EntityKind::Point && x.style != *style)
+                .cloned()
+            else {
+                continue;
+            };
+            let after = Entity {
+                style: style.clone(),
+                ..before.clone()
+            };
+            record(
+                doc,
+                patches,
+                Patch::Entity {
+                    id: e,
+                    before: Some(before),
+                    after: Some(after),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A joined shape as it is now and the layer it is on, or why it has none
 /// (#939).
 pub(crate) type JoinedShape = Result<(locus_region::Area, LayerId), String>;
@@ -1657,6 +1712,7 @@ fn exec(
                 };
                 record(doc, patches, p);
                 refuse_loop(doc, crate::depends::Node::Boolean(*id))?;
+                follow_result(doc, *id, patches)?;
             }
         }
         Command::SetBooleanResult { id, result } => {
@@ -1678,6 +1734,7 @@ fn exec(
                     after: Some(after),
                 };
                 record(doc, patches, p);
+                follow_result(doc, *id, patches)?;
             }
         }
         Command::SetBooleanFollow { id, on } => {
@@ -1734,6 +1791,10 @@ fn exec(
             }
         }
         Command::RemoveBoolean { id } => {
+            // Its offsets go with it, newest first (#939).
+            for rid in offsets_of(doc, *id).into_iter().rev() {
+                remove_recipe(doc, rid, patches)?;
+            }
             let before = doc
                 .boolean(*id)
                 .ok_or(DocError::UnknownBoolean(*id))?

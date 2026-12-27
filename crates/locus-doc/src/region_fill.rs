@@ -551,7 +551,17 @@ fn offset_regions(
     };
     // A source that bounds several regions (a text's letters) has no one
     // fill to give.
-    let [from] = bounded(&source)[..] else {
+    // A joined shape's offset takes the fill of the shape itself (#939).
+    let from = match r.kind {
+        RecipeKind::Offset { of: Some(of), .. } => regions
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| crate::boolean::result_of(doc, &g.key) == Some(of))
+            .map(|(i, _)| i)
+            .collect(),
+        _ => bounded(&source),
+    };
+    let [from] = from[..] else {
         return Vec::new();
     };
     bounded(&made).into_iter().map(|i| (i, from)).collect()

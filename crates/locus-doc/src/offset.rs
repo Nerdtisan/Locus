@@ -542,7 +542,7 @@ pub(crate) fn regenerate_joined(
     let style = doc
         .boolean(of)
         .and_then(|b| b.result.as_ref())
-        .filter(|_| r.offset_style != Some(false))
+        .filter(|_| r.follows_style())
         .map_or_else(Style::default, |res| res.style.clone());
     write_flat(doc, rid, r, layer, style, &out, patches)
 }

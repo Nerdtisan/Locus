@@ -5,6 +5,8 @@
 
 use locus_doc::boolean::BooleanResult;
 use locus_doc::recipe::RecipeKind;
+use locus_doc::region_fill::RegionFill;
+use locus_doc::style::{Fill, Stroke};
 use locus_doc::{Boolean, Command, Document, EntityId, Geom, RecipeId, Sketcher};
 use locus_geom::Vec2;
 use locus_region::{BoolOp, RegionKey};
@@ -199,5 +201,135 @@ fn an_inward_offset_leaves_its_shape_alone() {
             assert!((area - whole).abs() < 1e-6, "{area} for {radius}");
         }
         assert!(s.editor().recipe_failures().is_empty());
+    }
+}
+
+/// The colour of each of the offset's circles.
+fn strokes(s: &Sketcher, id: RecipeId) -> Vec<Stroke> {
+    let doc = s.document();
+    doc.recipe(id)
+        .unwrap()
+        .instances()
+        .filter_map(|e| doc.entity(e))
+        .filter(|e| matches!(e.geom, Geom::Circle { .. }))
+        .map(|e| e.style.stroke)
+        .collect()
+}
+
+fn recolour(s: &mut Sketcher, rgb: [u8; 3]) {
+    let (&id, b) = s.document().booleans().iter().next().unwrap();
+    let mut result = b.result.clone().unwrap();
+    result.style.stroke = Stroke::Colour(rgb);
+    s.apply(&Command::SetBooleanResult {
+        id,
+        result: Some(result),
+    })
+    .unwrap();
+}
+
+#[test]
+fn include_style_follows_the_shape() {
+    let (mut s, _, _, id) = offset_ring();
+    let red = Stroke::Colour([200, 0, 0]);
+    recolour(&mut s, [200, 0, 0]);
+    assert!(strokes(&s, id).iter().all(|c| *c == Stroke::ByLayer));
+    for style in [true, false, true] {
+        s.apply(&Command::SetRecipeInclude {
+            id,
+            fill: false,
+            style,
+        })
+        .unwrap();
+        let want = if style { red } else { Stroke::ByLayer };
+        assert_eq!(strokes(&s, id), [want, want]);
+    }
+    recolour(&mut s, [0, 0, 200]);
+    let blue = Stroke::Colour([0, 0, 200]);
+    assert_eq!(strokes(&s, id), [blue, blue]);
+}
+
+#[test]
+fn include_region_fill_follows_the_shape() {
+    let mut s = Sketcher::new(Document::new());
+    circle(&mut s, 0.0, 10.0);
+    let key = s.regions()[0].key.clone();
+    let of = union(&mut s, vec![key]);
+    let id = s
+        .apply(&Command::AddRecipe {
+            kind: RecipeKind::Offset {
+                distance: -2.0,
+                sharp: true,
+                expr: None,
+                of: Some(of),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap()
+        .recipes[0];
+    s.apply(&Command::SetRecipeInclude {
+        id,
+        fill: true,
+        style: false,
+    })
+    .unwrap();
+    let shape = RegionKey {
+        bounds: vec![of.get()],
+        index: 0,
+    };
+    let inside_offset = |s: &Sketcher| {
+        let i = s
+            .regions()
+            .iter()
+            .position(|r| {
+                r.key.bounds.iter().all(|b| {
+                    s.document()
+                        .recipe(id)
+                        .unwrap()
+                        .instances()
+                        .any(|e| e.get() == *b)
+                })
+            })
+            .unwrap();
+        s.region_fills()[i].as_ref().map(|f| f.fill)
+    };
+    assert_eq!(inside_offset(&s), None);
+    for rgb in [[1, 2, 3], [4, 5, 6]] {
+        s.apply(&Command::SetRegionFill {
+            regions: vec![shape.clone()],
+            fill: Some(RegionFill {
+                fill: Fill::Colour(rgb),
+                opacity: 1.0,
+                gradient: None,
+            }),
+        })
+        .unwrap();
+        assert_eq!(inside_offset(&s), Some(Fill::Colour(rgb)));
+    }
+}
+
+#[test]
+fn the_offset_goes_with_its_shape_and_undo_brings_it_back() {
+    let (mut s, _, _, id) = offset_ring();
+    let (&of, b) = s.document().booleans().iter().next().unwrap();
+    let mut plain = b.clone();
+    plain.result = None;
+    let before = s.document().clone();
+    let copies: Vec<EntityId> = before.recipe(id).unwrap().instances().collect();
+    for cmd in [
+        Command::RemoveBoolean { id: of },
+        Command::SetBooleanResult {
+            id: of,
+            result: None,
+        },
+        Command::EditBoolean {
+            id: of,
+            boolean: plain,
+        },
+    ] {
+        s.apply(&cmd).unwrap();
+        assert!(s.document().recipe(id).is_none(), "{cmd:?}");
+        assert!(copies.iter().all(|e| s.document().entity(*e).is_none()));
+        s.undo().unwrap();
+        assert_eq!(s.document(), &before);
     }
 }
