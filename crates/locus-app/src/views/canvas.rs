@@ -392,6 +392,13 @@ impl AppState {
         self.view.esc_here = esc_here(ui.ctx(), &resp);
         self.view.rect = rect;
         self.keep_tab_for_fields(ui, &resp);
+        // Esc puts the eyedropper away, before it does anything else (#921).
+        if self.tools.trace.dropping()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.tools.trace.stop_dropping();
+        }
         self.canvas_keys(ui, &resp, settings.units);
         let wanted = self.wanted_handles();
         if wanted != self.selection.handles {
@@ -400,6 +407,9 @@ impl AppState {
         }
         if suppress || pan || self.view.marking.is_some() {
             // A gesture, a Space pan or the marking menu: no tool sees the pointer.
+            self.tools.trace.swatch_off();
+        } else if self.tools.trace.dropping() {
+            self.dropper_input(ui, &resp, rect);
         } else if let Some(mode) = self.transform_mode() {
             self.transform_input(ui, &resp, rect, settings.units, mode);
         } else if let Some(circular) = self.pattern_kind() {
@@ -555,6 +565,7 @@ impl AppState {
                 .on_hover_text_at_pointer(format!("{} constraint", symbol.name));
         }
         self.draw_tool_overlay(&frame, &painter);
+        self.draw_swatch(&painter, rect);
         self.draw_group_drag(&frame);
         if let Some(mode) = self.transform_mode() {
             self.draw_manipulator(&frame, mode);
