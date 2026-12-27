@@ -112,8 +112,10 @@ impl AppState {
         self.doc.notice = None;
         self.tools.dim_edit = None;
         self.doc.refusal = None;
-        // The last document's lines are never shown over this one (#932).
+        // The last document's lines are never shown over this one (#932),
+        // and its curves' arcs aren't held on to (#732).
         self.clear_machine();
+        self.doc.stroke_mesh.get_mut().forget_fits();
         self.rebuild();
         // Re-fit, keeping whether it centres the origin (#366): the start-up
         // document (or a restored autosave) does; callers that open a file
