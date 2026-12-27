@@ -11,7 +11,8 @@
 use crate::scene::{Item, Shape};
 use crate::tools::{Host, LineHint, Pick, Tool};
 use locus_doc::EntityId;
-use locus_geom::Vec2;
+use locus_geom::{SOLVER_TOL, Vec2};
+use std::collections::BTreeSet;
 
 /// A line within this angle of horizontal / vertical / tangent snaps to it.
 pub const ANGLE_TOL_DEG: f64 = 4.0;
@@ -52,6 +53,22 @@ pub struct Anchor {
     pub point: Option<EntityId>,
 }
 
+/// The items a pick may land on: all of them, less any a point drag leaves
+/// out. A view, so a drag copies nothing on each movement (#732).
+#[derive(Clone, Copy)]
+struct Snappable<'a> {
+    items: &'a [Item],
+    skip: Option<&'a BTreeSet<EntityId>>,
+}
+
+impl<'a> Snappable<'a> {
+    fn iter(self) -> impl Iterator<Item = &'a Item> {
+        self.items
+            .iter()
+            .filter(move |i| self.skip.is_none_or(|s| !s.contains(&i.id)))
+    }
+}
+
 /// What the cursor at `cursor` designates for `tool`.
 ///
 /// `anchor` is the line's start when a line is being drawn; `curve_snap` says
@@ -65,9 +82,37 @@ pub fn infer(
     curve_snap: bool,
     cursor: Vec2,
 ) -> Pick {
+    pick(
+        Snappable { items, skip: None },
+        opts,
+        tool,
+        anchor,
+        curve_snap,
+        cursor,
+    )
+}
+
+/// [`infer`] for a point drag (#647): as with the Select tool, onto anything
+/// but `skip`.
+pub fn infer_drag(items: &[Item], skip: &BTreeSet<EntityId>, opts: Options, cursor: Vec2) -> Pick {
+    let items = Snappable {
+        items,
+        skip: Some(skip),
+    };
+    pick(items, opts, Tool::Select, None, true, cursor)
+}
+
+fn pick(
+    items: Snappable<'_>,
+    opts: Options,
+    tool: Tool,
+    anchor: Option<Anchor>,
+    curve_snap: bool,
+    cursor: Vec2,
+) -> Pick {
     let curve_snap = curve_snap && opts.curves;
     if opts.geometry
-        && let Some((id, pos)) = crate::hit::pick_point(items, cursor, opts.tol)
+        && let Some((id, pos)) = crate::hit::pick_point(items.iter(), cursor, opts.tol)
     {
         let mut pick = Pick::at_point(pos, id);
         if tool == Tool::ArcTangent {
@@ -90,7 +135,7 @@ pub fn infer(
     let rounds = opts.geometry
         && gridded != cursor
         && !(opts.enabled && curve_snap && nearest_curve(items, cursor, opts.tol).is_some());
-    if rounds && let Some((id, pos)) = crate::hit::pick_point(items, gridded, opts.tol) {
+    if rounds && let Some((id, pos)) = crate::hit::pick_point(items.iter(), gridded, opts.tol) {
         let mut pick = Pick::at_point(pos, id);
         if tool == Tool::ArcTangent {
             pick.host = host(items, id);
@@ -198,7 +243,7 @@ pub fn infer(
 
 /// The lines, circles and arcs among `items`, by id. Text outlines aren't
 /// curves to snap onto (#473).
-fn curves(items: &[Item]) -> impl Iterator<Item = (EntityId, Shape)> + '_ {
+fn curves(items: Snappable<'_>) -> impl Iterator<Item = (EntityId, Shape)> + '_ {
     items
         .iter()
         .filter(|i| !i.text)
@@ -206,12 +251,31 @@ fn curves(items: &[Item]) -> impl Iterator<Item = (EntityId, Shape)> + '_ {
         .map(|i| (i.id, i.shape))
 }
 
+/// Whether anything of `item` can be within `tol` of `p`: its box says no
+/// without the exact distance, which costs far more (a Bézier's is solved
+/// for), and a drag asks on every movement (#732).
+fn in_reach(item: &Item, p: Vec2, tol: f64) -> bool {
+    item.bbox.contains(p, tol + SOLVER_TOL)
+}
+
+/// [`curves`] that can be within `tol` of `p`.
+fn curves_near(
+    items: Snappable<'_>,
+    p: Vec2,
+    tol: f64,
+) -> impl Iterator<Item = (EntityId, Shape)> + '_ {
+    items
+        .iter()
+        .filter(move |i| in_reach(i, p, tol))
+        .filter(|i| !i.text)
+        .filter(|i| matches!(i.shape, Shape::Line(_) | Shape::Circle(_) | Shape::Arc(_)))
+        .map(|i| (i.id, i.shape))
+}
+
 /// The intersection of two curves nearest `p`, within `tol` (#357).
-fn intersection(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, EntityId, Vec2)> {
+fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, EntityId, Vec2)> {
     // Only curves passing near the cursor can meet there.
-    let near: Vec<(EntityId, Shape)> = curves(items)
-        .filter(|(_, s)| s.bbox().contains(p, tol))
-        .collect();
+    let near: Vec<(EntityId, Shape)> = curves_near(items, p, tol).collect();
     let mut best: Option<(f64, EntityId, EntityId, Vec2)> = None;
     for (i, (ia, a)) in near.iter().enumerate() {
         for (ib, b) in near.iter().skip(i + 1) {
@@ -245,8 +309,8 @@ fn intersection(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, EntityId
 }
 
 /// A line's midpoint within `tol` of `p` (#357).
-fn midpoint(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
-    curves(items)
+fn midpoint(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+    curves_near(items, p, tol)
         .filter_map(|(id, s)| match s {
             Shape::Line(l) => Some((id, l.eval(0.5))),
             _ => None,
@@ -256,7 +320,12 @@ fn midpoint(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
 }
 
 /// The foot of the perpendicular from `from` onto a line, near `p`.
-fn perpendicular_foot(items: &[Item], from: Vec2, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+fn perpendicular_foot(
+    items: Snappable<'_>,
+    from: Vec2,
+    p: Vec2,
+    tol: f64,
+) -> Option<(EntityId, Vec2)> {
     curves(items)
         .filter_map(|(id, s)| {
             let Shape::Line(l) = s else { return None };
@@ -270,7 +339,7 @@ fn perpendicular_foot(items: &[Item], from: Vec2, p: Vec2, tol: f64) -> Option<(
 }
 
 /// Where a line from `from` touches a circle or arc tangentially, near `p`.
-fn tangent_point(items: &[Item], from: Vec2, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+fn tangent_point(items: Snappable<'_>, from: Vec2, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
     for (id, s) in curves(items) {
         let (c, r, arc) = match s {
@@ -301,7 +370,7 @@ fn tangent_point(items: &[Item], from: Vec2, p: Vec2, tol: f64) -> Option<(Entit
 
 /// A point on a line's extension beyond its ends near `p` (#357): the
 /// point, and the end the dashed guide starts from.
-fn extension(items: &[Item], p: Vec2, tol: f64) -> Option<(Vec2, Vec2)> {
+fn extension(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(Vec2, Vec2)> {
     curves(items)
         .filter_map(|(_, s)| {
             let Shape::Line(l) = s else { return None };
@@ -318,7 +387,7 @@ fn extension(items: &[Item], p: Vec2, tol: f64) -> Option<(Vec2, Vec2)> {
 
 /// From `from` towards `to`, parallel to an existing line if close in
 /// angle (#357): the point projected onto that direction.
-fn parallel(items: &[Item], from: Vec2, to: Vec2) -> Option<(EntityId, Vec2)> {
+fn parallel(items: Snappable<'_>, from: Vec2, to: Vec2) -> Option<(EntityId, Vec2)> {
     let d = to - from;
     if d.length() < 1e-9 {
         return None;
@@ -337,9 +406,9 @@ fn parallel(items: &[Item], from: Vec2, to: Vec2) -> Option<(EntityId, Vec2)> {
 
 /// The curve nearest `p` within `tol`, and the closest point on it. Lines and
 /// arcs and circles; points are handled before this.
-fn nearest_curve(items: &[Item], p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
+fn nearest_curve(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
-    for item in items.iter().filter(|i| !i.text) {
+    for item in items.iter().filter(|i| !i.text && in_reach(i, p, tol)) {
         let q = match item.shape {
             Shape::Point(_) => continue,
             Shape::Line(l) => l.closest_point(p),
@@ -379,7 +448,7 @@ fn axis(from: Vec2, to: Vec2) -> Option<(Vec2, LineHint)> {
 
 /// The line, arc or Bézier that ends at `point`, and the direction it
 /// continues in beyond that end (for a tangent arc, #156).
-fn host(items: &[Item], point: EntityId) -> Option<Host> {
+fn host(items: Snappable<'_>, point: EntityId) -> Option<Host> {
     items.iter().find_map(|item| {
         let (s, e) = item.ends?;
         if point != s && point != e {
@@ -413,7 +482,7 @@ fn host(items: &[Item], point: EntityId) -> Option<Host> {
 }
 
 /// A line leaving an arc's end point along the arc's tangent (either way).
-fn tangent(items: &[Item], anchor: Anchor, to: Vec2) -> Option<(Vec2, EntityId)> {
+fn tangent(items: Snappable<'_>, anchor: Anchor, to: Vec2) -> Option<(Vec2, EntityId)> {
     let point = anchor.point?;
     let d = to - anchor.pos;
     let len = d.length();
@@ -855,5 +924,83 @@ mod tests {
     fn only_lines_get_line_hints() {
         let p = infer(&[], ON, Tool::Circle, anchor(0.0, 0.0), false, v(10.0, 0.2));
         assert_eq!(p.line, None);
+    }
+
+    /// A drag's snap copies nothing and skips what is out of reach (#732):
+    /// neither may change a pick. The reference is a copy without the skipped
+    /// items and with boxes that reach everywhere, so every exact distance is
+    /// worked out, as before.
+    #[test]
+    fn leaving_out_far_curves_never_changes_a_pick() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10_000) as f64 / 10_000.0
+        };
+        let everywhere = locus_geom::Aabb::from_points(v(-1e9, -1e9), v(1e9, 1e9));
+        let mut snapped = [0_usize; 6];
+        for _ in 0..200 {
+            // Whole and half millimetres, so points, ends and crossings
+            // coincide and ties happen.
+            let mut at = || v((rnd() * 40.0).floor() / 2.0, (rnd() * 40.0).floor() / 2.0);
+            let mut items = Vec::new();
+            for id in 1..=30_u64 {
+                let (a, b, c, d) = (at(), at(), at(), at());
+                let shape = match id % 5 {
+                    0 => Shape::Point(a),
+                    1 => Shape::Line(Line::new(a, b)),
+                    2 => Shape::Circle(Circle::new(a, a.distance(b).max(0.5))),
+                    3 => Shape::Arc(Arc::new(a, b, a + (b - a).perp())),
+                    _ => Shape::Cubic(locus_geom::Cubic::new(a, b, c, d)),
+                };
+                items.push(item(id, shape));
+            }
+            for _ in 0..40 {
+                let near = items[(rnd() * 30.0) as usize].bbox;
+                let cursor = v(
+                    near.min.x + (near.max.x - near.min.x) * rnd() + rnd() - 0.5,
+                    near.min.y + (near.max.y - near.min.y) * rnd() + rnd() - 0.5,
+                );
+                let skip: BTreeSet<EntityId> = (1..=30_u64)
+                    .filter(|_| rnd() < 0.15)
+                    .map(EntityId::new)
+                    .collect();
+                let full: Vec<Item> = items
+                    .iter()
+                    .filter(|i| !skip.contains(&i.id))
+                    .map(|i| Item {
+                        bbox: everywhere,
+                        ..i.clone()
+                    })
+                    .collect();
+                for ticks in 0..16_u32 {
+                    let opts = Options {
+                        enabled: ticks & 1 != 0,
+                        geometry: ticks & 2 != 0,
+                        curves: ticks & 4 != 0,
+                        grid: (ticks & 8 != 0).then_some(1.0),
+                        tol: 0.4,
+                    };
+                    let want = infer(&full, opts, Tool::Select, None, true, cursor);
+                    let got = infer_drag(&items, &skip, opts, cursor);
+                    assert_eq!(got, want, "drag at {cursor:?}, ticks {ticks}");
+                    let kinds = [
+                        want.point.is_some(),
+                        want.on_curve.is_some(),
+                        want.on_curve2.is_some(),
+                        want.midpoint_of.is_some(),
+                        want.guide.is_some(),
+                        want.point.is_none() && want.on_curve.is_none(),
+                    ];
+                    for (n, k) in snapped.iter_mut().zip(kinds) {
+                        *n += usize::from(k);
+                    }
+                }
+            }
+        }
+        // Every kind of pick came up, or the test proves nothing about it.
+        assert!(snapped.iter().all(|&n| n > 100), "{snapped:?}");
     }
 }
