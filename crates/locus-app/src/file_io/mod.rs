@@ -533,7 +533,7 @@ impl FileIo {
             now,
             seen,
             holding,
-            || doc != baseline,
+            || !doc.same_content(baseline),
             || {
                 let about = recovery::About {
                     name: name.clone(),
@@ -801,7 +801,7 @@ impl FileIo {
     }
 
     fn dirty(&self, canvas: &AppState) -> bool {
-        canvas.document() != &self.baseline
+        !canvas.document().same_content(&self.baseline)
     }
 
     /// Opens a drawing named on the command line (a file-association
@@ -2920,6 +2920,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #964: undoing or redoing back to what was saved clears the unsaved
+    /// dot, and leaving it brings it back.
+    #[test]
+    fn undo_back_to_the_saved_drawing_is_not_a_change() {
+        let dir = scratch("undo-clean");
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        files.baseline = canvas.document().clone();
+        files.path = Some(dir.join("drawing.lcs"));
+        let point = |canvas: &mut AppState, x| {
+            canvas.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(x, 0.0),
+                },
+            });
+        };
+        let undo = |canvas: &mut AppState| canvas.doc.sketcher.undo().unwrap();
+        let redo = |canvas: &mut AppState| canvas.doc.sketcher.redo().unwrap();
+
+        point(&mut canvas, 1.0);
+        point(&mut canvas, 2.0);
+        assert!(files.dirty(&canvas));
+        undo(&mut canvas);
+        assert!(files.dirty(&canvas));
+        undo(&mut canvas);
+        assert!(!files.dirty(&canvas), "back at what was opened");
+        redo(&mut canvas);
+        assert!(files.dirty(&canvas));
+
+        // Saved part way along the history.
+        assert!(files.save(&canvas, false));
+        assert!(!files.dirty(&canvas));
+        redo(&mut canvas);
+        assert!(files.dirty(&canvas));
+        undo(&mut canvas);
+        assert!(!files.dirty(&canvas), "back at what was saved");
+        undo(&mut canvas);
+        assert!(files.dirty(&canvas), "before the save");
+        // A different change from there is not the saved drawing.
+        point(&mut canvas, 3.0);
+        assert!(files.dirty(&canvas));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn sample() -> Document {
