@@ -1147,9 +1147,24 @@ impl FileIo {
         self.recovery_clean();
     }
 
+    /// Where Open and Save As start (#965): the folder of the open
+    /// drawing's file (or, for recovered work, of where it was), else of the
+    /// last file opened or saved. With none of those still there, the system
+    /// chooses. Never logged.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_folder(&self) -> Option<PathBuf> {
+        [&self.path, &self.was_at]
+            .into_iter()
+            .flatten()
+            .chain(self.recent.first())
+            .filter_map(|file| file.parent())
+            .find(|folder| folder.is_dir())
+            .map(Path::to_path_buf)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_open(&mut self, canvas: &mut AppState) {
-        if let Some(path) = pick_open() {
+        if let Some(path) = pick_open(self.start_folder().as_deref()) {
             self.open_path(canvas, path);
         }
     }
@@ -1314,7 +1329,7 @@ impl FileIo {
     /// one undo step. It is read as Open reads it, and only read.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_insert_drawing(&mut self, canvas: &mut AppState) {
-        let Some(path) = pick_open() else {
+        let Some(path) = pick_open(self.start_folder().as_deref()) else {
             return;
         };
         match read_document(&path) {
@@ -1480,8 +1495,7 @@ impl FileIo {
                     (None, Some(name)) => name.clone(),
                     (_, None) => untitled(),
                 };
-                let folder = self.was_at.as_deref().and_then(Path::parent);
-                let Some(p) = pick_save_drawing(folder, &name) else {
+                let Some(p) = pick_save_drawing(self.start_folder().as_deref(), &name) else {
                     return false;
                 };
                 p
@@ -2710,10 +2724,12 @@ fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
 // ── Platform I/O ────────────────────────────────────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
-fn pick_open() -> Option<PathBuf> {
-    crate::owner::file_dialog()
-        .add_filter(FILTER, &open_extensions())
-        .pick_file()
+fn pick_open(folder: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = crate::owner::file_dialog();
+    if let Some(folder) = folder {
+        dialog = dialog.set_directory(folder);
+    }
+    dialog.add_filter(FILTER, &open_extensions()).pick_file()
 }
 
 /// The file windows' name for drawings (§10).
@@ -2920,6 +2936,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #965: the open drawing's folder; with no file, the last folder used;
+    /// never one that has gone.
+    #[test]
+    fn open_and_save_as_start_in_the_drawings_folder() {
+        let (mine, other) = (scratch("folder-mine"), scratch("folder-other"));
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        assert_eq!(files.start_folder(), None);
+        files.remember(other.join("last.locus"));
+        assert_eq!(files.start_folder(), Some(other.clone()));
+        files.path = Some(mine.join("open.lcs"));
+        assert_eq!(files.start_folder(), Some(mine.clone()));
+        // Recovered work: where it was.
+        files.was_at = files.path.take();
+        assert_eq!(files.start_folder(), Some(mine.clone()));
+        std::fs::remove_dir_all(&mine).unwrap();
+        assert_eq!(files.start_folder(), Some(other.clone()));
+        std::fs::remove_dir_all(&other).unwrap();
+        assert_eq!(files.start_folder(), None);
     }
 
     fn sample() -> Document {
