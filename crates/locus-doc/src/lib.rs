@@ -16,6 +16,7 @@ pub mod constraint;
 pub mod corner;
 mod cut_lines;
 pub mod delete;
+mod depends;
 pub mod document;
 pub mod ellipse;
 pub mod entity;

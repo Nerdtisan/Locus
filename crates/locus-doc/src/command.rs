@@ -727,6 +727,15 @@ struct Transaction {
     next_before: Option<u64>,
 }
 
+/// Refuses a change that has made `node` part of what it is made from
+/// (#939). Asked after the change: the caller takes it back on an error.
+fn refuse_loop(doc: &Document, node: crate::depends::Node) -> Result<(), DocError> {
+    if crate::depends::on_itself(doc, node) {
+        return Err(DocError::Invalid(crate::depends::LOOP.to_owned()));
+    }
+    Ok(())
+}
+
 /// Apply `cmd`, recording reversible changes in `patches`. On error the caller
 /// rolls `patches` back.
 fn exec(
@@ -1632,6 +1641,7 @@ fn exec(
                     after: Some(after),
                 };
                 record(doc, patches, p);
+                refuse_loop(doc, crate::depends::Node::Boolean(*id))?;
             }
         }
         Command::SetBooleanResult { id, result } => {
@@ -1814,6 +1824,7 @@ fn exec(
                     after: Some(after),
                 },
             );
+            refuse_loop(doc, crate::depends::Node::Recipe(*id))?;
             regenerate_one(doc, *id, patches, None)?;
         }
         Command::SetInstanceSuppressed {
