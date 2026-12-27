@@ -147,6 +147,17 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
         .x
 }
 
+const GITHUB: &str = "https://github.com/Nerdtisan/Locus";
+
+/// Help's link to the project. egui can't open links in the desktop build,
+/// so it is opened here.
+#[cfg(not(target_arch = "wasm32"))]
+fn github_link(ui: &mut egui::Ui, open: impl FnOnce(&str)) {
+    if ui.link("Locus on GitHub").clicked() {
+        open(GITHUB);
+    }
+}
+
 impl App {
     /// Whether plain keys are held back from the shortcuts right now (tests).
     #[cfg(test)]
@@ -556,6 +567,10 @@ impl App {
             }
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
+                #[cfg(not(target_arch = "wasm32"))]
+                Shell::ReportProblem => self.files.report_a_problem(crate::data_dir::dir()),
+                #[cfg(target_arch = "wasm32")]
+                Shell::ReportProblem => {}
                 Shell::ResetLayout => {
                     self.dock = default_layout();
                     self.windows.clear();
@@ -1085,7 +1100,10 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
                 actions::show(ui, &self.registry, &mut cx, actions::HELP_MENU, Style::Menu);
             }
             ui.separator();
-            ui.hyperlink_to("Locus on GitHub", "https://github.com/Nerdtisan/Locus");
+            #[cfg(not(target_arch = "wasm32"))]
+            github_link(ui, |page| self.files.open_page(page));
+            #[cfg(target_arch = "wasm32")]
+            ui.hyperlink_to("Locus on GitHub", GITHUB);
             ui.label(format!("Locus v{}", env!("CARGO_PKG_VERSION")));
         });
     }
@@ -10204,5 +10222,47 @@ mod clicks {
         // A second click drops it again.
         rig.click(p);
         assert!(picked(&rig).is_empty());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used)]
+mod github_link_tests {
+    use super::*;
+    use crate::testutil::Cleared as _;
+
+    /// #927: a click on Help's link asks the system to open the page.
+    #[test]
+    fn the_github_link_opens_the_page() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut opened = Vec::new();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let out = ctx
+                .run_ui(input, |ui| {
+                    github_link(ui, |page| opened.push(page.to_owned()));
+                })
+                .cleared();
+            out.platform_output.accesskit_update
+        };
+        let nodes = frame(Vec::new()).unwrap().nodes;
+        let link = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Locus on GitHub"))
+            .map(|(id, _)| *id)
+            .unwrap();
+        frame(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: link,
+                data: None,
+            },
+        )]);
+        assert_eq!(opened, [GITHUB]);
     }
 }

@@ -215,6 +215,9 @@ impl AppState {
             if !self.commit_dimension(&edit, units) {
                 // Keep the box open, with the error beneath it.
                 edit.fresh = false;
+                // Enter gave up the focus, and a box without it reads as
+                // clicked away from on the next frame: take it back.
+                ui.memory_mut(|m| m.request_focus(id));
                 self.tools.dim_edit = Some(edit);
             }
         } else if cancel {
@@ -2322,5 +2325,239 @@ mod close_tests {
             let deleted = app.document().keeps_overlaps();
             assert_eq!(deleted, keys == [Key::Delete], "{keys:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod value_box_tests {
+    use super::*;
+    use crate::modify_tool::Modify;
+    use crate::testutil::Cleared as _;
+    use egui::{Event, Key, Modifiers, RawInput, pos2, vec2};
+
+    fn key(k: Key, pressed: bool) -> Event {
+        Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn run(c: &mut AppState, ctx: &egui::Context, t: &mut f64, events: Vec<Event>) {
+        *t += 0.05;
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(800.0, 600.0),
+            )),
+            time: Some(*t),
+            events,
+            ..RawInput::default()
+        };
+        let settings = Settings::default();
+        let mut status = Status::default();
+        let _ = ctx
+            .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+            .cleared();
+    }
+
+    fn enter(c: &mut AppState, ctx: &egui::Context, t: &mut f64) {
+        run(c, ctx, t, vec![key(Key::Enter, true)]);
+        run(c, ctx, t, vec![key(Key::Enter, false)]);
+        for _ in 0..3 {
+            run(c, ctx, t, Vec::new());
+        }
+    }
+
+    /// A rectangle offset by 2, its distance box open and focused.
+    fn offset_box() -> (AppState, egui::Context, f64) {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        let mut t = 0.0;
+        run(&mut c, &ctx, &mut t, Vec::new());
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(20.0, 10.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_modify(Modify::Offset);
+        let bottom = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| c.document().line(*id).is_some_and(|l| l.a.y == l.b.y))
+            .map(|(id, _)| id)
+            .unwrap();
+        let at = Pick::free(Vec2::new(10.0, 0.0));
+        c.tool_event(ToolEvent::Click(at), Some(bottom), Units::Mm);
+        c.tools.corner.text.offset = "2".to_owned();
+        assert!(c.offset_ok(Units::Mm));
+        let rid = c.offset_selected().unwrap();
+        c.edit_offset(rid, Units::Mm);
+        for _ in 0..3 {
+            run(&mut c, &ctx, &mut t, Vec::new());
+        }
+        (c, ctx, t)
+    }
+
+    /// The a44 screen run: a refused value leaves the box open with the text
+    /// still there and the reason shown, so it can be put right.
+    #[test]
+    fn a_refused_value_keeps_the_box_open() {
+        let (mut c, ctx, mut t) = offset_box();
+        let rid = c.offset_selected().unwrap();
+        run(&mut c, &ctx, &mut t, vec![Event::Text("spattern".into())]);
+        enter(&mut c, &ctx, &mut t);
+        let edit = c.tools.dim_edit.as_ref().unwrap();
+        assert_eq!(edit.text, "spattern");
+        let why = c.doc.notice.as_deref().unwrap_or_default();
+        assert!(why.contains("spattern"), "{why}");
+        assert_eq!(c.offset_params(rid).map(|p| p.0), Some(2.0));
+        // Typing carries on in the box, after the refused text.
+        for _ in 0.."spattern".len() {
+            run(&mut c, &ctx, &mut t, vec![key(Key::Backspace, true)]);
+            run(&mut c, &ctx, &mut t, vec![key(Key::Backspace, false)]);
+        }
+        run(&mut c, &ctx, &mut t, vec![Event::Text("3".into())]);
+        assert_eq!(c.tools.dim_edit.as_ref().unwrap().text, "3");
+        enter(&mut c, &ctx, &mut t);
+        assert!(c.tools.dim_edit.is_none(), "a good value closes it");
+        assert_eq!(c.offset_params(rid).map(|p| p.0), Some(3.0));
+    }
+
+    /// Type a value that is refused over the box's own, press Enter, and
+    /// expect the box still up with the reason; then put it right.
+    fn refused_then_fixed(c: &mut AppState, ctx: &egui::Context, t: &mut f64, good: &str) {
+        for _ in 0..3 {
+            run(c, ctx, t, Vec::new());
+        }
+        run(c, ctx, t, vec![Event::Text("spattern".into())]);
+        enter(c, ctx, t);
+        let edit = c.tools.dim_edit.as_ref().unwrap();
+        assert_eq!(edit.text, "spattern");
+        assert!(c.doc.notice.is_some());
+        for _ in 0.."spattern".len() {
+            run(c, ctx, t, vec![key(Key::Backspace, true)]);
+            run(c, ctx, t, vec![key(Key::Backspace, false)]);
+        }
+        run(c, ctx, t, vec![Event::Text(good.into())]);
+        enter(c, ctx, t);
+        assert!(c.tools.dim_edit.is_none(), "a good value closes it");
+    }
+
+    /// A blank drawing holding one 20 × 10 rectangle, and its bottom edge.
+    fn rectangle() -> (AppState, egui::Context, f64, locus_doc::EntityId) {
+        let ctx = egui::Context::default();
+        let mut c = AppState::default();
+        let mut t = 0.0;
+        run(&mut c, &ctx, &mut t, Vec::new());
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(20.0, 10.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        let bottom = c
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| {
+                c.document()
+                    .line(*id)
+                    .is_some_and(|l| l.a.y == 0.0 && l.b.y == 0.0)
+            })
+            .map(|(id, _)| id)
+            .unwrap();
+        (c, ctx, t, bottom)
+    }
+
+    #[test]
+    fn a_refused_dimension_keeps_the_box_open() {
+        let (mut c, ctx, mut t, bottom) = rectangle();
+        c.selection.items.set_all([bottom]);
+        c.start_dimension(Units::Mm);
+        refused_then_fixed(&mut c, &ctx, &mut t, "25");
+        // And editing the one just made.
+        let id = *c
+            .document()
+            .constraints()
+            .iter()
+            .find(|(_, k)| k.dimension().is_some())
+            .unwrap()
+            .0;
+        c.edit_existing_dimension(id, Units::Mm);
+        refused_then_fixed(&mut c, &ctx, &mut t, "30");
+        let now = c.document().constraint(id).unwrap().dimension().unwrap();
+        assert_eq!(now.value, 30.0);
+    }
+
+    #[test]
+    fn a_refused_pattern_value_keeps_the_box_open() {
+        let (mut c, ctx, mut t, bottom) = rectangle();
+        assert!(c.apply_reporting(&locus_doc::Command::AddRecipe {
+            kind: locus_doc::RecipeKind::Linear {
+                dir1: locus_doc::LinearDir {
+                    axis: locus_doc::Axis::Y,
+                    count: "3".into(),
+                    spacing: "30".into(),
+                    symmetric: false,
+                },
+                dir2: None,
+            },
+            sources: vec![bottom],
+        }));
+        let rid = *c.document().recipes().keys().next().unwrap();
+        c.edit_pattern(rid, Units::Mm);
+        refused_then_fixed(&mut c, &ctx, &mut t, "4, 30");
+        assert_eq!(c.document().recipe(rid).unwrap().active, 3);
+    }
+
+    /// The fillet panel is not a pop-up box: it stays for another try.
+    #[test]
+    fn a_refused_fillet_radius_keeps_the_panel_open() {
+        let (mut c, ctx, mut t, _) = rectangle();
+        c.set_modify(Modify::Fillet);
+        let sides: Vec<_> = c
+            .document()
+            .entities()
+            .iter()
+            .filter(|(id, _)| {
+                c.document()
+                    .line(*id)
+                    .is_some_and(|l| l.a.length() < 1e-9 || l.b.length() < 1e-9)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in sides {
+            let at = ToolEvent::Click(Pick::free(Vec2::ZERO));
+            c.tool_event(at, Some(id), Units::Mm);
+        }
+        for _ in 0..3 {
+            run(&mut c, &ctx, &mut t, Vec::new());
+        }
+        run(&mut c, &ctx, &mut t, vec![Event::Text("spattern".into())]);
+        enter(&mut c, &ctx, &mut t);
+        assert!(c.tools.corner_pick.is_some(), "the panel is still up");
+        assert_eq!(c.tools.corner.text.radius, "spattern");
+    }
+
+    /// Nor is the panel for a new offset.
+    #[test]
+    fn a_refused_new_offset_keeps_the_panel_open() {
+        let (mut c, ctx, mut t, bottom) = rectangle();
+        c.set_modify(Modify::Offset);
+        let at = Pick::free(Vec2::new(10.0, 0.0));
+        c.tool_event(ToolEvent::Click(at), Some(bottom), Units::Mm);
+        for _ in 0..3 {
+            run(&mut c, &ctx, &mut t, Vec::new());
+        }
+        run(&mut c, &ctx, &mut t, vec![Event::Text("spattern".into())]);
+        enter(&mut c, &ctx, &mut t);
+        assert!(c.tools.offset_draft.is_some(), "the panel is still up");
+        assert_eq!(c.tools.corner.text.offset, "spattern");
+        assert!(c.document().recipes().is_empty());
     }
 }
