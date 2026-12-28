@@ -55,8 +55,10 @@ impl Tol {
 /// reference never takes a press meant for the drawing over it (§4, #950).
 /// Then point-priority picking: a point (endpoint, centre or free point)
 /// within tolerance always beats a curve, even when the curve is nearer, so
-/// endpoints stay selectable where curves meet. Ties go to the nearest, then
-/// the lowest id (deterministic).
+/// endpoints stay selectable where curves meet. A point of an offset's or
+/// plugin's output isn't drawn and can't be dragged, so it gives way to any
+/// other point, such as the source centre it was made over (#939). Ties go to
+/// the nearest, then the lowest id (deterministic).
 pub fn pick(items: &[Item], p: Vec2, tol: Tol) -> Option<EntityId> {
     let probe = Aabb::from_point(p);
     items
@@ -69,7 +71,7 @@ pub fn pick(items: &[Item], p: Vec2, tol: Tol) -> Option<EntityId> {
             }
             let d = distance(&item.shape, p);
             let curve = !matches!(item.shape, Shape::Point(_));
-            (d <= tol).then_some(((item.locked, curve), d, item.id))
+            (d <= tol).then_some(((item.locked, curve, item.derived_point), d, item.id))
         })
         .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
         .map(|(_, _, id)| id)
@@ -89,23 +91,25 @@ pub fn pick_curve(items: &[Item], p: Vec2, tol: f64) -> Option<EntityId> {
 }
 
 /// The nearest point entity within `tol` mm of `p`, with its position: the
-/// snap target for drawing tools (#68).
+/// snap target for drawing tools (#68). A point of an offset's or plugin's
+/// output only where there is no other, as [`pick`].
 pub fn pick_point<'a>(
     items: impl IntoIterator<Item = &'a Item>,
     p: Vec2,
     tol: f64,
 ) -> Option<(EntityId, Vec2)> {
-    let mut best: Option<(f64, EntityId, Vec2)> = None;
+    let mut best: Option<((bool, f64, EntityId), Vec2)> = None;
     for item in items {
         let Shape::Point(q) = item.shape else {
             continue;
         };
         let d = p.distance(q);
-        if d <= tol && best.is_none_or(|(bd, bid, _)| d < bd || (d == bd && item.id < bid)) {
-            best = Some((d, item.id, q));
+        let key = (item.derived_point, d, item.id);
+        if d <= tol && best.is_none_or(|(b, _)| key < b) {
+            best = Some((key, q));
         }
     }
-    best.map(|(_, id, q)| (id, q))
+    best.map(|((_, _, id), q)| (id, q))
 }
 
 fn bbox_near(b: &Aabb, probe: &Aabb, tol: f64) -> bool {
