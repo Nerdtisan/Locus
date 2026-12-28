@@ -215,6 +215,29 @@ pub fn reference_command_at(
         let cmd = image_command(doc, &layer_name(file_name), image);
         return Ok((cmd, warnings));
     }
+    let v = read_vector(file_name, bytes)?;
+    let cmd = locus_doc::reference::import_shapes_command(doc, &v.name, &v.shapes)
+        .map_err(|e| ImportError::Document(e.to_string()))?;
+    Ok((cmd, v.warnings))
+}
+
+/// An SVG or DXF file as read, before it is put anywhere: for a caller that
+/// chooses where it goes (#954).
+#[derive(Debug)]
+pub struct VectorImport {
+    /// The layer's name, after the file.
+    pub name: String,
+    /// At the file's own coordinates.
+    pub shapes: Vec<locus_doc::reference::ImportShape>,
+    /// What was skipped or approximated.
+    pub warnings: Vec<String>,
+}
+
+/// Reads `bytes` as [`reference_command_at`] reads an SVG or DXF file.
+///
+/// # Errors
+/// The file is too large, of neither kind, or can't be read.
+pub fn read_vector(file_name: &str, bytes: &[u8]) -> Result<VectorImport, ImportError> {
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(ImportError::TooLarge);
     }
@@ -222,16 +245,17 @@ pub fn reference_command_at(
         Format::Svg => import_svg(bytes)?,
         Format::Dxf => import_dxf(bytes)?,
     };
-    let name = layer_name(file_name);
     let skipped = locus_doc::reference::refused(&imported.shapes);
     if skipped > 0 {
         imported.warn(format!(
             "Skipped {skipped} shape(s) that can't be drawn, such as a curve that ends where it starts."
         ));
     }
-    let cmd = locus_doc::reference::import_shapes_command(doc, &name, &imported.shapes)
-        .map_err(|e| ImportError::Document(e.to_string()))?;
-    Ok((cmd, imported.warnings))
+    Ok(VectorImport {
+        name: layer_name(file_name),
+        shapes: imported.shapes,
+        warnings: imported.warnings,
+    })
 }
 
 /// As [`reference_command_at`], for a picture to trace over (INSERT ▸
