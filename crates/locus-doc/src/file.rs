@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 56;
+pub const CURRENT_VERSION: u32 = 57;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2370,7 +2370,8 @@ impl From<FileV44> for FileV47 {
 /// constraint, v50 (#629) only the `AlongPath` recipe kind, v51 (#625) only
 /// `BrushUse.tweaks`, v52 (#625) only fields of brushes and v53 (#688) only
 /// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over` and v56
-/// (#875) only `Layer.cover_below`, each omitted while unset. When a version changes
+/// (#875) only `Layer.cover_below`,
+/// v57 (#939) only the `Offset` recipe's `of`, each omitted while unset. When a version changes
 /// the shape, point this at its struct.
 type Latest = FileV47;
 
@@ -3270,6 +3271,7 @@ mod tests {
                 distance: 1.5,
                 sharp: false,
                 expr: None,
+                of: None,
             },
             sources: vec![EntityId::new(11)],
         })
@@ -4593,6 +4595,7 @@ mod tests {
                     distance: 2.0,
                     sharp: true,
                     expr: None,
+                    of: None,
                 },
                 sources: vec![circle],
             })
@@ -5471,27 +5474,68 @@ mod tests {
         load(&save(ed.document()).unwrap()).unwrap()
     }
 
+    pub(crate) fn sample_v57() -> Document {
+        // `sample_v56()` with an offset of its joined shape (#939).
+        let mut ed = crate::Editor::new(sample_v56());
+        let (&of, _) = ed
+            .document()
+            .booleans()
+            .iter()
+            .find(|(_, b)| b.result.is_some())
+            .unwrap();
+        ed.apply(&Command::AddRecipe {
+            kind: crate::recipe::RecipeKind::Offset {
+                distance: -1.5,
+                sharp: true,
+                expr: None,
+                of: Some(of),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap();
+        load(&save(ed.document()).unwrap()).unwrap()
+    }
+
     #[test]
-    fn v56_fixture_is_current_and_loads() {
+    fn v57_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v57/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v57()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 57"));
+        assert!(text.contains("of: Some("), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v57());
+        assert_eq!(save(&doc).unwrap(), text);
+        assert_eq!(
+            save(&sample_v57()).unwrap(),
+            text,
+            "fixture differs: output format changed (ADR-0004 rule 3)"
+        );
+        // An older Locus refuses it by its version, with a clear message.
+        let newer = text.replacen("format_version: 57", "format_version: 58", 1);
+        let refused = load(&newer).unwrap_err();
+        assert!(refused.to_string().contains("newer"), "{refused}");
+    }
+
+    #[test]
+    fn v56_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v56/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v56()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 56"));
-        assert!(text.contains("cover_below: true"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v56());
-        assert_eq!(save(&doc).unwrap(), text);
-        assert_eq!(
-            save(&sample_v56()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
-        );
+        let out = save(&doc).unwrap();
+        assert!(out.contains("format_version: 57"));
+        assert_eq!(load(&out).unwrap(), doc);
     }
 
     #[test]

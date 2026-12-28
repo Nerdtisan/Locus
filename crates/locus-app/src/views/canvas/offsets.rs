@@ -37,6 +37,7 @@ impl AppState {
                 distance,
                 sharp,
                 expr,
+                of: None,
             },
         });
     }
@@ -107,11 +108,13 @@ impl AppState {
                 distance: v,
                 sharp,
                 expr: None,
+                of: None,
             },
             None => RecipeKind::Offset {
                 distance,
                 sharp,
                 expr: Some(text.trim().to_owned()),
+                of: None,
             },
         };
         Some(Command::EditRecipe { id: rid, kind })

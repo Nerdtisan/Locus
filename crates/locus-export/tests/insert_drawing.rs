@@ -242,6 +242,7 @@ fn everything() -> Document {
             distance: 2.0,
             sharp: false,
             expr: Some("h / 3".to_owned()),
+            of: None,
         },
         vec![source],
     );
