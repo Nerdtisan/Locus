@@ -58,7 +58,7 @@ enum Source {
         shapes: Vec<ImportShape>,
     },
     /// An image's import, centred on 0,0 as the importer made it (#984).
-    Picture(Command),
+    Picture(Box<Command>),
 }
 
 impl Source {
@@ -75,7 +75,7 @@ impl Source {
                 import_shapes_command(doc, name, &moved)
             }
             Source::Picture(cmd) => {
-                let mut cmd = cmd.clone();
+                let mut cmd = Command::clone(cmd);
                 if let Command::Compound { commands, .. } = &mut cmd {
                     for c in commands {
                         if let Command::AddImage { image, .. } = c {
@@ -217,7 +217,7 @@ impl AppState {
         let doc = self.doc.sketcher.document();
         let empty = doc.entities().iter().next().is_none() && doc.images().is_empty();
         let layer = LayerId::new(doc.next_id());
-        let source = Source::Picture(cmd);
+        let source = Source::Picture(Box::new(cmd));
         self.view.auto_fit = false;
         let applied = self.apply_source(&source, Vec2::ZERO)?;
         self.rebuild();
