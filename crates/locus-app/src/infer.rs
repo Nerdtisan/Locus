@@ -276,6 +276,13 @@ fn curves_near(
 fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, EntityId, Vec2)> {
     // Only curves passing near the cursor can meet there.
     let near: Vec<(EntityId, Shape)> = curves_near(items, p, tol).collect();
+    // Béziers too, against the others: a click where one crosses a line
+    // still ties to the line (#1000).
+    let beziers: Vec<(EntityId, Shape)> = items
+        .iter()
+        .filter(|i| !i.text && matches!(i.shape, Shape::Cubic(_)) && in_reach(i, p, tol))
+        .map(|i| (i.id, i.shape))
+        .collect();
     let mut best: Option<(f64, EntityId, EntityId, Vec2)> = None;
     for (i, (ia, a)) in near.iter().enumerate() {
         for (ib, b) in near.iter().skip(i + 1) {
@@ -305,7 +312,45 @@ fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, En
             }
         }
     }
+    for (ia, a) in &near {
+        for (ib, b) in &beziers {
+            let Some(q) = meet(*a, *b, p, tol) else {
+                continue;
+            };
+            let d = q.distance(p);
+            if best.is_none_or(|(bd, ..)| d < bd) {
+                best = Some((d, *ia, *ib, q));
+            }
+        }
+    }
     best.map(|(_, a, b, q)| (a, b, q))
+}
+
+/// Where two curves meet near `p`, found by going back and forth between
+/// them: it closes in on a crossing, and stays apart where there is none.
+fn meet(a: Shape, b: Shape, p: Vec2, tol: f64) -> Option<Vec2> {
+    let mut q = p;
+    for _ in 0..200 {
+        let on_b = nearest_on(b, q)?;
+        if nearest_on(a, p)?.distance(p) > tol || on_b.distance(p) > 2.0 * tol {
+            return None;
+        }
+        q = nearest_on(a, on_b)?;
+        if q.distance(on_b) <= SOLVER_TOL {
+            return (q.distance(p) <= tol).then_some(q);
+        }
+    }
+    None
+}
+
+fn nearest_on(s: Shape, p: Vec2) -> Option<Vec2> {
+    Some(match s {
+        Shape::Point(_) => return None,
+        Shape::Line(l) => l.closest_point(p),
+        Shape::Arc(a) => a.closest_point(p),
+        Shape::Cubic(c) => c.closest_point(p),
+        Shape::Circle(c) => c.center + (p - c.center).normalized(1e-12)? * c.radius,
+    })
 }
 
 /// A line's midpoint within `tol` of `p` (#357).
@@ -409,17 +454,8 @@ fn parallel(items: Snappable<'_>, from: Vec2, to: Vec2) -> Option<(EntityId, Vec
 fn nearest_curve(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
     for item in items.iter().filter(|i| !i.text && in_reach(i, p, tol)) {
-        let q = match item.shape {
-            Shape::Point(_) => continue,
-            Shape::Line(l) => l.closest_point(p),
-            Shape::Arc(a) => a.closest_point(p),
-            Shape::Cubic(c) => c.closest_point(p),
-            Shape::Circle(c) => {
-                let Some(u) = (p - c.center).normalized(1e-12) else {
-                    continue;
-                };
-                c.center + u * c.radius
-            }
+        let Some(q) = nearest_on(item.shape, p) else {
+            continue;
         };
         let d = p.distance(q);
         if d <= tol && best.is_none_or(|(bd, bid, _)| d < bd || (d == bd && item.id < bid)) {

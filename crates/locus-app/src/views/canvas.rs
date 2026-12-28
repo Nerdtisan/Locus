@@ -14,6 +14,7 @@ use crate::state::AppState;
 use crate::tool::ToolEvent;
 use crate::tools::{LineHint, Pick, Tool};
 use egui::{PointerButton, Pos2, Sense, Stroke};
+use locus_doc::Constraint;
 use locus_geom::{Aabb, Vec2};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -855,11 +856,11 @@ impl AppState {
         }
     }
 
-    /// An offset's or plugin's output gives a drawing tool the position
-    /// only: nothing generated can be shared or constrained (#993). Every
-    /// tool takes its picks from [`Self::designate`], so this is the one
-    /// place.
-    fn unjoined(&self, mut pick: Pick) -> Pick {
+    /// A snap without the joins the document would refuse: an offset's or
+    /// plugin's output gives the position only (#993), and so does a curve
+    /// that can't hold a point (#1000). Drawing tools and drags both pass
+    /// their snaps through here.
+    pub(crate) fn unjoined(&self, mut pick: Pick) -> Pick {
         let snapped = pick.point.is_some()
             || pick.on_curve.is_some()
             || pick.midpoint_of.is_some()
@@ -868,12 +869,20 @@ impl AppState {
         if !snapped {
             return pick;
         }
-        let made = self.doc.sketcher.document().constraint_free_instances();
+        let doc = self.doc.sketcher.document();
+        let made = doc.constraint_free_instances();
         let own = |id: Option<locus_doc::EntityId>| id.filter(|e| !made.contains(e));
+        // Nor can a point be held on a Bézier (#1000).
+        let holds = |id: Option<locus_doc::EntityId>| {
+            own(id).filter(|e| {
+                doc.entity(*e)
+                    .is_some_and(|e| Constraint::POINT_ON.contains(&e.geom.kind()))
+            })
+        };
         pick.point = own(pick.point);
         pick.midpoint_of = own(pick.midpoint_of);
-        pick.on_curve = own(pick.on_curve);
-        pick.on_curve2 = own(pick.on_curve2);
+        pick.on_curve = holds(pick.on_curve);
+        pick.on_curve2 = holds(pick.on_curve2);
         if pick.on_curve.is_none() {
             pick.on_curve = pick.on_curve2.take();
         }
