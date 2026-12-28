@@ -586,6 +586,7 @@ fn offset_rectangle(s: &mut Sketcher) -> (Vec<EntityId>, RecipeId) {
             distance: 2.0,
             sharp: true,
             expr: None,
+            of: None,
         },
         &lines,
     )
@@ -648,6 +649,7 @@ fn a_profile_and_its_offset_can_be_patterned() {
             distance: 3.0,
             sharp: true,
             expr: None,
+            of: None,
         },
     })
     .unwrap();
@@ -663,6 +665,7 @@ fn a_profile_and_its_offset_can_be_patterned() {
             distance: 3.0,
             sharp: false,
             expr: None,
+            of: None,
         },
     })
     .unwrap();
@@ -862,6 +865,7 @@ fn offset_curves_can_be_made_construction_and_keep_it() {
             distance: 3.0,
             sharp: true,
             expr: None,
+            of: None,
         },
     })
     .unwrap();
@@ -1167,17 +1171,20 @@ fn a_fill_bounded_by_an_offset_survives_editing_it() {
             distance: 3.0,
             sharp: true,
             expr: None,
+            of: None,
         },
         // Round corners: new arcs, so the ring's bounding curves change.
         RecipeKind::Offset {
             distance: 3.0,
             sharp: false,
             expr: None,
+            of: None,
         },
         RecipeKind::Offset {
             distance: 4.5,
             sharp: false,
             expr: None,
+            of: None,
         },
     ];
     for kind in edits {

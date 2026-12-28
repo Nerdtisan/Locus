@@ -15,6 +15,7 @@ use crate::render::{CASING_PT, FULL_LOOK_MAX, HALO_PT, HOVER_W, Palette, SELECTE
 use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
+use locus_doc::recipe::RecipeKind;
 use locus_doc::shapes::Shapes;
 use locus_doc::{Boolean, BooleanId, Command, EntityId, LayerId};
 use locus_geom::Vec2;
@@ -1456,7 +1457,17 @@ impl AppState {
     pub(crate) fn convert_to_shapes(&mut self, id: BooleanId) {
         match locus_export::boolean_convert::convert_to_shapes(self.doc.sketcher.document(), id) {
             Ok(cmd) => {
+                let offset = self
+                    .doc
+                    .sketcher
+                    .document()
+                    .recipes()
+                    .values()
+                    .any(|r| matches!(r.kind, RecipeKind::Offset { of, .. } if of == Some(id)));
                 if self.apply_reporting(&cmd) {
+                    if offset {
+                        self.doc.notice = Some("The offset stays as ordinary lines".to_owned());
+                    }
                     self.selection.regions.focus = None;
                     self.selection.regions.selected.clear();
                 }

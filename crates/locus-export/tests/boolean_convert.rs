@@ -406,3 +406,44 @@ fn what_cant_be_converted_says_why() {
         "Another boolean uses this one: convert or remove it first"
     );
 }
+
+/// An offset of the shape stays as ordinary lines, in the same step (#939).
+#[test]
+fn an_offset_of_the_shape_stays_as_ordinary_lines() {
+    let mut ed = Editor::new(Document::new());
+    circle(&mut ed, 0.0, 0.0, 10.0);
+    circle(&mut ed, 0.0, 0.0, 4.0);
+    let (ring, hole) = (key_at(&ed, 7.0, 0.0), key_at(&ed, 0.0, 0.0));
+    let id = subtract(&mut ed, vec![ring], vec![hole], false);
+    let mut s = locus_doc::Sketcher::new(ed.document().clone());
+    let offset = s
+        .apply(&Command::AddRecipe {
+            kind: locus_doc::recipe::RecipeKind::Offset {
+                distance: 2.0,
+                sharp: true,
+                expr: None,
+                of: Some(id),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap()
+        .recipes[0];
+    let before = s.document().clone();
+    let made: Vec<EntityId> = before.recipe(offset).unwrap().instances().collect();
+    assert!(!made.is_empty());
+
+    let cmd = convert_to_shapes(s.document(), id).unwrap();
+    s.apply(&cmd).unwrap();
+    assert!(s.document().recipe(offset).is_none());
+    assert!(s.document().booleans().is_empty());
+    for e in &made {
+        assert_eq!(s.document().entity(*e), before.entity(*e));
+    }
+    s.undo().unwrap();
+    assert_eq!(s.document().recipe(offset), before.recipe(offset));
+    assert!(
+        made.iter()
+            .all(|e| s.document().entity(*e) == before.entity(*e))
+    );
+    assert_eq!(s.document().booleans(), before.booleans());
+}

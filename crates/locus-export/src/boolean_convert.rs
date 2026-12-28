@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use locus_doc::boolean::{Stretch, replaced_by, result_of};
+use locus_doc::recipe::RecipeKind;
 use locus_doc::region_fill::interior_point;
 use locus_doc::{BooleanId, Command, Document, Editor, EntityId, Geom};
 use locus_region::{Edge, Region, RegionKey};
@@ -107,7 +108,13 @@ pub fn convert_to_shapes(doc: &Document, id: BooleanId) -> Result<Command, Strin
         return Err("This result has too many curves to convert".to_owned());
     }
 
-    let mut commands = Vec::new();
+    // Offsets of the shape stay as ordinary lines (#939).
+    let mut commands: Vec<Command> = doc
+        .recipes()
+        .iter()
+        .filter(|(_, r)| matches!(r.kind, RecipeKind::Offset { of, .. } if of == Some(id)))
+        .map(|(rid, _)| Command::ExplodeRecipe { id: *rid })
+        .collect();
     // Fills first, while their regions exist: the sources' (option A) and
     // the result's own, which moves to the new shape below.
     let cleared: Vec<RegionKey> = doc

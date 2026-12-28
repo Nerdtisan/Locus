@@ -358,6 +358,8 @@ enum Sampling {
 
 /// How far the picture fades behind outlines (#980).
 const VEIL: f32 = 0.7;
+/// How strong the preview stays at the bottom of its opacity slider (#990).
+const FAINT: f32 = 0.15;
 /// The width of an outline's edge, in points.
 const CASED: f32 = 3.6;
 
@@ -410,6 +412,9 @@ pub struct TraceUi {
     hex: String,
     /// The window is being kept above the main one, to pick from it.
     on_top: bool,
+    /// The preview's opacity, per cent; `None` is all of it (#990). Not in
+    /// [`Settings`]: a change there traces again.
+    opacity: Option<u8>,
 }
 
 impl std::fmt::Debug for TraceUi {
@@ -422,6 +427,11 @@ impl std::fmt::Debug for TraceUi {
 }
 
 impl TraceUi {
+    /// How far the preview is turned up, from 0 to 1.
+    fn shown(&self) -> f32 {
+        f32::from(self.opacity.unwrap_or(100)) / 100.0
+    }
+
     fn cancel(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(Job::Running { cancel, .. }) = &self.job {
@@ -713,6 +723,10 @@ pub(crate) fn groups(
 impl AppState {
     /// Open the dialog on `layer`'s image, or the first visible image.
     pub(crate) fn open_trace(&mut self, layer: Option<LayerId>) {
+        // A picture just inserted stays where it is (#984).
+        if self.tools.placing.is_some() {
+            self.set_tool(crate::tools::Tool::Select);
+        }
         let doc = self.doc.sketcher.document();
         let source = layer
             .filter(|l| doc.image(*l).is_some())
@@ -1240,7 +1254,8 @@ impl AppState {
                 .to_screen(img.pixel_to_world(Vec2::new(x, y)), rect)
         });
         let solid = self.tools.trace.texture.is_some();
-        let veil = if solid { 1.0 } else { VEIL };
+        // The picture comes back as the preview fades (#990).
+        let veil = if solid { 1.0 } else { VEIL } * self.tools.trace.shown();
         painter.add(egui::Shape::convex_polygon(
             corners.to_vec(),
             pal.background.gamma_multiply(veil),
@@ -1255,6 +1270,7 @@ impl AppState {
             return;
         };
         let s = |p: Vec2| frame.view.to_screen(img.pixel_to_world(p), frame.rect);
+        let strength = FAINT + (1.0 - FAINT) * t.shown();
         if let Some((texture, covers)) = &t.texture {
             let centreline = t.settings.kind == Kind::Centreline;
             // The other pictures are white or already in their colours.
@@ -1263,6 +1279,7 @@ impl AppState {
             } else {
                 frame.pal.selected
             };
+            let tint = tint.gamma_multiply(strength);
             let mut mesh = egui::Mesh::with_texture(texture.id());
             for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
                 mesh.vertices.push(egui::epaint::Vertex {
@@ -1284,7 +1301,7 @@ impl AppState {
                 Seg::Cubic(..) => (0..=12).map(|k| s(seg.at(f64::from(k) / 12.0))).collect(),
             })
             .collect();
-        let ink = frame.pal.constrained;
+        let ink = frame.pal.constrained.gamma_multiply(strength);
         // Areas get a thin edge, so that one the colour of the canvas still
         // shows. Centreline makes lines, not areas.
         if t.texture.is_some() && t.settings.kind != Kind::Centreline {
@@ -1297,7 +1314,7 @@ impl AppState {
         // A line with an edge of the opposite shade shows on any picture.
         // Every edge first, so none cuts a neighbouring line.
         for stroke in [
-            Stroke::new(CASED, frame.pal.background),
+            Stroke::new(CASED, frame.pal.background.gamma_multiply(strength)),
             Stroke::new(1.4, ink),
         ] {
             for pts in &lines {
@@ -1623,6 +1640,29 @@ fn result_group(ui: &mut Ui, t: &mut TraceUi, drawing: &[(LayerId, String)]) {
             t.stop_dropping();
         }
     });
+    let before = t.opacity.unwrap_or(100);
+    let now = std::cell::Cell::new(before);
+    number_row(
+        ui,
+        weak("Opacity"),
+        |ui| {
+            let mut v = now.get();
+            slider(ui, &mut v, 0..=100, "Preview opacity")
+                .on_hover_text("Turn the preview down to see the picture under it");
+            now.set(v);
+        },
+        |ui| {
+            let mut v = now.get();
+            let r = ui.add(egui::DragValue::new(&mut v).range(0..=100).suffix(" %"));
+            named(r, "Preview opacity").on_hover_text("Per cent");
+            now.set(v);
+        },
+    );
+    if now.get() != before {
+        t.opacity = Some(now.get());
+        // Asked to see the preview (#980).
+        t.stop_dropping();
+    }
 }
 
 /// `#rrggbb`, with or without the `#`, or the short `#rgb`.
@@ -3049,6 +3089,64 @@ mod tests {
         c.app.tools.trace.source = None;
         c.frame(Vec::new());
         assert_eq!((alpha(&c), edges(&c)), (None, 0), "closed");
+    }
+
+    /// #990: the preview fades and the picture comes back, without another
+    /// trace and without touching the picture's own opacity.
+    #[test]
+    fn the_preview_opacity_fades_the_trace_and_lifts_the_veil() {
+        for solid in [false, true] {
+            let mut c = Canvas::new();
+            c.app.tools.trace.dropper = false;
+            c.app.tools.trace.settings.solid = solid;
+            traced(&mut c);
+            c.frame(Vec::new());
+            // The veil, the strongest preview line and the solid picture.
+            let drawn = |c: &Canvas| {
+                let (mut veil, mut line, mut tint) = (0, 0, 0);
+                for s in &c.shapes {
+                    match &s.shape {
+                        egui::Shape::Path(p) if p.closed && p.points.len() == 4 => {
+                            veil = p.fill.a();
+                        }
+                        egui::Shape::Path(p)
+                            if p.stroke.width == CASED || p.stroke.width == 1.0 =>
+                        {
+                            if let egui::epaint::ColorMode::Solid(ink) = p.stroke.color {
+                                line = line.max(ink.a());
+                            }
+                        }
+                        egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                            tint = m.vertices.first().map_or(0, |v| v.color.a());
+                        }
+                        _ => {}
+                    }
+                }
+                (veil, line, tint)
+            };
+            let full = drawn(&c);
+            let opacity = c.app.document().image(c.layer()).unwrap().placement.opacity;
+            c.app.tools.trace.opacity = Some(100);
+            c.frame(Vec::new());
+            assert_eq!(drawn(&c), full, "100 % is as before");
+            let started = c.app.tools.trace.started;
+            c.app.tools.trace.opacity = Some(40);
+            c.app.trace_tick(&c.ctx);
+            c.frame(Vec::new());
+            let part = drawn(&c);
+            assert!(part.0 < full.0 && part.1 < full.1, "{full:?} {part:?}");
+            assert!(!solid || part.2 < full.2, "{full:?} {part:?}");
+            c.app.tools.trace.opacity = Some(0);
+            c.frame(Vec::new());
+            let least = drawn(&c);
+            assert_eq!(least.0, 0, "the picture at its own strength");
+            assert!(least.1 > 0 && (!solid || least.2 > 0), "{least:?}");
+            assert_eq!(c.app.tools.trace.started, started, "no new trace");
+            assert_eq!(
+                c.app.document().image(c.layer()).unwrap().placement.opacity,
+                opacity
+            );
+        }
     }
 
     #[test]

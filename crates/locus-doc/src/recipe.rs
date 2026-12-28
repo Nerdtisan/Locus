@@ -18,7 +18,7 @@ use crate::document::Document;
 use crate::entity::{EntityKind, Geom};
 use crate::error::DocError;
 use crate::expr;
-use crate::ids::{ConstraintId, EntityId, RecipeId};
+use crate::ids::{BooleanId, ConstraintId, EntityId, RecipeId};
 use locus_geom::Vec2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -102,6 +102,10 @@ pub enum RecipeKind {
         sharp: bool,
         #[serde(default)]
         expr: Option<String>,
+        /// A joined shape offset as a whole (#939, v57): the recipe then has
+        /// no sources. Not a source entity, as its result is derived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<BooleanId>,
     },
     /// Rows and grids (SPEC §6.2.1, #168). Not solved: the copies are written
     /// after each solve (`crate::pattern`).
@@ -258,10 +262,12 @@ impl RecipeKind {
                 distance,
                 sharp,
                 expr,
+                of,
             } => Self::Offset {
                 distance: *distance,
                 sharp: *sharp,
                 expr: expr.as_deref().map(f),
+                of: *of,
             },
             Self::Linear { dir1, dir2 } => Self::Linear {
                 dir1: dir(dir1),
@@ -794,7 +800,13 @@ pub(crate) fn validate(
     sources: &[EntityId],
     self_id: Option<RecipeId>,
 ) -> Result<(), DocError> {
-    if sources.is_empty() {
+    let joined = matches!(kind, RecipeKind::Offset { of: Some(_), .. });
+    if joined && !sources.is_empty() {
+        return Err(DocError::Invalid(
+            "an offset of a joined shape takes no other sources".to_owned(),
+        ));
+    }
+    if sources.is_empty() && !joined {
         return Err(DocError::Invalid(
             "a recipe needs at least one source entity".to_owned(),
         ));
@@ -835,7 +847,7 @@ pub(crate) fn validate(
             }
             transform(doc, kind, 0)?;
         }
-        RecipeKind::Offset { distance, .. } => {
+        RecipeKind::Offset { distance, of, .. } => {
             if !distance.is_finite()
                 || distance.abs() <= locus_geom::SOLVER_TOL
                 || distance.abs() > crate::operation::MAX_LENGTH
@@ -844,7 +856,17 @@ pub(crate) fn validate(
                     "offset distance must be non-zero and at most 1000 mm".to_owned(),
                 ));
             }
-            crate::offset::check_sources(doc, sources)?;
+            match of {
+                Some(id) => {
+                    let b = doc.boolean(*id).ok_or(DocError::UnknownBoolean(*id))?;
+                    if b.result.is_none() {
+                        return Err(DocError::Invalid(
+                            "this boolean has no shape to offset".to_owned(),
+                        ));
+                    }
+                }
+                None => crate::offset::check_sources(doc, sources)?,
+            }
         }
         RecipeKind::Linear { dir1, dir2 } => {
             // A direction line may be one of the copied curves (#410): the

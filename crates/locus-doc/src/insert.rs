@@ -302,8 +302,18 @@ fn recipe(mut r: Recipe, by: Shift, names: &BTreeMap<String, String>) -> Recipe 
                 }
             }
         }
+        RecipeKind::Offset {
+            of,
+            distance: _,
+            sharp: _,
+            expr: _,
+        } => {
+            if let Some(id) = of {
+                *id = BooleanId::new(by.raw(id.get()));
+            }
+        }
         // Their output refers to its own points by index.
-        RecipeKind::Offset { .. } | RecipeKind::Generated { .. } | RecipeKind::Modified { .. } => {}
+        RecipeKind::Generated { .. } | RecipeKind::Modified { .. } => {}
     }
     by.all(sources);
     pool.iter_mut().for_each(|copy| by.all(copy));

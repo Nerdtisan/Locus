@@ -287,12 +287,24 @@ pub(crate) fn set_include(
     if changed && offset {
         // An offset's curves aren't copies one for one: they take the first
         // source's style, as new ones do.
-        let of = before
-            .sources
-            .iter()
-            .find_map(|s| doc.entity(*s))
+        // A joined shape's offset takes the shape's own (#939).
+        let joined = match before.kind {
+            RecipeKind::Offset { of: Some(of), .. } => doc
+                .boolean(of)
+                .and_then(|b| b.result.as_ref())
+                .map(|r| r.style.clone()),
+            _ => None,
+        };
+        let of = joined
+            .or_else(|| {
+                before
+                    .sources
+                    .iter()
+                    .find_map(|s| doc.entity(*s))
+                    .map(|e| e.style.clone())
+            })
             .filter(|_| style)
-            .map_or_else(crate::style::Style::default, |e| e.style.clone());
+            .unwrap_or_default();
         let curves: Vec<EntityId> = before.instances().collect();
         for id in curves {
             let Some(was) = doc

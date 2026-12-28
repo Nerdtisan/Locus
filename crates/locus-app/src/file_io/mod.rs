@@ -1458,23 +1458,31 @@ impl FileIo {
             locus_import::reference_command_at
         };
         match import(canvas.document(), name, bytes, centre) {
-            Ok((cmd, warnings)) => match canvas.apply_placed(&cmd) {
-                Ok(()) => {
-                    let image = matches!(&cmd, locus_doc::Command::Compound { commands, .. }
-                        if commands.iter().any(|c| matches!(c, locus_doc::Command::AddImage { .. })));
-                    let mut msg = String::from(if image {
-                        "Imported as a locked reference image. It is never exported; set its opacity and size in the Inspector."
-                    } else {
-                        "Imported as a locked reference layer. It is never exported; snap and constrain to it."
-                    });
-                    for w in warnings.into_iter().chain(self.import_note.take()) {
-                        msg.push('\n');
-                        msg.push_str(&w);
+            Ok((cmd, warnings)) => {
+                let image = matches!(&cmd, locus_doc::Command::Compound { commands, .. }
+                    if commands.iter().any(|c| matches!(c, locus_doc::Command::AddImage { .. })));
+                // A picture is placed as the other inserts are (#984).
+                let done = if image {
+                    canvas.begin_place_picture(cmd)
+                } else {
+                    canvas.apply_placed(&cmd)
+                };
+                match done {
+                    Ok(()) => {
+                        let mut msg = String::from(if image {
+                            "Imported as a locked reference image. It is never exported; set its opacity and size in the Inspector."
+                        } else {
+                            "Imported as a locked reference layer. It is never exported; snap and constrain to it."
+                        });
+                        for w in warnings.into_iter().chain(self.import_note.take()) {
+                            msg.push('\n');
+                            msg.push_str(&w);
+                        }
+                        self.reference_notice = Some(msg);
                     }
-                    self.reference_notice = Some(msg);
+                    Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
                 }
-                Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
-            },
+            }
             Err(e) => self.error = Some(format!("Could not import the file: {e}.")),
         }
     }
@@ -3406,15 +3414,15 @@ mod tests {
         );
     }
 
-    /// #954: an SVG taken in as a reference is placed by the user; one
-    /// inserted as a picture still goes where it is put (#838).
+    /// #954, #984: an SVG is placed by the user, taken in as a reference or
+    /// inserted as a picture.
     #[test]
     fn a_vector_reference_is_placed_and_a_picture_is_not() {
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='40mm' height='20mm' \
             viewBox='0 0 40 20'><rect x='1' y='1' width='30' height='12' \
             fill='none' stroke='black'/></svg>";
         let ctx = egui::Context::default();
-        for (kind, placed) in [(Insert::Svg, true), (Insert::Image, false)] {
+        for (kind, placed) in [(Insert::Svg, true), (Insert::Image, true)] {
             let mut files = FileIo::new(&ctx, None);
             let mut canvas = AppState::default();
             canvas.load(sample());
@@ -3474,7 +3482,8 @@ mod tests {
             ("zoomed in", (0.0, 0.0), 80.0, 800.0, false),
             ("zoomed out", (0.0, 0.0), 0.5, 800.0, true),
             ("far from the origin", (1e5, 1e5), 4.0, 800.0, false),
-            ("narrower after the dialog", (0.0, 0.0), 4.0, 500.0, true),
+            // The Move panel would cover part of it (#984).
+            ("narrower after the dialog", (0.0, 0.0), 4.0, 500.0, false),
             ("too narrow after the dialog", (0.0, 0.0), 4.0, 120.0, false),
         ] {
             let mut canvas = AppState::default();
