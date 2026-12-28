@@ -17,6 +17,7 @@
 //! shape (#939); a line the joined shape hides is not picked.
 
 use super::corner_dialog::field;
+use crate::modify_tool::Modify;
 use crate::render::Frame;
 use crate::scene::Shape;
 use crate::settings::Units;
@@ -24,7 +25,7 @@ use crate::state::AppState;
 use crate::theme::LengthField as _;
 use egui::{Align2, FontId, PointerButton, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::recipe::RecipeKind;
-use locus_doc::{BooleanId, Command, Document, EntityId};
+use locus_doc::{BooleanId, Command, Document, EntityId, RecipeId};
 use locus_geom::{Arc, Circle, Line, Vec2};
 
 /// The arrow head's length on the offset curve, and the handle's grab
@@ -235,6 +236,18 @@ pub(super) fn draw_offset_arrow(
     dir
 }
 
+/// What the Offset tool's click would pick.
+enum Target {
+    /// A joined shape, its piece of outline and the point on it.
+    Joined(BooleanId, Shape, Vec2),
+    /// An existing offset.
+    Offset(RecipeId),
+    /// Nothing: a joined shape hides the line there.
+    Hidden,
+    /// The curve itself, with its chain.
+    Curve,
+}
+
 impl AppState {
     /// The curves an offset would make, of `of` or else of `sources`.
     pub(super) fn shapes_offset(
@@ -326,9 +339,9 @@ impl AppState {
         })
     }
 
-    /// A click with the Offset tool on curve `id` at `at`: pick an existing
-    /// offset, or start a draft on the curve's chain.
-    pub(crate) fn offset_click(&mut self, id: EntityId, at: Vec2, units: Units) {
+    /// What a click with the Offset tool on curve `id` at `at` picks: the
+    /// hover lights the same (#994).
+    fn offset_target(&self, id: EntityId, at: Vec2) -> Target {
         let doc = self.doc.sketcher.document();
         // A joined shape's outline wins over a source line along it, though
         // not over an offset of that same shape.
@@ -341,8 +354,7 @@ impl AppState {
             })
         });
         if let Some((of, shape, base)) = joined {
-            self.start_offset(id, Vec::new(), Some(of), base, &shape);
-            return;
+            return Target::Joined(of, shape, base);
         }
         if let Some(rid) = doc.driven_by(id)
             && matches!(
@@ -350,14 +362,50 @@ impl AppState {
                 Some(RecipeKind::Offset { .. })
             )
         {
-            self.tools.offset_draft = None;
-            self.tools.offset_pick = Some(rid);
-            self.edit_offset(rid, units);
-            return;
+            return Target::Offset(rid);
         }
         if self.hidden_by_a_join(id, at) {
-            self.doc.notice = Some("That line is hidden by the joined shape".to_owned());
-            return;
+            return Target::Hidden;
+        }
+        Target::Curve
+    }
+
+    /// The hovered curve as the Offset tool shows it: whether it is lit
+    /// itself, and the joined shape lit in its place (#994).
+    pub(super) fn offset_hover(&self) -> (Option<EntityId>, Option<BooleanId>) {
+        let hover = self.selection.hover;
+        if self.modify() != Some(Modify::Offset) {
+            return (hover, None);
+        }
+        let Some((id, at)) = hover.zip(self.tools.offset_at) else {
+            return (hover, None);
+        };
+        match self.offset_target(id, at) {
+            Target::Joined(of, ..) => (None, Some(of)),
+            Target::Hidden => (None, None),
+            Target::Offset(_) | Target::Curve => (hover, None),
+        }
+    }
+
+    /// A click with the Offset tool on curve `id` at `at`: pick an existing
+    /// offset, or start a draft on the curve's chain.
+    pub(crate) fn offset_click(&mut self, id: EntityId, at: Vec2, units: Units) {
+        match self.offset_target(id, at) {
+            Target::Joined(of, shape, base) => {
+                self.start_offset(id, Vec::new(), Some(of), base, &shape);
+                return;
+            }
+            Target::Offset(rid) => {
+                self.tools.offset_draft = None;
+                self.tools.offset_pick = Some(rid);
+                self.edit_offset(rid, units);
+                return;
+            }
+            Target::Hidden => {
+                self.doc.notice = Some("That line is hidden by the joined shape".to_owned());
+                return;
+            }
+            Target::Curve => {}
         }
         let sources = self.offset_sources(id);
         if sources.is_empty() {
@@ -1343,6 +1391,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #994: the hover lights what a click would pick: the joined shape
+    /// over its outline, nothing over a hidden line, a plain curve itself.
+    #[test]
+    fn the_hover_lights_what_a_click_picks() {
+        let a = Vec2::new(-90.0, 0.0);
+        let mut c = two_circles(a, a + Vec2::new(167.0, 0.0));
+        c.set_modify(Modify::Offset);
+        let tol = c.view.tol_pt / c.view.camera.pt_per_mm;
+        let hover = |c: &mut AppState, at: Vec2| {
+            c.selection.hover = crate::hit::pick_curve(&c.doc.scene.items, at, tol);
+            c.tools.offset_at = Some(at);
+            assert!(c.selection.hover.is_some(), "{at:?}");
+            c.offset_hover()
+        };
+        let outer = a - Vec2::new(120.0, 0.0);
+        let inner = a + Vec2::new(120.0, 0.0);
+        let (lit, shape) = hover(&mut c, outer);
+        assert!(lit.is_some() && shape.is_none(), "no joined shape yet");
+        let targets = c
+            .doc
+            .sketcher
+            .regions()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        assert!(c.apply_reporting(&Command::AddBoolean {
+            boolean: union_of(targets, false),
+        }));
+        c.set_modify(Modify::Offset);
+        let (lit, shape) = hover(&mut c, outer);
+        assert!(lit.is_none() && shape.is_some(), "the joined shape");
+        assert_eq!(hover(&mut c, inner), (None, None), "a hidden line");
     }
 
     /// #336: pressing the handle on the offset curve and dragging it, in

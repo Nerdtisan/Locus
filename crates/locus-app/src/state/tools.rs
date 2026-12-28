@@ -59,6 +59,8 @@ pub struct ToolState {
     /// The tool the canvas last drew its hover for: when it changes, what
     /// was hovered under the old one is dropped.
     pub(crate) hover_for: Option<(crate::tools::Tool, Option<crate::modify_tool::Modify>)>,
+    /// Where the pointer is under the Offset tool, in world mm (#994).
+    pub(crate) offset_at: Option<Vec2>,
     /// The offset picked with the Offset tool (#164).
     pub(crate) offset_pick: Option<RecipeId>,
     /// An offset being set up with the Offset tool, before Enter (#218).
@@ -141,6 +143,7 @@ impl Default for ToolState {
             dim_edit: None,
             pending_delete: None,
             dragging: false,
+            offset_at: None,
             offset_pick: None,
             offset_draft: None,
             offset_axis: None,

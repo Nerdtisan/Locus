@@ -483,7 +483,8 @@ impl AppState {
             pal,
             units: settings.units,
         };
-        let (selection, hovered) = (&self.selection.items, self.selection.hover);
+        let (hovered, lit_shape) = self.offset_hover();
+        let selection = &self.selection.items;
         let highlight = &self.selection.highlight;
         let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
@@ -574,6 +575,9 @@ impl AppState {
         if let Some(m) = self.modify().filter(|m| m.takes_two()) {
             self.draw_corner_preview(&frame, m);
             self.draw_corner_handles(&frame, m);
+        }
+        if let Some(of) = lit_shape {
+            frame.draw_lit(&self.joined_outline(of).collect::<Vec<_>>());
         }
         self.draw_offset_draft(&frame);
         self.draw_offset_edit(&frame);
@@ -981,6 +985,7 @@ impl AppState {
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let at = resp.hover_pos().map(|p| self.view.camera.to_world(p, rect));
         self.selection.hover = at.and_then(|w| hit::pick_curve(&self.doc.scene.items, w, tol));
+        self.tools.offset_at = at;
         // Esc drops a picked corner or offset first, then leaves the tool.
         if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !self.corner_esc() && !self.offset_esc() {
