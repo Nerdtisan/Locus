@@ -567,14 +567,57 @@ fn draw(p: &egui::Painter, r: Rect, id: &str, c: Color32) -> bool {
             d.rect(1.5, 1.5, 14.5, 14.5);
             d.poly(&[(3.5, 12.0), (6.0, 6.0), (9.0, 10.0), (12.5, 4.0)], false);
         }
-        "insert.drawing" | "insert.svg" | "insert.dxf" | "insert.image" => {
-            // The mockup's import: an arrow down into a tray.
-            d.line((8.0, 2.7), (8.0, 10.0));
-            d.poly(&[(5.3, 7.3), (8.0, 10.0), (10.7, 7.3)], false);
+        // #983: one icon for each of the four.
+        "insert.drawing" => {
+            // A drawing sheet with a folded corner and a circle on it.
             d.poly(
-                &[(2.7, 11.3), (2.7, 13.3), (13.3, 13.3), (13.3, 11.3)],
-                false,
+                &[
+                    (3.0, 1.5),
+                    (10.0, 1.5),
+                    (13.0, 4.5),
+                    (13.0, 14.5),
+                    (3.0, 14.5),
+                ],
+                true,
             );
+            d.poly(&[(10.0, 1.5), (10.0, 4.5), (13.0, 4.5)], false);
+            d.circle((8.0, 9.5), 2.6);
+        }
+        "insert.svg" => {
+            // A curve with its two nodes and one handle.
+            let pts: Vec<(f32, f32)> = (0..=20)
+                .map(|i| {
+                    let t = i as f32 / 20.0;
+                    let u = 1.0 - t;
+                    let b = |a: f32, b: f32, c: f32, e: f32| {
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * e
+                    };
+                    (b(3.0, 3.0, 13.0, 13.0), b(12.5, 3.5, 13.5, 4.5))
+                })
+                .collect();
+            d.poly(&pts, false);
+            for (x, y) in [(3.0, 12.5), (13.0, 4.5)] {
+                d.fill(&[
+                    (x - 1.8, y - 1.8),
+                    (x + 1.8, y - 1.8),
+                    (x + 1.8, y + 1.8),
+                    (x - 1.8, y + 1.8),
+                ]);
+            }
+            d.line((13.0, 4.5), (6.5, 3.0));
+            d.dot((6.5, 3.0));
+        }
+        "insert.dxf" => {
+            // A set square.
+            d.poly(&[(2.0, 14.0), (2.0, 1.5), (14.5, 14.0)], true);
+            d.poly(&[(5.0, 11.0), (5.0, 8.7), (7.3, 11.0)], true);
+        }
+        "insert.image" => {
+            // A picture: a wide frame, two hills and the sun.
+            d.rect(1.5, 2.5, 14.5, 13.5);
+            d.fill(&[(2.5, 12.5), (6.2, 7.0), (9.9, 12.5)]);
+            d.fill(&[(7.6, 12.5), (10.8, 8.8), (13.5, 12.5)]);
+            d.dot((11.0, 5.6));
         }
         "view.machine_preview" => {
             d.rect(4.0, 4.0, 12.0, 12.0);
@@ -993,6 +1036,38 @@ mod tests {
 
     /// Every built-in ribbon action has a drawn icon; only plugins and
     /// not-yet-drawn tools fall back to their initial.
+    /// #983: no two INSERT commands are drawn alike.
+    #[test]
+    fn the_insert_commands_have_icons_of_their_own() {
+        use crate::testutil::Cleared as _;
+        let reg = Registry::default();
+        let ids: Vec<&str> = reg
+            .actions()
+            .iter()
+            .filter(|a| a.id.as_str().starts_with("insert."))
+            .map(|a| a.id.as_str())
+            .collect();
+        assert!(ids.len() >= 4, "{ids:?}");
+        let ctx = egui::Context::default();
+        let drawn: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let out = ctx
+                    .run_ui(egui::RawInput::default(), |ui| {
+                        let r = Rect::from_min_size(Pos2::ZERO, egui::Vec2::splat(20.0));
+                        paint(ui.painter(), r, id, "?", Color32::WHITE);
+                    })
+                    .cleared();
+                format!("{:?}", out.shapes)
+            })
+            .collect();
+        for (i, a) in drawn.iter().enumerate() {
+            for (j, b) in drawn.iter().enumerate().skip(i + 1) {
+                assert!(a != b, "{} and {}", ids[i], ids[j]);
+            }
+        }
+    }
+
     #[test]
     fn every_builtin_ribbon_action_has_an_icon() {
         let reg = Registry::default();
