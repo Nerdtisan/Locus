@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use locus_geom::Vec2;
+use locus_geom::{Aabb, Arc, Circle, Cubic, Vec2};
 
 use crate::command::Command;
 use crate::document::Document;
@@ -47,6 +47,46 @@ pub enum ImportShape {
         c2: Vec2,
         b: Vec2,
     },
+}
+
+impl ImportShape {
+    /// The shape moved `by`. Ends shared bit-for-bit stay shared.
+    #[must_use]
+    pub fn moved(self, by: Vec2) -> Self {
+        match self {
+            ImportShape::Line { a, b } => ImportShape::Line {
+                a: a + by,
+                b: b + by,
+            },
+            ImportShape::Arc { center, start, end } => ImportShape::Arc {
+                center: center + by,
+                start: start + by,
+                end: end + by,
+            },
+            ImportShape::Circle { center, radius } => ImportShape::Circle {
+                center: center + by,
+                radius,
+            },
+            ImportShape::Cubic { a, c1, c2, b } => ImportShape::Cubic {
+                a: a + by,
+                c1: c1 + by,
+                c2: c2 + by,
+                b: b + by,
+            },
+        }
+    }
+
+    /// The box round what would be drawn, or `None` for a shape the import
+    /// leaves out.
+    #[must_use]
+    pub fn bbox(&self) -> Option<Aabb> {
+        (fit(self) == Fit::Entity).then(|| match *self {
+            ImportShape::Line { a, b } => Aabb::from_points(a, b),
+            ImportShape::Arc { center, start, end } => Arc::new(center, start, end).bbox(),
+            ImportShape::Circle { center, radius } => Circle { center, radius }.bbox(),
+            ImportShape::Cubic { a, c1, c2, b } => Cubic::new(a, c1, c2, b).bbox(),
+        })
+    }
 }
 
 impl From<GenShape> for ImportShape {
