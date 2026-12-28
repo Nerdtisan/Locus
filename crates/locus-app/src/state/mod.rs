@@ -3498,6 +3498,83 @@ mod tests {
         }
     }
 
+    /// #993: every drawing tool clicked on an offset (an end, its line, a
+    /// midpoint) draws, tied to nothing generated, in one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn drawing_onto_an_offset_takes_the_position_only() {
+        let drawing = Tool::DRAWING.into_iter().filter(|t| *t != Tool::Measure);
+        let mut checked = 0;
+        for tool in drawing {
+            // A tangent arc starts only from an end.
+            let targets: &[f64] = if tool == Tool::ArcTangent {
+                &[0.0]
+            } else {
+                &[0.0, 0.25, 0.5]
+            };
+            for &along in targets {
+                let mut c = AppState::default();
+                c.load(Document::new());
+                c.view.display.snap_grid = false;
+                let (l, _, _) = test_line(&mut c, Vec2::ZERO, Vec2::new(60.0, 0.0));
+                assert!(c.apply_reporting(&Command::AddRecipe {
+                    kind: locus_doc::RecipeKind::Offset {
+                        distance: 10.0,
+                        sharp: true,
+                        expr: None,
+                        of: None,
+                    },
+                    sources: vec![l],
+                }));
+                let made = c.document().constraint_free_instances();
+                let (a, b) = made
+                    .iter()
+                    .find_map(|i| match c.document().entity(*i)?.geom {
+                        Geom::Line { start, end } => Some((start, end)),
+                        _ => None,
+                    })
+                    .unwrap();
+                let pos = |p| c.document().point_pos(p).unwrap();
+                let at = pos(a).lerp(pos(b), along);
+                let before = c.document().clone();
+                c.set_tool(tool);
+                c.tools.text_settings.content = "A".to_owned();
+                c.doc.notice = None;
+                let clicks = [
+                    at,
+                    at + Vec2::new(17.0, 41.0),
+                    at + Vec2::new(-23.0, 67.0),
+                    at + Vec2::new(31.0, 89.0),
+                ];
+                for click in clicks {
+                    let pick = c.designate(click, true);
+                    c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+                    if c.document().entities().len() > before.entities().len() {
+                        break;
+                    }
+                }
+                let what = format!("{tool:?} at {along}: {:?}", c.doc.notice);
+                assert!(
+                    c.document().entities().len() > before.entities().len(),
+                    "{what}"
+                );
+                assert!(c.doc.notice.is_none(), "{what}");
+                let tied = c.document().entities().iter().any(|(i, e)| {
+                    !made.contains(&i) && e.geom.point_refs().iter().any(|p| made.contains(p))
+                }) || c
+                    .document()
+                    .constraints()
+                    .values()
+                    .any(|k| k.references().iter().any(|e| made.contains(e)));
+                assert!(!tied, "{what}");
+                c.undo();
+                assert_eq!(c.document().entities(), before.entities(), "{what}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 60, "{checked}");
+    }
+
     /// #647: an end point dragged onto a line snaps onto it and, on release,
     /// stays on it (point-on-curve) in the same undo step as the drag, so it
     /// follows the line when the line moves.

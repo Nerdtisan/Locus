@@ -12,7 +12,7 @@ use crate::render::{Emphasis, Frame, Palette};
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::tool::ToolEvent;
-use crate::tools::{Pick, Tool};
+use crate::tools::{LineHint, Pick, Tool};
 use egui::{PointerButton, Pos2, Sense, Stroke};
 use locus_geom::{Aabb, Vec2};
 
@@ -835,14 +835,56 @@ impl AppState {
             return Pick::at_point(pos, first);
         }
         let anchor = snap.anchor.map(|(pos, point)| infer::Anchor { pos, point });
-        infer::infer(
+        let pick = infer::infer(
             &self.doc.scene.items,
             opts,
             snap.kind,
             anchor,
             snap.curve,
             world,
-        )
+        );
+        // Measure reads what it snaps to and ties nothing to it.
+        if snap.kind == Tool::Measure {
+            pick
+        } else {
+            self.unjoined(pick)
+        }
+    }
+
+    /// An offset's or plugin's output gives a drawing tool the position
+    /// only: nothing generated can be shared or constrained (#993). Every
+    /// tool takes its picks from [`Self::designate`], so this is the one
+    /// place.
+    fn unjoined(&self, mut pick: Pick) -> Pick {
+        let snapped = pick.point.is_some()
+            || pick.on_curve.is_some()
+            || pick.midpoint_of.is_some()
+            || pick.line.is_some()
+            || pick.host.is_some();
+        if !snapped {
+            return pick;
+        }
+        let made = self.doc.sketcher.document().constraint_free_instances();
+        let own = |id: Option<locus_doc::EntityId>| id.filter(|e| !made.contains(e));
+        pick.point = own(pick.point);
+        pick.midpoint_of = own(pick.midpoint_of);
+        pick.on_curve = own(pick.on_curve);
+        pick.on_curve2 = own(pick.on_curve2);
+        if pick.on_curve.is_none() {
+            pick.on_curve = pick.on_curve2.take();
+        }
+        pick.line = pick.line.filter(|hint| match hint {
+            LineHint::Tangent(e)
+            | LineHint::TangentTo(e)
+            | LineHint::Perpendicular(e)
+            | LineHint::Parallel(e) => !made.contains(e),
+            LineHint::Horizontal | LineHint::Vertical => true,
+        });
+        // A tangent arc still leaves in the output's direction.
+        if let Some(host) = &mut pick.host {
+            host.curve = own(host.curve);
+        }
+        pick
     }
 
     /// Clicks, typed values and keys while a drawing tool is active (#68).

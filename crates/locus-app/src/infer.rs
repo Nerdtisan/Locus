@@ -475,7 +475,7 @@ fn host(items: Snappable<'_>, point: EntityId) -> Option<Host> {
             _ => -forward,
         };
         Some(Host {
-            curve: item.id,
+            curve: Some(item.id),
             dir: dir.normalized(1e-12)?,
         })
     })
