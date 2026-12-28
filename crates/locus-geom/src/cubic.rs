@@ -587,6 +587,82 @@ mod tests {
         assert!(points > 10_000);
     }
 
+    /// The whole fit as it was before #991, on the plain measure.
+    fn pieces_old(c: &Cubic, tol: f64, depth: u32, out: &mut Vec<Piece>) {
+        if c.is_straight(tol) {
+            if c.p0 != c.p1 {
+                out.push(Piece::Line(Line::new(c.p0, c.p1)));
+            }
+            return;
+        }
+        if let Some(pieces) = c.biarc()
+            && max_error_old(c, &pieces) <= tol
+        {
+            out.extend(pieces);
+            return;
+        }
+        if depth >= MAX_DEPTH {
+            out.push(Piece::Line(Line::new(c.p0, c.p1)));
+            return;
+        }
+        let (a, b) = c.split(0.5);
+        pieces_old(&a, tol, depth + 1, out);
+        pieces_old(&b, tol, depth + 1, out);
+    }
+
+    /// Ordinary curves and awkward ones: nearly straight, cusps, loops,
+    /// very small, very large and with points on top of each other.
+    fn awkward() -> Vec<Cubic> {
+        let mut out = trace_like(150);
+        for (i, c) in trace_like(40).into_iter().enumerate() {
+            let o = c.p0;
+            let along = c.p1 - c.p0;
+            let off = along.perp() * [1e-2, 1e-4, 1e-6, 0.0][i % 4];
+            // Nearly straight, and with handles past the ends.
+            out.push(Cubic::new(
+                o,
+                o + along * 0.3 + off,
+                o + along * 0.7 - off,
+                c.p1,
+            ));
+            out.push(Cubic::new(
+                o,
+                o - along * 0.4 + off,
+                o + along * 1.4 + off,
+                c.p1,
+            ));
+            // A cusp, and a loop.
+            out.push(Cubic::new(o, c.p1 + along.perp(), o + along.perp(), c.p1));
+            out.push(Cubic::new(o, c.p1 + along, o - along + off * 50.0, c.p1));
+            // Points on top of each other.
+            out.push(Cubic::new(o, o, c.c1, c.p1));
+            out.push(Cubic::new(o, c.c0, c.p1, c.p1));
+            out.push(Cubic::new(o, c.c0, c.c1, o));
+            for scale in [1e-4, 1e-2, 40.0] {
+                let at = |p: Vec2| o + (p - o) * scale;
+                out.push(Cubic::new(o, at(c.c0), at(c.c1), at(c.p1)));
+            }
+        }
+        out
+    }
+
+    /// The fit gives the very lines and arcs it gave before it was made
+    /// faster (#991), not only the same verdict on each candidate.
+    #[test]
+    fn whole_fits_are_what_they_were() {
+        let mut pieces = 0;
+        for c in awkward() {
+            for tol in [1e-3, 0.05] {
+                let got = c.to_pieces(tol);
+                let mut want = Vec::new();
+                pieces_old(&c, tol * 0.5, 0, &mut want);
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{c:?} at {tol}");
+                pieces += got.len();
+            }
+        }
+        assert!(pieces > 5_000, "{pieces}");
+    }
+
     /// The arc's angles worked out once (#991) give the point they gave
     /// when worked out for every sample.
     #[test]
