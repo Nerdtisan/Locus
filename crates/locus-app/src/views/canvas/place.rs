@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Placing an inserted drawing (#942): it lands in the middle of the view,
-//! selected, with Move open, and the view stays where it is.
+//! Placing an inserted drawing (#942), or an imported SVG or DXF file
+//! (#954): it lands in the middle of the view, with Move open, and the view
+//! stays where it is. A drawing lands selected; an import is a locked
+//! reference layer, which Move takes whole (#463).
 //!
 //! The drawing is in the document from the start, so it is seen as it will
 //! be. Until it is accepted, the step is taken back and made again when it
@@ -17,7 +19,8 @@ use crate::grid;
 use crate::modify_tool::{Modify, TransformMode};
 use crate::state::AppState;
 use egui::{Rect, pos2};
-use locus_doc::{Applied, Command, DocError, RefImage};
+use locus_doc::reference::{ImportShape, import_shapes_command};
+use locus_doc::{Applied, Command, DocError, Document, LayerId, RefImage};
 use locus_geom::tolerance::EXPORT_TOL;
 use locus_geom::{Aabb, Vec2};
 use std::collections::HashSet;
@@ -42,47 +45,69 @@ const PANEL_GAP_PT: f32 = 8.0;
 /// What a shape or picture covers, and what kind it is.
 type Footprint = (Option<Discriminant<crate::scene::Shape>>, Aabb);
 
-/// An inserted drawing that hasn't been accepted yet.
+/// Above this many imported shapes, only a box shows where Move will put
+/// them, and no copy is looked for: drawing them all each frame is too slow.
+pub(crate) const PREVIEW_LIMIT: usize = 10_000;
+
+/// What is being placed, kept to make its insert again somewhere else.
+enum Source {
+    Drawing(String),
+    /// An SVG or DXF file's shapes, for their own locked Reference layer.
+    Reference {
+        name: String,
+        shapes: Vec<ImportShape>,
+    },
+}
+
+impl Source {
+    /// The command that puts it `offset` from its own coordinates, for `doc`
+    /// as it is without it.
+    fn command(&self, doc: &Document, offset: Vec2) -> Result<Command, DocError> {
+        match self {
+            Source::Drawing(text) => Ok(Command::InsertDrawing {
+                text: text.clone(),
+                offset,
+            }),
+            Source::Reference { name, shapes } => {
+                let moved: Vec<_> = shapes.iter().map(|s| s.moved(offset)).collect();
+                import_shapes_command(doc, name, &moved)
+            }
+        }
+    }
+}
+
+/// An inserted drawing or import that hasn't been accepted yet.
 pub(crate) struct Placing {
-    text: String,
+    source: Source,
+    /// An import's reference layer.
+    pub(crate) layer: Option<LayerId>,
+    /// For one too large to preview: its box at its own coordinates.
+    large: Option<Aabb>,
     /// The offset it went in with.
     offset: Vec2,
     /// The undo depth with it in: at any other, something else has happened
     /// and the step is left alone.
     depth: usize,
+    /// Dialog frames still to draw before the view is fitted beside the Move
+    /// panel, whose room is not known until it has been drawn; 0 for none.
+    unframed: u8,
 }
 
 impl AppState {
     /// Insert the drawing in `text` and start placing it.
     pub(crate) fn begin_place(&mut self, text: String) -> Result<Applied, DocError> {
         self.accept_place();
-        let insert = |offset| Command::InsertDrawing {
-            text: text.clone(),
-            offset,
-        };
+        let source = Source::Drawing(text);
         // Once at its own coordinates, to measure it.
-        let mut applied = self.doc.sketcher.apply(&insert(Vec2::ZERO))?;
+        let mut applied = self.apply_source(&source, Vec2::ZERO)?;
         self.rebuild();
         self.view.auto_fit = false;
-        let rect = self.view.rect;
         let mut offset = Vec2::ZERO;
-        if rect.width() > 10.0
-            && let Some(b) = self.came_bounds(&applied)
+        if let Some(b) = self.came_bounds(&applied)
+            && let Some(by) = self.to_view_middle(b)
         {
-            let centre = self.view.camera.to_world(rect.center(), rect);
-            let by = centre - (b.min + b.max) * 0.5;
-            // Whole millimetres keep its coordinates tidy.
-            let by = Vec2::new(by.x.round(), by.y.round());
-            let by = self.stepped_aside(&applied, by);
-            if by != Vec2::ZERO {
-                self.doc.sketcher.take_back()?;
-                match self.doc.sketcher.apply(&insert(by)) {
-                    Ok(a) => (applied, offset) = (a, by),
-                    // Too far out to be moved there: left where it was.
-                    Err(_) => applied = self.doc.sketcher.apply(&insert(Vec2::ZERO))?,
-                }
-                self.rebuild();
-            }
+            let by = self.stepped_aside(&applied, Vec2::ZERO, by);
+            self.move_in(&source, &mut applied, &mut offset, by)?;
         }
         if let Some(b) = self.came_bounds(&applied) {
             self.zoom_to_hold(b);
@@ -102,16 +127,167 @@ impl AppState {
         self.select_entities(&open);
         // With nothing that can be picked up, it is simply in.
         if !open.is_empty() {
-            self.set_modify(Modify::Transform(TransformMode::Move));
-            self.tools.transform.reset();
-            self.view.focus_canvas = true;
-            self.tools.placing = Some(Placing {
-                text,
-                offset,
-                depth: self.doc.sketcher.editor().undo_len(),
-            });
+            self.open_move(source, offset, None, None);
         }
         Ok(applied)
+    }
+
+    /// Put an SVG or DXF file's `shapes` on their own locked Reference layer
+    /// called `name`, and start placing it (#954). An empty drawing has
+    /// nothing to place it against: it keeps the file's coordinates and the
+    /// view is fitted to it, clear of the Move panel.
+    pub(crate) fn begin_place_reference(
+        &mut self,
+        name: String,
+        shapes: Vec<ImportShape>,
+    ) -> Result<(), DocError> {
+        self.accept_place();
+        let doc = self.doc.sketcher.document();
+        let empty = doc.entities().iter().next().is_none() && doc.images().is_empty();
+        let layer = LayerId::new(doc.next_id());
+        let count = shapes.len();
+        let bounds = shapes
+            .iter()
+            .filter_map(ImportShape::bbox)
+            .reduce(Aabb::union);
+        let source = Source::Reference { name, shapes };
+        self.view.auto_fit = false;
+        let large = bounds.filter(|_| count > PREVIEW_LIMIT);
+        // Where it goes is known from the shapes, so it goes in once: adding
+        // thousands of curves takes seconds.
+        let mut offset = bounds
+            .filter(|_| !empty)
+            .and_then(|b| self.to_view_middle(b))
+            .unwrap_or(Vec2::ZERO);
+        let mut applied = match self.apply_source(&source, offset) {
+            Ok(a) => a,
+            // Too far out to be moved there: left where it was.
+            Err(_) if offset != Vec2::ZERO => {
+                offset = Vec2::ZERO;
+                self.apply_source(&source, offset)?
+            }
+            Err(e) => return Err(e),
+        };
+        self.rebuild();
+        if !empty && large.is_none() {
+            let by = self.stepped_aside(&applied, offset, offset);
+            self.move_in(&source, &mut applied, &mut offset, by)?;
+        }
+        if let Some(b) = self.came_bounds(&applied) {
+            if empty {
+                self.fit_clear_of(b, None);
+            } else {
+                self.zoom_to_hold(b);
+            }
+        }
+        self.clear_selection();
+        self.view.browser_layer = Some(layer);
+        self.open_move(source, offset, Some(layer), large);
+        if let Some(p) = &mut self.tools.placing
+            && empty
+        {
+            // The first drawing of a panel only measures it.
+            p.unframed = 2;
+        }
+        if large.is_some() {
+            self.say(format!(
+                "{count} shapes are too many to preview: a box shows where they will go."
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_source(&mut self, source: &Source, offset: Vec2) -> Result<Applied, DocError> {
+        let cmd = source.command(self.doc.sketcher.document(), offset)?;
+        self.doc.sketcher.apply(&cmd)
+    }
+
+    /// Make the insert, now at `offset`, again at `by`. Too far out to be
+    /// moved there, it stays where it was.
+    fn move_in(
+        &mut self,
+        source: &Source,
+        applied: &mut Applied,
+        offset: &mut Vec2,
+        by: Vec2,
+    ) -> Result<(), DocError> {
+        if by == *offset {
+            return Ok(());
+        }
+        self.doc.sketcher.take_back()?;
+        match self.apply_source(source, by) {
+            Ok(a) => (*applied, *offset) = (a, by),
+            Err(_) => *applied = self.apply_source(source, *offset)?,
+        }
+        self.rebuild();
+        Ok(())
+    }
+
+    /// The offset that puts `b` in the middle of the view, in whole
+    /// millimetres so that coordinates stay tidy.
+    fn to_view_middle(&self, b: Aabb) -> Option<Vec2> {
+        let rect = self.view.rect;
+        (rect.width() > 10.0).then(|| {
+            let centre = self.view.camera.to_world(rect.center(), rect);
+            let by = centre - (b.min + b.max) * 0.5;
+            Vec2::new(by.x.round(), by.y.round())
+        })
+    }
+
+    fn open_move(
+        &mut self,
+        source: Source,
+        offset: Vec2,
+        layer: Option<LayerId>,
+        large: Option<Aabb>,
+    ) {
+        self.set_modify(Modify::Transform(TransformMode::Move));
+        self.tools.transform.reset();
+        self.view.focus_canvas = true;
+        self.tools.placing = Some(Placing {
+            source,
+            offset,
+            layer,
+            large,
+            depth: self.doc.sketcher.editor().undo_len(),
+            unframed: 0,
+        });
+    }
+
+    /// Whether what is being placed is already at its own coordinates.
+    pub(crate) fn placed_at_original(&self) -> bool {
+        let t = &self.tools.transform;
+        let by = Vec2::new(t.dx, t.dy);
+        self.tools
+            .placing
+            .as_ref()
+            .is_some_and(|p| p.offset + by == Vec2::ZERO)
+    }
+
+    /// Call each time the Move dialog has been drawn: fits the view beside
+    /// it, once, for an import into an empty drawing.
+    pub(crate) fn frame_import(&mut self, ctx: &egui::Context, panel: Option<Rect>) {
+        let Some(p) = &mut self.tools.placing else {
+            return;
+        };
+        if p.unframed == 0 {
+            return;
+        }
+        p.unframed -= 1;
+        ctx.request_repaint();
+        if p.unframed == 0
+            && let Some(b) = self.doc.scene.bounds
+        {
+            self.fit_clear_of(b, panel);
+        }
+    }
+
+    /// The box to show, moved as the drawing would be, when what is being
+    /// placed is too large to preview.
+    pub(crate) fn placing_box(&self) -> Option<Aabb> {
+        let p = self.tools.placing.as_ref()?;
+        let b = p.large?;
+        Some(Aabb::from_points(b.min + p.offset, b.max + p.offset))
     }
 
     /// Keep the inserted drawing where the Move handles have it: OK, Enter,
@@ -137,6 +313,9 @@ impl AppState {
         self.tools.transform.reset();
         if self.doc.sketcher.editor().undo_len() == p.depth && self.doc.sketcher.take_back().is_ok()
         {
+            if p.layer.is_some() {
+                self.view.browser_layer = None;
+            }
             self.clear_selection();
             self.rebuild();
         }
@@ -154,7 +333,7 @@ impl AppState {
         if let Some(applied) = self.place_at(&p, Vec2::ZERO) {
             p.offset = Vec2::ZERO;
             p.depth = self.doc.sketcher.editor().undo_len();
-            if self.lies_on_twins(&applied, Vec2::ZERO) {
+            if p.large.is_none() && self.lies_on_twins(&applied, Vec2::ZERO) {
                 self.doc.notice =
                     Some("At its original position, exactly on top of what was there.".to_owned());
             }
@@ -172,14 +351,10 @@ impl AppState {
             return None;
         }
         self.doc.sketcher.take_back().ok()?;
-        let insert = |offset| Command::InsertDrawing {
-            text: p.text.clone(),
-            offset,
-        };
-        let applied = match self.doc.sketcher.apply(&insert(offset)) {
+        let applied = match self.apply_source(&p.source, offset) {
             Ok(a) => Some(a),
             Err(e) => {
-                let back = self.doc.sketcher.apply(&insert(p.offset));
+                let back = self.apply_source(&p.source, p.offset);
                 self.doc.notice = Some(back.err().unwrap_or(e).to_string());
                 None
             }
@@ -233,9 +408,9 @@ impl AppState {
             })
     }
 
-    /// `by`, stepped right and down until what came in can be seen apart
-    /// from its twins; in grid steps while snapping to the grid.
-    fn stepped_aside(&self, applied: &Applied, mut by: Vec2) -> Vec2 {
+    /// `by`, stepped right and down until what came in, now `at`, can be seen
+    /// apart from its twins; in grid steps while snapping to the grid.
+    fn stepped_aside(&self, applied: &Applied, at: Vec2, mut by: Vec2) -> Vec2 {
         let k = self.view.camera.pt_per_mm;
         let mut step = STEP_PT / k;
         if self.view.display.snap_grid {
@@ -244,7 +419,7 @@ impl AppState {
         }
         // Bounded: a stack this deep is left where it is.
         for _ in 0..100 {
-            if !self.lies_on_twins(applied, by) {
+            if !self.lies_on_twins(applied, by - at) {
                 break;
             }
             by += Vec2::new(step, -step);
@@ -256,6 +431,15 @@ impl AppState {
     /// left of it or below it, whichever shows it larger. Zooms out and
     /// pans as needed, never in, and not at all if it is already there.
     fn frame_clear_of(&mut self, b: Aabb, panel: Option<Rect>) {
+        self.frame_beside(b, panel, false);
+    }
+
+    /// As [`Self::frame_clear_of`], but fitted: zoomed in too.
+    fn fit_clear_of(&mut self, b: Aabb, panel: Option<Rect>) {
+        self.frame_beside(b, panel, true);
+    }
+
+    fn frame_beside(&mut self, b: Aabb, panel: Option<Rect>, fit: bool) {
         let rect = self.view.rect;
         if rect.width() <= 10.0 {
             return;
@@ -286,7 +470,7 @@ impl AppState {
             self.view.camera.to_screen(b.min, rect),
             self.view.camera.to_screen(b.max, rect),
         );
-        if free.iter().any(|r| shown(r).contains_rect(now)) {
+        if !fit && free.iter().any(|r| shown(r).contains_rect(now)) {
             return;
         }
         let Some(room) = free
@@ -297,7 +481,12 @@ impl AppState {
             return;
         };
         let (lo, hi) = crate::view::View::zoom_limits(rect);
-        let k = zoom_for(room).min(self.view.camera.pt_per_mm).clamp(lo, hi);
+        let most = if fit {
+            f64::INFINITY
+        } else {
+            self.view.camera.pt_per_mm
+        };
+        let k = zoom_for(room).min(most).clamp(lo, hi);
         let off = room.center() - rect.center();
         self.view.camera.pt_per_mm = k;
         self.view.camera.center =
@@ -794,5 +983,183 @@ mod tests {
         frame(&mut c, &ctx, Vec::new());
         c.begin_place(text_of(&other)).unwrap();
         assert!(middle(&c).distance(view_middle(&c)) < 1.0);
+    }
+
+    /// A 24 by 14 mm box, not the size of the one already drawn, `at` its corner.
+    fn box_shapes(at: Vec2) -> Vec<ImportShape> {
+        let p =
+            [(0.0, 0.0), (24.0, 0.0), (24.0, 14.0), (0.0, 14.0)].map(|(x, y)| at + Vec2::new(x, y));
+        (0..4)
+            .map(|k| ImportShape::Line {
+                a: p[k],
+                b: p[(k + 1) % 4],
+            })
+            .collect()
+    }
+
+    /// The box round the shapes of the reference being placed or last placed.
+    fn reference_box(c: &AppState) -> Aabb {
+        let doc = c.document();
+        let layer = *doc.layers().keys().next_back().unwrap();
+        c.doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| doc.entity(i.id).is_some_and(|e| e.layer == layer))
+            .map(|i| i.bbox)
+            .reduce(Aabb::union)
+            .unwrap()
+    }
+
+    fn centre_of(b: Aabb) -> Vec2 {
+        (b.min + b.max) * 0.5
+    }
+
+    /// #954: an import lands in the middle of the view with Move on it, the
+    /// view stays, and moving it and Enter are one step with the import.
+    #[test]
+    fn an_import_lands_in_the_middle_and_moves_whole() {
+        let (mut c, ctx) = open();
+        let (before, view) = (c.document().clone(), c.view.camera);
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::new(600.0, 300.0)))
+            .unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(placing_tool(&c));
+        assert!(c.reference_target().is_some(), "Move takes it whole");
+        assert!(c.view.camera == view, "the view doesn't move");
+        assert!(centre_of(reference_box(&c)).distance(view_middle(&c)) < 1.0);
+
+        c.tools.transform.dx = 30.0;
+        press(&mut c, &ctx, egui::Key::Enter);
+        assert!(c.tools.placing.is_none());
+        let want = view_middle(&c) + Vec2::new(30.0, 0.0);
+        assert!(centre_of(reference_box(&c)).distance(want) < 1.0);
+        c.undo();
+        assert_eq!(held(c.document()), held(&before));
+    }
+
+    /// #954: Esc and Undo take the whole import back.
+    #[test]
+    fn esc_and_undo_remove_an_import() {
+        for undo in [false, true] {
+            let (mut c, ctx) = open();
+            let before = c.document().clone();
+            c.begin_place_reference("t.dxf".into(), box_shapes(Vec2::ZERO))
+                .unwrap();
+            frame(&mut c, &ctx, Vec::new());
+            if undo {
+                c.undo();
+            } else {
+                press(&mut c, &ctx, egui::Key::Escape);
+            }
+            assert!(c.tools.placing.is_none());
+            assert_eq!(c.reference_target(), None);
+            assert_eq!(held(c.document()), held(&before));
+        }
+    }
+
+    /// #954: Original position puts it at the file's coordinates.
+    #[test]
+    fn an_import_goes_to_its_original_position() {
+        let (mut c, ctx) = open();
+        let at = Vec2::new(600.0, 300.0);
+        c.begin_place_reference("t.svg".into(), box_shapes(at))
+            .unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        c.place_at_original(None);
+        assert!(placing_tool(&c));
+        assert!(reference_box(&c).min.distance(at) < 1e-9);
+        press(&mut c, &ctx, egui::Key::Enter);
+        assert!(reference_box(&c).min.distance(at) < 1e-9);
+    }
+
+    /// #954: into an empty drawing the file keeps its coordinates, with Move
+    /// open and the view fitted to it, clear of the panel.
+    #[test]
+    fn an_import_into_an_empty_drawing_keeps_its_coordinates() {
+        let size = Vec2::new(24.0, 14.0);
+        for at in [Vec2::new(600.0, 300.0), Vec2::new(-12.0, -7.0)] {
+            for screen in [SCREEN, egui::vec2(640.0, 460.0)] {
+                let (mut c, ctx) = open();
+                c.load(Document::new());
+                frame_on(&mut c, &ctx, screen, Vec::new());
+                c.begin_place_reference("t.svg".into(), box_shapes(at))
+                    .unwrap();
+                for _ in 0..3 {
+                    frame_on(&mut c, &ctx, screen, Vec::new());
+                }
+                assert!(placing_tool(&c) && c.placed_at_original());
+                assert!(reference_box(&c).min.distance(at) < 1e-9);
+                let panel = super::super::dialog::panel_rect(&ctx).unwrap();
+                let seen = Rect::from_two_pos(
+                    c.view.camera.to_screen(at, c.view.rect),
+                    c.view.camera.to_screen(at + size, c.view.rect),
+                );
+                assert!(c.view.rect.contains_rect(seen), "{screen:?} {seen:?}");
+                assert!(!panel.intersects(seen), "{screen:?} {seen:?} {panel:?}");
+                assert!(seen.width() > 100.0, "fitted, not left small: {seen:?}");
+            }
+        }
+    }
+
+    /// Esc takes an import into an empty drawing back out.
+    #[test]
+    fn esc_removes_an_import_into_an_empty_drawing() {
+        let (mut c, ctx) = open();
+        c.load(Document::new());
+        frame(&mut c, &ctx, Vec::new());
+        let before = held(c.doc.sketcher.document());
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::new(60.0, 30.0)))
+            .unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        press(&mut c, &ctx, egui::Key::Escape);
+        assert!(!placing_tool(&c));
+        assert_eq!(held(c.doc.sketcher.document()), before);
+    }
+
+    /// #954: a second copy of the same file doesn't lie on the first.
+    #[test]
+    fn a_copy_of_an_import_is_stepped_aside() {
+        let (mut c, ctx) = open();
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::ZERO))
+            .unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        press(&mut c, &ctx, egui::Key::Enter);
+        let first = reference_box(&c);
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::ZERO))
+            .unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(reference_box(&c).min.distance(first.min) > 1.0);
+    }
+
+    /// #954: above the limit a box stands for the shapes, and it says so.
+    #[test]
+    fn a_very_large_import_shows_a_box() {
+        let (mut c, ctx) = open();
+        let shapes: Vec<_> = (0..=PREVIEW_LIMIT)
+            .map(|i| {
+                let a = Vec2::new((i % 100) as f64, (i / 100) as f64 * 2.0);
+                ImportShape::Line {
+                    a,
+                    b: a + Vec2::new(0.5, 0.5),
+                }
+            })
+            .collect();
+        c.begin_place_reference("t.dxf".into(), shapes).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(placing_tool(&c));
+        let boxed = c.placing_box().unwrap();
+        assert!(boxed.min.distance(reference_box(&c).min) < 1e-6);
+        assert!(boxed.max.distance(reference_box(&c).max) < 1e-6);
+        assert!(
+            c.doc
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("too many to preview")
+        );
+        c.tools.transform.dx = 30.0;
+        press(&mut c, &ctx, egui::Key::Enter);
+        assert!((reference_box(&c).min.x - (boxed.min.x + 30.0)).abs() < 1e-6);
     }
 }
