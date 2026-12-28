@@ -11,7 +11,7 @@
 use crate::scene::{Item, Shape};
 use crate::tools::{Host, LineHint, Pick, Tool};
 use locus_doc::EntityId;
-use locus_geom::{SOLVER_TOL, Vec2};
+use locus_geom::{Cubic, SOLVER_TOL, Vec2};
 use std::collections::BTreeSet;
 
 /// A line within this angle of horizontal / vertical / tangent snaps to it.
@@ -276,13 +276,6 @@ fn curves_near(
 fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, EntityId, Vec2)> {
     // Only curves passing near the cursor can meet there.
     let near: Vec<(EntityId, Shape)> = curves_near(items, p, tol).collect();
-    // Béziers too, against the others: a click where one crosses a line
-    // still ties to the line (#1000).
-    let beziers: Vec<(EntityId, Shape)> = items
-        .iter()
-        .filter(|i| !i.text && matches!(i.shape, Shape::Cubic(_)) && in_reach(i, p, tol))
-        .map(|i| (i.id, i.shape))
-        .collect();
     let mut best: Option<(f64, EntityId, EntityId, Vec2)> = None;
     for (i, (ia, a)) in near.iter().enumerate() {
         for (ib, b) in near.iter().skip(i + 1) {
@@ -312,35 +305,91 @@ fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, En
             }
         }
     }
-    for (ia, a) in &near {
-        for (ib, b) in &beziers {
-            let Some(q) = meet(*a, *b, p, tol) else {
-                continue;
-            };
-            let d = q.distance(p);
-            if best.is_none_or(|(bd, ..)| d < bd) {
-                best = Some((d, *ia, *ib, q));
+    // Béziers too, against the others: a click where one crosses a line
+    // still ties to the line (#1000). Only the few nearest of each, so a
+    // dense trace costs a pointer move no more than a sparse drawing. Two
+    // that share an end meet there, which the end snap has.
+    let beziers = few_nearest(items, p, tol, |s| matches!(s, Shape::Cubic(_)));
+    if !beziers.is_empty() {
+        let others = few_nearest(items, p, tol, |s| {
+            matches!(s, Shape::Line(_) | Shape::Circle(_) | Shape::Arc(_))
+        });
+        for a in &others {
+            for b in &beziers {
+                let shared = a
+                    .ends
+                    .zip(b.ends)
+                    .is_some_and(|((s, e), (t, f))| s == t || s == f || e == t || e == f);
+                let Shape::Cubic(c) = b.shape else { continue };
+                if shared {
+                    continue;
+                }
+                for q in crossings(&c, a.shape) {
+                    let d = q.distance(p);
+                    if d <= tol && best.is_none_or(|(bd, ..)| d < bd) {
+                        best = Some((d, a.id, b.id, q));
+                    }
+                }
             }
         }
     }
     best.map(|(_, a, b, q)| (a, b, q))
 }
 
-/// Where two curves meet near `p`, found by going back and forth between
-/// them: it closes in on a crossing, and stays apart where there is none.
-fn meet(a: Shape, b: Shape, p: Vec2, tol: f64) -> Option<Vec2> {
-    let mut q = p;
-    for _ in 0..200 {
-        let on_b = nearest_on(b, q)?;
-        if nearest_on(a, p)?.distance(p) > tol || on_b.distance(p) > 2.0 * tol {
-            return None;
+/// How many curves of a kind a Bézier crossing is looked for among.
+const FEW: usize = 6;
+
+/// The nearest [`FEW`] curves of a kind passing within `tol` of `p`.
+fn few_nearest<'a>(
+    items: Snappable<'a>,
+    p: Vec2,
+    tol: f64,
+    kind: impl Fn(Shape) -> bool,
+) -> Vec<&'a Item> {
+    let mut near: Vec<(f64, &Item)> = items
+        .iter()
+        .filter(|i| !i.text && kind(i.shape) && in_reach(i, p, tol))
+        .filter_map(|i| Some((nearest_on(i.shape, p)?.distance(p), i)))
+        .filter(|(d, _)| *d <= tol)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    near.into_iter().take(FEW).map(|(_, i)| i).collect()
+}
+
+/// Where Bézier `c` crosses a line, circle or arc: where it changes side,
+/// halved down on. A touch that doesn't cross isn't one.
+fn crossings(c: &Cubic, other: Shape) -> Vec<Vec2> {
+    let side = |q: Vec2| match other {
+        Shape::Line(l) => (l.b - l.a).cross(q - l.a),
+        Shape::Circle(o) => q.distance(o.center) - o.radius,
+        Shape::Arc(o) => q.distance(o.center) - o.radius(),
+        Shape::Cubic(_) | Shape::Point(_) => 0.0,
+    };
+    const STEPS: u32 = 32;
+    let mut out = Vec::new();
+    let mut from = (0.0, side(c.eval(0.0)));
+    for k in 1..=STEPS {
+        let t = f64::from(k) / f64::from(STEPS);
+        let to = (t, side(c.eval(t)));
+        if (from.1 < 0.0) != (to.1 < 0.0) {
+            let (mut lo, mut hi) = (from.0, to.0);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if (side(c.eval(mid)) < 0.0) == (from.1 < 0.0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // On the segment or arc itself, not where its carrier runs on.
+            let q = c.eval(lo);
+            if nearest_on(other, q).is_some_and(|n| n.distance(q) <= SOLVER_TOL) {
+                out.push(q);
+            }
         }
-        q = nearest_on(a, on_b)?;
-        if q.distance(on_b) <= SOLVER_TOL {
-            return (q.distance(p) <= tol).then_some(q);
-        }
+        from = to;
     }
-    None
+    out
 }
 
 fn nearest_on(s: Shape, p: Vec2) -> Option<Vec2> {
