@@ -10,7 +10,7 @@
 //! tolerance, [`crate::EXPORT_TOL`], for DXF).
 
 use crate::bbox::Aabb;
-use crate::primitives::{Arc, Line};
+use crate::primitives::{Arc, ArcProbe, Line};
 use crate::vec2::Vec2;
 
 /// Recursion limit for adaptive subdivision (2^16 pieces at most).
@@ -289,17 +289,24 @@ impl Cubic {
     /// Whether the largest distance from sampled curve points to the
     /// nearest piece, and from the pieces' own points to the curve, is within
     /// `tol`. It stops at the first point that is not, since the answer
-    /// cannot change (#818).
+    /// cannot change (#818), and each point stops at the first piece or
+    /// segment near enough (#991).
     fn fits(&self, pieces: &[Piece], tol: f64) -> bool {
-        let mut worst = 0.0f64;
+        // Each arc's angles and radius are worked out once, not per sample.
+        let probes: Vec<Option<ArcProbe>> = pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Arc(a) => Some(ArcProbe::new(a)),
+                Piece::Line(_) => None,
+            })
+            .collect();
         for i in 0..=SAMPLES {
             let q = self.eval(i as f64 / SAMPLES as f64);
-            let d = pieces
-                .iter()
-                .map(|p| p.distance_to(q))
-                .fold(f64::INFINITY, f64::min);
-            worst = worst.max(d);
-            if worst > tol {
+            let near = pieces.iter().zip(&probes).any(|(p, probe)| match probe {
+                Some(a) => q.distance(a.closest_point(q)) <= tol,
+                None => p.distance_to(q) <= tol,
+            });
+            if !near {
                 return false;
             }
         }
@@ -320,13 +327,12 @@ impl Cubic {
                     (Some((c, a0, sweep, r)), _) => c + Vec2::from_angle(a0 + sweep * t) * r,
                     (None, p) => p.eval(t),
                 };
-                worst = worst.max(fine.distance(s, &mut hint));
-                if worst > tol {
+                if !fine.within(s, tol, &mut hint) {
                     return false;
                 }
             }
         }
-        worst <= tol
+        true
     }
 }
 
@@ -357,9 +363,9 @@ impl Piece {
 
 /// A polyline with each segment's box kept, so the nearest segment to many
 /// points is found without measuring every segment each time (#818). The
-/// answer is the one [`polyline_distance`] gives, bit for bit: a segment is
-/// passed over only when its box is farther than the best so far by more
-/// than any rounding.
+/// answer is the one comparing [`polyline_distance`] with the tolerance
+/// gives: a segment is passed over only when its box is farther than the
+/// tolerance by more than any rounding.
 struct Polyline {
     points: Vec<Vec2>,
     /// `(min x, min y, max x, max y)` of segment `i`, from `points[i]` to
@@ -413,36 +419,39 @@ impl Polyline {
         }
     }
 
-    /// Distance from `p` to the nearest segment. `hint` is where the last
-    /// point's nearest segment was (the next point is usually close by):
-    /// starting there makes the best so far tight at once.
-    fn distance(&self, p: Vec2, hint: &mut usize) -> f64 {
+    /// Whether some segment is within `tol` of `p`. `hint` is where the
+    /// last point's segment was (the next point is usually close by), so it
+    /// is tried first. A distance that is not a number counts as near, as it
+    /// never exceeded the tolerance.
+    fn within(&self, p: Vec2, tol: f64, hint: &mut usize) -> bool {
         let n = self.boxes.len();
         if n == 0 {
-            return f64::INFINITY;
+            return false;
         }
-        let seg = |i: usize| Line::new(self.points[i], self.points[i + 1]).distance_to(p);
+        let near = |i: usize| {
+            let d = Line::new(self.points[i], self.points[i + 1]).distance_to(p);
+            d.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater)
+        };
         let start = (*hint).min(n - 1);
-        let mut best = seg(start);
-        *hint = start;
+        if near(start) {
+            return true;
+        }
+        let reach = tol + 1e-9;
         for (k, block) in self.blocks.iter().enumerate() {
-            let reach = best + 1e-9;
             if box_gap_sq(block, p) > reach * reach {
                 continue;
             }
             for i in k * BLOCK..((k + 1) * BLOCK).min(n) {
-                let reach = best + 1e-9;
                 if i == start || box_gap_sq(&self.boxes[i], p) > reach * reach {
                     continue;
                 }
-                let d = seg(i);
-                if d < best {
-                    best = d;
+                if near(i) {
                     *hint = i;
+                    return true;
                 }
             }
         }
-        best
+        false
     }
 }
 
@@ -552,8 +561,8 @@ mod tests {
             .collect()
     }
 
-    /// The nearest-segment search with boxes (#818) is the plain search,
-    /// to the last bit, so the arcs a curve is fitted with are unchanged.
+    /// The segment search with boxes (#818) accepts what the plain search
+    /// accepts, so the arcs a curve is fitted with are unchanged.
     #[test]
     fn the_box_search_gives_the_distance_the_plain_one_does() {
         let curves = trace_like(300);
@@ -568,12 +577,37 @@ mod tests {
                 for off in [0.0, 0.003, 0.4, 25.0] {
                     let q = c.eval(t) + v(off, -off * 0.5);
                     let want = polyline_distance(&fine, q);
-                    assert_eq!(poly.distance(q, &mut hint).to_bits(), want.to_bits());
-                    points += 1;
+                    for tol in [want * 0.999_999, want, want * 1.000_001, 1e-3] {
+                        assert_eq!(poly.within(q, tol, &mut hint), want <= tol);
+                        points += 1;
+                    }
                 }
             }
         }
         assert!(points > 10_000);
+    }
+
+    /// The arc's angles worked out once (#991) give the point they gave
+    /// when worked out for every sample.
+    #[test]
+    fn a_probed_arc_answers_as_the_arc_does() {
+        let mut arcs = 0;
+        for c in trace_like(600) {
+            for p in c.biarc().into_iter().flatten() {
+                let Piece::Arc(a) = p else { continue };
+                let probe = ArcProbe::new(&a);
+                for k in 0..=12 {
+                    let q = c.eval(f64::from(k) / 12.0);
+                    for q in [q, a.center, a.start, q * 3.0 - a.center * 2.0] {
+                        let (got, want) = (probe.closest_point(q), a.closest_point(q));
+                        assert_eq!(got.x.to_bits(), want.x.to_bits());
+                        assert_eq!(got.y.to_bits(), want.y.to_bits());
+                    }
+                }
+                arcs += 1;
+            }
+        }
+        assert!(arcs > 500);
     }
 
     /// The old whole-error measure, kept as the oracle for [`Cubic::fits`].
