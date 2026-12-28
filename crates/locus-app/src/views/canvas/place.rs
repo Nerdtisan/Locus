@@ -57,6 +57,8 @@ enum Source {
         name: String,
         shapes: Vec<ImportShape>,
     },
+    /// An image's import, centred on 0,0 as the importer made it (#984).
+    Picture(Box<Command>),
 }
 
 impl Source {
@@ -71,6 +73,17 @@ impl Source {
             Source::Reference { name, shapes } => {
                 let moved: Vec<_> = shapes.iter().map(|s| s.moved(offset)).collect();
                 import_shapes_command(doc, name, &moved)
+            }
+            Source::Picture(cmd) => {
+                let mut cmd = Command::clone(cmd);
+                if let Command::Compound { commands, .. } = &mut cmd {
+                    for c in commands {
+                        if let Command::AddImage { image, .. } = c {
+                            image.placement.origin += offset;
+                        }
+                    }
+                }
+                Ok(cmd)
             }
         }
     }
@@ -88,9 +101,11 @@ pub(crate) struct Placing {
     /// The undo depth with it in: at any other, something else has happened
     /// and the step is left alone.
     depth: usize,
-    /// Dialog frames still to draw before the view is fitted beside the Move
+    /// Dialog frames still to draw before the view is framed beside the Move
     /// panel, whose room is not known until it has been drawn; 0 for none.
     unframed: u8,
+    /// What to frame then, and whether to zoom in to it too.
+    frame: Option<(Aabb, bool)>,
 }
 
 impl AppState {
@@ -183,11 +198,8 @@ impl AppState {
         self.clear_selection();
         self.view.browser_layer = Some(layer);
         self.open_move(source, offset, Some(layer), large);
-        if let Some(p) = &mut self.tools.placing
-            && empty
-        {
-            // The first drawing of a panel only measures it.
-            p.unframed = 2;
+        if empty {
+            self.frame_when_drawn(self.doc.scene.bounds.map(|b| (b, true)));
         }
         if large.is_some() {
             self.say(format!(
@@ -195,6 +207,35 @@ impl AppState {
             ));
         }
         Ok(())
+    }
+
+    /// Put a picture in, as the importer's `cmd` has it, and start placing
+    /// it (#984). It stays centred on 0,0, and is brought into view beside
+    /// the panel; an empty drawing is fitted to it.
+    pub(crate) fn begin_place_picture(&mut self, cmd: Command) -> Result<(), DocError> {
+        self.accept_place();
+        let doc = self.doc.sketcher.document();
+        let empty = doc.entities().iter().next().is_none() && doc.images().is_empty();
+        let layer = LayerId::new(doc.next_id());
+        let source = Source::Picture(Box::new(cmd));
+        self.view.auto_fit = false;
+        let applied = self.apply_source(&source, Vec2::ZERO)?;
+        self.rebuild();
+        let came = self.came_bounds(&applied);
+        self.clear_selection();
+        self.view.browser_layer = Some(layer);
+        self.open_move(source, Vec2::ZERO, Some(layer), None);
+        // On screen at once, then clear of the panel once that is drawn.
+        self.view.reveal = came;
+        self.frame_when_drawn(came.map(|b| (b, empty)));
+        Ok(())
+    }
+
+    /// The first drawing of a panel only measures it: frame on the second.
+    fn frame_when_drawn(&mut self, frame: Option<(Aabb, bool)>) {
+        if let Some(p) = &mut self.tools.placing {
+            (p.unframed, p.frame) = (2, frame);
+        }
     }
 
     fn apply_source(&mut self, source: &Source, offset: Vec2) -> Result<Applied, DocError> {
@@ -251,6 +292,7 @@ impl AppState {
             large,
             depth: self.doc.sketcher.editor().undo_len(),
             unframed: 0,
+            frame: None,
         });
     }
 
@@ -264,8 +306,8 @@ impl AppState {
             .is_some_and(|p| p.offset + by == Vec2::ZERO)
     }
 
-    /// Call each time the Move dialog has been drawn: fits the view beside
-    /// it, once, for an import into an empty drawing.
+    /// Call each time the Move dialog has been drawn: frames the view beside
+    /// it, once, for a picture or an import into an empty drawing.
     pub(crate) fn frame_import(&mut self, ctx: &egui::Context, panel: Option<Rect>) {
         let Some(p) = &mut self.tools.placing else {
             return;
@@ -276,10 +318,24 @@ impl AppState {
         p.unframed -= 1;
         ctx.request_repaint();
         if p.unframed == 0
-            && let Some(b) = self.doc.scene.bounds
+            && let Some((b, fit)) = p.frame
         {
-            self.fit_clear_of(b, panel);
+            if fit {
+                self.fit_clear_of(b, panel);
+            } else if !self.on_show(b, panel) {
+                self.frame_clear_of(b, panel);
+            }
         }
+    }
+
+    /// Whether all of `b` is on the canvas and none of it under the panel.
+    fn on_show(&self, b: Aabb, panel: Option<Rect>) -> bool {
+        let rect = self.view.rect;
+        let now = Rect::from_two_pos(
+            self.view.camera.to_screen(b.min, rect),
+            self.view.camera.to_screen(b.max, rect),
+        );
+        rect.contains_rect(now) && panel.is_none_or(|p| !p.intersects(now))
     }
 
     /// The box to show, moved as the drawing would be, when what is being
@@ -1075,6 +1131,163 @@ mod tests {
 
     /// #954: into an empty drawing the file keeps its coordinates, with Move
     /// open and the view fitted to it, clear of the panel.
+    fn picture(c: &AppState, svg: bool) -> Command {
+        let bytes = if svg {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="20mm"><rect width="30mm" height="20mm"/></svg>"#
+                .to_vec()
+        } else {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(96, 48)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let name = if svg { "p.svg" } else { "p.png" };
+        locus_import::picture_command_at(c.doc.sketcher.document(), name, &bytes, Vec2::ZERO)
+            .unwrap()
+            .0
+    }
+
+    fn picture_middle(c: &AppState) -> Vec2 {
+        let b = c
+            .doc
+            .sketcher
+            .document()
+            .images()
+            .values()
+            .next()
+            .unwrap()
+            .bounds();
+        (b.min + b.max) * 0.5
+    }
+
+    /// #984: a picture goes in centred on 0,0 with Move open, and is one
+    /// undo step however the placing ends.
+    #[test]
+    fn a_picture_goes_in_with_move_open() {
+        for (empty, svg) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (mut c, ctx) = open();
+            if empty {
+                c.load(Document::new());
+                frame(&mut c, &ctx, Vec::new());
+            }
+            let cmd = picture(&c, svg);
+            c.begin_place_picture(cmd).unwrap();
+            for _ in 0..3 {
+                frame(&mut c, &ctx, Vec::new());
+            }
+            assert!(placing_tool(&c), "{empty} {svg}");
+            assert!(picture_middle(&c).length() < 1e-9);
+            let shown = c
+                .doc
+                .sketcher
+                .document()
+                .images()
+                .values()
+                .next()
+                .unwrap()
+                .bounds();
+            for corner in [shown.min, shown.max] {
+                assert!(
+                    c.view
+                        .rect
+                        .contains(c.view.camera.to_screen(corner, c.view.rect))
+                );
+            }
+            // Moved and kept: one step takes the whole insert back.
+            c.tools.transform.dx = 7.0;
+            c.accept_place();
+            c.rebuild();
+            assert!((picture_middle(&c) - Vec2::new(7.0, 0.0)).length() < 1e-9);
+            c.undo().unwrap();
+            assert!(
+                c.doc.sketcher.document().images().is_empty(),
+                "{empty} {svg}"
+            );
+            // Undo and Esc while placing remove it.
+            let cmd = picture(&c, svg);
+            c.begin_place_picture(cmd).unwrap();
+            c.cancel_place();
+            assert!(c.doc.sketcher.document().images().is_empty());
+        }
+    }
+
+    /// #984: Auto trace or Calibrate straight away keeps the picture.
+    #[test]
+    fn a_tool_started_on_a_new_picture_keeps_it() {
+        for calibrate in [false, true] {
+            let (mut c, ctx) = open();
+            let cmd = picture(&c, false);
+            c.begin_place_picture(cmd).unwrap();
+            frame(&mut c, &ctx, Vec::new());
+            if calibrate {
+                c.set_modify(crate::modify_tool::Modify::Calibrate);
+            } else {
+                c.open_trace(None);
+            }
+            assert!(c.tools.placing.is_none(), "{calibrate}");
+            assert!(!placing_tool(&c));
+            assert_eq!(c.doc.sketcher.document().images().len(), 1);
+        }
+    }
+
+    /// #988: Fit counts the pictures on show.
+    #[test]
+    fn fit_holds_pictures_that_are_on_show() {
+        let (mut c, _ctx) = open();
+        c.load(Document::new());
+        let cmd = picture(&c, false);
+        c.apply(&cmd).unwrap();
+        let layer = *c.doc.sketcher.document().images().keys().next().unwrap();
+        let of = |c: &AppState| c.doc.sketcher.document().images()[&layer].bounds();
+        let holds = |c: &AppState, b: Aabb| {
+            let (lo, hi) = c.bounds();
+            lo.x <= b.min.x && lo.y <= b.min.y && hi.x >= b.max.x && hi.y >= b.max.y
+        };
+        // Alone: the picture, not the empty drawing's box.
+        let (lo, hi) = c.bounds();
+        assert!(holds(&c, of(&c)) && (hi.x - lo.x) < 40.0, "{lo:?} {hi:?}");
+        // Turned, beside a shape.
+        let mut placement = c.doc.sketcher.document().images()[&layer].placement;
+        placement.rotation = 1.0;
+        c.apply(&Command::SetImagePlacement { layer, placement })
+            .unwrap();
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(100.0, 100.0), Vec2::new(120.0, 110.0)] {
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        assert!(holds(&c, of(&c)) && holds(&c, c.doc.scene.bounds.unwrap()));
+        c.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::command::LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(!holds(&c, of(&c)));
+    }
+
+    /// An undo or redo message goes with the next change.
+    #[test]
+    fn a_new_change_clears_the_undo_message() {
+        let (mut c, _ctx) = open();
+        c.load(Document::new());
+        let cmd = picture(&c, false);
+        c.apply_placed(&cmd).unwrap();
+        c.undo().unwrap();
+        assert!(
+            c.doc
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Undid"))
+        );
+        let cmd = picture(&c, false);
+        c.apply_placed(&cmd).unwrap();
+        assert_eq!(c.doc.notice, None);
+    }
+
     #[test]
     fn an_import_into_an_empty_drawing_keeps_its_coordinates() {
         let size = Vec2::new(24.0, 14.0);

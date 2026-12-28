@@ -57,6 +57,9 @@ pub struct DocState {
     /// accessible label changes with it, so a message repeated word for
     /// word (Save, Save) is a change a screen reader announces again.
     pub(crate) said: u32,
+    /// The last undo or redo message, with the history's depth when it was
+    /// said, to drop it at the next change (#790).
+    pub(crate) history_said: Option<(String, usize, usize)>,
     /// The last constraint the solver refused, until dismissed (#72).
     pub(crate) refusal: Option<Refusal>,
     /// Bumped whenever a different document is loaded, so views drop
@@ -95,6 +98,7 @@ impl Default for DocState {
             construction_linetype: false,
             notice: None,
             said: 0,
+            history_said: None,
             refusal: None,
             generation: 0,
             scene_stamp: 0,

@@ -92,6 +92,14 @@ pub fn of(
     shapes: &Shapes,
     b: &Boolean,
 ) -> Result<Follow, Unfollowable> {
+    // What this boolean's own offsets drew is no part of what it follows
+    // (#939).
+    let own = doc
+        .booleans()
+        .iter()
+        .find(|(_, x)| x.targets == b.targets && x.tools == b.tools)
+        .map(|(id, _)| crate::depends::made_from_shape(doc, *id))
+        .unwrap_or_default();
     let side = |keys: &[RegionKey]| -> Result<Vec<Source>, Unfollowable> {
         let mut out = Vec::new();
         let mut areas = BTreeSet::new();
@@ -106,8 +114,13 @@ pub fn of(
             }
         }
         let picked = shapes.sources(&areas).ok_or(Unfollowable::SingleAreas)?;
-        let namer = Namer::new(doc, regions, shapes);
-        out.extend(picked.into_iter().map(|i| namer.name(i)));
+        let namer = Namer::new(doc, regions, shapes, &own);
+        out.extend(
+            picked
+                .into_iter()
+                .filter(|&i| !namer.made(i))
+                .map(|i| namer.name(i)),
+        );
         Ok(out)
     };
     Ok(Follow {
@@ -122,17 +135,30 @@ struct Namer<'a> {
     regions: &'a [Region],
     outlines: Vec<(&'a [u64], &'a BTreeSet<RegionKey>)>,
     curves: &'a BTreeMap<u64, Vec<Curve>>,
+    /// Curves the boolean being named drew itself (#939).
+    own: &'a BTreeSet<u64>,
 }
 
 impl<'a> Namer<'a> {
-    fn new(doc: &'a Document, regions: &'a [Region], shapes: &'a Shapes) -> Self {
+    fn new(
+        doc: &'a Document,
+        regions: &'a [Region],
+        shapes: &'a Shapes,
+        own: &'a BTreeSet<u64>,
+    ) -> Self {
         let outlines: Vec<_> = shapes.outlines().collect();
         Self {
             doc,
             regions,
             outlines,
             curves: shapes.curves(),
+            own,
         }
+    }
+
+    /// Whether shape `i` is drawn by the boolean's own offsets.
+    fn made(&self, i: usize) -> bool {
+        !self.own.is_empty() && self.outlines[i].0.iter().all(|c| self.own.contains(c))
     }
 
     fn layer(&self, i: usize) -> Option<LayerId> {
@@ -149,6 +175,7 @@ impl<'a> Namer<'a> {
             .filter(|&j| {
                 let (_, other) = self.outlines[j];
                 j != i
+                    && !self.made(j)
                     && self.layer(j) == self.layer(i)
                     && other.is_disjoint(areas)
                     && other.iter().all(|k| {
@@ -336,6 +363,7 @@ fn replacements(
     regions: &[Region],
     old: &Area,
     of: &[u64],
+    own: &BTreeSet<u64>,
 ) -> Vec<Source> {
     let layer_of =
         |ids: &[u64]| -> Option<LayerId> { Some(doc.entity(EntityId::new(*ids.first()?))?.layer) };
@@ -344,11 +372,14 @@ fn replacements(
         .iter()
         .flat_map(|l| &l.edges)
         .find_map(|e| layer_of(&[e.source]));
-    let namer = Namer::new(doc, regions, shapes);
+    let namer = Namer::new(doc, regions, shapes, own);
     let mut covered = 0.0;
     let mut out = Vec::new();
     for i in 0..namer.outlines.len() {
         let outline = namer.outlines[i].0;
+        if namer.made(i) {
+            continue;
+        }
         if was.is_some() && layer_of(outline) != was {
             continue;
         }
@@ -399,10 +430,10 @@ pub(crate) fn update(
     }
     let curves = &outlines.curves;
     let mut shapes: Option<Shapes> = None;
-    let mut find = |old: &Area, of: &[u64]| {
+    let mut find = |old: &Area, of: &[u64], own: &BTreeSet<u64>| {
         let shapes = shapes
             .get_or_insert_with(|| Shapes::find(doc, regions, crate::regions::region_curves(doc)));
-        replacements(shapes, doc, regions, old, of)
+        replacements(shapes, doc, regions, old, of, own)
     };
     let inside: Vec<(&Region, Option<LayerId>, locus_geom::Vec2)> = regions
         .iter()
@@ -411,13 +442,14 @@ pub(crate) fn update(
         .collect();
     let mut out = Vec::new();
     for (id, b, f) in following {
+        let own = crate::depends::made_from_shape(doc, id);
         let mut moved = |side: &[Source]| -> Vec<Source> {
             let mut to: Vec<Source> = Vec::new();
             for s in side {
                 let found = match s {
                     Source::Shape { outline, .. } if faces(curves, outline).is_none() => was
                         .get(outline)
-                        .map(|old| find(old, outline))
+                        .map(|old| find(old, outline, &own))
                         .unwrap_or_default(),
                     Source::Shape { outline, holes } => {
                         let holes: Vec<Vec<u64>> = holes
@@ -426,7 +458,8 @@ pub(crate) fn update(
                                 if faces(curves, h).is_some() {
                                     return vec![h.clone()];
                                 }
-                                let new = was.get(h).map(|old| find(old, h)).unwrap_or_default();
+                                let new =
+                                    was.get(h).map(|old| find(old, h, &own)).unwrap_or_default();
                                 if new.is_empty() {
                                     // Kept: closing it again brings the hole back.
                                     return vec![h.clone()];

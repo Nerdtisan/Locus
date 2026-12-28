@@ -1168,6 +1168,7 @@ mod tests {
                 distance: 2.0,
                 sharp: true,
                 expr: None,
+                of: None,
             },
             sources: lines,
         }));

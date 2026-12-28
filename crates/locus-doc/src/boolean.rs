@@ -737,19 +737,24 @@ pub(crate) fn carry(
     // A face made of nothing a boolean was picked from is a shape drawn
     // since, not where its source went (#870). A side left with nothing
     // stays as it was.
-    let remap = |keys: &[RegionKey], own: &BTreeSet<u64>| -> Vec<RegionKey> {
-        let mut out: Vec<RegionKey> = Vec::new();
-        for k in keys {
-            for n in moved.get(k).map_or_else(|| vec![k.clone()], Clone::clone) {
-                let foreign =
-                    n != *k && !own.is_empty() && !n.bounds.iter().any(|c| own.contains(c));
-                if !foreign && !out.contains(&n) {
-                    out.push(n);
+    let remap =
+        |keys: &[RegionKey], own: &BTreeSet<u64>, offsets: &BTreeSet<u64>| -> Vec<RegionKey> {
+            let mut out: Vec<RegionKey> = Vec::new();
+            for k in keys {
+                for n in moved.get(k).map_or_else(|| vec![k.clone()], Clone::clone) {
+                    // A piece that only the boolean's own offset bounds is part
+                    // of it all the same (#939).
+                    let foreign = n != *k
+                        && !own.is_empty()
+                        && !n.bounds.iter().any(|c| own.contains(c))
+                        && !n.bounds.iter().all(|c| offsets.contains(c));
+                    if !foreign && !out.contains(&n) {
+                        out.push(n);
+                    }
                 }
             }
-        }
-        if out.is_empty() { keys.to_vec() } else { out }
-    };
+            if out.is_empty() { keys.to_vec() } else { out }
+        };
     doc.booleans
         .iter()
         .filter(|(_, b)| b.follow.is_none())
@@ -762,8 +767,9 @@ pub(crate) fn carry(
                     .chain(p.removes.iter().copied())
                     .collect()
             });
-            let targets = remap(&b.targets, &own);
-            let tools = remap(&b.tools, &own);
+            let offsets = crate::depends::made_from_shape(doc, *id);
+            let targets = remap(&b.targets, &own, &offsets);
+            let tools = remap(&b.tools, &own, &offsets);
             (targets != b.targets || tools != b.tools).then(|| {
                 (
                     *id,
