@@ -2,7 +2,8 @@
 
 //! Placing an inserted drawing (#942), or an imported SVG or DXF file
 //! (#954): it lands in the middle of the view, with Move open, and the view
-//! stays where it is. A drawing lands selected; an import is a locked
+//! stays where it is. Into an empty drawing it is centred on 0,0 instead,
+//! and the view is fitted to it (#1004). A drawing lands selected; an import is a locked
 //! reference layer, which Move takes whole (#463).
 //!
 //! The drawing is in the document from the start, so it is seen as it will
@@ -41,6 +42,12 @@ const BAR_PAD_PT: f32 = 48.0;
 
 /// Between the Move panel and what is framed beside it.
 const PANEL_GAP_PT: f32 = 8.0;
+
+/// The offset that puts the middle of `b` exactly on 0,0 (#1004). Not
+/// rounded, unlike a move to the middle of the view.
+fn to_origin(b: Aabb) -> Vec2 {
+    -((b.min + b.max) * 0.5)
+}
 
 /// What a shape or picture covers, and what kind it is.
 type Footprint = (Option<Discriminant<crate::scene::Shape>>, Aabb);
@@ -112,20 +119,30 @@ impl AppState {
     /// Insert the drawing in `text` and start placing it.
     pub(crate) fn begin_place(&mut self, text: String) -> Result<Applied, DocError> {
         self.accept_place();
+        let empty = self.is_empty_drawing();
         let source = Source::Drawing(text);
         // Once at its own coordinates, to measure it.
         let mut applied = self.apply_source(&source, Vec2::ZERO)?;
         self.rebuild();
         self.view.auto_fit = false;
         let mut offset = Vec2::ZERO;
-        if let Some(b) = self.came_bounds(&applied)
-            && let Some(by) = self.to_view_middle(b)
-        {
-            let by = self.stepped_aside(&applied, Vec2::ZERO, by);
-            self.move_in(&source, &mut applied, &mut offset, by)?;
+        if let Some(b) = self.came_bounds(&applied) {
+            let by = if empty {
+                Some(to_origin(b))
+            } else {
+                self.to_view_middle(b)
+                    .map(|by| self.stepped_aside(&applied, Vec2::ZERO, by))
+            };
+            if let Some(by) = by {
+                self.move_in(&source, &mut applied, &mut offset, by)?;
+            }
         }
         if let Some(b) = self.came_bounds(&applied) {
-            self.zoom_to_hold(b);
+            if empty {
+                self.fit_clear_of(b, None);
+            } else {
+                self.zoom_to_hold(b);
+            }
         }
         let doc = self.doc.sketcher.document();
         let open: Vec<_> = applied
@@ -143,23 +160,25 @@ impl AppState {
         // With nothing that can be picked up, it is simply in.
         if !open.is_empty() {
             self.open_move(source, offset, None, None);
+            if empty {
+                self.frame_when_drawn(self.doc.scene.bounds.map(|b| (b, true)));
+            }
         }
         Ok(applied)
     }
 
     /// Put an SVG or DXF file's `shapes` on their own locked Reference layer
     /// called `name`, and start placing it (#954). An empty drawing has
-    /// nothing to place it against: it keeps the file's coordinates and the
-    /// view is fitted to it, clear of the Move panel.
+    /// nothing to place it against: the middle of the shapes goes on 0,0
+    /// (#1004) and the view is fitted to it, clear of the Move panel.
     pub(crate) fn begin_place_reference(
         &mut self,
         name: String,
         shapes: Vec<ImportShape>,
     ) -> Result<(), DocError> {
         self.accept_place();
-        let doc = self.doc.sketcher.document();
-        let empty = doc.entities().iter().next().is_none() && doc.images().is_empty();
-        let layer = LayerId::new(doc.next_id());
+        let empty = self.is_empty_drawing();
+        let layer = LayerId::new(self.doc.sketcher.document().next_id());
         let count = shapes.len();
         let bounds = shapes
             .iter()
@@ -171,8 +190,13 @@ impl AppState {
         // Where it goes is known from the shapes, so it goes in once: adding
         // thousands of curves takes seconds.
         let mut offset = bounds
-            .filter(|_| !empty)
-            .and_then(|b| self.to_view_middle(b))
+            .and_then(|b| {
+                if empty {
+                    Some(to_origin(b))
+                } else {
+                    self.to_view_middle(b)
+                }
+            })
             .unwrap_or(Vec2::ZERO);
         let mut applied = match self.apply_source(&source, offset) {
             Ok(a) => a,
@@ -214,9 +238,8 @@ impl AppState {
     /// the panel; an empty drawing is fitted to it.
     pub(crate) fn begin_place_picture(&mut self, cmd: Command) -> Result<(), DocError> {
         self.accept_place();
-        let doc = self.doc.sketcher.document();
-        let empty = doc.entities().iter().next().is_none() && doc.images().is_empty();
-        let layer = LayerId::new(doc.next_id());
+        let empty = self.is_empty_drawing();
+        let layer = LayerId::new(self.doc.sketcher.document().next_id());
         let source = Source::Picture(Box::new(cmd));
         self.view.auto_fit = false;
         let applied = self.apply_source(&source, Vec2::ZERO)?;
@@ -229,6 +252,11 @@ impl AppState {
         self.view.reveal = came;
         self.frame_when_drawn(came.map(|b| (b, empty)));
         Ok(())
+    }
+
+    fn is_empty_drawing(&self) -> bool {
+        let doc = self.doc.sketcher.document();
+        doc.entities().iter().next().is_none() && doc.images().is_empty()
     }
 
     /// The first drawing of a panel only measures it: frame on the second.
@@ -307,7 +335,7 @@ impl AppState {
     }
 
     /// Call each time the Move dialog has been drawn: frames the view beside
-    /// it, once, for a picture or an import into an empty drawing.
+    /// it, once, for a picture or anything inserted into an empty drawing.
     pub(crate) fn frame_import(&mut self, ctx: &egui::Context, panel: Option<Rect>) {
         let Some(p) = &mut self.tools.placing else {
             return;
@@ -1027,18 +1055,102 @@ mod tests {
         assert!(said.contains("exactly on top"), "{said}");
     }
 
-    /// #942: a drawing with nothing in it yet takes one in the middle of
-    /// the view too.
-    #[test]
-    fn an_empty_drawing_takes_it_in_the_middle() {
-        let other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(20.0, 10.0));
+    /// A drawing with nothing in it, the view moved well away from 0,0.
+    fn empty_off_centre(screen: egui::Vec2) -> (AppState, egui::Context) {
         let (mut c, ctx) = open();
         c.load(Document::new());
         c.view.auto_fit = false;
-        c.view.camera.center = Vec2::new(-50.0, 80.0);
+        c.view.camera.center = Vec2::new(-500.0, 800.0);
+        frame_on(&mut c, &ctx, screen, Vec::new());
+        (c, ctx)
+    }
+
+    /// All of `b` is on the canvas, clear of the Move panel, and not small.
+    fn framed(c: &AppState, ctx: &egui::Context, b: Aabb) {
+        let panel = super::super::dialog::panel_rect(ctx).unwrap();
+        let seen = Rect::from_two_pos(
+            c.view.camera.to_screen(b.min, c.view.rect),
+            c.view.camera.to_screen(b.max, c.view.rect),
+        );
+        assert!(c.view.rect.contains_rect(seen), "{seen:?}");
+        assert!(!panel.intersects(seen), "{seen:?} {panel:?}");
+        assert!(seen.width() > 100.0, "fitted, not left small: {seen:?}");
+    }
+
+    /// #1004: into an empty drawing a Locus drawing lands with its middle on
+    /// 0,0, wherever the view was; "Original position" has its own
+    /// coordinates.
+    #[test]
+    fn a_drawing_into_an_empty_drawing_centres_on_0_0() {
+        let at = Vec2::new(600.3, 300.7);
+        let other = rectangle(at, Vec2::new(20.0, 10.0));
+        for screen in [SCREEN, egui::vec2(640.0, 460.0)] {
+            let (mut c, ctx) = empty_off_centre(screen);
+            c.begin_place(text_of(&other)).unwrap();
+            for _ in 0..3 {
+                frame_on(&mut c, &ctx, screen, Vec::new());
+            }
+            assert!(placing_tool(&c) && !c.placed_at_original());
+            assert!(middle(&c).distance(Vec2::ZERO) < 1e-9, "{:?}", middle(&c));
+            let half = Vec2::new(10.0, 5.0);
+            framed(&c, &ctx, Aabb::from_points(-half, half));
+            c.place_at_original(super::super::dialog::panel_rect(&ctx));
+            frame_on(&mut c, &ctx, screen, Vec::new());
+            assert!(c.placed_at_original());
+            assert!(middle(&c).distance(at + half) < 1e-9);
+            let panel = super::super::dialog::panel_rect(&ctx).unwrap();
+            for p in [at, at + half * 2.0] {
+                let p = c.view.camera.to_screen(p, c.view.rect);
+                assert!(c.view.rect.contains(p) && !panel.contains(p), "{p:?}");
+            }
+        }
+    }
+
+    /// #1004: the same for an SVG or DXF file, by the middle of its shapes.
+    #[test]
+    fn an_import_into_an_empty_drawing_centres_on_0_0() {
+        let size = Vec2::new(24.0, 14.0);
+        for (at, name) in [
+            (Vec2::new(600.3, 300.7), "t.svg"),
+            (Vec2::new(-40.0, -7.0), "t.dxf"),
+        ] {
+            for screen in [SCREEN, egui::vec2(640.0, 460.0)] {
+                let (mut c, ctx) = empty_off_centre(screen);
+                c.begin_place_reference(name.into(), box_shapes(at))
+                    .unwrap();
+                for _ in 0..3 {
+                    frame_on(&mut c, &ctx, screen, Vec::new());
+                }
+                assert!(placing_tool(&c) && !c.placed_at_original());
+                let b = reference_box(&c);
+                assert!(centre_of(b).distance(Vec2::ZERO) < 1e-9, "{b:?}");
+                framed(&c, &ctx, b);
+                c.place_at_original(super::super::dialog::panel_rect(&ctx));
+                assert!(c.placed_at_original());
+                assert!(reference_box(&c).min.distance(at) < 1e-9);
+                assert!(reference_box(&c).max.distance(at + size) < 1e-9);
+            }
+        }
+    }
+
+    /// Already centred on 0,0, "Original position" has nothing to do.
+    #[test]
+    fn an_import_centred_on_0_0_is_at_its_original_position() {
+        let (mut c, ctx) = empty_off_centre(SCREEN);
+        c.begin_place_reference("t.svg".into(), box_shapes(Vec2::new(-12.0, -7.0)))
+            .unwrap();
         frame(&mut c, &ctx, Vec::new());
-        c.begin_place(text_of(&other)).unwrap();
-        assert!(middle(&c).distance(view_middle(&c)) < 1.0);
+        assert!(c.placed_at_original());
+    }
+
+    /// #1004: a picture is centred on 0,0 there too (#838).
+    #[test]
+    fn a_picture_into_an_empty_drawing_centres_on_0_0() {
+        let (mut c, ctx) = empty_off_centre(SCREEN);
+        let cmd = picture(&c, false);
+        c.begin_place_picture(cmd).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(picture_middle(&c).distance(Vec2::ZERO) < 1e-9);
     }
 
     /// A 24 by 14 mm box, not the size of the one already drawn, `at` its corner.
@@ -1129,8 +1241,6 @@ mod tests {
         assert!(reference_box(&c).min.distance(at) < 1e-9);
     }
 
-    /// #954: into an empty drawing the file keeps its coordinates, with Move
-    /// open and the view fitted to it, clear of the panel.
     fn picture(c: &AppState, svg: bool) -> Command {
         let bytes = if svg {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="30mm" height="20mm"><rect width="30mm" height="20mm"/></svg>"#
@@ -1288,33 +1398,6 @@ mod tests {
         assert_eq!(c.doc.notice, None);
     }
 
-    #[test]
-    fn an_import_into_an_empty_drawing_keeps_its_coordinates() {
-        let size = Vec2::new(24.0, 14.0);
-        for at in [Vec2::new(600.0, 300.0), Vec2::new(-12.0, -7.0)] {
-            for screen in [SCREEN, egui::vec2(640.0, 460.0)] {
-                let (mut c, ctx) = open();
-                c.load(Document::new());
-                frame_on(&mut c, &ctx, screen, Vec::new());
-                c.begin_place_reference("t.svg".into(), box_shapes(at))
-                    .unwrap();
-                for _ in 0..3 {
-                    frame_on(&mut c, &ctx, screen, Vec::new());
-                }
-                assert!(placing_tool(&c) && c.placed_at_original());
-                assert!(reference_box(&c).min.distance(at) < 1e-9);
-                let panel = super::super::dialog::panel_rect(&ctx).unwrap();
-                let seen = Rect::from_two_pos(
-                    c.view.camera.to_screen(at, c.view.rect),
-                    c.view.camera.to_screen(at + size, c.view.rect),
-                );
-                assert!(c.view.rect.contains_rect(seen), "{screen:?} {seen:?}");
-                assert!(!panel.intersects(seen), "{screen:?} {seen:?} {panel:?}");
-                assert!(seen.width() > 100.0, "fitted, not left small: {seen:?}");
-            }
-        }
-    }
-
     /// Esc takes an import into an empty drawing back out.
     #[test]
     fn esc_removes_an_import_into_an_empty_drawing() {
@@ -1343,6 +1426,28 @@ mod tests {
             .unwrap();
         frame(&mut c, &ctx, Vec::new());
         assert!(reference_box(&c).min.distance(first.min) > 1.0);
+    }
+
+    /// #1004: above the preview limit, into an empty drawing, the shapes go
+    /// to 0,0 too, and the box with them.
+    #[test]
+    fn a_very_large_import_into_an_empty_drawing_centres_on_0_0() {
+        let (mut c, ctx) = empty_off_centre(SCREEN);
+        let shapes: Vec<_> = (0..=PREVIEW_LIMIT)
+            .map(|i| {
+                let a = Vec2::new(900.0 + (i % 100) as f64, 700.0 + (i / 100) as f64 * 2.0);
+                ImportShape::Line {
+                    a,
+                    b: a + Vec2::new(0.5, 0.5),
+                }
+            })
+            .collect();
+        c.begin_place_reference("t.dxf".into(), shapes).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(centre_of(reference_box(&c)).distance(Vec2::ZERO) < 1e-9);
+        assert!(c.placing_box().unwrap().min.distance(reference_box(&c).min) < 1e-6);
+        c.place_at_original(super::super::dialog::panel_rect(&ctx));
+        assert!(reference_box(&c).min.distance(Vec2::new(900.0, 700.0)) < 1e-9);
     }
 
     /// #954: above the limit a box stands for the shapes, and it says so.
