@@ -27,6 +27,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 /// A curve that can bound a region: where it is, roughly, and where it ends.
+#[derive(Clone)]
 struct Entry {
     id: u64,
     bbox: Aabb,
@@ -550,8 +551,24 @@ pub(crate) fn met(
         let Some(entries) = entries.get(&layer) else {
             continue;
         };
-        let shapes = remembered(key(entries, &picked, &base), || {
-            unpicked(doc, &entries.curves, around, &picked, &base)
+        // Its own offsets are no holes of it (#939).
+        let own = crate::depends::made_from_shape(doc, *id);
+        let digest = if own.is_empty() {
+            picked.clone()
+        } else {
+            picked.union(&own).copied().collect()
+        };
+        let shapes = remembered(key(entries, &digest, &base), || {
+            if own.is_empty() {
+                return unpicked(doc, &entries.curves, around, &picked, &base);
+            }
+            let others: Vec<Entry> = entries
+                .curves
+                .iter()
+                .filter(|e| !own.contains(&e.id))
+                .cloned()
+                .collect();
+            unpicked(doc, &others, around, &picked, &base)
         });
         out.insert(
             *id,

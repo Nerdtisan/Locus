@@ -475,7 +475,12 @@ pub(crate) fn regenerate(
     let Some(r) = doc.recipe(rid).cloned() else {
         return Ok(());
     };
-    let RecipeKind::Offset { sharp, .. } = r.kind else {
+    // A joined shape's offset is made from the regions, which only the
+    // sketcher holds (#939).
+    let RecipeKind::Offset {
+        sharp, of: None, ..
+    } = r.kind
+    else {
         return Ok(());
     };
     let d = distance(doc, &r.kind).unwrap_or(0.0);
@@ -499,6 +504,87 @@ pub(crate) fn regenerate(
         style
     };
     write_flat(doc, rid, r, layer, style, &out, patches)
+}
+
+/// [`regenerate`] for the offset of a joined shape (#939): `area` is the
+/// shape as it is now, on `layer`. Every outline of it is offset, holes and
+/// all, as text is.
+pub(crate) fn regenerate_joined(
+    doc: &mut Document,
+    rid: RecipeId,
+    area: &Area,
+    layer: crate::ids::LayerId,
+    patches: &mut Vec<Patch>,
+) -> Result<(), DocError> {
+    let Some(r) = doc.recipe(rid).cloned() else {
+        return Ok(());
+    };
+    let RecipeKind::Offset {
+        sharp,
+        of: Some(of),
+        ..
+    } = r.kind
+    else {
+        return Ok(());
+    };
+    let d = distance(doc, &r.kind).unwrap_or(0.0);
+    let mut out = if r.feature_suppressed || d.abs() <= SOLVER_TOL {
+        Vec::new()
+    } else {
+        let join = if sharp {
+            Join::Miter { limit: MITER_LIMIT }
+        } else {
+            Join::Round
+        };
+        let runs = in_order(locus_region::offset(area, d, join).loops);
+        finish(runs.into_iter().map(|edges| (edges, true)).collect())?
+    };
+    if let Some(pool) = r.pool.first() {
+        keep_still(doc, pool, &mut out);
+    }
+    let style = doc
+        .boolean(of)
+        .and_then(|b| b.result.as_ref())
+        .filter(|_| r.follows_style())
+        .map_or_else(Style::default, |res| res.style.clone());
+    write_flat(doc, rid, r, layer, style, &out, patches)
+}
+
+/// Each loop started at its leftmost (then lowest) corner, and the loops in
+/// that order: the same shape then gives the same curves in the same order,
+/// however its areas were put together.
+fn in_order(loops: Vec<Loop>) -> Vec<Vec<Edge>> {
+    // Micrometre-thousandths: round-off must not reorder.
+    let at = |p: Vec2| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
+    let mut runs: Vec<Vec<Edge>> = loops
+        .into_iter()
+        .map(|l| {
+            let mut edges = l.edges;
+            let first = (0..edges.len()).min_by_key(|&i| at(edges[i].seg.start()));
+            edges.rotate_left(first.unwrap_or(0));
+            edges
+        })
+        .collect();
+    runs.sort_by_key(|r| r.first().map(|e| at(e.seg.start())));
+    runs
+}
+
+/// A point or radius that moved by round-off only keeps its value, so that
+/// nothing is rewritten.
+fn keep_still(doc: &Document, pool: &[EntityId], out: &mut [Out]) {
+    for (o, id) in out.iter_mut().zip(pool) {
+        match (o, doc.entity(*id).map(|e| &e.geom)) {
+            (Out::Point(p), Some(&Geom::Point { pos })) if p.distance(pos) <= SOLVER_TOL => {
+                *p = pos;
+            }
+            (Out::Circle(_, r), Some(&Geom::Circle { radius, .. }))
+                if (*r - radius).abs() <= SOLVER_TOL =>
+            {
+                *r = radius;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Writes a flat recipe's instances (an offset, or a plugin object) from
@@ -690,6 +776,7 @@ mod tests {
             distance: d,
             sharp,
             expr: None,
+            of: None,
         }
     }
 
@@ -713,6 +800,7 @@ mod tests {
             distance: 1.0,
             sharp: true,
             expr: Some(expr.to_owned()),
+            of: None,
         };
         let (d, l, _) = rect();
         let mut sk = Sketcher::new(d);
@@ -748,6 +836,7 @@ mod tests {
                 distance: 1.0,
                 sharp: false,
                 expr: Some("spattern".to_owned()),
+                of: None,
             },
         })
         .unwrap();
@@ -987,6 +1076,7 @@ mod tests {
                 distance: 1.0,
                 sharp: true,
                 expr: Some("kerf * 4".to_owned()),
+                of: None,
             },
             sources: l,
         })

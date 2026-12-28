@@ -727,6 +727,74 @@ struct Transaction {
     next_before: Option<u64>,
 }
 
+/// The offsets of joined shape `id` (#939).
+fn offsets_of(doc: &Document, id: BooleanId) -> Vec<RecipeId> {
+    doc.recipes()
+        .iter()
+        .filter(|(_, r)| matches!(r.kind, RecipeKind::Offset { of, .. } if of == Some(id)))
+        .map(|(rid, _)| *rid)
+        .collect()
+}
+
+/// What an edit of joined shape `id` means for its offsets (#939): with no
+/// shape of its own left they go, and a changed outline style is taken by
+/// the curves that include it (#563).
+fn follow_result(
+    doc: &mut Document,
+    id: BooleanId,
+    patches: &mut Vec<Patch>,
+) -> Result<(), DocError> {
+    let style = doc
+        .boolean(id)
+        .and_then(|b| b.result.as_ref())
+        .map(|r| r.style.clone());
+    for rid in offsets_of(doc, id).into_iter().rev() {
+        let Some(style) = &style else {
+            remove_recipe(doc, rid, patches)?;
+            continue;
+        };
+        let Some(r) = doc.recipe(rid).filter(|r| r.follows_style()) else {
+            continue;
+        };
+        for e in r.instances().collect::<Vec<_>>() {
+            let Some(before) = doc
+                .entity(e)
+                .filter(|x| x.geom.kind() != EntityKind::Point && x.style != *style)
+                .cloned()
+            else {
+                continue;
+            };
+            let after = Entity {
+                style: style.clone(),
+                ..before.clone()
+            };
+            record(
+                doc,
+                patches,
+                Patch::Entity {
+                    id: e,
+                    before: Some(before),
+                    after: Some(after),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A joined shape as it is now and the layer it is on, or why it has none
+/// (#939).
+pub(crate) type JoinedShape = Result<(locus_region::Area, LayerId), String>;
+
+/// Refuses a change that has made `node` part of what it is made from
+/// (#939). Asked after the change: the caller takes it back on an error.
+fn refuse_loop(doc: &Document, node: crate::depends::Node) -> Result<(), DocError> {
+    if crate::depends::on_itself(doc, node) {
+        return Err(DocError::Invalid(crate::depends::LOOP.to_owned()));
+    }
+    Ok(())
+}
+
 /// Apply `cmd`, recording reversible changes in `patches`. On error the caller
 /// rolls `patches` back.
 fn exec(
@@ -1617,6 +1685,14 @@ fn exec(
                 .ok_or(DocError::UnknownBoolean(*id))?
                 .clone();
             crate::boolean::check_chain(doc, *id, boolean)?;
+            let changed = before.targets != boolean.targets
+                || before.tools != boolean.tools
+                || before.follow != boolean.follow;
+            let boolean = &if changed {
+                crate::depends::without_own(doc, *id, boolean)?
+            } else {
+                boolean.clone()
+            };
             // The picks are read again when they change, and for an older
             // file that has none.
             let mut after = boolean.clone();
@@ -1632,6 +1708,8 @@ fn exec(
                     after: Some(after),
                 };
                 record(doc, patches, p);
+                refuse_loop(doc, crate::depends::Node::Boolean(*id))?;
+                follow_result(doc, *id, patches)?;
             }
         }
         Command::SetBooleanResult { id, result } => {
@@ -1653,6 +1731,7 @@ fn exec(
                     after: Some(after),
                 };
                 record(doc, patches, p);
+                follow_result(doc, *id, patches)?;
             }
         }
         Command::SetBooleanFollow { id, on } => {
@@ -1709,6 +1788,10 @@ fn exec(
             }
         }
         Command::RemoveBoolean { id } => {
+            // Its offsets go with it, newest first (#939).
+            for rid in offsets_of(doc, *id).into_iter().rev() {
+                remove_recipe(doc, rid, patches)?;
+            }
             let before = doc
                 .boolean(*id)
                 .ok_or(DocError::UnknownBoolean(*id))?
@@ -1814,6 +1897,7 @@ fn exec(
                     after: Some(after),
                 },
             );
+            refuse_loop(doc, crate::depends::Node::Recipe(*id))?;
             regenerate_one(doc, *id, patches, None)?;
         }
         Command::SetInstanceSuppressed {
@@ -3085,14 +3169,19 @@ impl Editor {
         Ok(out)
     }
 
-    /// The entities the newest step changed, when the last command or drag
-    /// made it.
-    pub(crate) fn step_entities(&self) -> BTreeSet<EntityId> {
+    /// How far the newest step has got, for [`Self::step_entities_since`].
+    pub(crate) fn step_mark(&self) -> usize {
+        self.undo.last().map_or(0, |t| t.patches.len())
+    }
+
+    /// The entities the newest step changed after `mark` (all of them from
+    /// 0), when the last command or drag made it.
+    pub(crate) fn step_entities_since(&self, mark: usize) -> BTreeSet<EntityId> {
         self.undo
             .last()
             .filter(|_| self.stepped)
             .into_iter()
-            .flat_map(|t| &t.patches)
+            .flat_map(|t| t.patches.iter().skip(mark))
             .filter_map(|p| match p {
                 Patch::Entity { id, .. } => Some(*id),
                 _ => None,
@@ -3100,10 +3189,12 @@ impl Editor {
             .collect()
     }
 
-    /// The document as it was before the newest step.
-    pub(crate) fn before_step(&self) -> Document {
+    /// The document as it was when the newest step had got as far as `mark`
+    /// (0 for before the step).
+    pub(crate) fn before_since(&self, mark: usize) -> Document {
         let mut before = self.doc.doc.clone();
-        for p in self.undo.last().iter().flat_map(|t| t.patches.iter().rev()) {
+        let patches = self.undo.last().map_or(&[][..], |t| t.patches.as_slice());
+        for p in patches.iter().skip(mark).rev() {
             p.set(&mut before, false);
         }
         before
@@ -3268,6 +3359,52 @@ impl Editor {
             }),
         }
         Ok(())
+    }
+
+    /// Write the offsets of joined shapes (#939) into the last undo step.
+    /// `shapes` is each such recipe with its shape as it is now and the layer
+    /// that is on, or why there is none; one with no shape, or in a loop,
+    /// keeps its last copies and says why. True when a curve changed.
+    pub(crate) fn joined_into_last(&mut self, shapes: Vec<(RecipeId, JoinedShape)>) -> bool {
+        if !self.stepped {
+            return false;
+        }
+        let Some(t) = self.undo.last_mut() else {
+            return false;
+        };
+        let mark = t.patches.len();
+        for (id, shape) in shapes {
+            let start = t.patches.len();
+            let written = if crate::depends::on_itself(&self.doc, crate::depends::Node::Recipe(id))
+            {
+                Err(crate::depends::LOOP.to_owned())
+            } else {
+                shape.and_then(|(area, layer)| {
+                    crate::offset::regenerate_joined(
+                        &mut self.doc,
+                        id,
+                        &area,
+                        layer,
+                        &mut t.patches,
+                    )
+                    .map_err(|e| e.to_string())
+                })
+            };
+            match written {
+                Ok(()) => {
+                    self.failures.remove(&id);
+                }
+                Err(why) => {
+                    for p in t.patches.drain(start..).rev() {
+                        p.set(&mut self.doc, false);
+                    }
+                    self.failures.insert(id, why);
+                }
+            }
+        }
+        t.patches[mark..]
+            .iter()
+            .any(|p| matches!(p, Patch::Entity { .. }))
     }
 
     /// Write solver output without an undo step, e.g. the first solve after

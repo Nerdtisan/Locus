@@ -306,6 +306,7 @@ mod tests {
                 distance: 3.425,
                 sharp: false,
                 expr: Some("material_thickness + 0.125".to_owned()),
+                of: None,
             },
         }));
         assert!(c.apply_reporting(&Command::AddRecipe {

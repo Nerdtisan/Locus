@@ -515,6 +515,7 @@ mod tests {
             distance: -3.0,
             sharp: false,
             expr: None,
+            of: None,
         });
         let mut view = RecipesView::default();
         let texts = crate::testutil::narrow_texts(|ui| {
@@ -541,12 +542,14 @@ mod tests {
             distance: -3.0,
             sharp: false,
             expr: None,
+            of: None,
         });
         assert_eq!(detail(&offset, Units::Mm), Units::Mm.format_len(-3.0));
         let named = recipe(RecipeKind::Offset {
             distance: -3.0,
             sharp: false,
             expr: Some("-kerf".to_owned()),
+            of: None,
         });
         assert_eq!(detail(&named, Units::Mm), "-kerf");
     }
