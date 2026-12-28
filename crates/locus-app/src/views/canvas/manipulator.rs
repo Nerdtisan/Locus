@@ -387,7 +387,10 @@ impl AppState {
                     self.selection.items.contains(id)
                         || layer.is_some_and(|l| doc.entity(id).is_some_and(|e| e.layer == l))
                 };
-                if on.is_some_and(own) {
+                let on_picture = layer
+                    .and_then(|l| doc.image(l))
+                    .is_some_and(|i| at.is_some_and(|w| i.bounds().contains(w, 0.0)));
+                if on_picture || on.is_some_and(own) {
                     return;
                 }
                 self.set_tool(Tool::Select);
