@@ -365,11 +365,28 @@ impl<'open> Dialog<'open> {
             if fit {
                 let want = (used + Vec2::splat(MARGIN)).max(MIN_SIZE);
                 let have = ui.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-                if have.is_some_and(|h| (h - want).length() > 1.0) {
-                    ui.ctx().send_viewport_cmd_to(
-                        ui.ctx().viewport_id(),
-                        ViewportCommand::InnerSize(want),
-                    );
+                if let Some(have) = have
+                    && (have - want).length() > 1.0
+                {
+                    let id = ui.ctx().viewport_id();
+                    ui.ctx()
+                        .send_viewport_cmd_to(id, ViewportCommand::InnerSize(want));
+                    // Growing near the bottom of the screen moves it up
+                    // (#989).
+                    let up = ui.input(|i| {
+                        let v = i.viewport();
+                        let (outer, screen) = (v.outer_rect?, v.monitor_size?);
+                        let tall = want.y + outer.height() - have.y;
+                        let floor = frame?.min.y;
+                        (want.y > have.y)
+                            .then(|| moved_up(outer.min.y, tall, screen.y, floor))
+                            .flatten()
+                            .map(|y| Pos2::new(outer.min.x, y))
+                    });
+                    if let Some(at) = up {
+                        ui.ctx()
+                            .send_viewport_cmd_to(id, ViewportCommand::OuterPosition(at));
+                    }
                 }
             }
             if avoid.is_some()
@@ -1400,6 +1417,22 @@ fn reopening_place(inside: egui::Rect, frame: egui::Rect, size: Vec2, left: Opti
     }
 }
 
+/// Room left at the foot of a screen for the taskbar, which the system
+/// doesn't report.
+const TASKBAR: f32 = 48.0;
+
+/// Where the top of a window at `top`, `tall` with its title bar, goes so
+/// that its foot stays on a screen `screen` tall (#989). Never higher than
+/// `floor`, the main window's own top (#912). `None` leaves it: it fits, or
+/// it is on another monitor, of which nothing is known.
+fn moved_up(top: f32, tall: f32, screen: f32, floor: f32) -> Option<f32> {
+    if !(0.0..screen).contains(&top) {
+        return None;
+    }
+    let y = (screen - TASKBAR - tall).max(floor);
+    (y < top).then_some(y)
+}
+
 /// The top-left that centres a `size` window on `parent`.
 fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
     parent.center() - size / 2.0
@@ -1438,6 +1471,24 @@ mod tests {
         assert!(!first_pass(Some(4), 5), "shown on the pass before");
         assert!(!first_pass(Some(5), 5), "a second pass in the same frame");
         assert!(first_pass(Some(2), 5), "closed in between: opening again");
+    }
+
+    /// #989: a window that grows past the foot of the screen moves up.
+    #[test]
+    fn a_growing_window_stays_on_the_screen() {
+        assert_eq!(moved_up(400.0, 500.0, 1000.0, 20.0), None, "fits");
+        assert_eq!(moved_up(500.0, 500.0, 1000.0, 20.0), Some(452.0));
+        assert_eq!(moved_up(500.0, 2000.0, 1000.0, 20.0), Some(20.0));
+        assert_eq!(
+            moved_up(20.0, 2000.0, 1000.0, 20.0),
+            None,
+            "as high as it goes"
+        );
+        assert_eq!(
+            moved_up(1200.0, 500.0, 1000.0, 20.0),
+            None,
+            "another monitor"
+        );
     }
 
     #[test]
