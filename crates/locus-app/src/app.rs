@@ -1714,10 +1714,13 @@ impl eframe::App for App {
         // Closed with the keyboard on nothing: it is the drawing's again,
         // so its keys work with no click (#854).
         // A message's own button still has it for this frame, though gone.
+        // While an insert is being placed it is the drawing's whatever had
+        // it before, or Enter and Esc would go to that button (#999).
         if crate::dialog::return_focus(&ctx, self.focused)
-            && ctx
-                .memory(|m| m.focused())
-                .is_none_or(|f| !ctx.viewport(|v| v.this_pass.widgets.contains(f)))
+            && (self.state.tools.placing.is_some()
+                || ctx
+                    .memory(|m| m.focused())
+                    .is_none_or(|f| !ctx.viewport(|v| v.this_pass.widgets.contains(f))))
         {
             self.state.view.focus_canvas = true;
             ctx.request_repaint();
@@ -4621,6 +4624,48 @@ mod clicks {
                     d.rig.app.plugins.say_for_test();
                 }),
             ]
+        }
+
+        /// A button had the keyboard when an SVG was inserted (#999): after OK on
+        /// the message, Enter and Esc are the Move panel's all the same,
+        /// wherever the pointer is.
+        #[test]
+        fn keys_reach_what_is_being_placed_after_the_import_message() {
+            let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M2 2 L30 2 L30 30 Z" fill="none" stroke="black"/></svg>"#;
+            for (key, kept) in [(Key::Escape, false), (Key::Enter, true)] {
+                let mut desk = Desk::new();
+                for _ in 0..3 {
+                    desk.key(Key::Tab, Modifiers::NONE);
+                }
+                let app = &mut desk.rig.app;
+                app.files.svg_for_test(&mut app.state, svg.to_vec());
+                desk.frames(20);
+                let ok = desk.rig.ctx.memory(|m| m.focused()).unwrap();
+                let at = desk.rig.ctx.read_response(ok).unwrap().rect.center();
+                let button = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                for event in [Event::PointerMoved(at), button(true), button(false)] {
+                    desk.host.borrow_mut().keys.push(event);
+                    desk.step();
+                }
+                // Off the drawing, over the title bar's end.
+                desk.host
+                    .borrow_mut()
+                    .keys
+                    .push(Event::PointerMoved(pos2(400.0, 20.0)));
+                desk.frames(40);
+                assert!(desk.rig.app.state.tools.placing.is_some());
+                let drawn = desk.rig.app.state.document().entities().iter().count();
+                desk.key(key, Modifiers::NONE);
+                desk.frames(5);
+                assert!(desk.rig.app.state.tools.placing.is_none(), "{key:?}");
+                let left = desk.rig.app.state.document().entities().iter().count();
+                assert_eq!(left, if kept { drawn } else { 0 }, "{key:?}");
+            }
         }
 
         /// #847: the order of the note the fault was found with, with no
