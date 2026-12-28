@@ -22,7 +22,7 @@ impl AppState {
 
     /// Change the picked offset's distance (or corners) from its dialog.
     pub fn set_offset_params(&mut self, rid: RecipeId, distance: f64, sharp: bool) {
-        let Some(RecipeKind::Offset { expr, .. }) = self
+        let Some(RecipeKind::Offset { expr, of, .. }) = self
             .doc
             .sketcher
             .document()
@@ -37,6 +37,7 @@ impl AppState {
                 distance,
                 sharp,
                 expr,
+                of,
             },
         });
     }
@@ -97,7 +98,10 @@ impl AppState {
     ) -> Option<Command> {
         let r = self.doc.sketcher.document().recipe(rid)?;
         let RecipeKind::Offset {
-            distance, sharp, ..
+            distance,
+            sharp,
+            of,
+            ..
         } = r.kind
         else {
             return None;
@@ -107,11 +111,13 @@ impl AppState {
                 distance: v,
                 sharp,
                 expr: None,
+                of,
             },
             None => RecipeKind::Offset {
                 distance,
                 sharp,
                 expr: Some(text.trim().to_owned()),
+                of,
             },
         };
         Some(Command::EditRecipe { id: rid, kind })

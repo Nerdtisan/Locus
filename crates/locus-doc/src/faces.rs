@@ -580,7 +580,14 @@ pub(crate) fn from_picks(
                         .any(|(f, l)| *l == layer && f.contains(*q))
                 })
                 .collect();
-            let islands: Vec<_> = found.iter().flat_map(|(r, _)| &r.holes).collect();
+            // A shape drawn inside stays a hole; the boolean's own offset
+            // is not one (#939).
+            let own = crate::depends::made_from_shape(doc, *id);
+            let islands: Vec<_> = found
+                .iter()
+                .flat_map(|(r, _)| &r.holes)
+                .filter(|h| !h.edges.iter().all(|e| own.contains(&e.source)))
+                .collect();
             keys.extend(
                 found
                     .iter()

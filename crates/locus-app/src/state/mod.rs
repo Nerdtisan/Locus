@@ -1028,18 +1028,18 @@ impl AppState {
             self.cancel_place();
             self.set_tool(Tool::Select);
             let left = self.doc.sketcher.editor().undo_len();
-            self.say(history_said("Undid", &label, left, "undo"));
+            self.say_history(history_said("Undid", &label, left, "undo"));
             return Some(label);
         }
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.undo() else {
-            self.say("Nothing to undo".to_owned());
+            self.say_history("Nothing to undo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().undo_len();
-        self.say(history_said("Undid", &label, left, "undo"));
+        self.say_history(history_said("Undid", &label, left, "undo"));
         Some(label)
     }
 
@@ -1047,12 +1047,12 @@ impl AppState {
         self.accept_place();
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.redo() else {
-            self.say("Nothing to redo".to_owned());
+            self.say_history("Nothing to redo".to_owned());
             return None;
         };
         self.rebuild();
         let left = self.doc.sketcher.editor().redo_len();
-        self.say(history_said("Redid", &label, left, "redo"));
+        self.say_history(history_said("Redid", &label, left, "redo"));
         Some(label)
     }
 
@@ -1101,7 +1101,29 @@ impl AppState {
         }
     }
 
+    /// [`Self::say`] an undo or redo message, which [`Self::rebuild`] drops
+    /// once something else has changed (#790).
+    fn say_history(&mut self, text: String) {
+        let editor = self.doc.sketcher.editor();
+        self.doc.history_said = Some((text.clone(), editor.undo_len(), editor.redo_len()));
+        self.say(text);
+    }
+
+    fn drop_old_history(&mut self) {
+        let Some((text, undo, redo)) = &self.doc.history_said else {
+            return;
+        };
+        let editor = self.doc.sketcher.editor();
+        if (editor.undo_len(), editor.redo_len()) != (*undo, *redo) {
+            if self.doc.notice.as_ref() == Some(text) {
+                self.doc.notice = None;
+            }
+            self.doc.history_said = None;
+        }
+    }
+
     pub(crate) fn rebuild(&mut self) {
+        self.drop_old_history();
         self.doc.scene_stamp += 1;
         self.doc.scene = Scene::build_showing(
             self.doc.sketcher.document(),
@@ -1280,10 +1302,20 @@ impl AppState {
 
     /// World bounds of the content; a sheet-sized default while empty.
     pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
+        let doc = self.doc.sketcher.document();
+        // Pictures count, as far as they are on show (#988).
+        let pictures = doc
+            .images()
+            .iter()
+            .filter(|(l, _)| doc.layer(**l).is_some_and(|l| l.visible))
+            .map(|(_, i)| i.bounds());
         let (lo, hi) = self
             .doc
             .scene
             .bounds
+            .into_iter()
+            .chain(pictures)
+            .reduce(locus_geom::Aabb::union)
             .map_or((Vec2::new(0.0, 0.0), Vec2::new(300.0, 200.0)), |b| {
                 (b.min, b.max)
             });
@@ -1868,10 +1900,14 @@ impl AppState {
     /// Ending the drag failed, or the join was refused (the drag is kept).
     pub(crate) fn finish_drag(&mut self, join: bool) -> Result<(), DocError> {
         let snap = self.tools.drag_snap.take();
-        let joins = snap
+        let mut joins = snap
             .filter(|_| join)
             .and_then(|s| s.pick.map(|p| p.joins(s.point)))
             .unwrap_or_default();
+        // An offset's or plugin's output snaps but takes no constraint, so a
+        // drop on it just lands there (#939).
+        let refused = self.doc.sketcher.document().constraint_free_instances();
+        joins.retain(|c| c.references().iter().all(|e| !refused.contains(e)));
         let result = if joins.is_empty() {
             self.doc.sketcher.end_drag()
         } else {
@@ -2737,6 +2773,7 @@ mod tests {
             distance: d,
             sharp: true,
             expr: None,
+            of: None,
         };
         assert!(c.apply_reporting(&Command::AddRecipe {
             kind: kind(2.0),
@@ -3436,6 +3473,61 @@ mod tests {
             c.rebuild();
         }
         c.finish_drag(true).unwrap();
+    }
+
+    /// A circle dropped on an offset (its own, here) takes no constraint to
+    /// it: nothing generated can be constrained, so there's nothing to report.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_drop_on_an_offset_joins_nothing() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let at = Vec2::new(10.0, 10.0);
+        let add = |c: &mut AppState, geom| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                geom,
+                style: Default::default(),
+            }));
+            id
+        };
+        let p = add(&mut c, Geom::Point { pos: at });
+        let id = add(
+            &mut c,
+            Geom::Circle {
+                center: p,
+                radius: 20.0,
+            },
+        );
+        let offset = Command::AddRecipe {
+            kind: locus_doc::RecipeKind::Offset {
+                distance: 5.0,
+                sharp: true,
+                expr: None,
+                of: None,
+            },
+            sources: vec![id],
+        };
+        assert!(c.apply_reporting(&offset), "{:?}", c.doc.notice);
+        // Onto the offset's curve, and onto its centre point.
+        for to in [at + Vec2::new(25.0, 0.0), at] {
+            assert!(c.begin_drag(p, at));
+            c.doc.sketcher.drag_to(to).unwrap();
+            c.rebuild();
+            let snapped = c.drag_snap(to, true);
+            c.doc.sketcher.drag_to(snapped).unwrap();
+            let pick = c.tools.drag_snap.as_ref().and_then(|d| d.pick).unwrap();
+            // It did snap onto the offset, so there was a join to leave out.
+            let refused = c.document().constraint_free_instances();
+            let target = pick.point.or(pick.on_curve);
+            assert!(target.is_some_and(|t| refused.contains(&t)), "{pick:?}");
+            c.finish_drag(true).unwrap();
+            assert!(c.document().constraints().is_empty(), "to {to:?}");
+            c.undo();
+        }
     }
 
     /// #647: an end point dragged onto a line snaps onto it and, on release,

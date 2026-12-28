@@ -512,3 +512,88 @@ fn a_shape_inside_an_unfollowed_union_keeps_its_own_fill() {
         "{fills:?}"
     );
 }
+
+/// A ring joined to itself and offset, well clear of everything else, so
+/// that a move makes the edit write an offset too (#939).
+fn offset_ring_aside(s: &mut Sketcher) {
+    let centre = circle(s, 3000.0, 3000.0, 100.0);
+    add(
+        s,
+        Geom::Circle {
+            center: centre,
+            radius: 40.0,
+        },
+    );
+    let band = at(s, Vec2::new(3070.0, 3000.0)).key;
+    let boolean = Boolean {
+        op: BoolOp::Union,
+        targets: vec![band],
+        tools: Vec::new(),
+        result: Some(BooleanResult {
+            style: Default::default(),
+            keep_sources: false,
+            fill_over: false,
+        }),
+        follow: None,
+        picked: None,
+    };
+    let of = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
+    s.apply(&Command::AddRecipe {
+        kind: locus_doc::recipe::RecipeKind::Offset {
+            distance: 10.0,
+            sharp: true,
+            expr: None,
+            of: Some(of),
+        },
+        sources: Vec::new(),
+    })
+    .unwrap();
+}
+
+/// The second look for faces, made after a joined shape's offset is written,
+/// must not move a fill or a source back again (#939).
+#[test]
+fn an_offset_elsewhere_leaves_fills_and_sources_on_their_halves() {
+    let outside = Vec2::new(OUTSIDE.0, OUTSIDE.1);
+    let mut wrong = Vec::new();
+    for (n, to) in transforms().iter().enumerate() {
+        let mut s = halves();
+        let id = outside_boolean(&mut s);
+        let key = at(&s, outside).key;
+        s.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(RegionFill::colour([0, 0, 0])),
+        })
+        .unwrap();
+        offset_ring_aside(&mut s);
+        let driven: Vec<EntityId> = s
+            .document()
+            .recipes()
+            .values()
+            .flat_map(|r| r.instances().collect::<Vec<_>>())
+            .collect();
+        let commands = s
+            .document()
+            .entities()
+            .iter()
+            .filter_map(|(e, entity)| match entity.geom {
+                Geom::Point { pos } if !driven.contains(&e) => Some(Command::ModifyEntity {
+                    id: e,
+                    geom: Geom::Point { pos: to(pos) },
+                }),
+                _ => None,
+            })
+            .collect();
+        s.apply(&Command::Compound {
+            label: "Move".to_owned(),
+            commands,
+        })
+        .unwrap();
+        let want = at(&s, to(outside)).key;
+        let fill = s.document().region_fills().keys().any(|k| *k == want);
+        if s.document().boolean(id).unwrap().targets != vec![want] || !fill {
+            wrong.push(n);
+        }
+    }
+    assert_eq!(wrong, Vec::<usize>::new());
+}

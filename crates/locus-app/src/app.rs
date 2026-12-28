@@ -108,6 +108,11 @@ pub struct App {
     focused: bool,
     /// Locus got the focus back: look at the library again next frame.
     recheck: bool,
+    /// The drawing had the keyboard at the end of last frame (#977).
+    drawing_had_keys: bool,
+    /// Keys pressed after a click in the same frame, held for the next one,
+    /// when the click has been acted on (#977).
+    held_keys: Vec<egui::Event>,
     /// The one mutable state (design §7.3).
     state: AppState,
     /// The panes' transient widget state (design §7.3).
@@ -246,6 +251,8 @@ impl App {
             library_folder,
             focused: true,
             recheck: false,
+            drawing_had_keys: false,
+            held_keys: Vec::new(),
             state: {
                 let mut c = AppState::untitled();
                 c.install_fonts(&cc.egui_ctx);
@@ -1150,10 +1157,77 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         });
     }
 
+    /// The drawing is only drawn after the keys are read, so a key pressed
+    /// in the same frame a click on it is let go (one slow frame is enough)
+    /// waits for the next frame, to act on what the click selected (#977).
+    fn hold_keys_after_a_click(&mut self, ctx: &egui::Context, over_canvas: bool) {
+        let mut held = std::mem::take(&mut self.held_keys);
+        ctx.input_mut(|i| {
+            if !held.is_empty() {
+                held.append(&mut i.events);
+                i.events = held;
+                return;
+            }
+            let released = i.events.iter().position(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                )
+            });
+            let Some(at) = released.filter(|_| over_canvas) else {
+                return;
+            };
+            let after = i.events.split_off(at + 1);
+            for e in after {
+                // All of the keyboard's, so a letter and its text stay
+                // together and no key is let go before it is pressed.
+                if matches!(
+                    e,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                ) {
+                    self.held_keys.push(e);
+                } else {
+                    i.events.push(e);
+                }
+            }
+        });
+        if !self.held_keys.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// A mouse click that takes the keyboard from the drawing and gives it
+    /// to nothing (a tick box, a heading) hands it back, so Delete still
+    /// works without going back over the drawing first (#977). A click on a
+    /// box that types keeps it, as does anything reached by keyboard.
+    fn keep_keys_on_drawing(&mut self, ctx: &egui::Context) {
+        let Some(canvas) = self.state.view.canvas_id else {
+            return;
+        };
+        if self.drawing_had_keys
+            && ctx.memory(|m| m.focused()).is_none()
+            && ctx.input(|i| i.pointer.any_click())
+            && !egui::Popup::is_any_open(ctx)
+            && !crate::dialog::modal_open(ctx)
+        {
+            ctx.memory_mut(|m| m.request_focus(canvas));
+        }
+        self.drawing_had_keys = ctx.memory(|m| m.has_focus(canvas));
+    }
+
     /// Every shortcut, from the registry's key map (design §7.1). Plain
     /// keys act while the pointer was over the canvas last frame.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let over = self.state.pointer_over();
+        self.hold_keys_after_a_click(ctx, over);
         let mut cx = cx!(self);
         self.registry.dispatch_keys(ctx, &mut cx, over);
     }
@@ -1735,6 +1809,7 @@ impl eframe::App for App {
         if !self.state.view.shell.is_empty() {
             ctx.request_repaint();
         }
+        self.keep_keys_on_drawing(ui.ctx());
         crate::theme::note_focus(ui.ctx());
     }
 
@@ -7038,6 +7113,59 @@ mod clicks {
             assert_eq!(selected(&rig), [all[2]]);
             press(&mut rig, Key::Delete);
             assert_eq!(ids(&rig).len(), 29);
+            assert!(!ids(&rig).contains(&all[2]));
+        }
+
+        /// Where point `(x, 0)` of [`rig_with_points`] is on the screen.
+        fn point_at(rig: &Rig, x: f64) -> Pos2 {
+            let view = &rig.app.state.view;
+            view.camera.to_screen(Vec2::new(x, 0.0), view.rect)
+        }
+
+        /// #977: a mouse click on a tick box leaves the keyboard with the
+        /// drawing it took it from.
+        #[test]
+        fn delete_after_a_click_on_a_tick_box() {
+            for key in [Key::Delete, Key::Backspace] {
+                let mut rig = rig_with_points(5);
+                let all = ids(&rig);
+                let on = point_at(&rig, 2.0);
+                rig.click(on);
+                assert_eq!(selected(&rig), [all[2]]);
+                let grid = rig.find_like("Sketch grid")[0].1;
+                rig.click(grid.center());
+                press(&mut rig, key);
+                assert_eq!(ids(&rig).len(), 4, "{key:?}");
+            }
+        }
+
+        /// #977: a key pressed in the same frame as the selecting click is
+        /// let go acts on what that click selected.
+        #[test]
+        fn delete_in_the_frame_of_the_selecting_click() {
+            let mut rig = rig_with_points(5);
+            let all = ids(&rig);
+            let pos = point_at(&rig, 2.0);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(pos)]);
+            rig.frame(vec![button(true)]);
+            let delete = Event::Key {
+                key: Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![button(false), delete]);
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(ids(&rig).len(), 4);
             assert!(!ids(&rig).contains(&all[2]));
         }
 
