@@ -1122,6 +1122,21 @@ mod tests {
         assert_eq!(handle_point(b, up, 0.0, None), b);
     }
 
+    fn union_of(targets: Vec<locus_region::RegionKey>, keep_sources: bool) -> locus_doc::Boolean {
+        locus_doc::Boolean {
+            op: locus_region::BoolOp::Union,
+            targets,
+            tools: Vec::new(),
+            result: Some(locus_doc::boolean::BooleanResult {
+                style: Default::default(),
+                keep_sources,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        }
+    }
+
     /// Two 40 × 30 rectangles that overlap, joined, with the Offset tool on
     /// (#939).
     fn joined(keep_sources: bool) -> (AppState, BooleanId) {
@@ -1141,18 +1156,7 @@ mod tests {
             .map(|r| r.key.clone())
             .collect();
         assert!(c.apply_reporting(&Command::AddBoolean {
-            boolean: locus_doc::Boolean {
-                op: locus_region::BoolOp::Union,
-                targets,
-                tools: Vec::new(),
-                result: Some(locus_doc::boolean::BooleanResult {
-                    style: Default::default(),
-                    keep_sources,
-                    fill_over: false,
-                }),
-                follow: None,
-                picked: None,
-            },
+            boolean: union_of(targets, keep_sources),
         }));
         let of = *c
             .doc
@@ -1247,6 +1251,98 @@ mod tests {
         click(&mut c, Vec2::new(40.0, 20.0));
         let d = c.tools.offset_draft.clone().expect("a draft");
         assert_eq!((d.of, d.sources.len()), (None, 4));
+    }
+
+    /// Two circles of radius 120, their centres at `a` and `b`.
+    fn two_circles(a: Vec2, b: Vec2) -> AppState {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        for at in [a, b] {
+            c.set_tool(Tool::Circle);
+            for p in [at, at + Vec2::new(120.0, 0.0)] {
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            c.tool_event(ToolEvent::Esc, None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        c
+    }
+
+    fn centres(c: &AppState) -> Vec<(EntityId, Vec2)> {
+        c.doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                locus_doc::Geom::Circle { center, .. } => Some(center),
+                _ => None,
+            })
+            .filter_map(|p| Some((p, c.doc.sketcher.document().point_pos(p)?)))
+            .collect()
+    }
+
+    /// #939: an offset has its own points over its source's centres, a last
+    /// digit off them. The pointer takes the source's, which can be dragged.
+    #[test]
+    fn a_source_centre_is_dragged_from_under_an_offset() {
+        let spots = [
+            (-120.0, -20.0),
+            (-97.3, -11.7),
+            (-100.0, -10.0),
+            (13.1, 7.9),
+            (-41.7, 33.3),
+        ];
+        for (x, y) in spots {
+            for joined_shape in [false, true] {
+                let a = Vec2::new(x, y);
+                for gap in [190.0, 230.0, 240.0, 190.7] {
+                    let mut c = two_circles(a, a + Vec2::new(gap, 0.0));
+                    let sources = centres(&c);
+                    let targets = c
+                        .doc
+                        .sketcher
+                        .regions()
+                        .iter()
+                        .map(|r| r.key.clone())
+                        .collect();
+                    if joined_shape {
+                        assert!(c.apply_reporting(&Command::AddBoolean {
+                            boolean: union_of(targets, false),
+                        }));
+                    }
+                    c.set_modify(Modify::Offset);
+                    c.tools.corner.text.offset = "5".to_owned();
+                    c.tools.corner.sharp = true;
+                    click(&mut c, a - Vec2::new(120.0, 0.0));
+                    assert!(c.offset_ok(Units::Mm), "{:?}", c.doc.notice);
+                    c.set_tool(Tool::Select);
+                    // Over the point and a little off it, as a press lands.
+                    let off = [
+                        (0.0, 0.0),
+                        (0.7, 0.3),
+                        (-0.4, 0.9),
+                        (-0.8, -0.6),
+                        (0.3, -1.1),
+                    ];
+                    let reach = c.pick_tol().curve / 2.0;
+                    let presses = sources.iter().flat_map(|&(p, at)| {
+                        off.map(|(dx, dy)| (p, at + Vec2::new(dx, dy) * reach))
+                    });
+                    for (point, at) in presses {
+                        let hit = crate::hit::pick(&c.doc.scene.items, at, c.pick_tol());
+                        assert_eq!(hit, Some(point), "{joined_shape} at {at:?}");
+                        let snapped =
+                            crate::hit::pick_point(&c.doc.scene.items, at, c.pick_tol().curve);
+                        assert_eq!(
+                            snapped.map(|s| s.0),
+                            Some(point),
+                            "{joined_shape} at {at:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// #336: pressing the handle on the offset curve and dragging it, in

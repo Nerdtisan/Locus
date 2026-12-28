@@ -1868,10 +1868,14 @@ impl AppState {
     /// Ending the drag failed, or the join was refused (the drag is kept).
     pub(crate) fn finish_drag(&mut self, join: bool) -> Result<(), DocError> {
         let snap = self.tools.drag_snap.take();
-        let joins = snap
+        let mut joins = snap
             .filter(|_| join)
             .and_then(|s| s.pick.map(|p| p.joins(s.point)))
             .unwrap_or_default();
+        // An offset's or plugin's output snaps but takes no constraint, so a
+        // drop on it just lands there (#939).
+        let refused = self.doc.sketcher.document().constraint_free_instances();
+        joins.retain(|c| c.references().iter().all(|e| !refused.contains(e)));
         let result = if joins.is_empty() {
             self.doc.sketcher.end_drag()
         } else {
@@ -3437,6 +3441,61 @@ mod tests {
             c.rebuild();
         }
         c.finish_drag(true).unwrap();
+    }
+
+    /// A circle dropped on an offset (its own, here) takes no constraint to
+    /// it: nothing generated can be constrained, so there's nothing to report.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_drop_on_an_offset_joins_nothing() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let at = Vec2::new(10.0, 10.0);
+        let add = |c: &mut AppState, geom| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                geom,
+                style: Default::default(),
+            }));
+            id
+        };
+        let p = add(&mut c, Geom::Point { pos: at });
+        let id = add(
+            &mut c,
+            Geom::Circle {
+                center: p,
+                radius: 20.0,
+            },
+        );
+        let offset = Command::AddRecipe {
+            kind: locus_doc::RecipeKind::Offset {
+                distance: 5.0,
+                sharp: true,
+                expr: None,
+                of: None,
+            },
+            sources: vec![id],
+        };
+        assert!(c.apply_reporting(&offset), "{:?}", c.doc.notice);
+        // Onto the offset's curve, and onto its centre point.
+        for to in [at + Vec2::new(25.0, 0.0), at] {
+            assert!(c.begin_drag(p, at));
+            c.doc.sketcher.drag_to(to).unwrap();
+            c.rebuild();
+            let snapped = c.drag_snap(to, true);
+            c.doc.sketcher.drag_to(snapped).unwrap();
+            let pick = c.tools.drag_snap.as_ref().and_then(|d| d.pick).unwrap();
+            // It did snap onto the offset, so there was a join to leave out.
+            let refused = c.document().constraint_free_instances();
+            let target = pick.point.or(pick.on_curve);
+            assert!(target.is_some_and(|t| refused.contains(&t)), "{pick:?}");
+            c.finish_drag(true).unwrap();
+            assert!(c.document().constraints().is_empty(), "to {to:?}");
+            c.undo();
+        }
     }
 
     /// #647: an end point dragged onto a line snaps onto it and, on release,
