@@ -513,6 +513,35 @@ impl Document {
         centres
     }
 
+    /// The points that are a Bézier's handle and nothing else (#1026): no
+    /// curve ends or centres on them and no constraint or dimension refers to
+    /// them. They reach further out than the curve, so they are not part of a
+    /// drawing's visible extent.
+    #[must_use]
+    pub fn lone_handles(&self) -> BTreeSet<EntityId> {
+        let mut handles = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        for (_, e) in self.entities.iter() {
+            match e.geom {
+                Geom::Bezier {
+                    start,
+                    start_ctrl,
+                    end_ctrl,
+                    end,
+                } => {
+                    handles.extend([start_ctrl, end_ctrl]);
+                    used.extend([start, end]);
+                }
+                _ => used.extend(e.geom.point_refs()),
+            }
+        }
+        for c in self.constraints.values() {
+            used.extend(c.references());
+        }
+        handles.retain(|p| !used.contains(p));
+        handles
+    }
+
     #[must_use]
     pub fn constraints(&self) -> &BTreeMap<ConstraintId, Constraint> {
         &self.constraints
