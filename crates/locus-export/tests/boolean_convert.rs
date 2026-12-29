@@ -64,6 +64,7 @@ fn subtract(
                 }),
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         })
         .unwrap()
@@ -377,6 +378,7 @@ fn what_cant_be_converted_says_why() {
                 result: None,
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         })
         .unwrap()
@@ -398,6 +400,7 @@ fn what_cant_be_converted_says_why() {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         },
     })
     .unwrap();

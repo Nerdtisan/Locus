@@ -3896,6 +3896,7 @@ mod clicks {
                     result: None,
                     follow: None,
                     picked: None,
+                    old_search: false,
                 },
             });
         rig.app.state.rebuild();

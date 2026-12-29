@@ -329,6 +329,7 @@ fn boolean(mut b: Boolean, by: Shift, brushes: &BTreeMap<u64, u64>) -> Boolean {
         result,
         follow,
         picked,
+        old_search: _,
     } = &mut b;
     for k in targets.iter_mut().chain(tools) {
         by.numbers(&mut k.bounds);

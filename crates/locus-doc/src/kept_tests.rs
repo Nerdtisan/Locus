@@ -161,6 +161,7 @@ fn fills_and_booleans_stay_when_shapes_are_added_across_them() {
                 result: None,
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         })
         .unwrap()

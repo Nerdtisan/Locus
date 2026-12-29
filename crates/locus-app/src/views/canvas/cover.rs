@@ -729,6 +729,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         c.doc
             .sketcher
@@ -862,6 +863,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         c.doc
             .sketcher

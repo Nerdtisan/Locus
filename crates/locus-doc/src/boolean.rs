@@ -46,6 +46,12 @@ pub struct Boolean {
     /// file before v54) removes no source line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picked: Option<Picked>,
+    /// Saved before ends short of a Bézier closed areas, and it would come
+    /// out differently if they did (#1010, v58): its layer, and those that
+    /// work with it, leave such ends open until it is picked again or goes.
+    /// Only loading an older file sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_search: bool,
 }
 
 /// The picks of a boolean, kept so that later drawing can't change what they
@@ -207,6 +213,7 @@ impl Boolean {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         kept.evaluate(regions, cut).is_ok_and(|kept| {
             // Thinner than points can be told apart, all the way round.
@@ -865,6 +872,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         b.validate().unwrap();
         let out = b.evaluate(&rs, &[]).unwrap();
@@ -887,6 +895,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         assert_eq!(
             b.evaluate(&rs, &[]),
@@ -907,6 +916,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         assert!(b(BoolOp::Union, vec![], vec![]).validate().is_err());
         assert!(
