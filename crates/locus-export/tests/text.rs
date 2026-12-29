@@ -132,7 +132,11 @@ fn bundled_outline_text_exports_without_intersections() {
     let all: String = ('!'..='~').collect();
     for font in [BundledFont::Figtree, BundledFont::LibreBaskerville] {
         let (doc, _) = doc_with_text(font, &all);
-        let model = collect(&doc);
+        let mut model = collect(&doc);
+        // Only a layer that cuts or scores is checked (#900).
+        for l in &mut model.layers {
+            l.operation = locus_doc::OperationKind::Cut.default_operation();
+        }
         let report = locus_export::validate(&model);
         let crossings = report
             .issues
