@@ -2368,4 +2368,113 @@ mod joined_drop_939 {
         assert_eq!(s.regions(), apart.regions());
         assert_eq!(s.state(), apart.state());
     }
+
+    fn colour(s: &Sketcher, at: Vec2) -> Option<crate::style::Fill> {
+        let region = s.regions().iter().find(|r| r.to_area().contains(at))?;
+        s.document().region_fills().get(&region.key).map(|f| f.fill)
+    }
+
+    /// A filled square with a line across it from `bottom` to `top`, the top
+    /// end being dragged to `to`, and a point to drop it on.
+    fn crossing(
+        top: Vec2,
+        to: Vec2,
+        drop: Vec2,
+        fills: &[(Vec2, [u8; 3])],
+    ) -> (Sketcher, EntityId, EntityId) {
+        let mut s = Sketcher::new(Document::new());
+        let corners =
+            [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| point(&mut s, x, y));
+        for k in 0..4 {
+            add(
+                &mut s,
+                Geom::Line {
+                    start: corners[k],
+                    end: corners[(k + 1) % 4],
+                },
+            );
+        }
+        let start = point(&mut s, 8.0, -5.0);
+        let end = point(&mut s, top.x, top.y);
+        add(&mut s, Geom::Line { start, end });
+        let target = point(&mut s, drop.x, drop.y);
+        for (at, rgb) in fills {
+            let key = s
+                .regions()
+                .iter()
+                .find(|r| r.to_area().contains(*at))
+                .unwrap()
+                .key
+                .clone();
+            s.apply(&Command::SetRegionFill {
+                regions: vec![key],
+                fill: Some(crate::region_fill::RegionFill::colour(*rgb)),
+            })
+            .unwrap();
+        }
+        s.begin_drag(end).unwrap();
+        s.drag_to(to).unwrap();
+        (s, end, target)
+    }
+
+    fn filled(rgb: [u8; 3]) -> Option<crate::style::Fill> {
+        Some(crate::region_fill::RegionFill::colour(rgb).fill)
+    }
+
+    const RED: [u8; 3] = [200, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 200];
+    const LEFT: Vec2 = Vec2::new(3.0, 15.0);
+    const RIGHT: Vec2 = Vec2::new(17.0, 15.0);
+
+    /// A drag that merges two areas, put right by the join it ends in: one
+    /// step, with each area keeping its own fill, as dragging and then
+    /// joining does.
+    #[test]
+    fn a_merge_the_join_undoes_keeps_both_fills() {
+        let make = || {
+            crossing(
+                Vec2::new(8.0, 25.0),
+                Vec2::new(8.0, 10.0),
+                Vec2::new(8.0, 40.0),
+                &[(LEFT, RED), (RIGHT, BLUE)],
+            )
+        };
+        let (mut s, end, target) = make();
+        s.end_drag_and_apply(&join(end, target)).unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(BLUE));
+        s.undo().unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(BLUE));
+
+        let (mut apart, end, target) = make();
+        apart.end_drag().unwrap();
+        // Merged, neither colour shows; the join brings both back.
+        assert_eq!(colour(&apart, LEFT), None);
+        apart.apply(&join(end, target)).unwrap();
+        s.redo().unwrap();
+        assert_same(&s, &apart);
+    }
+
+    /// A drag that splits an area, put right by the join: the area ends as it
+    /// began, the same as dragging and then joining.
+    #[test]
+    fn a_split_the_join_undoes_keeps_the_fill() {
+        let make = || {
+            crossing(
+                Vec2::new(8.0, -2.0),
+                Vec2::new(8.0, 25.0),
+                Vec2::new(9.0, -2.0),
+                &[(LEFT, RED)],
+            )
+        };
+        let (mut s, end, target) = make();
+        s.end_drag_and_apply(&join(end, target)).unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(RED));
+        let (mut apart, end, target) = make();
+        apart.end_drag().unwrap();
+        apart.apply(&join(end, target)).unwrap();
+        assert_same(&s, &apart);
+    }
 }
