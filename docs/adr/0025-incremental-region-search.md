@@ -186,3 +186,9 @@ The changed keys are part of that edit's undo step, so Undo brings them back; af
 - A first search (open, show a layer) costs about what it does today.
 - A new way for areas to be wrong, only after an edit. In release builds the program notices only when it next prepares an export, and then says so. Reopening the file rebuilds the areas, but not a boolean result or a fill already carried to the wrong place.
 - Revisit if drawings that are one big group turn out to be common, or if the cut layers' full search is felt.
+
+## Addendum: moved curves (#991)
+
+A Bézier that has only moved keeps the arcs it was fitted with, shifted from that fit, in place of being fitted again. A fresh analysis fits it where it now is, so its areas differ from the kept ones by rounding. The export's comparison therefore stays bit for bit while no curve has been moved; once one has, it asks for the same keys, order and hole counts with areas equal to within rounding. A difference beyond that is counted as before, and the moved curves are fitted again. Exports and saved files are unaffected: an export analyses for itself, and area keys hold no coordinates.
+
+Measured on 10,000 cubics (Linux release, 4 cores): insert 2.35 s to 1.27 s, moving an insert 2.25 s to 0.64 s, redo 2.17 s to 0.57 s.

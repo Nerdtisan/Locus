@@ -387,6 +387,12 @@ impl FileIo {
         self.take_reference(canvas, "picture.png".to_owned(), bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn svg_for_test(&mut self, canvas: &mut AppState, bytes: Vec<u8>) {
+        self.reference_kind = Insert::Svg;
+        self.take_reference(canvas, "drawing.svg".to_owned(), bytes);
+    }
+
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
             .and_then(|s| s.get_string(RECENT_KEY))
@@ -1469,7 +1475,10 @@ impl FileIo {
                 };
                 match done {
                     Ok(()) => {
-                        let mut msg = String::from(if image {
+                        let svg = locus_doc::image::ImageFormat::sniff(bytes).is_none();
+                        let mut msg = String::from(if image && svg {
+                            "Imported the SVG as a picture, on a locked reference layer. It is never exported. For lines you can snap to, use Insert SVG."
+                        } else if image {
                             "Imported as a locked reference image. It is never exported; set its opacity and size in the Inspector."
                         } else {
                             "Imported as a locked reference layer. It is never exported; snap and constrain to it."
@@ -3431,6 +3440,13 @@ mod tests {
             assert!(files.error.is_none(), "{:?}", files.error);
             assert!(files.reference_notice.is_some());
             assert_eq!(canvas.tools.placing.is_some(), placed, "{kind:?}");
+            // #983: a picture says so, and names the way to get lines.
+            let said = files.reference_notice.as_deref().unwrap_or_default();
+            assert_eq!(
+                said.contains("use Insert SVG"),
+                kind == Insert::Image,
+                "{said}"
+            );
             canvas.undo();
             assert_eq!(canvas.document().layers().len(), sample().layers().len());
         }

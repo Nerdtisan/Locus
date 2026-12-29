@@ -11,19 +11,27 @@
 
 use crate::document::Document;
 use crate::entity::Geom;
-use locus_geom::{Cubic, EXPORT_TOL, Piece};
+use locus_geom::{Arc, Cubic, EXPORT_TOL, Line, Piece, SOLVER_TOL, Vec2};
 use locus_region::{Curve, Kept, Region, Shape};
 
 /// What a [`crate::Sketcher`] keeps between edits so regions are rebuilt
 /// only where something changed:
-/// - each Bézier's arc chain, by entity, with the curve it was built from
-///   (#505): fitting arcs within `EXPORT_TOL` was the costly part;
+/// - each Bézier's arc chain, by entity, with the curve it was fitted to
+///   (#505): fitting arcs within `EXPORT_TOL` was the costly part. A curve
+///   that has only moved since is given the same arcs, moved (#991);
 /// - each layer's regions with the curves they came from (#512): a layer
 ///   whose curves are unchanged (a restyle, an edit on another layer)
 ///   keeps its regions without running detection.
 #[derive(Debug, Default, Clone)]
 pub struct RegionCache {
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
+    /// The chains of the Béziers dropped by the last step that dropped any,
+    /// so that undoing it fits nothing again (#991). Never more than that
+    /// one step's.
+    gone: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
+    /// The Béziers last given as moved chains, which a fresh analysis
+    /// matches within rounding and not to the bit.
+    shifted: std::collections::HashSet<u64>,
     layers: std::collections::HashMap<crate::LayerId, (Vec<Curve>, Vec<Region>)>,
     texts: crate::text_regions::TextCache,
     /// Layers cut by others (#459): the curves together, the layer's own,
@@ -105,10 +113,14 @@ impl RegionCache {
     /// `ours` what was kept. Where they differ, count it and search the
     /// layers concerned in full next time. True when they differ.
     pub(crate) fn check(&mut self, doc: &Document, ours: &[Region], full: &[Region]) -> bool {
-        if ours == full {
+        if ours == full || (!self.shifted.is_empty() && same_within_rounding(ours, full)) {
             return false;
         }
         self.mismatches += 1;
+        // Moved chains are fitted afresh, in case one of them is why.
+        for key in std::mem::take(&mut self.shifted) {
+            self.beziers.remove(&key);
+        }
         let by_key = |rs: &'_ [Region]| {
             rs.iter()
                 .map(|r| (r.key.clone(), r.clone()))
@@ -194,14 +206,30 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                     continue;
                 };
                 seen.insert(key);
+                if let Some(chain) = cache.gone.remove(&key) {
+                    cache.beziers.entry(key).or_insert(chain);
+                }
                 match cache.beziers.get(&key) {
                     // A Bézier that has not changed: its arc chain is copied
                     // straight into the result, with no list made of it first.
-                    Some((was, shapes)) if *was == c => {
+                    Some((fit, shapes)) if *fit == c => {
+                        cache.shifted.remove(&key);
                         out.extend(shapes.iter().map(|&shape| Curve { key, shape }));
                         continue;
                     }
+                    // One that has only moved takes its chain with it. The
+                    // shift is always from the fit, so it cannot drift.
+                    Some((fit, shapes)) if translation(fit, &c).is_some() => {
+                        let by = c.p0 - fit.p0;
+                        cache.shifted.insert(key);
+                        out.extend(shapes.iter().map(|&shape| Curve {
+                            key,
+                            shape: shifted(shape, fit, &c, by),
+                        }));
+                        continue;
+                    }
                     _ => {
+                        cache.shifted.remove(&key);
                         #[cfg(test)]
                         fits::COUNT.with(|n| n.set(n.get() + 1));
                         let shapes: Vec<Shape> = c
@@ -220,9 +248,53 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
         };
         out.extend(shapes.into_iter().map(|shape| Curve { key, shape }));
     }
-    // Forget Béziers that are gone, hidden or construction now.
-    cache.beziers.retain(|k, _| seen.contains(k));
+    // Set aside Béziers that are gone, hidden or construction now.
+    let gone: std::collections::HashMap<_, _> =
+        cache.beziers.extract_if(|k, _| !seen.contains(k)).collect();
+    if !gone.is_empty() {
+        cache.shifted.retain(|k| seen.contains(k));
+        cache.gone = gone;
+    }
     out
+}
+
+/// How far `to` is from `from`, when it is that curve moved and nothing else.
+fn translation(from: &Cubic, to: &Cubic) -> Option<Vec2> {
+    let by = to.p0 - from.p0;
+    [(from.c0, to.c0), (from.c1, to.c1), (from.p1, to.p1)]
+        .into_iter()
+        .all(|(a, b)| (b - a - by).length() <= SOLVER_TOL)
+        .then_some(by)
+}
+
+/// A piece of `from`'s chain moved with the curve to `to`. The chain's two
+/// ends land exactly on the curve's, where lines may join it.
+fn shifted(shape: Shape, from: &Cubic, to: &Cubic, by: Vec2) -> Shape {
+    let at = |p: Vec2| {
+        if p == from.p0 {
+            to.p0
+        } else if p == from.p1 {
+            to.p1
+        } else {
+            p + by
+        }
+    };
+    match shape {
+        Shape::Line(l) => Shape::Line(Line::new(at(l.a), at(l.b))),
+        Shape::Arc(a) => Shape::Arc(Arc::new(a.center + by, at(a.start), at(a.end))),
+        // A chain has no circles.
+        circle @ Shape::Circle(_) => circle,
+    }
+}
+
+/// The same regions in the same order, with areas equal but for rounding.
+fn same_within_rounding(a: &[Region], b: &[Region]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.key == b.key
+                && a.holes.len() == b.holes.len()
+                && (a.area() - b.area()).abs() <= SOLVER_TOL * (1.0 + a.area().abs())
+        })
 }
 
 /// How many Béziers this thread has turned into arc chains, for the tests
@@ -619,6 +691,159 @@ mod tests {
         let moved = regions_with(ed.document(), &mut cache);
         assert_eq!(moved, regions(ed.document()));
         assert_ne!(moved, first);
+    }
+}
+
+/// Moved and restored curves keep their fitted arcs (#991).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod moved_chain_tests {
+    use super::*;
+    use crate::testutil::{add, line, pt};
+    use crate::{Command, Editor, EntityId};
+
+    /// Three arches, each closed by its own line, and one long line that
+    /// cuts across wherever they are moved to. Returns each arch and its
+    /// points.
+    fn arches() -> (Editor, Vec<(EntityId, [EntityId; 4])>) {
+        let mut doc = Document::new();
+        let mut all = Vec::new();
+        for i in 0..3 {
+            let x = f64::from(i) * 40.0;
+            let p = [
+                pt(&mut doc, x, 0.0),
+                pt(&mut doc, x + 3.0, 25.0),
+                pt(&mut doc, x + 27.0, 31.0),
+                pt(&mut doc, x + 30.0, 0.0),
+            ];
+            let arch = add(
+                &mut doc,
+                Geom::Bezier {
+                    start: p[0],
+                    start_ctrl: p[1],
+                    end_ctrl: p[2],
+                    end: p[3],
+                },
+            );
+            line(&mut doc, p[3], p[0]);
+            all.push((arch, p));
+        }
+        let a = pt(&mut doc, -30.0, 9.0);
+        let b = pt(&mut doc, 150.0, 13.0);
+        line(&mut doc, a, b);
+        (Editor::new(doc), all)
+    }
+
+    /// A move, as one step per point.
+    fn move_by(ed: &mut Editor, points: &[EntityId; 4], by: Vec2) {
+        for &id in points {
+            let Some(Geom::Point { pos }) = ed.document().entity(id).map(|e| e.geom.clone()) else {
+                unreachable!()
+            };
+            ed.apply(&Command::ModifyEntity {
+                id,
+                geom: Geom::Point { pos: pos + by },
+            })
+            .unwrap();
+        }
+    }
+
+    fn fitted() -> usize {
+        fits::COUNT.with(std::cell::Cell::get)
+    }
+
+    /// Random moves, undos and redos: the kept cache fits nothing again and
+    /// finds what a fresh analysis finds, and the export's check agrees.
+    #[test]
+    fn moved_curves_give_the_regions_a_fresh_analysis_does() {
+        let (mut ed, arches) = arches();
+        let mut cache = RegionCache::default();
+        let first = regions_with(ed.document(), &mut cache);
+        assert!(first.len() > 3, "the long line cuts the arches");
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut moves, mut done, mut undone) = (0, 0, 0);
+        for _ in 0..120 {
+            match (next() * 6.0) as u32 {
+                0 if done > 0 => {
+                    for _ in 0..4 {
+                        ed.undo().unwrap();
+                    }
+                    (done, undone) = (done - 1, undone + 1);
+                }
+                1 if undone > 0 => {
+                    for _ in 0..4 {
+                        ed.redo().unwrap();
+                    }
+                    (done, undone) = (done + 1, undone - 1);
+                }
+                _ => {
+                    let i = ((next() * 3.0) as usize).min(2);
+                    move_by(
+                        &mut ed,
+                        &arches[i].1,
+                        Vec2::new(next() * 6.0 - 3.0, next() * 6.0 - 3.0),
+                    );
+                    (moves, done, undone) = (moves + 1, done + 1, 0);
+                }
+            }
+            let before = fitted();
+            let got = regions_with(ed.document(), &mut cache);
+            assert_eq!(fitted(), before, "a move fits nothing");
+            let want = regions(ed.document());
+            assert!(same_within_rounding(&got, &want), "{got:?} {want:?}");
+            assert!(!cache.check(ed.document(), &got, &want));
+        }
+        assert!(moves > 40);
+        assert_eq!(cache.mismatches, 0);
+    }
+
+    /// Moved there and back many times, a curve has the very arcs it was
+    /// first fitted with.
+    #[test]
+    fn repeated_moves_do_not_drift() {
+        let (mut ed, arches) = arches();
+        let mut cache = RegionCache::default();
+        regions_with(ed.document(), &mut cache);
+        let first = cache.curves().count();
+        let was = regions(ed.document());
+        for _ in 0..200 {
+            move_by(&mut ed, &arches[0].1, Vec2::new(0.1, 0.7));
+            regions_with(ed.document(), &mut cache);
+        }
+        for _ in 0..800 {
+            ed.undo().unwrap();
+            regions_with(ed.document(), &mut cache);
+        }
+        assert_eq!(regions_with(ed.document(), &mut cache), was);
+        assert_eq!(cache.curves().count(), first);
+    }
+
+    /// Undoing a deletion fits nothing again, and only the last step that
+    /// dropped curves is kept.
+    #[test]
+    fn a_deleted_curve_comes_back_without_being_fitted() {
+        let (mut ed, arches) = arches();
+        let mut cache = RegionCache::default();
+        let first = regions_with(ed.document(), &mut cache);
+        for (i, arch) in arches.iter().enumerate().take(2) {
+            ed.apply(&Command::DeleteEntity { id: arch.0 }).unwrap();
+            regions_with(ed.document(), &mut cache);
+            assert_eq!(cache.gone.len(), 1, "after deletion {i}");
+        }
+        let before = fitted();
+        ed.undo().unwrap();
+        regions_with(ed.document(), &mut cache);
+        assert_eq!(fitted(), before);
+        ed.undo().unwrap();
+        // The older one was let go.
+        assert_eq!(regions_with(ed.document(), &mut cache), first);
+        assert_eq!(fitted(), before + 1);
     }
 }
 
