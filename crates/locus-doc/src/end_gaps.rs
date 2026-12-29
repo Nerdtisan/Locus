@@ -526,11 +526,17 @@ fn join_hidden(doc: &mut Document, saved: Document) {
     for (key, fill) in &fills {
         put(&mut all, key, fill);
     }
-    if seen(&all, &found) == first {
+    let z = std::time::Instant::now();
+    let same = seen(&all, &found) == first;
+    eprintln!("T flags+fills: {} fills, one check {:.2?}, together same {same}", fills.len(), z.elapsed());
+    if same && std::env::var_os("FORCE").is_none() {
         *doc = all;
         return;
     }
-    for (key, fill) in &fills {
+    for (n, (key, fill)) in fills.iter().enumerate() {
+        if n % 10 == 0 {
+            eprintln!("T try {n} at {:.2?}", z.elapsed());
+        }
         let mut next = doc.clone();
         put(&mut next, key, fill);
         if seen(&next, &found) == first {
@@ -1247,5 +1253,64 @@ mod tests {
         migrate_bezier_joins(&mut open);
         hidden.layers.get_mut(&second).unwrap().visible = true;
         assert_eq!(hidden, open);
+    }
+
+    #[test]
+    #[ignore = "timing log"]
+    fn zz_hidden_cost() {
+        let mut doc = Document::new();
+        let first = *doc.layers().keys().next().unwrap();
+        let second = crate::LayerId::new(doc.alloc_id().unwrap());
+        let l = doc.layers[&first].clone();
+        doc.layers.insert(second, l);
+        doc.layers_interact = true;
+        for i in 0..6000u32 {
+            let layer = if i % 2 == 0 { first } else { second };
+            let mut put = |doc: &mut Document, geom| {
+                let id = EntityId::new(doc.alloc_id().unwrap());
+                let e = crate::Entity { layer, construction: false, style: Style::default(), geom };
+                doc.entities.insert(id, e);
+                id
+            };
+            let o = v(f64::from(i % 80) * 10.0, f64::from(i / 80) * 10.0);
+            let q = [v(7.0, 3.5), v(3.5, 7.0), v(0.0, 3.5), v(3.5, 0.0)].map(|p| p + o);
+            let ctrl = [
+                [v(7.0, 5.5), v(5.5, 7.0)],
+                [v(1.5, 7.0), v(0.0, 5.5)],
+                [v(0.0, 1.5), v(1.5, 0.0)],
+                [v(5.5, 0.0), v(7.0, 1.5)],
+            ]
+            .map(|c| c.map(|p| p + o));
+            let ends = q.map(|pos| put(&mut doc, Geom::Point { pos }));
+            for k in 0..4 {
+                let c = ctrl[k].map(|pos| put(&mut doc, Geom::Point { pos }));
+                let geom = Geom::Bezier { start: ends[k], start_ctrl: c[0], end_ctrl: c[1], end: ends[(k + 1) % 4] };
+                put(&mut doc, geom);
+            }
+            if i < 400 {
+                // Outside the oval, in a square of its own: no colour to inherit.
+                let curve = Cubic::new(q[2], ctrl[2][0], ctrl[2][1], q[3]);
+                let apex = o + v(-0.5, -0.5);
+                let a = put(&mut doc, Geom::Point { pos: apex });
+                for t in [0.2, 0.8] {
+                    let on = curve.eval(t);
+                    let back = (apex - on) * (0.0015 / (apex - on).length());
+                    let b = put(&mut doc, Geom::Point { pos: on + back });
+                    put(&mut doc, Geom::Line { start: a, end: b });
+                }
+                let sq = [v(-1.0, -1.0), v(8.5, -1.0), v(8.5, 8.5), v(-1.0, 8.5)]
+                    .map(|p| put(&mut doc, Geom::Point { pos: p + o }));
+                for k in 0..4 {
+                    put(&mut doc, Geom::Line { start: sq[k], end: sq[(k + 1) % 4] });
+                }
+            }
+        }
+        for r in regions_with(&doc, &mut RegionCache::unjoined()) {
+            doc.region_fills.insert(r.key, RegionFill::colour([0, 200, 200]));
+        }
+        doc.layers.get_mut(&second).unwrap().visible = false;
+        let z = std::time::Instant::now();
+        migrate_bezier_joins(&mut doc);
+        eprintln!("T migrate {:.2?}", z.elapsed());
     }
 }
