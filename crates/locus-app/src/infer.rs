@@ -8,10 +8,10 @@
 //! result is a [`Pick`]: an adjusted position plus the hints that become
 //! constraints in the same command as the shape (SPEC §11).
 
-use crate::scene::{Item, Shape};
+use crate::scene::{Handle, Item, Shape};
 use crate::tools::{Host, LineHint, Pick, Tool};
 use locus_doc::EntityId;
-use locus_geom::{SOLVER_TOL, Vec2};
+use locus_geom::{Cubic, SOLVER_TOL, Vec2};
 use std::collections::BTreeSet;
 
 /// A line within this angle of horizontal / vertical / tangent snaps to it.
@@ -54,17 +54,21 @@ pub struct Anchor {
 }
 
 /// The items a pick may land on: all of them, less any a point drag leaves
-/// out. A view, so a drag copies nothing on each movement (#732).
+/// out, and less Bézier control handles, which only Measure reads: a line
+/// snapped to one would share the handle's point and reshape the curve when
+/// moved (#1009). A view, so a drag copies nothing on each movement (#732).
 #[derive(Clone, Copy)]
 struct Snappable<'a> {
     items: &'a [Item],
     skip: Option<&'a BTreeSet<EntityId>>,
+    handles: bool,
 }
 
 impl<'a> Snappable<'a> {
     fn iter(self) -> impl Iterator<Item = &'a Item> {
         self.items
             .iter()
+            .filter(move |i| self.handles || i.handle != Some(Handle::Control))
             .filter(move |i| self.skip.is_none_or(|s| !s.contains(&i.id)))
     }
 }
@@ -83,7 +87,11 @@ pub fn infer(
     cursor: Vec2,
 ) -> Pick {
     pick(
-        Snappable { items, skip: None },
+        Snappable {
+            items,
+            skip: None,
+            handles: tool == Tool::Measure,
+        },
         opts,
         tool,
         anchor,
@@ -98,6 +106,7 @@ pub fn infer_drag(items: &[Item], skip: &BTreeSet<EntityId>, opts: Options, curs
     let items = Snappable {
         items,
         skip: Some(skip),
+        handles: false,
     };
     pick(items, opts, Tool::Select, None, true, cursor)
 }
@@ -305,7 +314,101 @@ fn intersection(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, En
             }
         }
     }
+    // Béziers too, against the others: a click where one crosses a line
+    // still ties to the line (#1000). Only the few nearest of each, so a
+    // dense trace costs a pointer move no more than a sparse drawing. Two
+    // that share an end meet there, which the end snap has.
+    let beziers = few_nearest(items, p, tol, |s| matches!(s, Shape::Cubic(_)));
+    if !beziers.is_empty() {
+        let others = few_nearest(items, p, tol, |s| {
+            matches!(s, Shape::Line(_) | Shape::Circle(_) | Shape::Arc(_))
+        });
+        for a in &others {
+            for b in &beziers {
+                let shared = a
+                    .ends
+                    .zip(b.ends)
+                    .is_some_and(|((s, e), (t, f))| s == t || s == f || e == t || e == f);
+                let Shape::Cubic(c) = b.shape else { continue };
+                if shared {
+                    continue;
+                }
+                for q in crossings(&c, a.shape) {
+                    let d = q.distance(p);
+                    if d <= tol && best.is_none_or(|(bd, ..)| d < bd) {
+                        best = Some((d, a.id, b.id, q));
+                    }
+                }
+            }
+        }
+    }
     best.map(|(_, a, b, q)| (a, b, q))
+}
+
+/// How many curves of a kind a Bézier crossing is looked for among.
+const FEW: usize = 6;
+
+/// The nearest [`FEW`] curves of a kind passing within `tol` of `p`.
+fn few_nearest<'a>(
+    items: Snappable<'a>,
+    p: Vec2,
+    tol: f64,
+    kind: impl Fn(Shape) -> bool,
+) -> Vec<&'a Item> {
+    let mut near: Vec<(f64, &Item)> = items
+        .iter()
+        .filter(|i| !i.text && kind(i.shape) && in_reach(i, p, tol))
+        .filter_map(|i| Some((nearest_on(i.shape, p)?.distance(p), i)))
+        .filter(|(d, _)| *d <= tol)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+    near.into_iter().take(FEW).map(|(_, i)| i).collect()
+}
+
+/// Where Bézier `c` crosses a line, circle or arc: where it changes side,
+/// halved down on. A touch that doesn't cross isn't one.
+fn crossings(c: &Cubic, other: Shape) -> Vec<Vec2> {
+    let side = |q: Vec2| match other {
+        Shape::Line(l) => (l.b - l.a).cross(q - l.a),
+        Shape::Circle(o) => q.distance(o.center) - o.radius,
+        Shape::Arc(o) => q.distance(o.center) - o.radius(),
+        Shape::Cubic(_) | Shape::Point(_) => 0.0,
+    };
+    const STEPS: u32 = 32;
+    let mut out = Vec::new();
+    let mut from = (0.0, side(c.eval(0.0)));
+    for k in 1..=STEPS {
+        let t = f64::from(k) / f64::from(STEPS);
+        let to = (t, side(c.eval(t)));
+        if (from.1 < 0.0) != (to.1 < 0.0) {
+            let (mut lo, mut hi) = (from.0, to.0);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if (side(c.eval(mid)) < 0.0) == (from.1 < 0.0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            // On the segment or arc itself, not where its carrier runs on.
+            let q = c.eval(lo);
+            if nearest_on(other, q).is_some_and(|n| n.distance(q) <= SOLVER_TOL) {
+                out.push(q);
+            }
+        }
+        from = to;
+    }
+    out
+}
+
+fn nearest_on(s: Shape, p: Vec2) -> Option<Vec2> {
+    Some(match s {
+        Shape::Point(_) => return None,
+        Shape::Line(l) => l.closest_point(p),
+        Shape::Arc(a) => a.closest_point(p),
+        Shape::Cubic(c) => c.closest_point(p),
+        Shape::Circle(c) => c.center + (p - c.center).normalized(1e-12)? * c.radius,
+    })
 }
 
 /// A line's midpoint within `tol` of `p` (#357).
@@ -409,17 +512,8 @@ fn parallel(items: Snappable<'_>, from: Vec2, to: Vec2) -> Option<(EntityId, Vec
 fn nearest_curve(items: Snappable<'_>, p: Vec2, tol: f64) -> Option<(EntityId, Vec2)> {
     let mut best: Option<(f64, EntityId, Vec2)> = None;
     for item in items.iter().filter(|i| !i.text && in_reach(i, p, tol)) {
-        let q = match item.shape {
-            Shape::Point(_) => continue,
-            Shape::Line(l) => l.closest_point(p),
-            Shape::Arc(a) => a.closest_point(p),
-            Shape::Cubic(c) => c.closest_point(p),
-            Shape::Circle(c) => {
-                let Some(u) = (p - c.center).normalized(1e-12) else {
-                    continue;
-                };
-                c.center + u * c.radius
-            }
+        let Some(q) = nearest_on(item.shape, p) else {
+            continue;
         };
         let d = p.distance(q);
         if d <= tol && best.is_none_or(|(bd, bid, _)| d < bd || (d == bd && item.id < bid)) {
@@ -475,7 +569,7 @@ fn host(items: Snappable<'_>, point: EntityId) -> Option<Host> {
             _ => -forward,
         };
         Some(Host {
-            curve: item.id,
+            curve: Some(item.id),
             dir: dir.normalized(1e-12)?,
         })
     })

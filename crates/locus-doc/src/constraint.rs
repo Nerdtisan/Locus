@@ -194,6 +194,10 @@ pub const MAX_FACTOR: f64 = 1000.0;
 use EntityKind::{Arc, Bezier, Circle, Line, Point};
 
 impl Constraint {
+    /// The kinds of curve a point can be held on (`PointOnCurve`). Snapping
+    /// asks here, so it never offers a join the document refuses (#1000).
+    pub const POINT_ON: [EntityKind; 3] = [EntityKind::Line, EntityKind::Circle, EntityKind::Arc];
+
     /// Short stable name, used in error messages.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -328,7 +332,6 @@ impl Constraint {
                 Ok(())
             }
         };
-        let curve = &[Line, Circle, Arc];
         let round = &[Circle, Arc];
         match self {
             Constraint::Coincident { a, b }
@@ -340,7 +343,7 @@ impl Constraint {
             }
             Constraint::PointOnCurve { point, curve: c } => {
                 kind(*point, &[Point], "point")?;
-                kind(*c, curve, "line, circle or arc")?;
+                kind(*c, &Constraint::POINT_ON, "line, circle or arc")?;
             }
             Constraint::Horizontal { line } | Constraint::Vertical { line } => {
                 kind(*line, &[Line], "line")?;

@@ -739,16 +739,25 @@ impl Frame<'_> {
 
     /// Rubber-band shapes of the active drawing tool (#68).
     pub fn draw_preview(&self, shapes: &[Shape]) {
-        let stroke = Stroke::new(STROKE_W, self.pal.hover);
+        self.draw_shapes(shapes, STROKE_W, true);
+    }
+
+    /// Outlines lit as hovered, for what is no single item.
+    pub fn draw_lit(&self, shapes: &[Shape]) {
+        self.draw_shapes(shapes, HOVER_W, false);
+    }
+
+    fn draw_shapes(&self, shapes: &[Shape], width: f32, dashed: bool) {
+        let stroke = Stroke::new(width, self.pal.hover);
         for shape in shapes {
             match *shape {
                 Shape::Point(p) => {
                     self.painter.circle_filled(self.s(p), 3.4, stroke.color);
                 }
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, true),
-                Shape::Circle(c) => self.circle(c, stroke, true),
-                Shape::Arc(a) => self.arc(a, stroke, true),
-                Shape::Cubic(c) => self.cubic(&c, stroke, true),
+                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+                Shape::Circle(c) => self.circle(c, stroke, dashed),
+                Shape::Arc(a) => self.arc(a, stroke, dashed),
+                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
             }
         }
     }

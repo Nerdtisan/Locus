@@ -1900,14 +1900,11 @@ impl AppState {
     /// Ending the drag failed, or the join was refused (the drag is kept).
     pub(crate) fn finish_drag(&mut self, join: bool) -> Result<(), DocError> {
         let snap = self.tools.drag_snap.take();
-        let mut joins = snap
+        // What can't take the join just gets the drop (#939, #1000).
+        let joins = snap
             .filter(|_| join)
-            .and_then(|s| s.pick.map(|p| p.joins(s.point)))
+            .and_then(|s| s.pick.map(|p| self.unjoined(p).joins(s.point)))
             .unwrap_or_default();
-        // An offset's or plugin's output snaps but takes no constraint, so a
-        // drop on it just lands there (#939).
-        let refused = self.doc.sketcher.document().constraint_free_instances();
-        joins.retain(|c| c.references().iter().all(|e| !refused.contains(e)));
         let result = if joins.is_empty() {
             self.doc.sketcher.end_drag()
         } else {
@@ -3530,6 +3527,251 @@ mod tests {
         }
     }
 
+    /// #993: every drawing tool clicked on an offset (an end, its line, a
+    /// midpoint) draws, tied to nothing generated, in one undo step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn drawing_onto_an_offset_takes_the_position_only() {
+        let drawing = Tool::DRAWING.into_iter().filter(|t| *t != Tool::Measure);
+        let mut checked = 0;
+        for tool in drawing {
+            // A tangent arc starts only from an end.
+            let targets: &[f64] = if tool == Tool::ArcTangent {
+                &[0.0]
+            } else {
+                &[0.0, 0.25, 0.5]
+            };
+            for &along in targets {
+                let mut c = AppState::default();
+                c.load(Document::new());
+                c.view.display.snap_grid = false;
+                let (l, _, _) = test_line(&mut c, Vec2::ZERO, Vec2::new(60.0, 0.0));
+                assert!(c.apply_reporting(&Command::AddRecipe {
+                    kind: locus_doc::RecipeKind::Offset {
+                        distance: 10.0,
+                        sharp: true,
+                        expr: None,
+                        of: None,
+                    },
+                    sources: vec![l],
+                }));
+                let made = c.document().constraint_free_instances();
+                let (a, b) = made
+                    .iter()
+                    .find_map(|i| match c.document().entity(*i)?.geom {
+                        Geom::Line { start, end } => Some((start, end)),
+                        _ => None,
+                    })
+                    .unwrap();
+                let pos = |p| c.document().point_pos(p).unwrap();
+                let at = pos(a).lerp(pos(b), along);
+                let before = c.document().clone();
+                c.set_tool(tool);
+                c.tools.text_settings.content = "A".to_owned();
+                c.doc.notice = None;
+                let clicks = [
+                    at,
+                    at + Vec2::new(17.0, 41.0),
+                    at + Vec2::new(-23.0, 67.0),
+                    at + Vec2::new(31.0, 89.0),
+                ];
+                for click in clicks {
+                    let pick = c.designate(click, true);
+                    c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+                    if c.document().entities().len() > before.entities().len() {
+                        break;
+                    }
+                }
+                let what = format!("{tool:?} at {along}: {:?}", c.doc.notice);
+                assert!(
+                    c.document().entities().len() > before.entities().len(),
+                    "{what}"
+                );
+                assert!(c.doc.notice.is_none(), "{what}");
+                let tied = c.document().entities().iter().any(|(i, e)| {
+                    !made.contains(&i) && e.geom.point_refs().iter().any(|p| made.contains(p))
+                }) || c
+                    .document()
+                    .constraints()
+                    .values()
+                    .any(|k| k.references().iter().any(|e| made.contains(e)));
+                assert!(!tied, "{what}");
+                c.undo();
+                assert_eq!(c.document().entities(), before.entities(), "{what}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 60, "{checked}");
+    }
+
+    /// #1000: every drawing tool clicked onto a line, circle, arc, Bézier or
+    /// a crossing, with each of its clicks: it draws, asks for nothing the
+    /// document refuses, and undoes in one step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn drawing_onto_any_curve_is_never_refused() {
+        let v = Vec2::new;
+        let drawing = Tool::DRAWING.into_iter().filter(|t| *t != Tool::Measure);
+        let spread = [
+            v(17.0, 141.0),
+            v(-83.0, 167.0),
+            v(31.0, 189.0),
+            v(97.0, 133.0),
+        ];
+        // Where to click: on each curve alone, and where the line or the
+        // circle crosses the Bézier.
+        let targets = [
+            ("line", v(-30.0, 0.0)),
+            ("circle", v(-10.0, -100.0)),
+            ("arc", v(130.0, 30.0)),
+            ("Bezier", v(33.4375, 24.6875)),
+            ("line x Bezier", v(5.5538, 0.0)),
+        ];
+        let mut checked = 0;
+        for tool in drawing {
+            for (name, at) in targets {
+                for k in 0..spread.len() {
+                    let mut c = curves_to_draw_on();
+                    let before = c.document().clone();
+                    c.set_tool(tool);
+                    c.tools.text_settings.content = "A".to_owned();
+                    c.doc.notice = None;
+                    let mut clicks = spread;
+                    clicks[k] = at;
+                    // A tangent arc starts from an end.
+                    if tool == Tool::ArcTangent {
+                        if k == 0 {
+                            continue;
+                        }
+                        clicks[0] = v(60.0, 0.0);
+                    }
+                    let mut used = 0;
+                    for click in clicks {
+                        let pick = c.designate(click, true);
+                        c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+                        used += 1;
+                        if c.document().entities().len() > before.entities().len() {
+                            break;
+                        }
+                    }
+                    let what = format!("{tool:?} click {k} on {name}: {:?}", c.doc.notice);
+                    // Some placings give the tool itself nothing to make (an
+                    // ovoid wider than long): the same without any snapping
+                    // says the same, and only that may be said.
+                    if c.doc.notice.is_some() {
+                        let said = c.doc.notice.clone();
+                        let mut free = curves_to_draw_on();
+                        free.set_tool(tool);
+                        free.tools.text_settings.content = "A".to_owned();
+                        for click in &clicks[..used] {
+                            let pick = crate::tools::Pick::free(*click);
+                            free.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+                        }
+                        assert!(
+                            tool != Tool::ArcTangent && said == free.doc.notice,
+                            "{what}"
+                        );
+                        continue;
+                    }
+                    if used <= k {
+                        continue;
+                    }
+                    assert!(
+                        c.document().entities().len() > before.entities().len(),
+                        "{what}"
+                    );
+                    c.undo();
+                    assert_eq!(c.document().entities(), before.entities(), "{what}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 200, "{checked}");
+    }
+
+    /// #1000: where a Bézier crosses a line, the point is still tied to the
+    /// line; a drop on a Bézier lands there with nothing said.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_bezier_takes_no_join_and_says_nothing() {
+        let v = Vec2::new;
+        let mut c = curves_to_draw_on();
+        let count = |c: &AppState| c.document().constraints().len();
+        let before = count(&c);
+        c.set_tool(Tool::Point);
+        let pick = c.designate(v(5.5538, 0.3), true);
+        assert!(
+            pick.on_curve.is_some() && pick.on_curve2.is_none(),
+            "{pick:?}"
+        );
+        c.tool_event(ToolEvent::Click(pick), None, Units::Mm);
+        assert_eq!((count(&c), &c.doc.notice), (before + 1, &None));
+        let at = v(-60.0, 60.0);
+        let point = EntityId::new(c.document().next_id());
+        assert!(c.apply_reporting(&Command::AddEntity {
+            layer: c.active_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Point { pos: at },
+        }));
+        c.rebuild();
+        c.set_tool(Tool::Select);
+        let onto = v(33.4375, 24.6875);
+        snapped_drag(&mut c, point, at, onto);
+        assert_eq!((count(&c), &c.doc.notice), (before + 1, &None));
+        let landed = c.document().point_pos(point).unwrap();
+        assert!(landed.distance(onto) < 0.1, "{landed:?}");
+    }
+
+    /// A line, a circle, an arc and a Bézier that crosses the line at the
+    /// origin's right, each clear of the others otherwise.
+    #[allow(clippy::unwrap_used)]
+    fn curves_to_draw_on() -> AppState {
+        let v = Vec2::new;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        test_line(&mut c, v(-60.0, 0.0), v(60.0, 0.0));
+        let add = |c: &mut AppState, geom| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: c.active_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            }));
+            id
+        };
+        let point = |c: &mut AppState, pos| add(c, Geom::Point { pos });
+        let center = point(&mut c, v(-10.0, -130.0));
+        add(
+            &mut c,
+            Geom::Circle {
+                center,
+                radius: 30.0,
+            },
+        );
+        let center = point(&mut c, v(100.0, 30.0));
+        let start = point(&mut c, v(130.0, 30.0));
+        let end = point(&mut c, v(70.0, 30.0));
+        add(&mut c, Geom::Arc { center, start, end });
+        let start = point(&mut c, v(-20.0, -40.0));
+        let start_ctrl = point(&mut c, v(0.0, 0.0));
+        let end_ctrl = point(&mut c, v(20.0, 20.0));
+        let end = point(&mut c, v(60.0, 40.0));
+        add(
+            &mut c,
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            },
+        );
+        c.rebuild();
+        c
+    }
+
     /// #647: an end point dragged onto a line snaps onto it and, on release,
     /// stays on it (point-on-curve) in the same undo step as the drag, so it
     /// follows the line when the line moves.
@@ -3617,6 +3859,82 @@ mod tests {
             c.set_tool(tool);
             assert_eq!(c.designate(at, true).on_curve, None, "{tool:?}");
         }
+    }
+
+    /// #1009: a drawing tool or a point drag looks past a Bézier's control
+    /// handle to what is behind it; Measure still reads it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_control_handle_is_no_snap_point() {
+        use crate::scene::Handle;
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let v = Vec2::new;
+        let point = |c: &mut AppState, pos| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: c.active_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point { pos },
+            }));
+            id
+        };
+        let p =
+            [v(-40.0, 0.0), v(0.0, 50.0), v(40.0, 60.0), v(80.0, 0.0)].map(|at| point(&mut c, at));
+        let curve = EntityId::new(c.document().next_id());
+        assert!(c.apply_reporting(&Command::AddEntity {
+            layer: c.active_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Bezier {
+                start: p[0],
+                start_ctrl: p[1],
+                end_ctrl: p[2],
+                end: p[3],
+            },
+        }));
+        // A line under the first handle, its ends and middle far from it.
+        let (line, ..) = test_line(&mut c, v(-70.0, 50.0), v(20.0, 50.0));
+        let loose = point(&mut c, v(-60.0, -40.0));
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        let handle = c.doc.scene.items.iter().find(|i| i.id == p[1]).unwrap();
+        assert_eq!(handle.handle, Some(Handle::Control), "handles show");
+
+        let at = v(0.2, 50.1);
+        for tool in Tool::DRAWING {
+            c.set_tool(tool);
+            c.selection.handles = [curve].into();
+            c.rebuild();
+            let pick = c.designate(at, true);
+            if tool == Tool::Measure {
+                assert_eq!(pick.point, Some(p[1]), "Measure reads it");
+            } else {
+                assert_eq!(pick.point, None, "{tool:?}");
+                let curves = !matches!(tool, Tool::ArcTangent | Tool::EllipseBox | Tool::OvoidBox);
+                assert_eq!(pick.on_curve == Some(line), curves, "{tool:?}");
+            }
+        }
+        // A curve's own end still snaps.
+        c.set_tool(Tool::Line);
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        assert_eq!(c.designate(v(80.1, 0.1), true).point, Some(p[3]));
+
+        c.set_tool(Tool::Select);
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        snapped_drag(&mut c, loose, v(-60.0, -40.0), at);
+        let joined_to_handle = c
+            .document()
+            .constraints()
+            .values()
+            .any(|k| format!("{k:?}").contains(&format!("{:?}", p[1])));
+        assert!(!joined_to_handle, "the drag joined the handle");
+        assert!(c.document().entity(loose).is_some(), "not merged into it");
     }
 
     /// Regression (#859): a rectangle drawn and dragged beside a fan of short
