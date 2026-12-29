@@ -601,18 +601,22 @@ impl FileIo {
             self.error = Some("That copy is open in another Locus window.".to_owned());
             return false;
         };
-        match read_document(&left.copy) {
-            Ok((doc, note)) => {
+        match read_copy(&left.copy) {
+            Ok((doc, note, missing)) => {
                 self.replace(canvas, doc, None, left.about.name);
                 self.was_at = left.about.path;
                 // Unsaved: the user says where it goes. And the first frame
                 // mustn't take it for what was saved.
                 self.baseline = Document::new().into();
                 self.started = true;
-                if let Some(r) = self.recorder.as_mut() {
+                if missing.any() {
+                    // The copy and what is beside it stay, to be offered
+                    // at the next start.
+                    self.handed.push(left.copy);
+                } else if let Some(r) = self.recorder.as_mut() {
                     r.retire(left.copy, lock);
                 }
-                self.notice = note;
+                self.notice = lost_note(missing).or(note);
                 true
             }
             Err(msg) => {
@@ -2936,7 +2940,11 @@ fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::f
     let (doc, dropped) = locus_doc::file::load_with(text, &|svg| {
         locus_import::svg_picture::sharp_source(svg).is_ok()
     })?;
-    let note = match dropped {
+    Ok((doc, blurred_note(dropped)))
+}
+
+fn blurred_note(dropped: usize) -> Option<String> {
+    match dropped {
         0 => None,
         1 => Some(
             "One reference picture couldn't be kept sharp and will show at normal quality."
@@ -2945,20 +2953,53 @@ fn parse_document(text: &str) -> Result<(Document, Option<String>), locus_doc::f
         n => Some(format!(
             "{n} reference pictures couldn't be kept sharp and will show at normal quality."
         )),
+    }
+}
+
+/// [`read_document`] for a recovery copy, whose pictures are beside it
+/// (#935).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_copy(
+    path: &Path,
+) -> Result<(Document, Option<String>, locus_doc::stored::Missing), String> {
+    let text = read_text(path)?;
+    let (doc, dropped, missing) = locus_doc::file::load_stored(
+        &text,
+        &|svg| locus_import::svg_picture::sharp_source(svg).is_ok(),
+        &|name| recovery::picture(path, name),
+    )
+    .map_err(|e| format!("Could not open the file: {e}."))?;
+    Ok((doc, blurred_note(dropped), missing))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lost_note(missing: locus_doc::stored::Missing) -> Option<String> {
+    let what = match (missing.pictures, missing.sources) {
+        (0, 0) => return None,
+        (0, _) => "A picture could only be recovered at normal quality.",
+        (1, _) => "A picture could not be recovered.",
+        _ => "Some pictures could not be recovered.",
     };
-    Ok((doc, note))
+    Some(format!(
+        "{what} The rest of the drawing is here, and the recovery copy has been kept."
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_text(path: &Path) -> Result<String, String> {
+    let io = |e: std::io::Error| format!("Could not read the file ({}).", e.kind());
+    let meta = std::fs::metadata(path).map_err(io)?;
+    if meta.len() > locus_doc::file::MAX_FILE_BYTES as u64 {
+        return Err("The file is too large to open.".to_owned());
+    }
+    std::fs::read_to_string(path).map_err(io)
 }
 
 /// Read and parse a drawing file, with [`parse_document`]'s note. Messages
 /// are safe to show (no paths).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_document(path: &Path) -> Result<(Document, Option<String>), String> {
-    let io = |e: std::io::Error| format!("Could not read the file ({}).", e.kind());
-    let meta = std::fs::metadata(path).map_err(io)?;
-    if meta.len() > locus_doc::file::MAX_FILE_BYTES as u64 {
-        return Err("The file is too large to open.".to_owned());
-    }
-    let text = std::fs::read_to_string(path).map_err(io)?;
+    let text = read_text(path)?;
     parse_document(&text).map_err(|e| format!("Could not open the file: {e}."))
 }
 
@@ -3123,6 +3164,48 @@ mod tests {
         files.path = Some(dir.join("kept.lcs"));
         assert!(files.save(&canvas, false));
         ask(&files, &canvas, false, "saving what was recovered");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #935: a recovery copy that has lost a picture still gives the
+    /// drawing, says so, and stays on disk.
+    #[test]
+    fn a_copy_with_a_lost_picture_is_recovered_and_kept() {
+        let dir = scratch("lost-picture");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = FileIo::new(&egui::Context::default(), None);
+        let mut canvas = AppState::default();
+        canvas.load(sample());
+        let png = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(8, 8)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        files.image_for_test(&mut canvas, png);
+        canvas.accept_place();
+        let shapes = canvas.document().entities().iter().count();
+        assert_eq!(canvas.document().images().len(), 1);
+        // The copy names a picture that is not beside it.
+        let copy = dir.join("1-2-0.locus");
+        let text = locus_doc::file::save_stored(canvas.document().clone(), &mut |_| {
+            Ok("1-2-0-1.pic".to_owned())
+        })
+        .unwrap();
+        std::fs::write(&copy, text).unwrap();
+        canvas.load(Document::new());
+        assert!(files.recover(&mut canvas, recovery::leftover(copy.clone())));
+        assert_eq!(canvas.document().entities().iter().count(), shapes);
+        assert!(canvas.document().images().is_empty());
+        assert!(
+            files
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("could not be recovered")
+        );
+        assert!(copy.exists() && files.handed.contains(&copy));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

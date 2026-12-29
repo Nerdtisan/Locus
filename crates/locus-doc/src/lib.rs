@@ -50,6 +50,7 @@ pub mod region_fill;
 pub mod regions;
 pub mod shapes;
 pub mod solve;
+pub mod stored;
 pub mod strokes;
 pub mod style;
 pub mod text;
