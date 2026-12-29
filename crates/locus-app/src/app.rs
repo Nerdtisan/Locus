@@ -8959,6 +8959,60 @@ mod clicks {
         }
     }
 
+    /// The Paint brush's Smoothing number stays whole in the Inspector, at its
+    /// default width and as narrow as the dock lets it get, at the top and in
+    /// Style (#1015).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_smoothing_number_fits_in_the_inspector() {
+        use crate::layout::Tab;
+        use egui::epaint::Shape;
+        for narrow in [false, true] {
+            for picked in ["nothing", "layer"] {
+                let mut rig = Rig::new();
+                rig.size = vec2(1280.0, 832.0);
+                rig.app.state = crate::state::AppState::default();
+                rig.frame(Vec::new());
+                rig.app.state.set_tool(Tool::Paint);
+                rig.app.state.tools.paint.smoothing = 37.0_f64;
+                if picked == "layer" {
+                    let layer = rig.app.state.document().layers().keys().next();
+                    rig.app.state.view.browser_layer = Some(*layer.expect("a layer"));
+                }
+                if narrow {
+                    let at = rig.app.dock.find_tab(&Tab::Inspector).expect("inspector");
+                    let column = at.node_path().node.parent().expect("the column");
+                    let row = column.parent().expect("the row");
+                    match &mut rig.app.dock.main_surface_mut()[row] {
+                        egui_dock::Node::Horizontal(split) => split.fraction = 0.99,
+                        _ => panic!("the column is beside the drawing"),
+                    }
+                }
+                let mut out = rig.frame(Vec::new());
+                for _ in 0..4 {
+                    out = rig.frame(Vec::new());
+                }
+                let number = out.shapes.iter().find_map(|c| match &c.shape {
+                    Shape::Text(t) if t.galley.text() == "37" => {
+                        Some((t.visual_bounding_rect().center().x, c.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (middle, pane) = number.expect("the number is drawn");
+                let edge = pane.right();
+                if narrow {
+                    assert!(pane.width() < 200.0, "not narrow: {pane:?}");
+                }
+                let half = rig.ctx.global_style().spacing.interact_size.x / 2.0;
+                assert!(
+                    middle + half <= edge,
+                    "{picked}, narrow {narrow}: the box ends at {} past {edge}",
+                    middle + half
+                );
+            }
+        }
+    }
+
     /// A right button held on the canvas, with frames at chosen times (#754).
     struct Held {
         rig: Rig,
