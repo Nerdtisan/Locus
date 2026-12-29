@@ -580,7 +580,8 @@ impl AppState {
             (b.min + b.max) * 0.5 - Vec2::new(f64::from(off.x) / k, -f64::from(off.y) / k);
     }
 
-    /// The box round what came in and can be seen.
+    /// The box round what came in and can be seen, without lone arc centres
+    /// (#1023).
     fn came_bounds(&self, applied: &Applied) -> Option<Aabb> {
         let doc = self.doc.sketcher.document();
         let came: std::collections::HashSet<_> = applied.entities.iter().copied().collect();
@@ -594,7 +595,7 @@ impl AppState {
             .scene
             .items
             .iter()
-            .filter(|i| came.contains(&i.id))
+            .filter(|i| came.contains(&i.id) && i.centre_of.is_none())
             .map(|i| i.bbox)
             .chain(pictures)
             .reduce(Aabb::union)
@@ -1669,6 +1670,147 @@ mod tests {
         c.accept_place();
         c.select_all();
         assert_no_centres(&mut c, "drawing, all");
+    }
+
+    /// Flat arcs in two rows, 100 mm apart, each with its centre 2 m away.
+    fn far_centred() -> Vec<(Vec2, Vec2, Vec2)> {
+        (0..12)
+            .map(|n| {
+                let at = Vec2::new(
+                    500.0 + f64::from(n % 6) * 40.0,
+                    300.0 + f64::from(n / 6) * 100.0,
+                );
+                let (s, e) = (at + Vec2::new(10.0, 0.0), at - Vec2::new(10.0, 0.0));
+                (at - Vec2::new(0.0, 2000.0), s, e)
+            })
+            .collect()
+    }
+
+    /// [`far_centred`] as a file of `kind`, through the importer.
+    fn far_file(kind: &str) -> locus_import::VectorImport {
+        let text = if kind == "svg" {
+            let paths: String = far_centred()
+                .iter()
+                .map(|(c, s, e)| {
+                    // SVG's y runs down.
+                    let r = c.distance(*s);
+                    let (x0, y0, x1, y1) = (s.x, 500.0 - s.y, e.x, 500.0 - e.y);
+                    format!("<path d=\"M {x0} {y0} A {r} {r} 0 0 0 {x1} {y1}\"/>")
+                })
+                .collect();
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000mm\" height=\"500mm\" \
+                 viewBox=\"0 0 1000 500\">{paths}</svg>"
+            )
+        } else {
+            let arcs: String = far_centred()
+                .iter()
+                .map(|(c, s, e)| {
+                    let deg = |p: &Vec2| (p.y - c.y).atan2(p.x - c.x).to_degrees();
+                    let (r, a, b) = (c.distance(*s), deg(s), deg(e));
+                    format!(
+                        "0\nARC\n10\n{}\n20\n{}\n40\n{r}\n50\n{a}\n51\n{b}\n",
+                        c.x, c.y
+                    )
+                })
+                .collect();
+            format!("0\nSECTION\n2\nENTITIES\n{arcs}0\nENDSEC\n0\nEOF\n")
+        };
+        let v = locus_import::read_vector(&format!("made-up.{kind}"), text.as_bytes()).unwrap();
+        assert_eq!(v.shapes.len(), 12, "{kind}");
+        v
+    }
+
+    /// A Locus drawing of [`far_centred`], on a layer that can be picked from
+    /// or, as an imported one saved, on a locked reference layer.
+    fn far_drawing(reference: bool) -> String {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        if reference {
+            let v = far_file("svg");
+            c.begin_place_reference(v.name, v.shapes).unwrap();
+            c.accept_place();
+        } else {
+            for (center, start, end) in far_centred() {
+                let mut point = |pos| {
+                    let cmd = add_on_first_layer(locus_doc::Geom::Point { pos });
+                    c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+                };
+                let (center, start, end) = (point(center), point(start), point(end));
+                let cmd = add_on_first_layer(locus_doc::Geom::Arc { center, start, end });
+                c.doc.sketcher.apply(&cmd).unwrap();
+            }
+        }
+        text_of(&c)
+    }
+
+    /// The box round the arcs in the scene: the lines, without their centres.
+    fn arcs_box(c: &AppState) -> Aabb {
+        c.doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| matches!(i.shape, crate::scene::Shape::Arc { .. }))
+            .map(|i| i.bbox)
+            .reduce(Aabb::union)
+            .unwrap()
+    }
+
+    /// #1023: into an empty drawing the middle of the lines goes on 0,0 and
+    /// the view is fitted to them, however far off their centres are.
+    #[test]
+    fn far_centres_dont_move_or_shrink_an_insert_into_an_empty_drawing() {
+        for reference in [false, true] {
+            let text = far_drawing(reference);
+            let (mut c, ctx) = open();
+            c.load(Document::new());
+            frame(&mut c, &ctx, Vec::new());
+            c.begin_place(text).unwrap();
+            for _ in 0..3 {
+                frame(&mut c, &ctx, Vec::new());
+            }
+            let b = arcs_box(&c);
+            let middle = (b.min + b.max) * 0.5;
+            assert!(middle.distance(Vec2::ZERO) < 1.0, "{reference}: {middle:?}");
+            let wide = (b.max.x - b.min.x) * c.view.camera.pt_per_mm;
+            assert!(
+                wide > f64::from(c.view.rect.width()) * 0.4,
+                "{reference}: {wide}"
+            );
+            let off = view_middle(&c).distance(Vec2::ZERO);
+            assert!(off < b.max.x - b.min.x, "{reference}: {off}");
+        }
+    }
+
+    /// #1023: into a drawing with something in it, the middle of the lines
+    /// goes to the middle of the view, which stays as it was.
+    #[test]
+    fn far_centres_dont_move_an_insert_or_the_view_beside_other_shapes() {
+        for from in ["drawing", "reference drawing", "svg", "dxf"] {
+            let (mut c, ctx) = open();
+            let view = c.view.camera;
+            match from {
+                "svg" | "dxf" => {
+                    let v = far_file(from);
+                    c.begin_place_reference(v.name, v.shapes).unwrap();
+                }
+                _ => {
+                    c.begin_place(far_drawing(from != "drawing")).unwrap();
+                }
+            }
+            frame(&mut c, &ctx, Vec::new());
+            let b = arcs_box(&c);
+            let middle = (b.min + b.max) * 0.5;
+            assert!(c.view.camera == view, "{from}: {}", c.view.camera.pt_per_mm);
+            assert!(middle.distance(view_middle(&c)) < 1.0, "{from}: {middle:?}");
+            // The Move arrows go on the drawing. (A Locus drawing's locked
+            // layer comes in with nothing to move.)
+            if from == "reference drawing" {
+                continue;
+            }
+            let arrows = c.selection_center().unwrap();
+            assert!(arrows.distance(middle) < 1.0, "{from}: {arrows:?}");
+        }
     }
 
     fn add_on_first_layer(geom: locus_doc::Geom) -> Command {

@@ -243,6 +243,19 @@ mod tests {
         assert!(b.min.y > -0.1 && b.max.y < r - 999.9, "{b:?}");
     }
 
+    /// What a screen reader is told of the drawing's size goes by the lines.
+    #[test]
+    fn far_centres_are_not_in_the_drawing_summary() {
+        let mut c = drawing();
+        let center = point(&mut c, 0.0, -1000.0);
+        let start = point(&mut c, 10.0, 0.0);
+        let end = point(&mut c, -10.0, 0.0);
+        add(&mut c, Geom::Arc { center, start, end });
+        c.rebuild();
+        let said = crate::views::objects::drawing_summary(&c, Units::Mm);
+        assert!(said.contains("20.000 mm by 0.050 mm"), "{said}");
+    }
+
     /// The way to a centre crosses other lines: the arc stays the one pointed
     /// at until another arc or circle is, or the tool ends.
     #[test]

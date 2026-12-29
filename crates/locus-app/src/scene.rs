@@ -131,27 +131,6 @@ pub enum Annot {
     },
 }
 
-/// The centres that only their arc uses (#1023), each with that arc.
-fn lone_centres(doc: &Document) -> HashMap<EntityId, EntityId> {
-    let mut centres = HashMap::new();
-    let mut uses: HashMap<EntityId, usize> = HashMap::new();
-    for (id, e) in doc.entities().iter() {
-        if let Geom::Arc { center, .. } = e.geom {
-            centres.insert(center, id);
-        }
-        for p in e.geom.point_refs() {
-            *uses.entry(p).or_default() += 1;
-        }
-    }
-    for c in doc.constraints().values() {
-        for p in c.references() {
-            *uses.entry(p).or_default() += 1;
-        }
-    }
-    centres.retain(|p, _| uses.get(p) == Some(&1));
-    centres
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
     pub items: Vec<Item>,
@@ -369,7 +348,7 @@ impl Scene {
             })
             .flat_map(|r| r.instances().collect::<Vec<_>>())
             .collect();
-        let lone = lone_centres(doc);
+        let lone = doc.lone_arc_centres();
         let parked = parked_baselines(doc);
         let mut items = Vec::with_capacity(doc.entities().len());
         let mut bounds: Option<Aabb> = None;

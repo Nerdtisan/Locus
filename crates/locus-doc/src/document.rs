@@ -489,6 +489,30 @@ impl Document {
         self.entities.get(id)
     }
 
+    /// The points that are an arc's centre and nothing else (#1023), each
+    /// with that arc: no other curve, constraint or dimension refers to
+    /// them. They are not part of a drawing's visible extent.
+    #[must_use]
+    pub fn lone_arc_centres(&self) -> BTreeMap<EntityId, EntityId> {
+        let mut centres = BTreeMap::new();
+        let mut uses: BTreeMap<EntityId, usize> = BTreeMap::new();
+        for (id, e) in self.entities.iter() {
+            if let Geom::Arc { center, .. } = e.geom {
+                centres.insert(center, id);
+            }
+            for p in e.geom.point_refs() {
+                *uses.entry(p).or_default() += 1;
+            }
+        }
+        for c in self.constraints.values() {
+            for p in c.references() {
+                *uses.entry(p).or_default() += 1;
+            }
+        }
+        centres.retain(|p, _| uses.get(p) == Some(&1));
+        centres
+    }
+
     #[must_use]
     pub fn constraints(&self) -> &BTreeMap<ConstraintId, Constraint> {
         &self.constraints
