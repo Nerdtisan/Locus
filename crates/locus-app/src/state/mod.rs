@@ -1908,14 +1908,20 @@ impl AppState {
         // drop on it just lands there (#939).
         let refused = self.doc.sketcher.document().constraint_free_instances();
         joins.retain(|c| c.references().iter().all(|e| !refused.contains(e)));
+        let replaced = holds_the_joins_say(self.doc.sketcher.document(), &joins);
         let result = if joins.is_empty() {
             self.doc.sketcher.end_drag()
         } else {
             let cmd = Command::Compound {
                 label: "Join".to_owned(),
-                commands: joins
+                commands: replaced
                     .into_iter()
-                    .map(|constraint| Command::AddConstraint { constraint })
+                    .map(|id| Command::RemoveConstraint { id })
+                    .chain(
+                        joins
+                            .into_iter()
+                            .map(|constraint| Command::AddConstraint { constraint }),
+                    )
                     .collect(),
             };
             self.doc.sketcher.end_drag_and_apply(&cmd)
@@ -1923,6 +1929,36 @@ impl AppState {
         self.rebuild();
         result
     }
+}
+
+/// The point-on-curve constraints `joins` make redundant: a point joined to
+/// an end of the curve it is held on is on it already, and keeping both
+/// turns the curve red.
+fn holds_the_joins_say(
+    doc: &Document,
+    joins: &[locus_doc::Constraint],
+) -> Vec<locus_doc::ConstraintId> {
+    use locus_doc::Constraint;
+    let is_end = |curve, q| {
+        matches!(
+            doc.entity(curve).map(|e| &e.geom),
+            Some(Geom::Line { start, end } | Geom::Arc { start, end, .. })
+                if q == *start || q == *end
+        )
+    };
+    doc.constraints()
+        .iter()
+        .filter(|(_, held)| {
+            let Constraint::PointOnCurve { point, curve } = **held else {
+                return false;
+            };
+            joins.iter().any(|join| {
+                matches!(*join, Constraint::Coincident { a, b }
+                    if (a == point && is_end(curve, b)) || (b == point && is_end(curve, a)))
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// The number shown in the dimension editor: mm or inches, degrees for angles.
@@ -3459,6 +3495,93 @@ mod tests {
         let p = add(c, Geom::Point { pos: a });
         let q = add(c, Geom::Point { pos: b });
         (add(c, Geom::Line { start: p, end: q }), p, q)
+    }
+
+    /// A point held on a line or arc, dropped on that curve's own end, is
+    /// joined there and no longer held besides: both at once
+    /// were redundant and turned the curve red.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_drop_on_the_curve_a_point_is_held_on_replaces_the_hold() {
+        use locus_doc::Constraint;
+        let v = Vec2::new;
+        // (curve, where the point starts, where it is dropped, drag the end)
+        for (name, arc, start, drop, end_to_point) in [
+            ("line end", false, v(10.0, 0.0), v(40.0, 0.0), false),
+            (
+                "line end onto the point",
+                false,
+                v(30.0, 0.0),
+                v(40.0, 0.0),
+                true,
+            ),
+            ("arc end", true, v(0.0, 40.0), v(40.0, 0.0), false),
+        ] {
+            let mut c = AppState::default();
+            c.load(Document::new());
+            c.view.display.snap_grid = false;
+            let point = |c: &mut AppState, pos| {
+                let id = EntityId::new(c.document().next_id());
+                assert!(c.apply_reporting(&Command::AddEntity {
+                    layer: c.active_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: Geom::Point { pos },
+                }));
+                id
+            };
+            let (curve, end) = if arc {
+                let [o, a, b] =
+                    [v(0.0, 0.0), v(40.0, 0.0), v(-40.0, 0.0)].map(|p| point(&mut c, p));
+                let id = EntityId::new(c.document().next_id());
+                assert!(c.apply_reporting(&Command::AddEntity {
+                    layer: c.active_layer(),
+                    construction: false,
+                    style: Default::default(),
+                    geom: Geom::Arc {
+                        center: o,
+                        start: a,
+                        end: b,
+                    },
+                }));
+                // Fixed, so the held point slides and the arc stays put.
+                for point in [o, a] {
+                    assert!(c.apply_reporting(&Command::AddConstraint {
+                        constraint: Constraint::Fix { point },
+                    }));
+                }
+                (id, a)
+            } else {
+                let (l, _, q) = test_line(&mut c, v(0.0, 0.0), v(40.0, 0.0));
+                (l, q)
+            };
+            let held = point(&mut c, start);
+            assert!(c.apply_reporting(&Command::AddConstraint {
+                constraint: Constraint::PointOnCurve { point: held, curve },
+            }));
+            let kinds = |c: &AppState| {
+                let mut k: Vec<_> = c
+                    .document()
+                    .constraints()
+                    .values()
+                    .map(|k| k.name())
+                    .collect();
+                k.sort_unstable();
+                k
+            };
+            let before = kinds(&c);
+            if end_to_point {
+                snapped_drag(&mut c, end, v(40.0, 0.0), start);
+            } else {
+                snapped_drag(&mut c, held, start, drop);
+            }
+            let after = kinds(&c);
+            assert!(!after.contains(&"point-on-curve"), "{name}: {after:?}");
+            assert!(after.contains(&"coincident"), "{name}: {after:?}");
+            assert_eq!(c.doc.sketcher.state().redundant.len(), 0, "{name}");
+            assert!(c.undo().is_some(), "{name}");
+            assert_eq!(kinds(&c), before, "{name}: one step");
+        }
     }
 
     /// One drag of `point` from `from` to `to`, as the canvas does it
