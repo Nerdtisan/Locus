@@ -10,7 +10,7 @@ use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::{BooleanId, EntityId, LayerId};
 use crate::region_fill::interior_point;
-use crate::regions::region_curves_of;
+use crate::regions::curves_as_drawn;
 use locus_geom::{Aabb, Line, Vec2};
 use locus_region::{Area, BoolOp, Loop, Region, RegionKey, Seg, Shape};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -346,7 +346,7 @@ fn on_layer(
         })
         .map(|(id, _)| id.get())
         .collect();
-    let drawn: Vec<Drawn> = region_curves_of(doc, &ids)
+    let drawn: Vec<Drawn> = curves_as_drawn(doc, &ids)
         .into_iter()
         .map(|c| Drawn::Curve(EntityId::new(c.key), c.shape))
         .chain(

@@ -750,6 +750,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         let mut sk2 = Sketcher::new(sk.document().clone());
         assert!(sk2.apply(&Command::AddBoolean { boolean: b }).is_ok());
@@ -862,6 +863,7 @@ mod tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         let mut sk = Sketcher::new(d.clone());
         sk.apply(&Command::AddBoolean { boolean }).unwrap();

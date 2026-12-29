@@ -162,6 +162,7 @@ fn outside_boolean(s: &mut Sketcher) -> BooleanId {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0]
 }
@@ -209,6 +210,7 @@ fn joined(follow: bool) -> (Sketcher, BooleanId, EntityId) {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -402,6 +404,7 @@ proptest::proptest! {
             result: Some(BooleanResult { style: Default::default(), keep_sources: false, fill_over: false }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         let inside = |r: &Region| locus_doc::region_fill::interior_point(r).unwrap();
@@ -471,6 +474,7 @@ fn a_shape_inside_an_unfollowed_union_keeps_its_own_fill() {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     let fill = |s: &mut Sketcher, key: RegionKey, colour| {
@@ -536,6 +540,7 @@ fn offset_ring_aside(s: &mut Sketcher) {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let of = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::AddRecipe {

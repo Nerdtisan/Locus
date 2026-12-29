@@ -96,6 +96,7 @@ fn make(s: &mut Sketcher, op: BoolOp, targets: Vec<RegionKey>, tools: Vec<Region
             }),
             follow: None,
             picked: None,
+            old_search: false,
         },
     })
     .unwrap()

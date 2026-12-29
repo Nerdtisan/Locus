@@ -24,6 +24,8 @@ use locus_region::{Curve, Kept, Region, Shape};
 ///   keeps its regions without running detection.
 #[derive(Debug, Default, Clone)]
 pub struct RegionCache {
+    /// Leave short ends open, as files before v58 were saved (#1010).
+    unjoined: bool,
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     /// The chains of the Béziers dropped by the last step that dropped any,
     /// so that undoing it fits nothing again (#991). Never more than that
@@ -54,6 +56,24 @@ pub struct RegionCache {
     /// How many of those were searched only around an edit.
     #[cfg(test)]
     pub(crate) added: u64,
+}
+
+impl RegionCache {
+    /// For a search that joins no short ends.
+    pub(crate) fn unjoined() -> Self {
+        Self {
+            unjoined: true,
+            ..Self::default()
+        }
+    }
+
+    /// A cache for a search that joins short ends, with these Béziers' arcs.
+    pub(crate) fn arcs_only(&self) -> Self {
+        Self {
+            beziers: self.beziers.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// The curves of a cut layer and its cutters together, the layer's own, and
@@ -169,7 +189,12 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
-    curves_where(doc, cache, |_| true)
+    let mut known = Vec::new();
+    let mut out = curves_where(doc, cache, &mut known, |_| true);
+    if !cache.unjoined {
+        crate::end_gaps::close(doc, &mut out, &known, true);
+    }
+    out
 }
 
 /// The [`region_curves`] of the entities `ids` alone.
@@ -177,13 +202,28 @@ pub(crate) fn region_curves_of(
     doc: &Document,
     ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<Curve> {
+    let mut out = curves_as_drawn(doc, ids);
+    crate::end_gaps::close(doc, &mut out, &[], true);
+    out
+}
+
+/// [`region_curves_of`] without the pieces that join ends to Béziers (#1010):
+/// only what is drawn.
+pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u64>) -> Vec<Curve> {
     if ids.is_empty() {
         return Vec::new();
     }
-    curves_where(doc, &mut RegionCache::default(), |id| ids.contains(&id))
+    curves_where(doc, &mut RegionCache::default(), &mut Vec::new(), |id| {
+        ids.contains(&id)
+    })
 }
 
-fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> bool) -> Vec<Curve> {
+fn curves_where(
+    doc: &Document,
+    cache: &mut RegionCache,
+    known: &mut Vec<crate::end_gaps::Known>,
+    want: impl Fn(u64) -> bool,
+) -> Vec<Curve> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, e) in doc.entities().iter() {
@@ -206,6 +246,11 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                     continue;
                 };
                 seen.insert(key);
+                known.push(crate::end_gaps::Known {
+                    key,
+                    layer: e.layer.get(),
+                    curve: c,
+                });
                 if let Some(chain) = cache.gone.remove(&key) {
                     cache.beziers.entry(key).or_insert(chain);
                 }
@@ -363,6 +408,7 @@ pub(crate) fn regions_following(
             continue;
         }
         curves.sort_by_key(|c| c.key);
+        crate::end_gaps::close(doc, &mut curves, &[], false);
         let pieces = match cache.cut.remove(layer) {
             Some((was, was_own, p)) if was == curves && was_own == *own => p,
             _ => cut_pieces(doc, *layer, &curves, rs),

@@ -1,0 +1,379 @@
+(
+  format_version: 57,
+  units: Mm,
+  next_id: 29,
+  parameters: {},
+  layers: {
+    1: (
+      name: "Layer 1",
+      colour: (0, 0, 0),
+      operation: Draw,
+      export_order: 0,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+    ),
+  },
+  entities: {
+    2: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: -50.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    3: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: -20.0,
+          y: -30.0,
+        ),
+      ),
+    ),
+    4: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 20.0,
+          y: -30.0,
+        ),
+      ),
+    ),
+    5: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 50.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    6: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: -60.0,
+          y: -40.0,
+        ),
+      ),
+    ),
+    7: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: -40.0,
+        ),
+      ),
+    ),
+    8: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 60.0,
+          y: 90.0,
+        ),
+      ),
+    ),
+    9: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: -60.0,
+          y: 90.0,
+        ),
+      ),
+    ),
+    10: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 100.0,
+          y: -40.0,
+        ),
+      ),
+    ),
+    11: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 220.0,
+          y: -40.0,
+        ),
+      ),
+    ),
+    12: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 220.0,
+          y: 90.0,
+        ),
+      ),
+    ),
+    13: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 100.0,
+          y: 90.0,
+        ),
+      ),
+    ),
+    14: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 70.0,
+        ),
+      ),
+    ),
+    15: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: -30.960000000000008,
+          y: -14.398500000000004,
+        ),
+      ),
+    ),
+    16: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 30.960000000000004,
+          y: -14.398499999999997,
+        ),
+      ),
+    ),
+    17: (
+      layer: 1,
+      construction: false,
+      geom: Bezier(
+        start: 2,
+        start_ctrl: 3,
+        end_ctrl: 4,
+        end: 5,
+      ),
+    ),
+    18: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 6,
+        end: 7,
+      ),
+    ),
+    19: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 7,
+        end: 8,
+      ),
+    ),
+    20: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 8,
+        end: 9,
+      ),
+    ),
+    21: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 9,
+        end: 6,
+      ),
+    ),
+    22: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 10,
+        end: 11,
+      ),
+    ),
+    23: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 11,
+        end: 12,
+      ),
+    ),
+    24: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 12,
+        end: 13,
+      ),
+    ),
+    25: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 13,
+        end: 10,
+      ),
+    ),
+    26: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 14,
+        end: 15,
+      ),
+    ),
+    27: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 14,
+        end: 16,
+      ),
+    ),
+  },
+  constraints: {},
+  booleans: {
+    28: (
+      op: Union,
+      targets: [
+        (
+          bounds: [
+            18,
+            19,
+            20,
+            21,
+          ],
+          index: 0,
+        ),
+        (
+          bounds: [
+            22,
+            23,
+            24,
+            25,
+          ],
+          index: 0,
+        ),
+      ],
+      tools: [],
+      result: Some((
+        style: (
+          stroke: ByLayer,
+          width: 0.4,
+          pen: 1,
+          fill: r#None,
+          opacity: 1.0,
+        ),
+      )),
+      picked: Some((
+        removes: [
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+        ],
+        targets: [
+          (
+            key: (
+              bounds: [
+                18,
+                19,
+                20,
+                21,
+              ],
+              index: 0,
+            ),
+            left: [
+              true,
+              true,
+              true,
+              true,
+            ],
+          ),
+          (
+            key: (
+              bounds: [
+                22,
+                23,
+                24,
+                25,
+              ],
+              index: 0,
+            ),
+            left: [
+              true,
+              true,
+              true,
+              true,
+            ],
+          ),
+        ],
+      )),
+    ),
+  },
+  recipes: {},
+  dim_exprs: {},
+  view: None,
+  profile: None,
+  region_fills: [
+    ((
+      bounds: [
+        18,
+        19,
+        20,
+        21,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((200, 0, 0)),
+      opacity: 1.0,
+    )),
+    ((
+      bounds: [
+        28,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((0, 0, 200)),
+      opacity: 1.0,
+    )),
+    ((
+      bounds: [
+        28,
+      ],
+      index: 1,
+    ), (
+      fill: Colour((0, 0, 200)),
+      opacity: 1.0,
+    )),
+  ],
+)

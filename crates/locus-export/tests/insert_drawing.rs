@@ -319,6 +319,7 @@ fn everything() -> Document {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         },
     });
     let (filled, _) = d.circle(50.0, row(7), 10.0);

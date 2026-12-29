@@ -643,6 +643,7 @@ mod naming_tests {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         };
         let shapes = sk.shapes();
         // What it names from is what it would have built.

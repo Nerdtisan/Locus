@@ -95,6 +95,11 @@ fn index(doc: &Document) -> BTreeMap<LayerId, Layer> {
             ends: ends.into_iter().map(node).collect(),
         });
     }
+    // Whether short ends close shapes there is part of what they are (#1010).
+    let open = crate::end_gaps::old_way(doc);
+    for (id, layer) in &mut out {
+        open.contains(&id.get()).hash(&mut layer.digest);
+    }
     out
 }
 
