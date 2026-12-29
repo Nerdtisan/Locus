@@ -458,6 +458,30 @@ mod tests {
         assert_eq!(shows(&mut c, line), Some(vec![(0.0, 10.0)]));
     }
 
+    /// #926: a marker is not clipped by a cover, so pointing at a covered
+    /// line paints its ends again and brings up no marker that was not there.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn pointing_at_a_covered_line_adds_no_marker() {
+        use crate::render::{Emphasis, tests::painted};
+        let (mut c, line, _) = stacked();
+        c.rebuild();
+        c.refresh_cover(true);
+        let pal = crate::views::canvas::Palette::with(true, false);
+        let marks = |hovered: bool| {
+            let drawn = painted(pal, |f| {
+                let of = |i: &Item| match hovered && i.id == line {
+                    true => Emphasis::Hover,
+                    false => Emphasis::None,
+                };
+                f.draw_items(&c.doc.scene, of, false, &c.view.cover);
+            });
+            drawn.iter().filter(|m| m.0 == 's').count()
+        };
+        // Eight corners, and the two ends of the line once more.
+        assert_eq!((marks(false), marks(true)), (8, 10));
+    }
+
     /// Numbers in `0..1`, the same on every run.
     struct Rand(u64);
 
