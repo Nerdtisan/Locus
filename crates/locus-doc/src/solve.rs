@@ -279,6 +279,14 @@ impl Sketcher {
     /// otherwise whatever validation rejected. In every case the document and
     /// the history are unchanged.
     pub fn apply(&mut self, cmd: &Command) -> Result<Applied, DocError> {
+        let out = self.apply_unrefreshed(cmd)?;
+        self.refresh_carrying();
+        Ok(out)
+    }
+
+    /// [`Self::apply`] without bringing what is derived up to date, which
+    /// the caller must do with [`Self::refresh_carrying`].
+    fn apply_unrefreshed(&mut self, cmd: &Command) -> Result<Applied, DocError> {
         self.not_dragging()?;
         // Regions a deferred edit left are worked out before this one
         // changes the document under them (#795).
@@ -313,9 +321,7 @@ impl Sketcher {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.editor.lend_regions(held);
-        let out = out?;
-        self.refresh_carrying();
-        Ok(out)
+        out
     }
 
     /// `cmd` with each region fill in it given to the whole of the piece
@@ -543,6 +549,14 @@ impl Sketcher {
     /// # Errors
     /// [`DocError::Invalid`] when no drag is running.
     pub fn end_drag(&mut self) -> Result<(), DocError> {
+        self.record_drag()?;
+        self.refresh_carrying();
+        Ok(())
+    }
+
+    /// The history half of [`Self::end_drag`]; what is derived is left as it
+    /// was before the drag.
+    fn record_drag(&mut self) -> Result<(), DocError> {
         let drag = self
             .drag
             .take()
@@ -552,9 +566,7 @@ impl Sketcher {
         // then constraints onto pattern instances are solved (ADR 0015).
         self.editor.regenerate_into_last()?;
         let solver = &mut self.solver;
-        self.editor.late_into_last(|doc| solve_late(solver, doc))?;
-        self.refresh_carrying();
-        Ok(())
+        self.editor.late_into_last(|doc| solve_late(solver, doc))
     }
 
     /// Finish the drag and apply `join` (the constraints that hold the
@@ -566,13 +578,18 @@ impl Sketcher {
     /// As [`Self::end_drag`], or whatever validation rejected `join`.
     pub fn end_drag_and_apply(&mut self, join: &Command) -> Result<(), DocError> {
         let before = self.editor.undo_depth();
-        self.end_drag()?;
+        self.record_drag()?;
         let dragged = self.editor.undo_depth() > before;
-        self.apply(join)?;
-        if dragged {
+        // What is derived is brought up to date once, for the drag and the
+        // join together: each pass searches for regions, twice where a
+        // joined shape has an offset (#939). Fills and sources are carried
+        // over the one step they become.
+        let joined = self.apply_unrefreshed(join);
+        if joined.is_ok() && dragged {
             self.editor.merge_last_two();
         }
-        Ok(())
+        self.refresh_carrying();
+        joined.map(|_| ())
     }
 
     /// Abandon the drag (Esc): the geometry goes back to the start, exactly.
@@ -2272,5 +2289,269 @@ mod one_union_883 {
             assert!(worked.is_ok(), "{id:?}: {worked:?}");
             assert_eq!(s.fresh().results[id], worked, "{id:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod joined_drop_939 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::{Geom, Style};
+
+    fn add(s: &mut Sketcher, geom: Geom) -> EntityId {
+        s.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Style::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(s: &mut Sketcher, x: f64, y: f64) -> EntityId {
+        add(
+            s,
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        )
+    }
+
+    /// Two filled circles joined and offset, the right one's centre being
+    /// dragged, with a point to drop it on: (sketcher, centre, target).
+    fn dragging() -> (Sketcher, EntityId, EntityId) {
+        let mut s = Sketcher::new(Document::new());
+        let centres = [0.0, 12.0].map(|x| {
+            let center = point(&mut s, x, 0.0);
+            add(
+                &mut s,
+                Geom::Circle {
+                    center,
+                    radius: 10.0,
+                },
+            );
+            center
+        });
+        let target = point(&mut s, 15.0, 4.0);
+        let keys: Vec<_> = s.regions().iter().map(|r| r.key.clone()).collect();
+        s.apply(&Command::SetRegionFill {
+            regions: keys.clone(),
+            fill: Some(crate::region_fill::RegionFill::colour([200, 0, 0])),
+        })
+        .unwrap();
+        let of = s
+            .apply(&Command::AddBoolean {
+                boolean: Boolean {
+                    op: locus_region::BoolOp::Union,
+                    targets: keys,
+                    tools: Vec::new(),
+                    result: Some(BooleanResult {
+                        style: Style::default(),
+                        keep_sources: false,
+                        fill_over: false,
+                    }),
+                    follow: None,
+                    picked: None,
+                    old_search: false,
+                },
+            })
+            .unwrap()
+            .booleans[0];
+        s.apply(&Command::AddRecipe {
+            kind: crate::recipe::RecipeKind::Offset {
+                distance: 1.0,
+                sharp: true,
+                expr: None,
+                of: Some(of),
+            },
+            sources: Vec::new(),
+        })
+        .unwrap();
+        s.begin_drag(centres[1]).unwrap();
+        s.drag_to(Vec2::new(14.0, 3.0)).unwrap();
+        (s, centres[1], target)
+    }
+
+    fn join(a: EntityId, b: EntityId) -> Command {
+        Command::AddConstraint {
+            constraint: crate::Constraint::Coincident { a, b },
+        }
+    }
+
+    /// The same things with the same ids, each point in the same place, and
+    /// the same areas with the same fills. The solver's last digits differ
+    /// with how often it has run.
+    fn assert_same(a: &Sketcher, b: &Sketcher) {
+        let (x, y) = (a.document(), b.document());
+        assert!(
+            x.entities()
+                .iter()
+                .map(|e| e.0)
+                .eq(y.entities().iter().map(|e| e.0))
+        );
+        for (id, _) in x.entities().iter() {
+            if let (Some(p), Some(q)) = (x.point_pos(id), y.point_pos(id)) {
+                assert!(p.distance(q) < 1e-9, "{id:?}: {p:?} {q:?}");
+            }
+        }
+        assert_eq!(x.region_fills(), y.region_fills());
+        assert_eq!(x.booleans(), y.booleans());
+        assert_eq!(x.constraints(), y.constraints());
+        let keys = |s: &Sketcher| {
+            s.regions()
+                .iter()
+                .map(|r| r.key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(a), keys(b));
+    }
+
+    /// #939: letting go onto a snap searched the drawing four times, twice
+    /// for the drag and twice again for the join.
+    #[test]
+    fn a_drop_that_joins_searches_twice() {
+        let (mut s, centre, target) = dragging();
+        let start = s.document().clone();
+        crate::regions::fits::SEARCHES.set(0);
+        s.end_drag_and_apply(&join(centre, target)).unwrap();
+        assert_eq!(crate::regions::fits::SEARCHES.get(), 2);
+
+        // The same drawing as dragging and then joining.
+        let (mut apart, ..) = dragging();
+        apart.end_drag().unwrap();
+        apart.apply(&join(centre, target)).unwrap();
+        assert_same(&s, &apart);
+        assert_eq!(s.state(), apart.state());
+
+        // One undo step.
+        s.undo().unwrap();
+        apart.undo().unwrap();
+        apart.undo().unwrap();
+        assert_same(&s, &apart);
+        assert_ne!(s.document(), &start);
+    }
+
+    #[test]
+    fn a_refused_join_keeps_the_drag_with_its_offset() {
+        let (mut s, centre, _) = dragging();
+        assert!(
+            s.end_drag_and_apply(&join(centre, EntityId::new(u64::MAX)))
+                .is_err()
+        );
+        let (mut apart, ..) = dragging();
+        apart.end_drag().unwrap();
+        assert_eq!(s.document(), apart.document());
+        assert_eq!(s.regions(), apart.regions());
+        assert_eq!(s.state(), apart.state());
+    }
+
+    fn colour(s: &Sketcher, at: Vec2) -> Option<crate::style::Fill> {
+        let region = s.regions().iter().find(|r| r.to_area().contains(at))?;
+        s.document().region_fills().get(&region.key).map(|f| f.fill)
+    }
+
+    /// A filled square with a line across it from `bottom` to `top`, the top
+    /// end being dragged to `to`, and a point to drop it on.
+    fn crossing(
+        top: Vec2,
+        to: Vec2,
+        drop: Vec2,
+        fills: &[(Vec2, [u8; 3])],
+    ) -> (Sketcher, EntityId, EntityId) {
+        let mut s = Sketcher::new(Document::new());
+        let corners =
+            [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| point(&mut s, x, y));
+        for k in 0..4 {
+            add(
+                &mut s,
+                Geom::Line {
+                    start: corners[k],
+                    end: corners[(k + 1) % 4],
+                },
+            );
+        }
+        let start = point(&mut s, 8.0, -5.0);
+        let end = point(&mut s, top.x, top.y);
+        add(&mut s, Geom::Line { start, end });
+        let target = point(&mut s, drop.x, drop.y);
+        for (at, rgb) in fills {
+            let key = s
+                .regions()
+                .iter()
+                .find(|r| r.to_area().contains(*at))
+                .unwrap()
+                .key
+                .clone();
+            s.apply(&Command::SetRegionFill {
+                regions: vec![key],
+                fill: Some(crate::region_fill::RegionFill::colour(*rgb)),
+            })
+            .unwrap();
+        }
+        s.begin_drag(end).unwrap();
+        s.drag_to(to).unwrap();
+        (s, end, target)
+    }
+
+    fn filled(rgb: [u8; 3]) -> Option<crate::style::Fill> {
+        Some(crate::region_fill::RegionFill::colour(rgb).fill)
+    }
+
+    const RED: [u8; 3] = [200, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 200];
+    const LEFT: Vec2 = Vec2::new(3.0, 15.0);
+    const RIGHT: Vec2 = Vec2::new(17.0, 15.0);
+
+    /// A drag that merges two areas, put right by the join it ends in: one
+    /// step, with each area keeping its own fill, as dragging and then
+    /// joining does.
+    #[test]
+    fn a_merge_the_join_undoes_keeps_both_fills() {
+        let make = || {
+            crossing(
+                Vec2::new(8.0, 25.0),
+                Vec2::new(8.0, 10.0),
+                Vec2::new(8.0, 40.0),
+                &[(LEFT, RED), (RIGHT, BLUE)],
+            )
+        };
+        let (mut s, end, target) = make();
+        s.end_drag_and_apply(&join(end, target)).unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(BLUE));
+        s.undo().unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(BLUE));
+
+        let (mut apart, end, target) = make();
+        apart.end_drag().unwrap();
+        // Merged, neither colour shows; the join brings both back.
+        assert_eq!(colour(&apart, LEFT), None);
+        apart.apply(&join(end, target)).unwrap();
+        s.redo().unwrap();
+        assert_same(&s, &apart);
+    }
+
+    /// A drag that splits an area, put right by the join: the area ends as it
+    /// began, the same as dragging and then joining.
+    #[test]
+    fn a_split_the_join_undoes_keeps_the_fill() {
+        let make = || {
+            crossing(
+                Vec2::new(8.0, -2.0),
+                Vec2::new(8.0, 25.0),
+                Vec2::new(9.0, -2.0),
+                &[(LEFT, RED)],
+            )
+        };
+        let (mut s, end, target) = make();
+        s.end_drag_and_apply(&join(end, target)).unwrap();
+        assert_eq!(colour(&s, LEFT), filled(RED));
+        assert_eq!(colour(&s, RIGHT), filled(RED));
+        let (mut apart, end, target) = make();
+        apart.end_drag().unwrap();
+        apart.apply(&join(end, target)).unwrap();
+        assert_same(&s, &apart);
     }
 }
