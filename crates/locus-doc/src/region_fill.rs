@@ -35,6 +35,15 @@ pub struct RegionFill {
 }
 
 impl RegionFill {
+    /// A stored "no fill", which hides one that would be passed on.
+    pub(crate) fn unfilled() -> Self {
+        Self {
+            fill: Fill::None,
+            opacity: 1.0,
+            gradient: None,
+        }
+    }
+
     /// A solid, opaque fill.
     #[must_use]
     pub const fn colour(c: [u8; 3]) -> Self {

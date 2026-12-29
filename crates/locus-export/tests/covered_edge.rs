@@ -210,6 +210,7 @@ fn a_joined_shape_under_a_circle() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         },
     })
     .unwrap();

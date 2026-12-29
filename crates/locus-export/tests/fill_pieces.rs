@@ -122,6 +122,7 @@ fn joined(follow: bool, operation: Operation) -> Joined {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: follow })

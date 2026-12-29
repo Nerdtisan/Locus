@@ -233,6 +233,7 @@ mod tests {
                 }),
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         );
         id
