@@ -3355,7 +3355,7 @@ mod tests {
         else {
             panic!("no curve");
         };
-        c.selection.items.set_all([curve]);
+        c.selection.handles = [curve].into();
         let mut seen = Vec::new();
         for _ in 0..4 {
             c.select_point_step(true, Units::Mm);
@@ -3859,6 +3859,82 @@ mod tests {
             c.set_tool(tool);
             assert_eq!(c.designate(at, true).on_curve, None, "{tool:?}");
         }
+    }
+
+    /// #1009: a drawing tool or a point drag looks past a Bézier's control
+    /// handle to what is behind it; Measure still reads it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_control_handle_is_no_snap_point() {
+        use crate::scene::Handle;
+        use crate::tools::Tool;
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.view.display.snap_grid = false;
+        let v = Vec2::new;
+        let point = |c: &mut AppState, pos| {
+            let id = EntityId::new(c.document().next_id());
+            assert!(c.apply_reporting(&Command::AddEntity {
+                layer: c.active_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: Geom::Point { pos },
+            }));
+            id
+        };
+        let p =
+            [v(-40.0, 0.0), v(0.0, 50.0), v(40.0, 60.0), v(80.0, 0.0)].map(|at| point(&mut c, at));
+        let curve = EntityId::new(c.document().next_id());
+        assert!(c.apply_reporting(&Command::AddEntity {
+            layer: c.active_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: Geom::Bezier {
+                start: p[0],
+                start_ctrl: p[1],
+                end_ctrl: p[2],
+                end: p[3],
+            },
+        }));
+        // A line under the first handle, its ends and middle far from it.
+        let (line, ..) = test_line(&mut c, v(-70.0, 50.0), v(20.0, 50.0));
+        let loose = point(&mut c, v(-60.0, -40.0));
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        let handle = c.doc.scene.items.iter().find(|i| i.id == p[1]).unwrap();
+        assert_eq!(handle.handle, Some(Handle::Control), "handles show");
+
+        let at = v(0.2, 50.1);
+        for tool in Tool::DRAWING {
+            c.set_tool(tool);
+            c.selection.handles = [curve].into();
+            c.rebuild();
+            let pick = c.designate(at, true);
+            if tool == Tool::Measure {
+                assert_eq!(pick.point, Some(p[1]), "Measure reads it");
+            } else {
+                assert_eq!(pick.point, None, "{tool:?}");
+                let curves = !matches!(tool, Tool::ArcTangent | Tool::EllipseBox | Tool::OvoidBox);
+                assert_eq!(pick.on_curve == Some(line), curves, "{tool:?}");
+            }
+        }
+        // A curve's own end still snaps.
+        c.set_tool(Tool::Line);
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        assert_eq!(c.designate(v(80.1, 0.1), true).point, Some(p[3]));
+
+        c.set_tool(Tool::Select);
+        c.selection.handles = [curve].into();
+        c.rebuild();
+        snapped_drag(&mut c, loose, v(-60.0, -40.0), at);
+        let joined_to_handle = c
+            .document()
+            .constraints()
+            .values()
+            .any(|k| format!("{k:?}").contains(&format!("{:?}", p[1])));
+        assert!(!joined_to_handle, "the drag joined the handle");
+        assert!(c.document().entity(loose).is_some(), "not merged into it");
     }
 
     /// Regression (#859): a rectangle drawn and dragged beside a fan of short

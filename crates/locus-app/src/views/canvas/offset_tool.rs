@@ -371,20 +371,35 @@ impl AppState {
     }
 
     /// The hovered curve as the Offset tool shows it: whether it is lit
-    /// itself, and the joined shape lit in its place (#994).
-    pub(super) fn offset_hover(&self) -> (Option<EntityId>, Option<BooleanId>) {
+    /// itself, and what is lit in its place, the whole of a joined shape or
+    /// of an offset, as a click picks all of it (#994).
+    pub(super) fn offset_hover(&self) -> (Option<EntityId>, Vec<Shape>) {
         let hover = self.selection.hover;
+        let as_is = (hover, Vec::new());
         if self.modify() != Some(Modify::Offset) {
-            return (hover, None);
+            return as_is;
         }
         let Some((id, at)) = hover.zip(self.tools.offset_at) else {
-            return (hover, None);
+            return as_is;
         };
         match self.offset_target(id, at) {
-            Target::Joined(of, ..) => (None, Some(of)),
-            Target::Hidden => (None, None),
-            Target::Offset(_) | Target::Curve => (hover, None),
+            Target::Joined(of, ..) => (None, self.joined_outline(of).collect()),
+            Target::Hidden => (None, Vec::new()),
+            Target::Offset(rid) => (None, self.offset_outline(rid)),
+            Target::Curve => as_is,
         }
+    }
+
+    /// Every curve of offset `rid` as drawn.
+    fn offset_outline(&self, rid: RecipeId) -> Vec<Shape> {
+        let doc = self.doc.sketcher.document();
+        self.doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| doc.driven_by(i.id) == Some(rid) && !matches!(i.shape, Shape::Point(_)))
+            .map(|i| i.shape)
+            .collect()
     }
 
     /// A click with the Offset tool on curve `id` at `at`: pick an existing
@@ -1410,7 +1425,7 @@ mod tests {
         let outer = a - Vec2::new(120.0, 0.0);
         let inner = a + Vec2::new(120.0, 0.0);
         let (lit, shape) = hover(&mut c, outer);
-        assert!(lit.is_some() && shape.is_none(), "no joined shape yet");
+        assert!(lit.is_some() && shape.is_empty(), "no joined shape yet");
         let targets = c
             .doc
             .sketcher
@@ -1423,8 +1438,49 @@ mod tests {
         }));
         c.set_modify(Modify::Offset);
         let (lit, shape) = hover(&mut c, outer);
-        assert!(lit.is_none() && shape.is_some(), "the joined shape");
-        assert_eq!(hover(&mut c, inner), (None, None), "a hidden line");
+        assert!(lit.is_none() && !shape.is_empty(), "the joined shape");
+        let (lit, shape) = hover(&mut c, inner);
+        assert!(lit.is_none() && shape.is_empty(), "a hidden line");
+    }
+
+    /// #994: over an offset the whole of it lights, not the curve under
+    /// the pointer, as a click picks the offset.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_hover_lights_the_whole_offset() {
+        let a = Vec2::new(-90.0, 0.0);
+        let mut c = two_circles(a, a + Vec2::new(167.0, 0.0));
+        let targets = c
+            .doc
+            .sketcher
+            .regions()
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        assert!(c.apply_reporting(&Command::AddBoolean {
+            boolean: union_of(targets, false),
+        }));
+        c.set_modify(Modify::Offset);
+        // Offset the joined shape, then hover one of the offset's curves.
+        let tol = c.view.tol_pt / c.view.camera.pt_per_mm;
+        let outer = a - Vec2::new(120.0, 0.0);
+        let id = crate::hit::pick_curve(&c.doc.scene.items, outer, tol).unwrap();
+        c.offset_click(id, outer, Units::Mm);
+        c.tools.corner.text.offset = "10".to_owned();
+        assert!(c.offset_ok(Units::Mm), "{:?}", c.doc.notice);
+        let out = outer - Vec2::new(10.0, 0.0);
+        c.selection.hover = crate::hit::pick_curve(&c.doc.scene.items, out, tol);
+        c.tools.offset_at = Some(out);
+        let doc = c.document();
+        let rid = doc.driven_by(c.selection.hover.unwrap()).unwrap();
+        let pieces = doc.recipe(rid).unwrap().instances().count();
+        let (lit, shape) = c.offset_hover();
+        assert!(
+            lit.is_none() && shape.len() >= 2,
+            "{} of {pieces}",
+            shape.len()
+        );
+        assert_eq!(shape, c.offset_outline(rid));
     }
 
     /// #336: pressing the handle on the offset curve and dragging it, in

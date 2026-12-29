@@ -577,9 +577,7 @@ impl AppState {
             self.draw_corner_preview(&frame, m);
             self.draw_corner_handles(&frame, m);
         }
-        if let Some(of) = lit_shape {
-            frame.draw_lit(&self.joined_outline(of).collect::<Vec<_>>());
-        }
+        frame.draw_lit(&lit_shape);
         self.draw_offset_draft(&frame);
         self.draw_offset_edit(&frame);
         if self.modify() == Some(Modify::Width) {

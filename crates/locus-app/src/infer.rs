@@ -8,7 +8,7 @@
 //! result is a [`Pick`]: an adjusted position plus the hints that become
 //! constraints in the same command as the shape (SPEC §11).
 
-use crate::scene::{Item, Shape};
+use crate::scene::{Handle, Item, Shape};
 use crate::tools::{Host, LineHint, Pick, Tool};
 use locus_doc::EntityId;
 use locus_geom::{Cubic, SOLVER_TOL, Vec2};
@@ -54,17 +54,21 @@ pub struct Anchor {
 }
 
 /// The items a pick may land on: all of them, less any a point drag leaves
-/// out. A view, so a drag copies nothing on each movement (#732).
+/// out, and less Bézier control handles, which only Measure reads: a line
+/// snapped to one would share the handle's point and reshape the curve when
+/// moved (#1009). A view, so a drag copies nothing on each movement (#732).
 #[derive(Clone, Copy)]
 struct Snappable<'a> {
     items: &'a [Item],
     skip: Option<&'a BTreeSet<EntityId>>,
+    handles: bool,
 }
 
 impl<'a> Snappable<'a> {
     fn iter(self) -> impl Iterator<Item = &'a Item> {
         self.items
             .iter()
+            .filter(move |i| self.handles || i.handle != Some(Handle::Control))
             .filter(move |i| self.skip.is_none_or(|s| !s.contains(&i.id)))
     }
 }
@@ -83,7 +87,11 @@ pub fn infer(
     cursor: Vec2,
 ) -> Pick {
     pick(
-        Snappable { items, skip: None },
+        Snappable {
+            items,
+            skip: None,
+            handles: tool == Tool::Measure,
+        },
         opts,
         tool,
         anchor,
@@ -98,6 +106,7 @@ pub fn infer_drag(items: &[Item], skip: &BTreeSet<EntityId>, opts: Options, curs
     let items = Snappable {
         items,
         skip: Some(skip),
+        handles: false,
     };
     pick(items, opts, Tool::Select, None, true, cursor)
 }
