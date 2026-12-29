@@ -1142,19 +1142,11 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         crate::views::ribbon::show(ui, &self.registry, &mut cx, &mut self.toolbar);
     }
 
-    /// The active tool's options and the next click's prompt.
+    /// The Paint brush's settings, when the Inspector isn't showing them.
+    /// No other tool has options of its own here, so nothing else opens the
+    /// bar (#1016).
     fn options_bar(&mut self, ui: &mut egui::Ui) {
-        let palette = self.tab_on_show(Tab::Palette);
-        let inspector = self.tab_on_show(Tab::Inspector);
-        ui.horizontal_wrapped(|ui| {
-            // The palette holds the tool options and the Inspector the Paint
-            // brush's; unless one is really on show its options stay here.
-            if !palette {
-                self.state.tool_options_ui(ui, !inspector);
-            } else if !inspector && self.state.tool() == crate::tools::Tool::Paint {
-                self.state.paint_options_ui(ui);
-            }
-        });
+        ui.horizontal_wrapped(|ui| self.state.tool_options_ui(ui, true));
     }
 
     /// The drawing is only drawn after the keys are read, so a key pressed
@@ -1663,9 +1655,7 @@ impl eframe::App for App {
             .frame(crate::theme::bar(ui, tk.panel_2))
             .show(ui, |ui| self.app_bar(ui));
         egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui));
-        if !self.tab_on_show(Tab::Palette)
-            || (self.state.tool() == crate::tools::Tool::Paint && !self.tab_on_show(Tab::Inspector))
-        {
+        if self.state.tool() == crate::tools::Tool::Paint && !self.tab_on_show(Tab::Inspector) {
             egui::Panel::top("options").show(ui, |ui| self.options_bar(ui));
         }
         self.shell_requests(ui.ctx());
@@ -2806,6 +2796,82 @@ mod clicks {
                     bar.iter().any(|n| n.2.contains(said)),
                     "{width}: no {said} in {bar:?}"
                 );
+            }
+        }
+    }
+
+    /// With the Sketch Palette out of sight the options bar opens only when
+    /// it has something to carry: the Paint brush's settings, while the
+    /// Inspector isn't showing them (#1016).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_options_bar_is_never_empty() {
+        use crate::layout::Tab;
+        use egui::epaint::Shape;
+        use egui_dock::{TabDestination, TabInsert};
+        fn texts(rig: &mut Rig) -> Vec<(String, f32)> {
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+            rig.frame(Vec::new())
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect()
+        }
+        // How far down the drawing starts: the bar pushes it.
+        let top = |t: &[(String, f32)]| {
+            // The last one: the ribbon has a SKETCH tab above the bar.
+            t.iter().rfind(|(s, _)| s == "SKETCH").map(|(_, y)| *y)
+        };
+        let tools = [Tool::Select, Tool::Measure, Tool::Paint]
+            .into_iter()
+            .chain(Tool::DRAWING);
+        for tool in tools {
+            for layout in ["covered", "palette closed", "both closed"] {
+                let mut rig = Rig::new();
+                rig.app.state = crate::state::AppState::default();
+                let without = top(&texts(&mut rig)).expect("the drawing's tab");
+                match layout {
+                    "covered" => {
+                        let pal = rig.app.dock.find_tab(&Tab::Palette).expect("palette");
+                        let insp = rig.app.dock.find_tab(&Tab::Inspector).expect("inspector");
+                        rig.app.dock.move_tab(
+                            insp,
+                            TabDestination::Node(pal.node_path(), TabInsert::Append),
+                        );
+                        let insp = rig.app.dock.find_tab(&Tab::Inspector).expect("inspector");
+                        rig.app.dock.set_active_tab(insp).expect("on show");
+                    }
+                    "palette closed" => rig.app.toggle_tab(Tab::Palette),
+                    _ => {
+                        rig.app.toggle_tab(Tab::Palette);
+                        rig.app.toggle_tab(Tab::Inspector);
+                    }
+                }
+                rig.app.state.set_tool(tool);
+                let t = texts(&mut rig);
+                let bar = top(&t).expect("the drawing's tab") > without;
+                let wanted = tool == Tool::Paint && layout == "both closed";
+                assert_eq!(bar, wanted, "{tool:?}, {layout}: {t:?}");
+                if tool == Tool::Paint {
+                    let shown = t.iter().filter(|(s, _)| s == "Speed affects width").count();
+                    assert_eq!(shown, 1, "{layout}: {t:?}");
+                }
+                // A tool that grows options of its own must open the bar too.
+                if tool != Tool::Paint {
+                    let mut size = egui::Vec2::ZERO;
+                    let _ = egui::Context::default()
+                        .run_ui(egui::RawInput::default(), |ui| {
+                            let own = ui.scope(|ui| rig.app.state.tool_options_ui(ui, false));
+                            size = own.response.rect.size();
+                        })
+                        .cleared();
+                    assert_eq!(size, egui::Vec2::ZERO, "{tool:?} has options");
+                }
             }
         }
     }
@@ -8955,6 +9021,60 @@ mod clicks {
                     let below = below.unwrap_or_else(|| panic!("{picked}: {t:?}"));
                     assert!(y("Paint brush") < Some(below), "{picked}");
                 }
+            }
+        }
+    }
+
+    /// The Paint brush's Smoothing number stays whole in the Inspector, at its
+    /// default width and as narrow as the dock lets it get, at the top and in
+    /// Style (#1015).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_smoothing_number_fits_in_the_inspector() {
+        use crate::layout::Tab;
+        use egui::epaint::Shape;
+        for narrow in [false, true] {
+            for picked in ["nothing", "layer"] {
+                let mut rig = Rig::new();
+                rig.size = vec2(1280.0, 832.0);
+                rig.app.state = crate::state::AppState::default();
+                rig.frame(Vec::new());
+                rig.app.state.set_tool(Tool::Paint);
+                rig.app.state.tools.paint.smoothing = 37.0_f64;
+                if picked == "layer" {
+                    let layer = rig.app.state.document().layers().keys().next();
+                    rig.app.state.view.browser_layer = Some(*layer.expect("a layer"));
+                }
+                if narrow {
+                    let at = rig.app.dock.find_tab(&Tab::Inspector).expect("inspector");
+                    let column = at.node_path().node.parent().expect("the column");
+                    let row = column.parent().expect("the row");
+                    match &mut rig.app.dock.main_surface_mut()[row] {
+                        egui_dock::Node::Horizontal(split) => split.fraction = 0.99,
+                        _ => panic!("the column is beside the drawing"),
+                    }
+                }
+                let mut out = rig.frame(Vec::new());
+                for _ in 0..4 {
+                    out = rig.frame(Vec::new());
+                }
+                let number = out.shapes.iter().find_map(|c| match &c.shape {
+                    Shape::Text(t) if t.galley.text() == "37" => {
+                        Some((t.visual_bounding_rect().center().x, c.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (middle, pane) = number.expect("the number is drawn");
+                let edge = pane.right();
+                if narrow {
+                    assert!(pane.width() < 200.0, "not narrow: {pane:?}");
+                }
+                let half = rig.ctx.global_style().spacing.interact_size.x / 2.0;
+                assert!(
+                    middle + half <= edge,
+                    "{picked}, narrow {narrow}: the box ends at {} past {edge}",
+                    middle + half
+                );
             }
         }
     }

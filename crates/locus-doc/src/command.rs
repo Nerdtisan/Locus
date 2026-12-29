@@ -799,6 +799,7 @@ fn refuse_loop(doc: &Document, node: crate::depends::Node) -> Result<(), DocErro
 /// rolls `patches` back.
 fn exec(
     doc: &mut Document,
+    regions: &mut crate::regions::RegionCache,
     cmd: &Command,
     patches: &mut Vec<Patch>,
     out: &mut Applied,
@@ -1633,6 +1634,7 @@ fn exec(
                     let mut added = Applied::default();
                     exec(
                         doc,
+                        regions,
                         &Command::AddEntity {
                             layer: g.layer,
                             construction: false,
@@ -1647,7 +1649,7 @@ fn exec(
                 }
             }
             if let Some(d) = delete {
-                exec(doc, &d, patches, &mut Applied::default())?;
+                exec(doc, regions, &d, patches, &mut Applied::default())?;
             }
         }
         Command::InsertDrawing { text, offset } => {
@@ -1655,7 +1657,7 @@ fn exec(
         }
         Command::Compound { commands, .. } => {
             for c in commands {
-                exec(doc, c, patches, out)?;
+                exec(doc, regions, c, patches, out)?;
             }
         }
         Command::AddBoolean { boolean } => {
@@ -1741,10 +1743,11 @@ fn exec(
                 .clone();
             if before.follow.is_some() != *on {
                 let follow = if *on {
-                    let mut cache = crate::regions::RegionCache::default();
-                    let regions = crate::regions::regions_with(doc, &mut cache);
-                    let shapes = crate::shapes::Shapes::find(doc, &regions, cache.curves());
-                    let mut f = crate::follow::of(doc, &regions, &shapes, &before)
+                    // Layers whose curves are as the caller last searched
+                    // them aren't searched again (#865).
+                    let found = crate::regions::regions_with(doc, regions);
+                    let shapes = crate::shapes::Shapes::find(doc, &found, regions.curves());
+                    let mut f = crate::follow::of(doc, &found, &shapes, &before)
                         .map_err(|e| DocError::Invalid(e.to_string()))?;
                     if let Some(p) = &before.picked {
                         crate::follow::without_later(&mut f, p);
@@ -2901,9 +2904,18 @@ pub struct Editor {
     failures: BTreeMap<RecipeId, String>,
     /// Whether the last command or drag made the newest undo step.
     stepped: bool,
+    /// The regions a command may reuse rather than search for: whoever
+    /// keeps them lends them for the call ([`Self::lend_regions`]).
+    regions: crate::regions::RegionCache,
 }
 
 impl Editor {
+    /// Swaps `cache` for the one commands search with: call before and
+    /// after, so it comes back.
+    pub(crate) fn lend_regions(&mut self, cache: &mut crate::regions::RegionCache) {
+        std::mem::swap(&mut self.regions, cache);
+    }
+
     #[must_use]
     pub fn new(doc: Document) -> Self {
         Self {
@@ -2916,6 +2928,7 @@ impl Editor {
             runner: None,
             failures: BTreeMap::new(),
             stepped: false,
+            regions: crate::regions::RegionCache::default(),
         }
     }
 
@@ -2956,7 +2969,14 @@ impl Editor {
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
         let next_before = self.doc.next_id;
-        if let Err(e) = exec(&mut self.doc, cmd, &mut patches, &mut out).and_then(|()| {
+        if let Err(e) = exec(
+            &mut self.doc,
+            &mut self.regions,
+            cmd,
+            &mut patches,
+            &mut out,
+        )
+        .and_then(|()| {
             follow_mirrors(&mut self.doc, &mut patches);
             regenerate_all(&mut self.doc, &mut patches, self.runner.as_deref())
                 .map(|f| failures = Some(f))
@@ -3125,24 +3145,30 @@ impl Editor {
         let mut patches = Vec::new();
         let mut out = Applied::default();
         let mut failures: Option<BTreeMap<RecipeId, String>> = None;
-        let result = exec(&mut self.doc, cmd, &mut patches, &mut out)
-            .map(|()| follow_mirrors(&mut self.doc, &mut patches))
-            .and_then(|()| solve(&self.doc, SolvePhase::Main))
-            .and_then(|sol| match sol {
-                Some(sol) => solution_patches(&mut self.doc, &sol, &mut patches),
-                None => Ok(()),
-            })
-            .and_then(|()| {
-                regenerate_all(&mut self.doc, &mut patches, self.runner.as_deref())
-                    .map(|f| failures = Some(f))
-            })
-            // Phase 2 (ADR 0015): constraints that touch pattern instances,
-            // solved with the freshly regenerated pattern held fixed.
-            .and_then(|()| solve(&self.doc, SolvePhase::Late))
-            .and_then(|sol| match sol {
-                Some(sol) => solution_patches(&mut self.doc, &sol, &mut patches),
-                None => Ok(()),
-            });
+        let result = exec(
+            &mut self.doc,
+            &mut self.regions,
+            cmd,
+            &mut patches,
+            &mut out,
+        )
+        .map(|()| follow_mirrors(&mut self.doc, &mut patches))
+        .and_then(|()| solve(&self.doc, SolvePhase::Main))
+        .and_then(|sol| match sol {
+            Some(sol) => solution_patches(&mut self.doc, &sol, &mut patches),
+            None => Ok(()),
+        })
+        .and_then(|()| {
+            regenerate_all(&mut self.doc, &mut patches, self.runner.as_deref())
+                .map(|f| failures = Some(f))
+        })
+        // Phase 2 (ADR 0015): constraints that touch pattern instances,
+        // solved with the freshly regenerated pattern held fixed.
+        .and_then(|()| solve(&self.doc, SolvePhase::Late))
+        .and_then(|sol| match sol {
+            Some(sol) => solution_patches(&mut self.doc, &sol, &mut patches),
+            None => Ok(()),
+        });
         if let Err(e) = result {
             for p in patches.iter().rev() {
                 p.set(&mut self.doc, false);

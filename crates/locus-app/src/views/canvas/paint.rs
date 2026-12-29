@@ -381,12 +381,7 @@ impl AppState {
         // Whose options these are, so the row is easy to find.
         ui.label(egui::RichText::new("Paint brush").strong());
         let p = &mut self.tools.paint;
-        ui.label("Smoothing");
-        crate::theme::slider(
-            ui,
-            egui::Slider::new(&mut p.smoothing, 0.0..=100.0).integer(),
-        )
-        .on_hover_text("How much the stroke evens out your hand: 0 follows it exactly");
+        smoothing_ui(ui, &mut p.smoothing);
         crate::theme::checkbox(ui, &mut p.contour, "Contour").on_hover_text(
             "Add the stroke's outline as a closed shape instead of a path with a width",
         );
@@ -394,6 +389,35 @@ impl AppState {
             .on_hover_text("With a mouse, a fast stroke comes out a little thinner");
     }
 }
+
+/// The Smoothing slider with its label and number, whole in a narrow pane
+/// (#1015): on a row of their own when the current one is too short, with a
+/// shorter slider when even that is.
+fn smoothing_ui(ui: &mut egui::Ui, value: &mut f64) {
+    // The pane, not the content: a wide row elsewhere makes the content wider.
+    let right = ui.max_rect().right().min(ui.clip_rect().right());
+    let usual = ui.spacing().slider_width;
+    let gap = ui.spacing().item_spacing.x;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label = ui
+        .painter()
+        .layout_no_wrap("Smoothing".to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x;
+    let beside = label + gap + gap + ui.spacing().interact_size.x;
+    if ui.cursor().left() + beside + usual > right && ui.cursor().left() > ui.max_rect().left() {
+        ui.end_row();
+    }
+    ui.label("Smoothing");
+    let room = right - ui.max_rect().left() - beside;
+    ui.spacing_mut().slider_width = usual.min(room).max(MIN_SLIDER);
+    crate::theme::slider(ui, egui::Slider::new(value, 0.0..=100.0).integer())
+        .on_hover_text("How much the stroke evens out your hand: 0 follows it exactly");
+    ui.spacing_mut().slider_width = usual;
+}
+
+/// Below this a slider can no longer be dragged to a value.
+const MIN_SLIDER: f32 = 40.0;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // fixtures built in the test
