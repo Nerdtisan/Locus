@@ -32,6 +32,8 @@ mod corner_dialog;
 mod corner_handle;
 pub(crate) mod cover;
 pub(crate) mod dialog;
+#[cfg(test)]
+mod enter_tests;
 mod gradient_handles;
 mod group_drag;
 pub(crate) mod images;

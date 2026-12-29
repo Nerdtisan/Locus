@@ -69,6 +69,38 @@ pub(crate) fn esc_enter(ctx: &egui::Context, on_canvas: bool, esc_here: bool) ->
     })
 }
 
+/// Where [`field_enter`] notes the field Enter was typed in.
+fn entered_id() -> egui::Id {
+    egui::Id::unique("command-dialog-enter")
+}
+
+/// Call on each of a dialog's value fields: Enter typed in it applies the
+/// dialog (#1028), which [`take_enter`] then says. The key is consumed, so
+/// nothing else acts on it.
+pub(crate) fn field_enter(ui: &Ui, field: &egui::Response) {
+    use egui::{Key, Modifiers};
+    if field.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        ui.data_mut(|d| d.insert_temp(entered_id(), field.id));
+    }
+}
+
+/// The field Enter was typed in since the last call, if any.
+pub(crate) fn take_enter(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data_mut(|d| {
+        let field = d.get_temp(entered_id());
+        d.remove::<egui::Id>(entered_id());
+        field
+    })
+}
+
+/// After applying: a refused value keeps its field, keys and all, as the
+/// other value boxes do.
+pub(crate) fn keep_refused(ctx: &egui::Context, field: Option<egui::Id>, applied: bool) {
+    if let Some(id) = field.filter(|_| !applied) {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
 /// What a dialog shows in its header.
 pub(crate) struct Header<'a> {
     /// The ribbon action whose icon heads the dialog (`views::icons`).

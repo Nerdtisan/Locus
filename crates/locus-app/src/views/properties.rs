@@ -1116,7 +1116,8 @@ impl AppState {
             .filter_map(|c| match (crate::scene::glyph_symbol(c), c.dimension()) {
                 (Some(s), _) => Some(s.name.to_owned()),
                 (None, Some(d)) => Some(format!("Dimension {}", units.format_len(d.value))),
-                (None, None) => None,
+                // A join has no symbol: the Browser's own words (#1024).
+                (None, None) => Some(crate::constrain::describe(doc, c, units)),
             })
             .collect();
         let n = names.len();
@@ -1889,5 +1890,108 @@ abcd"
             .map(|(_, e)| kind_name(&e.geom))
             .collect();
         assert!(names.contains("Line") && names.contains("Circle"));
+    }
+
+    /// Two points joined onto one end of a line, and the ids of the three.
+    fn joined() -> (AppState, [EntityId; 3]) {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let mut add = |geom| {
+            let cmd = locus_doc::Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            };
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        };
+        let point = |x, y| locus_doc::Geom::Point {
+            pos: locus_geom::Vec2::new(x, y),
+        };
+        let (start, end) = (add(point(0.0, 0.0)), add(point(10.0, 0.0)));
+        add(locus_doc::Geom::Line { start, end });
+        let (p, q) = (add(point(10.0, 0.0)), add(point(10.0, 0.0)));
+        for other in [p, q] {
+            c.doc
+                .sketcher
+                .apply(&locus_doc::Command::AddConstraint {
+                    constraint: locus_doc::Constraint::Coincident { a: other, b: end },
+                })
+                .unwrap();
+        }
+        c.rebuild();
+        (c, [end, p, q])
+    }
+
+    /// What the Constraints section says for the selection.
+    fn constraint_texts(c: &AppState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                c.constraints_section(ui, Units::Mm);
+            })
+            .cleared();
+        crate::testutil::texts_of(&out.shapes)
+            .into_iter()
+            .map(|t| t.0)
+            .collect()
+    }
+
+    /// #1024: a join is listed and counted, in the Browser's words, each
+    /// once.
+    #[test]
+    fn joins_are_listed_and_counted_in_the_browsers_words() {
+        let (mut c, [end, p, _]) = joined();
+        let doc = c.doc.sketcher.document();
+        let words: Vec<String> = doc
+            .constraints()
+            .values()
+            .map(|k| crate::constrain::describe(doc, k, Units::Mm))
+            .collect();
+        assert_eq!(words.len(), 2);
+        for (picked, want) in [
+            (vec![p], &words[..1]),
+            (vec![end], &words[..]),
+            (vec![end, p], &words[..]),
+        ] {
+            c.selection.items.set_all(picked);
+            let said = constraint_texts(&c);
+            assert!(said.contains(&want.len().to_string()), "{said:?}");
+            let listed = said.join(" ");
+            for w in want {
+                assert_eq!(listed.matches(w.as_str()).count(), 1, "{w} in {said:?}");
+            }
+        }
+    }
+
+    /// What the change does to ordinary shapes: a rectangle's corners are
+    /// one point each, so nothing new is listed for it.
+    #[test]
+    fn a_rectangle_gains_no_joins() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(crate::tools::Tool::RectCorner);
+        for p in [(0.0, 0.0), (20.0, 10.0)] {
+            c.tool_event(
+                crate::tool::ToolEvent::Click(crate::tools::Pick::free(locus_geom::Vec2::new(
+                    p.0, p.1,
+                ))),
+                None,
+                Units::Mm,
+            );
+        }
+        c.set_tool(crate::tools::Tool::Select);
+        let kinds: Vec<_> = c
+            .doc
+            .sketcher
+            .document()
+            .constraints()
+            .values()
+            .map(|k| k.name())
+            .collect();
+        eprintln!("rectangle: {kinds:?}");
+        assert!(!kinds.contains(&"coincident"), "{kinds:?}");
+        c.select_all();
+        eprintln!("select all: {:?}", constraint_texts(&c));
     }
 }
