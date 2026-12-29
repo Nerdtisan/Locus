@@ -313,6 +313,9 @@ impl AppState {
         self.set_modify(Modify::Transform(TransformMode::Move));
         self.tools.transform.reset();
         self.view.focus_canvas = true;
+        // With the hand button on, Enter and Esc would not do what the
+        // panel says (#1006).
+        self.view.pan_mode = false;
         self.tools.placing = Some(Placing {
             source,
             offset,
@@ -1151,6 +1154,110 @@ mod tests {
         c.begin_place_picture(cmd).unwrap();
         frame(&mut c, &ctx, Vec::new());
         assert!(picture_middle(&c).distance(Vec2::ZERO) < 1e-9);
+    }
+
+    type Insert = fn(&mut AppState);
+
+    /// Each way of inserting something, into a drawing that has a rectangle.
+    fn inserts() -> [(&'static str, Insert); 3] {
+        [
+            ("drawing", |c| {
+                let other = rectangle(Vec2::new(600.0, 300.0), Vec2::new(22.0, 12.0));
+                c.begin_place(text_of(&other)).unwrap();
+            }),
+            ("reference", |c| {
+                c.begin_place_reference("t.svg".into(), box_shapes(Vec2::ZERO))
+                    .unwrap();
+            }),
+            ("picture", |c| {
+                let cmd = picture(c, false);
+                c.begin_place_picture(cmd).unwrap();
+            }),
+        ]
+    }
+
+    /// #1006: starting to place turns the hand button off, so that Enter
+    /// keeps it and one Esc removes it, as the panel says.
+    #[test]
+    fn placing_turns_the_hand_button_off() {
+        for (what, insert) in inserts() {
+            for key in [egui::Key::Enter, egui::Key::Escape] {
+                let (mut c, ctx) = open();
+                let before = held(c.document());
+                c.view.pan_mode = true;
+                insert(&mut c);
+                frame(&mut c, &ctx, Vec::new());
+                assert!(!c.view.pan_mode, "{what}");
+                press(&mut c, &ctx, key);
+                assert!(c.tools.placing.is_none(), "{what} {key:?}");
+                assert_eq!(c.modify(), None, "{what} {key:?}");
+                let gone = held(c.document()) == before;
+                assert_eq!(gone, key == egui::Key::Escape, "{what} {key:?}");
+            }
+        }
+    }
+
+    /// #1006: turned on again to look around, it leaves Enter to the panel;
+    /// Esc turns it off first, and only then removes.
+    #[test]
+    fn enter_reaches_move_with_the_hand_button_on() {
+        for (what, insert) in inserts() {
+            let (mut c, ctx) = open();
+            let before = held(c.document());
+            insert(&mut c);
+            frame(&mut c, &ctx, Vec::new());
+            c.view.pan_mode = true;
+            let middle = c.view.rect.center();
+            frame(&mut c, &ctx, vec![egui::Event::PointerMoved(middle)]);
+            // A drag only moves the view.
+            let view = c.view.camera.center;
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let to = middle + egui::vec2(60.0, 40.0);
+            for e in [
+                button(middle, true),
+                egui::Event::PointerMoved(to),
+                button(to, false),
+            ] {
+                frame(&mut c, &ctx, vec![e]);
+            }
+            assert!(c.view.camera.center != view, "{what}");
+            assert_eq!((c.tools.transform.dx, c.tools.transform.dy), (0.0, 0.0));
+            press(&mut c, &ctx, egui::Key::Enter);
+            assert!(c.tools.placing.is_none(), "{what}");
+            assert!(held(c.document()) != before, "{what}");
+
+            let (mut c, ctx) = open();
+            insert(&mut c);
+            frame(&mut c, &ctx, Vec::new());
+            c.view.pan_mode = true;
+            let middle = c.view.rect.center();
+            frame(&mut c, &ctx, vec![egui::Event::PointerMoved(middle)]);
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert!(!c.view.pan_mode && placing_tool(&c), "{what}");
+            press(&mut c, &ctx, egui::Key::Escape);
+            assert!(c.tools.placing.is_none(), "{what}");
+            assert_eq!(held(c.document()), before, "{what}");
+        }
+    }
+
+    /// #1006: the same for another panel that waits for Enter.
+    #[test]
+    fn enter_reaches_pattern_with_the_hand_button_on() {
+        let (mut c, ctx) = open();
+        let ids: Vec<_> = c.document().entities().iter().map(|(id, _)| id).collect();
+        c.select_entities(&ids);
+        c.set_modify(Modify::Pattern(false));
+        frame(&mut c, &ctx, Vec::new());
+        c.view.pan_mode = true;
+        let middle = c.view.rect.center();
+        frame(&mut c, &ctx, vec![egui::Event::PointerMoved(middle)]);
+        press(&mut c, &ctx, egui::Key::Enter);
+        assert_eq!(c.document().recipes().len(), 1, "{:?}", c.doc.notice);
     }
 
     /// A 24 by 14 mm box, not the size of the one already drawn, `at` its corner.
