@@ -620,15 +620,14 @@ impl AppState {
                         for (name, v) in [("X distance", &mut t.dx), ("Y distance", &mut t.dy)] {
                             dialog::row(ui, name, |ui| {
                                 let mut shown = *v / scale;
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut shown)
-                                            .speed(0.1)
-                                            .max_decimals(4)
-                                            .suffix(suffix),
-                                    )
-                                    .changed()
-                                {
+                                let r = ui.add(
+                                    egui::DragValue::new(&mut shown)
+                                        .speed(0.1)
+                                        .max_decimals(4)
+                                        .suffix(suffix),
+                                );
+                                dialog::field_enter(ui, &r);
+                                if r.changed() {
                                     *v = shown * scale;
                                 }
                             });
@@ -671,12 +670,13 @@ impl AppState {
                         });
                         if mode == TransformMode::Rotate {
                             dialog::row(ui, "Angle", |ui| {
-                                ui.add(
+                                let r = ui.add(
                                     egui::DragValue::new(&mut t.angle_deg)
                                         .speed(1.0)
                                         .max_decimals(3)
                                         .suffix("°"),
                                 );
+                                dialog::field_enter(ui, &r);
                             });
                         } else if reference.is_some() {
                             // References scale uniformly or freely (#463).
@@ -686,13 +686,14 @@ impl AppState {
                                 )
                             });
                             let factor = |ui: &mut egui::Ui, v: &mut f64| {
-                                ui.add(
+                                let r = ui.add(
                                     egui::DragValue::new(v)
                                         .range(0.001..=1000.0)
                                         .speed(0.01)
                                         .max_decimals(4),
-                                )
-                                .changed()
+                                );
+                                dialog::field_enter(ui, &r);
+                                r.changed()
                             };
                             if t.uniform {
                                 if dialog::row(ui, "Scale factor", |ui| factor(ui, &mut t.factor)) {
@@ -705,12 +706,13 @@ impl AppState {
                             }
                         } else {
                             dialog::row(ui, "Scale factor", |ui| {
-                                ui.add(
+                                let r = ui.add(
                                     egui::DragValue::new(&mut t.factor)
                                         .range(0.001..=1000.0)
                                         .speed(0.01)
                                         .max_decimals(4),
                                 );
+                                dialog::field_enter(ui, &r);
                             });
                         }
                     }
@@ -746,10 +748,13 @@ impl AppState {
             self.accept_place();
             self.clear_selection();
         }
+        let field = dialog::take_enter(ui.ctx());
         if let Some(m) = next {
             self.set_modify(Modify::Transform(m));
-        } else if ok {
+        } else if ok || (field.is_some() && has_target) {
             self.transform_ok(mode, units);
+            let applied = self.modify() != Some(Modify::Transform(mode));
+            dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel {
             self.cancel_place();
             self.tools.transform.reset();

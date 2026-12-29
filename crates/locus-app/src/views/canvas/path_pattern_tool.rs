@@ -287,6 +287,7 @@ impl AppState {
                         .add(egui::TextEdit::singleline(text).desired_width(64.0))
                         .on_hover_text("A number, or an expression over parameters");
                     crate::theme::drag_text(ui, &r, text, step);
+                    super::dialog::field_enter(ui, &r);
                 };
                 row(ui, "Spread", |ui| {
                     let opts = [(false, "Count"), (true, "Spacing")];
@@ -344,8 +345,10 @@ impl AppState {
             self.clear_selection();
             self.tools.path_pattern.objects = true;
         }
-        if ok {
-            self.path_pattern_ok(units);
+        let field = super::dialog::take_enter(ui.ctx());
+        if ok || field.is_some() {
+            let applied = self.path_pattern_ok(units);
+            super::dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel {
             self.set_tool(crate::tools::Tool::Select);
         }

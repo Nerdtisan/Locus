@@ -795,9 +795,7 @@ impl AppState {
                             }
                             let step = crate::theme::DragStep::length(units, -1e6);
                             crate::theme::drag_text(ui, &r, &mut c.text.offset, step);
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                ok = true;
-                            }
+                            super::dialog::field_enter(ui, &r);
                             r.on_hover_text("A number, or an expression over parameters; + grows a closed chain or goes left");
                             ui.weak(unit);
                         });
@@ -913,8 +911,10 @@ impl AppState {
         if flip {
             self.offset_flip(units);
         }
-        if ok {
-            self.offset_ok(units);
+        let field = super::dialog::take_enter(ui.ctx());
+        if ok || field.is_some() {
+            let applied = self.offset_ok(units);
+            super::dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel && !self.offset_esc() {
             self.set_tool(crate::tools::Tool::Select);
         }
