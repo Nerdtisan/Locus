@@ -24,6 +24,8 @@ use locus_region::{Curve, Kept, Region, Shape};
 ///   keeps its regions without running detection.
 #[derive(Debug, Default, Clone)]
 pub struct RegionCache {
+    /// Leave short ends open, as files before v58 were saved (#1010).
+    unjoined: bool,
     beziers: std::collections::HashMap<u64, (Cubic, Vec<Shape>)>,
     /// The chains of the Béziers dropped by the last step that dropped any,
     /// so that undoing it fits nothing again (#991). Never more than that
@@ -54,6 +56,16 @@ pub struct RegionCache {
     /// How many of those were searched only around an edit.
     #[cfg(test)]
     pub(crate) added: u64,
+}
+
+impl RegionCache {
+    /// For a search that joins no short ends.
+    pub(crate) fn unjoined() -> Self {
+        Self {
+            unjoined: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The curves of a cut layer and its cutters together, the layer's own, and
@@ -171,7 +183,9 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
     let mut known = Vec::new();
     let mut out = curves_where(doc, cache, &mut known, |_| true);
-    crate::end_gaps::close(doc, &mut out, &known, true);
+    if !cache.unjoined {
+        crate::end_gaps::close(doc, &mut out, &known, true);
+    }
     out
 }
 
@@ -226,7 +240,7 @@ fn curves_where(
                 seen.insert(key);
                 known.push(crate::end_gaps::Known {
                     key,
-                    layer: u64::from(e.layer.get()),
+                    layer: e.layer.get(),
                     curve: c,
                 });
                 if let Some(chain) = cache.gone.remove(&key) {

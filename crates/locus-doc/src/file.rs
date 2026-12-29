@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 57;
+pub const CURRENT_VERSION: u32 = 58;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2750,6 +2750,7 @@ fn load_filled(
         latest,
         header.format_version < 19,
         (19..21).contains(&header.format_version),
+        header.format_version < 58,
     )
     .map(|mut doc| {
         if header.format_version < 55 {
@@ -2767,6 +2768,7 @@ fn into_document(
     f: Latest,
     migrate_fills: bool,
     migrate_keys: bool,
+    migrate_joins: bool,
 ) -> Result<Document, FileError> {
     if f.region_fills.len() > crate::region_fill::MAX_REGION_FILLS {
         return Err(FileError::Invalid("too many region fills".to_owned()));
@@ -2802,6 +2804,11 @@ fn into_document(
     }
     if migrate_keys {
         crate::region_fill::migrate_region_keys(&mut doc);
+    }
+    // Before v58 ends short of a Bézier left areas open (#1010). Ahead of
+    // the source repair, which would see the split keys as lost.
+    if migrate_joins {
+        crate::end_gaps::migrate_bezier_joins(&mut doc);
     }
     // Older builds left deleted shapes' fills behind (#592).
     for key in crate::region_fill::orphans(&doc) {
@@ -5544,18 +5551,18 @@ mod tests {
     }
 
     #[test]
-    fn v57_fixture_is_current_and_loads() {
+    fn v58_fixture_is_current_and_loads() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/v57/plate.locus"
+            "/tests/fixtures/v58/plate.locus"
         );
+        // v58 changes what loading does, not what is written.
         if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
             std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
             std::fs::write(path, save(&sample_v57()).unwrap()).unwrap();
         }
         let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.contains("format_version: 57"));
-        assert!(text.contains("of: Some("), "{text}");
+        assert!(text.contains("format_version: 58"));
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v57());
         assert_eq!(save(&doc).unwrap(), text);
@@ -5565,9 +5572,219 @@ mod tests {
             "fixture differs: output format changed (ADR-0004 rule 3)"
         );
         // An older Locus refuses it by its version, with a clear message.
-        let newer = text.replacen("format_version: 57", "format_version: 58", 1);
+        let newer = text.replacen("format_version: 58", "format_version: 59", 1);
         let refused = load(&newer).unwrap_err();
         assert!(refused.to_string().contains("newer"), "{refused}");
+    }
+
+    #[test]
+    fn v57_fixture_migrates() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v57/plate.locus"
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 57"));
+        assert!(text.contains("of: Some("), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v57());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    /// An invented drawing as a build before v58 saved it: a filled square
+    /// round a bent curve and two lines that stop `gap` short of it, so no
+    /// area closes there; with `boolean`, the square is joined to another,
+    /// following the shapes or not.
+    fn bent_v57(gap: f64, boolean: Option<bool>) -> Document {
+        use locus_geom::{Cubic, Vec2};
+        let v = Vec2::new;
+        let mut ed = crate::Editor::new(Document::new());
+        let layer = *ed.document().layers().keys().next().unwrap();
+        let add = |ed: &mut crate::Editor, geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: crate::Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let point = |ed: &mut crate::Editor, pos| add(ed, Geom::Point { pos });
+        let q = [v(-50.0, 0.0), v(-20.0, -30.0), v(20.0, -30.0), v(50.0, 0.0)];
+        let curve = Cubic::new(q[0], q[1], q[2], q[3]);
+        let [start, start_ctrl, end_ctrl, end] = q.map(|p| point(&mut ed, p));
+        let [first, second] = [-60.0, 100.0].map(|x| {
+            [
+                v(x, -40.0),
+                v(x + 120.0, -40.0),
+                v(x + 120.0, 90.0),
+                v(x, 90.0),
+            ]
+            .map(|q| point(&mut ed, q))
+        });
+        let top = point(&mut ed, v(0.0, 70.0));
+        let ends = [0.2, 0.8].map(|t| point(&mut ed, curve.eval(t) + v(0.0, 0.01)));
+        add(
+            &mut ed,
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            },
+        );
+        for p in [first, second] {
+            for i in 0..4 {
+                add(
+                    &mut ed,
+                    Geom::Line {
+                        start: p[i],
+                        end: p[(i + 1) % 4],
+                    },
+                );
+            }
+        }
+        for e in ends {
+            add(&mut ed, Geom::Line { start: top, end: e });
+        }
+        let regions = crate::regions::regions(ed.document());
+        let key = |at: Vec2| regions.iter().find(|r| r.contains(at)).unwrap().key.clone();
+        let (a, b) = (key(v(-55.0, 80.0)), key(v(150.0, 0.0)));
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![a.clone()],
+            fill: Some(crate::region_fill::RegionFill::colour([200, 0, 0])),
+        })
+        .unwrap();
+        if let Some(follow) = boolean {
+            let id = ed
+                .apply(&Command::AddBoolean {
+                    boolean: crate::boolean::Boolean {
+                        op: locus_region::BoolOp::Union,
+                        targets: vec![a, b],
+                        tools: Vec::new(),
+                        result: Some(crate::boolean::BooleanResult {
+                            style: crate::Style::default(),
+                            keep_sources: false,
+                            fill_over: false,
+                        }),
+                        follow: None,
+                        picked: None,
+                    },
+                })
+                .unwrap()
+                .booleans[0];
+            if follow {
+                ed.apply(&Command::SetBooleanFollow { id, on: true })
+                    .unwrap();
+            }
+            // The joined shape has its own colour, as the app gives it.
+            let result = crate::regions::regions(ed.document())
+                .into_iter()
+                .map(|r| r.key)
+                .filter(|k| crate::boolean::result_of(ed.document(), k).is_some())
+                .collect();
+            ed.apply(&Command::SetRegionFill {
+                regions: result,
+                fill: Some(crate::region_fill::RegionFill::colour([0, 0, 200])),
+            })
+            .unwrap();
+        }
+        // Bring the ends to within the reach, as they were when saved.
+        let mut doc = ed.into_document();
+        for (e, t) in ends.into_iter().zip([0.2, 0.8]) {
+            let mut point = doc.entity(e).unwrap().clone();
+            point.geom = Geom::Point {
+                pos: curve.eval(t) + v(0.0, gap),
+            };
+            doc.entities.insert(e, point);
+        }
+        doc
+    }
+
+    /// The painted area, the whole area shown, and the curves a boolean's
+    /// result takes out of the cut.
+    fn look(doc: &Document) -> (f64, f64, std::collections::BTreeSet<crate::EntityId>) {
+        let regions = crate::regions::regions(doc);
+        let replaced = crate::boolean::replaced(doc, &regions);
+        let fills = crate::region_fill::resolve_with(doc, &regions, &replaced);
+        let area = |painted: bool| {
+            regions
+                .iter()
+                .zip(&fills)
+                .filter(|(r, f)| {
+                    !replaced.regions.contains(&r.key)
+                        && (!painted || f.as_ref().is_some_and(|f| f.painted().is_some()))
+                })
+                .map(|(r, _)| r.area().abs())
+                .sum::<f64>()
+        };
+        let mut kept: std::collections::BTreeSet<_> = replaced.curves.clone();
+        kept.extend(replaced.kept.keys().copied());
+        (area(true), area(false), kept)
+    }
+
+    #[test]
+    fn a_drawing_saved_with_short_ends_looks_as_it_did() {
+        for boolean in [None, Some(false), Some(true)] {
+            let saved = bent_v57(0.0015, boolean);
+            let text = save(&saved)
+                .unwrap()
+                .replacen(&current(), "format_version: 57", 1);
+            let doc = load(&text).unwrap();
+            // As the old build showed it: nothing joined, which is what
+            // ends further off still give.
+            let (painted, shapes, cut) = look(&bent_v57(0.01, boolean));
+            let (now_painted, now_shapes, now_cut) = look(&doc);
+            assert!(painted > 1000.0, "{painted}");
+            assert!(
+                (painted - now_painted).abs() < 0.5,
+                "{boolean:?}: {painted} {now_painted}"
+            );
+            assert!(
+                (shapes - now_shapes).abs() < 0.5,
+                "{boolean:?}: {shapes} {now_shapes}"
+            );
+            assert_eq!(cut, now_cut, "{boolean:?}");
+            // Migrated once: saved and loaded again it is the same.
+            let out = save(&doc).unwrap();
+            assert!(out.contains(&current()));
+            assert_eq!(load(&out).unwrap(), doc, "{boolean:?}");
+            // A current file is never migrated.
+            assert_eq!(load(&save(&saved).unwrap()).unwrap(), saved);
+            // With nothing to join, nothing changes.
+            let open = bent_v57(0.01, boolean);
+            let text = save(&open)
+                .unwrap()
+                .replacen(&current(), "format_version: 57", 1);
+            assert_eq!(load(&text).unwrap(), open, "{boolean:?}");
+        }
+    }
+
+    #[test]
+    fn v57_bent_fixture_migrates() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v57/bent.locus");
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            let text = save(&bent_v57(0.0015, Some(true))).unwrap();
+            let text = text.replacen(&current(), "format_version: 57", 1);
+            std::fs::write(path, text).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 57"));
+        let doc = load(&text).unwrap();
+        // The part that closes has the colour stored on it.
+        let of = |curves: usize| {
+            let mut fills = doc.region_fills.iter();
+            fills
+                .find(|(k, _)| k.bounds.len() == curves)
+                .map(|(_, f)| f)
+        };
+        // It takes what was seen there: the joined shape's blue.
+        let blue = crate::region_fill::RegionFill::colour([0, 0, 200]);
+        assert_eq!(of(3), Some(&blue), "{:?}", doc.region_fills);
+        assert_eq!(load(&save(&doc).unwrap()).unwrap(), doc);
     }
 
     #[test]
@@ -5581,7 +5798,7 @@ mod tests {
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v56());
         let out = save(&doc).unwrap();
-        assert!(out.contains("format_version: 57"));
+        assert!(out.contains(&current()));
         assert_eq!(load(&out).unwrap(), doc);
     }
 

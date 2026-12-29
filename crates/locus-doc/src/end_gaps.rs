@@ -6,10 +6,15 @@
 //! joins it, for the search alone: nothing drawn or exported as a line has it,
 //! and no line's end moves.
 
+use crate::boolean::{Boolean, result_of};
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::EntityId;
+use crate::ids::{BooleanId, LayerId};
+use crate::region_fill::{RegionFill, interior_point, resolve_stored};
+use crate::regions::{RegionCache, layer_of, region_curves_with, regions, regions_with};
 use locus_geom::{Cubic, EXPORT_TOL, Line, Vec2};
+use locus_region::RegionKey;
 use locus_region::{Curve, SNAP, Seg, Shape, crossings};
 use std::collections::{BTreeMap, HashMap};
 
@@ -156,11 +161,7 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
             let id = EntityId::new(key);
             match doc.entity(id) {
                 Some(e) => {
-                    let layer = if by_layer {
-                        u64::from(e.layer.get())
-                    } else {
-                        0
-                    };
+                    let layer = if by_layer { e.layer.get() } else { 0 };
                     if matches!(e.geom, Geom::Bezier { .. }) {
                         doc.cubic(id).map(|c| (layer, c))
                     } else {
@@ -283,6 +284,122 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
         out.extend(add.remove(&i).into_iter().flatten());
     }
     *curves = out;
+}
+
+/// Files before v58 (#1010): an end stopping just short of a Bézier left its
+/// area open. Where joining closes it, every newly closed part takes the
+/// fill of the area it came out of, and a boolean made of that area takes
+/// the part too, so a saved drawing looks, prints and cuts as it did.
+pub(crate) fn migrate_bezier_joins(doc: &mut Document) {
+    // Only fills and booleans can change: otherwise search nothing.
+    if (doc.region_fills.is_empty() && doc.booleans.is_empty())
+        || !doc
+            .entities
+            .iter()
+            .any(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
+    {
+        return;
+    }
+    let mut as_saved = RegionCache::unjoined();
+    let joined = region_curves_with(doc, &mut RegionCache::default());
+    if joined.len() == region_curves_with(doc, &mut as_saved).len() {
+        return;
+    }
+    let old = regions_with(doc, &mut as_saved);
+    let new = regions(doc);
+    let old_fills = resolve_stored(doc, &old);
+    // Where each new region came from: the smallest old one of its layer
+    // holding a point of it.
+    let places: Vec<(Option<LayerId>, f64)> = old
+        .iter()
+        .map(|r| (layer_of(doc, r), r.area().abs()))
+        .collect();
+    // A boolean's result lies over its sources: it is what was seen, and
+    // the source is what a boolean names.
+    let results: Vec<bool> = old
+        .iter()
+        .map(|r| result_of(doc, &r.key).is_some())
+        .collect();
+    let holding = |result: bool| -> Vec<Option<usize>> {
+        new.iter()
+            .map(|r| {
+                let p = interior_point(r)?;
+                let layer = layer_of(doc, r);
+                (0..old.len())
+                    .filter(|&i| results[i] == result)
+                    .filter(|&i| places[i].0 == layer && old[i].contains(p))
+                    .min_by(|&a, &b| places[a].1.total_cmp(&places[b].1))
+            })
+            .collect()
+    };
+    let came_from = holding(false);
+    let seen_as: Vec<Option<usize>> = holding(true)
+        .into_iter()
+        .zip(&came_from)
+        .map(|(over, under)| over.or(*under))
+        .collect();
+
+    // Colours: an old key that is no longer an area must not linger, or it
+    // would colour shapes drawn there later.
+    for r in &old {
+        if new.binary_search_by(|n| n.key.cmp(&r.key)).is_err() {
+            doc.region_fills.remove(&r.key);
+        }
+    }
+    let now = resolve_stored(doc, &new);
+    for ((r, from), now) in new.iter().zip(&seen_as).zip(now) {
+        // A result's own faces are coloured by their own keys.
+        if result_of(doc, &r.key).is_some() {
+            continue;
+        }
+        let Some(i) = *from else {
+            continue;
+        };
+        if now != old_fills[i] {
+            let fill = old_fills[i].clone().unwrap_or_else(RegionFill::unfilled);
+            doc.region_fills.insert(r.key.clone(), fill);
+        }
+    }
+
+    // Booleans: an area that split is all of its parts.
+    let parts = |key: &RegionKey| -> Vec<RegionKey> {
+        let Ok(i) = old.binary_search_by(|r| r.key.cmp(key)) else {
+            return vec![key.clone()];
+        };
+        let mut out: Vec<RegionKey> = new
+            .iter()
+            .zip(&came_from)
+            .filter(|(r, from)| **from == Some(i) && result_of(doc, &r.key).is_none())
+            .map(|(r, _)| r.key.clone())
+            .collect();
+        // The area keeping the key stays first: the result takes its layer.
+        out.sort_by_key(|k| k != key);
+        if out.is_empty() {
+            out.push(key.clone());
+        }
+        out
+    };
+    let changed: Vec<(BooleanId, Boolean)> = doc
+        .booleans
+        .iter()
+        .filter_map(|(id, b)| {
+            let side = |keys: &[RegionKey]| {
+                let mut seen = std::collections::BTreeSet::new();
+                keys.iter()
+                    .flat_map(&parts)
+                    .filter(|k| seen.insert(k.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let (targets, tools) = (side(&b.targets), side(&b.tools));
+            (targets != b.targets || tools != b.tools).then(|| {
+                let mut b = b.clone();
+                b.targets = targets;
+                b.tools = tools;
+                (*id, b)
+            })
+        })
+        .collect();
+    doc.booleans.extend(changed);
 }
 
 #[cfg(test)]
@@ -467,6 +584,7 @@ mod tests {
             let (s, ids) = draw(0.0015);
             let mut saved = s.document().clone();
             saved.region_fills.insert(key, red.clone());
+            migrate_bezier_joins(&mut saved);
             let loaded = Sketcher::new(saved);
             let filled = |at: Vec2| {
                 loaded
