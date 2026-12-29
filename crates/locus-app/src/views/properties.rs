@@ -7,7 +7,7 @@ use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::theme::LengthField as _;
 use crate::views::text_ui::{self, TextSettings};
-use locus_doc::{Command, Document, EntityId, Geom};
+use locus_doc::{Command, Constraint, Document, EntityId, Geom};
 use locus_geom::Vec2;
 
 /// A section heading in the mockup's style (`.sec h4`): small capitals,
@@ -1113,11 +1113,34 @@ impl AppState {
                     .iter()
                     .any(|r| self.selection.items.contains(*r))
             })
-            .filter_map(|c| match (crate::scene::glyph_symbol(c), c.dimension()) {
-                (Some(s), _) => Some(s.name.to_owned()),
-                (None, Some(d)) => Some(format!("Dimension {}", units.format_len(d.value))),
-                // A join has no symbol: the Browser's own words (#1024).
-                (None, None) => Some(crate::constrain::describe(doc, c, units)),
+            // By kind, with no catch-all: a new one has to be decided on.
+            .filter_map(|c| match c {
+                // No symbol on the canvas: the Browser's own words (#1024).
+                Constraint::Coincident { .. } => Some(crate::constrain::describe(doc, c, units)),
+                // An ellipse's own build, not the user's to add or remove.
+                Constraint::ScaledOffset { .. } => None,
+                Constraint::Distance { .. }
+                | Constraint::HorizontalDistance { .. }
+                | Constraint::VerticalDistance { .. }
+                | Constraint::Angle { .. }
+                | Constraint::Radius { .. }
+                | Constraint::Diameter { .. } => c
+                    .dimension()
+                    .map(|d| format!("Dimension {}", units.format_len(d.value))),
+                Constraint::PointOnCurve { .. }
+                | Constraint::Horizontal { .. }
+                | Constraint::Vertical { .. }
+                | Constraint::Parallel { .. }
+                | Constraint::Perpendicular { .. }
+                | Constraint::Tangent { .. }
+                | Constraint::Collinear { .. }
+                | Constraint::Concentric { .. }
+                | Constraint::Equal { .. }
+                | Constraint::Symmetric { .. }
+                | Constraint::Midpoint { .. }
+                | Constraint::Fix { .. } => {
+                    crate::scene::glyph_symbol(c).map(|s| s.name.to_owned())
+                }
             })
             .collect();
         let n = names.len();
@@ -1993,5 +2016,44 @@ abcd"
         assert!(!kinds.contains(&"coincident"), "{kinds:?}");
         c.select_all();
         eprintln!("select all: {:?}", constraint_texts(&c));
+    }
+
+    /// A shape drawn by `tool`, clicked out, with everything selected.
+    fn all_of(tool: crate::tools::Tool) -> AppState {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(tool);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (0.0, 12.0)] {
+            let at = crate::tools::Pick::free(locus_geom::Vec2::new(x, y));
+            c.tool_event(crate::tool::ToolEvent::Click(at), None, Units::Mm);
+            if !c.doc.sketcher.document().constraints().is_empty() {
+                break;
+            }
+        }
+        c.set_tool(crate::tools::Tool::Select);
+        c.rebuild();
+        c.select_all();
+        c
+    }
+
+    /// #1024: an ellipse's own scaled offsets stay out, and a slot gains
+    /// nothing.
+    #[test]
+    fn an_ellipse_and_a_slot_say_what_they_did() {
+        let mut c = all_of(crate::tools::Tool::Ellipse);
+        let said = constraint_texts(&c);
+        assert_eq!(said[1..], ["3", "Midpoint · Midpoint · Perpendicular"]);
+        let centre = c
+            .doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Point { .. }))
+            .map(|(id, _)| id);
+        c.selection.items.set_all(centre);
+        assert_eq!(constraint_texts(&c)[1..], ["2", "Midpoint · Midpoint"]);
+        let said = constraint_texts(&all_of(crate::tools::Tool::Slot));
+        assert_eq!(said[1], "5", "{said:?}");
     }
 }
