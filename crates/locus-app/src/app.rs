@@ -1453,7 +1453,8 @@ impl Viewer<'_> {
     /// The first Tab stop of a pane, named for it (#642): Ctrl+F6 lands
     /// here, a screen reader says which pane it is in, and the pane shows
     /// an outline while it has the keyboard focus. Tab then enters the pane.
-    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) {
+    /// The outline is returned, to draw over the pane's content.
+    fn pane_stop(&mut self, ui: &mut egui::Ui, tab: Tab) -> Option<egui::Stroke> {
         let id = pane_stop_id(tab);
         let area = ui.max_rect();
         let r = ui.interact(
@@ -1493,17 +1494,11 @@ impl Viewer<'_> {
                     })
             });
         let own = r.has_focus() || canvas_has;
-        if (own || inside) && crate::theme::window_in_use(ui.ctx()) {
+        ((own || inside) && crate::theme::window_in_use(ui.ctx())).then(|| {
             let mut stroke = ui.visuals().selection.stroke;
             stroke.width = if own { crate::theme::FOCUS_RING } else { 1.0 };
-            let shown = ui.clip_rect();
-            // On a layer of its own: the canvas paints over its own pane.
-            let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pane-focus"));
-            ui.ctx()
-                .layer_painter(layer)
-                .with_clip_rect(shown)
-                .rect_stroke(shown.shrink(1.0), 0.0, stroke, egui::StrokeKind::Inside);
-        }
+            stroke
+        })
     }
 }
 
@@ -1529,8 +1524,15 @@ impl TabViewer for Viewer<'_> {
         if crate::dialog::question_is_new(ui.ctx()) {
             ui.disable();
         }
-        self.pane_stop(ui, *tab);
+        let outline = self.pane_stop(ui, *tab);
         crate::theme::follow_focus_in(ui, |ui| self.pane_body(ui, *tab));
+        if let Some(stroke) = outline {
+            // Over the pane's content, in the pane's own layer: a layer of
+            // its own is painted over every window of its order (#884).
+            let shown = ui.clip_rect();
+            ui.painter()
+                .rect_stroke(shown.shrink(1.0), 0.0, stroke, egui::StrokeKind::Inside);
+        }
         if *tab == Tab::Browser {
             let pane = (ui.layer_id(), ui.max_rect());
             let held = ui.memory(|m| m.focused());
@@ -8827,6 +8829,60 @@ mod clicks {
         let insp = rig.app.dock.find_tab(&Tab::Inspector).unwrap();
         rig.app.dock.leaf_mut(insp.node_path()).unwrap().collapsed = true;
         assert!(!rig.app.tab_on_show(Tab::Inspector), "collapsed pane");
+    }
+
+    /// #884: a pane's focus outline stays under an in-page window over the
+    /// pane, as the web build draws Export.
+    #[test]
+    fn a_pane_outline_stays_under_an_in_page_window() {
+        use egui::epaint::Shape;
+        fn flat<'a>(shape: &'a Shape, into: &mut Vec<&'a Shape>) {
+            match shape {
+                Shape::Vec(v) => v.iter().for_each(|s| flat(s, into)),
+                s => into.push(s),
+            }
+        }
+        let mut rig = Rig::new();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        rig.app.state.view.focus_pane = Some(crate::layout::Tab::Canvas);
+        let mut out = None;
+        for _ in 0..6 {
+            rig.clock += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, rig.size)),
+                time: Some(rig.clock),
+                focused: true,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut rig.app, &mut rig.frame);
+            let full = rig.ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, frame);
+                egui::Window::new("Over the drawing")
+                    .fixed_pos([400.0, 250.0])
+                    .show(ui.ctx(), |ui| ui.label("in the window"));
+            });
+            out = Some(full.cleared());
+        }
+        let out = out.map(|o| o.shapes).unwrap_or_default();
+        let mut shapes = Vec::new();
+        for c in &out {
+            flat(&c.shape, &mut shapes);
+        }
+        let pane = rig.app.state.view.rect;
+        let ring = shapes.iter().position(|s| {
+            matches!(s, Shape::Rect(r)
+                if r.stroke.width == crate::theme::FOCUS_RING
+                    && r.rect.expand(8.0).contains_rect(pane)
+                    && r.rect.width() < pane.width() + 16.0)
+        });
+        let window = shapes
+            .iter()
+            .position(|s| matches!(s, Shape::Text(t) if t.galley.text() == "in the window"));
+        assert!(ring.is_some(), "the drawing has its outline");
+        assert!(window.is_some(), "the window is drawn");
+        assert!(ring < window, "outline {ring:?} over the window {window:?}");
     }
 
     /// A right button held on the canvas, with frames at chosen times (#754).
