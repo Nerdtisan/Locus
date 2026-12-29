@@ -160,15 +160,40 @@ impl Cubic {
         b.flatten_into(tol, depth + 1, out);
     }
 
-    /// Closest point on the curve to `p`, to within the flattening tolerance
-    /// (hit-testing and snapping).
+    /// The point on the curve closest to `p` (snapping, #1010): sampled, then
+    /// narrowed to the curve itself, so that a snapped end lies on it.
     #[must_use]
     pub fn closest_point(&self, p: Vec2) -> Vec2 {
-        self.flatten(1e-3)
-            .windows(2)
-            .map(|w| Line::new(w[0], w[1]).closest_point(p))
-            .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
-            .unwrap_or(self.p0)
+        const SAMPLES: u32 = 128;
+        let off = |t: f64| (self.eval(t) - p).length();
+        let at = |i: u32| f64::from(i) / f64::from(SAMPLES);
+        let d: Vec<f64> = (0..=SAMPLES).map(|i| off(at(i))).collect();
+        let mut best = (f64::INFINITY, 0.0);
+        for (i, &here) in (0..=SAMPLES).zip(&d) {
+            let k = i as usize;
+            // Each dip of the samples holds a nearest point of its own.
+            if (k > 0 && d[k - 1] < here) || d.get(k + 1).is_some_and(|&n| n < here) {
+                continue;
+            }
+            let (mut lo, mut hi) = (at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
+            // The distance falls then rises across the dip: halve on the
+            // sign of its slope.
+            for _ in 0..50 {
+                let t = f64::midpoint(lo, hi);
+                if (self.eval(t) - p).dot(self.derivative(t)) > 0.0 {
+                    hi = t;
+                } else {
+                    lo = t;
+                }
+            }
+            for t in [f64::midpoint(lo, hi), at(i)] {
+                let dist = off(t);
+                if dist < best.0 {
+                    best = (dist, t);
+                }
+            }
+        }
+        self.eval(best.1)
     }
 
     /// Distance from `p` to the curve, to within the flattening tolerance

@@ -169,7 +169,9 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
-    curves_where(doc, cache, |_| true)
+    let mut out = curves_where(doc, cache, |_| true);
+    crate::end_gaps::close(doc, &mut out, true);
+    out
 }
 
 /// The [`region_curves`] of the entities `ids` alone.
@@ -177,6 +179,14 @@ pub(crate) fn region_curves_of(
     doc: &Document,
     ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<Curve> {
+    let mut out = curves_as_drawn(doc, ids);
+    crate::end_gaps::close(doc, &mut out, true);
+    out
+}
+
+/// [`region_curves_of`] without the pieces that join ends to Béziers (#1010):
+/// only what is drawn.
+pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u64>) -> Vec<Curve> {
     if ids.is_empty() {
         return Vec::new();
     }
@@ -359,6 +369,7 @@ pub(crate) fn regions_following(
             continue;
         }
         curves.sort_by_key(|c| c.key);
+        crate::end_gaps::close(doc, &mut curves, false);
         let pieces = match cache.cut.remove(layer) {
             Some((was, was_own, p)) if was == curves && was_own == *own => p,
             _ => cut_pieces(doc, *layer, &curves, rs),
