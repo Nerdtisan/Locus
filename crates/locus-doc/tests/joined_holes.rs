@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+#![allow(clippy::unwrap_used)]
+
 //! #883: a drawing with a joined shape, holes and fills, saved before holes
 //! already cut were left out of the subtraction.
 
