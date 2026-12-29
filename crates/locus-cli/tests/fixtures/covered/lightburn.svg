@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="40.4mm" height="10.4mm" viewBox="0 0 40.4 10.4">
+  <g id="layer-1" data-name="Layer 1" data-operation="Draw">
+    <path fill="none" stroke="#008000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 0.2 5.2 L 40.2 5.2"/>
+    <path fill="none" stroke="#008000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 28.2 2.2 L 12.2 2.2"/>
+  </g>
+  <g id="fills" data-name="Fills">
+    <path fill="#00ffff" fill-rule="evenodd" stroke="none" data-layer="8" d="M 10.2 10.2 L 30.2 10.2 L 30.2 0.2 L 10.2 0.2 L 10.2 10.2 Z"/>
+  </g>
+  <g id="layer-8" data-name="cover" data-operation="Draw">
+    <path fill="none" stroke="#008000" stroke-width="0.4" stroke-linecap="round" stroke-linejoin="round" data-pen="1" d="M 10.2 0.2 L 10.2 10.2 L 30.2 10.2 L 30.2 0.2 L 10.2 0.2 Z"/>
+  </g>
+</svg>

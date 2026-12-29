@@ -900,3 +900,23 @@ async fn grants_can_change_mid_session() {
     assert_eq!(log.len(), 2);
     assert!(!log[0].ok && log[1].ok);
 }
+
+/// #931: a forced export is prepared before the question, and still leaves
+/// covered lines out. The question itself is as it was (§16.4).
+#[tokio::test]
+async fn a_forced_export_can_leave_out_covered_lines() {
+    let doc = "../../../locus-cli/tests/fixtures/covered.locus";
+    let t = setup(doc, all(), true);
+    let plain = json!({"format": "svg", "force": true});
+    let trimmed = json!({"format": "svg", "force": true, "leave_out_covered": true});
+    let file = async |args: Value| match t.call("export", args).await {
+        Ok(Output::File { bytes, info, .. }) => (bytes, info),
+        other => panic!("expected a file: {other:?}"),
+    };
+    let (all_lines, info) = file(plain).await;
+    assert!(info.get("covered_lines").is_none());
+    let (left, info) = file(trimmed).await;
+    assert_eq!(info["covered_lines"], 2);
+    // Trimming can make a file longer: a line becomes two pieces.
+    assert_ne!(left, all_lines);
+}
