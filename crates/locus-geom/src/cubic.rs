@@ -588,6 +588,20 @@ mod tests {
 
     /// The segment search with boxes (#818) accepts what the plain search
     /// accepts, so the arcs a curve is fitted with are unchanged.
+    /// A snapped end lies on the curve itself (#1010), not on chords of it.
+    #[test]
+    fn closest_point_lies_on_the_curve() {
+        let v = Vec2::new;
+        let c = Cubic::new(v(-50.0, 0.0), v(-20.0, 30.0), v(20.0, -30.0), v(50.0, 0.0));
+        for k in 0..50 {
+            let on = c.eval(f64::from(k) / 49.0);
+            assert!(c.closest_point(on).distance(on) < 1e-9, "{k}");
+            let off = on + v(0.3, 0.2);
+            let near = c.closest_point(off);
+            assert!(near.distance(off) <= on.distance(off) + 1e-9, "{k}");
+        }
+    }
+
     #[test]
     fn the_box_search_gives_the_distance_the_plain_one_does() {
         let curves = trace_like(300);

@@ -9,7 +9,7 @@
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::EntityId;
-use locus_geom::{EXPORT_TOL, Line, Vec2};
+use locus_geom::{Cubic, EXPORT_TOL, Line, Vec2};
 use locus_region::{Curve, SNAP, Seg, Shape, crossings};
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,11 +22,93 @@ pub const JOIN_REACH: f64 = 2.0 * EXPORT_TOL;
 /// through it, not stopped short.
 const PASSED: f64 = 100.0 * JOIN_REACH;
 
+/// A place where curves end.
 struct End {
+    layer: u64,
     at: Vec2,
-    /// The curves ending here.
-    curves: Vec<usize>,
-    keys: Vec<u64>,
+    /// The first curve ending here and its key, then any others.
+    first: (usize, u64),
+    more: Vec<(usize, u64)>,
+    /// A Bézier's own end is here.
+    bezier: bool,
+}
+
+impl End {
+    fn curves(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        std::iter::once(self.first).chain(self.more.iter().copied())
+    }
+
+    /// Joined to a Bézier's own end by another curve: it needs no piece.
+    fn joined(&self) -> bool {
+        self.bezier && self.more.iter().any(|m| m.1 != self.first.1)
+    }
+}
+
+/// A Bézier whose arcs were just listed: what [`close`] would otherwise look
+/// up again, for each of thousands.
+pub(crate) struct Known {
+    pub(crate) key: u64,
+    pub(crate) layer: u64,
+    pub(crate) curve: Cubic,
+}
+
+/// A Bézier's arcs within the list, and a box they lie in.
+struct Chain {
+    key: u64,
+    layer: u64,
+    from: usize,
+    to: usize,
+    min: Vec2,
+    max: Vec2,
+}
+
+/// A quick hash of a place's bits: tens of thousands are looked up per edit,
+/// and the standard one is most of that time.
+#[derive(Default)]
+struct Mix(u64);
+
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+#[derive(Default)]
+struct Ends {
+    at: HashMap<(u64, u64, u64), usize, std::hash::BuildHasherDefault<Mix>>,
+    list: Vec<End>,
+}
+
+impl Ends {
+    fn add(&mut self, layer: u64, at: Vec2, curve: usize, key: u64, bezier: bool) {
+        // -0.0 and 0.0 are one place.
+        let bits = (layer, (at.x + 0.0).to_bits(), (at.y + 0.0).to_bits());
+        let next = self.list.len();
+        let i = *self.at.entry(bits).or_insert(next);
+        if i == next {
+            self.list.push(End {
+                layer,
+                at,
+                first: (curve, key),
+                more: Vec::new(),
+                bezier,
+            });
+        } else {
+            let end = &mut self.list[i];
+            end.more.push((curve, key));
+            end.bezier |= bezier;
+        }
+    }
 }
 
 fn seg(shape: Shape) -> Option<Seg> {
@@ -51,120 +133,133 @@ fn seg(shape: Shape) -> Option<Seg> {
 /// Adds the joining pieces to `curves`, each after the chain it joins and
 /// under that Bézier's key. With `by_layer`, ends join curves of their own
 /// layer only.
-pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, by_layer: bool) {
-    // The key's layer, and whether it is a Bézier.
-    let mut about: HashMap<u64, (u64, bool)> = HashMap::new();
-    let mut any = false;
-    for c in curves.iter() {
-        about.entry(c.key).or_insert_with(|| {
-            let e = doc.entity(EntityId::new(c.key));
-            let bezier = e.is_some_and(|e| matches!(e.geom, Geom::Bezier { .. }));
-            any |= bezier;
-            let layer = e.map_or(0, |e| if by_layer { e.layer.get() } else { 0 });
-            (u64::from(layer), bezier)
-        });
+/// `known` are Béziers in the order their arcs are listed; any other curve
+/// is looked up in `doc`.
+pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by_layer: bool) {
+    let mut ends = Ends::default();
+    ends.at.reserve(2 * known.len());
+    ends.list.reserve(2 * known.len());
+    let mut chains: Vec<Chain> = Vec::new();
+    let grow = Vec2::new(JOIN_REACH + EXPORT_TOL, JOIN_REACH + EXPORT_TOL);
+    // One entity's curves lie together. Lines and arcs are set aside: with
+    // no Bézier there is nothing to join.
+    let mut from = 0;
+    let mut next = 0;
+    let mut plain: Vec<(usize, usize, u64)> = Vec::new();
+    while from < curves.len() {
+        let key = curves[from].key;
+        let to = from + curves[from..].iter().take_while(|c| c.key == key).count();
+        let bezier = if let Some(k) = known.get(next).filter(|k| k.key == key) {
+            next += 1;
+            Some((if by_layer { k.layer } else { 0 }, k.curve))
+        } else {
+            let id = EntityId::new(key);
+            match doc.entity(id) {
+                Some(e) => {
+                    let layer = if by_layer {
+                        u64::from(e.layer.get())
+                    } else {
+                        0
+                    };
+                    if matches!(e.geom, Geom::Bezier { .. }) {
+                        doc.cubic(id).map(|c| (layer, c))
+                    } else {
+                        plain.push((from, to, layer));
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        if let Some((layer, c)) = bezier {
+            let all = [c.p0, c.c0, c.c1, c.p1];
+            let min = all
+                .iter()
+                .fold(c.p0, |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+            let max = all
+                .iter()
+                .fold(c.p0, |m, p| Vec2::new(m.x.max(p.x), m.y.max(p.y)));
+            ends.add(layer, c.p0, from, key, true);
+            ends.add(layer, c.p1, to - 1, key, true);
+            chains.push(Chain {
+                key,
+                layer,
+                from,
+                to,
+                min: min - grow,
+                max: max + grow,
+            });
+        }
+        from = to;
     }
-    if !any {
+    if chains.is_empty() {
         return;
     }
-
-    // Every end, per layer, one entry per place.
-    let mut raw: Vec<(u64, Vec2, u64, usize)> = Vec::new();
-    let mut chains: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, c) in curves.iter().enumerate() {
-        let (layer, bezier) = about[&c.key];
-        if bezier {
-            chains.entry(c.key).or_default().push(i);
-            continue;
-        }
-        match c.shape {
-            Shape::Line(l) => raw.extend([(layer, l.a, c.key, i), (layer, l.b, c.key, i)]),
-            Shape::Arc(a) => raw.extend([(layer, a.start, c.key, i), (layer, a.end, c.key, i)]),
-            Shape::Circle(_) => {}
-        }
-    }
-    for (&key, chain) in &chains {
-        if let Some(c) = doc.cubic(EntityId::new(key)) {
-            let layer = about[&key].0;
-            raw.push((layer, c.p0, key, chain[0]));
-            raw.push((layer, c.p1, key, chain[chain.len() - 1]));
+    for (from, to, layer) in plain {
+        for (i, c) in curves.iter().enumerate().take(to).skip(from) {
+            match c.shape {
+                Shape::Line(l) => {
+                    ends.add(layer, l.a, i, c.key, false);
+                    ends.add(layer, l.b, i, c.key, false);
+                }
+                Shape::Arc(a) => {
+                    ends.add(layer, a.start, i, c.key, false);
+                    ends.add(layer, a.end, i, c.key, false);
+                }
+                Shape::Circle(_) => {}
+            }
         }
     }
-    raw.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(a.1.x.total_cmp(&b.1.x))
-            .then(a.1.y.total_cmp(&b.1.y))
-            .then(a.2.cmp(&b.2))
+    let mut open = ends.list;
+    open.retain(|e| !e.joined());
+    open.sort_unstable_by(|a, b| {
+        a.layer
+            .cmp(&b.layer)
+            .then(a.at.x.total_cmp(&b.at.x))
+            .then(a.at.y.total_cmp(&b.at.y))
     });
-    let mut ends: BTreeMap<u64, Vec<End>> = BTreeMap::new();
-    for (layer, at, key, curve) in raw {
-        let list = ends.entry(layer).or_default();
-        match list.last_mut() {
-            Some(e) if e.at == at => {
-                e.curves.push(curve);
-                e.keys.push(key);
-            }
-            _ => list.push(End {
-                at,
-                curves: vec![curve],
-                keys: vec![key],
-            }),
-        }
-    }
 
-    // The nearest Bézier arc to each end, and the ends already on one.
-    let mut near: BTreeMap<(u64, usize), (f64, Vec2, u64)> = BTreeMap::new();
-    let mut touching: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
-    for c in curves.iter() {
-        let (layer, bezier) = about[&c.key];
-        let Some(list) = ends.get(&layer).filter(|_| bezier) else {
-            continue;
-        };
-        let (min, max) = match c.shape {
-            Shape::Line(l) => (
-                Vec2::new(l.a.x.min(l.b.x), l.a.y.min(l.b.y)),
-                Vec2::new(l.a.x.max(l.b.x), l.a.y.max(l.b.y)),
-            ),
-            Shape::Arc(a) => {
-                let b = a.bbox();
-                (b.min, b.max)
-            }
-            Shape::Circle(_) => continue,
-        };
-        let from = list.partition_point(|e| e.at.x < min.x - JOIN_REACH);
-        for (i, e) in list.iter().enumerate().skip(from) {
-            if e.at.x > max.x + JOIN_REACH {
+    // The nearest Bézier arc to each open end, and the ends already on one.
+    let mut near: BTreeMap<usize, (f64, Vec2, usize)> = BTreeMap::new();
+    let mut touching: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (n, chain) in chains.iter().enumerate() {
+        let start = open.partition_point(|e| (e.layer, e.at.x) < (chain.layer, chain.min.x));
+        for (i, e) in open.iter().enumerate().skip(start) {
+            if e.layer != chain.layer || e.at.x > chain.max.x {
                 break;
             }
-            if e.at.y < min.y - JOIN_REACH || e.at.y > max.y + JOIN_REACH || e.keys.contains(&c.key)
+            if e.at.y < chain.min.y || e.at.y > chain.max.y || e.curves().any(|c| c.1 == chain.key)
             {
                 continue;
             }
-            let q = match c.shape {
-                Shape::Line(l) => l.closest_point(e.at),
-                Shape::Arc(a) => a.closest_point(e.at),
-                Shape::Circle(_) => continue,
-            };
-            let d = q.distance(e.at);
-            if d <= SNAP {
-                touching.insert((layer, i));
-            } else if d <= JOIN_REACH && near.get(&(layer, i)).is_none_or(|n| d < n.0) {
-                near.insert((layer, i), (d, q, c.key));
+            for c in &curves[chain.from..chain.to] {
+                let q = match c.shape {
+                    Shape::Line(l) => l.closest_point(e.at),
+                    Shape::Arc(a) => a.closest_point(e.at),
+                    Shape::Circle(_) => continue,
+                };
+                let d = q.distance(e.at);
+                if d <= SNAP {
+                    touching.insert(i);
+                } else if d <= JOIN_REACH && near.get(&i).is_none_or(|x| d < x.0) {
+                    near.insert(i, (d, q, n));
+                }
             }
         }
     }
 
     let mut add: HashMap<usize, Vec<Curve>> = HashMap::new();
-    for ((layer, i), (_, q, key)) in near {
-        if touching.contains(&(layer, i)) {
+    for (i, (_, q, n)) in near {
+        if touching.contains(&i) {
             continue;
         }
-        let end = &ends[&layer][i];
-        let chain = &chains[&key];
-        let passed = end.curves.iter().any(|&own| {
+        let end = &open[i];
+        let chain = &chains[n];
+        let arcs = &curves[chain.from..chain.to];
+        let passed = end.curves().any(|(own, _)| {
             seg(curves[own].shape).is_some_and(|own| {
-                chain.iter().any(|&p| {
-                    seg(curves[p].shape).is_some_and(|p| {
+                arcs.iter().any(|p| {
+                    seg(p.shape).is_some_and(|p| {
                         crossings(&own, &p)
                             .iter()
                             .any(|x| x.distance(end.at) <= PASSED)
@@ -173,8 +268,8 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, by_layer: bool) {
             })
         });
         if !passed {
-            add.entry(chain[chain.len() - 1]).or_default().push(Curve {
-                key,
+            add.entry(chain.to - 1).or_default().push(Curve {
+                key: chain.key,
                 shape: Shape::Line(Line::new(end.at, q)),
             });
         }
@@ -188,4 +283,345 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, by_layer: bool) {
         out.extend(add.remove(&i).into_iter().flatten());
     }
     *curves = out;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::region_fill::RegionFill;
+    use crate::{Command, LayerId, Sketcher, Style};
+    use locus_geom::Cubic;
+
+    fn v(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    fn add(s: &mut Sketcher, geom: Geom) -> EntityId {
+        let layer: LayerId = *s.document().layers().keys().next().unwrap();
+        s.apply(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Style::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(s: &mut Sketcher, pos: Vec2) -> EntityId {
+        add(s, Geom::Point { pos })
+    }
+
+    fn line(s: &mut Sketcher, a: EntityId, b: EntityId) -> EntityId {
+        add(s, Geom::Line { start: a, end: b })
+    }
+
+    /// A Bézier from (-50, 0) to (50, 0), bent by `y`.
+    fn bent(s: &mut Sketcher, y: f64) -> (EntityId, Cubic) {
+        let q = [v(-50.0, 0.0), v(-20.0, y), v(20.0, y), v(50.0, 0.0)];
+        let [start, start_ctrl, end_ctrl, end] = q.map(|p| point(s, p));
+        let id = add(
+            s,
+            Geom::Bezier {
+                start,
+                start_ctrl,
+                end_ctrl,
+                end,
+            },
+        );
+        (id, Cubic::new(q[0], q[1], q[2], q[3]))
+    }
+
+    /// Two lines from (0, 70) down to the curve, their ends `gap` above it.
+    /// Returns the apex and the two ends.
+    fn triangle(s: &mut Sketcher, c: &Cubic, ta: f64, tb: f64, gap: f64) -> [EntityId; 3] {
+        let top = point(s, v(0.0, 70.0));
+        let [a, b] = [ta, tb].map(|t| point(s, c.eval(t) + v(0.0, gap)));
+        line(s, top, a);
+        line(s, top, b);
+        [top, a, b]
+    }
+
+    fn closed(s: &Sketcher, at: Vec2) -> bool {
+        s.regions().iter().any(|r| r.contains(at))
+    }
+
+    fn mid(s: &Sketcher, ids: [EntityId; 3]) -> Vec2 {
+        let [a, b, c] = ids.map(|id| s.document().point_pos(id).unwrap());
+        (a + b + c) * (1.0 / 3.0)
+    }
+
+    #[test]
+    fn ends_just_short_of_a_bezier_close_the_area() {
+        for y in [30.0, -30.0] {
+            for gap in [0.0, 0.0015, -0.0015] {
+                for k in 0..10 {
+                    let k = f64::from(k);
+                    let mut s = Sketcher::new(Document::new());
+                    let (_, c) = bent(&mut s, y);
+                    let ids = triangle(&mut s, &c, 0.12 + 0.02 * k, 0.88 - 0.02 * k, gap);
+                    assert!(closed(&s, mid(&s, ids)), "bend {y}, gap {gap}, {k}");
+                }
+            }
+            let mut s = Sketcher::new(Document::new());
+            let (_, c) = bent(&mut s, y);
+            let ids = triangle(&mut s, &c, 0.2, 0.8, 0.01);
+            assert!(!closed(&s, mid(&s, ids)), "a real gap stays open");
+        }
+    }
+
+    #[test]
+    fn an_end_on_a_bezier_joint_closes_the_area() {
+        let mut s = Sketcher::new(Document::new());
+        let (_, c) = bent(&mut s, 30.0);
+        let ids = triangle(&mut s, &c, 0.0, 1.0, 0.0);
+        assert!(closed(&s, mid(&s, ids)));
+    }
+
+    #[test]
+    fn a_line_ending_on_a_joining_line_keeps_its_areas() {
+        let mut s = Sketcher::new(Document::new());
+        let (_, c) = bent(&mut s, -30.0);
+        let [top, a, b] = triangle(&mut s, &c, 0.2, 0.8, 0.0015);
+        let pos = |s: &Sketcher, id| s.document().point_pos(id).unwrap();
+        let (top, a, b) = (pos(&s, top), pos(&s, a), pos(&s, b));
+        let p = point(&mut s, top.lerp(a, 0.5));
+        let q = point(&mut s, top.lerp(b, 0.5));
+        line(&mut s, p, q);
+        for at in [top.lerp(a.lerp(b, 0.5), 0.2), top.lerp(a.lerp(b, 0.5), 0.8)] {
+            assert!(closed(&s, at), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_end_that_overshoots_adds_no_sliver() {
+        for y in [30.0, -30.0] {
+            let mut s = Sketcher::new(Document::new());
+            let (_, c) = bent(&mut s, y);
+            let end = point(&mut s, c.eval(0.4) + v(0.0, -0.0015));
+            for from in [v(-30.0, 60.0), v(25.0, 65.0)] {
+                let from = point(&mut s, from);
+                line(&mut s, from, end);
+            }
+            let ids = s
+                .document()
+                .entities()
+                .iter()
+                .map(|(id, _)| id.get())
+                .collect();
+            let drawn = crate::regions::curves_as_drawn(s.document(), &ids);
+            let before = locus_region::detect(&drawn).len();
+            println!("sliver areas without joining, bend {y}: {before}");
+            assert_eq!(s.regions().len(), before, "bend {y}");
+        }
+    }
+
+    /// A drawing saved with the area still open, its surroundings filled:
+    /// the colour was stored against the area as the old search found it,
+    /// which is what a drawing with the ends further off gives.
+    #[test]
+    fn a_stored_fill_stays_on_both_parts_once_the_area_closes() {
+        let red = RegionFill::colour([200, 0, 0]);
+        for island in [false, true] {
+            let draw = |gap: f64| {
+                let mut s = Sketcher::new(Document::new());
+                let (_, c) = bent(&mut s, -30.0);
+                // Either the curve lies inside a square, or it spans one.
+                let (l, r) = if island { (-60.0, 60.0) } else { (-50.0, 50.0) };
+                let corners = [v(l, -40.0), v(r, -40.0), v(r, 90.0), v(l, 90.0)];
+                let p = if island {
+                    corners.map(|q| point(&mut s, q))
+                } else {
+                    let ends = [v(-50.0, 0.0), v(50.0, 0.0)].map(|at| {
+                        s.document()
+                            .entities()
+                            .iter()
+                            .find(|(_, e)| matches!(e.geom, Geom::Point { pos } if pos == at))
+                            .unwrap()
+                            .0
+                    });
+                    let q = [corners[2], corners[3]].map(|q| point(&mut s, q));
+                    [ends[0], ends[1], q[0], q[1]]
+                };
+                for i in usize::from(!island)..4 {
+                    line(&mut s, p[i], p[(i + 1) % 4]);
+                }
+                let ids = triangle(&mut s, &c, 0.2, 0.8, gap);
+                (s, ids)
+            };
+            let around = v(-45.0, 80.0);
+            let (mut open, _) = draw(0.01);
+            let key = open
+                .regions()
+                .iter()
+                .find(|g| g.contains(around))
+                .unwrap()
+                .key
+                .clone();
+            open.apply(&Command::SetRegionFill {
+                regions: vec![key.clone()],
+                fill: Some(red.clone()),
+            })
+            .unwrap();
+            let (s, ids) = draw(0.0015);
+            let mut saved = s.document().clone();
+            saved.region_fills.insert(key, red.clone());
+            let loaded = Sketcher::new(saved);
+            let filled = |at: Vec2| {
+                loaded
+                    .regions()
+                    .iter()
+                    .zip(loaded.regions_maybe_stale().region_fills())
+                    .any(|(g, f)| g.contains(at) && f.as_ref() == Some(&red))
+            };
+            let inside = mid(&loaded, ids);
+            assert!(closed(&loaded, inside), "island {island}");
+            assert!(filled(around), "island {island}: around");
+            assert!(filled(inside), "island {island}: the closed part");
+        }
+    }
+
+    /// The regions kept from edit to edit are those of a fresh load.
+    #[test]
+    fn random_edits_match_a_fresh_search() {
+        let mut seed = 0x1010_u64;
+        let mut rand = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut s = Sketcher::new(Document::new());
+        let curves = [bent(&mut s, 30.0), bent(&mut s, -30.0)];
+        let mut lines: Vec<(EntityId, [EntityId; 2])> = Vec::new();
+        for step in 0..250 {
+            match rand(6) {
+                0 | 1 => {
+                    let gap = [0.0, 0.0015, -0.0015, 0.01][rand(4) as usize];
+                    let t = rand(1000) as f64 / 1000.0;
+                    let on = point(&mut s, curves[rand(2) as usize].1.eval(t) + v(0.0, gap));
+                    let from = match lines.last() {
+                        Some(l) if rand(2) == 0 => l.1[0],
+                        _ => point(&mut s, v(rand(120) as f64 - 60.0, rand(100) as f64 - 50.0)),
+                    };
+                    lines.push((line(&mut s, from, on), [from, on]));
+                }
+                2 if !lines.is_empty() => {
+                    let l = lines[rand(lines.len() as u64) as usize];
+                    let id = l.1[rand(2) as usize];
+                    if let Some(pos) = s.document().point_pos(id) {
+                        let by = v(rand(9) as f64 - 4.0, rand(9) as f64 - 4.0) * 0.001;
+                        let geom = Geom::Point { pos: pos + by };
+                        let _ = s.apply(&Command::ModifyEntity { id, geom });
+                    }
+                }
+                3 if !lines.is_empty() => {
+                    let l = lines[rand(lines.len() as u64) as usize];
+                    let _ = s.apply(&Command::DeleteEntity { id: l.0 });
+                }
+                4 => {
+                    // Bend a curve a little.
+                    let (id, _) = curves[rand(2) as usize];
+                    let Some(Geom::Bezier { start_ctrl, .. }) =
+                        s.document().entity(id).map(|e| e.geom.clone())
+                    else {
+                        continue;
+                    };
+                    let pos = s.document().point_pos(start_ctrl).unwrap();
+                    let geom = Geom::Point {
+                        pos: pos + v(0.0, rand(3) as f64 - 1.0),
+                    };
+                    let _ = s.apply(&Command::ModifyEntity {
+                        id: start_ctrl,
+                        geom,
+                    });
+                }
+                _ => {
+                    if rand(3) == 0 {
+                        let _ = s.redo();
+                    } else {
+                        let _ = s.undo();
+                    }
+                }
+            }
+            let fresh = crate::regions::regions(s.document());
+            let kept = s.regions();
+            assert_eq!(
+                kept.iter().map(|r| &r.key).collect::<Vec<_>>(),
+                fresh.iter().map(|r| &r.key).collect::<Vec<_>>(),
+                "step {step}"
+            );
+            for (a, b) in kept.iter().zip(&fresh) {
+                assert!(
+                    (a.area() - b.area()).abs() < 1e-6,
+                    "step {step}: {:?}",
+                    a.key
+                );
+            }
+        }
+    }
+
+    /// The reach, at its limit: distances from the arcs the search uses.
+    #[test]
+    fn the_reach_ends_at_two_export_tolerances() {
+        assert!((JOIN_REACH - 0.002).abs() < 1e-12);
+        for y in [30.0, -30.0] {
+            for (gap, joins) in [(0.0019, true), (0.0021, false), (0.003, false)] {
+                let mut s = Sketcher::new(Document::new());
+                let (id, _) = bent(&mut s, y);
+                let arcs = crate::regions::curves_as_drawn(s.document(), &[id.get()].into());
+                // A point `gap` off an arc, on the side the lines come from.
+                let off = |x: f64| {
+                    let mid = |c: &Curve| seg(c.shape).unwrap().at(0.5);
+                    let arc = arcs
+                        .iter()
+                        .min_by(|a, b| (mid(a).x - x).abs().total_cmp(&(mid(b).x - x).abs()))
+                        .unwrap();
+                    let at = mid(arc);
+                    let normal = match arc.shape {
+                        Shape::Arc(a) => at - a.center,
+                        Shape::Line(l) => (l.b - l.a).perp(),
+                        Shape::Circle(_) => unreachable!(),
+                    };
+                    let up = normal * (normal.y.signum() / normal.length());
+                    at + up * gap
+                };
+                let ends = [off(-25.0), off(25.0)];
+                let top = point(&mut s, v(0.0, 70.0));
+                for end in ends {
+                    let end = point(&mut s, end);
+                    line(&mut s, top, end);
+                }
+                let inside = (v(0.0, 70.0) + ends[0] + ends[1]) * (1.0 / 3.0);
+                assert_eq!(closed(&s, inside), joins, "bend {y}, gap {gap}");
+            }
+        }
+    }
+
+    /// Lines drawn across a filled area between two curves, each end just
+    /// short: the area divides, and every part keeps its colour.
+    #[test]
+    fn lines_between_two_curves_divide_the_area_and_keep_its_colour() {
+        let red = RegionFill::colour([200, 0, 0]);
+        let mut s = Sketcher::new(Document::new());
+        let (_, low) = bent(&mut s, -30.0);
+        let (_, high) = bent(&mut s, 30.0);
+        let key = s.regions()[0].key.clone();
+        s.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(red.clone()),
+        })
+        .unwrap();
+        for (k, t) in [0.3, 0.5, 0.7].into_iter().enumerate() {
+            let a = point(&mut s, low.eval(t) + v(0.0, 0.0015));
+            let b = point(&mut s, high.eval(t) + v(0.0, -0.0015));
+            line(&mut s, a, b);
+            assert_eq!(s.regions().len(), k + 2);
+        }
+        for sketch in [&s, &Sketcher::new(s.document().clone())] {
+            sketch.settle_regions();
+            assert_eq!(sketch.regions().len(), 4);
+            let fills = sketch.regions_maybe_stale().region_fills();
+            assert!(fills.iter().all(|f| f.as_ref() == Some(&red)), "{fills:?}");
+        }
+    }
 }

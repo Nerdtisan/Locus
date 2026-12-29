@@ -169,8 +169,9 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
-    let mut out = curves_where(doc, cache, |_| true);
-    crate::end_gaps::close(doc, &mut out, true);
+    let mut known = Vec::new();
+    let mut out = curves_where(doc, cache, &mut known, |_| true);
+    crate::end_gaps::close(doc, &mut out, &known, true);
     out
 }
 
@@ -180,7 +181,7 @@ pub(crate) fn region_curves_of(
     ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<Curve> {
     let mut out = curves_as_drawn(doc, ids);
-    crate::end_gaps::close(doc, &mut out, true);
+    crate::end_gaps::close(doc, &mut out, &[], true);
     out
 }
 
@@ -190,10 +191,17 @@ pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u
     if ids.is_empty() {
         return Vec::new();
     }
-    curves_where(doc, &mut RegionCache::default(), |id| ids.contains(&id))
+    curves_where(doc, &mut RegionCache::default(), &mut Vec::new(), |id| {
+        ids.contains(&id)
+    })
 }
 
-fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> bool) -> Vec<Curve> {
+fn curves_where(
+    doc: &Document,
+    cache: &mut RegionCache,
+    known: &mut Vec<crate::end_gaps::Known>,
+    want: impl Fn(u64) -> bool,
+) -> Vec<Curve> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, e) in doc.entities().iter() {
@@ -216,6 +224,11 @@ fn curves_where(doc: &Document, cache: &mut RegionCache, want: impl Fn(u64) -> b
                     continue;
                 };
                 seen.insert(key);
+                known.push(crate::end_gaps::Known {
+                    key,
+                    layer: u64::from(e.layer.get()),
+                    curve: c,
+                });
                 if let Some(chain) = cache.gone.remove(&key) {
                     cache.beziers.entry(key).or_insert(chain);
                 }
@@ -369,7 +382,7 @@ pub(crate) fn regions_following(
             continue;
         }
         curves.sort_by_key(|c| c.key);
-        crate::end_gaps::close(doc, &mut curves, false);
+        crate::end_gaps::close(doc, &mut curves, &[], false);
         let pieces = match cache.cut.remove(layer) {
             Some((was, was_own, p)) if was == curves && was_own == *own => p,
             _ => cut_pieces(doc, *layer, &curves, rs),
