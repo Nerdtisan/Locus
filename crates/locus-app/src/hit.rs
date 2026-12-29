@@ -63,6 +63,7 @@ pub fn pick(items: &[Item], p: Vec2, tol: Tol) -> Option<EntityId> {
     let probe = Aabb::from_point(p);
     items
         .iter()
+        .filter(|item| !item.asleep)
         .filter_map(|item| {
             let tol = tol.of(item);
             // Cheap reject before the exact distance.
@@ -103,6 +104,9 @@ pub fn pick_point<'a>(
         let Shape::Point(q) = item.shape else {
             continue;
         };
+        if item.asleep {
+            continue;
+        }
         let d = p.distance(q);
         let key = (item.derived_point, d, item.id);
         if d <= tol && best.is_none_or(|(b, _)| key < b) {
@@ -196,7 +200,8 @@ fn touches(shape: &Shape, bbox: &Aabb, rect: &Aabb) -> bool {
 pub fn box_select(items: &[Item], rect: Aabb, mode: BoxMode) -> Vec<EntityId> {
     items
         .iter()
-        .filter(|i| !i.locked)
+        // A lone centre comes and goes with its arc (#1023).
+        .filter(|i| !i.locked && i.centre_of.is_none())
         .filter(|i| match mode {
             BoxMode::Window => inside(&rect, &i.bbox),
             BoxMode::Crossing => touches(&i.shape, &i.bbox, &rect),
@@ -352,6 +357,8 @@ mod tests {
             constrained: false,
             owned_point: false,
             derived_point: false,
+            centre_of: None,
+            asleep: false,
             ends: None,
             text: false,
             handle: None,

@@ -176,7 +176,10 @@ pub(crate) fn drawing_summary(state: &AppState, units: Units) -> String {
         _ => state.solve_summary(),
     });
     let mut bounds: Option<locus_geom::bbox::Aabb> = None;
-    for i in state.doc.scene.items.iter().filter(|i| !i.derived_point) {
+    for i in state.doc.scene.items.iter() {
+        if i.derived_point || i.centre_of.is_some() {
+            continue;
+        }
         bounds = Some(bounds.map_or(i.bbox, |b| b.union(i.bbox)));
     }
     if let Some(b) = bounds.filter(|b| b.width() > 0.0 || b.height() > 0.0) {

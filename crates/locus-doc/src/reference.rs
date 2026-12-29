@@ -350,11 +350,13 @@ pub fn centre(doc: &Document, layer: LayerId) -> Option<Vec2> {
     Some((b.min + b.max) * 0.5)
 }
 
-/// The bounding box of the curves and points on `layer`.
+/// The bounding box of the curves and points on `layer`, without the centres
+/// only their arcs use (#1023): those are far off a nearly straight arc.
 fn geometry_bounds(doc: &Document, layer: LayerId) -> Option<locus_geom::Aabb> {
+    let lone = doc.lone_arc_centres();
     doc.entities()
         .iter()
-        .filter(|(_, e)| e.layer == layer)
+        .filter(|(id, e)| e.layer == layer && !lone.contains_key(id))
         .filter_map(|(id, e)| match e.geom {
             Geom::Point { pos } => Some(locus_geom::Aabb::from_points(pos, pos)),
             Geom::Line { .. } => doc.line(id).map(|l| l.bbox()),
@@ -1043,5 +1045,77 @@ mod tests {
         let doc = Document::new();
         assert!(import_command(&doc, "x", &[]).is_err());
         assert!(import_command(&doc, "x", &[GenPath::default()]).is_err());
+    }
+
+    /// A reference of one line from 0,0 to 20,10 and a flat arc whose centre
+    /// is 2 m away (#1023).
+    fn far_centred() -> (Editor, LayerId) {
+        let shapes = [
+            ImportShape::Line {
+                a: Vec2::ZERO,
+                b: Vec2::new(20.0, 10.0),
+            },
+            ImportShape::Arc {
+                center: Vec2::new(10.0, -2000.0),
+                start: Vec2::new(20.0, 0.0),
+                end: Vec2::ZERO,
+            },
+        ];
+        let mut ed = Editor::new(Document::new());
+        let cmd = import_shapes_command(ed.document(), "made-up.svg", &shapes).unwrap();
+        let layer = ed.apply(&cmd).unwrap().layers[0];
+        (ed, layer)
+    }
+
+    #[test]
+    fn a_far_centre_does_not_move_a_references_centre() {
+        let (ed, layer) = far_centred();
+        let mid = centre(ed.document(), layer).unwrap();
+        assert!(mid.distance(Vec2::new(10.0, 5.0)) < 1e-9, "{mid:?}");
+    }
+
+    #[test]
+    fn a_far_centre_does_not_move_a_references_anchor() {
+        let (ed, layer) = far_centred();
+        let at = anchor(ed.document(), layer).unwrap();
+        assert!(at.distance(Vec2::ZERO) < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn a_reference_at_0_0_with_a_far_centre_stays_after_scale_about_its_corner() {
+        let (mut ed, layer) = far_centred();
+        let about = anchor(ed.document(), layer).unwrap();
+        ed.apply(&Command::ScaleReference {
+            layer,
+            about,
+            factor: 2.0,
+        })
+        .unwrap();
+        let now = anchor(ed.document(), layer).unwrap();
+        assert!(now.distance(Vec2::ZERO) < 1e-9, "{now:?}");
+        let mid = centre(ed.document(), layer).unwrap();
+        assert!(mid.distance(Vec2::new(20.0, 10.0)) < 1e-9, "{mid:?}");
+    }
+
+    /// A point of its own counts, even one that is also an arc's centre.
+    #[test]
+    fn a_far_centre_that_something_else_uses_still_counts() {
+        let (mut ed, layer) = far_centred();
+        let far = Vec2::new(10.0, -2000.0);
+        let centre_point = ed
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| ed.document().point_pos(*id) == Some(far))
+            .unwrap()
+            .0;
+        ed.apply(&Command::AddConstraint {
+            constraint: crate::constraint::Constraint::Fix {
+                point: centre_point,
+            },
+        })
+        .unwrap();
+        let at = anchor(ed.document(), layer).unwrap();
+        assert!((at.y - far.y).abs() < 1e-9, "{at:?}");
     }
 }
