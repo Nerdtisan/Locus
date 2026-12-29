@@ -20,6 +20,7 @@ use crate::error::DocError;
 use crate::ids::{BooleanId, ConstraintId, EntityId, LayerId, MAX_ID, RecipeId};
 use crate::operation::{CutParams, DragKnifeParams, EngraveParams, Operation};
 use crate::recipe::Recipe;
+use crate::stored::{Missing, Stored};
 use locus_geom::Unit;
 use ron::ser::PrettyConfig;
 use serde::{Deserialize, Serialize};
@@ -2484,6 +2485,44 @@ pub fn load_with(
     text: &str,
     keep_svg: &dyn Fn(&str) -> bool,
 ) -> Result<(Document, usize), FileError> {
+    load_filled(text, keep_svg, None).map(|(doc, dropped, _)| (doc, dropped))
+}
+
+/// [`load_with`] for a copy written by [`save_stored`] (#935): `fetch` gives
+/// what was kept under a name. A picture it can't give is left out and
+/// counted; only a drawing that can't be read is an error.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_stored(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<(Document, usize, Missing), FileError> {
+    load_filled(text, keep_svg, Some(fetch))
+}
+
+/// [`save`], with each picture and SVG source handed to `keep` and only its
+/// name and length written (#935).
+///
+/// # Errors
+/// [`FileError::Unsaveable`] as [`save`], or with what `keep` says.
+pub fn save_stored(
+    mut doc: Document,
+    keep: &mut dyn FnMut(Stored) -> Result<String, String>,
+) -> Result<String, FileError> {
+    crate::stored::take_out(&mut doc.images, keep).map_err(FileError::Unsaveable)?;
+    save(&doc)
+}
+
+/// Gives what a recovery copy kept under a name.
+type Fetch<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+fn load_filled(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+    fetch: Option<Fetch<'_>>,
+) -> Result<(Document, usize, Missing), FileError> {
     if text.len() > MAX_FILE_BYTES {
         return Err(FileError::TooLarge(text.len()));
     }
@@ -2686,6 +2725,14 @@ pub fn load_with(
             },
         ))))
     };
+    let missing = match fetch {
+        // Bounded before anything is read for them.
+        Some(_) if latest.images.len() > crate::image::MAX_IMAGES => {
+            return Err(FileError::Invalid("too many images".to_owned()));
+        }
+        Some(fetch) => crate::stored::put_back(&mut latest.images, fetch),
+        None => Missing::default(),
+    };
     let mut dropped = 0;
     for img in latest.images.values_mut() {
         if img
@@ -2708,7 +2755,7 @@ pub fn load_with(
         if header.format_version < 55 {
             crate::boolean::migrate_fill_over(&mut doc);
         }
-        (doc, dropped)
+        (doc, dropped, missing)
     })
 }
 

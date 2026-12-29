@@ -7,7 +7,12 @@
 //! Each running Locus has its own `<id>.locus`, with `<id>.json` saying which
 //! drawing it is of, and holds a lock on `<id>.lock` for as long as it runs.
 //! A copy whose lock can be taken was left by a Locus that died, so two
-//! windows never touch each other's. All writing and removing happens on one
+//! windows never touch each other's.
+//!
+//! Pictures are written once each, as `<id>-<n>.pic`, and the copy names
+//! them (#935): only the drawing itself is rewritten after a change. New
+//! pictures go to disk first, then the copy, then those it no longer names
+//! are removed, so a stop between any two leaves a copy that opens. All writing and removing happens on one
 //! worker thread, in the order asked: a large drawing costs the UI only the
 //! clone, and a removal can't be overtaken by an earlier write.
 //!
@@ -21,6 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use locus_doc::Document;
+use locus_doc::stored::Stored;
 use serde::{Deserialize, Serialize};
 
 /// Starts a Locus to open one copy: `--recover <copy>`.
@@ -76,6 +82,20 @@ struct Store {
     id: String,
     lock: Option<File>,
     retire: Vec<(PathBuf, File)>,
+    /// What is on disk beside the copy, by number. Holding the data keeps
+    /// its address from passing to another picture.
+    pictures: Vec<(Stored, u64)>,
+    next: u64,
+    #[cfg(test)]
+    stop: Option<Stop>,
+}
+
+/// Where a test ends a write, as a killed Locus would.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    AfterPictures,
+    AfterCopy,
 }
 
 impl Store {
@@ -84,7 +104,7 @@ impl Store {
     }
 
     /// Answers with the size of the copy.
-    fn write(&mut self, doc: &Document, about: &About) -> Result<usize, String> {
+    fn write(&mut self, doc: Document, about: &About) -> Result<usize, String> {
         let io = |e: std::io::Error| format!("{}", e.kind());
         if self.lock.is_none() {
             std::fs::create_dir_all(&self.folder).map_err(io)?;
@@ -93,7 +113,19 @@ impl Store {
                 .map_err(|_| "the copy is in use".to_owned())?;
             self.lock = Some(lock);
         }
-        let text = locus_doc::file::save(doc).map_err(|e| e.to_string())?;
+        let mut used = Vec::new();
+        let mut added = 0;
+        let text = locus_doc::file::save_stored(doc, &mut |what| {
+            let (n, wrote) = self.keep(what)?;
+            used.push(n);
+            added += wrote;
+            Ok(format!("{}-{n}.pic", self.id))
+        })
+        .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if self.stop == Some(Stop::AfterPictures) {
+            return Ok(added);
+        }
         if text.len() > locus_doc::file::MAX_FILE_BYTES {
             return Err("the drawing is too large".to_owned());
         }
@@ -101,8 +133,47 @@ impl Store {
         // The old copy stays whole until the new one has taken its place.
         super::write_atomic(&self.file("json"), about.as_bytes())?;
         super::write_atomic(&self.file("locus"), text.as_bytes())?;
+        #[cfg(test)]
+        if self.stop == Some(Stop::AfterCopy) {
+            return Ok(text.len() + added);
+        }
+        let gone: Vec<u64> = self
+            .pictures
+            .iter()
+            .map(|(_, n)| *n)
+            .filter(|n| !used.contains(n))
+            .collect();
+        for n in &gone {
+            let _ = std::fs::remove_file(self.picture(*n));
+        }
+        self.pictures.retain(|(_, n)| !gone.contains(n));
         self.drop_retired();
-        Ok(text.len())
+        Ok(text.len() + added)
+    }
+
+    fn picture(&self, n: u64) -> PathBuf {
+        self.folder.join(format!("{}-{n}.pic", self.id))
+    }
+
+    /// The number `what` is kept under, and the bytes written to have it
+    /// there: none where it already is.
+    fn keep(&mut self, what: Stored) -> Result<(u64, usize), String> {
+        let len = what.bytes().len();
+        if let Some(n) = self
+            .pictures
+            .iter()
+            .find(|(kept, _)| kept.is(&what))
+            .map(|(_, n)| *n)
+        {
+            if std::fs::metadata(self.picture(n)).is_ok_and(|m| m.len() == len as u64) {
+                return Ok((n, 0));
+            }
+            self.pictures.retain(|(_, at)| *at != n);
+        }
+        self.next += 1;
+        super::write_atomic(&self.picture(self.next), what.bytes())?;
+        self.pictures.push((what, self.next));
+        Ok((self.next, len))
     }
 
     fn drop_retired(&mut self) {
@@ -117,6 +188,7 @@ impl Store {
     fn remove(&mut self) {
         self.drop_retired();
         discard(&self.file("locus"));
+        self.pictures.clear();
         self.lock = None;
         let _ = std::fs::remove_file(self.file("lock"));
     }
@@ -141,9 +213,48 @@ pub fn claim(copy: &Path) -> Option<File> {
 
 /// Delete a copy and what goes with it.
 pub fn discard(copy: &Path) {
+    if let (Some(folder), Some(stem)) = (copy.parent(), copy.file_stem().and_then(|s| s.to_str()))
+        && let Ok(entries) = std::fs::read_dir(folder)
+    {
+        for e in entries.filter_map(Result::ok) {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // Its pictures, and any half-written file of a Locus that died.
+            let half = name.starts_with('.')
+                && name.ends_with(".tmp")
+                && (name[1..].starts_with(&format!("{stem}."))
+                    || name[1..].starts_with(&format!("{stem}-")));
+            if half || is_picture_of(stem, name) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     for ext in ["locus", "json", "lock"] {
         let _ = std::fs::remove_file(copy.with_extension(ext));
     }
+}
+
+/// Whether `name` is `<stem>-<digits>.pic`.
+fn is_picture_of(stem: &str, name: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|r| r.strip_prefix('-'))
+        .and_then(|r| r.strip_suffix(".pic"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A picture `copy` names, read from beside it. Any name but one of its own
+/// is never opened, and nor is a link or an oversized file.
+#[must_use]
+pub fn picture(copy: &Path, name: &str) -> Option<Vec<u8>> {
+    let stem = copy.file_stem()?.to_str()?;
+    if !is_picture_of(stem, name) {
+        return None;
+    }
+    let path = copy.with_file_name(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    (meta.is_file() && meta.len() <= locus_doc::image::MAX_IMAGE_BYTES as u64)
+        .then(|| std::fs::read(&path).ok())
+        .flatten()
 }
 
 /// The copies in `folder` that no running Locus holds, newest first.
@@ -266,6 +377,10 @@ impl Recorder {
             id,
             lock: None,
             retire: Vec::new(),
+            pictures: Vec::new(),
+            next: 0,
+            #[cfg(test)]
+            stop: None,
         };
         let worker = std::thread::Builder::new()
             .name("recovery".to_owned())
@@ -273,7 +388,7 @@ impl Recorder {
                 for ask in asked {
                     match ask {
                         Ask::Write(doc, about) => {
-                            let _ = answer.send(store.write(&doc, &about));
+                            let _ = answer.send(store.write(*doc, &about));
                             woken();
                         }
                         Ask::Remove => store.remove(),
@@ -403,6 +518,8 @@ impl Recorder {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use locus_doc::{Command, Editor, ImageFormat, ImagePlacement, LayerId, Operation, RefImage};
+    use locus_geom::Vec2;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("locus-rec-{}-{tag}", std::process::id()));
@@ -632,6 +749,197 @@ mod tests {
         assert_eq!(wait_for(&mut r, 30.0).1, None, "not said twice");
         r.finish(false);
         std::fs::remove_file(&dir).unwrap();
+    }
+
+    fn png(fill: u8) -> RefImage {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(5_000, fill);
+        RefImage {
+            format: ImageFormat::Png,
+            width_px: 4,
+            height_px: 2,
+            data: data.into(),
+            placement: ImagePlacement {
+                origin: Vec2::ZERO,
+                mm_per_px: 0.5,
+                opacity: 0.5,
+                rotation: 0.0,
+                mm_per_px_y: None,
+            },
+            svg: None,
+        }
+    }
+
+    /// A drawing with one picture for each of `pictures`.
+    fn with_pictures(pictures: &[RefImage]) -> Document {
+        let mut ed = Editor::new(Document::new());
+        for image in pictures {
+            let layer = LayerId::new(ed.document().next_id());
+            ed.apply(&Command::Compound {
+                label: "Import".to_owned(),
+                commands: vec![
+                    Command::AddLayer {
+                        name: "p.png".to_owned(),
+                        colour: [0, 0, 0],
+                        operation: Operation::Reference,
+                    },
+                    Command::AddImage {
+                        layer,
+                        image: Box::new(image.clone()),
+                    },
+                ],
+            })
+            .unwrap();
+        }
+        ed.into_document()
+    }
+
+    fn store(tag: &str) -> Store {
+        Store {
+            folder: scratch(tag),
+            id: "1-2-0".to_owned(),
+            lock: None,
+            retire: Vec::new(),
+            pictures: Vec::new(),
+            next: 0,
+            stop: None,
+        }
+    }
+
+    fn files(dir: &Path, ext: &str) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(ext))
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn recovered(s: &Store) -> (String, usize) {
+        let (doc, _, missing) = crate::file_io::read_copy(&s.file("locus")).unwrap();
+        (locus_doc::file::save(&doc).unwrap(), missing.pictures)
+    }
+
+    fn text(doc: &Document) -> String {
+        locus_doc::file::save(doc).unwrap()
+    }
+
+    /// #935: a picture is written once, however often the copy is; the copy
+    /// stays small; and it reads back byte for byte.
+    #[test]
+    fn a_picture_is_written_once() {
+        let mut s = store("once");
+        let doc = with_pictures(&[png(1)]);
+        let first = s.write(doc.clone(), &about("a")).unwrap();
+        let second = s.write(doc.clone(), &about("a")).unwrap();
+        assert!(first > 5_000 && second < 5_000, "{first} {second}");
+        assert_eq!(files(&s.folder, ".pic"), ["1-2-0-1.pic"]);
+        assert_eq!(recovered(&s), (text(&doc), 0));
+        s.remove();
+        assert!(files(&s.folder, "").is_empty());
+    }
+
+    /// A picture no longer named goes; undone, it comes back.
+    #[test]
+    fn a_dropped_picture_goes_and_undo_writes_it_again() {
+        let mut s = store("undo");
+        let both = with_pictures(&[png(1), png(2)]);
+        s.write(both.clone(), &about("a")).unwrap();
+        let one = with_pictures(&[png(1)]);
+        s.write(one.clone(), &about("a")).unwrap();
+        assert_eq!(files(&s.folder, ".pic").len(), 1);
+        assert_eq!(recovered(&s), (text(&one), 0));
+        s.write(both.clone(), &about("a")).unwrap();
+        assert_eq!(recovered(&s), (text(&both), 0));
+        s.remove();
+    }
+
+    /// The writer holds what it wrote, so another picture of the same size
+    /// can't take its address and pass for it.
+    #[test]
+    fn a_new_picture_is_never_taken_for_an_old_one() {
+        let mut s = store("same");
+        for fill in 0..20 {
+            let doc = with_pictures(&[png(fill)]);
+            s.write(doc, &about("a")).unwrap();
+            // The drawing is gone; only the writer still has the data.
+            assert!(matches!(
+                &s.pictures[..],
+                [(Stored::Picture(p), _)] if std::sync::Arc::strong_count(p) == 1
+            ));
+            assert_eq!(recovered(&s), (text(&with_pictures(&[png(fill)])), 0));
+        }
+        s.remove();
+    }
+
+    /// A Locus killed between any two steps leaves a copy that opens, and
+    /// retiring it takes the left-overs too.
+    #[test]
+    fn a_stop_between_two_steps_leaves_a_whole_copy() {
+        for (stop, tag) in [(Stop::AfterPictures, "stop1"), (Stop::AfterCopy, "stop2")] {
+            let mut s = store(tag);
+            let old = with_pictures(&[png(1)]);
+            s.write(old.clone(), &about("a")).unwrap();
+            let new = with_pictures(&[png(2)]);
+            s.stop = Some(stop);
+            s.write(new.clone(), &about("a")).unwrap();
+            // Half of another file, as a kill in the middle of one leaves.
+            std::fs::write(s.folder.join(".1-2-0-3.pic.9.tmp"), b"half").unwrap();
+            std::fs::write(s.folder.join(".1-2-0.locus.9.tmp"), b"half").unwrap();
+            assert_eq!(files(&s.folder, ".pic").len(), 2);
+            let want = if stop == Stop::AfterCopy { &new } else { &old };
+            assert_eq!(recovered(&s), (text(want), 0), "{stop:?}");
+            s.lock = None;
+            discard(&s.file("locus"));
+            assert!(
+                files(&s.folder, "").is_empty(),
+                "{:?}",
+                files(&s.folder, "")
+            );
+        }
+    }
+
+    /// A lost picture leaves the rest, and nothing is deleted.
+    #[test]
+    fn a_cut_off_picture_costs_only_itself() {
+        let mut s = store("cut");
+        s.write(with_pictures(&[png(1), png(2)]), &about("a"))
+            .unwrap();
+        let first = s.folder.join(&files(&s.folder, ".pic")[0]);
+        std::fs::write(&first, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert_eq!(recovered(&s).1, 1);
+        assert!(first.exists() && s.file("locus").exists());
+        s.remove();
+    }
+
+    /// Only a copy's own pictures are ever opened.
+    #[test]
+    fn no_other_name_is_opened() {
+        let dir = scratch("names");
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let copy = dir.join("in").join("1-2-0.locus");
+        for at in [
+            "secret",
+            "in/secret",
+            "in/1-2-1-1.pic",
+            "1-2-0-1.pic",
+            "in/1-2-0-1.pic",
+        ] {
+            std::fs::write(dir.join(at), b"x").unwrap();
+        }
+        assert_eq!(picture(&copy, "1-2-0-1.pic"), Some(b"x".to_vec()));
+        for name in [
+            "secret",
+            "../secret",
+            "1-2-1-1.pic",
+            "../1-2-0-1.pic",
+            "1-2-0-../secret.pic",
+            "1-2-0-.pic",
+        ] {
+            assert_eq!(picture(&copy, name), None, "{name}");
+        }
     }
 
     #[test]
