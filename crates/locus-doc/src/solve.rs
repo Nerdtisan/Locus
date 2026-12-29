@@ -289,6 +289,13 @@ impl Sketcher {
         // still accept edits, or the user could never repair it: keep stored
         // positions instead of refusing.
         let strict = self.state.converged;
+        // The command may search for regions: lend it the ones held, and
+        // take them back however it ends (#865).
+        let held = self
+            .pieces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.editor.lend_regions(held);
         let solver = &mut self.solver;
         let out = self.editor.apply_solved(cmd, |doc, phase| {
             let r = match phase {
@@ -300,7 +307,13 @@ impl Sketcher {
                 Err(e) if strict => Err(e),
                 Err(_) => Ok(None),
             }
-        })?;
+        });
+        let held = self
+            .pieces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.editor.lend_regions(held);
+        let out = out?;
         self.refresh_carrying();
         Ok(out)
     }
@@ -2095,6 +2108,46 @@ mod following_708 {
         assert_eq!(plan.document(), full.document());
         assert_eq!(plan.regions(), full.regions());
         assert_eq!(plan.region_detections(), 1);
+    }
+
+    /// #865: turning Follow shapes on, in the command that makes a union,
+    /// searches no layer for regions again, and follows what a full search
+    /// would.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn following_reuses_the_regions_already_searched() {
+        let mut s = Sketcher::new(Document::new());
+        rect(&mut s, 0.0, 0.0);
+        rect(&mut s, 20.0, 10.0);
+        let boolean = Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: shape_at(&s, 5.0, 5.0),
+            tools: shape_at(&s, 55.0, 35.0),
+            result: Some(BooleanResult {
+                style: Style::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+        };
+        let id = BooleanId::new(s.document().next_id());
+        let cmd = Command::Compound {
+            label: "Add union".to_owned(),
+            commands: vec![
+                Command::AddBoolean { boolean },
+                Command::SetBooleanFollow { id, on: true },
+            ],
+        };
+        // A plain editor holds no regions: the from-scratch answer.
+        let mut scratch = crate::Editor::new(s.document().clone());
+        scratch.apply(&cmd).unwrap();
+        crate::regions::fits::SEARCHES.set(0);
+        s.apply(&cmd).unwrap();
+        assert_eq!(crate::regions::fits::SEARCHES.get(), 0);
+        assert!(s.document().boolean(id).unwrap().follow.is_some());
+        assert_eq!(s.document(), scratch.document());
+        assert_eq!(s.regions(), crate::regions::regions(s.document()));
     }
 
     /// Following must not rebuild the outlines' curves once per boolean or
