@@ -90,6 +90,26 @@ impl AppState {
         st
     }
 
+    /// What was picked in the drawing being replaced (#1022): its ids and
+    /// places mean something else, or nothing, in the next one.
+    fn forget_picked(&mut self) {
+        self.view.browser_layer = None;
+        self.view.point_walk.clear();
+        self.tools.transform.reset();
+        self.tools.mirror.axis = None;
+        self.tools.calibrate.begin(None);
+        self.tools.path_text.text = None;
+        self.tools.path_text.hover.clear();
+        self.tools.path_pattern.curves.clear();
+        self.tools.path_pattern.hover.clear();
+        self.tools.corner_pick = None;
+        self.tools.corner_edit = None;
+        self.tools.corner_edit_pending = None;
+        self.tools.corner_drag = None;
+        self.close_text_dialog();
+        self.tools.text_edit = None;
+    }
+
     /// Replace the document (new / sample). Clears the undo history.
     pub fn load(&mut self, doc: Document) {
         // Whatever was being placed goes with the drawing it was in.
@@ -99,6 +119,7 @@ impl AppState {
             .sketcher
             .set_plugin_runner(self.doc.plugin_runner.clone());
         self.doc.generation += 1;
+        self.forget_picked();
         // Brush ids are per document (§4, §10): a brush from the last document
         // never carries over, and never picks up an unrelated brush that has
         // the same id in this one (#678).
@@ -4204,5 +4225,63 @@ mod tests {
                 .iter()
                 .any(|(_, k)| *k == joined || *k == swapped)
         );
+    }
+
+    /// #1022: a new drawing starts with nothing of the old one picked: no
+    /// layer in the Browser, no placed pivot, no tool's picks.
+    #[test]
+    fn a_replaced_drawing_keeps_nothing_picked_in_the_old_one() {
+        let mut c = AppState::default();
+        let old = EntityId::new(7);
+        let layer = locus_doc::Document::default_layer();
+        let at = locus_geom::Vec2::new(3.0, 4.0);
+        c.view.browser_layer = Some(layer);
+        c.view.point_walk = vec![old];
+        c.tools.transform.pivot = Some(at);
+        c.tools.transform.dx = 5.0;
+        c.tools.mirror.axis = Some(old);
+        c.tools.calibrate.layer = Some(layer);
+        c.tools.calibrate.a = Some(at);
+        c.tools.calibrate.b = Some(at);
+        c.tools.path_text.text = Some(old);
+        c.tools.path_pattern.curves = vec![old];
+        c.tools.corner_pick = Some((old, old));
+        c.tools.corner_edit = Some(old);
+        c.tools.text_dialog = Some(old);
+        c.load(Document::new());
+        assert_eq!(c.view.browser_layer, None, "layer");
+        assert!(c.view.point_walk.is_empty(), "walk");
+        assert_eq!(c.tools.transform.pivot, None, "pivot");
+        assert_eq!(c.tools.transform.dx, 0.0, "move");
+        assert_eq!(c.tools.mirror.axis, None, "mirror");
+        assert_eq!(c.tools.calibrate.layer, None, "calibrate layer");
+        assert_eq!(
+            c.tools.calibrate.a.or(c.tools.calibrate.b),
+            None,
+            "calibrate"
+        );
+        assert_eq!(c.tools.path_text.text, None, "text on path");
+        assert!(c.tools.path_pattern.curves.is_empty(), "path pattern");
+        assert_eq!(c.tools.corner_pick, None, "corner pick");
+        assert_eq!(c.tools.corner_edit, None, "corner edit");
+        assert_eq!(c.tools.text_dialog, None, "text dialog");
+    }
+
+    #[test]
+    fn undo_keeps_the_picked_layer() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let layer = locus_doc::Document::default_layer();
+        c.apply_reporting(&Command::AddEntity {
+            layer,
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Point {
+                pos: locus_geom::Vec2::ZERO,
+            },
+        });
+        c.view.browser_layer = Some(layer);
+        c.undo();
+        assert_eq!(c.view.browser_layer, Some(layer));
     }
 }

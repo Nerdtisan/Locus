@@ -1878,4 +1878,112 @@ mod tests {
             .any(|(_, e)| matches!(e.geom, Geom::Line { start, .. } if start == center));
         assert!(started);
     }
+
+    /// One curve whose first handle reaches far to the left of it (#1026):
+    /// its ends and handles.
+    fn far_handled() -> [Vec2; 4] {
+        let v = |x, y| Vec2::new(x, y);
+        [
+            v(100.0, 0.0),
+            v(-200.0, 0.0),
+            v(100.0, 60.0),
+            v(100.0, 60.0),
+        ]
+    }
+
+    /// [`far_handled`] drawn on a layer that can be picked from.
+    fn handled_drawing() -> AppState {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        let [a, c1, c2, b] = far_handled().map(|pos| {
+            let cmd = add_on_first_layer(locus_doc::Geom::Point { pos });
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        });
+        let cmd = add_on_first_layer(locus_doc::Geom::Bezier {
+            start: a,
+            start_ctrl: c1,
+            end_ctrl: c2,
+            end: b,
+        });
+        c.doc.sketcher.apply(&cmd).unwrap();
+        c.rebuild();
+        c
+    }
+
+    /// The box round the curves in the scene, without any points.
+    fn curves_box(c: &AppState) -> Aabb {
+        c.doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| !matches!(i.shape, crate::scene::Shape::Point(_)))
+            .map(|i| i.bbox)
+            .reduce(Aabb::union)
+            .unwrap()
+    }
+
+    /// #1026: the arrows go in the middle of the curves, where the insert put
+    /// them, however far out their handles reach.
+    #[test]
+    fn handles_dont_move_the_arrows_off_an_insert() {
+        let [a, c1, c2, b] = far_handled();
+        // SVG's y runs down.
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000mm\" height=\"500mm\" \
+             viewBox=\"0 0 1000 500\"><path d=\"M {} {} C {} {} {} {} {} {}\"/></svg>",
+            a.x,
+            500.0 - a.y,
+            c1.x,
+            500.0 - c1.y,
+            c2.x,
+            500.0 - c2.y,
+            b.x,
+            500.0 - b.y
+        );
+        for from in ["drawing", "svg", "svg beside", "drawing beside"] {
+            let (mut c, ctx) = open();
+            if !from.ends_with("beside") {
+                c.load(Document::new());
+            }
+            frame(&mut c, &ctx, Vec::new());
+            let before = c.doc.sketcher.document().entities().len();
+            if from.starts_with("svg") {
+                let v = locus_import::read_vector("made-up.svg", svg.as_bytes()).unwrap();
+                c.begin_place_reference(v.name, v.shapes).unwrap();
+            } else {
+                c.begin_place(text_of(&handled_drawing())).unwrap();
+            }
+            for _ in 0..3 {
+                frame(&mut c, &ctx, Vec::new());
+            }
+            let came: Vec<_> = c
+                .doc
+                .scene
+                .items
+                .iter()
+                .filter(|i| matches!(i.shape, crate::scene::Shape::Cubic(_)))
+                .collect();
+            assert!(!came.is_empty() && c.doc.sketcher.document().entities().len() > before);
+            let bbox = came.last().unwrap().bbox;
+            let middle = (bbox.min + bbox.max) * 0.5;
+            let arrows = c.selection_center().unwrap();
+            assert!(
+                arrows.distance(middle) < 1e-6,
+                "{from}: {arrows:?} {middle:?}"
+            );
+            if !from.ends_with("beside") {
+                assert!(middle.distance(Vec2::ZERO) < 1e-6, "{from}: {middle:?}");
+            }
+        }
+    }
+
+    /// #1026: an ordinary selection is unchanged: the curve's own box.
+    #[test]
+    fn select_all_is_in_the_middle_of_a_curve_not_its_handles() {
+        let mut c = handled_drawing();
+        c.select_all();
+        let b = curves_box(&c);
+        let at = c.selection_center().unwrap();
+        assert!(at.distance((b.min + b.max) * 0.5) < 1e-6, "{at:?}");
+    }
 }

@@ -351,12 +351,14 @@ pub fn centre(doc: &Document, layer: LayerId) -> Option<Vec2> {
 }
 
 /// The bounding box of the curves and points on `layer`, without the centres
-/// only their arcs use (#1023): those are far off a nearly straight arc.
+/// only their arcs use (#1023) or the handles only their curves use (#1026):
+/// both can be far off what is drawn.
 fn geometry_bounds(doc: &Document, layer: LayerId) -> Option<locus_geom::Aabb> {
-    let lone = doc.lone_arc_centres();
+    let centres = doc.lone_arc_centres();
+    let handles = doc.lone_handles();
     doc.entities()
         .iter()
-        .filter(|(id, e)| e.layer == layer && !lone.contains_key(id))
+        .filter(|(id, e)| e.layer == layer && !centres.contains_key(id) && !handles.contains(id))
         .filter_map(|(id, e)| match e.geom {
             Geom::Point { pos } => Some(locus_geom::Aabb::from_points(pos, pos)),
             Geom::Line { .. } => doc.line(id).map(|l| l.bbox()),
@@ -1117,5 +1119,68 @@ mod tests {
         .unwrap();
         let at = anchor(ed.document(), layer).unwrap();
         assert!((at.y - far.y).abs() < 1e-9, "{at:?}");
+    }
+
+    /// A reference of one curve whose first handle reaches far to the left of
+    /// it (#1026). The curve spans 0..400/9 by 0..20; the handle is at -500/9.
+    fn far_handled() -> (Editor, LayerId, Vec2) {
+        let right = 400.0 / 9.0;
+        let handle = Vec2::new(right - 100.0, 0.0);
+        let shapes = [ImportShape::Cubic {
+            a: Vec2::new(right, 0.0),
+            c1: handle,
+            c2: Vec2::new(right, 20.0),
+            b: Vec2::new(right, 20.0),
+        }];
+        let mut ed = Editor::new(Document::new());
+        let cmd = import_shapes_command(ed.document(), "made-up.svg", &shapes).unwrap();
+        let layer = ed.apply(&cmd).unwrap().layers[0];
+        (ed, layer, handle)
+    }
+
+    #[test]
+    fn a_handle_does_not_move_a_references_centre() {
+        let (ed, layer, _) = far_handled();
+        let mid = centre(ed.document(), layer).unwrap();
+        assert!(mid.distance(Vec2::new(200.0 / 9.0, 10.0)) < 1e-9, "{mid:?}");
+    }
+
+    #[test]
+    fn a_handle_does_not_move_a_references_anchor() {
+        let (ed, layer, _) = far_handled();
+        let at = anchor(ed.document(), layer).unwrap();
+        assert!(at.distance(Vec2::ZERO) < 1e-9, "{at:?}");
+    }
+
+    #[test]
+    fn a_handled_reference_at_0_0_stays_after_scale_about_its_corner() {
+        let (mut ed, layer, _) = far_handled();
+        let about = anchor(ed.document(), layer).unwrap();
+        ed.apply(&Command::ScaleReference {
+            layer,
+            about,
+            factor: 2.0,
+        })
+        .unwrap();
+        let now = anchor(ed.document(), layer).unwrap();
+        assert!(now.distance(Vec2::ZERO) < 1e-9, "{now:?}");
+    }
+
+    #[test]
+    fn a_handle_that_something_else_uses_still_counts() {
+        let (mut ed, layer, handle) = far_handled();
+        let point = ed
+            .document()
+            .entities()
+            .iter()
+            .find(|(id, _)| ed.document().point_pos(*id) == Some(handle))
+            .unwrap()
+            .0;
+        ed.apply(&Command::AddConstraint {
+            constraint: crate::constraint::Constraint::Fix { point },
+        })
+        .unwrap();
+        let at = anchor(ed.document(), layer).unwrap();
+        assert!((at.x - handle.x).abs() < 1e-9, "{at:?}");
     }
 }
