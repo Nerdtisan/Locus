@@ -281,6 +281,9 @@ const STROKE_W: f32 = 1.6;
 pub(crate) const HOVER_W: f32 = STROKE_W + 0.8;
 pub(crate) const SELECTED_W: f32 = 3.2;
 pub(crate) const CASING_PT: f32 = 1.2;
+/// A hovered curve's casing: thinner than a selected one's, and with no
+/// halo, so hover stays the weaker of the two (#926).
+pub(crate) const HOVER_CASING_PT: f32 = 0.8;
 pub(crate) const HALO_PT: f32 = 6.0;
 /// Past this many selected items (Select all on a big drawing) the halo,
 /// the casing and the rings round points are left out: they are the extra
@@ -428,6 +431,8 @@ impl Frame<'_> {
                 .map(Some)
         };
         let parts = order(true).chain(std::iter::once(None)).chain(order(false));
+        // Pointed-at curves are drawn last, together, on top.
+        let mut lit = Vec::new();
         for part in parts {
             let Some((item, e)) = part else {
                 self.draw_results(scene, hidden_outlines, cover);
@@ -440,11 +445,14 @@ impl Frame<'_> {
                 continue;
             }
             drawn += 1;
+            if e == Emphasis::Hover {
+                lit.push((item.shape, item.construction));
+                continue;
+            }
             let colour = self.colour(item, e);
             let selected = e == Emphasis::Selected;
             let width = match e {
                 Emphasis::None | Emphasis::Replaced | Emphasis::Unstroked => STROKE_W,
-                Emphasis::Hover => HOVER_W,
                 Emphasis::Selected => SELECTED_W,
                 _ => STROKE_W + 1.2,
             };
@@ -519,6 +527,7 @@ impl Frame<'_> {
                 }
             }
         }
+        self.lit(&lit);
         drawn
     }
 
@@ -739,26 +748,47 @@ impl Frame<'_> {
 
     /// Rubber-band shapes of the active drawing tool (#68).
     pub fn draw_preview(&self, shapes: &[Shape]) {
-        self.draw_shapes(shapes, STROKE_W, true);
+        let stroke = Stroke::new(STROKE_W, self.pal.hover);
+        for &shape in shapes {
+            self.shape(shape, stroke, true, 3.4);
+        }
     }
 
     /// Outlines lit as hovered, for what is no single item.
     pub fn draw_lit(&self, shapes: &[Shape]) {
-        self.draw_shapes(shapes, HOVER_W, false);
+        let pieces: Vec<_> = shapes.iter().map(|&s| (s, false)).collect();
+        self.lit(&pieces);
     }
 
-    fn draw_shapes(&self, shapes: &[Shape], width: f32, dashed: bool) {
-        let stroke = Stroke::new(width, self.pal.hover);
-        for shape in shapes {
-            match *shape {
-                Shape::Point(p) => {
-                    self.painter.circle_filled(self.s(p), 3.4, stroke.color);
-                }
-                Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
-                Shape::Circle(c) => self.circle(c, stroke, dashed),
-                Shape::Arc(a) => self.arc(a, stroke, dashed),
-                Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
+    /// The one look of what is pointed at, each piece a shape and whether it
+    /// is dashed: the hover colour over a solid casing in the canvas colour,
+    /// so it shows over a fill of the hover colour (#926). Every casing goes
+    /// under every line, so that joined pieces have no notches.
+    fn lit(&self, pieces: &[(Shape, bool)]) {
+        // As for a selection: in a mass of lines the casing only blurs.
+        if pieces.len() <= FULL_LOOK_MAX {
+            let width = HOVER_W + 2.0 * HOVER_CASING_PT;
+            let casing = Stroke::new(width, self.pal.background);
+            for &(shape, _) in pieces {
+                self.shape(shape, casing, false, 3.4 + HOVER_CASING_PT);
             }
+        }
+        let stroke = Stroke::new(HOVER_W, self.pal.hover);
+        for &(shape, dashed) in pieces {
+            self.shape(shape, stroke, dashed, 3.4);
+        }
+    }
+
+    /// One shape in `stroke`; a point is a dot of radius `dot` in its colour.
+    fn shape(&self, shape: Shape, stroke: Stroke, dashed: bool, dot: f32) {
+        match shape {
+            Shape::Point(p) => {
+                self.painter.circle_filled(self.s(p), dot, stroke.color);
+            }
+            Shape::Line(l) => self.world_polyline(&[l.a, l.b], stroke, dashed),
+            Shape::Circle(c) => self.circle(c, stroke, dashed),
+            Shape::Arc(a) => self.arc(a, stroke, dashed),
+            Shape::Cubic(c) => self.cubic(&c, stroke, dashed),
         }
     }
 
@@ -1215,5 +1245,142 @@ mod tests {
         })
         .unwrap();
         assert!(solid(&s).abs() < 0.1, "{}", solid(&s));
+    }
+
+    /// Draw with a theme's frame and return each stroke as (width, colour),
+    /// in the order painted.
+    fn strokes(pal: Palette, draw: impl Fn(&Frame<'_>)) -> Vec<(f32, Color32)> {
+        let ctx = egui::Context::default();
+        let view = View {
+            center: Vec2::new(0.0, 0.0),
+            pt_per_mm: 4.0,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, EVec2::splat(600.0));
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::background())
+                .with_clip_rect(rect);
+            draw(&Frame {
+                painter: &painter,
+                view: &view,
+                rect,
+                pal,
+                units: Units::Mm,
+            });
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                EShape::Path(p) => match p.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => Some((p.stroke.width, c)),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
+                EShape::LineSegment { stroke, .. } => Some((stroke.width, stroke.color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const THEMES: [(bool, bool); 4] = [(true, false), (true, true), (false, false), (false, true)];
+
+    fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> Shape {
+        Shape::Line(locus_geom::Line {
+            a: Vec2::new(x0, y0),
+            b: Vec2::new(x1, y1),
+        })
+    }
+
+    /// #926: the casing is what sets a hovered line apart from a fill of the
+    /// hover colour, so it must stand out from that colour in every theme.
+    #[test]
+    fn the_hover_colour_stands_out_from_its_casing_in_every_theme() {
+        let light = |c: Color32| {
+            let lin = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        for (dark, high) in THEMES {
+            let pal = Palette::with(dark, high);
+            let (a, b) = (light(pal.hover), light(pal.background));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 3.0, "dark {dark}, high {high}: {ratio}");
+        }
+    }
+
+    /// #926: a joined outline has every casing under every line.
+    #[test]
+    fn a_lit_outline_has_all_its_casings_under_its_lines() {
+        let joined = [line(0.0, 0.0, 20.0, 0.0), line(20.0, 0.0, 20.0, 20.0)];
+        for (dark, high) in THEMES {
+            let pal = Palette::with(dark, high);
+            let casing = (HOVER_W + 2.0 * HOVER_CASING_PT, pal.background);
+            let lit = (HOVER_W, pal.hover);
+            let drawn = strokes(pal, |f| f.draw_lit(&joined));
+            assert_eq!(drawn, [casing, casing, lit, lit]);
+            assert!(strokes(pal, |f| f.draw_lit(&[])).is_empty());
+            // Past the limit, the lines alone.
+            let many = vec![joined[0]; FULL_LOOK_MAX + 1];
+            let drawn = strokes(pal, |f| f.draw_lit(&many));
+            assert_eq!(drawn, vec![lit; FULL_LOOK_MAX + 1]);
+        }
+    }
+
+    /// #926: a hovered line of the sketch is lit the same way, a dashed one
+    /// stays dashed, and nothing is added while nothing is pointed at.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_hovered_item_has_the_casing_and_stays_dashed() {
+        use locus_doc::{Command, Document, Geom, Sketcher};
+        for construction in [false, true] {
+            let mut s = Sketcher::new(Document::new());
+            let mut add = |construction: bool, geom: Geom| {
+                s.apply(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction,
+                    style: Default::default(),
+                    geom,
+                })
+                .unwrap()
+                .entities[0]
+            };
+            let at = |x: f64| Geom::Point {
+                pos: Vec2::new(x, 5.0),
+            };
+            let (start, end) = (add(false, at(-30.0)), add(false, at(30.0)));
+            add(construction, Geom::Line { start, end });
+            let scene = Scene::build(s.document(), &BTreeSet::new(), &BTreeSet::new());
+            for (dark, high) in THEMES {
+                let pal = Palette::with(dark, high);
+                let draw = |hovered: bool| {
+                    strokes(pal, |f| {
+                        f.draw_items(
+                            &scene,
+                            |item| match item.shape {
+                                Shape::Point(_) => Emphasis::Hidden,
+                                _ if hovered => Emphasis::Hover,
+                                _ => Emphasis::None,
+                            },
+                            false,
+                            &Cover::default(),
+                        );
+                    })
+                };
+                let casing = (HOVER_W + 2.0 * HOVER_CASING_PT, pal.background);
+                let drawn = draw(true);
+                assert_eq!(drawn[0], casing, "dark {dark}, high {high}");
+                let lines = &drawn[1..];
+                assert!(lines.iter().all(|&l| l == (HOVER_W, pal.hover)));
+                assert_eq!(lines.len() > 1, construction, "{}", lines.len());
+                assert!(draw(false).iter().all(|&(_, c)| c != pal.background));
+            }
+        }
     }
 }
