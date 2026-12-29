@@ -102,6 +102,9 @@ impl AppState {
                     .is_some_and(|l| l.visible && matches!(l.operation, Operation::Reference))
         };
         let near = self.doc.scene.items.iter().filter_map(|item| {
+            if item.asleep {
+                return None;
+            }
             let crate::scene::Shape::Point(q) = item.shape else {
                 return None;
             };

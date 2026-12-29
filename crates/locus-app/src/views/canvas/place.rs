@@ -1587,4 +1587,153 @@ mod tests {
         press(&mut c, &ctx, egui::Key::Enter);
         assert!((reference_box(&c).min.x - (boxed.min.x + 30.0)).abs() < 1e-6);
     }
+
+    /// Twelve nearly straight arcs side by side, their centres far below.
+    fn shallow() -> Vec<ImportShape> {
+        (0..12)
+            .map(|n| {
+                let x = f64::from(n) * 25.0;
+                ImportShape::Arc {
+                    center: Vec2::new(x, -2000.0),
+                    start: Vec2::new(x + 10.0, 0.0),
+                    end: Vec2::new(x - 10.0, 0.0),
+                }
+            })
+            .collect()
+    }
+
+    /// No lone centre is drawn or selected, and the fit goes by the arcs.
+    fn assert_no_centres(c: &mut AppState, say: &str) {
+        c.wake_centres(None);
+        let centres: Vec<_> = c
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter(|i| i.centre_of.is_some())
+            .collect();
+        assert_eq!(centres.len(), 12, "{say}");
+        assert!(centres.iter().all(|i| i.asleep), "{say}");
+        assert!(
+            centres.iter().all(|i| !c.selection.items.contains(i.id)),
+            "{say}"
+        );
+        let (lo, hi) = c.bounds();
+        assert!(
+            hi.y - lo.y < 100.0 && hi.x - lo.x < 500.0,
+            "{say}: {lo:?} {hi:?}"
+        );
+    }
+
+    /// #1023: right after Insert, with Move open, and with everything
+    /// selected, both ways a drawing comes in.
+    #[test]
+    fn an_insert_shows_no_centres_and_fits_by_its_arcs() {
+        let (mut reference, ctx) = open();
+        reference.load(Document::new());
+        reference
+            .begin_place_reference("made-up.svg".to_owned(), shallow())
+            .unwrap();
+        frame(&mut reference, &ctx, Vec::new());
+        assert!(placing_tool(&reference));
+        assert_no_centres(&mut reference, "svg");
+        reference.accept_place();
+        reference.select_all();
+        assert_no_centres(&mut reference, "svg, all");
+
+        let mut other = AppState::default();
+        other.load(Document::new());
+        other
+            .begin_place_reference("made-up.svg".to_owned(), shallow())
+            .unwrap();
+        let mut arcs = AppState::default();
+        arcs.load(Document::new());
+        for s in shallow() {
+            let ImportShape::Arc { center, start, end } = s else {
+                continue;
+            };
+            let mut point = |pos| {
+                let cmd = add_on_first_layer(locus_doc::Geom::Point { pos });
+                arcs.doc.sketcher.apply(&cmd).unwrap().entities[0]
+            };
+            let (center, start, end) = (point(center), point(start), point(end));
+            let cmd = add_on_first_layer(locus_doc::Geom::Arc { center, start, end });
+            arcs.doc.sketcher.apply(&cmd).unwrap();
+        }
+        let (mut c, ctx) = open();
+        c.load(Document::new());
+        c.begin_place(text_of(&arcs)).unwrap();
+        frame(&mut c, &ctx, Vec::new());
+        assert!(placing_tool(&c));
+        assert_no_centres(&mut c, "drawing");
+        c.accept_place();
+        c.select_all();
+        assert_no_centres(&mut c, "drawing, all");
+    }
+
+    fn add_on_first_layer(geom: locus_doc::Geom) -> Command {
+        Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            geom,
+            style: Default::default(),
+        }
+    }
+
+    /// #1023: point at an arc, go to its centre across another line, and a
+    /// line starts there.
+    #[test]
+    fn a_line_starts_at_the_centre_of_the_arc_pointed_at() {
+        use locus_doc::Geom;
+        let (mut c, ctx) = open();
+        c.load(Document::new());
+        let mut add = |geom| {
+            let cmd = add_on_first_layer(geom);
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        };
+        let mut point = |x, y| {
+            add(Geom::Point {
+                pos: Vec2::new(x, y),
+            })
+        };
+        let (center, start, end) = (point(0.0, 0.0), point(50.0, 0.0), point(0.0, 50.0));
+        let (p, q) = (point(20.0, -10.0), point(20.0, 30.0));
+        add(Geom::Arc { center, start, end });
+        add(Geom::Line { start: p, end: q });
+        c.rebuild();
+        c.view.auto_fit = false;
+        c.view.camera.center = Vec2::new(20.0, 20.0);
+        c.view.camera.pt_per_mm = 4.0;
+        c.set_tool(crate::tools::Tool::Line);
+        frame(&mut c, &ctx, Vec::new());
+        let to = |c: &mut AppState, ctx: &egui::Context, x: f64, y: f64| {
+            let at = c.view.camera.to_screen(Vec2::new(x, y), c.view.rect);
+            frame(c, ctx, vec![egui::Event::PointerMoved(at)]);
+            frame(c, ctx, Vec::new());
+            at
+        };
+        let click = |c: &mut AppState, ctx: &egui::Context, x: f64, y: f64| {
+            let pos = to(c, ctx, x, y);
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(c, ctx, vec![button]);
+            }
+        };
+        let arc = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
+        to(&mut c, &ctx, arc, arc);
+        to(&mut c, &ctx, 20.0, 10.0);
+        click(&mut c, &ctx, 0.0, 0.0);
+        click(&mut c, &ctx, -30.0, -5.0);
+        let doc = c.document();
+        let started = doc
+            .entities()
+            .iter()
+            .any(|(_, e)| matches!(e.geom, Geom::Line { start, .. } if start == center));
+        assert!(started);
+    }
 }

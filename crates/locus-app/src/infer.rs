@@ -620,6 +620,8 @@ mod tests {
             constrained: false,
             owned_point: false,
             derived_point: false,
+            centre_of: None,
+            asleep: false,
             ends: None,
             text: false,
             handle: None,
