@@ -21,7 +21,7 @@ usage:
   locus-cli export <file.lcs> (--format <id> | --profile <id> | --profile-file <profile.json>) [--per-layer]
                    --out <file> [--fix] [--force]
                    [--dpi <n> | --width-px <n>] [--background transparent|white]
-                   [--gradients gradient|lines|both]
+                   [--gradients gradient|lines|both] [--leave-out-covered]
                    [--plugin <file.locusplugin>]... [--plugins <dir>]
   locus-cli plugin pack --manifest <plugin.toml> --wasm <file.wasm> --out <file.locusplugin>
                         [--readme <README.md>] [--icon <icon.png>]
@@ -43,6 +43,8 @@ background (default transparent). They apply to --format png only.
 --gradients (svg, pdf, png) writes each gradient as it says (the default), as the
 hatch lines of its own hatch settings, or both; a gradient with no hatch settings
 stays a gradient, and a warning says how many.
+--leave-out-covered leaves the hidden parts of covered Draw lines out of the
+file, as the app's Export window does, and says how many lines on stderr.
 A drawing may end in .lcs or .locus.
 plugin pack wraps a wasm32 build of a plugin into a checked .locusplugin.
 plugin run runs a generator headlessly and exports its output; params.ron is
@@ -179,11 +181,12 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 doc.profile()
                     .and_then(|id| locus_export::profile::find(id, &[]))
             });
-            let prepared = locus_export::prepare_with(
+            let prepared = locus_export::prepare_export(
                 &doc,
                 opts.fix,
                 profile.as_ref(),
                 opts.gradients.unwrap_or_default(),
+                locus_export::leave_out_for(&format, profile.as_ref(), opts.leave_out_covered),
             );
             if prepared.unhatched > 0 {
                 eprintln!(
@@ -228,9 +231,11 @@ fn run(args: &[String]) -> Result<(), CliError> {
                         .map_err(|e| anyhow::anyhow!("export failed: {e}"))?;
                     write_file(&opts.out.join(name), &one.bytes)?;
                 }
+                opts.say_covered(prepared.covered);
                 return Ok(());
             }
             write_file(&opts.out, &exported.bytes)?;
+            opts.say_covered(prepared.covered);
             Ok(())
         }
         Some("plugin") => plugin::run(&args[1..]),
@@ -288,6 +293,7 @@ struct ExportOpts {
     fix: bool,
     force: bool,
     per_layer: bool,
+    leave_out_covered: bool,
     plugin_files: Vec<PathBuf>,
     plugins_dir: Option<PathBuf>,
     /// PNG settings, if any PNG option was given (#332).
@@ -297,6 +303,13 @@ struct ExportOpts {
 }
 
 impl ExportOpts {
+    /// The count goes to stderr, so piped output stays clean (#931).
+    fn say_covered(&self, lines: usize) {
+        if self.leave_out_covered {
+            eprintln!("left out the covered parts of {lines} line(s)");
+        }
+    }
+
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut input = None;
         let mut out = None;
@@ -306,6 +319,7 @@ impl ExportOpts {
         let (mut plugin_files, mut plugins_dir) = (Vec::new(), None);
         let (mut dpi, mut width_px, mut background) = (None, None, None);
         let mut gradients = None;
+        let mut leave_out_covered = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -315,6 +329,7 @@ impl ExportOpts {
                 "--plugins" => {
                     plugins_dir = Some(PathBuf::from(it.next().ok_or("--plugins needs a value")?));
                 }
+                "--leave-out-covered" => leave_out_covered = true,
                 "--dpi" => {
                     let v = it.next().ok_or("--dpi needs a value")?;
                     let n: f64 = v.parse().map_err(|_| "--dpi needs a number")?;
@@ -395,6 +410,7 @@ impl ExportOpts {
             plugins_dir,
             png,
             gradients,
+            leave_out_covered,
         })
     }
 }

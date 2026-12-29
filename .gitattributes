@@ -4,3 +4,4 @@
 crates/*/tests/fixtures/**/*.pdf binary
 # Shell scripts run in the Linux dev container, even from a Windows checkout.
 *.sh text eol=lf
+crates/locus-cli/tests/fixtures/covered/* binary

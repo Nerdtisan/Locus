@@ -1,0 +1,45 @@
+{
+  "id": "test-pdf",
+  "name": "Test PDF machine",
+  "format": "pdf",
+  "units": "Mm",
+  "machine": "Laser",
+  "colours": {
+    "Cut": [
+      255,
+      0,
+      0
+    ],
+    "Score": [
+      0,
+      0,
+      255
+    ],
+    "Engrave": [
+      0,
+      0,
+      0
+    ],
+    "Draw": [
+      0,
+      128,
+      0
+    ],
+    "DragKnife": [
+      255,
+      0,
+      255
+    ]
+  },
+  "bed": {
+    "width_mm": 400.0,
+    "height_mm": 400.0,
+    "origin": "TopLeft"
+  },
+  "defaults": {
+    "kerf_mm": null,
+    "blade_offset_mm": null,
+    "pen_width_mm": null
+  },
+  "hairlines": {}
+}
