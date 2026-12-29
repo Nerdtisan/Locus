@@ -2,6 +2,8 @@
 //! Enter typed in a dialog's field applies the dialog (#1028): these type
 //! into the drawn field, the pointer on the dialog, and press Enter.
 
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 use crate::modify_tool::{Modify, TransformMode};
 use crate::testutil::Cleared as _;
