@@ -203,6 +203,51 @@ impl Circle {
     }
 }
 
+/// An arc with what [`Arc::closest_point`] derives from its three points
+/// worked out once, for measuring many points against it (#991). The same
+/// sums, so the same answers to the last bit.
+pub(crate) struct ArcProbe {
+    center: Vec2,
+    /// `None` for a degenerate arc.
+    radius: Option<f64>,
+    start_angle: f64,
+    sweep: f64,
+    start: Vec2,
+    end: Vec2,
+}
+
+impl ArcProbe {
+    pub(crate) fn new(a: &Arc) -> Self {
+        Self {
+            center: a.center,
+            radius: a.radius_checked(),
+            start_angle: a.start_angle(),
+            sweep: a.sweep(),
+            start: a.eval(0.0),
+            end: a.eval(1.0),
+        }
+    }
+
+    pub(crate) fn closest_point(&self, p: Vec2) -> Vec2 {
+        let Some(r) = self.radius else {
+            return self.center;
+        };
+        if let Some(u) = (p - self.center).normalized(f64::MIN_POSITIVE) {
+            let q = self.center + u * r;
+            let tol = SOLVER_TOL / r;
+            let rel = ((q - self.center).angle() - self.start_angle).rem_euclid(TAU);
+            if rel <= self.sweep + tol || rel >= TAU - tol {
+                return q;
+            }
+        }
+        if p.distance(self.start) <= p.distance(self.end) {
+            self.start
+        } else {
+            self.end
+        }
+    }
+}
+
 impl Arc {
     #[must_use]
     pub const fn new(center: Vec2, start: Vec2, end: Vec2) -> Self {
