@@ -8,7 +8,7 @@ use crate::scene::Shape;
 use crate::state::AppState;
 use crate::tools::Tool;
 use locus_doc::EntityId;
-use locus_geom::Vec2;
+use locus_geom::{SOLVER_TOL, Vec2};
 
 /// Above this many selected arcs their centres stay out of the way: a whole
 /// drawing selected would bring every one back.
@@ -50,6 +50,9 @@ impl AppState {
             live.extend(selected);
         }
         let selection = &self.selection.items;
+        // An offset's own centre is never drawn: the centre it was made over,
+        // in the same spot, wakes with it and is the one to hold to.
+        let mut made_over = Vec::new();
         for item in &mut self.doc.scene.items {
             let Some(arc) = item.centre_of else {
                 continue;
@@ -58,6 +61,23 @@ impl AppState {
             let under = !item.asleep
                 && matches!((item.shape, pointer), (Shape::Point(c), Some(p)) if c.distance(p) <= tol);
             item.asleep = !(under || selection.contains(item.id) || live.contains(&arc));
+            if let Shape::Point(c) = item.shape
+                && item.derived_point
+                && !item.asleep
+            {
+                made_over.push(c);
+            }
+        }
+        if made_over.is_empty() {
+            return;
+        }
+        for item in &mut self.doc.scene.items {
+            if item.centre_of.is_some()
+                && let Shape::Point(c) = item.shape
+                && made_over.iter().any(|o| o.distance(c) <= SOLVER_TOL)
+            {
+                item.asleep = false;
+            }
         }
     }
 }
@@ -69,8 +89,9 @@ mod tests {
     use crate::hit::{BoxMode, box_select};
     use crate::modify_tool::TransformMode;
     use crate::settings::Units;
+    use crate::testutil::Cleared as _;
     use locus_doc::constraint::{Constraint, Dimension};
-    use locus_doc::{Command, Document, Geom};
+    use locus_doc::{Axis, Command, Document, Geom, LinearDir, RecipeKind};
     use locus_geom::Aabb;
 
     fn v(x: f64, y: f64) -> Vec2 {
@@ -293,5 +314,104 @@ mod tests {
         c.select_all();
         c.delete_selection();
         assert_eq!(c.doc.sketcher.document().entities().len(), 0);
+    }
+
+    /// An offset's and a pattern's arcs work like any other: point at the arc,
+    /// then go to its centre, and a drawing tool snaps there.
+    #[test]
+    fn offset_and_pattern_arcs_give_their_centres() {
+        let mut c = drawing();
+        let (source, centre) = arc(&mut c, 0.0);
+        let mut recipe = |kind| {
+            let cmd = Command::AddRecipe {
+                kind,
+                sources: vec![source],
+            };
+            c.doc.sketcher.apply(&cmd).unwrap();
+        };
+        recipe(RecipeKind::Offset {
+            distance: 20.0,
+            sharp: false,
+            expr: None,
+            of: None,
+        });
+        recipe(RecipeKind::Linear {
+            dir1: LinearDir {
+                axis: Axis::X,
+                count: "2".to_owned(),
+                spacing: "600".to_owned(),
+                symmetric: false,
+            },
+            dir2: None,
+        });
+        c.rebuild();
+        c.set_tool(Tool::Line);
+        let arcs: Vec<_> = c
+            .doc
+            .scene
+            .items
+            .iter()
+            .filter_map(|i| match i.shape {
+                Shape::Arc(a) if i.id != source => Some((a.center, a.eval(0.5))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arcs.len(), 2);
+        for (at, on) in arcs {
+            c.view.woken_arc = None;
+            c.wake_centres(Some(on));
+            c.wake_centres(Some(at));
+            let got = hit::pick_point(&c.doc.scene.items, at, 1.0);
+            let got = got.map(|g| g.0).unwrap();
+            let item = c.doc.scene.items.iter().find(|i| i.id == got).unwrap();
+            // A point the tool can hold to, drawn as any other.
+            assert!(!item.derived_point, "{at:?}");
+            if at == Vec2::ZERO {
+                assert_eq!(got, centre);
+            }
+        }
+    }
+
+    /// Centre constraints from Select: click the arc, Shift-click its centre.
+    #[test]
+    fn a_selected_arcs_centre_can_be_added_to_the_selection() {
+        let ctx = egui::Context::default();
+        let mut c = drawing();
+        let (a, centre) = arc(&mut c, 0.0);
+        c.rebuild();
+        c.view.auto_fit = false;
+        c.view.camera.center = v(40.0, 40.0);
+        let click = |c: &mut AppState, at: Vec2, modifiers: egui::Modifiers| {
+            let settings = crate::settings::Settings::default();
+            let mut status = crate::app::Status::default();
+            let mut frame = |c: &mut AppState, events| {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..egui::RawInput::default()
+                };
+                let _ = ctx
+                    .run_ui(input, |ui| c.canvas_ui(ui, &settings, &mut status))
+                    .cleared();
+            };
+            frame(c, vec![egui::Event::ModifiersChanged(modifiers)]);
+            let pos = c.view.camera.to_screen(at, c.view.rect);
+            frame(c, vec![egui::Event::PointerMoved(pos)]);
+            frame(c, Vec::new());
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                };
+                frame(c, vec![button]);
+            }
+        };
+        click(&mut c, on_arc(0.0), egui::Modifiers::NONE);
+        assert!(c.selection.items.contains(a));
+        click(&mut c, v(0.0, 0.0), egui::Modifiers::SHIFT);
+        assert!(c.selection.items.contains(a) && c.selection.items.contains(centre));
     }
 }
