@@ -12,7 +12,7 @@ use crate::entity::Geom;
 use crate::ids::EntityId;
 use crate::ids::{BooleanId, LayerId};
 use crate::region_fill::{RegionFill, interior_point, resolve_stored};
-use crate::regions::{RegionCache, key_layer, layer_of, regions, regions_with};
+use crate::regions::{RegionCache, key_layer, layer_of, regions_with};
 use locus_geom::{Cubic, EXPORT_TOL, Line, Vec2};
 use locus_region::{Curve, SNAP, Seg, Shape, crossings};
 use locus_region::{Region, RegionKey};
@@ -498,51 +498,170 @@ fn join_hidden(doc: &mut Document, saved: Document) {
     if fills.is_empty() && flags.is_empty() {
         return;
     }
-    let found = regions(doc);
-    let seen = |doc: &Document, found: &[Region]| {
-        let shapes: Vec<_> = doc
-            .booleans
-            .keys()
-            .map(|&id| made_by(doc, found, id))
-            .collect();
-        (crate::region_fill::resolve(doc, found), shapes)
-    };
+    let mut cache = RegionCache::default();
+    let found = regions_with(doc, &mut cache);
+    // What must go on being seen: the drawing as the first pass left it.
     let first = seen(doc, &found);
-    for id in flags {
-        let mut next = doc.clone();
-        if let Some(b) = next.booleans.get_mut(&id) {
-            b.old_search = true;
-        }
-        let now = regions(&next);
-        if now == found && seen(&next, &now) == first {
-            *doc = next;
+    let before = doc.clone();
+    flag_hidden(doc, &flags, &found, &first, &mut cache);
+    take_fills(doc, &fills, &mut |doc| {
+        let now = seen(doc, &found);
+        (now != first).then(|| {
+            found
+                .iter()
+                .zip(now.0.iter().zip(&first.0))
+                .filter(|(_, (a, b))| a != b)
+                .map(|(r, _)| r.key.clone())
+                .collect()
+        })
+    });
+    // Checked once more as it stands, searched again.
+    let now = regions_with(doc, &mut cache);
+    if now != found || seen(doc, &now) != first {
+        *doc = before;
+    }
+}
+
+type Seen = (Vec<Option<RegionFill>>, Vec<(Vec<(i64, usize)>, String)>);
+
+/// Everything the second pass could change on screen or in output.
+fn seen(doc: &Document, found: &[Region]) -> Seen {
+    let shapes = doc
+        .booleans
+        .keys()
+        .map(|&id| made_by(doc, found, id))
+        .collect();
+    (crate::region_fill::resolve(doc, found), shapes)
+}
+
+fn flag(doc: &mut Document, ids: &[BooleanId], on: bool) {
+    for id in ids {
+        if let Some(b) = doc.booleans.get_mut(id) {
+            b.old_search = on;
         }
     }
-    let put = |doc: &mut Document, key: &RegionKey, fill: &Option<RegionFill>| match fill {
-        Some(f) => doc.region_fills.insert(key.clone(), f.clone()),
-        None => doc.region_fills.remove(key),
+}
+
+/// The most searches of the drawing the flags may cost, each about a second
+/// on a very large one: one per set of layers that work together, and
+/// drawings have few.
+const MAX_SEARCHES: usize = 4;
+
+/// The most fill tries, each about a tenth of a second at worst on a very
+/// large drawing.
+const MAX_TRIES: usize = 16;
+
+/// Marks the hidden layers' `ids` where that changes nothing seen. A mark that
+/// opens no visible layer's ends can't, and costs no search; those that open
+/// the same visible layers are one search between them. Past
+/// [`MAX_SEARCHES`] the visible drawing wins and they stay unmarked.
+fn flag_hidden(
+    doc: &mut Document,
+    ids: &[BooleanId],
+    found: &[Region],
+    first: &Seen,
+    cache: &mut RegionCache,
+) {
+    let visible = |doc: &Document| -> BTreeSet<u64> {
+        old_way(doc)
+            .into_iter()
+            .filter(|&l| doc.layer(LayerId::new(l)).is_some_and(|l| l.visible))
+            .collect()
     };
-    let mut all = doc.clone();
-    for (key, fill) in &fills {
-        put(&mut all, key, fill);
+    let open = visible(doc);
+    let mut groups: BTreeMap<BTreeSet<u64>, Vec<BooleanId>> = BTreeMap::new();
+    for &id in ids {
+        flag(doc, &[id], true);
+        let opens: BTreeSet<u64> = visible(doc).difference(&open).copied().collect();
+        flag(doc, &[id], false);
+        groups.entry(opens).or_default().push(id);
     }
-    let z = std::time::Instant::now();
-    let same = seen(&all, &found) == first;
-    eprintln!("T flags+fills: {} fills, one check {:.2?}, together same {same}", fills.len(), z.elapsed());
-    if same && std::env::var_os("FORCE").is_none() {
-        *doc = all;
-        return;
-    }
-    for (n, (key, fill)) in fills.iter().enumerate() {
-        if n % 10 == 0 {
-            eprintln!("T try {n} at {:.2?}", z.elapsed());
+    flag(
+        doc,
+        &groups.remove(&BTreeSet::new()).unwrap_or_default(),
+        true,
+    );
+    for set in groups.values().take(MAX_SEARCHES) {
+        flag(doc, set, true);
+        let now = regions_with(doc, cache);
+        if now != found || seen(doc, &now) != *first {
+            flag(doc, set, false);
         }
-        let mut next = doc.clone();
-        put(&mut next, key, fill);
-        if seen(&next, &found) == first {
-            *doc = next;
+    }
+}
+
+type Fill = (RegionKey, Option<RegionFill>);
+
+/// Takes those of `fills` that change nothing seen. `look` answers `None` when
+/// the drawing looks as it did, else the areas that changed colour. Fills
+/// named by those are left out together; only what can't be told so is tried
+/// by halves. Past [`MAX_TRIES`] the rest are left out.
+fn take_fills(
+    doc: &mut Document,
+    fills: &[Fill],
+    look: &mut dyn FnMut(&Document) -> Option<BTreeSet<RegionKey>>,
+) {
+    let base = doc.region_fills.clone();
+    let put = |doc: &mut Document, set: &[Fill]| {
+        doc.region_fills = base.clone();
+        for (key, fill) in set {
+            match fill {
+                Some(f) => doc.region_fills.insert(key.clone(), f.clone()),
+                None => doc.region_fills.remove(key),
+            };
+        }
+    };
+    let mut fills = fills.to_vec();
+    let mut tries = 0;
+    loop {
+        put(doc, &fills);
+        tries += 1;
+        let Some(differ) = look(doc) else {
+            return;
+        };
+        let had = fills.len();
+        fills.retain(|(key, _)| !differ.contains(key));
+        if fills.len() == had || tries >= MAX_TRIES {
+            break;
         }
     }
+    let kept = sift(&fills, MAX_TRIES - tries, &mut |set| {
+        put(doc, set);
+        look(doc).is_none()
+    });
+    put(doc, &kept);
+}
+
+/// The `items` that `ok` accepts, with those accepted before them: the whole
+/// list at once, and each refused list in two halves, asking at most `tries`
+/// times. What is not asked about is left out.
+fn sift<T: Clone>(items: &[T], tries: usize, ok: &mut dyn FnMut(&[T]) -> bool) -> Vec<T> {
+    fn go<T: Clone>(
+        items: &[T],
+        kept: &mut Vec<T>,
+        tries: &mut usize,
+        ok: &mut dyn FnMut(&[T]) -> bool,
+    ) {
+        if items.is_empty() || *tries == 0 {
+            return;
+        }
+        *tries -= 1;
+        let before = kept.len();
+        kept.extend_from_slice(items);
+        if ok(kept) {
+            return;
+        }
+        kept.truncate(before);
+        if items.len() > 1 {
+            let (a, b) = items.split_at(items.len() / 2);
+            go(a, kept, tries, ok);
+            go(b, kept, tries, ok);
+        }
+    }
+    let mut kept = Vec::new();
+    let mut tries = tries;
+    go(items, &mut kept, &mut tries, ok);
+    kept
 }
 
 /// [`migrate_bezier_joins`] for the layers now visible, once some end may
@@ -592,6 +711,7 @@ fn join_old(doc: &mut Document) {
 mod tests {
     use super::*;
     use crate::region_fill::RegionFill;
+    use crate::regions::{fits, regions};
     use crate::{Command, LayerId, Sketcher, Style};
     use locus_geom::Cubic;
 
@@ -1256,61 +1376,121 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "timing log"]
-    fn zz_hidden_cost() {
-        let mut doc = Document::new();
-        let first = *doc.layers().keys().next().unwrap();
-        let second = crate::LayerId::new(doc.alloc_id().unwrap());
-        let l = doc.layers[&first].clone();
-        doc.layers.insert(second, l);
-        doc.layers_interact = true;
-        for i in 0..6000u32 {
-            let layer = if i % 2 == 0 { first } else { second };
-            let mut put = |doc: &mut Document, geom| {
-                let id = EntityId::new(doc.alloc_id().unwrap());
-                let e = crate::Entity { layer, construction: false, style: Style::default(), geom };
-                doc.entities.insert(id, e);
-                id
-            };
-            let o = v(f64::from(i % 80) * 10.0, f64::from(i / 80) * 10.0);
-            let q = [v(7.0, 3.5), v(3.5, 7.0), v(0.0, 3.5), v(3.5, 0.0)].map(|p| p + o);
-            let ctrl = [
-                [v(7.0, 5.5), v(5.5, 7.0)],
-                [v(1.5, 7.0), v(0.0, 5.5)],
-                [v(0.0, 1.5), v(1.5, 0.0)],
-                [v(5.5, 0.0), v(7.0, 1.5)],
-            ]
-            .map(|c| c.map(|p| p + o));
-            let ends = q.map(|pos| put(&mut doc, Geom::Point { pos }));
-            for k in 0..4 {
-                let c = ctrl[k].map(|pos| put(&mut doc, Geom::Point { pos }));
-                let geom = Geom::Bezier { start: ends[k], start_ctrl: c[0], end_ctrl: c[1], end: ends[(k + 1) % 4] };
-                put(&mut doc, geom);
+    fn refused_among_many_are_found_by_halves_as_one_by_one() {
+        let items: Vec<u32> = (0..200).collect();
+        let fine = |n: &u32| ![3, 41, 42, 199].contains(n);
+        let mut tries = 0;
+        let kept = sift(&items, 1000, &mut |set| {
+            tries += 1;
+            set.iter().all(fine)
+        });
+        let one_by_one: Vec<u32> = items.iter().copied().filter(fine).collect();
+        assert_eq!(kept, one_by_one);
+        assert!(tries < 60, "{tries}");
+        // Out of tries, what was not asked about is left out.
+        let kept = sift(&items, 10, &mut |set| set.iter().all(fine));
+        assert!(kept.iter().all(fine) && kept.len() < one_by_one.len());
+    }
+
+    /// A drawing with areas, and `n` new fills of no area of it.
+    fn with_new_fills(n: u64) -> (Document, Vec<Fill>) {
+        let (doc, _, _) = hidden_pair(false);
+        let mut key = doc.region_fills.keys().next().unwrap().clone();
+        let fills = (0..n)
+            .map(|i| {
+                key.bounds = vec![u64::MAX - i];
+                (key.clone(), Some(RegionFill::colour([0, 0, 200])))
+            })
+            .collect();
+        (doc, fills)
+    }
+
+    fn has(doc: &Document, fill: &Fill) -> bool {
+        doc.region_fills.contains_key(&fill.0)
+    }
+
+    #[test]
+    fn everything_refused_leaves_the_drawing_exactly_as_it_was() {
+        let (before, fills) = with_new_fills(300);
+        let mut doc = before.clone();
+        let mut tries = 0;
+        take_fills(&mut doc, &fills, &mut |d| {
+            tries += 1;
+            fills.iter().any(|f| has(d, f)).then(BTreeSet::new)
+        });
+        assert_eq!(doc, before);
+        assert_eq!(
+            crate::file::save(&doc).unwrap(),
+            crate::file::save(&before).unwrap()
+        );
+        assert!(tries <= MAX_TRIES, "{tries}");
+    }
+
+    #[test]
+    fn fills_named_as_changed_are_dropped_together_and_the_rest_halved() {
+        let (before, fills) = with_new_fills(200);
+        // Named: dropped at once, in one more try.
+        let mut doc = before.clone();
+        let mut tries = 0;
+        take_fills(&mut doc, &fills, &mut |d| {
+            tries += 1;
+            let bad: BTreeSet<_> = fills[..150]
+                .iter()
+                .filter(|f| has(d, f))
+                .map(|f| f.0.clone())
+                .collect();
+            (!bad.is_empty()).then_some(bad)
+        });
+        assert_eq!(tries, 2);
+        assert!(!fills[..150].iter().any(|f| has(&doc, f)));
+        assert!(fills[150..].iter().all(|f| has(&doc, f)));
+        // Two fine alone but not together: one is kept, the other not.
+        let mut doc = before.clone();
+        take_fills(&mut doc, &fills[..8], &mut |d| {
+            (has(d, &fills[1]) && has(d, &fills[6])).then(BTreeSet::new)
+        });
+        assert!(has(&doc, &fills[1]) && !has(&doc, &fills[6]));
+        assert_eq!(fills[..8].iter().filter(|f| has(&doc, f)).count(), 7);
+    }
+
+    #[test]
+    fn marking_twenty_shapes_on_a_hidden_layer_costs_no_search_each() {
+        let searches = |shapes: u64| {
+            let (mut doc, first, _) = hidden_pair(false);
+            let around = regions_with(&doc, &mut RegionCache::unjoined())
+                .into_iter()
+                .find(|r| r.contains(v(-55.0, 80.0)))
+                .unwrap()
+                .key;
+            for _ in 0..shapes {
+                let id = BooleanId::new(doc.alloc_id().unwrap());
+                doc.booleans.insert(id, union_of(around.clone()));
             }
-            if i < 400 {
-                // Outside the oval, in a square of its own: no colour to inherit.
-                let curve = Cubic::new(q[2], ctrl[2][0], ctrl[2][1], q[3]);
-                let apex = o + v(-0.5, -0.5);
-                let a = put(&mut doc, Geom::Point { pos: apex });
-                for t in [0.2, 0.8] {
-                    let on = curve.eval(t);
-                    let back = (apex - on) * (0.0015 / (apex - on).length());
-                    let b = put(&mut doc, Geom::Point { pos: on + back });
-                    put(&mut doc, Geom::Line { start: a, end: b });
-                }
-                let sq = [v(-1.0, -1.0), v(8.5, -1.0), v(8.5, 8.5), v(-1.0, 8.5)]
-                    .map(|p| put(&mut doc, Geom::Point { pos: p + o }));
-                for k in 0..4 {
-                    put(&mut doc, Geom::Line { start: sq[k], end: sq[(k + 1) % 4] });
-                }
-            }
+            doc.layers.get_mut(&first).unwrap().visible = false;
+            let at = fits::SEARCHES.with(std::cell::Cell::get);
+            migrate_bezier_joins(&mut doc);
+            assert_eq!(
+                doc.booleans.values().filter(|b| b.old_search).count() as u64,
+                shapes
+            );
+            fits::SEARCHES.with(std::cell::Cell::get) - at
+        };
+        assert_eq!(searches(20), searches(1));
+    }
+
+    fn union_of(target: RegionKey) -> crate::boolean::Boolean {
+        crate::boolean::Boolean {
+            op: locus_region::BoolOp::Union,
+            targets: vec![target],
+            tools: Vec::new(),
+            result: Some(crate::boolean::BooleanResult {
+                style: Style::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+            old_search: false,
         }
-        for r in regions_with(&doc, &mut RegionCache::unjoined()) {
-            doc.region_fills.insert(r.key, RegionFill::colour([0, 200, 200]));
-        }
-        doc.layers.get_mut(&second).unwrap().visible = false;
-        let z = std::time::Instant::now();
-        migrate_bezier_joins(&mut doc);
-        eprintln!("T migrate {:.2?}", z.elapsed());
     }
 }
