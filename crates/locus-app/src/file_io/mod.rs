@@ -387,6 +387,12 @@ impl FileIo {
         self.take_reference(canvas, "picture.png".to_owned(), bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn svg_for_test(&mut self, canvas: &mut AppState, bytes: Vec<u8>) {
+        self.reference_kind = Insert::Svg;
+        self.take_reference(canvas, "drawing.svg".to_owned(), bytes);
+    }
+
     pub fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         let recent = storage
             .and_then(|s| s.get_string(RECENT_KEY))
