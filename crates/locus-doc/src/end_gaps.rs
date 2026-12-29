@@ -371,8 +371,8 @@ pub(crate) fn closing_fills(
     was: &Document,
     old: &[Region],
     now: &Document,
+    new: &[Region],
 ) -> Vec<(RegionKey, Option<RegionFill>)> {
-    let new = regions(now);
     let old_fills = resolve_stored(was, old);
     let places: Vec<(Option<LayerId>, f64)> = old
         .iter()
@@ -405,7 +405,7 @@ pub(crate) fn closing_fills(
     for (key, _) in &out {
         left.region_fills.remove(key);
     }
-    for (r, look) in new.iter().zip(resolve_stored(&left, &new)) {
+    for (r, look) in new.iter().zip(resolve_stored(&left, new)) {
         // A result's own faces are coloured by their own keys.
         if result_of(now, &r.key).is_some() {
             continue;
@@ -446,54 +446,120 @@ pub(crate) fn migrate_bezier_joins(doc: &mut Document) {
     if (doc.region_fills.is_empty() && doc.booleans.is_empty()) || !may_join(doc) {
         return;
     }
-    // A hidden layer changes as much once it is shown, and is searched only
-    // while visible. Where no layer divides another, showing it changes no
-    // other layer's areas.
-    let alone = doc.layers().keys().all(|l| doc.cutters(*l).is_empty());
-    let hidden: Vec<LayerId> = doc
-        .layers
-        .iter()
-        .filter(|(_, l)| alone && !l.visible)
-        .map(|(id, _)| *id)
-        .collect();
-    let shown = |doc: &mut Document, visible| {
-        for id in &hidden {
-            if let Some(l) = doc.layers.get_mut(id) {
-                l.visible = visible;
-            }
-        }
-    };
-    shown(doc, true);
+    let hidden = doc.layers.values().any(|l| !l.visible);
+    let saved = hidden.then(|| doc.clone());
     join_old(doc);
-    shown(doc, false);
+    if let Some(saved) = saved {
+        join_hidden(doc, saved);
+    }
 }
 
-/// [`migrate_bezier_joins`] once some end may join.
+/// A hidden layer is searched only while visible, and changes as much once it
+/// is shown: migrate once more with every layer shown, and keep what that
+/// finds only where it changes nothing seen on opening. Of several hidden
+/// layers, only all of them shown together is searched.
+fn join_hidden(doc: &mut Document, saved: Document) {
+    let mut shown = saved.clone();
+    for l in shown.layers.values_mut() {
+        l.visible = true;
+    }
+    join_old(&mut shown);
+    let fills: Vec<(RegionKey, Option<RegionFill>)> = saved
+        .region_fills
+        .keys()
+        .chain(shown.region_fills.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        // What the first pass changed stands.
+        .filter(|k| {
+            let was = saved.region_fills.get(*k);
+            shown.region_fills.get(*k) != was && doc.region_fills.get(*k) == was
+        })
+        .map(|k| (k.clone(), shown.region_fills.get(k).cloned()))
+        .collect();
+    let flags: Vec<BooleanId> = shown
+        .booleans
+        .iter()
+        .filter(|(id, b)| b.old_search && doc.boolean(**id).is_some_and(|b| !b.old_search))
+        .map(|(id, _)| *id)
+        .collect();
+    if fills.is_empty() && flags.is_empty() {
+        return;
+    }
+    let found = regions(doc);
+    let seen = |doc: &Document, found: &[Region]| {
+        let shapes: Vec<_> = doc
+            .booleans
+            .keys()
+            .map(|&id| made_by(doc, found, id))
+            .collect();
+        (crate::region_fill::resolve(doc, found), shapes)
+    };
+    let first = seen(doc, &found);
+    for id in flags {
+        let mut next = doc.clone();
+        if let Some(b) = next.booleans.get_mut(&id) {
+            b.old_search = true;
+        }
+        let now = regions(&next);
+        if now == found && seen(&next, &now) == first {
+            *doc = next;
+        }
+    }
+    let put = |doc: &mut Document, key: &RegionKey, fill: &Option<RegionFill>| match fill {
+        Some(f) => doc.region_fills.insert(key.clone(), f.clone()),
+        None => doc.region_fills.remove(key),
+    };
+    let mut all = doc.clone();
+    for (key, fill) in &fills {
+        put(&mut all, key, fill);
+    }
+    if seen(&all, &found) == first {
+        *doc = all;
+        return;
+    }
+    for (key, fill) in &fills {
+        let mut next = doc.clone();
+        put(&mut next, key, fill);
+        if seen(&next, &found) == first {
+            *doc = next;
+        }
+    }
+}
+
+/// [`migrate_bezier_joins`] for the layers now visible, once some end may
+/// join. The whole drawing is searched twice, or once more if a boolean keeps
+/// its layer as it was.
 fn join_old(doc: &mut Document) {
-    let mut unjoined = RegionCache::unjoined();
+    // Without the joins: what the file's own build saw.
+    let old = regions_with(doc, &mut RegionCache::unjoined());
+    let mut joined = RegionCache::default();
+    let mut now = regions_with(doc, &mut joined);
     if !doc.booleans.is_empty() {
+        // On a boolean's layers, `old` is what flagging every one would give.
         let mut all = doc.clone();
         for b in all.booleans.values_mut() {
             b.old_search = true;
         }
-        let (now, was) = (regions(doc), regions(&all));
         let changed: Vec<BooleanId> = doc
             .booleans
             .keys()
             .copied()
-            .filter(|&id| made_by(doc, &now, id) != made_by(&all, &was, id))
+            .filter(|&id| made_by(doc, &now, id) != made_by(&all, &old, id))
             .collect();
-        for id in changed {
-            if let Some(b) = doc.booleans.get_mut(&id) {
+        for id in &changed {
+            if let Some(b) = doc.booleans.get_mut(id) {
                 b.old_search = true;
             }
+        }
+        if !changed.is_empty() && !doc.region_fills.is_empty() {
+            now = regions_with(doc, &mut joined);
         }
     }
     if doc.region_fills.is_empty() {
         return;
     }
-    let old = regions_with(doc, &mut unjoined);
-    for (key, fill) in closing_fills(doc, &old, doc) {
+    for (key, fill) in closing_fills(doc, &old, doc, &now) {
         match fill {
             Some(f) => doc.region_fills.insert(key, f),
             None => doc.region_fills.remove(&key),
@@ -1050,5 +1116,122 @@ mod tests {
             .zip(&fills)
             .any(|(r, f)| r.contains(at) && f.is_some());
         assert!(filled, "the part closed on the hidden layer");
+    }
+
+    /// A square on a second layer, filled, and on the first a triangle whose
+    /// ends stop short of the bent curve.
+    fn hidden_pair(interact: bool) -> (Document, crate::LayerId, Vec2) {
+        let mut s = Sketcher::new(Document::new());
+        let first = *s.document().layers().keys().next().unwrap();
+        let (_, c) = bent(&mut s, 30.0);
+        let ids = triangle(&mut s, &c, 0.2, 0.8, 0.0015);
+        let at = mid(&s, ids);
+        // The area around it, whose colour the newly closed part must take.
+        let q = [
+            v(-60.0, -40.0),
+            v(60.0, -40.0),
+            v(60.0, 90.0),
+            v(-60.0, 90.0),
+        ];
+        let q = q.map(|p| point(&mut s, p));
+        for i in 0..4 {
+            line(&mut s, q[i], q[(i + 1) % 4]);
+        }
+        let mut doc = s.document().clone();
+        let second = crate::LayerId::new(doc.alloc_id().unwrap());
+        let layer = doc.layers[&first].clone();
+        doc.layers.insert(second, layer);
+        let mut s = Sketcher::new(doc);
+        let q = [v(90.0, 0.0), v(110.0, 0.0), v(110.0, 20.0), v(90.0, 20.0)];
+        let q = q.map(|p| point(&mut s, p));
+        for i in 0..4 {
+            line(&mut s, q[i], q[(i + 1) % 4]);
+        }
+        let mut doc = s.document().clone();
+        let square: Vec<EntityId> = doc
+            .entities
+            .iter()
+            .filter(|(_, e)| matches!(e.geom, Geom::Line { .. }))
+            .map(|(id, _)| id)
+            .collect();
+        for id in &square[square.len() - 4..] {
+            doc.entities.get_mut(*id).unwrap().layer = second;
+        }
+        doc.layers_interact = interact;
+        for r in regions_with(&doc, &mut RegionCache::unjoined()) {
+            doc.region_fills
+                .insert(r.key, RegionFill::colour([200, 0, 0]));
+        }
+        (doc, first, at)
+    }
+
+    fn painted(doc: &Document, at: Vec2) -> bool {
+        let found = regions(doc);
+        let fills = crate::region_fill::resolve(doc, &found);
+        found
+            .iter()
+            .zip(&fills)
+            .any(|(r, f)| r.contains(at) && f.is_some())
+    }
+
+    #[test]
+    fn showing_a_hidden_layer_after_opening_shows_it_coloured() {
+        for interact in [false, true] {
+            let (doc, first, at) = hidden_pair(interact);
+            let mut hidden = doc.clone();
+            hidden.layers.get_mut(&first).unwrap().visible = false;
+            let before = regions(&hidden);
+            let fills = crate::region_fill::resolve(&hidden, &before);
+            migrate_bezier_joins(&mut hidden);
+            assert_eq!(regions(&hidden), before, "interact {interact}");
+            assert_eq!(crate::region_fill::resolve(&hidden, &before), fills);
+            hidden.layers.get_mut(&first).unwrap().visible = true;
+            assert!(painted(&hidden, at), "interact {interact}");
+        }
+    }
+
+    #[test]
+    fn a_joined_shape_on_a_hidden_layer_keeps_its_layer() {
+        let (mut doc, first, _) = hidden_pair(false);
+        let around = regions_with(&doc, &mut RegionCache::unjoined())
+            .into_iter()
+            .find(|r| r.contains(v(-55.0, 80.0)))
+            .unwrap()
+            .key;
+        let id = BooleanId::new(doc.alloc_id().unwrap());
+        doc.booleans.insert(
+            id,
+            crate::boolean::Boolean {
+                op: locus_region::BoolOp::Union,
+                targets: vec![around],
+                tools: Vec::new(),
+                result: Some(crate::boolean::BooleanResult {
+                    style: Style::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        );
+        doc.layers.get_mut(&first).unwrap().visible = false;
+        let before = regions(&doc);
+        migrate_bezier_joins(&mut doc);
+        assert!(doc.boolean(id).unwrap().old_search);
+        assert_eq!(regions(&doc), before);
+    }
+
+    /// The hidden layer has nothing to join: the second pass stores nothing.
+    #[test]
+    fn a_hidden_layer_with_nothing_to_join_adds_nothing() {
+        let (mut open, first, _) = hidden_pair(false);
+        let second = *open.layers.keys().find(|l| **l != first).unwrap();
+        let mut hidden = open.clone();
+        hidden.layers.get_mut(&second).unwrap().visible = false;
+        migrate_bezier_joins(&mut hidden);
+        migrate_bezier_joins(&mut open);
+        hidden.layers.get_mut(&second).unwrap().visible = true;
+        assert_eq!(hidden, open);
     }
 }

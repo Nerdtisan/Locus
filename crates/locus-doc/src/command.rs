@@ -2634,7 +2634,9 @@ fn carry_joined(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     }
     let was = crate::regions::regions(&before);
     let mut out = Vec::new();
-    for (key, fill) in crate::end_gaps::closing_fills(&before, &was, doc) {
+    for (key, fill) in
+        crate::end_gaps::closing_fills(&before, &was, doc, &crate::regions::regions(doc))
+    {
         let p = Patch::RegionFill {
             before: doc.region_fills.get(&key).cloned(),
             key,
