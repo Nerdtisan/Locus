@@ -2130,6 +2130,7 @@ mod following_708 {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = BooleanId::new(s.document().next_id());
         let cmd = Command::Compound {
