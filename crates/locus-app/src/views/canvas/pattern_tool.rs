@@ -932,6 +932,7 @@ impl AppState {
                         Drag::Spacing(_) => DragStep::length(units, -1e6),
                     };
                     crate::theme::drag_text(ui, &r, text, step);
+                    super::dialog::field_enter(ui, &r);
                     r
                 };
                 if circular {
@@ -1080,10 +1081,12 @@ impl AppState {
         if clear {
             self.clear_selection();
         }
+        let field = super::dialog::take_enter(ui.ctx());
         if let Some(c) = switch {
             self.set_modify(Modify::Pattern(c));
-        } else if ok {
-            self.pattern_ok(circular, units);
+        } else if ok || field.is_some() {
+            let applied = self.pattern_ok(circular, units);
+            super::dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel {
             self.set_tool(crate::tools::Tool::Select);
         }

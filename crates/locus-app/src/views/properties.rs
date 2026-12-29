@@ -7,7 +7,7 @@ use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::theme::LengthField as _;
 use crate::views::text_ui::{self, TextSettings};
-use locus_doc::{Command, Document, EntityId, Geom};
+use locus_doc::{Command, Constraint, Document, EntityId, Geom};
 use locus_geom::Vec2;
 
 /// A section heading in the mockup's style (`.sec h4`): small capitals,
@@ -1113,10 +1113,34 @@ impl AppState {
                     .iter()
                     .any(|r| self.selection.items.contains(*r))
             })
-            .filter_map(|c| match (crate::scene::glyph_symbol(c), c.dimension()) {
-                (Some(s), _) => Some(s.name.to_owned()),
-                (None, Some(d)) => Some(format!("Dimension {}", units.format_len(d.value))),
-                (None, None) => None,
+            // By kind, with no catch-all: a new one has to be decided on.
+            .filter_map(|c| match c {
+                // No symbol on the canvas: the Browser's own words (#1024).
+                Constraint::Coincident { .. } => Some(crate::constrain::describe(doc, c, units)),
+                // An ellipse's own build, not the user's to add or remove.
+                Constraint::ScaledOffset { .. } => None,
+                Constraint::Distance { .. }
+                | Constraint::HorizontalDistance { .. }
+                | Constraint::VerticalDistance { .. }
+                | Constraint::Angle { .. }
+                | Constraint::Radius { .. }
+                | Constraint::Diameter { .. } => c
+                    .dimension()
+                    .map(|d| format!("Dimension {}", units.format_len(d.value))),
+                Constraint::PointOnCurve { .. }
+                | Constraint::Horizontal { .. }
+                | Constraint::Vertical { .. }
+                | Constraint::Parallel { .. }
+                | Constraint::Perpendicular { .. }
+                | Constraint::Tangent { .. }
+                | Constraint::Collinear { .. }
+                | Constraint::Concentric { .. }
+                | Constraint::Equal { .. }
+                | Constraint::Symmetric { .. }
+                | Constraint::Midpoint { .. }
+                | Constraint::Fix { .. } => {
+                    crate::scene::glyph_symbol(c).map(|s| s.name.to_owned())
+                }
             })
             .collect();
         let n = names.len();
@@ -1416,6 +1440,7 @@ fn size_transform(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
@@ -1889,5 +1914,147 @@ abcd"
             .map(|(_, e)| kind_name(&e.geom))
             .collect();
         assert!(names.contains("Line") && names.contains("Circle"));
+    }
+
+    /// Two points joined onto one end of a line, and the ids of the three.
+    fn joined() -> (AppState, [EntityId; 3]) {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let mut add = |geom| {
+            let cmd = locus_doc::Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            };
+            c.doc.sketcher.apply(&cmd).unwrap().entities[0]
+        };
+        let point = |x, y| locus_doc::Geom::Point {
+            pos: locus_geom::Vec2::new(x, y),
+        };
+        let (start, end) = (add(point(0.0, 0.0)), add(point(10.0, 0.0)));
+        add(locus_doc::Geom::Line { start, end });
+        let (p, q) = (add(point(10.0, 0.0)), add(point(10.0, 0.0)));
+        for other in [p, q] {
+            c.doc
+                .sketcher
+                .apply(&locus_doc::Command::AddConstraint {
+                    constraint: locus_doc::Constraint::Coincident { a: other, b: end },
+                })
+                .unwrap();
+        }
+        c.rebuild();
+        (c, [end, p, q])
+    }
+
+    /// What the Constraints section says for the selection.
+    fn constraint_texts(c: &AppState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                c.constraints_section(ui, Units::Mm);
+            })
+            .cleared();
+        crate::testutil::texts_of(&out.shapes)
+            .into_iter()
+            .map(|t| t.0)
+            .collect()
+    }
+
+    /// #1024: a join is listed and counted, in the Browser's words, each
+    /// once.
+    #[test]
+    fn joins_are_listed_and_counted_in_the_browsers_words() {
+        let (mut c, [end, p, _]) = joined();
+        let doc = c.doc.sketcher.document();
+        let words: Vec<String> = doc
+            .constraints()
+            .values()
+            .map(|k| crate::constrain::describe(doc, k, Units::Mm))
+            .collect();
+        assert_eq!(words.len(), 2);
+        for (picked, want) in [
+            (vec![p], &words[..1]),
+            (vec![end], &words[..]),
+            (vec![end, p], &words[..]),
+        ] {
+            c.selection.items.set_all(picked);
+            let said = constraint_texts(&c);
+            assert!(said.contains(&want.len().to_string()), "{said:?}");
+            let listed = said.join(" ");
+            for w in want {
+                assert_eq!(listed.matches(w.as_str()).count(), 1, "{w} in {said:?}");
+            }
+        }
+    }
+
+    /// What the change does to ordinary shapes: a rectangle's corners are
+    /// one point each, so nothing new is listed for it.
+    #[test]
+    fn a_rectangle_gains_no_joins() {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(crate::tools::Tool::RectCorner);
+        for p in [(0.0, 0.0), (20.0, 10.0)] {
+            c.tool_event(
+                crate::tool::ToolEvent::Click(crate::tools::Pick::free(locus_geom::Vec2::new(
+                    p.0, p.1,
+                ))),
+                None,
+                Units::Mm,
+            );
+        }
+        c.set_tool(crate::tools::Tool::Select);
+        let kinds: Vec<_> = c
+            .doc
+            .sketcher
+            .document()
+            .constraints()
+            .values()
+            .map(|k| k.name())
+            .collect();
+        eprintln!("rectangle: {kinds:?}");
+        assert!(!kinds.contains(&"coincident"), "{kinds:?}");
+        c.select_all();
+        eprintln!("select all: {:?}", constraint_texts(&c));
+    }
+
+    /// A shape drawn by `tool`, clicked out, with everything selected.
+    fn all_of(tool: crate::tools::Tool) -> AppState {
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(tool);
+        for (x, y) in [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (0.0, 12.0)] {
+            let at = crate::tools::Pick::free(locus_geom::Vec2::new(x, y));
+            c.tool_event(crate::tool::ToolEvent::Click(at), None, Units::Mm);
+            if !c.doc.sketcher.document().constraints().is_empty() {
+                break;
+            }
+        }
+        c.set_tool(crate::tools::Tool::Select);
+        c.rebuild();
+        c.select_all();
+        c
+    }
+
+    /// #1024: an ellipse's own scaled offsets stay out, and a slot gains
+    /// nothing.
+    #[test]
+    fn an_ellipse_and_a_slot_say_what_they_did() {
+        let mut c = all_of(crate::tools::Tool::Ellipse);
+        let said = constraint_texts(&c);
+        assert_eq!(said[1..], ["3", "Midpoint · Midpoint · Perpendicular"]);
+        let centre = c
+            .doc
+            .sketcher
+            .document()
+            .entities()
+            .iter()
+            .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Point { .. }))
+            .map(|(id, _)| id);
+        c.selection.items.set_all(centre);
+        assert_eq!(constraint_texts(&c)[1..], ["2", "Midpoint · Midpoint"]);
+        let said = constraint_texts(&all_of(crate::tools::Tool::Slot));
+        assert_eq!(said[1], "5", "{said:?}");
     }
 }

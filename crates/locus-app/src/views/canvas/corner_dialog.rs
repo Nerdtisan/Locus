@@ -251,9 +251,7 @@ impl AppState {
                             crate::theme::DragStep::length(units, 0.0)
                         };
                         crate::theme::drag_text(ui, &r, text, step);
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            ok = true;
-                        }
+                        super::dialog::field_enter(ui, &r);
                         r.on_hover_text(
                             "A number, or an expression over parameters (e.g. bevel * 2)",
                         );
@@ -291,8 +289,10 @@ impl AppState {
         if repick {
             self.corner_esc();
         }
-        if ok && picked {
-            self.corner_ok(m, units);
+        let field = super::dialog::take_enter(ui.ctx());
+        if (ok || field.is_some()) && picked {
+            let applied = self.corner_ok(m, units);
+            super::dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel && !self.corner_esc() {
             self.set_tool(crate::tools::Tool::Select);
         }

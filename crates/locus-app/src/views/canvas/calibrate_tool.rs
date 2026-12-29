@@ -311,6 +311,7 @@ impl AppState {
                             .on_hover_text("The true distance between the two points");
                         let step = crate::theme::DragStep::length(units, 0.0);
                         crate::theme::drag_text(ui, &r, &mut d.distance, step);
+                        super::dialog::field_enter(ui, &r);
                         ui.weak(units.label());
                     })
                     .response
@@ -336,8 +337,10 @@ impl AppState {
                 (ok, cancel) = super::dialog::footer(ui, error.as_deref().map_or(Ok(()), Err));
             },
         );
-        if ok {
-            self.calibrate_ok(units);
+        let field = super::dialog::take_enter(ui.ctx());
+        if ok || field.is_some() {
+            let applied = self.calibrate_ok(units);
+            super::dialog::keep_refused(ui.ctx(), field, applied);
         } else if cancel {
             self.set_tool(crate::tools::Tool::Select);
         }
