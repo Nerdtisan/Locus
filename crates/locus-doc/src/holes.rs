@@ -20,7 +20,9 @@ use crate::region_fill::interior_point;
 use crate::regions::region_curves_of;
 use crate::shapes::{Outline, outlines};
 use locus_geom::{Aabb, Vec2};
-use locus_region::{Area, BoolOp, Curve, Region, RegionKey, SNAP, boolean, crossings, detect};
+use locus_region::{
+    Area, BoolOp, Curve, Edge, Loop, Region, RegionKey, SNAP, Seg, boolean, crossings, detect,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -614,6 +616,42 @@ pub(crate) fn applied(area: Area, met: &Met) -> Area {
     boolean(&area, &holes, BoolOp::Subtract)
 }
 
+/// Whether `l` and `gap` run along one another all the way: every piece of
+/// each lies on pieces of the other that are of the same curve.
+fn same_outline(l: &Loop, gap: &Area) -> bool {
+    fn on(from: &[&Edge], to: &[&Edge]) -> bool {
+        let mut by_curve: HashMap<u64, Vec<&Seg>> = HashMap::new();
+        for e in to {
+            by_curve.entry(e.source).or_default().push(&e.seg);
+        }
+        from.iter().all(|e| {
+            by_curve.get(&e.source).is_some_and(|segs| {
+                [0.0, 0.25, 0.5, 0.75, 1.0].iter().all(|&t| {
+                    let p = e.seg.at(t);
+                    segs.iter().any(|s| s.distance(p) <= SNAP)
+                })
+            })
+        })
+    }
+    let theirs: Vec<&Edge> = gap.edges().collect();
+    let mine: Vec<&Edge> = l.edges.iter().collect();
+    on(&mine, &theirs) && on(&theirs, &mine)
+}
+
+/// Whether `l` is inside `gap` and nowhere within SNAP of its outline.
+fn well_inside(l: &Loop, gap: &Area, around: Aabb) -> bool {
+    let edges = Edges::of(gap, around);
+    let clear = |a: &Seg, b: &Seg| {
+        crossings(a, b).is_empty()
+            && [b.start(), b.end()].iter().all(|&p| a.distance(p) > SNAP)
+            && [a.start(), a.end()].iter().all(|&p| b.distance(p) > SNAP)
+    };
+    l.edges
+        .iter()
+        .all(|e| edges.near(e.seg.bbox()).iter().all(|g| clear(&e.seg, g)))
+        && l.edges.first().is_some_and(|e| gap.contains(e.seg.start()))
+}
+
 /// The holes there is something to cut away for. Faces drawn round a shape
 /// already have it as a gap, so on a traced drawing none of them is, and the
 /// boolean took a quarter of a second to say so (#883).
@@ -638,10 +676,10 @@ fn cutting<'a>(area: &Area, shapes: &'a [Unpicked]) -> Vec<&'a Unpicked> {
         .iter()
         .map(|(b, _)| b.max.x - b.min.x)
         .fold(0.0, f64::max);
-    // Nothing of `area` is in `hole`: it is within a gap, or on it, and no
-    // part of the area standing in that gap reaches it.
-    let empty = |hole: &Area| {
-        let Some(around) = bbox(hole) else {
+    // Nothing of `area` is in `l`: it is a gap's own outline, or well inside
+    // one, and no part of the area standing in that gap reaches it.
+    let bare = |l: &Loop| {
+        let Some(around) = l.bbox() else {
             return false;
         };
         let end = gaps.partition_point(|g| g.0.min.x <= around.min.x + SNAP);
@@ -656,9 +694,10 @@ fn cutting<'a>(area: &Area, shapes: &'a [Unpicked]) -> Vec<&'a Unpicked> {
                         .iter()
                         .take_while(|i| i.min.x <= around.max.x + SNAP)
                         .all(|i| !holds(*b, *i) || apart(*i, around))
-                    && lies(hole, gap) == Lies::Within
+                    && (same_outline(l, gap) || well_inside(l, gap, around))
             })
     };
+    let empty = |hole: &Area| hole.loops.iter().all(bare);
     shapes
         .iter()
         .filter(|s| s.hole && !empty(&s.area))
@@ -997,6 +1036,41 @@ mod tests {
         let clear = square(22.0, 22.0, 10.0);
         assert!(cutting(&area, &unpicked_of(&clear)).is_empty());
         assert_as_the_boolean(&area, &[clear]);
+    }
+
+    /// Only what is surely covered is left out: a hole a hair past the gap
+    /// is still cut.
+    #[test]
+    fn a_hole_a_hair_off_the_gap_is_cut() {
+        let cut = less(&square(0.0, 0.0, 100.0), &square(10.0, 10.0, 20.0));
+        let past = square(10.0 - 3.0 * SNAP, 10.0 - 3.0 * SNAP, 20.0 + 6.0 * SNAP);
+        assert_eq!(cutting(&cut, &unpicked_of(&past)).len(), 1);
+        let shifted = square(10.0 + 3.0 * SNAP, 10.0, 20.0);
+        assert_eq!(cutting(&cut, &unpicked_of(&shifted)).len(), 1);
+        let within = square(10.0 + 3.0 * SNAP, 10.0 + 3.0 * SNAP, 20.0 - 6.0 * SNAP);
+        assert!(cutting(&cut, &unpicked_of(&within)).is_empty());
+        for hole in [past, shifted, within] {
+            assert_as_the_boolean(&cut, &[hole]);
+        }
+    }
+
+    /// The hole is the gap's own outline, with part of the area standing in
+    /// the gap; and a shape of two faces, one on a gap and one across another
+    /// area.
+    #[test]
+    fn a_hole_that_also_reaches_other_area_is_cut() {
+        let frame = less(&square(0.0, 0.0, 100.0), &square(20.0, 20.0, 60.0));
+        let area = joined(&[frame, square(40.0, 40.0, 20.0)]);
+        let gap = square(20.0, 20.0, 60.0);
+        assert_eq!(cutting(&area, &unpicked_of(&gap)).len(), 1);
+        assert_as_the_boolean(&area, &[gap]);
+
+        let cut = less(&square(0.0, 0.0, 100.0), &square(10.0, 10.0, 20.0));
+        let two = joined(&[cut, square(150.0, 0.0, 50.0)]);
+        let mut faces = square(10.0, 10.0, 20.0);
+        faces.loops.extend(square(140.0, 10.0, 20.0).loops);
+        assert_eq!(cutting(&two, &unpicked_of(&faces)).len(), 1);
+        assert_as_the_boolean(&two, &[faces]);
     }
 
     fn unpicked_of(a: &Area) -> Vec<Unpicked> {
