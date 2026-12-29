@@ -503,7 +503,8 @@ fn join_hidden(doc: &mut Document, saved: Document) {
     // What must go on being seen: the drawing as the first pass left it.
     let first = seen(doc, &found);
     let before = doc.clone();
-    flag_hidden(doc, &flags, &found, &first, &mut cache);
+    let searches = searches_for(doc.entities.len());
+    flag_hidden(doc, &flags, &found, &first, &mut cache, searches);
     take_fills(doc, &fills, &mut |doc| {
         let now = seen(doc, &found);
         (now != first).then(|| {
@@ -542,10 +543,18 @@ fn flag(doc: &mut Document, ids: &[BooleanId], on: bool) {
     }
 }
 
-/// The most searches of the drawing the flags may cost, each about a second
-/// on a very large one: one per set of layers that work together, and
-/// drawings have few.
-const MAX_SEARCHES: usize = 4;
+/// The most searches of the drawing the marks may cost: one per set of layers
+/// that work together. A search of a very large drawing takes about a second,
+/// so it has [`MIN_SEARCHES`]; a smaller one has as many more as search the
+/// same [`SEARCH_WORK`] entities altogether. Past it, an old drawing with that
+/// many sets of linked layers needing the mark may show a joined shape on a
+/// hidden layer with its new outline once that layer is shown.
+fn searches_for(entities: usize) -> usize {
+    (SEARCH_WORK / entities.max(1)).max(MIN_SEARCHES)
+}
+
+const MIN_SEARCHES: usize = 4;
+const SEARCH_WORK: usize = 400_000;
 
 /// The most fill tries, each about a tenth of a second at worst on a very
 /// large drawing.
@@ -553,14 +562,15 @@ const MAX_TRIES: usize = 16;
 
 /// Marks the hidden layers' `ids` where that changes nothing seen. A mark that
 /// opens no visible layer's ends can't, and costs no search; those that open
-/// the same visible layers are one search between them. Past
-/// [`MAX_SEARCHES`] the visible drawing wins and they stay unmarked.
+/// the same visible layers are one search between them. Past `searches` the
+/// visible drawing wins and they stay unmarked.
 fn flag_hidden(
     doc: &mut Document,
     ids: &[BooleanId],
     found: &[Region],
     first: &Seen,
     cache: &mut RegionCache,
+    searches: usize,
 ) {
     let visible = |doc: &Document| -> BTreeSet<u64> {
         old_way(doc)
@@ -581,7 +591,7 @@ fn flag_hidden(
         &groups.remove(&BTreeSet::new()).unwrap_or_default(),
         true,
     );
-    for set in groups.values().take(MAX_SEARCHES) {
+    for set in groups.values().take(searches) {
         flag(doc, set, true);
         let now = regions_with(doc, cache);
         if now != found || seen(doc, &now) != *first {
@@ -1492,5 +1502,39 @@ mod tests {
             picked: None,
             old_search: false,
         }
+    }
+
+    /// A mark that would open a visible layer's ends costs a search; with
+    /// none left it is left off, and nothing seen differs.
+    #[test]
+    fn past_the_searches_nothing_seen_on_opening_differs() {
+        let (mut doc, first, _) = hidden_pair(true);
+        let around = regions_with(&doc, &mut RegionCache::unjoined())
+            .into_iter()
+            .find(|r| r.contains(v(-55.0, 80.0)))
+            .unwrap()
+            .key;
+        let id = BooleanId::new(doc.alloc_id().unwrap());
+        doc.booleans.insert(id, union_of(around));
+        // The shape's layer is shown and the one working with it hidden, so
+        // that marking the shape opens a visible layer.
+        let second = *doc.layers.keys().find(|l| **l != first).unwrap();
+        let square = regions_with(&doc, &mut RegionCache::unjoined())
+            .into_iter()
+            .find(|r| r.contains(v(100.0, 10.0)))
+            .unwrap()
+            .key;
+        let on_hidden = BooleanId::new(doc.alloc_id().unwrap());
+        doc.booleans.insert(on_hidden, union_of(square));
+        doc.layers.get_mut(&second).unwrap().visible = false;
+        let mut cache = RegionCache::default();
+        let found = regions_with(&doc, &mut cache);
+        let what = seen(&doc, &found);
+        let before = doc.clone();
+        flag_hidden(&mut doc, &[on_hidden], &found, &what, &mut cache, 0);
+        assert_eq!(doc, before);
+        assert_eq!(regions_with(&doc, &mut cache), found);
+        assert_eq!(seen(&doc, &found), what);
+        assert!(searches_for(96_600) == MIN_SEARCHES && searches_for(1_000) == 400);
     }
 }
