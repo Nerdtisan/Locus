@@ -273,6 +273,12 @@ pub struct Frame<'a> {
     pub units: Units,
 }
 
+/// Whether selected items are few enough for the halo, casing and rings.
+fn full_look(emphases: &[Emphasis]) -> bool {
+    let picked = emphases.iter().filter(|e| **e == Emphasis::Selected);
+    picked.take(FULL_LOOK_MAX + 1).count() <= FULL_LOOK_MAX
+}
+
 const STROKE_W: f32 = 1.6;
 /// How the three states differ without relying on colour (#642, WCAG
 /// 1.4.1): a hovered curve is a little thicker, a selected one is twice as
@@ -414,12 +420,7 @@ impl Frame<'_> {
         let (lo, hi) = self.visible(4.0);
         let mut drawn = 0;
         let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
-        let full_look = emphases
-            .iter()
-            .filter(|e| **e == Emphasis::Selected)
-            .take(FULL_LOOK_MAX + 1)
-            .count()
-            <= FULL_LOOK_MAX;
+        let full_look = full_look(&emphases);
         // Replaced sources first, then the results' outlines over them, then
         // everything else, so a selected source still shows on its outline.
         let order = |replaced: bool| {
@@ -488,21 +489,7 @@ impl Frame<'_> {
             }
             let stroke = Stroke::new(width, colour);
             match item.shape {
-                Shape::Point(p) if item.owned_point && e == Emphasis::None => {
-                    // Endpoints and centres are by far the most numerous
-                    // items; a square is two triangles, a circle is a fan.
-                    let r = Rect::from_center_size(self.s(p), EVec2::splat(3.2));
-                    self.painter.rect_filled(r, 0.0, colour);
-                }
-                Shape::Point(p) => {
-                    let ring = selected && full_look;
-                    let (r, at) = (if ring { 4.4 } else { 3.4 }, self.s(p));
-                    if ring {
-                        self.painter
-                            .circle_filled(at, r + CASING_PT, self.pal.background);
-                    }
-                    self.painter.circle_filled(at, r, colour);
-                }
+                Shape::Point(p) => self.point_mark(item, e, p, full_look),
                 _ => draw(stroke, dashed),
             }
             // What a boolean leaves of a source it replaces in part (#866):
@@ -527,8 +514,73 @@ impl Frame<'_> {
                 }
             }
         }
-        self.lit(&lit);
+        let shapes: Vec<Shape> = lit.iter().map(|&(s, _)| s).collect();
+        self.lit(&lit, || {
+            self.marks_near(scene, &emphases, full_look, &shapes)
+        });
         drawn
+    }
+
+    /// The marker of point item `item` at `p`.
+    fn point_mark(&self, item: &Item, e: Emphasis, p: Vec2, full_look: bool) {
+        let colour = self.colour(item, e);
+        if item.owned_point && e == Emphasis::None {
+            // Endpoints and centres are by far the most numerous items; a
+            // square is two triangles, a circle is a fan.
+            let r = Rect::from_center_size(self.s(p), EVec2::splat(3.2));
+            self.painter.rect_filled(r, 0.0, colour);
+            return;
+        }
+        let ring = e == Emphasis::Selected && full_look;
+        let (r, at) = (if ring { 4.4 } else { 3.4 }, self.s(p));
+        if ring {
+            self.painter
+                .circle_filled(at, r + CASING_PT, self.pal.background);
+        }
+        self.painter.circle_filled(at, r, colour);
+    }
+
+    /// Paint again the point markers that the lit curves in `lit` run over,
+    /// so that a pointed-at line does not hide its ends (#926). Only points
+    /// already shown; Bézier handles are drawn elsewhere.
+    fn marks_near(&self, scene: &Scene, emphases: &[Emphasis], full_look: bool, lit: &[Shape]) {
+        // Past the limit there is no casing, and the search would be long.
+        if lit.is_empty() || lit.len() > FULL_LOOK_MAX {
+            return;
+        }
+        // Half a cased line and the widest marker.
+        let reach = f64::from(HOVER_W / 2.0 + HOVER_CASING_PT + 4.4 + CASING_PT);
+        let reach = reach / self.view.pt_per_mm;
+        let (lo, hi) = self.visible(4.0);
+        for (item, &e) in scene.items.iter().zip(emphases) {
+            let Shape::Point(p) = item.shape else {
+                continue;
+            };
+            // A pointed-at point is lit itself, on top of these.
+            if item.handle.is_some()
+                || matches!(e, Emphasis::Hidden | Emphasis::Hover)
+                || !intersects(&item.bbox, lo, hi)
+            {
+                continue;
+            }
+            if lit.iter().any(|s| crate::hit::distance(s, p) <= reach) {
+                self.point_mark(item, e, p, full_look);
+            }
+        }
+    }
+
+    /// [`Self::marks_near`] for an outline lit by [`Self::draw_lit`].
+    pub fn draw_marks_over(
+        &self,
+        scene: &Scene,
+        emphasis: impl Fn(&Item) -> Emphasis,
+        lit: &[Shape],
+    ) {
+        if lit.is_empty() {
+            return;
+        }
+        let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
+        self.marks_near(scene, &emphases, full_look(&emphases), lit);
     }
 
     /// Booleans' result outlines (#602), in the colour of the curves they
@@ -757,14 +809,15 @@ impl Frame<'_> {
     /// Outlines lit as hovered, for what is no single item.
     pub fn draw_lit(&self, shapes: &[Shape]) {
         let pieces: Vec<_> = shapes.iter().map(|&s| (s, false)).collect();
-        self.lit(&pieces);
+        self.lit(&pieces, || {});
     }
 
     /// The one look of what is pointed at, each piece a shape and whether it
     /// is dashed: the hover colour over a solid casing in the canvas colour,
     /// so it shows over a fill of the hover colour (#926). Every casing goes
-    /// under every line, so that joined pieces have no notches.
-    fn lit(&self, pieces: &[(Shape, bool)]) {
+    /// under every line, so that joined pieces have no notches. `over` paints
+    /// above the lines and under a lit point.
+    fn lit(&self, pieces: &[(Shape, bool)], over: impl FnOnce()) {
         // As for a selection: in a mass of lines the casing only blurs.
         if pieces.len() <= FULL_LOOK_MAX {
             let width = HOVER_W + 2.0 * HOVER_CASING_PT;
@@ -774,7 +827,12 @@ impl Frame<'_> {
             }
         }
         let stroke = Stroke::new(HOVER_W, self.pal.hover);
-        for &(shape, dashed) in pieces {
+        let point = |s: &Shape| matches!(s, Shape::Point(_));
+        for &(shape, dashed) in pieces.iter().filter(|(s, _)| !point(s)) {
+            self.shape(shape, stroke, dashed, 3.4);
+        }
+        over();
+        for &(shape, dashed) in pieces.iter().filter(|(s, _)| point(s)) {
             self.shape(shape, stroke, dashed, 3.4);
         }
     }
@@ -1088,7 +1146,7 @@ impl Frame<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1381,6 +1439,139 @@ mod tests {
                 assert_eq!(lines.len() > 1, construction, "{}", lines.len());
                 assert!(draw(false).iter().all(|&(_, c)| c != pal.background));
             }
+        }
+    }
+
+    fn line_of(scene: &Scene) -> Shape {
+        let shape = |i: &Item| (!matches!(i.shape, Shape::Point(_))).then_some(i.shape);
+        scene
+            .items
+            .iter()
+            .find_map(shape)
+            .unwrap_or(Shape::Point(Vec2::new(0.0, 0.0)))
+    }
+
+    /// What `draw` paints, in order: strokes, squares and dots.
+    pub(crate) fn painted(pal: Palette, draw: impl Fn(&Frame<'_>)) -> Vec<(char, Color32)> {
+        let ctx = egui::Context::default();
+        let view = View {
+            center: Vec2::new(0.0, 0.0),
+            pt_per_mm: 4.0,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, EVec2::splat(600.0));
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::background())
+                .with_clip_rect(rect);
+            draw(&Frame {
+                painter: &painter,
+                view: &view,
+                rect,
+                pal,
+                units: Units::Mm,
+            });
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                EShape::Path(p) => match p.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => Some(('l', c)),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
+                EShape::LineSegment { stroke, .. } => Some(('l', stroke.color)),
+                EShape::Rect(r) => Some(('s', r.fill)),
+                EShape::Circle(c) => Some(('d', c.fill)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #926: the markers of a lit line's ends are painted over it, plain or
+    /// selected, a pointed-at point over those, and hidden points stay so.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_lit_lines_points_are_painted_over_it() {
+        use locus_doc::{Command, Document, Geom, Sketcher};
+        let mut s = Sketcher::new(Document::new());
+        let mut add = |geom: Geom| {
+            s.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let at = |x: f64| Geom::Point {
+            pos: Vec2::new(x, 5.0),
+        };
+        let (start, end) = (add(at(-30.0)), add(at(30.0)));
+        add(Geom::Line { start, end });
+        let scene = Scene::build(s.document(), &BTreeSet::new(), &BTreeSet::new());
+        for (dark, high) in THEMES {
+            let pal = Palette::with(dark, high);
+            let draw = |of: &dyn Fn(&Item) -> Emphasis| {
+                painted(pal, |f| {
+                    f.draw_items(&scene, of, false, &Cover::default());
+                })
+            };
+            let curve = |i: &Item| !matches!(i.shape, Shape::Point(_));
+            // How many markers are painted after the last lit line.
+            let over = |drawn: &[(char, Color32)]| {
+                let last = drawn.iter().rposition(|&d| d == ('l', pal.hover)).unwrap();
+                drawn[last + 1..].to_vec()
+            };
+            let plain = draw(&|i| {
+                if curve(i) {
+                    Emphasis::Hover
+                } else {
+                    Emphasis::None
+                }
+            });
+            let marks = over(&plain);
+            assert_eq!(marks.iter().filter(|m| m.0 == 's').count(), 2, "{plain:?}");
+            // A selected end: its ring, then its dot.
+            let picked = draw(&|i| match i.id {
+                id if id == start => Emphasis::Selected,
+                id if id == end => Emphasis::None,
+                _ => Emphasis::Hover,
+            });
+            let marks = over(&picked);
+            let ring = marks.iter().position(|&m| m == ('d', pal.background));
+            assert_eq!(marks[ring.unwrap() + 1], ('d', pal.selected), "{picked:?}");
+            // A pointed-at point stays on top of the plain ones.
+            let both = draw(&|i| match i.id {
+                id if id == start => Emphasis::None,
+                _ => Emphasis::Hover,
+            });
+            assert_eq!(both.last(), Some(&('d', pal.hover)), "{both:?}");
+            // Points that are not shown do not come back.
+            let hidden = draw(&|i| {
+                if curve(i) {
+                    Emphasis::Hover
+                } else {
+                    Emphasis::Hidden
+                }
+            });
+            assert!(hidden.iter().all(|m| m.0 == 'l'), "{hidden:?}");
+            // A lit outline, drawn apart from the items, the same.
+            let outline = [line_of(&scene)];
+            let drawn = painted(pal, |f| {
+                f.draw_lit(&outline);
+                f.draw_marks_over(&scene, |_| Emphasis::None, &outline);
+            });
+            assert_eq!(over(&drawn).len(), 2, "{drawn:?}");
+            let away = [line(-30.0, 40.0, 30.0, 40.0)];
+            let drawn = painted(pal, |f| {
+                f.draw_marks_over(&scene, |_| Emphasis::None, &away)
+            });
+            assert!(drawn.is_empty(), "{drawn:?}");
+            // Nothing lit, nothing painted twice.
+            let none = draw(&|_| Emphasis::None);
+            assert_eq!(none.iter().filter(|m| m.0 == 's').count(), 2, "{none:?}");
         }
     }
 }
