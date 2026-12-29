@@ -383,12 +383,24 @@ pub(crate) fn closing_fills(
         .iter()
         .map(|r| result_of(was, &r.key).is_some())
         .collect();
+    // A region holds nothing outside its outline's box, and most of
+    // thousands are told apart by that alone.
+    let boxes: Vec<_> = old.iter().map(|r| r.outer.bbox()).collect();
+    let near = |i: usize, p: Vec2| {
+        boxes[i].is_some_and(|b| {
+            p.x >= b.min.x - EXPORT_TOL
+                && p.y >= b.min.y - EXPORT_TOL
+                && p.x <= b.max.x + EXPORT_TOL
+                && p.y <= b.max.y + EXPORT_TOL
+        })
+    };
     let seen_as = |r: &Region| -> Option<usize> {
         let p = interior_point(r)?;
         let layer = layer_of(now, r);
         let smallest = |result: bool| {
             (0..old.len())
-                .filter(|&i| results[i] == result && places[i].0 == layer && old[i].contains(p))
+                .filter(|&i| results[i] == result && places[i].0 == layer)
+                .filter(|&i| near(i, p) && old[i].contains(p))
                 .min_by(|&a, &b| places[a].1.total_cmp(&places[b].1))
         };
         smallest(true).or_else(|| smallest(false))
@@ -532,8 +544,10 @@ fn join_hidden(doc: &mut Document, saved: Document) {
 /// its layer as it was.
 fn join_old(doc: &mut Document) {
     // Without the joins: what the file's own build saw.
-    let old = regions_with(doc, &mut RegionCache::unjoined());
-    let mut joined = RegionCache::default();
+    let mut unjoined = RegionCache::unjoined();
+    let old = regions_with(doc, &mut unjoined);
+    // The Béziers' arcs are the same with and without the joins.
+    let mut joined = unjoined.arcs_only();
     let mut now = regions_with(doc, &mut joined);
     if !doc.booleans.is_empty() {
         // On a boolean's layers, `old` is what flagging every one would give.

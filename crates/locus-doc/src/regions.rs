@@ -66,6 +66,14 @@ impl RegionCache {
             ..Self::default()
         }
     }
+
+    /// A cache for a search that joins short ends, with these Béziers' arcs.
+    pub(crate) fn arcs_only(&self) -> Self {
+        Self {
+            beziers: self.beziers.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// The curves of a cut layer and its cutters together, the layer's own, and
