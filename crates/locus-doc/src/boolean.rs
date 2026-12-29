@@ -335,7 +335,11 @@ pub(crate) fn add_results(
     doc: &Document,
     outlines: &crate::follow::Outlines,
     regions: &mut Vec<Region>,
-) {
+) -> BTreeMap<BooleanId, Area> {
+    // What the picks of each make, before its holes are cut, for a caller
+    // that wants that too (#883). Not for one made from another's result:
+    // letters may cut that differently once the results are regions.
+    let mut unions = BTreeMap::new();
     let mut pending: BTreeMap<BooleanId, &Boolean> = doc
         .booleans()
         .iter()
@@ -343,7 +347,7 @@ pub(crate) fn add_results(
         .map(|(id, b)| (*id, b))
         .collect();
     if pending.is_empty() {
-        return;
+        return unions;
     }
     // Letters cut out of the sources (#564), as `Sketcher` evaluates them.
     let cut = crate::text_regions::cut_out(doc, regions);
@@ -384,6 +388,9 @@ pub(crate) fn add_results(
                     .map(|r| r.to_area().loops)
             });
             if let Ok(mut area) = found {
+                if uses(doc, b).next().is_none() {
+                    unions.insert(id, area.clone());
+                }
                 if let Some(m) = met.get(&id) {
                     area = crate::holes::applied(area, m);
                 }
@@ -394,6 +401,7 @@ pub(crate) fn add_results(
     debug_assert_eq!(regions.len(), base);
     regions.extend(added);
     regions.sort_by(|a, b| a.key.cmp(&b.key));
+    unions
 }
 
 /// The booleans with a result that have none now, as

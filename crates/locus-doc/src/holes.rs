@@ -607,11 +607,62 @@ fn anticlockwise<'a>(shapes: impl Iterator<Item = &'a Unpicked>) -> Area {
 pub(crate) fn applied(area: Area, met: &Met) -> Area {
     // All the holes at once: one at a time is seconds on a plate with
     // hundreds of them.
-    let holes = anticlockwise(met.shapes.iter().filter(|s| s.hole));
+    let holes = anticlockwise(cutting(&area, &met.shapes).into_iter());
     if holes.loops.is_empty() {
         return area;
     }
     boolean(&area, &holes, BoolOp::Subtract)
+}
+
+/// The holes there is something to cut away for. Faces drawn round a shape
+/// already have it as a gap, so on a traced drawing none of them is, and the
+/// boolean took a quarter of a second to say so (#883).
+fn cutting<'a>(area: &Area, shapes: &'a [Unpicked]) -> Vec<&'a Unpicked> {
+    // Both by the left of their boxes, so each hole looks only near itself.
+    let mut gaps: Vec<(Aabb, Area)> = Vec::new();
+    let mut islands: Vec<Aabb> = Vec::new();
+    for l in &area.loops {
+        let Some(around) = l.bbox() else { continue };
+        if l.area() > 0.0 {
+            islands.push(around);
+        } else {
+            let gap = Area {
+                loops: vec![l.reversed()],
+            };
+            gaps.push((around, gap));
+        }
+    }
+    gaps.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+    islands.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+    let widest = gaps
+        .iter()
+        .map(|(b, _)| b.max.x - b.min.x)
+        .fold(0.0, f64::max);
+    // Nothing of `area` is in `hole`: it is within a gap, or on it, and no
+    // part of the area standing in that gap reaches it.
+    let empty = |hole: &Area| {
+        let Some(around) = bbox(hole) else {
+            return false;
+        };
+        let end = gaps.partition_point(|g| g.0.min.x <= around.min.x + SNAP);
+        gaps[..end]
+            .iter()
+            .rev()
+            .take_while(|g| g.0.min.x + widest + SNAP >= around.min.x)
+            .any(|(b, gap)| {
+                let from = islands.partition_point(|i| i.min.x < b.min.x - SNAP);
+                holds(*b, around)
+                    && islands[from..]
+                        .iter()
+                        .take_while(|i| i.min.x <= around.max.x + SNAP)
+                        .all(|i| !holds(*b, *i) || apart(*i, around))
+                    && lies(hole, gap) == Lies::Within
+            })
+    };
+    shapes
+        .iter()
+        .filter(|s| s.hole && !empty(&s.area))
+        .collect()
 }
 
 /// Where a result with **Fill over holes** on is painted, engraved and knocks
@@ -823,6 +874,162 @@ mod tests {
     use locus_geom::{Circle, Line};
     use locus_region::Shape;
     use proptest::prelude::*;
+
+    fn square(x: f64, y: f64, side: f64) -> Area {
+        let at = |dx: f64, dy: f64| Vec2::new(x + dx * side, y + dy * side);
+        let p = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)];
+        Area {
+            loops: vec![locus_region::Loop {
+                edges: (0..4)
+                    .map(|i| locus_region::Edge {
+                        seg: locus_region::Seg::Line {
+                            a: p[i],
+                            b: p[(i + 1) % 4],
+                        },
+                        source: 1 + i as u64,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    fn circle(x: f64, y: f64, r: f64) -> Area {
+        let regions = detect(&[Curve {
+            key: 9,
+            shape: Shape::Circle(Circle {
+                center: Vec2::new(x, y),
+                radius: r,
+            }),
+        }]);
+        regions[0].to_area()
+    }
+
+    fn joined(shapes: &[Area]) -> Area {
+        let loops = shapes.iter().flat_map(|a| a.loops.clone()).collect();
+        boolean(&Area { loops }, &Area::default(), BoolOp::Union)
+    }
+
+    fn less(from: &Area, shape: &Area) -> Area {
+        boolean(from, shape, BoolOp::Subtract)
+    }
+
+    /// The same loops in the same order, each starting at the same edge, to
+    /// within what a second boolean shifts the last digits by.
+    fn assert_as_the_boolean(area: &Area, holes: &[Area]) {
+        let shapes: Vec<Unpicked> = holes
+            .iter()
+            .map(|a| Unpicked {
+                within: Vec::new(),
+                curves: BTreeSet::new(),
+                area: a.clone(),
+                hole: true,
+            })
+            .collect();
+        let all = anticlockwise(shapes.iter());
+        let want = if holes.is_empty() {
+            area.clone()
+        } else {
+            boolean(area, &all, BoolOp::Subtract)
+        };
+        let met = Met {
+            layer: LayerId::new(0),
+            base: Area::default(),
+            shapes: Arc::new(shapes),
+        };
+        let got = applied(area.clone(), &met);
+        assert_eq!(got.loops.len(), want.loops.len(), "{got:?}\n{want:?}");
+        for (g, w) in got.loops.iter().zip(&want.loops) {
+            assert_eq!(g.edges.len(), w.edges.len(), "{g:?}\n{w:?}");
+            for (a, b) in g.edges.iter().zip(&w.edges) {
+                assert_eq!(a.source, b.source, "{g:?}\n{w:?}");
+                for t in [0.0, 0.5, 1.0] {
+                    assert!(a.seg.at(t).distance(b.seg.at(t)) < 1e-6, "{g:?}\n{w:?}");
+                }
+            }
+        }
+    }
+
+    /// #883: holes the faces already have are not cut again, and the result
+    /// is what cutting them made.
+    #[test]
+    fn holes_already_cut_change_nothing() {
+        let plate = square(0.0, 0.0, 100.0);
+        let hole = square(10.0, 10.0, 20.0);
+        let cut = less(&plate, &hole);
+        assert!(cutting(&cut, &unpicked_of(&hole)).is_empty());
+        assert!(!cutting(&plate, &unpicked_of(&hole)).is_empty());
+        let inner = square(15.0, 15.0, 5.0);
+        assert!(cutting(&cut, &unpicked_of(&inner)).is_empty());
+        for holes in [
+            vec![hole.clone()],
+            vec![hole.clone(), inner.clone()],
+            vec![inner],
+            vec![hole.clone(), square(50.0, 50.0, 10.0)],
+        ] {
+            assert_as_the_boolean(&plate, &holes);
+            assert_as_the_boolean(&cut, &holes);
+        }
+        // Touching the outline, and each other; crossing the outline.
+        for holes in [
+            vec![square(0.0, 40.0, 10.0)],
+            vec![square(40.0, 40.0, 10.0), square(50.0, 40.0, 10.0)],
+            vec![square(95.0, 40.0, 10.0)],
+        ] {
+            assert_as_the_boolean(&plate, &holes);
+            let already = holes.iter().fold(plate.clone(), |a, h| less(&a, h));
+            assert_as_the_boolean(&already, &holes);
+        }
+        // Two separate areas, one with a gap of its own, and circles.
+        let two = joined(&[cut.clone(), circle(150.0, 50.0, 30.0)]);
+        let round = circle(150.0, 50.0, 8.0);
+        assert_as_the_boolean(&two, &[hole.clone(), round.clone()]);
+        assert_as_the_boolean(&less(&two, &round), &[hole, round]);
+    }
+
+    /// A part of the area standing in a gap is cut by a hole that reaches it.
+    #[test]
+    fn a_hole_over_an_island_is_cut() {
+        let frame = less(&square(0.0, 0.0, 100.0), &square(20.0, 20.0, 60.0));
+        let area = joined(&[frame, square(40.0, 40.0, 20.0)]);
+        let over = square(30.0, 30.0, 40.0);
+        assert_eq!(cutting(&area, &unpicked_of(&over)).len(), 1);
+        assert_as_the_boolean(&area, &[over]);
+        let clear = square(22.0, 22.0, 10.0);
+        assert!(cutting(&area, &unpicked_of(&clear)).is_empty());
+        assert_as_the_boolean(&area, &[clear]);
+    }
+
+    fn unpicked_of(a: &Area) -> Vec<Unpicked> {
+        vec![Unpicked {
+            within: Vec::new(),
+            curves: BTreeSet::new(),
+            area: a.clone(),
+            hole: true,
+        }]
+    }
+
+    proptest! {
+        /// Squares on a coarse grid, so they often touch, nest and coincide.
+        #[test]
+        fn random_holes_match_the_boolean(
+            gaps in prop::collection::vec((0..9u32, 0..9u32, 1..4u32), 0..5),
+            islands in prop::collection::vec((0..9u32, 0..9u32, 1..3u32), 0..3),
+            holes in prop::collection::vec((0..9u32, 0..9u32, 1..4u32), 1..6),
+        ) {
+            let at = |&(x, y, s): &(u32, u32, u32)| {
+                square(f64::from(x) * 10.0, f64::from(y) * 10.0, f64::from(s) * 10.0)
+            };
+            let mut area = square(0.0, 0.0, 100.0);
+            for g in &gaps {
+                area = less(&area, &at(g));
+            }
+            for i in &islands {
+                area = joined(&[area, at(i)]);
+            }
+            let holes: Vec<Area> = holes.iter().map(at).collect();
+            assert_as_the_boolean(&area, &holes);
+        }
+    }
 
     /// [`lies`] as two booleans tell it: the meaning it must keep.
     fn by_booleans(a: &Area, b: &Area) -> Lies {

@@ -48,6 +48,9 @@ pub struct RegionCache {
     keep: bool,
     /// Layers to search in full next time, after they were found wrong.
     distrusted: std::collections::HashSet<crate::LayerId>,
+    /// What the picks of each joined shape make, from the last search, for
+    /// the same refresh to take (#883).
+    pub(crate) unions: std::collections::BTreeMap<crate::BooleanId, locus_region::Area>,
     /// How often kept regions differed from a full search.
     pub(crate) mismatches: u64,
     /// The layers searched for regions so far, for tests.
@@ -424,7 +427,7 @@ pub(crate) fn regions_following(
     out.sort_by(|a, b| a.key.cmp(&b.key));
     // Booleans' results are regions too (#602), so fills, export and every
     // other reader of regions see them without asking.
-    crate::boolean::add_results(doc, outlines, &mut out);
+    cache.unions = crate::boolean::add_results(doc, outlines, &mut out);
     out
 }
 

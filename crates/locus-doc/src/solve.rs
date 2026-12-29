@@ -948,12 +948,13 @@ impl Sketcher {
         self.detections
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let doc = self.editor.document();
-        let regions = {
+        let (regions, mut unions) = {
             let mut pieces = self
                 .pieces
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::regions::regions_following(doc, &self.outlines, &mut pieces)
+            let regions = crate::regions::regions_following(doc, &self.outlines, &mut pieces);
+            (regions, std::mem::take(&mut pieces.unions))
         };
         let replaced = std::sync::Arc::new(replaced_of(doc, &regions));
         let fills = crate::region_fill::resolve_with(doc, &regions, &replaced);
@@ -967,7 +968,9 @@ impl Sketcher {
                 let result = if crate::follow::lost(&self.outlines, b) {
                     Err(BooleanError::ShapeLost)
                 } else {
-                    b.evaluate(&regions, &cut)
+                    unions
+                        .remove(id)
+                        .map_or_else(|| b.evaluate(&regions, &cut), Ok)
                 };
                 (*id, result)
             })
@@ -2195,5 +2198,79 @@ mod following_708 {
             (1, 0),
             "nothing followed changed: the places are kept"
         );
+    }
+}
+
+#[cfg(test)]
+mod one_union_883 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::{Geom, Style};
+
+    fn circle(s: &mut Sketcher, x: f64, r: f64) {
+        let mut add = |geom| {
+            s.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point {
+            pos: Vec2::new(x, 0.0),
+        });
+        add(Geom::Circle { center, radius: r });
+    }
+
+    fn union(s: &mut Sketcher, targets: Vec<locus_region::RegionKey>) {
+        s.apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: locus_region::BoolOp::Union,
+                targets,
+                tools: Vec::new(),
+                result: Some(BooleanResult {
+                    style: Style::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        })
+        .unwrap();
+    }
+
+    fn keys(s: &Sketcher) -> Vec<locus_region::RegionKey> {
+        s.regions().iter().map(|r| r.key.clone()).collect()
+    }
+
+    /// The union handed on from the area search is the one the result list
+    /// would have made, with holes and with a result made from a result.
+    #[test]
+    fn the_results_are_what_working_each_out_gives() {
+        let mut s = Sketcher::new(Document::new());
+        circle(&mut s, 0.0, 10.0);
+        circle(&mut s, 12.0, 10.0);
+        let first = keys(&s);
+        union(&mut s, first);
+        circle(&mut s, 40.0, 5.0);
+        // The first result, and the circle apart from it.
+        let both: Vec<_> = keys(&s)
+            .into_iter()
+            .filter(|k| k.bounds.len() == 1 && k.index == 0)
+            .collect();
+        union(&mut s, both);
+        circle(&mut s, -2.0, 2.0);
+
+        let cut = crate::text_regions::cut_out(s.document(), s.regions());
+        assert_eq!(s.document().booleans().len(), 2);
+        for (id, b) in s.document().booleans() {
+            let worked = b.evaluate(s.regions(), &cut);
+            assert!(worked.is_ok(), "{id:?}: {worked:?}");
+            assert_eq!(s.fresh().results[id], worked, "{id:?}");
+        }
     }
 }
