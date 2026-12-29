@@ -54,6 +54,9 @@ pub struct ViewState {
     pub(crate) used: bool,
     /// A box the next frame brings into view if it isn't all on show (#838).
     pub(crate) reveal: Option<locus_geom::Aabb>,
+    /// The arc or circle last pointed at while a tool takes points (#1023):
+    /// an arc's centre stays awake until another, or the tool ends.
+    pub(crate) woken_arc: Option<locus_doc::EntityId>,
     /// Items drawn last frame (status bar).
     pub(crate) drawn: usize,
     /// Pick radius in points for this frame: coarse only for finger input.
@@ -179,6 +182,7 @@ impl Default for ViewState {
             fit_size: egui::Vec2::ZERO,
             used: false,
             reveal: None,
+            woken_arc: None,
             drawn: 0,
             tol_pt: super::HIT_TOL_PT,
             close_pt: None,

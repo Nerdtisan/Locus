@@ -25,6 +25,7 @@ mod blend_gpu;
 mod blend_raster;
 mod brush_size;
 pub(crate) mod calibrate_tool;
+mod centres;
 #[cfg(test)]
 mod contrast;
 mod corner_dialog;
@@ -484,6 +485,8 @@ impl AppState {
         // Reference images under everything else (#390).
         self.draw_images(ui.ctx(), &painter, rect, dark);
         self.draw_trace_backdrop(&painter, rect, &pal);
+        let pointer = hover.map(|p| self.view.camera.to_world(p, rect));
+        self.wake_centres(pointer);
         let frame = Frame {
             painter: &painter,
             view: &self.view.camera,
@@ -504,7 +507,9 @@ impl AppState {
         self.draw_stroke_preview(&frame);
         self.draw_stroke_guides(&frame, ui.ctx());
         let emphasis = |item: &crate::scene::Item| {
-            if flag_entities.contains(&item.id) {
+            if item.asleep {
+                Emphasis::Hidden
+            } else if flag_entities.contains(&item.id) {
                 Emphasis::Conflict
             } else if selection.contains(item.id) {
                 Emphasis::Selected

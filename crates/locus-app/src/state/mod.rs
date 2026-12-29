@@ -134,6 +134,7 @@ impl AppState {
         self.accept_place();
         self.tools.trace.stop_dropping();
         let layer = self.active_layer();
+        self.view.woken_arc = None;
         self.tools.host.set_draw(tool, layer);
         self.tools.typed.clear();
         self.tools.corner_pick = None;
@@ -1426,7 +1427,7 @@ impl AppState {
                 .scene
                 .items
                 .iter()
-                .filter(|i| !i.locked)
+                .filter(|i| !i.locked && i.centre_of.is_none())
                 .map(|i| i.id),
         );
     }
@@ -1436,7 +1437,11 @@ impl AppState {
     /// selected it goes on from the last (or first) of them (#642: `]` and
     /// `[` on the canvas, the keyboard's way to pick an object).
     pub fn select_step(&mut self, forward: bool) {
-        let ids: Vec<EntityId> = self.doc.scene.items.iter().map(|i| i.id).collect();
+        let items = self.doc.scene.items.iter();
+        let ids: Vec<EntityId> = items
+            .filter(|i| i.centre_of.is_none())
+            .map(|i| i.id)
+            .collect();
         if ids.is_empty() {
             return;
         }
@@ -1517,6 +1522,7 @@ impl AppState {
             .scene
             .items
             .iter()
+            .filter(|i| i.centre_of.is_none())
             .map(|i| i.id)
             .filter(|id| doc.entities().get(*id).is_some_and(|e| e.layer == layer))
             .collect();
@@ -1614,7 +1620,10 @@ impl AppState {
         let present: Vec<_> = ids
             .iter()
             .copied()
-            .filter(|id| self.doc.scene.items.iter().any(|i| i.id == *id))
+            .filter(|id| {
+                let items = &self.doc.scene.items;
+                items.iter().any(|i| i.id == *id && i.centre_of.is_none())
+            })
             .collect();
         self.selection.items.set_all(present);
     }

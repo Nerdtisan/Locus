@@ -56,6 +56,11 @@ pub struct Item {
     /// so it isn't drawn (a Bézier's offset is dozens of biarc joints and
     /// centres); it still snaps.
     pub derived_point: bool,
+    /// The arc this point is the centre of, when nothing else uses it
+    /// (#1023): it takes no part in the drawing's extent, and while
+    /// `asleep` it is neither drawn nor picked.
+    pub centre_of: Option<EntityId>,
+    pub asleep: bool,
     /// The defining end points of a line or arc, for inference (#69).
     pub ends: Option<(EntityId, EntityId)>,
     /// A segment of a text's outline or its path guide (#473): drawn and
@@ -131,6 +136,9 @@ pub struct Scene {
     pub items: Vec<Item>,
     pub annots: Vec<Annot>,
     pub bounds: Option<Aabb>,
+    /// Whether any item is a lone arc centre (#1023): without one there is
+    /// nothing to wake.
+    pub lone_centres: bool,
     /// Curves a boolean's result replaces (#602): drawn dimmed and dashed,
     /// with no stroke. Set by `AppState::rebuild` from the sketch's regions.
     pub replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
@@ -340,6 +348,7 @@ impl Scene {
             })
             .flat_map(|r| r.instances().collect::<Vec<_>>())
             .collect();
+        let lone = doc.lone_arc_centres();
         let parked = parked_baselines(doc);
         let mut items = Vec::with_capacity(doc.entities().len());
         let mut bounds: Option<Aabb> = None;
@@ -390,6 +399,8 @@ impl Scene {
                                 constrained,
                                 owned_point: false,
                                 derived_point: false,
+                                centre_of: None,
+                                asleep: false,
                                 ends: None,
                                 text: true,
                                 handle: None,
@@ -406,7 +417,10 @@ impl Scene {
             };
             let constrained = fully_constrained.contains(&id);
             let bbox = shape.bbox();
-            bounds = Some(bounds.map_or(bbox, |b| b.union(bbox)));
+            let centre_of = lone.get(&id).copied();
+            if centre_of.is_none() {
+                bounds = Some(bounds.map_or(bbox, |b| b.union(bbox)));
+            }
             items.push(Item {
                 id,
                 shape,
@@ -415,6 +429,8 @@ impl Scene {
                 constrained,
                 owned_point: matches!(shape, Shape::Point(_)) && owned.contains(&id),
                 derived_point: matches!(shape, Shape::Point(_)) && derived.contains(&id),
+                centre_of,
+                asleep: centre_of.is_some(),
                 ends: match e.geom {
                     Geom::Line { start, end }
                     | Geom::Arc { start, end, .. }
@@ -435,6 +451,7 @@ impl Scene {
             items,
             annots,
             bounds,
+            lone_centres: !lone.is_empty(),
             replaced: std::sync::Arc::default(),
             results: Vec::new(),
             hidden_sources: HashSet::new(),
@@ -507,7 +524,8 @@ impl Scene {
             self.items[i].bbox = shape.bbox();
         }
         self.annots = annots_of(doc, construction, &HashSet::new());
-        self.bounds = self.items.iter().map(|i| i.bbox).reduce(Aabb::union);
+        let drawn = self.items.iter().filter(|i| i.centre_of.is_none());
+        self.bounds = drawn.map(|i| i.bbox).reduce(Aabb::union);
         if joined {
             self.results.clear();
             self.results_bounds = None;
