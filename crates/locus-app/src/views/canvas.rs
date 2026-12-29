@@ -373,8 +373,11 @@ impl AppState {
                     egui::CursorIcon::Grab
                 });
             }
-            // Esc leaves Pan, as it leaves any tool.
-            if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc leaves Pan, as it leaves any tool, and is used up: a
+            // panel behind it keeps what it was doing (#1006).
+            if self.view.esc_here
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
                 self.view.pan_mode = false;
             }
         }
@@ -406,8 +409,11 @@ impl AppState {
             self.rebuild();
         }
         if suppress || pan || self.view.marking.is_some() {
-            // A gesture, a Space pan or the marking menu: no tool sees the pointer.
+            // A gesture, a pan or the marking menu: no tool sees the pointer.
             self.tools.trace.swatch_off();
+            if pan && !suppress && self.view.marking.is_none() {
+                self.enter_while_panning(ui, &resp, settings.units);
+            }
         } else if self.tools.trace.dropping() {
             self.dropper_input(ui, &resp, rect);
         } else if let Some(mode) = self.transform_mode() {
@@ -1044,6 +1050,41 @@ impl AppState {
                     },
                 );
             });
+        }
+    }
+
+    /// Panning takes the pointer from the tools, not Enter: whatever panel
+    /// is waiting for it still gets it (#1006).
+    fn enter_while_panning(&mut self, ui: &egui::Ui, resp: &egui::Response, units: Units) {
+        let typing = self.transform_mode().is_some() && !self.tools.typed.is_empty();
+        let waits = dialog::takes_keys(ui.ctx(), dialog::at_canvas(resp)) || typing;
+        if !waits || !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            return;
+        }
+        if let Some(mode) = self.transform_mode() {
+            self.transform_enter(mode, units);
+        } else if let Some(circular) = self.pattern_kind() {
+            self.pattern_ok(circular, units);
+        } else {
+            match self.modify() {
+                Some(Modify::PatternOnPath) => {
+                    self.path_pattern_ok(units);
+                }
+                Some(Modify::Calibrate) => {
+                    self.calibrate_ok(units);
+                }
+                Some(Modify::Mirror) => {
+                    self.mirror_ok();
+                }
+                Some(m) if self.tools.corner_pick.is_some() || self.tools.corner_edit.is_some() => {
+                    self.corner_ok(m, units);
+                }
+                Some(_) if self.tools.offset_draft.is_some() => {
+                    self.offset_ok(units);
+                }
+                None if self.selection.regions.combine.is_some() => self.finish_combine(),
+                _ => {}
+            }
         }
     }
 

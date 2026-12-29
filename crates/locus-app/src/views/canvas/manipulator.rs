@@ -421,7 +421,7 @@ impl AppState {
     }
 
     /// Enter: take a typed value, then apply.
-    fn transform_enter(&mut self, mode: TransformMode, units: Units) {
+    pub(crate) fn transform_enter(&mut self, mode: TransformMode, units: Units) {
         let typed = std::mem::take(&mut self.tools.typed);
         if !typed.is_empty() {
             match typed.parse::<f64>() {
