@@ -12,7 +12,7 @@ use crate::entity::Geom;
 use crate::ids::EntityId;
 use crate::ids::{BooleanId, LayerId};
 use crate::region_fill::{RegionFill, interior_point, resolve_stored};
-use crate::regions::{RegionCache, key_layer, layer_of, region_curves_with, regions, regions_with};
+use crate::regions::{RegionCache, key_layer, layer_of, regions, regions_with};
 use locus_geom::{Cubic, EXPORT_TOL, Line, Vec2};
 use locus_region::{Curve, SNAP, Seg, Shape, crossings};
 use locus_region::{Region, RegionKey};
@@ -135,6 +135,16 @@ fn seg(shape: Shape) -> Option<Seg> {
     })
 }
 
+/// Where a line's or an arc's curve ends: the ends that may be joined to a
+/// Bézier, as Béziers' own ends may.
+fn ends_of(shape: Shape) -> Option<[Vec2; 2]> {
+    match shape {
+        Shape::Line(l) => Some([l.a, l.b]),
+        Shape::Arc(a) => Some([a.start, a.end]),
+        Shape::Circle(_) => None,
+    }
+}
+
 /// Adds the joining pieces to `curves`, each after the chain it joins and
 /// under that Bézier's key. With `by_layer`, ends join curves of their own
 /// layer only.
@@ -200,16 +210,8 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
     }
     for (from, to, layer) in plain {
         for (i, c) in curves.iter().enumerate().take(to).skip(from) {
-            match c.shape {
-                Shape::Line(l) => {
-                    ends.add(layer, l.a, i, c.key, false);
-                    ends.add(layer, l.b, i, c.key, false);
-                }
-                Shape::Arc(a) => {
-                    ends.add(layer, a.start, i, c.key, false);
-                    ends.add(layer, a.end, i, c.key, false);
-                }
-                Shape::Circle(_) => {}
+            for at in ends_of(c.shape).into_iter().flatten() {
+                ends.add(layer, at, i, c.key, false);
             }
         }
     }
@@ -286,6 +288,53 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
         out.extend(add.remove(&i).into_iter().flatten());
     }
     *curves = out;
+}
+
+/// Whether [`close`] could add anything, to these curves or to any part of
+/// them: some end of a line, arc or Bézier lies within reach of a Bézier it
+/// is not an end of. No arcs are fitted, so a file with none such costs
+/// nothing to tell apart. It may say yes where nothing is then added.
+fn may_join(doc: &Document) -> bool {
+    let mut ends = Ends::default();
+    let mut curves: Vec<(u64, Cubic)> = Vec::new();
+    for (id, e) in doc.entities().iter().filter(|(_, e)| !e.construction) {
+        let (key, layer) = (id.get(), e.layer.get());
+        let at = match e.geom {
+            Geom::Line { .. } => doc.line(id).and_then(|l| ends_of(Shape::Line(l))),
+            Geom::Arc { .. } => doc.arc(id).and_then(|a| ends_of(Shape::Arc(a))),
+            Geom::Bezier { .. } => doc.cubic(id).map(|c| {
+                curves.push((key, c));
+                [c.p0, c.p1]
+            }),
+            _ => None,
+        };
+        let bezier = matches!(e.geom, Geom::Bezier { .. });
+        for p in at.into_iter().flatten() {
+            ends.add(layer, p, 0, key, bezier);
+        }
+    }
+    let mut all = ends.list;
+    all.sort_unstable_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    // The arcs lie within EXPORT_TOL of their Bézier.
+    let reach = JOIN_REACH + EXPORT_TOL;
+    curves.iter().any(|(key, c)| {
+        let points = [c.p0, c.c0, c.c1, c.p1];
+        let fold = |of: fn(f64, f64) -> f64| {
+            points
+                .iter()
+                .fold(c.p0, |m, p| Vec2::new(of(m.x, p.x), of(m.y, p.y)))
+        };
+        let (min, max) = (fold(f64::min), fold(f64::max));
+        let start = all.partition_point(|e| e.at.x < min.x - reach);
+        all[start..]
+            .iter()
+            .take_while(|e| e.at.x <= max.x + reach)
+            .filter(|e| e.at.y >= min.y - reach && e.at.y <= max.y + reach)
+            .any(|e| {
+                e.curves().all(|(_, own)| own != *key)
+                    && c.closest_point(e.at).distance(e.at) <= reach
+            })
+    })
 }
 
 /// The layers whose ends are left open (#1010): those of a boolean saved
@@ -394,19 +443,34 @@ fn made_by(doc: &Document, found: &[Region], id: BooleanId) -> (Vec<(i64, usize)
 /// of, so a saved drawing looks, prints and cuts as it did.
 pub(crate) fn migrate_bezier_joins(doc: &mut Document) {
     // Only fills and booleans can change: otherwise search nothing.
-    if (doc.region_fills.is_empty() && doc.booleans.is_empty())
-        || !doc
-            .entities
-            .iter()
-            .any(|(_, e)| matches!(e.geom, Geom::Bezier { .. }))
-    {
+    if (doc.region_fills.is_empty() && doc.booleans.is_empty()) || !may_join(doc) {
         return;
     }
+    // A hidden layer changes as much once it is shown, and is searched only
+    // while visible. Where no layer divides another, showing it changes no
+    // other layer's areas.
+    let alone = doc.layers().keys().all(|l| doc.cutters(*l).is_empty());
+    let hidden: Vec<LayerId> = doc
+        .layers
+        .iter()
+        .filter(|(_, l)| alone && !l.visible)
+        .map(|(id, _)| *id)
+        .collect();
+    let shown = |doc: &mut Document, visible| {
+        for id in &hidden {
+            if let Some(l) = doc.layers.get_mut(id) {
+                l.visible = visible;
+            }
+        }
+    };
+    shown(doc, true);
+    join_old(doc);
+    shown(doc, false);
+}
+
+/// [`migrate_bezier_joins`] once some end may join.
+fn join_old(doc: &mut Document) {
     let mut unjoined = RegionCache::unjoined();
-    let joined = region_curves_with(doc, &mut RegionCache::default());
-    if joined.len() == region_curves_with(doc, &mut unjoined).len() {
-        return;
-    }
     if !doc.booleans.is_empty() {
         let mut all = doc.clone();
         for b in all.booleans.values_mut() {
@@ -853,5 +917,138 @@ mod tests {
             !found(&doc, at) && !found(&doc, other),
             "they work together"
         );
+    }
+
+    /// Where the check says nothing can join, nothing does: the whole
+    /// migration changes nothing, and every part of the drawing is as drawn.
+    #[test]
+    fn a_skipped_file_is_one_the_migration_leaves_alone() {
+        let mut seed = 0x58_u64;
+        let mut rand = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let reach = JOIN_REACH + EXPORT_TOL;
+        let gaps = [0.0, JOIN_REACH, reach - 1e-6, reach, reach + 1e-6, 0.01];
+        let (mut skipped, mut run) = (0, 0);
+        for round in 0..300 {
+            let mut s = Sketcher::new(Document::new());
+            let (_, c) = bent(&mut s, 30.0);
+            let gap = gaps[rand(6) as usize] * if rand(2) == 0 { 1.0 } else { -1.0 };
+            let t = rand(1000) as f64 / 1000.0;
+            let on = match rand(4) {
+                // At, or just off, the curve's own end.
+                0 => c.p1 + v(gap, 0.0),
+                _ => {
+                    let d = c.derivative(t);
+                    c.eval(t) + v(-d.y, d.x) * (gap / d.length())
+                }
+            };
+            let [a, b] = [on, v(rand(60) as f64 - 30.0, 60.0)].map(|p| point(&mut s, p));
+            match rand(3) {
+                0 => {
+                    let centre = point(&mut s, on + v(5.0, 0.0));
+                    let end = point(&mut s, on + v(5.0, 5.0));
+                    add(
+                        &mut s,
+                        Geom::Arc {
+                            center: centre,
+                            start: a,
+                            end,
+                        },
+                    );
+                }
+                1 => {
+                    // Another curve ending there.
+                    let ctrl = [v(0.0, 80.0), v(20.0, 80.0)].map(|p| point(&mut s, p));
+                    add(
+                        &mut s,
+                        Geom::Bezier {
+                            start: a,
+                            start_ctrl: ctrl[0],
+                            end_ctrl: ctrl[1],
+                            end: b,
+                        },
+                    );
+                }
+                _ => {
+                    line(&mut s, a, b);
+                }
+            }
+            let mut doc = s.document().clone();
+            let keys: Vec<_> = crate::regions::regions(&doc)
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            for key in keys {
+                doc.region_fills
+                    .insert(key, RegionFill::colour([200, 0, 0]));
+            }
+            if may_join(&doc) {
+                run += 1;
+                continue;
+            }
+            skipped += 1;
+            let mut full = doc.clone();
+            join_old(&mut full);
+            assert_eq!(full, doc, "round {round} gap {gap}");
+            let ids: BTreeSet<u64> = doc.entities().iter().map(|(id, _)| id.get()).collect();
+            for leave_out in &ids {
+                let mut part = ids.clone();
+                part.remove(leave_out);
+                assert_eq!(
+                    crate::regions::region_curves_of(&doc, &part),
+                    crate::regions::curves_as_drawn(&doc, &part),
+                    "round {round} gap {gap} without {leave_out}"
+                );
+            }
+        }
+        assert!(skipped > 30 && run > 30, "{skipped} {run}");
+    }
+
+    #[test]
+    fn a_hidden_layer_is_migrated_too() {
+        let mut s = Sketcher::new(Document::new());
+        let (_, c) = bent(&mut s, 30.0);
+        let ids = triangle(&mut s, &c, 0.2, 0.8, 0.0015);
+        let at = mid(&s, ids);
+        let mut doc = s.document().clone();
+        let square = [
+            v(-60.0, -40.0),
+            v(60.0, -40.0),
+            v(60.0, 90.0),
+            v(-60.0, 90.0),
+        ];
+        let mut ed = Sketcher::new(doc.clone());
+        let q = square.map(|p| point(&mut ed, p));
+        for i in 0..4 {
+            line(&mut ed, q[i], q[(i + 1) % 4]);
+        }
+        doc = ed.document().clone();
+        let mut open = doc.clone();
+        let mut unjoined = RegionCache::unjoined();
+        let outer = regions_with(&open, &mut unjoined)
+            .into_iter()
+            .find(|r| r.contains(v(-55.0, 80.0)))
+            .unwrap()
+            .key;
+        open.region_fills
+            .insert(outer, RegionFill::colour([200, 0, 0]));
+        let layer = *open.layers.keys().next().unwrap();
+        let shown =
+            |doc: &mut Document, visible| doc.layers.get_mut(&layer).unwrap().visible = visible;
+        let mut hidden = open.clone();
+        shown(&mut hidden, false);
+        migrate_bezier_joins(&mut hidden);
+        shown(&mut hidden, true);
+        migrate_bezier_joins(&mut open);
+        assert_eq!(hidden, open);
+        let regions = regions(&hidden);
+        let fills = crate::region_fill::resolve(&hidden, &regions);
+        let filled = regions
+            .iter()
+            .zip(&fills)
+            .any(|(r, f)| r.contains(at) && f.is_some());
+        assert!(filled, "the part closed on the hidden layer");
     }
 }
