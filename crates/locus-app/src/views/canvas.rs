@@ -51,6 +51,7 @@ mod place;
 pub(crate) use place::Placing;
 pub mod plugin_objects;
 mod polygon_dialog;
+pub(crate) mod reach;
 mod regions;
 pub(crate) mod sharp;
 mod star_dialog;

@@ -11,9 +11,11 @@ use crate::scene::{Annot, DimKind, Handle, Item, Scene, Shape, Symbol};
 use crate::settings::Units;
 use crate::view::View;
 use crate::views::canvas::cover::{Cover, Curve};
+use crate::views::canvas::reach::Reach;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape as EShape, Stroke, Vec2 as EVec2};
 use locus_doc::{ConstraintId, Edge};
 use locus_geom::{Aabb, Arc, Circle, Cubic, Vec2};
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// A constraint symbol's badge size, its offset from the anchor and the
@@ -515,9 +517,8 @@ impl Frame<'_> {
             }
         }
         let shapes: Vec<Shape> = lit.iter().map(|&(s, _)| s).collect();
-        self.lit(&lit, || {
-            self.marks_near(scene, &emphases, full_look, &shapes)
-        });
+        let of = |n: usize, _: &Item| emphases.get(n).copied().unwrap_or(Emphasis::None);
+        self.lit(&lit, || self.marks_near(scene, of, || full_look, &shapes));
         drawn
     }
 
@@ -542,8 +543,15 @@ impl Frame<'_> {
 
     /// Paint again the point markers that the lit curves in `lit` run over,
     /// so that a pointed-at line does not hide its ends (#926). Only points
-    /// already shown; Bézier handles are drawn elsewhere.
-    fn marks_near(&self, scene: &Scene, emphases: &[Emphasis], full_look: bool, lit: &[Shape]) {
+    /// already shown; Bézier handles are drawn elsewhere. `of` and
+    /// `full_look` are asked only about the points the curves reach.
+    fn marks_near(
+        &self,
+        scene: &Scene,
+        of: impl Fn(usize, &Item) -> Emphasis,
+        full_look: impl Fn() -> bool,
+        lit: &[Shape],
+    ) {
         // Past the limit there is no casing, and the search would be long.
         if lit.is_empty() || lit.len() > FULL_LOOK_MAX {
             return;
@@ -551,21 +559,21 @@ impl Frame<'_> {
         // Half a cased line and the widest marker.
         let reach = f64::from(HOVER_W / 2.0 + HOVER_CASING_PT + 4.4 + CASING_PT);
         let reach = reach / self.view.pt_per_mm;
-        let (lo, hi) = self.visible(4.0);
-        for (item, &e) in scene.items.iter().zip(emphases) {
+        let index = Reach::new(lit, reach, self.visible(4.0));
+        for (n, item) in scene.items.iter().enumerate() {
             let Shape::Point(p) = item.shape else {
                 continue;
             };
-            // A pointed-at point is lit itself, on top of these.
-            if item.handle.is_some()
-                || matches!(e, Emphasis::Hidden | Emphasis::Hover)
-                || !intersects(&item.bbox, lo, hi)
-            {
+            if item.handle.is_some() || !index.runs_over(p) {
                 continue;
             }
-            if lit.iter().any(|s| crate::hit::distance(s, p) <= reach) {
-                self.point_mark(item, e, p, full_look);
+            // A pointed-at point is lit itself, on top of these.
+            let e = of(n, item);
+            if matches!(e, Emphasis::Hidden | Emphasis::Hover) {
+                continue;
             }
+            let ring = e == Emphasis::Selected && full_look();
+            self.point_mark(item, e, p, ring);
         }
     }
 
@@ -576,11 +584,15 @@ impl Frame<'_> {
         emphasis: impl Fn(&Item) -> Emphasis,
         lit: &[Shape],
     ) {
-        if lit.is_empty() {
-            return;
-        }
-        let emphases: Vec<Emphasis> = scene.items.iter().map(emphasis).collect();
-        self.marks_near(scene, &emphases, full_look(&emphases), lit);
+        // Counted only if a selected point is reached, and then once.
+        let few = OnceCell::new();
+        let count = || {
+            *few.get_or_init(|| {
+                let all: Vec<Emphasis> = scene.items.iter().map(&emphasis).collect();
+                full_look(&all)
+            })
+        };
+        self.marks_near(scene, |_, item| emphasis(item), count, lit);
     }
 
     /// Booleans' result outlines (#602), in the colour of the curves they
