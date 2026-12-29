@@ -34,15 +34,25 @@ struct Part {
 }
 
 impl Part {
-    fn distance(&self, p: Vec2) -> f64 {
+    /// Does the part pass within `reach` of `p`? Stops at the first piece
+    /// of it that does.
+    fn within(&self, p: Vec2, reach: f64) -> bool {
         let Shape::Cubic(c) = self.shape else {
-            return hit::distance(&self.shape, p);
+            return hit::distance(&self.shape, p) <= reach;
         };
+        // The ends are on the chain, and most points reached are at one.
+        if p.distance(c.p0) <= reach || p.distance(c.p1) <= reach {
+            return true;
+        }
         let chain = self.flat.get_or_init(|| c.flatten(FLAT));
-        let segments = chain.windows(2).map(|w| Line::new(w[0], w[1]));
-        segments
-            .map(|s| s.distance_to(p))
-            .fold(f64::INFINITY, f64::min)
+        chain.windows(2).any(|w| {
+            let (a, b) = (w[0], w[1]);
+            a.x.min(b.x) - reach <= p.x
+                && a.x.max(b.x) + reach >= p.x
+                && a.y.min(b.y) - reach <= p.y
+                && a.y.max(b.y) + reach >= p.y
+                && Line::new(a, b).distance_to(p) <= reach
+        })
     }
 }
 
@@ -80,7 +90,7 @@ impl Reach {
             near.iter().filter_map(|&k| self.parts.get(k)).any(|part| {
                 let b = part.near;
                 let boxed = p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y;
-                boxed && part.distance(p) <= self.reach
+                boxed && part.within(p, self.reach)
             })
         })
     }
