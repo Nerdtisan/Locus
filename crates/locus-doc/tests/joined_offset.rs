@@ -50,6 +50,7 @@ fn union(s: &mut Sketcher, targets: Vec<RegionKey>) -> locus_doc::BooleanId {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         },
     })
     .unwrap()

@@ -6,17 +6,17 @@
 //! joins it, for the search alone: nothing drawn or exported as a line has it,
 //! and no line's end moves.
 
-use crate::boolean::{Boolean, result_of};
+use crate::boolean::{replaced_by, result_of};
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::ids::EntityId;
 use crate::ids::{BooleanId, LayerId};
 use crate::region_fill::{RegionFill, interior_point, resolve_stored};
-use crate::regions::{RegionCache, layer_of, region_curves_with, regions, regions_with};
+use crate::regions::{RegionCache, key_layer, layer_of, region_curves_with, regions, regions_with};
 use locus_geom::{Cubic, EXPORT_TOL, Line, Vec2};
-use locus_region::RegionKey;
 use locus_region::{Curve, SNAP, Seg, Shape, crossings};
-use std::collections::{BTreeMap, HashMap};
+use locus_region::{Region, RegionKey};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// How far short of a Bézier's arcs an end may stop: an end saved before
 /// snapping was exact is up to `EXPORT_TOL` off the curve, and the arcs are
@@ -148,6 +148,7 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
     let grow = Vec2::new(JOIN_REACH + EXPORT_TOL, JOIN_REACH + EXPORT_TOL);
     // One entity's curves lie together. Lines and arcs are set aside: with
     // no Bézier there is nothing to join.
+    let open = old_way(doc);
     let mut from = 0;
     let mut next = 0;
     let mut plain: Vec<(usize, usize, u64)> = Vec::new();
@@ -156,14 +157,15 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
         let to = from + curves[from..].iter().take_while(|c| c.key == key).count();
         let bezier = if let Some(k) = known.get(next).filter(|k| k.key == key) {
             next += 1;
-            Some((if by_layer { k.layer } else { 0 }, k.curve))
+            (!open.contains(&k.layer)).then_some((if by_layer { k.layer } else { 0 }, k.curve))
         } else {
             let id = EntityId::new(key);
             match doc.entity(id) {
                 Some(e) => {
                     let layer = if by_layer { e.layer.get() } else { 0 };
                     if matches!(e.geom, Geom::Bezier { .. }) {
-                        doc.cubic(id).map(|c| (layer, c))
+                        let joins = !open.contains(&e.layer.get());
+                        doc.cubic(id).filter(|_| joins).map(|c| (layer, c))
                     } else {
                         plain.push((from, to, layer));
                         None
@@ -211,9 +213,9 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
             }
         }
     }
-    let mut open = ends.list;
-    open.retain(|e| !e.joined());
-    open.sort_unstable_by(|a, b| {
+    let mut loose = ends.list;
+    loose.retain(|e| !e.joined());
+    loose.sort_unstable_by(|a, b| {
         a.layer
             .cmp(&b.layer)
             .then(a.at.x.total_cmp(&b.at.x))
@@ -224,8 +226,8 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
     let mut near: BTreeMap<usize, (f64, Vec2, usize)> = BTreeMap::new();
     let mut touching: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (n, chain) in chains.iter().enumerate() {
-        let start = open.partition_point(|e| (e.layer, e.at.x) < (chain.layer, chain.min.x));
-        for (i, e) in open.iter().enumerate().skip(start) {
+        let start = loose.partition_point(|e| (e.layer, e.at.x) < (chain.layer, chain.min.x));
+        for (i, e) in loose.iter().enumerate().skip(start) {
             if e.layer != chain.layer || e.at.x > chain.max.x {
                 break;
             }
@@ -254,7 +256,7 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
         if touching.contains(&i) {
             continue;
         }
-        let end = &open[i];
+        let end = &loose[i];
         let chain = &chains[n];
         let arcs = &curves[chain.from..chain.to];
         let passed = end.curves().any(|(own, _)| {
@@ -286,10 +288,110 @@ pub(crate) fn close(doc: &Document, curves: &mut Vec<Curve>, known: &[Known], by
     *curves = out;
 }
 
+/// The layers whose ends are left open (#1010): those of a boolean saved
+/// before v58 that joining would change, and those that work with them.
+pub(crate) fn old_way(doc: &Document) -> BTreeSet<u64> {
+    let mut out: BTreeSet<u64> = doc
+        .booleans()
+        .values()
+        .filter(|b| b.old_search)
+        .flat_map(|b| b.targets.iter().chain(&b.tools))
+        .filter_map(|k| key_layer(doc, k))
+        .map(|l| l.get())
+        .collect();
+    let mut grew = !out.is_empty();
+    while grew {
+        grew = false;
+        for l in doc.layers().keys() {
+            for other in doc.cutters(*l) {
+                let (a, b) = (l.get(), other.get());
+                if out.contains(&a) != out.contains(&b) {
+                    out.extend([a, b]);
+                    grew = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the fills must be in `now`, where areas are closed that weren't in
+/// `was`: every part takes the look of the area it came out of. `None` takes
+/// a stored fill away.
+pub(crate) fn closing_fills(
+    was: &Document,
+    old: &[Region],
+    now: &Document,
+) -> Vec<(RegionKey, Option<RegionFill>)> {
+    let new = regions(now);
+    let old_fills = resolve_stored(was, old);
+    let places: Vec<(Option<LayerId>, f64)> = old
+        .iter()
+        .map(|r| (layer_of(was, r), r.area().abs()))
+        .collect();
+    // A boolean's result lies over its sources: it is what was seen there.
+    let results: Vec<bool> = old
+        .iter()
+        .map(|r| result_of(was, &r.key).is_some())
+        .collect();
+    let seen_as = |r: &Region| -> Option<usize> {
+        let p = interior_point(r)?;
+        let layer = layer_of(now, r);
+        let smallest = |result: bool| {
+            (0..old.len())
+                .filter(|&i| results[i] == result && places[i].0 == layer && old[i].contains(p))
+                .min_by(|&a, &b| places[a].1.total_cmp(&places[b].1))
+        };
+        smallest(true).or_else(|| smallest(false))
+    };
+    // An old key that is no longer an area must not linger, or it would
+    // colour shapes drawn there later.
+    let mut out: Vec<(RegionKey, Option<RegionFill>)> = old
+        .iter()
+        .filter(|r| new.binary_search_by(|n| n.key.cmp(&r.key)).is_err())
+        .filter(|r| now.region_fills.contains_key(&r.key))
+        .map(|r| (r.key.clone(), None))
+        .collect();
+    let mut left = now.clone();
+    for (key, _) in &out {
+        left.region_fills.remove(key);
+    }
+    for (r, look) in new.iter().zip(resolve_stored(&left, &new)) {
+        // A result's own faces are coloured by their own keys.
+        if result_of(now, &r.key).is_some() {
+            continue;
+        }
+        if let Some(i) = seen_as(r)
+            && look != old_fills[i]
+        {
+            let fill = old_fills[i].clone().unwrap_or_else(RegionFill::unfilled);
+            out.push((r.key.clone(), Some(fill)));
+        }
+    }
+    out
+}
+
+/// What a boolean makes and takes away: its results' areas and holes, the
+/// size of what it evaluates to, and the lines it replaces.
+fn made_by(doc: &Document, found: &[Region], id: BooleanId) -> (Vec<(i64, usize)>, String) {
+    let round = |a: f64| (a.abs() * 100.0).round() as i64;
+    let mut results: Vec<(i64, usize)> = found
+        .iter()
+        .filter(|r| result_of(doc, &r.key) == Some(id))
+        .map(|r| (round(r.area()), r.holes.len()))
+        .collect();
+    results.sort_unstable();
+    if let Some(Ok(area)) = doc.boolean(id).map(|b| b.evaluate(found, &[])) {
+        results.push((round(area.area()), area.loops.len()));
+    }
+    let lines = replaced_by(doc, found, id);
+    (results, format!("{:?} {:?}", lines.curves, lines.kept))
+}
+
 /// Files before v58 (#1010): an end stopping just short of a Bézier left its
-/// area open. Where joining closes it, every newly closed part takes the
-/// fill of the area it came out of, and a boolean made of that area takes
-/// the part too, so a saved drawing looks, prints and cuts as it did.
+/// area open. A boolean that joining would change keeps its layer as it was;
+/// elsewhere every newly closed part takes the fill of the area it came out
+/// of, so a saved drawing looks, prints and cuts as it did.
 pub(crate) fn migrate_bezier_joins(doc: &mut Document) {
     // Only fills and booleans can change: otherwise search nothing.
     if (doc.region_fills.is_empty() && doc.booleans.is_empty())
@@ -300,106 +402,39 @@ pub(crate) fn migrate_bezier_joins(doc: &mut Document) {
     {
         return;
     }
-    let mut as_saved = RegionCache::unjoined();
+    let mut unjoined = RegionCache::unjoined();
     let joined = region_curves_with(doc, &mut RegionCache::default());
-    if joined.len() == region_curves_with(doc, &mut as_saved).len() {
+    if joined.len() == region_curves_with(doc, &mut unjoined).len() {
         return;
     }
-    let old = regions_with(doc, &mut as_saved);
-    let new = regions(doc);
-    let old_fills = resolve_stored(doc, &old);
-    // Where each new region came from: the smallest old one of its layer
-    // holding a point of it.
-    let places: Vec<(Option<LayerId>, f64)> = old
-        .iter()
-        .map(|r| (layer_of(doc, r), r.area().abs()))
-        .collect();
-    // A boolean's result lies over its sources: it is what was seen, and
-    // the source is what a boolean names.
-    let results: Vec<bool> = old
-        .iter()
-        .map(|r| result_of(doc, &r.key).is_some())
-        .collect();
-    let holding = |result: bool| -> Vec<Option<usize>> {
-        new.iter()
-            .map(|r| {
-                let p = interior_point(r)?;
-                let layer = layer_of(doc, r);
-                (0..old.len())
-                    .filter(|&i| results[i] == result)
-                    .filter(|&i| places[i].0 == layer && old[i].contains(p))
-                    .min_by(|&a, &b| places[a].1.total_cmp(&places[b].1))
-            })
-            .collect()
-    };
-    let came_from = holding(false);
-    let seen_as: Vec<Option<usize>> = holding(true)
-        .into_iter()
-        .zip(&came_from)
-        .map(|(over, under)| over.or(*under))
-        .collect();
-
-    // Colours: an old key that is no longer an area must not linger, or it
-    // would colour shapes drawn there later.
-    for r in &old {
-        if new.binary_search_by(|n| n.key.cmp(&r.key)).is_err() {
-            doc.region_fills.remove(&r.key);
+    if !doc.booleans.is_empty() {
+        let mut all = doc.clone();
+        for b in all.booleans.values_mut() {
+            b.old_search = true;
         }
-    }
-    let now = resolve_stored(doc, &new);
-    for ((r, from), now) in new.iter().zip(&seen_as).zip(now) {
-        // A result's own faces are coloured by their own keys.
-        if result_of(doc, &r.key).is_some() {
-            continue;
-        }
-        let Some(i) = *from else {
-            continue;
-        };
-        if now != old_fills[i] {
-            let fill = old_fills[i].clone().unwrap_or_else(RegionFill::unfilled);
-            doc.region_fills.insert(r.key.clone(), fill);
-        }
-    }
-
-    // Booleans: an area that split is all of its parts.
-    let parts = |key: &RegionKey| -> Vec<RegionKey> {
-        let Ok(i) = old.binary_search_by(|r| r.key.cmp(key)) else {
-            return vec![key.clone()];
-        };
-        let mut out: Vec<RegionKey> = new
-            .iter()
-            .zip(&came_from)
-            .filter(|(r, from)| **from == Some(i) && result_of(doc, &r.key).is_none())
-            .map(|(r, _)| r.key.clone())
+        let (now, was) = (regions(doc), regions(&all));
+        let changed: Vec<BooleanId> = doc
+            .booleans
+            .keys()
+            .copied()
+            .filter(|&id| made_by(doc, &now, id) != made_by(&all, &was, id))
             .collect();
-        // The area keeping the key stays first: the result takes its layer.
-        out.sort_by_key(|k| k != key);
-        if out.is_empty() {
-            out.push(key.clone());
+        for id in changed {
+            if let Some(b) = doc.booleans.get_mut(&id) {
+                b.old_search = true;
+            }
         }
-        out
-    };
-    let changed: Vec<(BooleanId, Boolean)> = doc
-        .booleans
-        .iter()
-        .filter_map(|(id, b)| {
-            let side = |keys: &[RegionKey]| {
-                let mut seen = std::collections::BTreeSet::new();
-                keys.iter()
-                    .flat_map(&parts)
-                    .filter(|k| seen.insert(k.clone()))
-                    .collect::<Vec<_>>()
-            };
-            let (targets, tools) = (side(&b.targets), side(&b.tools));
-            (targets != b.targets || tools != b.tools).then(|| {
-                let mut b = b.clone();
-                b.targets = targets;
-                b.tools = tools;
-                (*id, b)
-            })
-        })
-        .collect();
-    doc.booleans.extend(changed);
+    }
+    if doc.region_fills.is_empty() {
+        return;
+    }
+    let old = regions_with(doc, &mut unjoined);
+    for (key, fill) in closing_fills(doc, &old, doc) {
+        match fill {
+            Some(f) => doc.region_fills.insert(key, f),
+            None => doc.region_fills.remove(&key),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -741,5 +776,82 @@ mod tests {
             let fills = sketch.regions_maybe_stale().region_fills();
             assert!(fills.iter().all(|f| f.as_ref() == Some(&red)), "{fills:?}");
         }
+    }
+
+    /// A flagged layer keeps its ends open, and so does one that works with
+    /// it; another joins its own.
+    #[test]
+    fn a_flagged_layer_leaves_its_neighbours_joined() {
+        let mut s = Sketcher::new(Document::new());
+        let (_, c) = bent(&mut s, 30.0);
+        let first = triangle(&mut s, &c, 0.2, 0.8, 0.0015);
+        let at = mid(&s, first);
+        s.apply(&Command::AddLayer {
+            name: "Second".into(),
+            colour: [0, 0, 0],
+            operation: crate::Operation::Draw,
+        })
+        .unwrap();
+        let second_layer = *s.document().layers().keys().max().unwrap();
+        // The same shape, 200 to the right, on the second layer.
+        let by = v(200.0, 0.0);
+        let mut put = |geom| {
+            s.apply(&Command::AddEntity {
+                layer: second_layer,
+                construction: false,
+                style: Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let q = [c.p0, c.c0, c.c1, c.p1].map(|p| put(Geom::Point { pos: p + by }));
+        put(Geom::Bezier {
+            start: q[0],
+            start_ctrl: q[1],
+            end_ctrl: q[2],
+            end: q[3],
+        });
+        let top = put(Geom::Point {
+            pos: v(0.0, 70.0) + by,
+        });
+        for t in [0.2, 0.8] {
+            let end = put(Geom::Point {
+                pos: c.eval(t) + v(0.0, 0.0015) + by,
+            });
+            put(Geom::Line { start: top, end });
+        }
+        let other = at + by;
+        assert!(closed(&s, at) && closed(&s, other));
+        let mut doc = s.document().clone();
+        let key = crate::regions::regions(&doc)
+            .into_iter()
+            .find(|r| r.contains(at))
+            .unwrap()
+            .key;
+        let id = crate::BooleanId::new(doc.alloc_id().unwrap());
+        doc.booleans.insert(
+            id,
+            crate::boolean::Boolean {
+                op: locus_region::BoolOp::Union,
+                targets: vec![key],
+                tools: Vec::new(),
+                result: None,
+                follow: None,
+                picked: None,
+                old_search: true,
+            },
+        );
+        let found = |doc: &Document, p: Vec2| {
+            let regions = crate::regions::regions(doc);
+            regions.iter().any(|r| r.contains(p))
+        };
+        assert!(!found(&doc, at), "the flagged layer stays open");
+        assert!(found(&doc, other), "the other joins");
+        doc.layers_interact = true;
+        assert!(
+            !found(&doc, at) && !found(&doc, other),
+            "they work together"
+        );
     }
 }

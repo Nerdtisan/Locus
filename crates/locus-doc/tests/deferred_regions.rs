@@ -170,6 +170,7 @@ fn a_document_with_a_boolean_never_defers() {
             result: None,
             follow: None,
             picked: None,
+            old_search: false,
         },
     })
     .unwrap();

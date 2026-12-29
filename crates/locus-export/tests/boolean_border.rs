@@ -98,6 +98,7 @@ fn drawing(op: BoolOp, frame: &[Boxed], before: bool) -> (Sketcher, BooleanId) {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: true })
@@ -485,6 +486,7 @@ fn a_shape_from_before_that_was_not_picked_is_cut() {
                     }),
                     follow: None,
                     picked: None,
+                    old_search: false,
                 };
                 let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
                 // Refused where the areas make no whole shape.
@@ -534,6 +536,7 @@ fn a_hole_from_before_is_cut_once() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -644,6 +647,7 @@ fn a_neighbour_on_another_layer_than_the_result_keeps_its_side() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: true })
@@ -743,6 +747,7 @@ fn single_areas(arched: bool) -> (Sketcher, BooleanId) {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     (s, id)
@@ -801,6 +806,7 @@ fn convert_to_shapes_refuses_to_split_what_another_boolean_uses() {
         result: None,
         follow: None,
         picked: None,
+        old_search: false,
     };
     s.apply(&Command::AddBoolean { boolean }).unwrap();
     let said = convert_to_shapes(s.document(), id).unwrap_err();
@@ -861,6 +867,7 @@ proptest::proptest! {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: true }).unwrap();
@@ -1113,6 +1120,7 @@ proptest::proptest! {
             result: Some(BooleanResult { style: Default::default(), keep_sources: false, fill_over: false }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let added = s.apply(&Command::AddBoolean { boolean });
         proptest::prop_assume!(added.is_ok());
@@ -1218,6 +1226,7 @@ fn a_shape_nobody_picked_survives_holes_and_later_edits() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         if follow {
@@ -1259,6 +1268,7 @@ fn a_line_between_two_single_areas_joined_goes() {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     s.apply(&Command::AddBoolean { boolean }).unwrap();
     // Half the circle was between the two areas; the other half bounds
@@ -1289,6 +1299,7 @@ fn joined() -> (Sketcher, BooleanId, Vec<EntityId>) {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     (s, id, lines)

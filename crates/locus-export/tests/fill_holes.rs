@@ -121,6 +121,7 @@ fn joined(follow: bool, operation: Operation) -> Joined {
         }),
         follow: None,
         picked: None,
+        old_search: false,
     };
     let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
     s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -411,6 +412,7 @@ fn a_hidden_fill_picked_up_by_a_crossing_shape_does_not_show() {
                 }),
                 follow: None,
                 picked: None,
+                old_search: false,
             };
             let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
             s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -508,6 +510,7 @@ fn a_crossing_shapes_own_fill_beats_one_picked_up_from_a_hidden_source() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -677,6 +680,7 @@ fn hidden_source_fills_dont_show_through_a_circle() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -724,6 +728,7 @@ fn a_hole_flush_with_the_outline_leaves_no_line_out_or_doubled() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: true })
@@ -778,6 +783,7 @@ fn a_hidden_fill_never_surfaces_on_a_circle_without_one() {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let id = s.apply(&Command::AddBoolean { boolean }).unwrap().booleans[0];
         s.apply(&Command::SetBooleanFollow { id, on: follow })
@@ -891,6 +897,7 @@ proptest::proptest! {
             }),
             follow: None,
             picked: None,
+            old_search: false,
         };
         let Ok(applied) = s.apply(&Command::AddBoolean { boolean }) else {
             return Ok(());

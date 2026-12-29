@@ -2122,6 +2122,7 @@ mod following_708 {
                         }),
                         follow: None,
                         picked: None,
+                        old_search: false,
                     },
                 })
                 .unwrap()

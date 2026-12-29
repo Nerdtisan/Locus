@@ -1185,6 +1185,7 @@ impl AppState {
                     result: None,
                     follow: None,
                     picked: None,
+                    old_search: false,
                 },
             );
             return;
@@ -1240,6 +1241,7 @@ impl AppState {
                     .and_then(|b| b.result.clone()),
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         ))
     }
@@ -1265,6 +1267,7 @@ impl AppState {
                 result: b.result,
                 follow: b.follow.as_ref().map(locus_doc::follow::Follow::swapped),
                 picked: None,
+                old_search: false,
             };
             let cmd = Command::EditBoolean { id, boolean };
             self.apply_boolean_command(&cmd);
@@ -3346,6 +3349,7 @@ mod tests {
                 result: None,
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         );
         let id = *c.document().booleans().keys().next().unwrap();
@@ -3372,6 +3376,7 @@ mod tests {
                 result: None,
                 follow: None,
                 picked: None,
+                old_search: false,
             },
         );
         assert!(says(&mut c, "don't overlap") && !says(&mut c, "|Swap"));
@@ -4236,6 +4241,7 @@ mod tests {
                 result: None,
                 follow: None,
                 picked: None,
+                old_search: false,
             };
             c.apply_reporting(&Command::AddBoolean {
                 boolean: boolean.clone(),

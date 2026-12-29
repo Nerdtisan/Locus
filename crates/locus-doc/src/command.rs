@@ -1667,6 +1667,9 @@ fn exec(
             crate::boolean::check_chain(doc, id, boolean)?;
             let mut after = boolean.clone();
             after.picked = Some(crate::cut_lines::picks(doc, boolean));
+            after.old_search = false;
+            // A boolean made over another's result is that one picked again.
+            clear_old_search(doc, boolean, patches);
             let p = Patch::Boolean {
                 id,
                 before: None,
@@ -1701,6 +1704,7 @@ fn exec(
                 Some(p) if same => Some(p.clone()),
                 _ => Some(crate::cut_lines::picks(doc, boolean)),
             };
+            after.old_search = false;
             if before != after {
                 let p = Patch::Boolean {
                     id: *id,
@@ -2589,6 +2593,55 @@ fn carry_letter_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     out
 }
 
+/// Lets go of the old search of the booleans whose result `over` is made of.
+fn clear_old_search(doc: &mut Document, over: &crate::boolean::Boolean, patches: &mut Vec<Patch>) {
+    let sources = over.targets.iter().chain(&over.tools);
+    let ids: std::collections::BTreeSet<BooleanId> = sources
+        .filter_map(|k| crate::boolean::result_of(doc, k))
+        .collect();
+    for id in ids {
+        if let Some(before) = doc.boolean(id).filter(|b| b.old_search).cloned() {
+            let after = crate::boolean::Boolean {
+                old_search: false,
+                ..before.clone()
+            };
+            let p = Patch::Boolean {
+                id,
+                before: Some(before),
+                after: Some(after),
+            };
+            record(doc, patches, p);
+        }
+    }
+}
+
+/// Where `step` let a layer's ends join again (#1010), the areas that close
+/// take the fill they lie in, in the same undo step.
+fn carry_joined(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
+    let flags = step.iter().any(|p| {
+        matches!(p, Patch::Boolean { before: Some(b), after, .. }
+            if b.old_search && !after.as_ref().is_some_and(|a| a.old_search))
+    });
+    if !flags || doc.region_fills.is_empty() {
+        return Vec::new();
+    }
+    let mut before = doc.clone();
+    for p in step.iter().rev() {
+        p.set(&mut before, false);
+    }
+    let was = crate::regions::regions(&before);
+    let mut out = Vec::new();
+    for (key, fill) in crate::end_gaps::closing_fills(&before, &was, doc) {
+        let p = Patch::RegionFill {
+            before: doc.region_fills.get(&key).cloned(),
+            key,
+            after: fill,
+        };
+        record(doc, &mut out, p);
+    }
+    out
+}
+
 /// Keep the pieces of a picked curve picked (#866): a curve `step` added
 /// that lies along one it cut back or deleted takes its place among the
 /// curves a boolean may remove. A curve drawn over an unchanged one does not,
@@ -2972,6 +3025,8 @@ impl Editor {
         let mut carried = carry_fills(&mut self.doc, &patches);
         carried.extend(carry_picks(&mut self.doc, &patches));
         patches.extend(carried);
+        let joined = carry_joined(&mut self.doc, &patches);
+        patches.extend(joined);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
         if !patches.is_empty() {
@@ -3155,6 +3210,8 @@ impl Editor {
         let mut carried = carry_fills(&mut self.doc, &patches);
         carried.extend(carry_picks(&mut self.doc, &patches));
         patches.extend(carried);
+        let joined = carry_joined(&mut self.doc, &patches);
+        patches.extend(joined);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
         if !patches.is_empty() {
