@@ -303,6 +303,8 @@ fn same_within_rounding(a: &[Region], b: &[Region]) -> bool {
 pub(crate) mod fits {
     thread_local! {
         pub(crate) static COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Layers searched for regions, by any cache.
+        pub(crate) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }
 
@@ -340,6 +342,8 @@ pub(crate) fn regions_following(
             old => {
                 #[cfg(test)]
                 cache.searched.push(layer);
+                #[cfg(test)]
+                fits::SEARCHES.with(|n| n.set(n.get() + 1));
                 cache.search(layer, old, &curves)
             }
         };

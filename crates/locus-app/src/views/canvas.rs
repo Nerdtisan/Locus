@@ -51,6 +51,7 @@ mod place;
 pub(crate) use place::Placing;
 pub mod plugin_objects;
 mod polygon_dialog;
+pub(crate) mod reach;
 mod regions;
 pub(crate) mod sharp;
 mod star_dialog;
@@ -584,6 +585,7 @@ impl AppState {
             self.draw_corner_handles(&frame, m);
         }
         frame.draw_lit(&lit_shape);
+        frame.draw_marks_over(&self.doc.scene, emphasis, &lit_shape);
         self.draw_offset_draft(&frame);
         self.draw_offset_edit(&frame);
         if self.modify() == Some(Modify::Width) {
