@@ -19,6 +19,9 @@ impl AppState {
     /// drawing: those of the arc pointed at, of a few selected arcs, and, for
     /// a tool that takes points, of the arc last pointed at.
     pub(crate) fn wake_centres(&mut self, pointer: Option<Vec2>) {
+        if !self.doc.scene.lone_centres {
+            return;
+        }
         let takes_points = self.tool() != Tool::Select
             || self.modify().is_some()
             || self.tools.drag_snap.is_some();

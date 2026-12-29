@@ -157,6 +157,9 @@ pub struct Scene {
     pub items: Vec<Item>,
     pub annots: Vec<Annot>,
     pub bounds: Option<Aabb>,
+    /// Whether any item is a lone arc centre (#1023): without one there is
+    /// nothing to wake.
+    pub lone_centres: bool,
     /// Curves a boolean's result replaces (#602): drawn dimmed and dashed,
     /// with no stroke. Set by `AppState::rebuild` from the sketch's regions.
     pub replaced: std::sync::Arc<locus_doc::boolean::Replaced>,
@@ -469,6 +472,7 @@ impl Scene {
             items,
             annots,
             bounds,
+            lone_centres: !lone.is_empty(),
             replaced: std::sync::Arc::default(),
             results: Vec::new(),
             hidden_sources: HashSet::new(),
