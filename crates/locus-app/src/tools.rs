@@ -268,7 +268,8 @@ impl LineHint {
 /// there (unit, pointing away from the curve): where a tangent arc continues.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Host {
-    pub curve: EntityId,
+    /// `None` for generated geometry, which takes no tangent constraint.
+    pub curve: Option<EntityId>,
     pub dir: Vec2,
 }
 
@@ -1108,7 +1109,8 @@ impl Draft {
     fn click_arc_tangent(&mut self, pick: Pick, here: Node, mut plan: Plan) -> Outcome {
         let Some(&start) = self.nodes.first() else {
             return match (pick.host, here) {
-                (Some(host), Node::Existing(..)) => {
+                // A point of generated output arrives as a new node (#993).
+                (Some(host), Node::Existing(..) | Node::New(_)) => {
                     self.nodes.push(here);
                     self.host = Some(host);
                     Outcome::Pending
@@ -1141,10 +1143,9 @@ impl Draft {
                 end: s,
             }
         });
-        plan.constrain(Constraint::Tangent {
-            a: arc,
-            b: host.curve,
-        });
+        if let Some(curve) = host.curve {
+            plan.constrain(Constraint::Tangent { a: arc, b: curve });
+        }
         self.cancel();
         Outcome::Commit(plan.finish("Add tangent arc"))
     }
@@ -2662,7 +2663,7 @@ mod tests {
         let mut t = Draft::new(Tool::ArcTangent);
         let mut start = Pick::at_point(Vec2::new(10.0, 0.0), end);
         start.host = Some(Host {
-            curve: line,
+            curve: Some(line),
             dir: Vec2::new(1.0, 0.0),
         });
         assert!(click(&mut t, &mut s, start).is_none());

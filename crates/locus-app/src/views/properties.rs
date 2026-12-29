@@ -120,9 +120,6 @@ impl AppState {
     /// with type, count and state, Layer, Construction, Geometry, Style and
     /// the constraints on them. Text: its editor, Layer and Style.
     pub fn properties_ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
-        if let Some(s) = self.region_summary() {
-            ui.label(s);
-        }
         let selected_text = self
             .selection
             .items
@@ -134,6 +131,18 @@ impl AppState {
                 Some((id, anchor, dir, t.clone()))
             });
         let regions = !self.selection.regions.selected.is_empty();
+        // The brush in use keeps its settings on screen (#918): where no
+        // Style section will carry them, they come first.
+        let style_follows = selected_text.is_some()
+            || (!regions
+                && (!self.selection.items.is_empty() || self.view.browser_layer.is_none()));
+        if !style_follows && self.tool() == crate::tools::Tool::Paint {
+            ui.horizontal_wrapped(|ui| self.paint_options_ui(ui));
+            ui.separator();
+        }
+        if let Some(s) = self.region_summary() {
+            ui.label(s);
+        }
         if self.selection.items.is_empty() {
             if let Some(layer) = self.view.browser_layer.filter(|_| !regions) {
                 // A layer picked in the Browser (design §2.1, #326).

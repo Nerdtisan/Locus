@@ -12,8 +12,9 @@ use crate::render::{Emphasis, Frame, Palette};
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::tool::ToolEvent;
-use crate::tools::{Pick, Tool};
+use crate::tools::{LineHint, Pick, Tool};
 use egui::{PointerButton, Pos2, Sense, Stroke};
+use locus_doc::Constraint;
 use locus_geom::{Aabb, Vec2};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -489,7 +490,8 @@ impl AppState {
             pal,
             units: settings.units,
         };
-        let (selection, hovered) = (&self.selection.items, self.selection.hover);
+        let (hovered, lit_shape) = self.offset_hover();
+        let selection = &self.selection.items;
         let highlight = &self.selection.highlight;
         let drop_path = &self.selection.drop_path;
         let replaced = &self.doc.scene.replaced;
@@ -581,6 +583,7 @@ impl AppState {
             self.draw_corner_preview(&frame, m);
             self.draw_corner_handles(&frame, m);
         }
+        frame.draw_lit(&lit_shape);
         self.draw_offset_draft(&frame);
         self.draw_offset_edit(&frame);
         if self.modify() == Some(Modify::Width) {
@@ -841,14 +844,64 @@ impl AppState {
             return Pick::at_point(pos, first);
         }
         let anchor = snap.anchor.map(|(pos, point)| infer::Anchor { pos, point });
-        infer::infer(
+        let pick = infer::infer(
             &self.doc.scene.items,
             opts,
             snap.kind,
             anchor,
             snap.curve,
             world,
-        )
+        );
+        // Measure reads what it snaps to and ties nothing to it.
+        if snap.kind == Tool::Measure {
+            pick
+        } else {
+            self.unjoined(pick)
+        }
+    }
+
+    /// A snap without the joins the document would refuse: an offset's or
+    /// plugin's output gives the position only (#993), and so does a curve
+    /// that can't hold a point (#1000). Drawing tools and drags both pass
+    /// their snaps through here.
+    pub(crate) fn unjoined(&self, mut pick: Pick) -> Pick {
+        let snapped = pick.point.is_some()
+            || pick.on_curve.is_some()
+            || pick.midpoint_of.is_some()
+            || pick.line.is_some()
+            || pick.host.is_some();
+        if !snapped {
+            return pick;
+        }
+        let doc = self.doc.sketcher.document();
+        let made = doc.constraint_free_instances();
+        let own = |id: Option<locus_doc::EntityId>| id.filter(|e| !made.contains(e));
+        // Nor can a point be held on a Bézier (#1000).
+        let holds = |id: Option<locus_doc::EntityId>| {
+            own(id).filter(|e| {
+                doc.entity(*e)
+                    .is_some_and(|e| Constraint::POINT_ON.contains(&e.geom.kind()))
+            })
+        };
+        pick.point = own(pick.point);
+        pick.midpoint_of = own(pick.midpoint_of);
+        pick.on_curve = holds(pick.on_curve);
+        pick.on_curve2 = holds(pick.on_curve2);
+        if pick.on_curve.is_none() {
+            pick.on_curve = pick.on_curve2.take();
+        }
+        pick.line = pick.line.filter(|hint| match hint {
+            LineHint::Tangent(e)
+            | LineHint::TangentTo(e)
+            | LineHint::Perpendicular(e)
+            | LineHint::Parallel(e) => !made.contains(e),
+            LineHint::Horizontal | LineHint::Vertical => true,
+        });
+        // A tangent arc still leaves in the output's direction.
+        if let Some(host) = &mut pick.host {
+            host.curve = own(host.curve);
+        }
+        pick
     }
 
     /// Clicks, typed values and keys while a drawing tool is active (#68).
@@ -945,6 +998,7 @@ impl AppState {
         let tol = self.view.tol_pt / self.view.camera.pt_per_mm;
         let at = resp.hover_pos().map(|p| self.view.camera.to_world(p, rect));
         self.selection.hover = at.and_then(|w| hit::pick_curve(&self.doc.scene.items, w, tol));
+        self.tools.offset_at = at;
         // Esc drops a picked corner or offset first, then leaves the tool.
         if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if !self.corner_esc() && !self.offset_esc() {
