@@ -3355,7 +3355,7 @@ mod tests {
         else {
             panic!("no curve");
         };
-        c.selection.handles = [curve].into();
+        c.selection.items.set_all([curve]);
         let mut seen = Vec::new();
         for _ in 0..4 {
             c.select_point_step(true, Units::Mm);
