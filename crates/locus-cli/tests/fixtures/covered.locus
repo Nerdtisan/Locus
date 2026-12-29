@@ -1,0 +1,177 @@
+(
+  format_version: 57,
+  units: Mm,
+  next_id: 17,
+  parameters: {},
+  layers: {
+    1: (
+      name: "Layer 1",
+      colour: (0, 0, 0),
+      operation: Draw,
+      export_order: 0,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+    ),
+    8: (
+      name: "cover",
+      colour: (0, 0, 0),
+      operation: Draw,
+      export_order: 1,
+      visible: true,
+      locked: false,
+      export_enabled: true,
+      cover_below: true,
+    ),
+  },
+  entities: {
+    2: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 0.0,
+          y: 5.0,
+        ),
+      ),
+    ),
+    3: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 40.0,
+          y: 5.0,
+        ),
+      ),
+    ),
+    4: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 2,
+        end: 3,
+      ),
+    ),
+    5: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 12.0,
+          y: 8.0,
+        ),
+      ),
+    ),
+    6: (
+      layer: 1,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 28.0,
+          y: 8.0,
+        ),
+      ),
+    ),
+    7: (
+      layer: 1,
+      construction: false,
+      geom: Line(
+        start: 5,
+        end: 6,
+      ),
+    ),
+    9: (
+      layer: 8,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 10.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    10: (
+      layer: 8,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 30.0,
+          y: 0.0,
+        ),
+      ),
+    ),
+    11: (
+      layer: 8,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 30.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    12: (
+      layer: 8,
+      construction: false,
+      geom: Point(
+        pos: (
+          x: 10.0,
+          y: 10.0,
+        ),
+      ),
+    ),
+    13: (
+      layer: 8,
+      construction: false,
+      geom: Line(
+        start: 9,
+        end: 10,
+      ),
+    ),
+    14: (
+      layer: 8,
+      construction: false,
+      geom: Line(
+        start: 10,
+        end: 11,
+      ),
+    ),
+    15: (
+      layer: 8,
+      construction: false,
+      geom: Line(
+        start: 11,
+        end: 12,
+      ),
+    ),
+    16: (
+      layer: 8,
+      construction: false,
+      geom: Line(
+        start: 12,
+        end: 9,
+      ),
+    ),
+  },
+  constraints: {},
+  booleans: {},
+  recipes: {},
+  dim_exprs: {},
+  view: None,
+  profile: None,
+  region_fills: [
+    ((
+      bounds: [
+        13,
+        14,
+        15,
+        16,
+      ],
+      index: 0,
+    ), (
+      fill: Colour((0, 255, 255)),
+      opacity: 1.0,
+    )),
+  ],
+)

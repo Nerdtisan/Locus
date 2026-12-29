@@ -28,22 +28,7 @@ pub(super) fn gradients_for(format: &str, gradients: GradientsAs) -> GradientsAs
     }
 }
 
-/// Which lines the box takes out of a file in `format` (SPEC §8): in a
-/// picture with no machine, only what can go without the picture changing; in
-/// everything a machine draws, all that is inside the covering shape.
-pub(super) fn leave_out_for(
-    format: &str,
-    profile: Option<&MachineProfile>,
-    ticked: bool,
-) -> LeaveOut {
-    let picture = !profile.is_some_and(|p| p.is_machine());
-    match format {
-        _ if !ticked => LeaveOut::Nothing,
-        "svg" | "pdf" if picture => LeaveOut::Hidden,
-        "png" if picture => LeaveOut::HiddenInPixels,
-        _ => LeaveOut::AtTheEdge,
-    }
-}
+pub(super) use locus_export::leave_out_for;
 
 /// Is a model prepared for `window` with these choices the one Machine
 /// preview, on `preview`, would prepare? The preview never has auto-fixes or

@@ -11,6 +11,7 @@ use crate::pipeline::{ExportLayer, ExportModel, PathSeg, Reach, Shape};
 use crate::profile::Bed;
 use locus_doc::{EngraveMode, EntityId, LayerId, Operation, OperationKind};
 use locus_geom::{Aabb, EXPORT_TOL, Vec2};
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -505,7 +506,61 @@ fn duplicates(layer: &ExportLayer, out: &mut Vec<Issue>) {
     });
 }
 
+/// The places where a layer's lines cross, and what is in them (#900).
+#[derive(Default)]
+struct Crossings {
+    /// Each place once, by its cell on an `EXPORT_TOL` grid.
+    places: BTreeSet<(i64, i64)>,
+    entities: BTreeSet<EntityId>,
+}
+
+impl Crossings {
+    fn add(&mut self, pair: [EntityId; 2], at: impl Iterator<Item = Vec2>) {
+        for p in at {
+            self.entities.extend(pair);
+            // Three lines through one point, or two arc pieces of a Bézier
+            // meeting on a line, are one place.
+            let cell = |v: f64| (v / EXPORT_TOL).round() as i64;
+            let (x, y) = (cell(p.x), cell(p.y));
+            let near = (-1..=1).any(|dx| {
+                (-1..=1).any(|dy| {
+                    let at = (x.saturating_add(dx), y.saturating_add(dy));
+                    self.places.contains(&at)
+                })
+            });
+            if !near {
+                self.places.insert((x, y));
+            }
+        }
+    }
+
+    /// One warning for the layer (SPEC §8).
+    fn report(self, layer: &ExportLayer, out: &mut Vec<Issue>) {
+        let n = self.places.len();
+        if n > 0 {
+            let s = if n == 1 { "" } else { "s" };
+            out.push(Issue {
+                severity: Severity::Warning,
+                kind: IssueKind::SelfIntersection,
+                layer: layer.id,
+                entities: self.entities.into_iter().collect(),
+                message: format!(
+                    "layer \"{}\": segments intersect ({n} crossing{s})",
+                    layer.name
+                ),
+            });
+        }
+    }
+}
+
 fn self_intersections(layer: &ExportLayer, made: &Pieces, out: &mut Vec<Issue>) {
+    // Crossing lines do harm only where they are cut or scored (#900).
+    if !matches!(
+        layer.operation.kind(),
+        OperationKind::Cut | OperationKind::DragKnife | OperationKind::Score
+    ) {
+        return;
+    }
     // A gradient's hatch lines (#436) are the fill's texture, not the user's
     // paths: they run edge to edge and end on the outline, so every one
     // "crosses" it. Only the user's own paths can cross themselves (#777).
@@ -537,25 +592,19 @@ fn self_intersections(layer: &ExportLayer, made: &Pieces, out: &mut Vec<Issue>) 
             .flat_map(|x| pb.iter().flat_map(move |y| x.intersections(y)))
             .collect()
     };
+    let mut found = Crossings::default();
     for_each_near_pair(&boxes, EXPORT_TOL, |i, j| {
         let (a, b) = (segs[i], segs[j]);
         if apart(&boxes[i], &boxes[j], EXPORT_TOL) || overlap(&a.shape, &b.shape) != Overlap::None {
             return;
         }
         // Meeting at a shared endpoint is a join, not a crossing.
-        let crossing = points(i, j)
+        let at = points(i, j)
             .into_iter()
-            .any(|p| !(touches_end(a, p) && touches_end(b, p)));
-        if crossing {
-            out.push(Issue {
-                severity: Severity::Warning,
-                kind: IssueKind::SelfIntersection,
-                layer: layer.id,
-                entities: vec![a.entity, b.entity],
-                message: format!("layer \"{}\": segments intersect", layer.name),
-            });
-        }
+            .filter(|&p| !(touches_end(a, p) && touches_end(b, p)));
+        found.add([a.entity, b.entity], at);
     });
+    found.report(layer, out);
 }
 
 #[cfg(test)]
@@ -670,6 +719,72 @@ mod tests {
         assert_eq!(d[0].severity, Severity::Error);
     }
 
+    fn crossings(r: &Report) -> Vec<&Issue> {
+        r.of_kind(IssueKind::SelfIntersection).collect()
+    }
+
+    /// An X of two lines: one crossing.
+    fn cross() -> Vec<PathSeg> {
+        vec![
+            seg(1, (0.0, 0.0), (10.0, 10.0)),
+            seg(2, (0.0, 10.0), (10.0, 0.0)),
+        ]
+    }
+
+    /// #900: only a layer that cuts or scores is told of crossings.
+    #[test]
+    fn only_cutting_and_scoring_layers_warn_of_crossings() {
+        use OperationKind as Op;
+        for (op, warns) in [
+            (Op::Cut, true),
+            (Op::DragKnife, true),
+            (Op::Score, true),
+            (Op::Draw, false),
+            (Op::Engrave, false),
+            (Op::Reference, false),
+        ] {
+            let r = validate(&model(op, cross()));
+            assert_eq!(crossings(&r).len(), usize::from(warns), "{op:?}");
+        }
+    }
+
+    /// #900: the same crossing on a Cut and a Draw layer is told once, for
+    /// the Cut layer.
+    #[test]
+    fn the_same_crossing_is_told_for_the_cut_layer_only() {
+        let mut m = model(OperationKind::Draw, cross());
+        let mut cut = layer(OperationKind::Cut, cross());
+        cut.id = LayerId::new(2);
+        cut.name = "cuts".into();
+        m.layers.push(cut);
+        let r = validate(&m);
+        let x = crossings(&r);
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].layer, LayerId::new(2));
+        assert_eq!(
+            x[0].message,
+            "layer \"cuts\": segments intersect (1 crossing)"
+        );
+    }
+
+    /// #900: one warning for the layer, counting the places that cross, and
+    /// naming each object in them once.
+    #[test]
+    fn one_warning_for_a_layer_counts_its_crossings() {
+        // Three lines through (5, 5), and one more crossing all three.
+        let mut segs = cross();
+        segs.push(seg(3, (0.0, 5.0), (10.0, 5.0)));
+        segs.push(seg(4, (8.0, -1.0), (8.0, 11.0)));
+        let r = validate(&model(OperationKind::Cut, segs));
+        let x = crossings(&r);
+        assert_eq!(x.len(), 1);
+        assert_eq!(
+            x[0].message,
+            "layer \"L\": segments intersect (4 crossings)"
+        );
+        assert_eq!(x[0].entities, [1, 2, 3, 4].map(EntityId::new));
+    }
+
     #[test]
     fn crossing_is_a_warning_but_a_shared_corner_is_not() {
         // Bow-tie: two crossing diagonals closed by two edges.
@@ -767,6 +882,7 @@ mod tests {
                 .ends()
                 .is_some_and(|(a, b)| a.distance(p) <= EXPORT_TOL || b.distance(p) <= EXPORT_TOL)
         };
+        let mut found = Crossings::default();
         for i in 0..segs.len() {
             for j in i + 1..segs.len() {
                 let (a, b) = (segs[i], segs[j]);
@@ -779,22 +895,15 @@ mod tests {
                 {
                     continue;
                 }
-                let crossing = a
+                let at = a
                     .shape
                     .intersections(&b.shape)
                     .into_iter()
-                    .any(|p| !(touches_end(a, p) && touches_end(b, p)));
-                if crossing {
-                    out.push(Issue {
-                        severity: Severity::Warning,
-                        kind: IssueKind::SelfIntersection,
-                        layer: layer.id,
-                        entities: vec![a.entity, b.entity],
-                        message: "x".to_owned(),
-                    });
-                }
+                    .filter(|&p| !(touches_end(a, p) && touches_end(b, p)));
+                found.add([a.entity, b.entity], at);
             }
         }
+        found.report(layer, out);
     }
 
     /// A small deterministic generator, so a failing model can be rerun.

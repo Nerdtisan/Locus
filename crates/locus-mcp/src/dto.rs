@@ -448,4 +448,7 @@ pub struct ExportArgs {
     /// Export even when validation finds errors.
     #[serde(default)]
     pub force: bool,
+    /// Leave the hidden parts of covered Draw lines out of the file.
+    #[serde(default)]
+    pub leave_out_covered: bool,
 }

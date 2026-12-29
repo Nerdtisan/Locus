@@ -253,3 +253,48 @@ fn bad_scopes_are_a_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// #931: `leave_out_covered` over stdio trims what the Export window trims
+/// and says how many lines; without it the result is as it was.
+#[test]
+fn export_can_leave_out_covered_lines() {
+    let doc = scratch("covered.locus");
+    std::fs::copy(fixture("covered.locus"), &doc).unwrap();
+    let text = std::fs::read_to_string(&doc).unwrap();
+    let drawing = locus_doc::file::load(&text).unwrap();
+    let mut c = Client::start(&doc, "read,export");
+    c.initialize();
+
+    let plain = c.call("export", json!({"format": "svg"}));
+    assert_eq!(
+        plain["content"][1]["resource"]["text"].as_str().unwrap(),
+        std::fs::read_to_string(fixture("covered").join("plain.svg")).unwrap()
+    );
+    assert!(plain["structuredContent"].get("covered_lines").is_none());
+
+    for format in ["svg", "dxf"] {
+        let trimmed = c.call(
+            "export",
+            json!({"format": format, "leave_out_covered": true}),
+        );
+        let prepared = locus_export::prepare_export(
+            &drawing,
+            false,
+            None,
+            locus_export::GradientsAs::Gradient,
+            locus_export::leave_out_for(format, None, true),
+        );
+        let window = locus_export::Registry::builtin()
+            .get(format)
+            .unwrap()
+            .export(&prepared.model)
+            .unwrap();
+        assert_eq!(trimmed["structuredContent"]["covered_lines"], 2, "{format}");
+        assert_eq!(
+            trimmed["content"][1]["resource"]["text"].as_str().unwrap(),
+            String::from_utf8(window.bytes).unwrap(),
+            "{format}"
+        );
+    }
+    c.close();
+}

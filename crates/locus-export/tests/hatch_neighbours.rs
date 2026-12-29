@@ -99,10 +99,17 @@ fn neighbouring_hatched_regions_report_no_duplicates() {
                 .filter(|p| p.paint.as_ref().is_some_and(|q| q.hatch))
                 .count();
             assert!(lines > 10, "angle {angle}: {lines} hatch lines");
+            // Crossings are only looked for on a layer that cuts (#900).
+            let mut cut = p.model.clone();
+            for l in &mut cut.layers {
+                l.operation = locus_doc::OperationKind::Cut.default_operation();
+            }
+            let as_cut = locus_export::validate(&cut);
             let bad: Vec<_> = p
                 .report
                 .issues
                 .iter()
+                .chain(as_cut.of_kind(locus_export::IssueKind::SelfIntersection))
                 .filter(|i| {
                     matches!(
                         i.kind,

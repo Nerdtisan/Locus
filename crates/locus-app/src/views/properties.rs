@@ -2013,10 +2013,10 @@ abcd"
             .values()
             .map(|k| k.name())
             .collect();
-        eprintln!("rectangle: {kinds:?}");
         assert!(!kinds.contains(&"coincident"), "{kinds:?}");
         c.select_all();
-        eprintln!("select all: {:?}", constraint_texts(&c));
+        let said = constraint_texts(&c);
+        assert_eq!(said[1], "4", "{said:?}");
     }
 
     /// A shape drawn by `tool`, clicked out, with everything selected.

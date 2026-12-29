@@ -294,7 +294,7 @@ impl Call {
     /// every other call.
     pub(crate) fn prepare_forced(&self, ws: &mut dyn Workspace) -> Option<Prepared> {
         match self {
-            Call::Export(a) if a.force => Some(prepare_checked(ws, a.fix)),
+            Call::Export(a) if a.force => Some(prepare_export(ws, a)),
             _ => None,
         }
     }
@@ -681,10 +681,13 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
     }
 }
 
-/// Prepare an export and hold the regions the workspace keeps to the full
-/// search it made (#811): the file uses the full one whatever they say.
-fn prepare_checked(ws: &(impl Workspace + ?Sized), fix: bool) -> Prepared {
-    let prepared = locus_export::prepare(ws.sketcher().document(), fix);
+/// Prepare what `export` writes and hold the regions the workspace keeps to
+/// the full search it made (#811): the file uses the full one whatever they
+/// say. MCP exports take no machine profile.
+fn prepare_export(ws: &(impl Workspace + ?Sized), a: &ExportArgs) -> Prepared {
+    let leave_out = locus_export::leave_out_for(&a.format, None, a.leave_out_covered);
+    let doc = ws.sketcher().document();
+    let prepared = locus_export::prepare_export(doc, a.fix, None, Default::default(), leave_out);
     if let Some(full) = &prepared.searched {
         ws.sketcher().check_regions(full);
     }
@@ -1342,7 +1345,7 @@ fn export(
             ws.exporters().ids().join(", ")
         ))
     })?;
-    let prepared = ready.unwrap_or_else(|| prepare_checked(ws, a.fix));
+    let prepared = ready.unwrap_or_else(|| prepare_export(ws, a));
     let report = report_json(&prepared);
     if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(
@@ -1353,14 +1356,18 @@ fn export(
     let out = exporter
         .export(&prepared.model)
         .map_err(|e| ToolError::Export(e.to_string()))?;
+    let mut info = json!({
+        "format": a.format,
+        "mime": out.mime,
+        "extension": out.extension,
+        "bytes": out.bytes.len(),
+        "validation": report,
+    });
+    if a.leave_out_covered {
+        info["covered_lines"] = prepared.covered.into();
+    }
     Ok(Output::File {
-        info: json!({
-            "format": a.format,
-            "mime": out.mime,
-            "extension": out.extension,
-            "bytes": out.bytes.len(),
-            "validation": report,
-        }),
+        info,
         mime: out.mime,
         bytes: out.bytes,
     })

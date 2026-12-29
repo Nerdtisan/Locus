@@ -56,6 +56,25 @@ impl From<bool> for LeaveOut {
     }
 }
 
+/// Which lines the box takes out of a file in `format` (SPEC §8): in a
+/// picture with no machine, only what can go without the picture changing; in
+/// everything a machine draws, all that is inside the covering shape. One
+/// rule for the Export window, `locus-cli` and MCP (#931).
+#[must_use]
+pub fn leave_out_for(
+    format: &str,
+    profile: Option<&crate::MachineProfile>,
+    ticked: bool,
+) -> LeaveOut {
+    let picture = !profile.is_some_and(|p| p.is_machine());
+    match format {
+        _ if !ticked => LeaveOut::Nothing,
+        "svg" | "pdf" if picture => LeaveOut::Hidden,
+        "png" if picture => LeaveOut::HiddenInPixels,
+        _ => LeaveOut::AtTheEdge,
+    }
+}
+
 /// How a hidden stretch is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {

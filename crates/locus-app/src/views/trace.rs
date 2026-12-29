@@ -34,6 +34,8 @@ const MARGIN: i8 = 16;
 /// The colour grid (#920): three across fits the hex codes; four rows show.
 const GRID_COLUMNS: usize = 3;
 const GRID_ROWS: usize = 4;
+/// Between the grid's rows.
+const LIST_GAP: f32 = 4.0;
 const GRID_GAP: f32 = 8.0;
 /// What the window needs besides its settings: title bar, status, buttons,
 /// margins and the taskbar (#979).
@@ -82,9 +84,8 @@ pub(crate) struct Settings {
     pub since: u8,
     /// The number was changed by hand, and takes in the picks.
     pub fill: bool,
-    /// Trace only the picked colours.
-    pub only: bool,
-    /// Find colours was pressed: list them, to tick and untick (#858).
+    /// Find colours was pressed: the picture's colours are listed, to tick
+    /// and untick (#858), and picks are added to them (#1034).
     pub choose: bool,
     /// Colours left out; `None`: the background found (#858).
     pub off: Option<u16>,
@@ -117,7 +118,6 @@ impl Default for Settings {
             merged: 0,
             since: 0,
             fill: false,
-            only: false,
             choose: false,
             off: None,
             outer: false,
@@ -132,12 +132,29 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Is there a list of colours, found or picked?
+    fn listed(&self) -> bool {
+        self.choose || !self.picked.as_slice().is_empty()
+    }
+
+    /// Picked colours and no found ones: those alone are traced (#1034).
+    fn only(&self) -> bool {
+        !self.choose && !self.picked.as_slice().is_empty()
+    }
+
+    /// Back to how the window opens, the colours only (#1034).
+    fn clear_colours(&mut self) {
+        self.forget_picks();
+        self.choose = false;
+        self.off = None;
+        self.colours = Self::default().colours;
+    }
+
     /// Are the colours found first and chosen from? Outer edge finds them
     /// too: with the page traced as a colour, its edge would be the
     /// picture's frame.
     fn chooses(&self) -> bool {
-        self.kind == Kind::Colours
-            && (self.choose || self.outer || !self.picked.as_slice().is_empty())
+        self.kind == Kind::Colours && (self.outer || self.listed())
     }
 
     /// One new layer for each colour, not one layer for the lot.
@@ -164,7 +181,7 @@ impl Settings {
                 None if self.fill => Rest::Fill,
                 None => Rest::Add,
             },
-            only: self.only,
+            only: self.only(),
         }
     }
 
@@ -213,7 +230,6 @@ impl Settings {
             self.total();
         }
         if none {
-            self.only = false;
             self.fill = false;
         }
     }
@@ -226,7 +242,6 @@ impl Settings {
         self.merged = 0;
         self.since = 0;
         self.fill = false;
-        self.only = false;
     }
 
     /// Were colours picked from the picture as other filters left it?
@@ -268,9 +283,12 @@ impl Settings {
                 Kind::Threshold => Mode::Threshold { level: self.level },
                 Kind::Edges => Mode::Edges { level: self.level },
                 Kind::Colours => Mode::Colours {
-                    count: self
-                        .colours
-                        .clamp(*self.counts().start(), MAX_COLOURS as u8),
+                    // Never fewer than the picks, where the number takes
+                    // them in.
+                    count: self.colours.clamp(
+                        if self.fill { *self.counts().start() } else { 2 },
+                        MAX_COLOURS as u8,
+                    ),
                 },
                 Kind::Centreline => Mode::Centreline { level: self.level },
             },
@@ -340,7 +358,7 @@ fn searched(source: LayerId, picture: usize, s: &Settings) -> Searched {
         s.picked,
         s.held,
         s.fill,
-        s.only,
+        s.only(),
     )
 }
 
@@ -481,12 +499,15 @@ impl TraceUi {
 
     /// The colours are numbered afresh, so the ticks go.
     fn picked_changed(&mut self) {
-        let s = &mut self.settings;
-        // The list stays, if only to remove from.
-        s.choose = true;
-        if s.off.take().is_some() {
+        if self.settings.off.take().is_some() {
             self.reset = Some("Ticks reset: the picked colours changed");
         }
+    }
+
+    /// Picking by hand with nothing listed: nothing is traced until there
+    /// is a pick (#1034).
+    fn waiting(&self) -> bool {
+        self.settings.kind == Kind::Colours && self.dropper && !self.settings.listed()
     }
 
     /// The colours found for what the dialog now asks.
@@ -497,7 +518,8 @@ impl TraceUi {
 
     /// Are there colours to tick, and none ticked?
     fn none_ticked(&self) -> bool {
-        self.found().is_some_and(|p| {
+        let listed = self.found().filter(|_| self.settings.listed());
+        listed.is_some_and(|p| {
             let off = self.settings.off.unwrap_or_else(|| p.background());
             !p.found().is_empty() && p.found().iter().all(|f| off & (1 << f.number) != 0)
         })
@@ -507,7 +529,8 @@ impl TraceUi {
     /// changes none of it.
     fn settle(&mut self, palette: &Palette) {
         let s = &mut self.settings;
-        if s.picked.as_slice().is_empty() {
+        // Picks alone hold nothing: what was searched isn't listed.
+        if s.picked.as_slice().is_empty() || !s.choose {
             return;
         }
         s.held = Some(Picked::from_slice(palette.rest()));
@@ -771,6 +794,10 @@ impl AppState {
         if !self.reread_picks(ctx, source) {
             return;
         }
+        if self.tools.trace.waiting() {
+            self.tools.trace.cancel();
+            return;
+        }
         let want = (source, self.tools.trace.settings, pixel);
         if self.tools.trace.started != Some(want) {
             self.tools.trace.cancel();
@@ -950,6 +977,7 @@ impl AppState {
                         });
                     let mut status = match &t.job {
                         _ if t.none_ticked() => "Tick at least one colour".to_owned(),
+                        _ if t.waiting() => "Click the picture to pick a colour".to_owned(),
                         None => "Starting…".to_owned(),
                         #[cfg(not(target_arch = "wasm32"))]
                         Some(Job::Running { .. }) => "Tracing…".to_owned(),
@@ -975,6 +1003,8 @@ impl AppState {
                     if let Some(said) = &t.refused {
                         status += "\n";
                         status += said;
+                    } else if t.waiting() {
+                        status += "\nEsc to stop.";
                     } else if t.dropper {
                         status += "\nClick the picture to pick a colour. Esc to stop.";
                     }
@@ -991,6 +1021,7 @@ impl AppState {
                     }
                     let ready = match &t.job {
                         _ if t.none_ticked() => Err("Tick at least one colour"),
+                        _ if t.waiting() => Err("Click the picture to pick a colour"),
                         Some(Job::Done(tr)) if tr.segments() > 0 => Ok(()),
                         Some(Job::Done(_)) => Err("Nothing to add: change the settings"),
                         Some(Job::Failed(_)) => Err("The trace failed: change the settings"),
@@ -1688,13 +1719,19 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 /// "Pick colour" and "Add colour" (#921).
 fn pick_rows(ui: &mut Ui, t: &mut TraceUi) {
     row(ui, "", |ui| {
-        if !t.settings.chooses()
-            && ui
-                .button("Find colours")
-                .on_hover_text("List the picture's colours, to leave some out")
-                .clicked()
+        // Always there; off once the picture's colours are listed (#1034).
+        if ui
+            .add_enabled(!t.settings.choose, egui::Button::new("Find colours"))
+            .on_hover_text("List the picture's colours, to leave some out")
+            .on_disabled_hover_text(
+                "The picture's colours are listed. Change Colours for more or fewer.",
+            )
+            .clicked()
         {
             t.settings.choose = true;
+            if !t.settings.picked.as_slice().is_empty() && t.settings.off.take().is_some() {
+                t.reset = Some("Ticks reset: the colours traced changed");
+            }
         }
         let r = ui
             .add(egui::Button::new("Pick colour").selected(t.dropper))
@@ -1707,19 +1744,16 @@ fn pick_rows(ui: &mut Ui, t: &mut TraceUi) {
                 t.refused = None;
             }
         }
-        let any = !t.settings.picked.as_slice().is_empty();
-        let mut only = t.settings.only;
-        let ticked = ui.add_enabled_ui(any, |ui| {
-            crate::theme::checkbox(ui, &mut only, "Only the colours I picked")
-        });
-        ticked
-            .response
-            .on_disabled_hover_text("Pick a colour first");
-        if only != t.settings.only {
-            t.settings.only = only;
-            if t.settings.off.take().is_some() {
-                t.reset = Some("Ticks reset: the colours traced changed");
-            }
+        if ui
+            .add_enabled(t.settings.listed(), egui::Button::new("Clear"))
+            .on_hover_text("Empty the list of colours")
+            .on_disabled_hover_text("No colours listed")
+            .clicked()
+        {
+            t.settings.clear_colours();
+            t.stop_dropping();
+            t.hex.clear();
+            t.reset = None;
         }
     });
     row(ui, "Add colour", |ui| {
@@ -1747,27 +1781,37 @@ fn pick_rows(ui: &mut Ui, t: &mut TraceUi) {
 /// The number of colours, and once found, the colours to tick (#858).
 fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
     let s = &mut t.settings;
-    let before = s.colours;
     let hover = if s.layer_per_colour() {
         "Each colour goes on its own new layer"
     } else {
         "How many colours to tell apart"
     };
     let range = s.counts();
-    let mut value = s.colours;
-    let only = s.only;
+    // Picks alone: the number says how many, and can't be set (#1034).
+    let only = s.only();
+    let mut value = if only {
+        s.picked.as_slice().len() as u8
+    } else {
+        s.colours
+    };
+    let before = value;
+    let off = "Only your picked colours are traced. Find colours adds the picture's colours.";
     ui.add_enabled_ui(!only, |ui| {
         ui.horizontal(|ui| {
             let left = Layout::left_to_right(Align::Center);
             label_cell(ui, "Colours");
             let wide = WIDTH - LABEL - NUMBER - 2.0 * ui.spacing().item_spacing.x;
             cell(ui, wide, left, |ui| {
-                slider(ui, &mut value, range.clone(), "Number of colours").on_hover_text(hover);
+                slider(ui, &mut value, range.clone(), "Number of colours")
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text(off);
             });
             cell(ui, NUMBER, Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().interact_size.x = NUMBER;
                 let r = ui.add(egui::DragValue::new(&mut value).range(range.clone()));
-                named(r, "Number of colours").on_hover_text(hover);
+                named(r, "Number of colours")
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text(off);
             });
         })
     });
@@ -1778,7 +1822,8 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
         }
     }
     pick_rows(ui, t);
-    if !t.settings.chooses() {
+    if !t.settings.listed() {
+        list_space(ui, 0, "No colours listed");
         return;
     }
     let Some(palette) = t
@@ -1787,10 +1832,32 @@ fn colour_rows(ui: &mut Ui, t: &mut TraceUi) {
         .filter(|(key, _)| Some(*key) == t.searching && *key == searched(key.0, key.1, &t.settings))
         .map(|(_, p)| p.clone())
     else {
-        row(ui, "", weak("Finding colours…"));
+        let s = &t.settings;
+        let due = if s.choose {
+            usize::from(s.colours)
+        } else {
+            s.picked.as_slice().len()
+        };
+        list_space(ui, due, "Finding colours…");
         return;
     };
     colour_grid(ui, t, &palette);
+}
+
+/// The height of the list for `colours`: two rows even when empty, so that
+/// the window doesn't jump (#1034), and [`GRID_ROWS`] at most.
+fn list_height(ui: &Ui, colours: usize) -> f32 {
+    let rows = colours.div_ceil(GRID_COLUMNS).clamp(2, GRID_ROWS) as f32;
+    rows * ui.spacing().interact_size.y + (rows - 1.0) * LIST_GAP
+}
+
+/// The list's room with no colours in it to show.
+fn list_space(ui: &mut Ui, colours: usize, said: &str) {
+    let size = vec2(WIDTH, list_height(ui, colours));
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        ui.set_min_size(size);
+        ui.weak(said);
+    });
 }
 
 /// The colours to tick, across and then down (#920). Past [`GRID_ROWS`] rows
@@ -1801,9 +1868,8 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
     let cells: Vec<_> = palette.found().iter().enumerate().collect();
     let mut remove = None;
     let height = ui.spacing().interact_size.y;
-    let gap = 4.0;
-    let rows = cells.len().div_ceil(GRID_COLUMNS).min(GRID_ROWS);
-    let tall = rows as f32 * height + rows.saturating_sub(1) as f32 * gap;
+    let gap = LIST_GAP;
+    let tall = list_height(ui, cells.len());
     // More rows than show: the list's own bar takes room from its columns.
     // It keeps the app's usual bar, not the window's solid one, which would
     // leave the hex codes too little.
@@ -1821,7 +1887,7 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
             .id_salt("trace-colours")
             .max_height(tall)
             .min_scrolled_height(tall)
-            .auto_shrink([false, true])
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::theme::follow_focus_in(ui, |ui| {
                     for across in cells.chunks(GRID_COLUMNS) {
@@ -1885,9 +1951,6 @@ fn colour_grid(ui: &mut Ui, t: &mut TraceUi, palette: &locus_trace::Palette) {
                                     if ticked.changed() {
                                         off ^= bit;
                                         t.settings.off = Some(off);
-                                        // The list stays if Outer edge only,
-                                        // which showed it, goes.
-                                        t.settings.choose = true;
                                         t.reset = None;
                                     }
                                 });
@@ -2205,7 +2268,7 @@ mod tests {
                 self.frame(Vec::new());
                 let t = &self.app.tools.trace;
                 // Closed, or the job in.
-                let done = matches!(t.job, Some(Job::Done(_) | Job::Failed(_)));
+                let done = matches!(t.job, Some(Job::Done(_) | Job::Failed(_))) || t.waiting();
                 if done || t.source.is_none() {
                     self.frame(Vec::new());
                     return;
@@ -2940,14 +3003,13 @@ mod tests {
     fn picked_colours_are_listed_first_kept_and_removed() {
         let mut w = Window::new(&quarters_png());
         let typed = [1, 2, 3];
+        w.press("Find colours");
         assert_eq!(w.app.tools.trace.pick(typed, None), None);
         w.settle();
         assert_eq!(grid(&w)[0], "1 #010203");
         assert_eq!(grid(&w).len(), 4, "{:?}", grid(&w));
-        // The filters and Find colours leave them.
+        // The filters leave them.
         w.app.tools.trace.settings.low = true;
-        w.settle();
-        w.app.tools.trace.settings.choose = true;
         w.settle();
         assert_eq!(w.app.tools.trace.settings.picked.as_slice(), [typed]);
         assert_eq!(grid(&w)[0], "1 #010203");
@@ -2963,6 +3025,107 @@ mod tests {
         assert_eq!(w.app.tools.trace.settings.picked.as_slice(), [RED, GREEN]);
         assert_eq!(w.app.tools.trace.settings.colours, 3);
         assert_eq!(grid(&w).len(), 3, "the number goes back down");
+    }
+
+    fn disabled(w: &Window, name: &str) -> bool {
+        w.nodes.iter().any(|n| n.0 == name && n.2)
+    }
+
+    /// #1034: picks alone are traced alone; Find adds the picture's
+    /// colours to them; Clear goes back to how the window opens.
+    #[test]
+    fn picking_is_by_hand_and_finding_adds_the_pictures_colours() {
+        let mut w = Window::new(&quarters_png());
+        assert!(w.ticks().is_empty());
+        assert!(disabled(&w, "Clear") && !disabled(&w, "Find colours"));
+        w.app.tools.trace.pick(RED, None);
+        w.settle();
+        assert_eq!(grid(&w), ["1 #d21e1e"]);
+        assert!(disabled(&w, "Number of colours"));
+        assert!(!disabled(&w, "Clear") && !disabled(&w, "Find colours"));
+        assert_eq!(w.app.tools.trace.settings.colours, 3, "kept for Find");
+        assert_eq!(w.layers(), 1);
+        w.app.tools.trace.pick(GREEN, None);
+        w.settle();
+        assert_eq!(grid(&w).len(), 2);
+        assert_eq!(w.layers(), 2);
+        w.app.tools.trace.settings.unpick(1);
+        w.settle();
+        w.press("Find colours");
+        assert_eq!(grid(&w).len(), 3, "{:?}", grid(&w));
+        assert!(disabled(&w, "Find colours"));
+        assert!(!disabled(&w, "Number of colours"));
+        w.press("Clear");
+        let s = w.app.tools.trace.settings;
+        assert!(w.ticks().is_empty() && !s.listed());
+        assert_eq!((s.colours, s.off), (Settings::default().colours, None));
+        assert!(disabled(&w, "Clear"));
+    }
+
+    /// #1034: the last pick removed from picks alone leaves nothing; from
+    /// found and picked it leaves the found ones.
+    #[test]
+    fn removing_the_last_pick_goes_back_to_where_it_was() {
+        let mut w = Window::new(&quarters_png());
+        w.app.tools.trace.pick([1, 2, 3], None);
+        w.settle();
+        w.press("Remove #010203");
+        assert!(w.ticks().is_empty() && !w.app.tools.trace.settings.listed());
+        w.press("Find colours");
+        let found = grid(&w);
+        w.app.tools.trace.pick([1, 2, 3], None);
+        w.settle();
+        w.press("Remove #010203");
+        assert_eq!(grid(&w), found);
+    }
+
+    /// #1034: Pick colour with nothing listed finds nothing by itself.
+    #[test]
+    fn pick_colour_with_nothing_listed_traces_nothing() {
+        let mut w = Window::new(&quarters_png());
+        w.press("Pick colour");
+        w.frame(Vec::new());
+        assert!(w.app.tools.trace.job.is_none() && w.ticks().is_empty());
+        assert!(
+            w.nodes
+                .iter()
+                .any(|n| n.0.starts_with("Click the picture to pick a colour"))
+        );
+        assert!(disabled(&w, "Trace"));
+        w.press("Pick colour");
+        assert_eq!(w.layers(), 3, "as when the window opened");
+    }
+
+    /// #1034: Outer edge only finds for its own use and lists nothing; with
+    /// picks alone its edge goes round those alone.
+    #[test]
+    fn outer_edge_only_lists_nothing_and_goes_round_the_picks_alone() {
+        let mut w = Window::new(&quarters_png());
+        w.press("Outer edge only");
+        assert!(w.ticks().is_empty() && !disabled(&w, "Find colours"));
+        w.press("Outer edge only");
+        w.app.tools.trace.pick(RED, None);
+        w.settle();
+        let paths = w.app.tools.trace.done().unwrap().groups[0].paths.clone();
+        w.press("Outer edge only");
+        assert_eq!(grid(&w), ["1 #d21e1e"]);
+        assert_eq!(w.layers(), 1);
+        assert_eq!(w.app.tools.trace.done().unwrap().groups[0].paths, paths);
+    }
+
+    /// #1034: the list keeps two rows from empty, so nothing below it moves.
+    #[test]
+    fn the_window_keeps_its_size_as_colours_come_and_go() {
+        let mut w = Window::new(&quarters_png());
+        let at = |w: &Window| (w.bounds("Clear"), w.trace_bottom);
+        let empty = at(&w);
+        w.app.tools.trace.pick(RED, None);
+        w.settle();
+        assert_eq!(at(&w), empty, "picked");
+        w.press("Find colours");
+        assert_eq!(at(&w), empty, "found and picked");
+        w.press("Clear");
+        assert_eq!(at(&w), empty, "cleared");
     }
 
     #[test]
@@ -3018,10 +3181,9 @@ mod tests {
         assert_eq!((s.held, s.fill), (None, true));
         s.held = Some(held(6));
         s.fill = false;
-        s.only = true;
         s.unpick(0);
         assert_eq!(s.colours, 7, "changed since");
-        assert_eq!((s.held, s.only, s.fill), (None, false, false));
+        assert_eq!((s.held, s.fill), (None, false));
     }
 
     /// Trace and draw until the preview is ready.
@@ -3048,6 +3210,8 @@ mod tests {
     #[test]
     fn the_preview_hides_only_while_the_pointer_is_on_the_picture_picking() {
         let mut c = Canvas::new();
+        // Nothing is traced while picking with nothing listed (#1034).
+        c.app.tools.trace.pick(RED, None);
         traced(&mut c);
         assert!(edges(&c) > 0, "nothing pointed at");
         c.point_at(c.screen(Vec2::new(10.0, 10.0)));

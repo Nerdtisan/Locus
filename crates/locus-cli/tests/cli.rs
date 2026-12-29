@@ -552,3 +552,110 @@ fn export_per_layer_writes_one_file_per_exported_layer() {
         );
     }
 }
+
+/// What the fixture comes to by default: `covered/<file>`, written by the
+/// build before `--leave-out-covered` existed (#931).
+const COVERED: [(&str, &[&str]); 6] = [
+    ("plain.svg", &["--format", "svg"]),
+    ("plain.pdf", &["--format", "pdf"]),
+    ("plain.dxf", &["--format", "dxf"]),
+    ("lightburn.svg", &["--profile", "lightburn"]),
+    ("generic-dxf.dxf", &["--profile", "generic-dxf"]),
+    (
+        "machine.pdf",
+        &["--profile-file", "covered-pdf-profile.json"],
+    ),
+];
+
+fn export_covered(name: &str, choice: &[&str], more: &[&str]) -> (Vec<u8>, Output) {
+    let out_path = scratch(&format!("covered-{}-{name}", more.len()));
+    let f = fixture("covered.locus");
+    let choice: Vec<_> = choice
+        .iter()
+        .map(|c| {
+            if c.ends_with(".json") {
+                fixture(c).into_os_string()
+            } else {
+                c.into()
+            }
+        })
+        .collect();
+    let mut args = vec![s("export"), f.as_os_str()];
+    args.extend(choice.iter().map(|c| c.as_os_str()));
+    args.extend(more.iter().map(|m| s(m)));
+    args.extend([s("--out"), out_path.as_os_str()]);
+    let out = cli(&args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (std::fs::read(&out_path).unwrap(), out)
+}
+
+/// What the Export window writes with its box ticked.
+fn window_writes(name: &str) -> Vec<u8> {
+    let text = std::fs::read_to_string(fixture("covered.locus")).unwrap();
+    let doc = locus_doc::file::load(&text).unwrap();
+    let format = name.rsplit('.').next().unwrap();
+    let profile = match name {
+        "lightburn.svg" => locus_export::profile::find("lightburn", &[]),
+        "generic-dxf.dxf" => locus_export::profile::find("generic-dxf", &[]),
+        "machine.pdf" => Some(
+            locus_export::MachineProfile::from_json(
+                &std::fs::read_to_string(fixture("covered-pdf-profile.json")).unwrap(),
+            )
+            .unwrap(),
+        ),
+        _ => None,
+    };
+    let prepared = locus_export::prepare_export(
+        &doc,
+        false,
+        profile.as_ref(),
+        locus_export::GradientsAs::Gradient,
+        locus_export::leave_out_for(format, profile.as_ref(), true),
+    );
+    let registry = locus_export::Registry::builtin();
+    registry
+        .get(format)
+        .unwrap()
+        .export(&prepared.model)
+        .unwrap()
+        .bytes
+}
+
+/// #931: without the flag every file is as it was.
+#[test]
+fn covered_lines_stay_in_the_file_by_default() {
+    for (name, choice) in COVERED {
+        let (got, out) = export_covered(name, choice, &[]);
+        assert_eq!(
+            got,
+            std::fs::read(fixture("covered").join(name)).unwrap(),
+            "{name}"
+        );
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{name}");
+    }
+}
+
+/// #931: the flag trims what the window trims, and says how many lines on
+/// stderr.
+#[test]
+fn leave_out_covered_writes_what_the_window_writes() {
+    for (name, choice) in COVERED {
+        let (got, out) = export_covered(name, choice, &["--leave-out-covered"]);
+        assert_eq!(got, window_writes(name), "{name}");
+        assert_ne!(
+            got,
+            std::fs::read(fixture("covered").join(name)).unwrap(),
+            "{name}"
+        );
+        assert!(out.stdout.is_empty(), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "left out the covered parts of 2 line(s)\n",
+            "{name}"
+        );
+    }
+}
