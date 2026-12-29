@@ -8885,6 +8885,80 @@ mod clicks {
         assert!(ring < window, "outline {ring:?} over the window {window:?}");
     }
 
+    /// #918: with Paint active its settings are on screen whatever is
+    /// picked, above what the Inspector shows of the pick; with the
+    /// Inspector closed or behind another tab the options bar has them.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn paint_options_show_whatever_is_picked() {
+        use crate::layout::Tab;
+        use egui::epaint::Shape;
+        use egui_dock::{TabDestination, TabInsert};
+        fn settle(rig: &mut Rig) -> Vec<(String, f32)> {
+            let mut out = rig.frame(Vec::new());
+            for _ in 0..3 {
+                out = rig.frame(Vec::new());
+            }
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(t) => Some((t.galley.text().to_string(), t.pos.y)),
+                    _ => None,
+                })
+                .collect()
+        }
+        let all = ["Paint brush", "Smoothing", "Contour", "Speed affects width"];
+        for picked in ["layer", "regions", "layer and regions", "line and region"] {
+            for inspector in [true, false] {
+                let mut rig = Rig::new();
+                rig.app.state = crate::state::AppState::default();
+                settle(&mut rig);
+                rig.app.state.set_tool(Tool::Paint);
+                let layer = rig.app.state.document().layers().keys().next();
+                let layer = *layer.expect("a layer");
+                if picked.starts_with("layer") {
+                    rig.app.state.view.browser_layer = Some(layer);
+                }
+                if picked.contains("region") {
+                    let key = rig.app.state.regions().first().expect("a region");
+                    let key = key.key.clone();
+                    rig.app.state.selection.regions.selected.insert(key);
+                }
+                if picked.starts_with("line") {
+                    let id = rig.app.state.document().entities().iter().next();
+                    let id = id.expect("an object").0;
+                    rig.app.state.select_entities(&[id]);
+                }
+                if !inspector {
+                    let pal = rig.app.dock.find_tab(&Tab::Palette).expect("palette");
+                    let insp = rig.app.dock.find_tab(&Tab::Inspector).expect("inspector");
+                    rig.app.dock.move_tab(
+                        insp,
+                        TabDestination::Node(pal.node_path(), TabInsert::Append),
+                    );
+                    let pal = rig.app.dock.find_tab(&Tab::Palette).expect("palette");
+                    rig.app.dock.set_active_tab(pal).expect("on show");
+                }
+                let t = settle(&mut rig);
+                assert_eq!(rig.app.state.tool(), Tool::Paint, "{picked}");
+                for w in all {
+                    let n = t.iter().filter(|(s, _)| s == w).count();
+                    assert_eq!(n, 1, "{picked}, inspector {inspector}: {w} {t:?}");
+                }
+                if inspector {
+                    let y = |w: &str| t.iter().find(|(s, _)| s == w).map(|(_, y)| *y);
+                    let below = match picked {
+                        "layer" => y("Operation"),
+                        "line and region" => y("Geometry").or_else(|| y("GEOMETRY")),
+                        _ => y("Fill").or_else(|| y("FILL")),
+                    };
+                    let below = below.unwrap_or_else(|| panic!("{picked}: {t:?}"));
+                    assert!(y("Paint brush") < Some(below), "{picked}");
+                }
+            }
+        }
+    }
+
     /// A right button held on the canvas, with frames at chosen times (#754).
     struct Held {
         rig: Rig,
