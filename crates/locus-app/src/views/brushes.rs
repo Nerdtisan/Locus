@@ -28,10 +28,6 @@ enum Show {
     Library,
 }
 
-/// A brush dragged from the pane onto a path on the canvas (#613).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BrushDrag(pub(crate) Pick);
-
 /// A brush in the pane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Pick {
@@ -585,10 +581,62 @@ impl OnDesktop {
     }
 }
 
+/// A brush being dragged out of the pane, and the window the drag began in.
+/// Locus keeps it: egui drops its drag payload when any button is let go
+/// (#1046).
+#[derive(Clone, Copy)]
+struct Held {
+    pick: Pick,
+    window: egui::ViewportId,
+}
+
+fn held_id() -> egui::Id {
+    egui::Id::unique("locus.brush.held")
+}
+
+fn hold(ctx: &egui::Context, pick: Pick) {
+    let window = ctx.viewport_id();
+    ctx.data_mut(|d| d.insert_temp(held_id(), Held { pick, window }));
+}
+
+fn let_go(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<Held>(held_id()));
+}
+
+fn held_here(ctx: &egui::Context) -> Option<Held> {
+    ctx.data(|d| d.get_temp::<Held>(held_id()))
+        .filter(|h| h.window == ctx.viewport_id())
+}
+
+/// Esc drops a brush this window is dragging, and does nothing else.
+pub(crate) fn esc_drops_brush(ctx: &egui::Context) {
+    if held_here(ctx).is_some()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        let_go(ctx);
+    }
+}
+
+/// The brush a drag begun in this window holds, and whether the left button
+/// was let go this frame, which is said once. Gone too when Locus loses the
+/// focus, as the release may never arrive.
+pub(crate) fn held_brush(ctx: &egui::Context) -> Option<(Pick, bool)> {
+    let held = held_here(ctx)?;
+    let (down, released, focused) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.primary_down(), p.primary_released(), i.focused)
+    });
+    if released || !down || !focused {
+        let_go(ctx);
+    }
+    (focused && (released || down)).then_some((held.pick, released))
+}
+
 /// The brush being dragged out of this window, the pane's own, for the main
 /// window's canvas. `None` while the pointer is still over this one.
 pub(crate) fn far_brush(ctx: &egui::Context, main: OnDesktop) -> Option<FarBrush> {
-    let drag = egui::DragAndDrop::payload::<BrushDrag>(ctx)?;
+    esc_drops_brush(ctx);
+    let (pick, released) = held_brush(ctx)?;
     let here = OnDesktop::of(ctx)?;
     // Not the latest position: let go outside the window, Windows says in the
     // same frame that the pointer left, which clears that one.
@@ -597,9 +645,9 @@ pub(crate) fn far_brush(ctx: &egui::Context, main: OnDesktop) -> Option<FarBrush
         return None;
     }
     Some(FarBrush {
-        pick: drag.0,
+        pick,
         at: here.point_in(p, main),
-        released: ctx.input(|i| i.pointer.any_released()),
+        released,
     })
 }
 
@@ -943,7 +991,9 @@ impl BrushesView {
         // Resting on the row, or reaching it with Tab, shows the picture
         // larger (#655).
         // Dragged onto a path, it draws that path (#613, design §5).
-        r.dnd_set_drag_payload(BrushDrag(pick));
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            hold(ui.ctx(), pick);
+        }
         let tip = |ui: &mut Ui| {
             ui.label(if new {
                 "Click to draw new lines with it, or drag it onto a path"
@@ -1919,11 +1969,32 @@ mod tests {
     #[test]
     fn a_brush_dropped_on_a_path_draws_that_path() {
         for tool in [crate::tools::Tool::Select, crate::tools::Tool::Line] {
-            brush_dropped_with(tool);
+            brush_dropped_with(tool, Between::Nothing);
         }
     }
 
-    fn brush_dropped_with(tool: crate::tools::Tool) {
+    /// #1046: letting the middle button go on the way leaves the brush held,
+    /// and nothing is drawn with it until the left button goes.
+    #[test]
+    fn a_middle_release_leaves_the_brush_held() {
+        brush_dropped_with(crate::tools::Tool::Select, Between::Middle);
+    }
+
+    /// #1046: Esc still drops it, after a middle release too.
+    #[test]
+    fn esc_drops_a_brush_being_dragged() {
+        brush_dropped_with(crate::tools::Tool::Select, Between::Escape);
+    }
+
+    /// What happens while the brush is over the path.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Nothing,
+        Middle,
+        Escape,
+    }
+
+    fn brush_dropped_with(tool: crate::tools::Tool, between: Between) {
         let (mut app, l) = app_with_line();
         app.select_entities(&[]);
         app.set_tool(tool);
@@ -1990,6 +2061,37 @@ mod tests {
             app.selection.drop_path.contains(&l),
             "the path shows hovered"
         );
+        if between != Between::Nothing {
+            for pressed in [true, false] {
+                let middle = egui::Event::PointerButton {
+                    pos: mid,
+                    button: egui::PointerButton::Middle,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut app, vec![middle]);
+            }
+            frame(&mut app, vec![]);
+            assert!(app.selection.drop_path.contains(&l), "still held");
+            let e = app.document().entity(l).unwrap();
+            assert!(e.style.line.brush.is_none(), "not drawn yet");
+        }
+        if between == Between::Escape {
+            let esc = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, vec![esc]);
+            frame(&mut app, vec![button(mid, false)]);
+            frame(&mut app, vec![]);
+            assert!(app.selection.drop_path.is_empty());
+            let e = app.document().entity(l).unwrap();
+            assert!(e.style.line.brush.is_none(), "dropped by Esc");
+            return;
+        }
         frame(&mut app, vec![button(mid, false)]);
         frame(&mut app, vec![]);
         assert!(app.selection.drop_path.is_empty());
