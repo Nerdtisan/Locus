@@ -423,7 +423,10 @@ pub fn holes(area: &Area, h: &Halftone, frame: &Frame, rule: HoleRule) -> Result
         return slots(area, h, frame, &grid, (x0, y0, x1, y1), rule);
     }
     let mut tiles: BTreeMap<(i64, i64), Tile> = BTreeMap::new();
+    // The machine goes back and forth: every other row runs the other way.
+    let mut back = false;
     for j in span(y0, y1, s) {
+        let row = out.loops.len();
         for i in span(x0, x1, s) {
             #[allow(clippy::cast_precision_loss)]
             let c = grid.page(i as f64 * s, j as f64 * s);
@@ -479,8 +482,20 @@ pub fn holes(area: &Area, h: &Halftone, frame: &Frame, rule: HoleRule) -> Result
                 }
             }
         }
+        turn_row(&mut out.loops[row..], &mut back);
     }
     Ok(out)
+}
+
+/// Reverse every other row that has anything in it.
+fn turn_row(row: &mut [Loop], back: &mut bool) {
+    if row.is_empty() {
+        return;
+    }
+    if *back {
+        row.reverse();
+    }
+    *back = !*back;
 }
 
 /// The dots of `h` over `area`, its frame `frame`.
@@ -599,7 +614,9 @@ fn slots(
     let each = (end - start) / samples as f64;
     let mut counted = 0_usize;
     let mut band: Option<(i64, Area)> = None;
+    let mut back = false;
     for j in span(y0, y1, s) {
+        let row = out.loops.len();
         let key = j.div_euclid(TILE);
         if band.as_ref().is_none_or(|b| b.0 != key) {
             #[allow(clippy::cast_precision_loss)]
@@ -668,6 +685,7 @@ fn slots(
             run.clear();
             cut_smaller = false;
         }
+        turn_row(&mut out.loops[row..], &mut back);
     }
     Ok(out)
 }

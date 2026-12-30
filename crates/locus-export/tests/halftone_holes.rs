@@ -118,6 +118,10 @@ fn with_the_box_off_only_the_outline_is_cut() {
     assert_eq!(p.model.layers[0].paths.len(), 1);
     assert_eq!(p.model.lost_fills(None).len(), 1);
     assert!(p.model.layers[0].hole_notes.is_empty());
+    let said = p.model.left_out("svg", None, false);
+    assert!(said[0].halftone, "{said:?}");
+    assert!(said[0].message.contains("Tick Cut dots out as holes"), "{said:?}");
+    assert!(p.model.left_out("dxf", None, false)[0].halftone);
 }
 
 #[test]
@@ -322,7 +326,7 @@ fn more_than_a_thousand_holes_warn_without_blocking() {
         .report
         .issues
         .iter()
-        .filter(|i| i.kind == IssueKind::HalftoneHoles)
+        .filter(|i| i.kind == IssueKind::HalftoneHoles && i.severity == Severity::Warning)
         .collect();
     assert_eq!(said.len(), 1);
     assert!(
@@ -331,6 +335,58 @@ fn more_than_a_thousand_holes_warn_without_blocking() {
         said[0].message
     );
     assert!(!p.blocked());
+}
+
+#[test]
+fn the_machine_goes_back_and_forth_the_same_way_every_time() {
+    // About 100 x 100 mm.
+    let ed = disc(56.0, dots(2.0, 1.0), cut(0.0, Compensation::None));
+    let p = made(&ed);
+    assert_eq!(made(&ed).model.layers[0].paths, p.model.layers[0].paths);
+    let mut rows = p.model.clone();
+    let paths = &mut rows.layers[0].paths;
+    paths.pop();
+    let went = travel_length(&rows);
+    // Every row from the left, as they were before.
+    rows.layers[0].paths.sort_by(|a, b| {
+        let (a, b) = (a.start(), b.start());
+        a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))
+    });
+    let flying_back = travel_length(&rows);
+    assert!(went < 0.6 * flying_back, "{went} {flying_back}");
+}
+
+#[test]
+fn a_line_ending_inside_the_halftone_is_said_to_cross_its_holes() {
+    let mut ed = disc(20.0, dots(2.0, 1.0), cut(0.0, Compensation::None));
+    let crossing = |p: &Prepared| {
+        p.report
+            .issues
+            .iter()
+            .find(|i| i.kind == IssueKind::SelfIntersection)
+            .map(|i| i.message.clone())
+    };
+    assert_eq!(crossing(&made(&ed)), None);
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    // Along a row of holes, both ends inside.
+    let start = add(Geom::Point {
+        pos: Vec2::new(-5.0, 0.0),
+    });
+    let end = add(Geom::Point {
+        pos: Vec2::new(5.0, 0.0),
+    });
+    add(Geom::Line { start, end });
+    let said = crossing(&made(&ed)).expect("a warning");
+    assert!(said.contains("cross 5 halftone holes"), "{said}");
 }
 
 /// Figures for #1043, not a check: run with

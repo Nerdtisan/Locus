@@ -2580,7 +2580,11 @@ fn left_out(
         return None;
     }
     let full = said.join(" ");
-    let lost = model.lost_fills(keep);
+    let lost: Vec<_> = model
+        .left_out(format, keep, true)
+        .into_iter()
+        .filter(|n| !n.halftone)
+        .collect();
     if lost.is_empty() {
         let short = "Halftone left out of the file.".to_owned();
         return Some(LeftOut {
@@ -2590,7 +2594,7 @@ fn left_out(
         });
     }
     let one = match lost.as_slice() {
-        [(id, _)] => model.layers.iter().find(|l| l.id == *id),
+        [n] => model.layers.iter().find(|l| l.id == n.layer),
         _ => None,
     };
     let (short, name) = match one {
@@ -5654,8 +5658,9 @@ mod tests {
         t.export("pdf");
         t.finish();
         assert!(t.files.export.is_some(), "the window");
-        let note = "Note: 1 coloured area on Layer 1 won't have its colour in the file, \
-                    because the layer is Cut. To export a colour, change the layer to Draw.";
+        let note = "Note: 1 halftone on Layer 1 won't have its dots in the file: only the \
+                    outline is cut. Tick Cut dots out as holes to cut them, or change the \
+                    layer to Draw to export the colour.";
         assert!(
             t.nodes
                 .iter()

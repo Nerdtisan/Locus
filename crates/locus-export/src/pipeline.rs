@@ -331,7 +331,7 @@ pub struct ExportLayer {
     /// every path with every other, never see them (they can't touch each
     /// other or an outline); [`ExportModel::place_holes`] puts them in
     /// `paths`.
-    pub holes: Vec<ExportPath>,
+    pub holes: Vec<Vec<ExportPath>>,
     /// What became of each region's dots.
     pub hole_notes: Vec<HoleNote>,
     /// Draw layers: each curve of a group of strokes painted as one, with
@@ -992,8 +992,11 @@ impl ExportModel {
                     .collect();
                 let mut out = l.clone();
                 out.paths = l.chain(segs);
-                out.holes
-                    .retain(|p| p.segs.first().is_some_and(|s| kept(&s.entity)));
+                out.holes.retain(|g| {
+                    g.first()
+                        .and_then(|p| p.segs.first())
+                        .is_some_and(|s| kept(&s.entity))
+                });
                 out.hole_notes
                     .retain(|n| n.entities.iter().any(|e| kept(e)));
                 out.degenerate.retain(|e| keep.contains(e));
@@ -1050,14 +1053,39 @@ impl ExportModel {
     }
 
     /// Put each layer's holes in its paths, before everything else: they are
-    /// inside their outlines, and nothing is inside them (SPEC §8).
+    /// inside their outlines, and nothing is inside them (SPEC §8). Each
+    /// region's are already in rows gone back and forth; the regions are
+    /// taken nearest first, from whichever end is nearer.
     pub fn place_holes(&mut self) {
+        let mut pen = Vec2::ZERO;
         for l in &mut self.layers {
-            if !l.holes.is_empty() {
-                let mut paths = std::mem::take(&mut l.holes);
-                paths.append(&mut l.paths);
-                l.paths = paths;
+            let mut regions = std::mem::take(&mut l.holes);
+            regions.retain(|g| !g.is_empty());
+            let mut paths = Vec::new();
+            while let Some((i, backwards)) = regions
+                .iter()
+                .enumerate()
+                .flat_map(|(i, g)| {
+                    [(i, false, g.first()), (i, true, g.last())]
+                        .into_iter()
+                        .filter_map(|(i, back, p)| Some((pen.distance(p?.start()), i, back)))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, i, back)| (i, back))
+            {
+                let mut region = regions.remove(i);
+                if backwards {
+                    region.reverse();
+                }
+                for mut hole in region {
+                    start_near(&mut hole, pen);
+                    pen = hole.end();
+                    paths.push(hole);
+                }
             }
+            paths.append(&mut l.paths);
+            pen = paths.last().map_or(pen, ExportPath::end);
+            l.paths = paths;
         }
     }
 
@@ -1072,6 +1100,7 @@ impl ExportModel {
             dropped.push(LostFill {
                 layer: f.layer,
                 entities: f.paths.iter().flat_map(ExportPath::entities).collect(),
+                halftone: true,
             });
             false
         });
@@ -1134,13 +1163,9 @@ impl ExportModel {
     ) -> Vec<LeftOutNote> {
         let part = keep.map(|k| self.only(k));
         let m = part.as_ref().unwrap_or(self);
-        let outlines = |id: LayerId, halftone: bool| -> Vec<EntityId> {
-            let lost = if halftone {
-                &m.halftones_dropped
-            } else {
-                &m.lost
-            };
-            let mut all: Vec<EntityId> = lost
+        let outlines = |id: LayerId| -> Vec<EntityId> {
+            let mut all: Vec<EntityId> = m
+                .halftones_dropped
                 .iter()
                 .filter(|f| f.layer == id)
                 .flat_map(|f| f.entities.iter().copied())
@@ -1149,7 +1174,7 @@ impl ExportModel {
             all.extend(
                 m.fills
                     .iter()
-                    .filter(|f| halftone && f.layer == id && f.halftone.is_some())
+                    .filter(|f| f.layer == id && f.halftone.is_some())
                     .flat_map(|f| f.paths.iter().flat_map(ExportPath::entities)),
             );
             all
@@ -1168,7 +1193,7 @@ impl ExportModel {
                 Some(LeftOutNote {
                     layer: id,
                     halftone: true,
-                    entities: outlines(id, true),
+                    entities: outlines(id),
                     message: format!(
                         "{n} {areas} on {} {have} in the file. Halftones go out in SVG, PDF \
                          and PNG only, and not with a machine chosen.",
@@ -1178,15 +1203,65 @@ impl ExportModel {
             });
         // DXF and HPGL hold lines only, so Draw wouldn't keep a colour there.
         let lines_only = !matches!(format, "svg" | "pdf" | "png");
-        let colours = if lines_only {
-            Vec::new()
-        } else {
-            self.lost_fills(keep)
+        // Areas of a layer that gets no fills, halftones apart.
+        let others = |id: LayerId, halftone: bool| {
+            m.lost
+                .iter()
+                .filter(|f| f.layer == id && f.halftone == halftone)
+                .count()
         };
-        let colours = colours
-            .into_iter()
-            .filter_map(|(id, n)| {
-                let l = self.layers.iter().find(|l| l.id == id)?;
+        let unfilled = self.layers.iter().flat_map(|l| {
+            let tick = matches!(l.operation, Operation::Cut(_) | Operation::DragKnife(_));
+            let note = |halftone, message| LeftOutNote {
+                layer: l.id,
+                halftone,
+                entities: m
+                    .lost
+                    .iter()
+                    .filter(|f| f.layer == l.id && f.halftone == halftone)
+                    .flat_map(|f| f.entities.iter().copied())
+                    .collect(),
+                message,
+            };
+            let dots = others(l.id, true);
+            // A lines-only file can still have them as holes.
+            let dots = (dots > 0 && (tick || !lines_only)).then(|| {
+                let (areas, their) = if dots == 1 {
+                    ("halftone", "its dots")
+                } else {
+                    ("halftones", "their dots")
+                };
+                let have = match (written, dots) {
+                    (false, _) => "won't have",
+                    (true, 1) => "doesn't have",
+                    (true, _) => "don't have",
+                };
+                let way = match (tick, lines_only) {
+                    (true, false) => {
+                        "only the outline is cut. Tick Cut dots out as holes to cut them, or \
+                         change the layer to Draw to export the colour."
+                            .to_owned()
+                    }
+                    (true, true) => {
+                        "only the outline is cut. Tick Cut dots out as holes to cut them."
+                            .to_owned()
+                    }
+                    (false, _) => format!(
+                        "because the layer is {}. To export them, change the layer to Draw.",
+                        l.operation.kind().name()
+                    ),
+                };
+                let join = if tick { ":" } else { "," };
+                note(
+                    true,
+                    format!(
+                        "{dots} {areas} on {} {have} {their} in the file{join} {way}",
+                        l.name
+                    ),
+                )
+            });
+            let n = others(l.id, false);
+            let colour = (n > 0 && !lines_only).then(|| {
                 let (areas, their) = if n == 1 {
                     ("coloured area", "its colour")
                 } else {
@@ -1197,19 +1272,19 @@ impl ExportModel {
                     (true, 1) => "doesn't have",
                     (true, _) => "don't have",
                 };
-                Some(LeftOutNote {
-                    layer: id,
-                    halftone: false,
-                    entities: outlines(id, false),
-                    message: format!(
+                note(
+                    false,
+                    format!(
                         "{n} {areas} on {} {have} {their} in the file, because the layer is {}. \
                          To export a colour, change the layer to Draw.",
                         l.name,
                         l.operation.kind().name()
                     ),
-                })
+                )
             });
-        halftones.chain(colours).collect()
+            dots.into_iter().chain(colour)
+        });
+        halftones.chain(unfilled).collect()
     }
 
     /// Nothing to write: no paths, and no fills (a fill whose outline is
@@ -1395,7 +1470,7 @@ impl ExportModel {
             .layers
             .iter_mut()
             .flat_map(|l| {
-                let holes = l.holes.iter_mut();
+                let holes = l.holes.iter_mut().flatten();
                 l.paths.iter_mut().chain(l.edges.iter_mut()).chain(holes)
             })
             .flat_map(|p| p.segs.iter_mut())
@@ -2409,6 +2484,8 @@ pub struct LostFill {
     pub layer: LayerId,
     /// The entities its outline is drawn from.
     pub entities: Vec<EntityId>,
+    /// The fill is a halftone (#1043).
+    pub halftone: bool,
 }
 
 /// What [`collect_fills`] finds it can't write.
@@ -2542,11 +2619,13 @@ fn collect_fills(
                     s.entity = EntityId::new(id.get());
                 }
             }
+            let halftone = fill.halftone.is_some();
             let lose = |unwritten: &mut Unwritten<'_>, paths: &[ExportPath]| {
                 if !paths.is_empty() {
                     unwritten.lost.push(LostFill {
                         layer,
                         entities: paths.iter().flat_map(ExportPath::entities).collect(),
+                        halftone,
                     });
                 }
             };
@@ -2566,9 +2645,15 @@ fn collect_fills(
                 return None;
             }
             if !l.uses_object_style() {
-                let entities: Vec<EntityId> = paths.iter().flat_map(ExportPath::entities).collect();
-                if !dots.contains_key(&i) || !cut_holes(l, r, &fill, &area, entities, unwritten) {
+                let cuts = fill.halftone.as_deref().is_some_and(|h| {
+                    h.cut_holes && crate::halftone::hole_rule(&l.operation, h.keep).is_some()
+                });
+                if !cuts {
                     lose(unwritten, &paths);
+                } else if dots.contains_key(&i) {
+                    // (Over a limit otherwise, which is already noted.)
+                    let entities = paths.iter().flat_map(ExportPath::entities).collect();
+                    cut_holes(l, r, &fill, &area, entities, unwritten);
                 }
                 return None;
             }
@@ -2595,8 +2680,7 @@ fn collect_fills(
         .collect()
 }
 
-/// Cut a region's halftone out of a Cut or Drag knife layer as holes, when
-/// its fill asks for that. Whether it did.
+/// Cut a region's halftone out of a Cut or Drag knife layer as holes.
 fn cut_holes(
     layer: &mut ExportLayer,
     r: &locus_region::Region,
@@ -2604,21 +2688,18 @@ fn cut_holes(
     area: &locus_region::Area,
     entities: Vec<EntityId>,
     unwritten: &mut Unwritten<'_>,
-) -> bool {
+) {
     let Some(h) = fill.halftone.as_deref() else {
-        return false;
+        return;
     };
-    if !h.cut_holes {
-        return false;
-    }
     let (Some(rule), Some(&entity)) = (
         crate::halftone::hole_rule(&layer.operation, h.keep),
         entities.first(),
     ) else {
-        return false;
+        return;
     };
     let Some(frame) = locus_doc::gradient::region_frame_at(r, h.frame_angle, h.frame_flip) else {
-        return false;
+        return;
     };
     match crate::halftone::holes(area, h, &frame, rule) {
         Ok(made) => {
@@ -2632,11 +2713,24 @@ fn cut_holes(
             });
             layer
                 .holes
-                .extend(made.loops.iter().filter_map(|l| hole_path(l, entity)));
+                .push(made.loops.iter().filter_map(|l| hole_path(l, entity)).collect());
         }
         Err(refused) => unwritten.too_many_dots.push((layer.id, entities, refused)),
     }
-    true
+}
+
+/// Start a closed path at its corner nearest `pen`.
+fn start_near(path: &mut ExportPath, pen: Vec2) {
+    if !path.closed || path.segs.len() < 2 {
+        return;
+    }
+    let nearest = path
+        .segs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| pen.distance(a.1.start()).total_cmp(&pen.distance(b.1.start())))
+        .map_or(0, |(k, _)| k);
+    path.segs.rotate_left(nearest);
 }
 
 /// One hole as a path of `entity`: a circle as a circle.

@@ -227,13 +227,12 @@ fn holes(layer: &mut ExportLayer) {
             } else {
                 half
             };
-            layer.holes = std::mem::take(&mut layer.holes)
-                .into_iter()
-                .flat_map(|h| offset_hole(&h, by))
-                .collect();
+            for region in &mut layer.holes {
+                *region = region.iter().flat_map(|h| offset_hole(h, by)).collect();
+            }
         }
         Operation::DragKnife(p) if p.blade_offset > 0.0 => {
-            for h in &mut layer.holes {
+            for h in layer.holes.iter_mut().flatten() {
                 *h = blade_path(h, p.blade_offset);
             }
         }

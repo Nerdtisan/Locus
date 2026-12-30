@@ -1676,6 +1676,67 @@ mod tests {
         }
     }
 
+    /// Figures for #1043, not a check: the preview of about 10,000 holes.
+    /// `cargo test --release -p locus-app -- --ignored --nocapture ten_thousand_holes`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn time_the_preview_of_ten_thousand_holes() {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point { pos: Vec2::ZERO });
+        add(Geom::Circle {
+            center,
+            radius: 113.0,
+        });
+        let regions = locus_doc::regions::regions(ed.document())
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        ed.apply(&Command::SetRegionFill {
+            regions,
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::new(locus_doc::halftone::Halftone {
+                    tone: locus_doc::halftone::Tone::Even,
+                    angle: 0.0,
+                    largest: 1.0,
+                    cut_holes: true,
+                    ..Default::default()
+                })),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let doc = ed.into_document();
+        let t = std::time::Instant::now();
+        let prepared = locus_export::prepare_for(&doc, false, None);
+        println!("prepare: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let preview = preview_of(&doc, &prepared, None);
+        println!(
+            "preview: {:?}, {} paths",
+            t.elapsed(),
+            preview.paths.len()
+        );
+    }
+
     /// #574: the preview follows a Bézier without doubling back, whichever
     /// way it turns (the owner's S-shaped one).
     #[test]
