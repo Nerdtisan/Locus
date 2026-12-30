@@ -408,11 +408,7 @@ impl AppState {
             self.tools.trace.stop_dropping();
         }
         self.canvas_keys(ui, &resp, settings.units);
-        let wanted = self.wanted_handles();
-        if wanted != self.selection.handles {
-            self.selection.handles = wanted;
-            self.rebuild();
-        }
+        self.show_wanted_handles();
         if suppress || pan || self.view.marking.is_some() {
             // A gesture, a pan or the marking menu: no tool sees the pointer.
             self.tools.trace.swatch_off();

@@ -1144,6 +1144,26 @@ impl AppState {
         }
     }
 
+    /// Shows the handles the selection asks for, where they aren't already.
+    /// Only control points come and go (#1041), so the scene keeps its
+    /// stamp and nothing made from its curves is made again: building it
+    /// all again was a pause after every box round a few curves.
+    pub(crate) fn show_wanted_handles(&mut self) {
+        let wanted = self.wanted_handles();
+        if wanted == self.selection.handles {
+            return;
+        }
+        self.selection.handles = wanted;
+        let went = self.doc.scene.show_handles(
+            self.doc.sketcher.document(),
+            self.view.display.construction,
+            &self.doc.sketcher.state().fully_constrained,
+            &self.selection.handles,
+        );
+        self.doc.stroke_mesh.get_mut().moved_items(&went);
+        self.selection.hover = None;
+    }
+
     pub(crate) fn rebuild(&mut self) {
         self.drop_old_history();
         self.doc.scene_stamp += 1;
