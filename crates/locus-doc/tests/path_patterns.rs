@@ -541,3 +541,171 @@ fn deleting_the_path_leaves_a_document_that_still_saves() {
     let text = locus_doc::file::save(sk.document()).unwrap();
     locus_doc::file::load(&text).unwrap();
 }
+
+fn percent(p: &str) -> P {
+    P {
+        spread: Spread::Percent(p.to_owned()),
+        ..count("1")
+    }
+}
+
+/// The circle is 6 mm across, so 250 % is 15 mm from centre to centre.
+#[test]
+fn a_percentage_spaces_by_the_objects_width_and_follows_a_resize() {
+    let (mut sk, path, src) = setup();
+    let id = pattern(&mut sk, &[path], &[src], &percent("250")).unwrap();
+    let got = centres(&sk, id);
+    assert_eq!(got.len(), 7);
+    assert!((got[1].x - 15.0).abs() < 0.05, "{got:?}");
+    let Geom::Circle { center, .. } = sk.document().entity(src).unwrap().geom else {
+        panic!("not a circle");
+    };
+    sk.apply(&Command::ModifyEntity {
+        id: src,
+        geom: Geom::Circle {
+            center,
+            radius: 6.0,
+        },
+    })
+    .unwrap();
+    let got = centres(&sk, id);
+    assert_eq!(got.len(), 4);
+    assert!((got[1].x - 30.0).abs() < 0.05, "{got:?}");
+}
+
+/// Upright and From start measure along the path's way at the first copy, so
+/// a tall thing on a path going up is as long as it is tall.
+#[test]
+fn the_size_is_taken_the_way_the_object_will_sit() {
+    let mut sk = Sketcher::new(Document::new());
+    let path = line(&mut sk, v(0.0, 0.0), v(0.0, 100.0));
+    let tall = chain(
+        &mut sk,
+        &[v(-50.0, 0.0), v(-46.0, 0.0), v(-46.0, 10.0), v(-50.0, 10.0)],
+        true,
+    );
+    let kind_of = |rotation| {
+        kind(
+            &[path],
+            &P {
+                rotation,
+                ..percent("100")
+            },
+        )
+    };
+    let size = |k: &RecipeKind| {
+        locus_doc::path_pattern::measure(sk.document(), k, &tall)
+            .unwrap()
+            .size
+    };
+    assert!((size(&kind_of(Rotation::Upright)) - 10.0).abs() < 1e-6);
+    assert!((size(&kind_of(Rotation::FromStart)) - 10.0).abs() < 1e-6);
+    // Lying along the path, the object's own width runs along it.
+    assert!((size(&kind_of(Rotation::Along)) - 4.0).abs() < 1e-6);
+}
+
+/// The control points reach y = 40; the curve itself only y = 30.
+#[test]
+fn the_size_is_the_drawn_curve_not_its_control_points() {
+    let mut sk = Sketcher::new(Document::new());
+    let path = line(&mut sk, v(0.0, 0.0), v(0.0, 100.0));
+    let p: Vec<EntityId> = [v(-60.0, 0.0), v(-60.0, 40.0), v(-50.0, 40.0), v(-50.0, 0.0)]
+        .iter()
+        .map(|p| point(&mut sk, *p))
+        .collect();
+    let curve = add(
+        &mut sk,
+        Geom::Bezier {
+            start: p[0],
+            start_ctrl: p[1],
+            end_ctrl: p[2],
+            end: p[3],
+        },
+    );
+    let k = kind(
+        &[path],
+        &P {
+            rotation: Rotation::Upright,
+            ..percent("100")
+        },
+    );
+    let m = locus_doc::path_pattern::measure(sk.document(), &k, &[curve]).unwrap();
+    assert!((m.size - 30.0).abs() < 1e-6, "{m:?}");
+}
+
+#[test]
+fn a_percentage_that_cannot_be_spaced_says_why() {
+    let (mut sk, path, src) = setup();
+    let e = pattern(&mut sk, &[path], &[src], &percent("0")).unwrap_err();
+    assert!(e.to_string().contains("more than 0"), "{e}");
+    let e = pattern(&mut sk, &[path], &[src], &percent("0.001")).unwrap_err();
+    assert!(matches!(e, DocError::InstanceLimit { .. }), "{e}");
+    let flat = line(&mut sk, v(-50.0, 0.0), v(-50.0, 10.0));
+    let e = pattern(&mut sk, &[path], &[flat], &percent("100")).unwrap_err();
+    assert!(e.to_string().contains("no width"), "{e}");
+}
+
+/// The handles' ends: Start from the front, End back from the far end, and on
+/// a closed path round again.
+#[test]
+fn ends_say_where_start_and_end_are() {
+    let (sk, path, _) = setup();
+    let k = kind(
+        &[path],
+        &P {
+            start: "10",
+            end: "30",
+            ..count("3")
+        },
+    );
+    let e = locus_doc::path_pattern::ends(sk.document(), &k).unwrap();
+    assert!((e.start_at - 10.0).abs() < 1e-6 && (e.end_at - 70.0).abs() < 1e-6);
+
+    let mut sk = Sketcher::new(Document::new());
+    let square = chain(
+        &mut sk,
+        &[v(0.0, 0.0), v(0.0, 25.0), v(25.0, 25.0), v(25.0, 0.0)],
+        true,
+    );
+    let src = circle(&mut sk, v(-50.0, 80.0), 1.0);
+    let at = |start: &'static str| {
+        let p = P {
+            start,
+            end: "20",
+            ..count("3")
+        };
+        kind(&square, &p)
+    };
+    let (a, b) = (at("90"), at("190"));
+    let e = locus_doc::path_pattern::ends(sk.document(), &a).unwrap();
+    assert!((e.start_at - 90.0).abs() < 1e-6 && (e.end_at - 70.0).abs() < 1e-6);
+    // A lap more is the same place: the copies don't move.
+    assert_eq!(
+        locus_doc::path_pattern::copies(sk.document(), &a, &[src]).unwrap(),
+        locus_doc::path_pattern::copies(sk.document(), &b, &[src]).unwrap()
+    );
+}
+
+#[test]
+fn an_edit_that_leaves_no_width_keeps_the_copies_and_says_why() {
+    let mut sk = Sketcher::new(Document::new());
+    let path = line(&mut sk, v(0.0, 0.0), v(100.0, 0.0));
+    let (a, b) = (
+        point(&mut sk, v(-50.0, 80.0)),
+        point(&mut sk, v(-40.0, 80.0)),
+    );
+    let src = add(&mut sk, Geom::Line { start: a, end: b });
+    let id = pattern(&mut sk, &[path], &[src], &percent("200")).unwrap();
+    let copies = |sk: &Sketcher| sk.document().recipe(id).unwrap().instances().count();
+    let before = copies(&sk);
+    sk.apply(&Command::ModifyEntity {
+        id: b,
+        geom: Geom::Point {
+            pos: v(-50.0, 90.0),
+        },
+    })
+    .unwrap();
+    assert_eq!(copies(&sk), before);
+    let why = &sk.editor().recipe_failures()[&id];
+    assert!(why.contains("no width"), "{why}");
+}

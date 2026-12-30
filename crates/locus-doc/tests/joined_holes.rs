@@ -13,7 +13,10 @@ use locus_geom::Vec2;
 fn a_saved_joined_shape_keeps_its_fills_and_holes() {
     let text = include_str!("fixtures/v58/joined-holes.locus").replace("\r\n", "\n");
     let doc = locus_doc::file::load(&text).unwrap();
-    assert_eq!(locus_doc::file::save(&doc).unwrap(), text);
+    // Byte for byte but for the version a save now writes.
+    let now = format!("format_version: {},", locus_doc::file::CURRENT_VERSION);
+    let expected = text.replacen("format_version: 58,", &now, 1);
+    assert_eq!(locus_doc::file::save(&doc).unwrap(), expected);
     let s = Sketcher::new(doc);
     assert_eq!(s.regions().len(), 12);
     assert_eq!(s.paint_order(), [0, 1, 2, 3, 9, 4, 5, 6, 7, 8, 10, 11]);

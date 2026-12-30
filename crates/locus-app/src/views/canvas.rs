@@ -48,6 +48,7 @@ mod ovoid_dialog;
 pub(crate) mod paint;
 mod path_pattern_tool;
 mod path_text_tool;
+mod pattern_flags;
 mod pattern_labels;
 mod pattern_tool;
 mod place;
@@ -84,8 +85,9 @@ pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;
 pub(crate) use offset_handle::{OffsetArrow, OffsetAxis, OffsetEdit};
 pub(crate) use offset_tool::OffsetDraft;
-pub(crate) use path_pattern_tool::PathPatternDraft;
+pub(crate) use path_pattern_tool::{BY, By, PathPatternDraft, same_spread};
 pub(crate) use path_text_tool::{PathTextDraft, Slide, too_long};
+pub(crate) use pattern_flags::{FlagDrag, Flags};
 pub(crate) use pattern_tool::PatternDraft;
 pub(crate) use regions::RegionUi;
 pub(crate) use strokes::StrokeMesh;
@@ -423,8 +425,13 @@ impl AppState {
             self.pattern_input(ui, &resp, rect, settings.units, circular);
             self.refresh_pattern_preview(circular, settings.units);
         } else if self.modify() == Some(Modify::PatternOnPath) {
-            self.path_pattern_input(ui, &resp, rect, settings.units);
-            self.refresh_path_pattern_preview(settings.units);
+            if !self.flag_pointer(ui, &resp, rect, settings.units) {
+                self.path_pattern_input(ui, &resp, rect, settings.units);
+            }
+            // A dragged flag draws its own copies: one rebuild a frame.
+            if self.tools.pattern_flag.is_none() {
+                self.refresh_path_pattern_preview(settings.units);
+            }
         } else if self.modify() == Some(Modify::Calibrate) {
             self.calibrate_input(ui, &resp, rect, settings.units);
         } else if self.modify() == Some(Modify::TextOnPath) {
@@ -461,6 +468,7 @@ impl AppState {
             if !self.brush_size_pointer(ui, &resp, rect)
                 && !self.gradient_pointer(ui, &resp, rect)
                 && !self.offset_edit_pointer(ui, &resp, rect)
+                && !self.flag_pointer(ui, &resp, rect, settings.units)
             {
                 self.offset_note_click(&resp, rect);
                 self.pick_and_select(ui, &resp, rect, settings.units, true);
@@ -473,6 +481,7 @@ impl AppState {
 
         self.brush_drop_input(ui, rect);
         self.refresh_offset_edit();
+        self.refresh_pattern_flags(&resp, rect, settings.units);
         self.sync_machine_profile(settings);
         let painter = painter.with_clip_rect(rect);
         if display.grid {
@@ -504,8 +513,9 @@ impl AppState {
         self.draw_bed(&painter, rect, dark, settings);
         self.draw_stroke_preview(&frame);
         self.draw_stroke_guides(&frame, ui.ctx());
+        let dragged_away = self.flag_hidden();
         let emphasis = |item: &crate::scene::Item| {
-            if item.asleep {
+            if item.asleep || dragged_away.contains(&item.id) {
                 Emphasis::Hidden
             } else if flag_entities.contains(&item.id) {
                 Emphasis::Conflict
@@ -610,6 +620,7 @@ impl AppState {
             self.draw_path_pick(&frame);
         }
         self.draw_slide(&frame);
+        self.draw_pattern_flags(&frame);
         self.draw_gradient_handles(&frame);
         self.draw_brush_size_handle(&frame);
         if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {
@@ -810,6 +821,7 @@ impl AppState {
             self.tools.dragging = false;
             self.rebuild();
         }
+        self.flag_cancel();
         self.view.rubber = None;
         self.tools.pen = None;
         self.selection.hover = None;

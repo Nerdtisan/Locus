@@ -12,10 +12,11 @@
 use crate::settings::Units;
 use crate::state::{AppState, to_display, to_stored};
 use crate::theme::{DragStep, Edit};
+use crate::views::canvas::{BY, By, same_spread};
 use crate::views::icons;
 use egui::{TextEdit, Ui};
 use locus_doc::{
-    Axis, Command, EntityId, LinearDir, Recipe, RecipeId, RecipeKind, Rotation, Spread,
+    Axis, Command, Document, EntityId, LinearDir, Recipe, RecipeId, RecipeKind, Rotation, Spread,
 };
 use std::collections::BTreeMap;
 
@@ -56,6 +57,7 @@ fn fields(kind: &RecipeKind) -> Vec<(&'static str, String)> {
             match spread {
                 Spread::Count(n) => ("count", n.clone()),
                 Spread::Spacing(mm) => ("spacing", mm.clone()),
+                Spread::Percent(p) => ("% of size", p.clone()),
             },
             ("start", start.clone()),
             ("end", end.clone()),
@@ -98,7 +100,7 @@ pub(crate) fn with_field(kind: &RecipeKind, idx: usize, text: String) -> RecipeK
             ..
         } => match idx {
             0 => match spread {
-                Spread::Count(s) | Spread::Spacing(s) => *s = text,
+                Spread::Count(s) | Spread::Spacing(s) | Spread::Percent(s) => *s = text,
             },
             1 => *start = text,
             2 => *end = text,
@@ -125,6 +127,10 @@ fn detail(r: &Recipe, units: Units) -> String {
             spread: Spread::Spacing(mm),
             ..
         } => format!("every {}", mm.trim()),
+        RecipeKind::AlongPath {
+            spread: Spread::Percent(p),
+            ..
+        } => format!("every {}%", p.trim()),
         RecipeKind::Offset { distance, expr, .. } => match expr {
             Some(e) => e.clone(),
             None => units.format_len(*distance),
@@ -193,7 +199,7 @@ impl RecipesView {
                             }
                         });
                     })
-                    .body(|ui| st.editor(ui, *rid, r, units, &mut cmds));
+                    .body(|ui| st.editor(ui, doc, *rid, r, units, &mut cmds));
                 let open = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
@@ -225,6 +231,7 @@ impl RecipesView {
     fn editor(
         &mut self,
         ui: &mut Ui,
+        doc: &Document,
         rid: RecipeId,
         r: &Recipe,
         units: Units,
@@ -255,6 +262,7 @@ impl RecipesView {
                 // A drag over it is one edit, when it is let go (#588).
                 let step = match label {
                     l if l.starts_with("count") => DragStep::count(2.0),
+                    l if l.starts_with('%') => DragStep::count(1.0),
                     l if l.starts_with("angle") => DragStep::degrees(),
                     _ => DragStep::length(units, -1e6),
                 };
@@ -277,7 +285,8 @@ impl RecipesView {
                 }
             });
         }
-        if let Some(kind) = linear_options(ui, &r.kind).or_else(|| path_options(ui, &r.kind)) {
+        if let Some(kind) = linear_options(ui, &r.kind).or_else(|| path_options(ui, doc, r, units))
+        {
             cmds.push(Command::EditRecipe { id: rid, kind });
         }
         if let RecipeKind::Circular {
@@ -364,7 +373,8 @@ pub(crate) fn rotation_box(ui: &mut Ui, value: &mut Rotation) {
 }
 
 /// A pattern on a path's switches (#629), and the kind they change it to.
-fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
+fn path_options(ui: &mut Ui, doc: &Document, r: &Recipe, units: Units) -> Option<RecipeKind> {
+    let kind = &r.kind;
     let mut next = kind.clone();
     let RecipeKind::AlongPath {
         spread,
@@ -376,11 +386,19 @@ fn path_options(ui: &mut Ui, kind: &RecipeKind) -> Option<RecipeKind> {
         return None;
     };
     crate::theme::whole_controls(ui, |ui| {
-        let spacing = matches!(spread, Spread::Spacing(_));
-        match crate::theme::segmented(ui, spacing, &[(false, "Count"), (true, "Spacing")]) {
-            Some(true) if !spacing => *spread = Spread::Spacing("20".to_owned()),
-            Some(false) if spacing => *spread = Spread::Count("6".to_owned()),
-            _ => {}
+        let by = match spread {
+            Spread::Count(_) => By::Count,
+            Spread::Spacing(_) => By::Spacing,
+            Spread::Percent(_) => By::Percent,
+        };
+        if let Some(to) = crate::theme::segmented(ui, by, &BY).filter(|to| *to != by) {
+            // The copies stay where they are, as near as the new way can
+            // say it (#755).
+            *spread = same_spread(doc, kind, &r.sources, to, units).unwrap_or_else(|| match to {
+                By::Count => Spread::Count("6".to_owned()),
+                By::Spacing => Spread::Spacing("20".to_owned()),
+                By::Percent => Spread::Percent("150".to_owned()),
+            });
         }
     });
     crate::theme::whole_controls(ui, |ui| {
@@ -523,7 +541,8 @@ mod tests {
             ui.indent("body", |ui| {
                 ui.indent("deeper", |ui| {
                     let mut cmds = Vec::new();
-                    view.editor(ui, RecipeId::new(1), &r, Units::Mm, &mut cmds);
+                    let doc = locus_doc::Document::new();
+                    view.editor(ui, &doc, RecipeId::new(1), &r, Units::Mm, &mut cmds);
                 });
             });
         });
