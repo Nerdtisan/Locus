@@ -5,6 +5,7 @@
 //! same inline box as an offset's distance, taking `count, spacing` (or
 //! `count, angle`) as numbers or expressions over the parameters.
 
+use super::pattern_flags::Whose;
 use crate::render::Palette;
 use crate::settings::Units;
 use crate::state::{AppState, DimEdit, DimTarget, to_display, to_stored};
@@ -83,7 +84,12 @@ impl AppState {
         let pal = Palette::themed(painter.ctx(), dark);
         let doc = self.doc.sketcher.document();
         let mut hits = Vec::new();
+        // A label sits where its Start flag does: none while the flags show.
+        let flagged = self.tools.pattern_flags.as_ref().map(|f| f.whose);
         for (rid, r) in doc.recipes() {
+            if flagged == Some(Whose::Recipe(*rid)) {
+                continue;
+            }
             let (Some(text), Some(at)) = (label_text(&r.kind, units), anchor(doc, *rid)) else {
                 continue;
             };

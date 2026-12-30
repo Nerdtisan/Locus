@@ -141,6 +141,13 @@ impl PathPatternDraft {
         self.hover.clear();
         self.preview = None;
         self.objects = !selected;
+        self.whole_path();
+    }
+
+    /// Start and End belong to the path they were set on.
+    fn whole_path(&mut self) {
+        self.start = "0".to_owned();
+        self.end = "0".to_owned();
     }
 }
 
@@ -198,7 +205,11 @@ impl AppState {
             return;
         }
         self.doc.notice = None;
-        self.tools.path_pattern.curves = curves;
+        let d = &mut self.tools.path_pattern;
+        if !d.curves.is_empty() && d.curves != curves {
+            d.whole_path();
+        }
+        d.curves = curves;
     }
 
     fn pattern_path_at(&self, curve: EntityId, alone: bool) -> Vec<EntityId> {
@@ -365,6 +376,7 @@ impl AppState {
                     }
                     if x {
                         d.curves.clear();
+                        d.whole_path();
                         d.objects = false;
                     }
                 });

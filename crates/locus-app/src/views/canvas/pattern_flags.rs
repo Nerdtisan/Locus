@@ -19,7 +19,7 @@ use crate::scene::Shape;
 use crate::settings::Units;
 use crate::state::{AppState, to_stored};
 use crate::tools::Tool;
-use egui::{Align2, FontId, Pos2, Rect, Stroke, Vec2 as EVec2};
+use egui::{Align, Align2, FontId, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::path_pattern::{self, Ends};
 use locus_doc::transform::Transform;
 use locus_doc::{Command, EntityId, RecipeId, RecipeKind, path_text};
@@ -67,6 +67,7 @@ pub(crate) struct Flag {
 pub(crate) struct Flags {
     pub start: Flag,
     pub end: Flag,
+    pub whose: Whose,
     /// The one under the pointer or being dragged, which says its value.
     pub named: Option<End>,
 }
@@ -222,7 +223,7 @@ impl AppState {
             .then(|| (Whose::Recipe(rid), r.kind.clone(), r.sources.clone()))
     }
 
-    fn flags_of(&self, kind: &RecipeKind) -> Option<(Ends, Flags)> {
+    fn flags_of(&self, whose: Whose, kind: &RecipeKind) -> Option<(Ends, Flags)> {
         let ends = path_pattern::ends(self.doc.sketcher.document(), kind)?;
         let flag = |s: f64, mm: f64| {
             let (at, along) = point_at(&ends.path, s);
@@ -231,6 +232,7 @@ impl AppState {
         let flags = Flags {
             start: flag(ends.start_at, ends.start),
             end: flag(ends.end_at, ends.end),
+            whose,
             named: None,
         };
         Some((ends, flags))
@@ -455,12 +457,35 @@ impl AppState {
         };
         match drag.whose {
             Whose::Recipe(id) if drag.kind != drag.before => {
-                self.apply_reporting(&Command::EditRecipe {
+                let done = self.apply_reporting(&Command::EditRecipe {
                     id,
                     kind: drag.kind,
-                })
+                });
+                self.keep_a_copy_selected(id);
+                done
             }
             _ => false,
+        }
+    }
+
+    /// The flags show for a selected copy. If the drag took away every one
+    /// that was selected, take the last copy there is.
+    fn keep_a_copy_selected(&mut self, id: RecipeId) {
+        let doc = self.doc.sketcher.document();
+        let Some(r) = doc.recipe(id) else {
+            return;
+        };
+        if self
+            .selection
+            .items
+            .iter()
+            .any(|e| doc.driven_by(e) == Some(id))
+        {
+            return;
+        }
+        let last = (0..r.active).rev().find(|k| r.is_live(*k));
+        if let Some(copy) = last.and_then(|k| r.pool.get(k)) {
+            self.selection.items.set_all(copy.clone());
         }
     }
 
@@ -526,12 +551,12 @@ impl AppState {
         units: Units,
     ) {
         let drag = self.tools.pattern_flag.as_ref();
-        let kind = drag
-            .map(|d| d.kind.clone())
-            .or_else(|| self.flag_target(units).map(|t| t.1));
+        let target = drag
+            .map(|d| (d.whose, d.kind.clone()))
+            .or_else(|| self.flag_target(units).map(|t| (t.0, t.1)));
         let held = drag.map(|d| d.end);
-        self.tools.pattern_flags = kind.and_then(|kind| {
-            let (_, mut flags) = self.flags_of(&kind)?;
+        self.tools.pattern_flags = target.and_then(|(whose, kind)| {
+            let (_, mut flags) = self.flags_of(whose, &kind)?;
             flags.named =
                 held.or_else(|| resp.hover_pos().and_then(|p| self.flag_at(&flags, p, rect)));
             Some(flags)
@@ -559,9 +584,16 @@ impl AppState {
             };
             p.circle(head, HEAD_PT, fill, Stroke::new(2.0, c));
             if flags.named == Some(end) {
+                // Outwards from the path, past the head.
+                let out = (head - at).normalized();
+                let side = |v: f32| match v {
+                    v if v > 0.4 => Align::Min,
+                    v if v < -0.4 => Align::Max,
+                    _ => Align::Center,
+                };
                 p.text(
-                    head + EVec2::new(GRAB_PT + 4.0, 0.0),
-                    Align2::LEFT_CENTER,
+                    head + out * (HEAD_PT + 4.0),
+                    Align2([side(out.x), side(out.y)]),
                     format!("{} {}", end.name(), frame.units.format_len(f.mm)),
                     FontId::monospace(13.0),
                     frame.pal.hover,
