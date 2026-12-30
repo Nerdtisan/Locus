@@ -11269,6 +11269,7 @@ mod clicks {
         /// dots: box off, ticked, slots, and nothing when none fit.
         #[test]
         fn the_line_under_fill_says_what_is_cut() {
+            use locus_doc::halftone::DotPattern::{Circle, Line};
             let (mut rig, [a, _]) = rig();
             assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetLayerProps {
                 id: locus_doc::Document::default_layer(),
@@ -11297,7 +11298,6 @@ mod clicks {
                     .filter(|s| s == off || s == holes || s == slots || s.contains("on screen only"))
                     .collect::<Vec<_>>()
             };
-            use locus_doc::halftone::DotPattern::{Circle, Line};
             assert_eq!(lines(false, Circle, 0.5), [off]);
             assert_eq!(lines(true, Circle, 0.5), [holes]);
             assert_eq!(lines(true, Line, 0.5), [slots]);
