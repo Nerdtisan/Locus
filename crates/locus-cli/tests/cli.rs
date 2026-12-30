@@ -87,6 +87,33 @@ fn export_svg_matches_golden() {
     assert_eq!(got, golden);
 }
 
+/// #883: the export of a joined shape with holes is as it was when holes
+/// already cut were still subtracted.
+#[test]
+fn a_joined_shape_with_holes_exports_as_before() {
+    let out_path = scratch("joined-holes.svg");
+    let f = fixture("../../../locus-doc/tests/fixtures/v58/joined-holes.locus");
+    let out = cli(&[
+        s("export"),
+        f.as_os_str(),
+        s("--format"),
+        s("svg"),
+        s("--force"),
+        s("--out"),
+        out_path.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = std::fs::read_to_string(&out_path).unwrap();
+    let golden = std::fs::read_to_string(fixture("joined-holes.svg"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(got, golden);
+}
+
 #[test]
 fn missing_file_fails_without_echoing_the_path() {
     let missing = scratch("does-not-exist.locus");

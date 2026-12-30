@@ -17,7 +17,7 @@ use crate::error::DocError;
 use crate::ids::{BooleanId, EntityId};
 use crate::style::Style;
 use locus_geom::{EXPORT_TOL, Vec2};
-use locus_region::{Area, BoolOp, Loop, Region, RegionKey, boolean};
+use locus_region::{Area, BoolOp, Loop, Region, RegionKey, SNAP, boolean};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -335,7 +335,11 @@ pub(crate) fn add_results(
     doc: &Document,
     outlines: &crate::follow::Outlines,
     regions: &mut Vec<Region>,
-) {
+) -> BTreeMap<BooleanId, Area> {
+    // What the picks of each make, before its holes are cut, for a caller
+    // that wants that too (#883). Not for one made from another's result:
+    // letters may cut that differently once the results are regions.
+    let mut unions = BTreeMap::new();
     let mut pending: BTreeMap<BooleanId, &Boolean> = doc
         .booleans()
         .iter()
@@ -343,7 +347,7 @@ pub(crate) fn add_results(
         .map(|(id, b)| (*id, b))
         .collect();
     if pending.is_empty() {
-        return;
+        return unions;
     }
     // Letters cut out of the sources (#564), as `Sketcher` evaluates them.
     let cut = crate::text_regions::cut_out(doc, regions);
@@ -384,6 +388,9 @@ pub(crate) fn add_results(
                     .map(|r| r.to_area().loops)
             });
             if let Ok(mut area) = found {
+                if uses(doc, b).next().is_none() {
+                    unions.insert(id, area.clone());
+                }
                 if let Some(m) = met.get(&id) {
                     area = crate::holes::applied(area, m);
                 }
@@ -394,6 +401,7 @@ pub(crate) fn add_results(
     debug_assert_eq!(regions.len(), base);
     regions.extend(added);
     regions.sort_by(|a, b| a.key.cmp(&b.key));
+    unions
 }
 
 /// The booleans with a result that have none now, as
@@ -662,6 +670,58 @@ fn replaced_where(
     replaced
 }
 
+/// An area's edges by the left of their boxes, to ask many faces whether
+/// they lie in it.
+struct Outline<'a> {
+    area: &'a Area,
+    edges: Vec<locus_geom::Aabb>,
+    widest: f64,
+}
+
+/// A face smaller than this is left to the boolean, which may drop it.
+const SLIVER: f64 = 1e-3;
+
+impl<'a> Outline<'a> {
+    fn of(area: &'a Area) -> Self {
+        let mut edges: Vec<_> = area.edges().map(|e| e.seg.bbox()).collect();
+        edges.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        let widest = edges.iter().map(|b| b.max.x - b.min.x).fold(0.0, f64::max);
+        Self {
+            area,
+            edges,
+            widest,
+        }
+    }
+
+    /// Whether more than half of `r` lies in the area. A face whose box no
+    /// edge comes near is all in or all out, and needs no boolean: on a
+    /// traced drawing that is nearly every face, at half a second (#883).
+    fn holds_most(&self, r: &Region) -> bool {
+        let size = r.area().abs();
+        if size > SLIVER
+            && let Some(around) = r.outer.bbox()
+            && !self.reaches(around)
+            && let Some(e) = r.outer.edges.first()
+        {
+            return self.area.contains(e.seg.start());
+        }
+        boolean(&r.to_area(), self.area, BoolOp::Intersect).area() > 0.5 * size
+    }
+
+    /// Whether an edge's box comes within SNAP of `x`.
+    fn reaches(&self, x: locus_geom::Aabb) -> bool {
+        let from = self
+            .edges
+            .partition_point(|y| y.min.x < x.min.x - self.widest - SNAP);
+        self.edges[from..]
+            .iter()
+            .take_while(|y| y.min.x <= x.max.x + SNAP)
+            .any(|y| {
+                y.max.x >= x.min.x - SNAP && y.min.y <= x.max.y + SNAP && y.max.y >= x.min.y - SNAP
+            })
+    }
+}
+
 /// Booleans whose sources an edit lost (#645), each with its sources moved
 /// to where they are now. A source is keyed by the curves that bound it, so
 /// an edit that moves a curve (a drag, a Bézier handle) or adds one across
@@ -723,14 +783,11 @@ pub(crate) fn carry(
                 && b.min.y <= old_box.max.y
                 && old_box.min.y <= b.max.y
         };
+        let outline = Outline::of(&old_area);
         let to: Vec<RegionKey> = open
             .iter()
             .filter(|(r, l)| {
-                *l == layer && r.outer.bbox().is_some_and(near) && {
-                    let size = r.area().abs();
-                    let inside = boolean(&r.to_area(), &old_area, BoolOp::Intersect).area();
-                    inside > 0.5 * size
-                }
+                *l == layer && r.outer.bbox().is_some_and(near) && outline.holds_most(r)
             })
             .map(|(r, _)| r.key.clone())
             .collect();
@@ -842,6 +899,49 @@ fn own_faces(doc: &Document, key: &RegionKey) -> Option<(Vec<Region>, Option<cra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn square(x: f64, y: f64, side: f64) -> Area {
+        let at = |dx: f64, dy: f64| Vec2::new(x + dx * side, y + dy * side);
+        let p = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)];
+        Area {
+            loops: vec![Loop {
+                edges: (0..4)
+                    .map(|i| locus_region::Edge {
+                        seg: locus_region::Seg::Line {
+                            a: p[i],
+                            b: p[(i + 1) % 4],
+                        },
+                        source: 1 + i as u64,
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    proptest::proptest! {
+        /// #883: the faces told without a boolean are told as it would.
+        #[test]
+        fn holding_most_of_a_face_agrees_with_the_boolean(
+            gap in (0..8u32, 0..8u32, 1..4u32),
+            faces in proptest::collection::vec((0..12u32, 0..12u32, 1..5u32), 1..8),
+        ) {
+            let at = |(x, y, s): (u32, u32, u32)| {
+                square(f64::from(x) * 5.0, f64::from(y) * 5.0, f64::from(s) * 5.0)
+            };
+            let area = boolean(&square(10.0, 10.0, 40.0), &at(gap), BoolOp::Subtract);
+            let outline = Outline::of(&area);
+            for f in faces {
+                let face = at(f);
+                let r = Region {
+                    key: RegionKey { bounds: vec![1], index: 0 },
+                    outer: face.loops[0].clone(),
+                    holes: Vec::new(),
+                };
+                let inside = boolean(&face, &area, BoolOp::Intersect).area();
+                proptest::prop_assert_eq!(outline.holds_most(&r), inside > 0.5 * r.area(), "{:?}", f);
+            }
+        }
+    }
     use locus_geom::{Circle, Line, Vec2};
     use locus_region::{Curve, Shape, detect};
 
