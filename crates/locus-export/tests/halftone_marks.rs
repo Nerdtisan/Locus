@@ -3,7 +3,7 @@
 //! layer (SPEC §6.3, §7, §8).
 #![allow(clippy::unwrap_used)]
 
-use locus_doc::halftone::{Halftone, Tone};
+use locus_doc::halftone::{DotPattern, Halftone, Tone};
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{
     Command, Document, Editor, EngraveMode, EngraveParams, Geom, LayerProps, Operation,
@@ -244,4 +244,134 @@ fn line_mode_leaves_the_dots_out_and_line_fill_traces_them() {
         .filter(|s| matches!(s.shape, Shape::Arc(a) if a.center.length() < 1e-6))
         .count();
     assert!(traced >= 2, "{traced}");
+}
+
+/// Horizontal lines of `largest` wide, 2 mm apart.
+fn strips(tone: Tone, smallest: f64, largest: f64) -> Halftone {
+    Halftone {
+        pattern: DotPattern::Line,
+        tone,
+        smallest,
+        ..halftone(2.0, largest)
+    }
+}
+
+/// The lines inside the disc's outline: each open path's ends.
+fn open_lines(p: &Prepared) -> Vec<(Vec2, Vec2)> {
+    paths(p)
+        .iter()
+        .filter(|p| !p.closed)
+        .map(|p| (p.start(), p.end()))
+        .collect()
+}
+
+#[test]
+fn a_strip_thinner_than_the_pen_is_one_line_and_rows_go_back_and_forth() {
+    let ed = discs(&[(0.0, Some(strips(Tone::Even, 0.0, 0.1)))], Operation::Draw);
+    let p = plotted(&ed, false);
+    clean(&p);
+    assert!(said(&p, "halftone lines drawn as one touch"));
+    let mut lines = open_lines(&p);
+    // One for each row, and nothing but them and the outline.
+    assert_eq!(lines.len() + 1, paths(&p).len());
+    lines.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    assert!(lines.len() >= 9, "{}", lines.len());
+    for pair in lines.windows(2) {
+        assert!((pair[1].0.y - pair[0].0.y - 2.0).abs() < 1e-6, "{pair:?}");
+        assert!(
+            (pair[0].1.x - pair[0].0.x) * (pair[1].1.x - pair[1].0.x) < 0.0,
+            "{pair:?}"
+        );
+    }
+}
+
+#[test]
+fn a_fading_strip_has_no_bare_part_and_no_doubled_stretch() {
+    let ed = discs(&[(0.0, Some(strips(Tone::Linear, 0.1, 1.6)))], Operation::Draw);
+    let p = plotted(&ed, false);
+    let inked = |q: Vec2| {
+        paths(&p).iter().flat_map(|p| &p.segs).any(|s| match s.shape {
+            Shape::Line(l) => {
+                let d = l.b - l.a;
+                let t = ((q - l.a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                q.distance(l.a + d * t) <= 0.2 + 0.02
+            }
+            _ => false,
+        })
+    };
+    // Where each segment along the row crosses x, near the middle row.
+    let crossing = |x: f64| -> Vec<f64> {
+        paths(&p)
+            .iter()
+            .flat_map(|p| &p.segs)
+            .filter_map(|s| {
+                let Shape::Line(l) = s.shape else { return None };
+                // Not the fill's 45 degree lines.
+                if (l.b.y - l.a.y).abs() > 0.2 * (l.b.x - l.a.x).abs() {
+                    return None;
+                }
+                let t = (x - l.a.x) / (l.b.x - l.a.x);
+                let y = l.a.y + (l.b.y - l.a.y) * t;
+                ((0.0..=1.0).contains(&t) && y.abs() < 1.0).then_some(y)
+            })
+            .collect()
+    };
+    let mut doubled = 0;
+    for k in -18..=18 {
+        let x = f64::from(k) * 0.5 + 0.013;
+        assert!(inked(Vec2::new(x, 0.0)), "bare at {x}");
+        let mut ys = crossing(x);
+        ys.sort_by(f64::total_cmp);
+        doubled += usize::from(ys.windows(2).any(|w| w[1] - w[0] < 0.02));
+    }
+    // Only where the two parts meet.
+    assert!(doubled <= 1, "{doubled}");
+}
+
+#[test]
+fn a_dot_cut_thinner_than_the_pen_is_one_touch() {
+    // A 6.7 x 6 rectangle: the diamonds at x = ±4 keep a tip 0.15 mm deep.
+    let mut ed = Editor::new(Document::new());
+    let (x, y) = (3.35, 3.0);
+    let corners = [(-x, -y), (x, -y), (x, y), (-x, y)];
+    let points = corners.map(|(x, y)| {
+        add(
+            &mut ed,
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        )
+    });
+    for i in 0..4 {
+        add(
+            &mut ed,
+            Geom::Line {
+                start: points[i],
+                end: points[(i + 1) % 4],
+            },
+        );
+    }
+    let regions = locus_doc::regions::regions(ed.document())
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    ed.apply(&Command::SetRegionFill {
+        regions,
+        fill: Some(RegionFill {
+            halftone: Some(Box::new(Halftone {
+                pattern: DotPattern::Diamond,
+                ..halftone(2.0, 1.6)
+            })),
+            ..RegionFill::colour([200, 0, 0])
+        }),
+    })
+    .unwrap();
+    let p = plotted(&ed, false);
+    assert!(said(&p, "6 halftone dots drawn as one touch"));
+    let at_the_edge: Vec<&ExportPath> = paths(&p)
+        .iter()
+        .filter(|p| p.segs.iter().all(|s| s.shape.bbox().min.x.abs() > 3.0))
+        .filter(|p| is_touch(p))
+        .collect();
+    assert_eq!(at_the_edge.len(), 6);
 }

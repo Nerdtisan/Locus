@@ -342,12 +342,13 @@ impl AppState {
                 continue;
             };
             let c = counts.get_or_insert_default();
-            if note.pen {
-                c.drawn += note.dots;
+            let n = if note.pen {
                 c.outlines |= layer.plot_fill != locus_doc::PlotFill::OutlineHatch;
+                &mut c.drawn
             } else {
-                c.engraved += note.dots;
-            }
+                &mut c.engraved
+            };
+            n[usize::from(note.lines)] += note.dots;
             c.touched += note.touched;
             c.single += note.single;
         }
@@ -431,8 +432,9 @@ type MarkStamp = (HoleStamp, Option<u64>);
 /// The dots of the selected halftones that a pen draws or an engraver marks.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct MarkCounts {
-    pub drawn: usize,
-    pub engraved: usize,
+    /// Dots, then lines.
+    pub drawn: [usize; 2],
+    pub engraved: [usize; 2],
     /// No wider than the pen: one touch each.
     pub touched: usize,
     /// No hatch line crosses them: one line each.
@@ -444,11 +446,13 @@ pub(crate) struct MarkCounts {
 impl MarkCounts {
     /// The lines said under the fields.
     pub(crate) fn said(&self) -> Vec<String> {
-        let dots = |n: usize| format!("{n} dot{}", if n == 1 { "" } else { "s" });
         let mut out = Vec::new();
         for (n, to) in [(self.drawn, "draw"), (self.engraved, "engrave")] {
-            if n > 0 {
-                out.push(format!("{} to {to}.", dots(n)));
+            for (n, one) in n.into_iter().zip(["dot", "line"]) {
+                if n > 0 {
+                    let s = if n == 1 { "" } else { "s" };
+                    out.push(format!("{n} {one}{s} to {to}."));
+                }
             }
         }
         if self.touched > 0 {

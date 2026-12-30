@@ -430,11 +430,24 @@ fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
                 message,
             });
         };
-        let dots = |n: usize| if n == 1 { "dot" } else { "dots" };
+        let kind = match (
+            l.dot_notes.iter().any(|n| n.lines),
+            l.dot_notes.iter().any(|n| !n.lines),
+        ) {
+            (true, false) => "lines",
+            (true, true) => "dots and lines",
+            _ => "dots",
+        };
+        // "3 halftone lines"; of both kinds, one of either is a dot.
+        let dots = |n: usize| match (n, kind) {
+            (1, "lines") => "line",
+            (1, _) => "dot",
+            _ => kind,
+        };
         if l.dot_notes.iter().any(|n| !n.pen) {
             say(
                 Severity::Info,
-                "halftone: only the dots are engraved".to_owned(),
+                format!("halftone: only the {kind} are engraved"),
             );
         }
         let touched: usize = l.dot_notes.iter().map(|n| n.touched).sum();
@@ -457,9 +470,10 @@ fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
         if l.dot_notes.iter().any(|n| n.over && n.pen) {
             say(
                 Severity::Warning,
-                "too many lines to fill the halftone dots: some are outlines only; use a wider \
-                 pen in the machine profile, or a larger spacing"
-                    .to_owned(),
+                format!(
+                    "too many lines to fill the halftone {kind}: some are outlines only; use a \
+                     wider pen in the machine profile, or a larger spacing"
+                ),
             );
         }
         if l.dot_notes.iter().any(|n| n.over && !n.pen) {

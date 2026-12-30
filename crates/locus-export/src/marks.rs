@@ -10,14 +10,14 @@
 
 use crate::ops::{Fillable, MAX_HATCH_LINES, crossings, rings, scan};
 use crate::pipeline::{
-    DotFill, DotNote, ExportLayer, ExportModel, ExportPath, Paint, PathSeg, Shape, dot_fill,
+    Dot, DotFill, DotNote, ExportLayer, ExportModel, ExportPath, Paint, PathSeg, Shape, dot_fill,
     loop_path,
 };
 use crate::plot::{Job, MAX_PLOT_LINES};
 use locus_doc::{Cap, EngraveMode, EngraveParams, EntityId, LayerId, Operation, Overlap, PlotFill};
 use locus_geom::{Circle, Line, Vec2};
-use locus_region::{Area, Loop, Seg};
-use locus_stroke::{Chain, LineStyle};
+use locus_region::{Area, Edge, Loop, Seg};
+use locus_stroke::LineStyle;
 
 /// One touch of the pen or beam: a line this long, mm (one HPGL unit). A path
 /// of no length is dropped by many programs.
@@ -76,14 +76,16 @@ pub fn dot_note(
     }
 }
 
-/// The rows of a region's dots, every other one run backwards.
-fn back_and_forth(fill: &DotFill) -> impl Iterator<Item = &Vec<Loop>> {
+/// The rows of a region's dots, every other one run backwards; whether this
+/// one is.
+fn back_and_forth(fill: &DotFill) -> impl Iterator<Item = (bool, &Dot)> {
     fill.rows.iter().enumerate().flat_map(|(i, row)| {
-        let mut row: Vec<&Vec<Loop>> = row.iter().collect();
-        if i % 2 == 1 {
+        let back = i % 2 == 1;
+        let mut row: Vec<&Dot> = row.iter().collect();
+        if back {
             row.reverse();
         }
-        row
+        row.into_iter().map(move |d| (back, d))
     })
 }
 
@@ -242,9 +244,13 @@ fn draw(
     };
     let mut note = note(fill, true);
     let mut out = Vec::new();
-    for dot in back_and_forth(fill) {
+    for (back, dot) in back_and_forth(fill) {
         note.dots += 1;
-        if let Some(r) = round(dot) {
+        if !dot.spine.is_empty() {
+            strip(&job, dot, back, left, &mut note, &mut out);
+            continue;
+        }
+        if let Some(r) = round(&dot.loops) {
             if 2.0 * r.inner <= pen {
                 note.touched += 1;
                 out.push(touch(r.centre, entity, Some(paint.clone())));
@@ -273,41 +279,225 @@ fn draw(
             }
             continue;
         }
-        // Cut by the outline, or a strip: as a wide stroke is drawn (#578),
-        // its edge traced where it is narrower than the pen.
-        let area = Area { loops: dot.clone() };
-        let edge = dot
-            .iter()
-            .map(|l| Chain {
-                segs: l.edges.iter().map(|e| e.seg).collect(),
-                closed: true,
-            })
-            .collect();
-        let before = out.len();
-        if let Some(made) = job.area(&area, Some(edge), true) {
-            out.extend(made.lines);
-            match made.hatch {
-                Some(h) if h.len() <= *left => {
-                    *left -= h.len();
-                    out.extend(h);
-                }
-                _ => note.over = true,
-            }
-        }
-        if out.len() == before
-            && let Some(at) = inside(&area)
-        {
+        // Cut by the outline: as a wide stroke is filled (#578).
+        let area = Area {
+            loops: dot.loops.clone(),
+        };
+        if !wide(&job, &area, left, &mut note, &mut out) {
             note.touched += 1;
-            out.push(touch(at, entity, Some(paint.clone())));
+            out.extend(narrow(&area, pen, entity, &paint));
         }
     }
     (out, note)
+}
+
+/// `area` as outline and hatch. False when it is nowhere wider than the pen,
+/// and nothing was drawn.
+fn wide(
+    job: &Job<'_>,
+    area: &Area,
+    left: &mut usize,
+    note: &mut DotNote,
+    out: &mut Vec<ExportPath>,
+) -> bool {
+    let Some(made) = job.area(area, None, false) else {
+        return false;
+    };
+    if made.lines.is_empty() {
+        return false;
+    }
+    out.extend(made.lines);
+    match made.hatch {
+        Some(h) if h.len() <= *left => {
+            *left -= h.len();
+            out.extend(h);
+        }
+        _ => note.over = true,
+    }
+    true
+}
+
+/// A piece thinner than the pen everywhere: one line along it where it is
+/// longer than the pen, else one touch. Never its two edges.
+fn narrow(area: &Area, pen: f64, entity: EntityId, paint: &Paint) -> Vec<ExportPath> {
+    let points: Vec<Vec2> = area
+        .loops
+        .first()
+        .map(|l| l.flatten(TOUCH))
+        .unwrap_or_default();
+    // Its length and direction: the two points farthest apart.
+    let step = points.len().div_ceil(128).max(1);
+    let few: Vec<Vec2> = points.iter().copied().step_by(step).collect();
+    let (length, along) = few
+        .iter()
+        .flat_map(|a| few.iter().map(move |b| *b - *a))
+        .map(|d| (d.length(), d))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((0.0, Vec2::ZERO));
+    if length > pen {
+        let mut lines = middle_line(area, along.y.atan2(along.x), entity);
+        for p in &mut lines {
+            p.paint = Some(paint.clone());
+        }
+        return lines;
+    }
+    inside(area)
+        .map(|at| touch(at, entity, Some(paint.clone())))
+        .into_iter()
+        .collect()
+}
+
+/// A stretch of a strip: its points and widths.
+type Run = Vec<(Vec2, f64)>;
+
+/// A strip's middle, cut where it becomes as thin as `limit`: each run, and
+/// whether it is wider.
+fn runs(spine: &[(Vec2, f64)], limit: f64) -> Vec<(bool, Run)> {
+    let mut out: Vec<(bool, Run)> = Vec::new();
+    let mut add = |is: bool, a: (Vec2, f64), b: (Vec2, f64)| match out.last_mut() {
+        Some((was, run)) if *was == is => run.push(b),
+        _ => out.push((is, vec![a, b])),
+    };
+    for pair in spine.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (from, to) = (a.1 > limit, b.1 > limit);
+        if from == to {
+            add(from, a, b);
+        } else {
+            let t = (limit - a.1) / (b.1 - a.1);
+            let m = (a.0 + (b.0 - a.0) * t, limit);
+            add(from, a, m);
+            add(to, m, b);
+        }
+    }
+    out
+}
+
+/// The strip along `run`.
+fn band(run: &[(Vec2, f64)]) -> Option<Area> {
+    let (first, last) = (run.first()?, run.last()?);
+    let n = (last.0 - first.0).normalized(1e-9)?.perp();
+    // Right side out, then back along the left: counter-clockwise.
+    let points: Vec<Vec2> = run
+        .iter()
+        .map(|&(p, w)| p - n * (w / 2.0))
+        .chain(run.iter().rev().map(|&(p, w)| p + n * (w / 2.0)))
+        .collect();
+    let edges = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .filter(|(a, b)| a.distance(**b) > locus_region::SNAP)
+        .map(|(a, b)| Edge {
+            seg: Seg::Line { a: *a, b: *b },
+            source: 0,
+        })
+        .collect();
+    Some(Area {
+        loops: vec![Loop { edges }],
+    })
+}
+
+/// The stretches of the line `a`..`b` inside `area`, in order.
+fn within(area: &Area, a: Vec2, b: Vec2) -> Vec<(Vec2, Vec2)> {
+    let Some(along) = (b - a).normalized(1e-9) else {
+        return Vec::new();
+    };
+    let line = Line::new(a, b);
+    let length = a.distance(b);
+    let mut at: Vec<f64> = area
+        .edges()
+        .flat_map(|e| crossings(&line, &e.seg))
+        .map(|p| (p - a).dot(along))
+        .filter(|t| *t > 1e-9 && *t < length - 1e-9)
+        .chain([0.0, length])
+        .collect();
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+    let mut out: Vec<(Vec2, Vec2)> = Vec::new();
+    for t in at.windows(2) {
+        let (p, q) = (a + along * t[0], a + along * t[1]);
+        if !area.contains((p + q) * 0.5) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1.distance(p) < 1e-9 => last.1 = q,
+            _ => out.push((p, q)),
+        }
+    }
+    out
+}
+
+/// A strip as a pen draws it: outline and hatch where it is wider than the
+/// pen, one line along its middle where it isn't. `back` runs that line the
+/// other way, so the pen comes back along the next row.
+fn strip(
+    job: &Job<'_>,
+    dot: &Dot,
+    back: bool,
+    left: &mut usize,
+    note: &mut DotNote,
+    out: &mut Vec<ExportPath>,
+) {
+    let (pen, entity) = (job.pen, job.entity);
+    // Under one plotter unit wider than the pen, an outline's two sides
+    // would be the same line.
+    let mut stretches = runs(&dot.spine, pen + TOUCH);
+    if back {
+        stretches.reverse();
+    }
+    // Each piece the outline leaves of the strip.
+    for outer in dot.loops.iter().filter(|l| l.area() > 0.0) {
+        let loops = std::iter::once(outer)
+            .chain(dot.loops.iter().filter(|h| {
+                h.area() < 0.0 && h.edges.first().is_some_and(|e| outer.winding(e.seg.at(0.5)) != 0)
+            }))
+            .cloned()
+            .collect();
+        let piece = Area { loops };
+        let before = out.len();
+        let mut broad = false;
+        for (is_wide, run) in &stretches {
+            if *is_wide {
+                let Some(part) = band(run) else { continue };
+                let part = locus_region::boolean(&part, &piece, locus_region::BoolOp::Intersect);
+                broad |= wide(job, &part, left, note, out);
+                continue;
+            }
+            let (Some(first), Some(last)) = (run.first(), run.last()) else {
+                continue;
+            };
+            let mut lines = within(&piece, first.0, last.0);
+            if back {
+                lines.reverse();
+                for l in &mut lines {
+                    *l = (l.1, l.0);
+                }
+            }
+            out.extend(lines.into_iter().map(|(a, b)| ExportPath {
+                segs: vec![PathSeg {
+                    entity,
+                    shape: Shape::Line(Line::new(a, b)),
+                    reversed: false,
+                }],
+                closed: false,
+                paint: Some(job.paint.clone()),
+            }));
+        }
+        // Only a middle line, or cut too thin beside its middle.
+        if !broad {
+            note.touched += 1;
+            if out.len() == before {
+                out.extend(narrow(&piece, pen, entity, job.paint));
+            }
+        }
+    }
 }
 
 fn note(fill: &DotFill, pen: bool) -> DotNote {
     DotNote {
         entities: fill.entities.clone(),
         pen,
+        lines: fill.lines,
         dots: 0,
         touched: 0,
         single: 0,
@@ -371,7 +561,8 @@ fn engrave(
     let mut note = note(fill, false);
     let mut out = Vec::new();
     let angle = p.hatch_angle.to_radians();
-    for dot in back_and_forth(fill) {
+    for (_, dot) in back_and_forth(fill) {
+        let dot = &dot.loops;
         note.dots += 1;
         // A dot this wide has lines across it whatever the settings.
         if counting && round(dot).is_some_and(|r| r.inner >= p.hatch_spacing) {

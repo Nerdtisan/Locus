@@ -2491,9 +2491,20 @@ pub struct DotFill {
     pub entities: Vec<EntityId>,
     /// The fill's colour.
     pub colour: [u8; 3],
-    /// Grid rows of dots, each dot's loops (a region's hole inside a dot
-    /// makes more than one). A line pattern's row is its strips.
-    pub rows: Vec<Vec<Vec<locus_region::Loop>>>,
+    /// Grid rows of dots. A line pattern's row is its strips.
+    pub rows: Vec<Vec<Dot>>,
+    /// A line pattern, so the words say lines.
+    pub lines: bool,
+}
+
+/// One dot, or one strip of a line pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dot {
+    /// What is painted: more than one loop when the outline splits it, or
+    /// a region's hole lies inside it.
+    pub loops: Vec<locus_region::Loop>,
+    /// A strip's middle and its width along it, before the outline cuts it.
+    pub spine: Vec<(Vec2, f64)>,
 }
 
 /// What became of one region's dots on a layer that draws or engraves them.
@@ -2503,6 +2514,8 @@ pub struct DotNote {
     pub entities: Vec<EntityId>,
     /// Drawn with a pen, else engraved.
     pub pen: bool,
+    /// A line pattern: the counts are of lines.
+    pub lines: bool,
     /// Dots (or strips) marked.
     pub dots: usize,
     /// No wider than the pen: one touch.
@@ -2760,7 +2773,10 @@ fn collect_fills(
 pub(crate) fn dot_fill(dots: &crate::halftone::Dots, outline: &[ExportPath], colour: [u8; 3]) -> DotFill {
     let dot = |k: usize| {
         let from = k.checked_sub(1).and_then(|k| dots.ends.get(k));
-        dots.loops[from.copied().unwrap_or(0)..dots.ends[k]].to_vec()
+        Dot {
+            loops: dots.loops[from.copied().unwrap_or(0)..dots.ends[k]].to_vec(),
+            spine: dots.spines.get(k).cloned().unwrap_or_default(),
+        }
     };
     let mut from = 0;
     let rows = dots
@@ -2777,6 +2793,7 @@ pub(crate) fn dot_fill(dots: &crate::halftone::Dots, outline: &[ExportPath], col
         entities: outline.iter().flat_map(ExportPath::entities).collect(),
         colour,
         rows,
+        lines: !dots.spines.is_empty(),
     }
 }
 

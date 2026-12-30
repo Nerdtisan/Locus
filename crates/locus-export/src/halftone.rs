@@ -105,6 +105,9 @@ pub struct Dots {
     pub count: usize,
     /// Where each grid row ends in `ends`, so a machine can go back and forth.
     pub rows: Vec<usize>,
+    /// A line pattern: the middle of each strip in `ends`, as points and the
+    /// strip's width at each, straight between them. Empty for dots.
+    pub spines: Vec<Vec<(Vec2, f64)>>,
 }
 
 /// The grid: page = origin + x·gx + y·gy.
@@ -798,6 +801,8 @@ fn lines(
                     &mut out.loops,
                 ) {
                     out.ends.push(out.loops.len());
+                    out.spines
+                        .push(run.iter().map(|&(x, w)| (grid.page(x, y), 2.0 * w)).collect());
                 }
             }
             run.clear();

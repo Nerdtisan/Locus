@@ -966,11 +966,13 @@ impl AppState {
         }
         if let Some(m) = marks {
             let drawn = if m.outlines {
-                DOTS_OUTLINED
+                [DOTS_OUTLINED, LINES_OUTLINED]
             } else {
-                DOTS_DRAWN
+                [DOTS_DRAWN, LINES_DRAWN]
             };
-            for (some, note) in [(m.drawn, drawn), (m.engraved, DOTS_ENGRAVED)] {
+            let said = drawn.into_iter().zip(m.drawn);
+            let engraved = [DOTS_ENGRAVED, LINES_ENGRAVED].into_iter().zip(m.engraved);
+            for (note, some) in said.chain(engraved) {
                 if some > 0 {
                     notes.push((note.to_owned(), false));
                 }
@@ -1407,6 +1409,9 @@ const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out 
 const DOTS_DRAWN: &str = "The dots are drawn with the pen.";
 const DOTS_OUTLINED: &str = "Each dot's outline is drawn with the pen.";
 const DOTS_ENGRAVED: &str = "The dots are engraved. Their colour isn't exported.";
+const LINES_DRAWN: &str = "The lines are drawn with the pen.";
+const LINES_OUTLINED: &str = "Each line's outline is drawn with the pen.";
+const LINES_ENGRAVED: &str = "The lines are engraved. Their colour isn't exported.";
 const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
 const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
 
