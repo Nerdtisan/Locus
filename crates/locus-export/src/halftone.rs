@@ -72,9 +72,9 @@ impl std::fmt::Display for Refused {
         match self {
             Self::TooMany(e) => e.fmt(f),
             Self::NoRoom => f.write_str("no dots fit at this spacing and angle"),
-            Self::NoRoomForHoles => f.write_str(
-                "no room for holes: make the spacing larger or keep less between them",
-            ),
+            Self::NoRoomForHoles => {
+                f.write_str("no room for holes: make the spacing larger or keep less between them")
+            }
         }
     }
 }

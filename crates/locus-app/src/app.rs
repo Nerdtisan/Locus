@@ -11233,23 +11233,32 @@ mod clicks {
             let h = fill.halftone.as_mut().unwrap();
             h.cut_holes = true;
             h.keep = h.spacing;
-            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetRegionFill {
-                regions: vec![a.clone()],
-                fill: Some(fill),
-            }));
-            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetLayerProps {
-                id: locus_doc::Document::default_layer(),
-                props: locus_doc::LayerProps {
-                    operation: Some(locus_doc::OperationKind::Cut.default_operation()),
-                    ..Default::default()
-                },
-            }));
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetRegionFill {
+                        regions: vec![a.clone()],
+                        fill: Some(fill),
+                    })
+            );
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
             for _ in 0..4 {
                 rig.frame(Vec::new());
             }
             let (_, said) = read(&mut rig);
             assert!(
-                said.iter().any(|s| s.starts_with("No room for holes: make")),
+                said.iter()
+                    .any(|s| s.starts_with("No room for holes: make")),
                 "{said:?}"
             );
             assert!(!said.iter().any(|s| s.ends_with(" to cut.")), "{said:?}");
