@@ -10,6 +10,7 @@
 
 mod background;
 mod deferred;
+mod open;
 mod profiles;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod recovery;
@@ -257,6 +258,10 @@ pub struct FileIo {
     name: Option<String>,
     /// The first frame adopts the canvas's starting document as the baseline.
     started: bool,
+    /// A drawing on its way in (#1041).
+    opening: Option<open::Opening>,
+    /// For its worker to ask for a repaint.
+    ctx: egui::Context,
     /// The document as last saved or loaded; the document is dirty when it differs.
     baseline: Saved,
     recent: Vec<PathBuf>,
@@ -399,6 +404,8 @@ impl FileIo {
             .and_then(|j| serde_json::from_str::<Vec<PathBuf>>(&j).ok())
             .unwrap_or_default();
         Self {
+            opening: None,
+            ctx: ctx.clone(),
             path: None,
             name: None,
             started: false,
@@ -497,7 +504,9 @@ impl FileIo {
     pub fn close_requested(&mut self, ctx: &egui::Context, canvas: &AppState) {
         if ctx.input(|i| i.raw.viewport().close_requested())
             && !self.allow_close
-            && (self.dirty(canvas) || self.profiles.unsaved())
+            // While a drawing opens, the one on show is already answered
+            // for (#1041).
+            && ((!self.is_opening() && self.dirty(canvas)) || self.profiles.unsaved())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -528,7 +537,7 @@ impl FileIo {
         match asked {
             // Only ever one of our own copies: it is deleted afterwards.
             Some(copy) if copy.parent() == Some(folder.as_path()) => {
-                self.recover(canvas, recovery::leftover(copy));
+                self.recover(canvas, recovery::leftover(copy), None);
             }
             Some(_) => {}
             None => {
@@ -579,7 +588,7 @@ impl FileIo {
     /// and nobody chose to leave it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_recovery(&mut self, canvas: &AppState) {
-        let keep = !self.allow_close && self.dirty(canvas);
+        let keep = !self.allow_close && !self.is_opening() && self.dirty(canvas);
         if let Some(recorder) = self.recorder.take() {
             recorder.finish(keep);
         }
@@ -593,37 +602,65 @@ impl FileIo {
         }
     }
 
-    /// Open a left-over copy here, as unsaved work. One that can't be read
-    /// is kept, and said.
+    /// Open a left-over copy here, as unsaved work. False where another
+    /// Locus has it; one that can't be read is kept, and said.
     #[cfg(not(target_arch = "wasm32"))]
-    fn recover(&mut self, canvas: &mut AppState, left: recovery::Leftover) -> bool {
+    fn recover(
+        &mut self,
+        canvas: &mut AppState,
+        left: recovery::Leftover,
+        told: Option<String>,
+    ) -> bool {
+        if self.is_opening() {
+            return false;
+        }
         let Some(lock) = recovery::claim(&left.copy) else {
             self.error = Some("That copy is open in another Locus window.".to_owned());
             return false;
         };
-        match read_copy(&left.copy) {
-            Ok((doc, note, missing)) => {
-                self.replace(canvas, doc, None, left.about.name);
+        let copy = left.copy.clone();
+        let from = open::From::Copy {
+            left: Box::new(left),
+            lock,
+            told,
+        };
+        self.start_opening(canvas, from, move || read_copy(&copy));
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn recovered(
+        &mut self,
+        canvas: &mut AppState,
+        left: recovery::Leftover,
+        lock: std::fs::File,
+        told: Option<String>,
+        answer: Result<open::Opened, String>,
+    ) {
+        match answer {
+            Ok(o) => {
+                self.replace_made(canvas, o.sketcher, o.scene, None, left.about.name);
                 self.was_at = left.about.path;
                 // Unsaved: the user says where it goes. And the first frame
                 // mustn't take it for what was saved.
                 self.baseline = Document::new().into();
                 self.started = true;
-                if missing.any() {
+                if o.missing.any() {
                     // The copy and what is beside it stay, to be offered
                     // at the next start.
                     self.handed.push(left.copy);
                 } else if let Some(r) = self.recorder.as_mut() {
                     r.retire(left.copy, lock);
                 }
-                self.notice = lost_note(missing).or(note);
-                true
+                self.notice = lost_note(o.missing).or(o.note);
+                if told.is_some() {
+                    self.opened = told;
+                }
             }
             Err(msg) => {
                 self.error = Some(format!(
                     "{msg} The recovery copy has been kept, and will be offered again."
                 ));
-                false
             }
         }
     }
@@ -632,6 +669,9 @@ impl FileIo {
     /// file, or drawn) is never replaced: the copy gets a window of its own.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_copy(&mut self, canvas: &mut AppState, k: usize) {
+        if self.is_opening() {
+            return;
+        }
         let left = self.offered[k].clone();
         let name = left
             .about
@@ -648,8 +688,8 @@ impl FileIo {
             }
             self.handed.push(left.copy);
             self.opened = Some(format!("{name} in a new window"));
-        } else if self.recover(canvas, left) {
-            self.opened = Some(name);
+        } else {
+            self.recover(canvas, left, Some(name));
         }
         self.offered.remove(k);
     }
@@ -860,6 +900,7 @@ impl FileIo {
             self.started = true;
             self.baseline = canvas.document().clone().into();
         }
+        self.take_opened(canvas);
         // Shift+S is consumed first: egui lets Ctrl+S match Ctrl+Shift+S too.
         let (open, save_as, save) = ctx.input_mut(|i| {
             (
@@ -890,6 +931,7 @@ impl FileIo {
 
         self.sync_title(ctx, canvas);
         self.dialogs(ctx, canvas, settings);
+        self.opening_sign(ctx);
     }
 
     /// OUTPUT ▸ Export… and Ctrl+E (#325): the export dialog with the
@@ -1136,6 +1178,14 @@ impl FileIo {
     // ── Actions ──────────────────────────────────────────────────────────
 
     fn request(&mut self, ctx: &egui::Context, canvas: &mut AppState, action: Action) {
+        // Closing still works (#1041); nothing else starts. The drawing on
+        // show was saved, or left, before the open began.
+        if self.is_opening() {
+            if matches!(action, Action::Quit) {
+                self.perform(ctx, canvas, action);
+            }
+            return;
+        }
         if self.dirty(canvas) {
             self.pending = Some(action);
             self.pending_front = true;
@@ -1168,9 +1218,31 @@ impl FileIo {
         path: Option<PathBuf>,
         name: Option<String>,
     ) {
+        self.replace_made_by(canvas, |canvas| canvas.load(doc), path, name);
+    }
+
+    /// [`Self::replace`] with a drawing a worker has already made.
+    fn replace_made(
+        &mut self,
+        canvas: &mut AppState,
+        sketcher: locus_doc::Sketcher,
+        scene: crate::scene::Scene,
+        path: Option<PathBuf>,
+        name: Option<String>,
+    ) {
+        self.replace_made_by(canvas, |c| c.load_made(sketcher, scene), path, name);
+    }
+
+    fn replace_made_by(
+        &mut self,
+        canvas: &mut AppState,
+        load: impl FnOnce(&mut AppState),
+        path: Option<PathBuf>,
+        name: Option<String>,
+    ) {
         // The Export window was opened for the file that is going.
         self.close_window();
-        canvas.load(doc);
+        load(canvas);
         // An opened file shows its content; New centres the origin (#366).
         canvas.request_fit();
         self.baseline = canvas.document().clone().into();
@@ -1524,25 +1596,72 @@ impl FileIo {
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn open_for_test(&mut self, canvas: &mut AppState, path: PathBuf) {
+        self.open_path(canvas, path);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn open_path(&mut self, canvas: &mut AppState, path: PathBuf) {
-        match read_document(&path) {
-            Ok((doc, note)) => {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                self.replace(canvas, doc, Some(path.clone()), name);
-                self.remember(path);
-                self.notice = note;
+        let from = path.clone();
+        self.start_opening(canvas, open::From::File(path), move || read_drawing(&from));
+    }
+
+    /// What follows a drawing that was opened, or that could not be.
+    fn opened_from(
+        &mut self,
+        canvas: &mut AppState,
+        from: open::From,
+        answer: Result<open::Opened, String>,
+    ) {
+        match from {
+            #[cfg(not(target_arch = "wasm32"))]
+            open::From::File(path) => match answer {
+                Ok(o) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.replace_made(canvas, o.sketcher, o.scene, Some(path.clone()), name);
+                    self.remember(path);
+                    self.notice = o.note;
+                }
+                Err(msg) => {
+                    self.recent.retain(|p| p != &path);
+                    self.error = Some(msg);
+                }
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            open::From::Copy { left, lock, told } => {
+                self.recovered(canvas, *left, lock, told, answer)
             }
-            Err(msg) => {
-                self.recent.retain(|p| p != &path);
-                self.error = Some(msg);
-            }
+            #[cfg(target_arch = "wasm32")]
+            open::From::Picked(name) => match answer {
+                Ok(o) => {
+                    self.replace_made(canvas, o.sketcher, o.scene, None, Some(name));
+                    self.notice = o.note;
+                }
+                Err(e) => self.error = Some(e),
+            },
+            #[cfg(target_arch = "wasm32")]
+            open::From::Restored => match answer {
+                Ok(o) => {
+                    canvas.load_made(o.sketcher, o.scene);
+                    // Never downloaded: stays "unsaved" so the guard applies.
+                    self.baseline = Document::new().into();
+                    self.web.mark_saved(canvas.document());
+                    self.notice =
+                        Some("Restored your autosaved sketch from this browser.".to_owned());
+                }
+                // Nothing usable stored: the next change replaces it.
+                Err(_) => self.web.mark_saved(&Document::new()),
+            },
         }
     }
 
     /// Browser: save is a download (the browser decides where it goes).
     #[cfg(target_arch = "wasm32")]
     fn save(&mut self, canvas: &AppState, _force_dialog: bool) -> bool {
+        if self.is_opening() {
+            return false;
+        }
         let text = match locus_doc::file::save(canvas.document()) {
             Ok(t) => t,
             Err(e) => {
@@ -1561,6 +1680,9 @@ impl FileIo {
     /// Save to the current path, or ask for one. Returns whether it saved.
     #[cfg(not(target_arch = "wasm32"))]
     fn save(&mut self, canvas: &AppState, force_dialog: bool) -> bool {
+        if self.is_opening() {
+            return false;
+        }
         let path = match (&self.path, force_dialog) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -1601,6 +1723,9 @@ impl FileIo {
     /// The document's machine profile, if it has one, supplies the colours,
     /// hairlines and bed check whatever the format (SPEC §7, #419).
     fn begin_export(&mut self, format: &str, canvas: &AppState, settings: &Settings) {
+        if self.is_opening() {
+            return;
+        }
         let profile = crate::views::machine_profile::current(canvas.document(), settings);
         let per_layer = self.export_each_layer;
         self.background.abandon();
@@ -1632,6 +1757,9 @@ impl FileIo {
     /// Open the export panel with the machine-profile picker (SPEC §7, #238).
     /// The document's remembered profile is preselected; otherwise generic SVG.
     fn begin_profile_export(&mut self, canvas: &AppState, settings: &Settings) {
+        if self.is_opening() {
+            return;
+        }
         let profile = canvas
             .document()
             .profile()
@@ -2098,13 +2226,11 @@ impl FileIo {
         let now = ctx.input(|i| i.time);
         for msg in self.web.poll(now) {
             match msg {
-                web::Msg::Picked(Ok(Some((name, text)))) => match parse_document(&text) {
-                    Ok((doc, note)) => {
-                        self.replace(canvas, doc, None, Some(name));
-                        self.notice = note;
-                    }
-                    Err(e) => self.error = Some(format!("Could not open the file: {e}.")),
-                },
+                web::Msg::Picked(Ok(Some((name, text)))) => {
+                    self.start_opening(canvas, open::From::Picked(name), move || {
+                        read_text_in(&text)
+                    });
+                }
                 web::Msg::Picked(Ok(None)) => {}
                 web::Msg::Picked(Err(msg)) => self.error = Some(msg),
                 web::Msg::PickedReference(Ok(Some((name, bytes)))) => {
@@ -2137,25 +2263,24 @@ impl FileIo {
                 web::Msg::Restore(text) => {
                     // Only if the user has not started on something else yet.
                     let untouched = !self.dirty(canvas) && self.name.is_none();
-                    match text.map(|t| parse_document(&t)) {
-                        Some(Ok((doc, _))) if untouched => {
-                            canvas.load(doc);
-                            // Never downloaded: stays "unsaved" so the guard applies.
-                            self.baseline = Document::new().into();
-                            self.web.mark_saved(canvas.document());
-                            self.notice = Some(
-                                "Restored your autosaved sketch from this browser.".to_owned(),
-                            );
+                    match text {
+                        Some(text) if untouched => {
+                            self.start_opening(canvas, open::From::Restored, move || {
+                                read_text_in(&text)
+                            });
                         }
-                        // Nothing usable stored, or the user got going first:
-                        // the next change replaces the stored copy.
+                        // Nothing stored, or the user got going first: the
+                        // next change replaces the stored copy.
                         _ => self.web.mark_saved(&Document::new()),
                     }
                 }
                 web::Msg::AutosaveDone(_) => {}
             }
         }
-        self.web.tick_autosave(now, canvas.document());
+        // Not over the stored copy while it is being restored (#1041).
+        if !self.is_opening() {
+            self.web.tick_autosave(now, canvas.document());
+        }
     }
 
     /// Go on with what "Unsaved changes" was asked about.
@@ -2956,20 +3081,22 @@ fn blurred_note(dropped: usize) -> Option<String> {
     }
 }
 
-/// [`read_document`] for a recovery copy, whose pictures are beside it
+/// [`read_drawing`] for a recovery copy, whose pictures are beside it
 /// (#935).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_copy(
-    path: &Path,
-) -> Result<(Document, Option<String>, locus_doc::stored::Missing), String> {
+fn read_copy(path: &Path) -> Result<open::Read, String> {
     let text = read_text(path)?;
-    let (doc, dropped, missing) = locus_doc::file::load_stored(
+    let (loaded, dropped, missing) = locus_doc::file::load_stored_to_open(
         &text,
         &|svg| locus_import::svg_picture::sharp_source(svg).is_ok(),
         &|name| recovery::picture(path, name),
     )
     .map_err(|e| format!("Could not open the file: {e}."))?;
-    Ok((doc, blurred_note(dropped), missing))
+    Ok(open::Read {
+        loaded,
+        note: blurred_note(dropped),
+        missing,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3001,6 +3128,26 @@ fn read_text(path: &Path) -> Result<String, String> {
 fn read_document(path: &Path) -> Result<(Document, Option<String>), String> {
     let text = read_text(path)?;
     parse_document(&text).map_err(|e| format!("Could not open the file: {e}."))
+}
+
+/// [`read_document`] for opening it.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_drawing(path: &Path) -> Result<open::Read, String> {
+    read_text_in(&read_text(path)?)
+}
+
+/// Parse drawing text to open it, as [`parse_document`] does.
+fn read_text_in(text: &str) -> Result<open::Read, String> {
+    let (loaded, dropped) = locus_doc::file::load_to_open(text, &|svg| {
+        locus_import::svg_picture::sharp_source(svg).is_ok()
+    })
+    .map_err(|e| format!("Could not open the file: {e}."))?;
+    Ok(open::Read {
+        loaded,
+        note: blurred_note(dropped),
+        #[cfg(not(target_arch = "wasm32"))]
+        missing: locus_doc::stored::Missing::default(),
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3159,7 +3306,7 @@ mod tests {
             },
             file_is_newer: false,
         };
-        assert!(files.recover(&mut canvas, left));
+        assert!(files.recover(&mut canvas, left, None));
         ask(&files, &canvas, true, "a recovery copy");
         files.path = Some(dir.join("kept.lcs"));
         assert!(files.save(&canvas, false));
@@ -3195,7 +3342,7 @@ mod tests {
         .unwrap();
         std::fs::write(&copy, text).unwrap();
         canvas.load(Document::new());
-        assert!(files.recover(&mut canvas, recovery::leftover(copy.clone())));
+        assert!(files.recover(&mut canvas, recovery::leftover(copy.clone()), None));
         assert_eq!(canvas.document().entities().iter().count(), shapes);
         assert!(canvas.document().images().is_empty());
         assert!(

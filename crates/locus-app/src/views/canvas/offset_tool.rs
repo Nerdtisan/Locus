@@ -598,7 +598,8 @@ impl AppState {
         let distance = self.offset_value(units).map_or(0.0, |v| v.0);
         let (_, tip, flip) = self.offset_arrow(&d, distance, rect);
         let press = super::press_pos(ui, resp);
-        if resp.drag_started_by(PointerButton::Primary)
+        if self.view.rubber.is_none()
+            && resp.drag_started_by(PointerButton::Primary)
             && press.is_some_and(|p| p.distance(tip) <= GRAB_PT)
             && let Some(draft) = self.tools.offset_draft.as_mut()
         {
@@ -606,7 +607,7 @@ impl AppState {
         }
         if d.dragging || self.tools.offset_draft.as_ref().is_some_and(|x| x.dragging) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(p) = super::drag_pos(ui) {
                 let w = self.view.camera.to_world(p, rect);
                 let step = if ui.input(|i| i.modifiers.shift) {
                     1.0
@@ -618,7 +619,7 @@ impl AppState {
                     self.set_offset_distance(mm, units);
                 }
             }
-            if !resp.dragged_by(PointerButton::Primary)
+            if !super::left_held(ui)
                 && let Some(draft) = self.tools.offset_draft.as_mut()
             {
                 draft.dragging = false;

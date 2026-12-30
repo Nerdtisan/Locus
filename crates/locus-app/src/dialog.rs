@@ -1066,10 +1066,63 @@ fn question_drawn(ctx: &Context) -> bool {
     })
 }
 
+const HELD: &str = "locus-input-held";
+
+/// While a drawing is being opened nothing takes input (#1041), and nothing
+/// is greyed for it: a wait too short for its box would flash the window.
+/// So the input is taken away before any window sees it, instead of the
+/// windows being disabled.
+pub(crate) struct HeldInput;
+
+impl egui::plugin::Plugin for HeldInput {
+    fn debug_name(&self) -> &'static str {
+        "locus-held-input"
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        if input_held(ctx) {
+            take_away(&mut input.events);
+        }
+    }
+}
+
+/// Start or stop holding input back, from this pass on.
+pub(crate) fn hold_input(ctx: &Context, hold: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(HELD), hold));
+    if hold {
+        crate::theme::input_dropped(ctx);
+        ctx.input_mut(|i| take_away(&mut i.events));
+    }
+}
+
+fn input_held(ctx: &Context) -> bool {
+    ctx.data_mut(|d| d.get_temp::<bool>(Id::unique(HELD))) == Some(true)
+}
+
+/// Leaves only what lets go of something: a key or button that went down
+/// before must not stay down. A button lets go away from every control, so
+/// that it clicks none, and the pointer then leaves, so that none looks
+/// hovered.
+fn take_away(events: &mut Vec<egui::Event>) {
+    events.retain_mut(|e| match e {
+        egui::Event::PointerButton {
+            pressed: false,
+            pos,
+            ..
+        } => {
+            *pos = Pos2::new(-1.0e4, -1.0e4);
+            true
+        }
+        egui::Event::Key { pressed: false, .. } | egui::Event::WindowFocused(_) => true,
+        _ => false,
+    });
+    events.push(egui::Event::PointerGone);
+}
+
 /// Is this the pass a question first appears on? Its input was made before
 /// anyone saw the question, so nothing behind it may act on it (#844).
 pub(crate) fn question_is_new(ctx: &Context) -> bool {
-    !modal_open(ctx) && question_drawn(ctx)
+    !input_held(ctx) && !modal_open(ctx) && question_drawn(ctx)
 }
 
 /// Call in the main window once everything that can ask a question from

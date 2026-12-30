@@ -390,6 +390,7 @@ impl AppState {
         let cam = self.view.camera;
         let press = super::press_pos(ui, resp);
         if self.tools.corner_drag.is_none()
+            && self.view.rubber.is_none()
             && resp.drag_started_by(PointerButton::Primary)
             && let Some(p) = press
         {
@@ -403,11 +404,11 @@ impl AppState {
         }
         if let Some(h) = self.tools.corner_drag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(p) = super::drag_pos(ui) {
                 let coarse = ui.input(|i| i.modifiers.shift);
                 self.corner_drag_to(h, cam.to_world(p, rect), coarse, units);
             }
-            if !resp.dragged_by(PointerButton::Primary) {
+            if !super::left_held(ui) {
                 self.tools.corner_drag = None;
             }
             return true;

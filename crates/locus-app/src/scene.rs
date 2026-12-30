@@ -296,58 +296,15 @@ impl Scene {
         handles: &BTreeSet<EntityId>,
         construction: bool,
     ) -> Self {
-        let hidden: HashSet<EntityId> = doc
-            .entities()
-            .iter()
-            .filter(|(id, _)| !handles.contains(id))
-            .filter_map(|(_, e)| match e.geom {
-                Geom::Bezier {
-                    start_ctrl,
-                    end_ctrl,
-                    ..
-                } => Some([start_ctrl, end_ctrl]),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        let mut handle_of: HashMap<EntityId, Handle> = HashMap::new();
-        for id in handles {
-            if let Some(Geom::Bezier {
-                start,
-                start_ctrl,
-                end_ctrl,
-                end,
-            }) = doc.entity(*id).map(|e| &e.geom)
-            {
-                for a in [start, end] {
-                    handle_of.entry(*a).or_insert(Handle::Anchor);
-                }
-                for c in [start_ctrl, end_ctrl] {
-                    handle_of.insert(*c, Handle::Control);
-                }
-            }
-        }
+        let hidden = hidden_controls(doc, handles);
+        let handle_of = handle_roles(doc, handles);
         let owned: HashSet<EntityId> = doc
             .entities()
             .iter()
             .flat_map(|(_, e)| e.geom.point_refs())
             .collect();
 
-        // Outputs written from their sources rather than solved: offsets
-        // and plugin geometry. Pattern copies stay, as they take constraints.
-        let derived: HashSet<EntityId> = doc
-            .recipes()
-            .values()
-            .filter(|r| {
-                matches!(
-                    r.kind,
-                    locus_doc::RecipeKind::Offset { .. }
-                        | locus_doc::RecipeKind::Generated { .. }
-                        | locus_doc::RecipeKind::Modified { .. }
-                )
-            })
-            .flat_map(|r| r.instances().collect::<Vec<_>>())
-            .collect();
+        let derived = derived_points(doc);
         let lone = doc.lone_arc_centres();
         let parked = parked_baselines(doc);
         let mut items = Vec::with_capacity(doc.entities().len());
@@ -415,35 +372,21 @@ impl Scene {
                     None => continue,
                 },
             };
-            let constrained = fully_constrained.contains(&id);
-            let bbox = shape.bbox();
-            let centre_of = lone.get(&id).copied();
-            if centre_of.is_none() {
-                bounds = Some(bounds.map_or(bbox, |b| b.union(bbox)));
-            }
-            items.push(Item {
+            let item = curve_item(
+                doc,
                 id,
                 shape,
-                construction: e.construction,
-                locked: doc.layer(e.layer).is_some_and(|l| l.locked),
-                constrained,
-                owned_point: matches!(shape, Shape::Point(_)) && owned.contains(&id),
-                derived_point: matches!(shape, Shape::Point(_)) && derived.contains(&id),
-                centre_of,
-                asleep: centre_of.is_some(),
-                ends: match e.geom {
-                    Geom::Line { start, end }
-                    | Geom::Arc { start, end, .. }
-                    | Geom::Bezier { start, end, .. } => Some((start, end)),
-                    _ => None,
-                },
-                text: false,
-                handle: handle_of
-                    .get(&id)
-                    .copied()
-                    .filter(|_| matches!(shape, Shape::Point(_))),
-                bbox,
-            });
+                fully_constrained.contains(&id),
+                owned.contains(&id),
+                derived.contains(&id),
+                lone.get(&id).copied(),
+                handle_of.get(&id).copied(),
+            );
+            let Some(item) = item else { continue };
+            if item.centre_of.is_none() {
+                bounds = Some(bounds.map_or(item.bbox, |b| b.union(item.bbox)));
+            }
+            items.push(item);
         }
 
         let annots = annots_of(doc, construction, &parked);
@@ -464,6 +407,93 @@ impl Scene {
                 .map(|(id, _)| id)
                 .collect(),
         }
+    }
+
+    /// Shows the handles of the Béziers in `handles` and no others, as
+    /// building the scene again would, where nothing but the selection has
+    /// changed (#1041): only control points come and go, so the joined
+    /// shapes' outlines and everything stroked stay as they are. Says where
+    /// each item that was there went.
+    pub fn show_handles(
+        &mut self,
+        doc: &Document,
+        construction: bool,
+        fully_constrained: &BTreeSet<EntityId>,
+        handles: &BTreeSet<EntityId>,
+    ) -> Vec<Option<usize>> {
+        let hidden = hidden_controls(doc, handles);
+        let handle_of = handle_roles(doc, handles);
+        let parked = parked_baselines(doc);
+        let derived = derived_points(doc);
+        let rank: HashMap<LayerId, usize> = doc
+            .layer_order()
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (l, i))
+            .collect();
+        // Where an entity's items go in the drawing order.
+        let key = |id: EntityId| (doc.entity(id).and_then(|e| rank.get(&e.layer).copied()), id);
+        let there: HashSet<EntityId> = self.items.iter().map(|i| i.id).collect();
+        let mut came: Vec<Item> = doc
+            .entities()
+            .iter()
+            .filter_map(|(_, e)| match e.geom {
+                Geom::Bezier {
+                    start_ctrl,
+                    end_ctrl,
+                    ..
+                } => Some([start_ctrl, end_ctrl]),
+                _ => None,
+            })
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| !hidden.contains(id) && !there.contains(id) && !parked.contains(id))
+            .filter_map(|id| {
+                let e = doc.entity(id)?;
+                if doc.layer(e.layer).is_some_and(|l| !l.visible)
+                    || (!construction && e.construction)
+                {
+                    return None;
+                }
+                curve_item(
+                    doc,
+                    id,
+                    shape_of(doc, id, &e.geom)?,
+                    fully_constrained.contains(&id),
+                    true,
+                    derived.contains(&id),
+                    None,
+                    handle_of.get(&id).copied(),
+                )
+            })
+            .collect();
+        came.sort_by_key(|i| key(i.id));
+        let mut came = came.into_iter().peekable();
+        let old = std::mem::take(&mut self.items);
+        let mut went = vec![None; old.len()];
+        self.items.reserve(old.len());
+        for (n, mut item) in old.into_iter().enumerate() {
+            if hidden.contains(&item.id) {
+                continue;
+            }
+            while let Some(new) = came.next_if(|new| key(new.id) < key(item.id)) {
+                self.items.push(new);
+            }
+            if matches!(item.shape, Shape::Point(_)) && !item.text {
+                item.handle = handle_of.get(&item.id).copied();
+            }
+            went[n] = Some(self.items.len());
+            self.items.push(item);
+        }
+        self.items.extend(came);
+        let drawn = self.items.iter().filter(|i| i.centre_of.is_none());
+        self.bounds = drawn
+            .map(|i| i.bbox)
+            .chain(self.results_bounds)
+            .reduce(Aabb::union);
+        self.users = None;
+        went
     }
 
     /// Brings the scene up to date after a drag frame that changed only the
@@ -586,6 +616,99 @@ impl Scene {
             });
         }
     }
+}
+
+/// The control points left out while only the Béziers in `handles` show
+/// theirs.
+fn hidden_controls(doc: &Document, handles: &BTreeSet<EntityId>) -> HashSet<EntityId> {
+    doc.entities()
+        .iter()
+        .filter(|(id, _)| !handles.contains(id))
+        .filter_map(|(_, e)| match e.geom {
+            Geom::Bezier {
+                start_ctrl,
+                end_ctrl,
+                ..
+            } => Some([start_ctrl, end_ctrl]),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// How each point of the Béziers in `handles` is drawn.
+fn handle_roles(doc: &Document, handles: &BTreeSet<EntityId>) -> HashMap<EntityId, Handle> {
+    let mut handle_of = HashMap::new();
+    for id in handles {
+        if let Some(Geom::Bezier {
+            start,
+            start_ctrl,
+            end_ctrl,
+            end,
+        }) = doc.entity(*id).map(|e| &e.geom)
+        {
+            for a in [start, end] {
+                handle_of.entry(*a).or_insert(Handle::Anchor);
+            }
+            for c in [start_ctrl, end_ctrl] {
+                handle_of.insert(*c, Handle::Control);
+            }
+        }
+    }
+    handle_of
+}
+
+/// Outputs written from their sources rather than solved: offsets and
+/// plugin geometry. Pattern copies stay, as they take constraints.
+fn derived_points(doc: &Document) -> HashSet<EntityId> {
+    doc.recipes()
+        .values()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                locus_doc::RecipeKind::Offset { .. }
+                    | locus_doc::RecipeKind::Generated { .. }
+                    | locus_doc::RecipeKind::Modified { .. }
+            )
+        })
+        .flat_map(|r| r.instances().collect::<Vec<_>>())
+        .collect()
+}
+
+/// The item of a curve or point that draws as `shape`.
+#[allow(clippy::too_many_arguments)]
+fn curve_item(
+    doc: &Document,
+    id: EntityId,
+    shape: Shape,
+    constrained: bool,
+    owned: bool,
+    derived: bool,
+    centre_of: Option<EntityId>,
+    handle: Option<Handle>,
+) -> Option<Item> {
+    let e = doc.entity(id)?;
+    let point = matches!(shape, Shape::Point(_));
+    Some(Item {
+        id,
+        shape,
+        construction: e.construction,
+        locked: doc.layer(e.layer).is_some_and(|l| l.locked),
+        constrained,
+        owned_point: point && owned,
+        derived_point: point && derived,
+        centre_of,
+        asleep: centre_of.is_some(),
+        ends: match e.geom {
+            Geom::Line { start, end }
+            | Geom::Arc { start, end, .. }
+            | Geom::Bezier { start, end, .. } => Some((start, end)),
+            _ => None,
+        },
+        text: false,
+        handle: handle.filter(|_| point),
+        bbox: shape.bbox(),
+    })
 }
 
 /// A curve's or point's shape in `doc`; none for text, which is many.
@@ -996,6 +1119,133 @@ mod tests {
             Symbol::TANGENT,
         ] {
             assert!(crate::views::icons::has_icon(s.action), "{s:?}");
+        }
+    }
+
+    /// Handles come and go without the scene being built again (#1041), and
+    /// it must be what building it again gives: at one curve, at the most
+    /// that show handles and at one past it, on a hidden layer and with
+    /// construction off.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn showing_handles_is_the_rebuilt_scene() {
+        use crate::state::AppState;
+        use locus_doc::{Command, LayerProps};
+        let mut doc = Document::new();
+        let shown = Document::default_layer();
+        let mut editor = locus_doc::Editor::new(std::mem::take(&mut doc));
+        let apply = |editor: &mut locus_doc::Editor, cmd: Command| editor.apply(&cmd).unwrap();
+        let hidden = apply(
+            &mut editor,
+            Command::AddLayer {
+                name: "hidden".to_owned(),
+                colour: [0, 0, 0],
+                operation: locus_doc::Operation::Draw,
+            },
+        )
+        .layers[0];
+        let add = |editor: &mut locus_doc::Editor, layer, construction, geom| {
+            apply(
+                editor,
+                Command::AddEntity {
+                    layer,
+                    construction,
+                    geom,
+                    style: Default::default(),
+                },
+            )
+            .entities[0]
+        };
+        let mut curves = Vec::new();
+        for n in 0..516u32 {
+            let layer = if n == 3 { hidden } else { shown };
+            let x = f64::from(n % 40) * 12.0;
+            let y = f64::from(n / 40) * 12.0;
+            let p = [(0.0, 0.0), (3.0, 5.0), (7.0, -5.0), (10.0, 0.0)].map(|(dx, dy)| {
+                let pos = Vec2::new(x + dx, y + dy);
+                add(&mut editor, layer, false, Geom::Point { pos })
+            });
+            let geom = Geom::Bezier {
+                start: p[0],
+                start_ctrl: p[1],
+                end_ctrl: p[2],
+                end: p[3],
+            };
+            curves.push(add(&mut editor, layer, n == 5, geom));
+        }
+        apply(
+            &mut editor,
+            Command::SetLayerProps {
+                id: hidden,
+                props: LayerProps {
+                    visible: Some(false),
+                    ..Default::default()
+                },
+            },
+        );
+        // A control point of the first curve, kept selected while it is shown:
+        // past the most that show handles it goes, and isn't left selected.
+        let Some(Geom::Bezier { start_ctrl, .. }) =
+            editor.document().entity(curves[0]).map(|e| e.geom.clone())
+        else {
+            unreachable!()
+        };
+        for construction in [true, false] {
+            let mut c = AppState::default();
+            c.load(editor.document().clone());
+            c.view.display.construction = construction;
+            c.rebuild();
+            // One curve, a few, the most, one too many, many more, one
+            // again, none. Curves 3 and 5 are the hidden and the
+            // construction one.
+            const MOST: usize = crate::state::MAX_HANDLE_BEZIERS;
+            let mut dropped = false;
+            for take in [0..1, 2..7, 0..MOST, 0..MOST + 1, 0..513, 8..9, 0..0] {
+                let say = format!("{take:?}, construction {construction}");
+                let mut boxed = curves[take].to_vec();
+                let held = c.doc.scene.items.iter().any(|i| i.id == start_ctrl);
+                if held {
+                    boxed.push(start_ctrl);
+                }
+                c.selection.items.apply_box(&boxed, Default::default());
+                let before = c.selection.items.clone();
+                let (stamp, shown) = (c.doc.scene_stamp, c.doc.sketcher.document().clone());
+                c.doc
+                    .stroke_mesh
+                    .get_mut()
+                    .refresh(stamp, &shown, &c.doc.scene);
+                // Where the handles don't change, nothing is built or
+                // patched, so a box round a hidden curve stays as it is.
+                let changes = c.wanted_handles() != c.selection.handles;
+                c.show_wanted_handles();
+                let selected: Vec<_> = c.selection.items.iter().collect();
+                dropped |= held && !selected.contains(&start_ctrl);
+                assert!(c.view.summary.1.is_none(), "said again: {say}");
+                assert_eq!(c.doc.scene_stamp, stamp, "nothing to remake: {say}");
+                let got = c.doc.scene.clone();
+                // The stroke bands run along the items' new places.
+                let mut fresh = crate::views::canvas::StrokeMesh::default();
+                fresh.refresh(stamp, &shown, &got);
+                let kept = c.doc.stroke_mesh.get_mut().places();
+                assert_eq!(kept, fresh.places(), "{say}");
+                c.selection.items = before;
+                c.rebuild();
+                let rebuilt: Vec<_> = c.selection.items.iter().collect();
+                if changes {
+                    assert_eq!(selected, rebuilt, "{say}");
+                }
+                assert_eq!(
+                    format!("{:?}", got.items),
+                    format!("{:?}", c.doc.scene.items),
+                    "{say}"
+                );
+                assert_eq!(got.bounds, c.doc.scene.bounds, "{say}");
+                c.doc.scene = got;
+            }
+            assert!(
+                dropped,
+                "a selected control point went with its curve's handles"
+            );
         }
     }
 
