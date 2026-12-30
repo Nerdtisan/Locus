@@ -551,7 +551,7 @@ impl AppState {
             .response
             .on_hover_text("For the whole layer: cut the path itself, or the styled strokes (dashes perforate, extra strokes cut in parallel, wide strokes cut their outline)");
         }
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        let settled = settled(ui, self.view.canvas_id);
         if show {
             self.set_stroke_preview(true);
         }
@@ -642,7 +642,7 @@ impl AppState {
         if let Some(preset) = scaled {
             self.apply_result_styles(&ids, |s| scaled_patch(&preset, s));
         }
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        let settled = settled(ui, self.view.canvas_id);
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
             self.apply_result_style(&ids, pending);
@@ -1018,7 +1018,8 @@ impl AppState {
         }
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);
         pending.merge(edit);
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        self.preview_held_halftones(ui, &keys, &fills, &pending, fallback);
+        let settled = settled(ui, self.view.canvas_id);
         if pending != FillPatch::default() && settled {
             ui.data_mut(|d| d.remove::<(Vec<RegionKey>, FillPatch)>(key));
             let commands: Vec<Command> = keys
@@ -1105,9 +1106,58 @@ impl AppState {
     }
 }
 
+/// Whether an edit held while a box was dragged or typed in is over: the
+/// pointer is up and nothing has the keyboard but the drawing. A click on
+/// the canvas gives it the focus (#642), and a drag doesn't take it away,
+/// so a focused canvas is no edit in progress (#1043).
+pub(crate) fn settled(ui: &Ui, canvas: Option<egui::Id>) -> bool {
+    !ui.input(|i| i.pointer.any_down())
+        && ui.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
+}
+
 const REGION_PENDING: &str = "locus.region_fill.pending";
 
+/// The most dots made anew on each step of a drag; over this they are made
+/// when it ends. About 14 ms of a frame.
+const LIVE_DOTS: f64 = 20_000.0;
+
 impl AppState {
+    /// Show the dots a halftone box is being dragged to, before anything is
+    /// stored (#1043). A typed value shows once it is entered.
+    fn preview_held_halftones(
+        &mut self,
+        ui: &Ui,
+        keys: &[RegionKey],
+        fills: &[Option<RegionFill>],
+        pending: &FillPatch,
+        fallback: [u8; 3],
+    ) {
+        let dragging = pending.halftone.is_some() && ui.input(|i| i.pointer.any_down());
+        let mut dots = 0.0;
+        let pieces: Vec<_> = keys
+            .iter()
+            .zip(fills)
+            .filter(|_| dragging)
+            .filter_map(|(k, f)| {
+                let h = *pending.apply(f.clone(), fallback)?.halftone?;
+                dots += self.region(k)?.area() / (h.spacing * h.spacing);
+                Some((self.piece_key(k), h))
+            })
+            .collect();
+        let live =
+            (!pieces.is_empty() && dots <= LIVE_DOTS).then(|| crate::views::canvas::HalftoneLive {
+                pass: crate::dialog::pass_nr(ui.ctx()),
+                pieces,
+            });
+        let pieces_of =
+            |l: &Option<crate::views::canvas::HalftoneLive>| l.as_ref().map(|l| l.pieces.clone());
+        // The canvas may have been drawn already this frame.
+        if pieces_of(&live) != pieces_of(&self.tools.halftone_live) {
+            ui.ctx().request_repaint();
+        }
+        self.tools.halftone_live = live;
+    }
+
     /// A click on a colour in the Colours pane (#623): the fill of the
     /// selected regions, or of the closed shapes that are selected whole,
     /// and with `stroke` the outline of the selected curves. One undo step

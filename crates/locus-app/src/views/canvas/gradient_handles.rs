@@ -165,12 +165,23 @@ impl AppState {
         Some((g, frame))
     }
 
-    /// The halftone being dragged, if any: the preview the canvas draws.
-    pub(crate) fn halftone_preview_now(&self) -> Option<(RegionKey, Halftone)> {
-        let d = self.tools.gradient_drag.as_ref()?;
-        let mut h = *self.resolved_fill(&d.key)?.halftone?;
-        (h.from, h.to) = (d.now.from, d.now.to);
-        Some((d.key.clone(), h))
+    /// The halftones being dragged, by a handle or a box of the Inspector:
+    /// the preview the canvas draws.
+    pub(crate) fn halftone_preview_now(&self, ctx: &egui::Context) -> Vec<(RegionKey, Halftone)> {
+        if let Some(d) = &self.tools.gradient_drag {
+            let Some(mut h) = self.resolved_fill(&d.key).and_then(|f| f.halftone) else {
+                return Vec::new();
+            };
+            (h.from, h.to) = (d.now.from, d.now.to);
+            return vec![(d.key.clone(), *h)];
+        }
+        self.tools
+            .halftone_live
+            .as_ref()
+            // Dropped if the Inspector stopped being drawn mid-drag.
+            .filter(|l| crate::dialog::pass_nr(ctx) <= l.pass + 1)
+            .map(|l| l.pieces.clone())
+            .unwrap_or_default()
     }
 
     /// The gradient being dragged on region `key`, if any: the preview.

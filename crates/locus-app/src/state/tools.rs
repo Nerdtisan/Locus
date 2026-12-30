@@ -96,6 +96,8 @@ pub struct ToolState {
     pub(crate) group: Option<crate::views::canvas::GroupDrag>,
     /// A selected region's gradient handle being dragged (#436).
     pub(crate) gradient_drag: Option<crate::views::canvas::GradientDrag>,
+    /// The halftones a box in the Inspector is being dragged over (#1043).
+    pub(crate) halftone_live: Option<crate::views::canvas::HalftoneLive>,
     /// The brush Size handle being dragged (#625).
     pub(crate) size_drag: Option<crate::views::canvas::SizeDrag>,
     /// The Width tool's target, focused point and drag (#426).
@@ -166,6 +168,7 @@ impl Default for ToolState {
             drag_snap: None,
             group: None,
             gradient_drag: None,
+            halftone_live: None,
             size_drag: None,
             width: WidthDraft::default(),
             corner: CornerSettings::default(),

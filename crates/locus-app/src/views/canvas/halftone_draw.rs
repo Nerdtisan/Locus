@@ -44,10 +44,17 @@ pub(crate) struct ShownDots {
     pub(crate) refused: Option<Refused>,
 }
 
+/// What a box of the Inspector is being dragged over, not yet stored.
+#[derive(Debug, Clone)]
+pub(crate) struct HalftoneLive {
+    pub(crate) pass: u64,
+    pub(crate) pieces: Vec<(RegionKey, Halftone)>,
+}
+
 /// Every halftone on the canvas, by the piece's key.
 pub(crate) struct Halftones {
     stamp: u64,
-    preview: Option<(RegionKey, Halftone)>,
+    preview: Vec<(RegionKey, Halftone)>,
     pub(crate) by_key: BTreeMap<RegionKey, ShownDots>,
 }
 
@@ -116,6 +123,12 @@ impl RegionDots {
             made,
             mesh: Mutex::new(None),
         }
+    }
+
+    /// What these dots were made with.
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> &Halftone {
+        &self.halftone
     }
 
     /// The triangles for a zoom of `pt_per_mm`: finer curves as it grows.
@@ -197,7 +210,7 @@ impl AppState {
     /// keeps its dots.
     pub(crate) fn halftones(&self, ctx: &egui::Context) -> Arc<Halftones> {
         let stamp = self.doc.scene_stamp;
-        let preview = self.halftone_preview_now();
+        let preview = self.halftone_preview_now(ctx);
         // Painting may be given the regions from before the latest strokes
         // (#795) under the same stamp, so its dots are kept apart from the
         // ones every other reader gets, as the cover's are.
@@ -221,7 +234,7 @@ impl AppState {
     fn make_halftones(
         &self,
         stamp: u64,
-        preview: Option<(RegionKey, Halftone)>,
+        preview: Vec<(RegionKey, Halftone)>,
         old: &[&Halftones],
     ) -> Halftones {
         let regions = self.regions();
@@ -245,10 +258,8 @@ impl AppState {
             .map(|a| {
                 let key = self.piece_key(&regions[a.region].key);
                 let (mut halftone, mut frame) = (a.halftone.clone(), a.frame);
-                // While a handle is dragged, the fade it makes.
-                if let Some((k, h)) = &preview
-                    && *k == key
-                {
+                // While a handle or a box is dragged, what it makes.
+                if let Some((_, h)) = preview.iter().find(|(k, _)| *k == key) {
                     halftone = h.clone();
                     let r = self
                         .piece_shape(&regions[a.region].key)
