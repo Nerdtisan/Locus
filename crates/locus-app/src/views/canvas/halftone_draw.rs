@@ -329,4 +329,113 @@ mod tests {
         let (p, t) = triangulate(&[l]);
         assert!((area_of(&p, &t) - 3.0).abs() < 1e-9);
     }
+
+    /// Every painted triangle of `colour`, on screen.
+    fn painted(shape: &egui::Shape, colour: Color32, out: &mut Vec<[egui::Pos2; 3]>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| painted(s, colour, out)),
+            egui::Shape::Mesh(m) => {
+                for t in m.indices.chunks(3) {
+                    let v = |i: usize| m.vertices[t[i] as usize];
+                    if v(0).color == colour {
+                        out.push([v(0).pos, v(1).pos, v(2).pos]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn holds(t: &[egui::Pos2; 3], p: egui::Pos2) -> bool {
+        let side =
+            |a: egui::Pos2, b: egui::Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        let s = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+        s.iter().all(|v| *v >= -1e-3) || s.iter().all(|v| *v <= 1e-3)
+    }
+
+    /// The dots are in the frame: on the first one, after a pan and after a
+    /// zoom, with a hole left clear.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_painted_frame_holds_the_dots() {
+        use crate::testutil::Cleared as _;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let click = |c: &mut AppState, tool, at: [Vec2; 2]| {
+            c.set_tool(tool);
+            for p in at {
+                c.tool_event(
+                    ToolEvent::Click(Pick::free(p)),
+                    None,
+                    crate::settings::Units::Mm,
+                );
+            }
+        };
+        let middle = Vec2::new(20.0, 20.0);
+        click(
+            &mut c,
+            Tool::RectCorner,
+            [Vec2::ZERO, Vec2::new(40.0, 40.0)],
+        );
+        click(&mut c, Tool::Circle, [middle, Vec2::new(28.0, 20.0)]);
+        c.set_tool(Tool::Select);
+        let key = c
+            .regions()
+            .iter()
+            .find(|r| !r.holes.is_empty())
+            .map(|r| r.key.clone())
+            .unwrap();
+        let colour = Color32::from_rgb(200, 0, 0);
+        assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([200, 0, 0])
+            }),
+        }));
+        c.view.display.fills = true;
+        c.view.display.profiles = false;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let ctx = egui::Context::default();
+        let views = [
+            (8.0, middle),
+            (8.0, Vec2::new(32.0, 14.0)),
+            (20.0, Vec2::new(8.0, 30.0)),
+        ];
+        for (zoom, centre) in views {
+            c.view.camera.pt_per_mm = zoom;
+            c.view.camera.center = centre;
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.draw_regions(ui.painter(), rect, false);
+                })
+                .cleared();
+            let mut triangles = Vec::new();
+            for s in &out.shapes {
+                painted(&s.shape, colour, &mut triangles);
+            }
+            let shown = c.halftones(&ctx);
+            let dots = &shown.by_key.values().next().unwrap().dots;
+            let mut seen = 0;
+            for d in dots.mesh(zoom).iter() {
+                let at = d.bounds.min.lerp(d.bounds.max, 0.5);
+                let p = c.view.camera.to_screen(at, rect);
+                // Whole circles: their middles are painted.
+                let size = d.bounds.max - d.bounds.min;
+                if rect.contains(p) && (size.x - size.y).abs() < 1e-3 {
+                    seen += 1;
+                    assert!(
+                        triangles.iter().any(|t| holds(t, p)),
+                        "no dot at {at:?}, zoom {zoom}"
+                    );
+                }
+            }
+            assert!(seen > 20, "{seen} dots on show at zoom {zoom}");
+            let hole = c.view.camera.to_screen(middle, rect);
+            assert!(!triangles.iter().any(|t| holds(t, hole)), "zoom {zoom}");
+        }
+    }
 }
