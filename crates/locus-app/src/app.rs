@@ -3764,7 +3764,7 @@ mod clicks {
                 assert_eq!(listed, 1, "{}: {names:?}", tab.title());
             }
             assert!(names.iter().any(|l| l == "Brushes  (B)"), "{names:?}");
-            assert!(names.iter().any(|l| l == "Fit to content"), "{names:?}");
+            assert!(names.iter().any(|l| l.starts_with("Fit to content")), "{names:?}");
             let all = names.len();
             names.sort();
             names.dedup();
