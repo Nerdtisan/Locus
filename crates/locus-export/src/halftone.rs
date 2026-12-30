@@ -1525,8 +1525,7 @@ mod tests {
     }
 
     /// A made-up net of 3 mm bands, `cells` square holes a side, 50 mm apart:
-    /// 1.8 m across and 5,000 edges at 36 (#1055). (Much wider, and its box
-    /// alone is refused at 2 mm.)
+    /// 2.5 m across and 10,000 edges at 50 (#1055).
     fn net(cells: u32) -> Area {
         let mut area = square_at(0.0, 0.0, f64::from(cells) * 50.0 + 3.0);
         for i in 0..cells {
@@ -1599,7 +1598,7 @@ mod tests {
 
     #[test]
     fn a_huge_net_is_refused_before_any_dot_is_made() {
-        let area = net(36);
+        let area = net(50);
         let h = Halftone::default();
         let start = std::time::Instant::now();
         let made = dots(&area, &h, &frame_of(&area));
@@ -1629,7 +1628,7 @@ mod tests {
         let small = square_at(0.0, 0.0, 100.0);
         let new = Halftone::default();
         assert_eq!(fitting(&small, &new, &frame_of(&small)), new);
-        let large = net(36);
+        let large = net(50);
         let frame = frame_of(&large);
         let h = fitting(&large, &new, &frame);
         assert!(h.spacing > 2.0, "{}", h.spacing);
@@ -1645,7 +1644,7 @@ mod tests {
     #[test]
     #[ignore = "timing, run by hand"]
     fn huge_net_timings() {
-        let area = net(36);
+        let area = net(50);
         let frame = frame_of(&area);
         let time = |what: &str, h: &Halftone| {
             let start = std::time::Instant::now();
