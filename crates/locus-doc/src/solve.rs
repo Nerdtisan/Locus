@@ -207,6 +207,26 @@ impl Sketcher {
         s
     }
 
+    /// [`Self::new`] for a drawing just read, starting from the area search
+    /// reading it made (#1041). A layer whose curves solving has changed is
+    /// searched again, as any changed layer is.
+    #[must_use]
+    pub fn open(loaded: crate::file::Loaded) -> Self {
+        let mut s = Self::solved(loaded.document);
+        let handed = loaded.search.is_some();
+        if let Some(search) = loaded.search {
+            *s.pieces
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = search;
+        }
+        s.refresh();
+        // Debug builds hold what was handed on to a fresh search (ADR 0025).
+        if cfg!(debug_assertions) && handed && s.editor.document().entities().len() <= 40_000 {
+            s.check_regions(&crate::regions::regions(s.editor.document()));
+        }
+        s
+    }
+
     /// [`Self::new`] for a scratch copy that is only asked where things end
     /// up (planning a move, #818): solved, with the solve state, but the
     /// regions are left until something asks for them. Detecting them first
@@ -2754,5 +2774,96 @@ mod one_search_883 {
         assert!(b.evaluate(s.regions(), &[]).is_ok());
         s.undo().unwrap();
         assert_eq!(s.document().booleans(), &was);
+    }
+}
+
+#[cfg(test)]
+mod one_search_1041 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::{Geom, Style};
+
+    fn joined() -> Document {
+        let mut s = Sketcher::new(Document::new());
+        for x in [0.0, 12.0] {
+            let mut add = |geom| {
+                s.apply(&Command::AddEntity {
+                    layer: Document::default_layer(),
+                    construction: false,
+                    style: Style::default(),
+                    geom,
+                })
+                .unwrap()
+                .entities[0]
+            };
+            let center = add(Geom::Point {
+                pos: Vec2::new(x, 0.0),
+            });
+            add(Geom::Circle {
+                center,
+                radius: 10.0,
+            });
+        }
+        let targets: Vec<_> = s.regions().iter().map(|r| r.key.clone()).collect();
+        s.apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: locus_region::BoolOp::Union,
+                targets,
+                tools: Vec::new(),
+                result: Some(BooleanResult {
+                    style: Style::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        })
+        .unwrap();
+        s.into_document()
+    }
+
+    /// Opening searches a drawing once: the search made while reading it is
+    /// the sketcher's, and gives what a sketcher made afresh gives.
+    #[test]
+    fn opening_takes_the_search_reading_made() {
+        let text = crate::file::save(&joined()).unwrap();
+        let (loaded, _) = crate::file::load_to_open(&text, &|_| true).unwrap();
+        let before = loaded.search.as_ref().unwrap().searched.len();
+        assert!(before > 0);
+        let opened = Sketcher::open(loaded);
+        assert_eq!(opened.pieces.lock().unwrap().searched.len(), before);
+        let fresh = Sketcher::new(crate::file::load(&text).unwrap());
+        assert_eq!(opened.regions(), fresh.regions());
+        assert_eq!(opened.document(), fresh.document());
+        assert_eq!(opened.replaced(), fresh.replaced());
+        assert_eq!(opened.region_mismatches(), 0);
+    }
+
+    /// A file from before v55 is changed after it is searched (#870), so
+    /// the search isn't handed on.
+    #[test]
+    fn an_old_drawing_is_searched_again() {
+        let text = include_str!("../tests/fixtures/v54/plate.locus");
+        assert!(text.contains("format_version: 54"));
+        let (loaded, _) = crate::file::load_to_open(text, &|_| true).unwrap();
+        assert!(!loaded.document.booleans.is_empty());
+        assert!(loaded.search.is_none());
+    }
+
+    /// A source the file had lost is repaired on reading, and then the
+    /// sketcher searches for itself.
+    #[test]
+    fn a_repaired_drawing_is_searched_again() {
+        let mut doc = joined();
+        assert!(crate::boolean::repair_sources(&mut doc).is_some());
+        let (&id, b) = doc.booleans.iter().next().unwrap();
+        let mut lost = b.clone();
+        lost.targets[0].index = 7;
+        doc.booleans.insert(id, lost.clone());
+        let search = crate::boolean::repair_sources(&mut doc);
+        assert_ne!(doc.booleans[&id], lost, "repaired");
+        assert!(search.is_none());
     }
 }

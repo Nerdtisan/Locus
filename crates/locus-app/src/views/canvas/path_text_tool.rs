@@ -258,21 +258,21 @@ impl AppState {
 
     /// One frame of a slide: the offset follows the pointer along the path;
     /// release applies it as one step, Esc cancels.
-    pub(crate) fn slide_frame(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: Rect) {
+    pub(crate) fn slide_frame(&mut self, ui: &egui::Ui, rect: Rect) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.tools.slide = None;
             self.tools.dragging = false;
             return;
         }
-        if resp.dragged_by(PointerButton::Primary)
-            && let Some(p) = resp.interact_pointer_pos()
+        if super::left_held(ui)
+            && let Some(p) = super::drag_pos(ui)
             && let Some(s) = self.tools.slide.as_mut()
         {
             let w = self.view.camera.to_world(p, rect);
             s.offset = s.from + path_text::along(&s.pts, w) - s.grab;
         }
-        if resp.drag_stopped_by(PointerButton::Primary) || !resp.dragged() {
+        if !super::left_held(ui) {
             self.tools.dragging = false;
             if let Some(s) = self.tools.slide.take()
                 && (s.offset - s.from).abs() > 1e-9

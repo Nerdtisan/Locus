@@ -564,19 +564,21 @@ impl AppState {
         let press = super::press_pos(ui, resp);
         let near = |a: Pos2, b: Pos2, r: f32| a.distance(b) <= r;
         let under_press = press.and_then(|o| self.pattern_handle_at(&h, rect, o));
-        if resp.drag_started_by(PointerButton::Primary)
+        if self.tools.pattern.drag.is_none()
+            && self.view.rubber.is_none()
+            && resp.drag_started_by(PointerButton::Primary)
             && let Some(d) = under_press
         {
             self.tools.pattern.drag = Some(d);
         }
         if let Some(drag) = self.tools.pattern.drag {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(p) = super::drag_pos(ui) {
                 let w = world(p);
                 let coarse = ui.input(|i| i.modifiers.shift);
                 self.pattern_drag(drag, &h, w, coarse, units);
             }
-            if !resp.dragged_by(PointerButton::Primary) {
+            if !super::left_held(ui) {
                 self.tools.pattern.drag = None;
             }
             return;

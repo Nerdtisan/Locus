@@ -411,11 +411,7 @@ impl AppState {
             self.tools.trace.stop_dropping();
         }
         self.canvas_keys(ui, &resp, settings.units);
-        let wanted = self.wanted_handles();
-        if wanted != self.selection.handles {
-            self.selection.handles = wanted;
-            self.rebuild();
-        }
+        self.show_wanted_handles();
         if suppress || pan || self.view.marking.is_some() {
             // A gesture, a pan or the marking menu: no tool sees the pointer.
             self.tools.trace.swatch_off();
@@ -628,7 +624,12 @@ impl AppState {
         self.draw_pattern_flags(&frame);
         self.draw_gradient_handles(&frame);
         self.draw_brush_size_handle(&frame);
-        if let (Some(start), Some(now)) = (self.view.rubber, resp.interact_pointer_pos()) {
+        // A box whose tool went away while it was held goes with the button.
+        if !left_held(ui) {
+            self.view.rubber = None;
+        }
+        if let (Some(start), Some(now)) = (self.view.rubber, drag_pos(ui)) {
+            let start = self.view.camera.to_screen(start, rect);
             draw_rubber_band(&painter, &pal, start, now);
         }
         if display.rulers {
@@ -1068,18 +1069,20 @@ impl AppState {
         auto: bool,
         units: Units,
     ) {
-        if resp.drag_started_by(PointerButton::Primary)
+        // A press of another button mid-drag moves egui's press: not a start.
+        if self.tools.pen.is_none()
+            && resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             let pick = self.designate(self.view.camera.to_world(o, rect), auto);
             self.tools.pen = Some((pick, pick.pos));
         }
-        if resp.dragged_by(PointerButton::Primary)
-            && let (Some((pick, _)), Some(p)) = (self.tools.pen, resp.interact_pointer_pos())
+        if left_held(ui)
+            && let (Some((pick, _)), Some(p)) = (self.tools.pen, drag_pos(ui))
         {
             self.tools.pen = Some((pick, self.view.camera.to_world(p, rect)));
         }
-        if resp.drag_stopped_by(PointerButton::Primary)
+        if !left_held(ui)
             && let Some((pick, now)) = self.tools.pen.take()
         {
             self.tool_event(
@@ -1521,7 +1524,7 @@ impl AppState {
 
     /// One frame of a drag: re-solve towards the pointer; release records
     /// one undo step; Esc puts everything back (#71).
-    pub(crate) fn drag_frame(&mut self, ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect) {
+    pub(crate) fn drag_frame(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.doc.sketcher.cancel_drag();
@@ -1529,8 +1532,8 @@ impl AppState {
             self.rebuild();
             return;
         }
-        if resp.dragged_by(PointerButton::Primary)
-            && let Some(p) = resp.interact_pointer_pos()
+        if left_held(ui)
+            && let Some(p) = drag_pos(ui)
         {
             // Alt held: no snapping for now, so no join on release (#647).
             let snap = !ui.input(|i| i.modifiers.alt);
@@ -1550,13 +1553,43 @@ impl AppState {
                 }
             }
         }
-        if resp.drag_stopped_by(PointerButton::Primary) || !resp.dragged() {
+        if !left_held(ui) {
             self.tools.dragging = false;
             let join = !ui.input(|i| i.modifiers.alt);
             if let Err(e) = self.finish_drag(join) {
                 self.doc.notice = Some(e.to_string());
             }
         }
+    }
+
+    /// The box, from frame to frame: it lasts while the left button is held,
+    /// whatever the other buttons do, and its release selects (#1044). Esc
+    /// cancels it.
+    fn end_box(&mut self, ui: &egui::Ui, rect: egui::Rect, mods: Mods) {
+        let Some(start) = self.view.rubber else {
+            return;
+        };
+        let released = ui.input(|i| i.pointer.primary_released());
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !esc && !released && left_held(ui) {
+            return;
+        }
+        self.view.rubber = None;
+        // Held back or out of focus, it just goes.
+        if esc || !released || !ui.is_enabled() || !ui.input(|i| i.focused) {
+            return;
+        }
+        let Some(end) = drag_pos(ui) else {
+            return;
+        };
+        let from = self.view.camera.to_screen(start, rect);
+        if (end - from).length() < MIN_BOX_PT {
+            return;
+        }
+        let b = self.view.camera.to_world(end, rect);
+        let mode = BoxMode::from_drag(from.x, end.x);
+        let hits = hit::box_select(&self.doc.scene.items, Aabb::from_points(start, b), mode);
+        self.selection.items.apply_box(&hits, mods);
     }
 
     /// Hover, click and box selection (#67). Left-drag is a rubber-band box;
@@ -1582,12 +1615,12 @@ impl AppState {
         };
 
         if self.tools.dragging && self.tools.slide.is_some() {
-            self.slide_frame(ui, resp, rect);
+            self.slide_frame(ui, rect);
             if self.tools.dragging || !resp.double_clicked_by(PointerButton::Primary) {
                 return;
             }
         } else if self.tools.dragging {
-            self.drag_frame(ui, resp, rect);
+            self.drag_frame(ui, rect);
             // A press on a curve starts a (still motionless) drag; its
             // release may complete a double-click, which selects the chain.
             if self.tools.dragging || !resp.double_clicked_by(PointerButton::Primary) {
@@ -1595,7 +1628,7 @@ impl AppState {
             }
         }
         if self.tools.group.is_some() {
-            if self.group_frame(ui, resp, rect, units) {
+            if self.group_frame(ui, rect, units) {
                 return;
             }
             // A press that never moved: a click on what was pressed.
@@ -1607,7 +1640,7 @@ impl AppState {
                 return;
             }
         }
-        if resp.drag_started_by(PointerButton::Primary) {
+        if self.view.rubber.is_none() && resp.drag_started_by(PointerButton::Primary) {
             // The press, not where the drag threshold was crossed.
             let origin = ui.input(|i| i.pointer.press_origin());
             // A whole selection moves together (#591); Alt drags one part.
@@ -1650,7 +1683,8 @@ impl AppState {
                         self.doc.notice =
                             Some("That layer is locked, so it can't be dragged".to_owned());
                     }
-                    self.view.rubber = press_pos(ui, resp);
+                    let camera = self.view.camera;
+                    self.view.rubber = press_pos(ui, resp).map(|o| camera.to_world(o, rect));
                 }
             }
         }
@@ -1679,7 +1713,10 @@ impl AppState {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if resp.double_clicked_by(PointerButton::Primary)
+        // egui can call the release that ends a box a click, after another
+        // button was pressed meanwhile: it is the box's.
+        if !boxing
+            && resp.double_clicked_by(PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
             && let Some(&(rid, _)) = self.view.offset_rects.iter().find(|(_, r)| r.contains(p))
         {
@@ -1694,19 +1731,22 @@ impl AppState {
             } else {
                 self.edit_offset(rid, units);
             }
-        } else if resp.double_clicked_by(PointerButton::Primary)
+        } else if !boxing
+            && resp.double_clicked_by(PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
             && let Some(&(id, _)) = self.view.dim_rects.iter().find(|(_, r)| r.contains(p))
         {
             self.edit_existing_dimension(id, units);
-        } else if resp.double_clicked_by(PointerButton::Primary)
+        } else if !boxing
+            && resp.double_clicked_by(PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
             && let Some(id) =
                 pick_at(self, p).filter(|id| self.doc.sketcher.document().text(*id).is_some())
         {
             // Double-click placed text: edit it (design §3.1, §6.5; #222).
             self.open_text_dialog(id, true);
-        } else if resp.double_clicked_by(PointerButton::Primary)
+        } else if !boxing
+            && resp.double_clicked_by(PointerButton::Primary)
             && self.selection.regions.combine.is_none()
             && let Some(p) = resp.interact_pointer_pos()
             && let Some(id) = pick_at(self, p)
@@ -1716,7 +1756,8 @@ impl AppState {
             if !chain.is_empty() {
                 self.selection.items.apply_chain(&chain, id, mods);
             }
-        } else if resp.clicked_by(PointerButton::Primary)
+        } else if !boxing
+            && resp.clicked_by(PointerButton::Primary)
             && let Some(p) = resp.interact_pointer_pos()
         {
             let hit = pick_at(self, p);
@@ -1751,20 +1792,7 @@ impl AppState {
                 }
             }
         }
-        if resp.drag_stopped_by(PointerButton::Primary)
-            && let Some(start) = self.view.rubber.take()
-            && let Some(end) = resp.interact_pointer_pos()
-            && (end - start).length() >= MIN_BOX_PT
-        {
-            let a = self.view.camera.to_world(start, rect);
-            let b = self.view.camera.to_world(end, rect);
-            let mode = BoxMode::from_drag(start.x, end.x);
-            let hits = hit::box_select(&self.doc.scene.items, Aabb::from_points(a, b), mode);
-            self.selection.items.apply_box(&hits, mods);
-        }
-        if !resp.dragged_by(PointerButton::Primary) {
-            self.view.rubber = None;
-        }
+        self.end_box(ui, rect, mods);
 
         if self.view.esc_here && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.selection.regions.combine.is_some() {
@@ -1795,6 +1823,20 @@ fn esc_here(ctx: &egui::Context, drawing: &egui::Response) -> bool {
             Some(id) => id == drawing.id,
             None => ctx.memory(|m| m.top_modal_layer().is_none()),
         }
+}
+
+/// Is the left button still holding the drag it began? Not egui's
+/// `dragged_by`: egui ends a drag when any button is let go, so a middle
+/// button pan in the middle of one ended it (#1044). Also over when Locus
+/// loses the focus, as the release may never arrive, or the canvas is held
+/// back.
+pub(crate) fn left_held(ui: &egui::Ui) -> bool {
+    ui.is_enabled() && ui.input(|i| i.focused && i.pointer.primary_down())
+}
+
+/// Where the pointer of a [`left_held`] drag is, on or off the canvas.
+pub(crate) fn drag_pos(ui: &egui::Ui) -> Option<Pos2> {
+    ui.input(|i| i.pointer.interact_pos())
 }
 
 /// Where the primary press that this frame's click or drag belongs to

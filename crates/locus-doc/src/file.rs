@@ -2477,6 +2477,27 @@ pub fn load(text: &str) -> Result<Document, FileError> {
     load_with(text, &|_| true).map(|(doc, _)| doc)
 }
 
+/// A drawing read for [`crate::Sketcher::open`], with what reading it has
+/// already worked out (#1041).
+#[derive(Debug)]
+pub struct Loaded {
+    pub document: Document,
+    /// The area search made while reading, where the document is still as
+    /// it was searched.
+    pub(crate) search: Option<crate::regions::RegionCache>,
+}
+
+/// [`load_with`] for a caller that goes on to make a sketcher of it.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_to_open(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+) -> Result<(Loaded, usize), FileError> {
+    load_filled(text, keep_svg, None).map(|(loaded, dropped, _)| (loaded, dropped))
+}
+
 /// [`load`], keeping a picture's SVG (#682) only where `keep_svg` passes it
 /// and it is within [`crate::image::MAX_SVG_BYTES`]: the others keep their
 /// picture at normal quality and the file still opens. Also returns how many
@@ -2488,7 +2509,7 @@ pub fn load_with(
     text: &str,
     keep_svg: &dyn Fn(&str) -> bool,
 ) -> Result<(Document, usize), FileError> {
-    load_filled(text, keep_svg, None).map(|(doc, dropped, _)| (doc, dropped))
+    load_filled(text, keep_svg, None).map(|(loaded, dropped, _)| (loaded.document, dropped))
 }
 
 /// [`load_with`] for a copy written by [`save_stored`] (#935): `fetch` gives
@@ -2502,6 +2523,19 @@ pub fn load_stored(
     keep_svg: &dyn Fn(&str) -> bool,
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<(Document, usize, Missing), FileError> {
+    load_filled(text, keep_svg, Some(fetch))
+        .map(|(loaded, dropped, missing)| (loaded.document, dropped, missing))
+}
+
+/// [`load_stored`] for a caller that goes on to make a sketcher of it.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_stored_to_open(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<(Loaded, usize, Missing), FileError> {
     load_filled(text, keep_svg, Some(fetch))
 }
 
@@ -2525,7 +2559,7 @@ fn load_filled(
     text: &str,
     keep_svg: &dyn Fn(&str) -> bool,
     fetch: Option<Fetch<'_>>,
-) -> Result<(Document, usize, Missing), FileError> {
+) -> Result<(Loaded, usize, Missing), FileError> {
     if text.len() > MAX_FILE_BYTES {
         return Err(FileError::TooLarge(text.len()));
     }
@@ -2755,11 +2789,14 @@ fn load_filled(
         (19..21).contains(&header.format_version),
         header.format_version < 58,
     )
-    .map(|mut doc| {
+    .map(|mut loaded| {
         if header.format_version < 55 {
-            crate::boolean::migrate_fill_over(&mut doc);
+            crate::boolean::migrate_fill_over(&mut loaded.document);
+            // Changed after it was searched: the sketcher searches for
+            // itself.
+            loaded.search = None;
         }
-        (doc, dropped, missing)
+        (loaded, dropped, missing)
     })
 }
 
@@ -2772,7 +2809,7 @@ fn into_document(
     migrate_fills: bool,
     migrate_keys: bool,
     migrate_joins: bool,
-) -> Result<Document, FileError> {
+) -> Result<Loaded, FileError> {
     if f.region_fills.len() > crate::region_fill::MAX_REGION_FILLS {
         return Err(FileError::Invalid("too many region fills".to_owned()));
     }
@@ -2819,9 +2856,12 @@ fn into_document(
     }
     // Older builds lost boolean sources when an edit moved their curves
     // (#645); find them again where their own curves still close a face.
-    crate::boolean::repair_sources(&mut doc);
+    let search = crate::boolean::repair_sources(&mut doc);
     validate(&doc)?;
-    Ok(doc)
+    Ok(Loaded {
+        document: doc,
+        search,
+    })
 }
 
 fn check_finite(doc: &Document) -> Result<(), FileError> {

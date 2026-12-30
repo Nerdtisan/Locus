@@ -341,6 +341,31 @@ impl StrokeMesh {
         }
     }
 
+    /// The scene's items have new places (#1041), each from `went` by its
+    /// old one. None of the items a stroke runs along is ever taken away.
+    pub(crate) fn moved_items(&mut self, went: &[Option<usize>]) {
+        let new = |old: usize| went.get(old).copied().flatten();
+        self.at = std::mem::take(&mut self.at)
+            .into_iter()
+            .filter_map(|(item, at)| Some((new(item)?, at)))
+            .collect();
+        for (_, drawn) in &mut self.drawn {
+            for (item, _) in drawn.from.iter_mut().flatten() {
+                if let Some(n) = new(*item) {
+                    *item = n;
+                }
+            }
+        }
+    }
+
+    /// Which scene items the chains run along, to compare.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> String {
+        let at: std::collections::BTreeMap<_, _> = self.at.iter().collect();
+        let from: Vec<_> = self.drawn.iter().map(|(id, d)| (id, &d.from)).collect();
+        format!("{at:?}{from:?}")
+    }
+
     /// [`refresh`](Self::refresh) after a drag frame that only reshaped the
     /// scene's `patched` items (#732): the strokes running along them are
     /// made again, and no others are looked at.

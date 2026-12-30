@@ -237,7 +237,8 @@ impl AppState {
             crate::touch::note_pen_pressure(ui.ctx());
         }
         let world = |p: egui::Pos2| self.view.camera.to_world(p, rect);
-        if resp.drag_started_by(PointerButton::Primary)
+        if self.tools.paint_stroke.is_none()
+            && resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
         {
             self.tools.paint_stroke = Some(PaintStroke {
@@ -250,8 +251,8 @@ impl AppState {
                 ..PaintStroke::default()
             });
         }
-        if resp.dragged_by(PointerButton::Primary)
-            && let Some(p) = resp.interact_pointer_pos()
+        if super::left_held(ui)
+            && let Some(p) = super::drag_pos(ui)
         {
             let pos = world(p);
             if let Some(s) = self.tools.paint_stroke.as_mut()
@@ -280,7 +281,7 @@ impl AppState {
                 s.extend_preview(&style, o);
             }
         }
-        if resp.drag_stopped_by(PointerButton::Primary)
+        if !super::left_held(ui)
             && let Some(s) = self.tools.paint_stroke.take()
         {
             self.paint_commit(&s, expand_tol);
