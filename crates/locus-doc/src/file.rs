@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 59;
+pub const CURRENT_VERSION: u32 = 60;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2373,7 +2373,8 @@ impl From<FileV44> for FileV47 {
 /// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over` and v56
 /// (#875) only `Layer.cover_below`,
 /// v57 (#939) only the `Offset` recipe's `of`, each omitted while unset, and
-/// v59 (#755) only the `Spread::Percent` of a pattern on a path. When a
+/// v59 (#755) only the `Spread::Percent` of a pattern on a path, and v60
+/// (#1043) only `RegionFill.halftone`. When a
 /// version changes
 /// the shape, point this at its struct.
 type Latest = FileV47;
@@ -3876,6 +3877,7 @@ mod tests {
                 fill: crate::style::Fill::Colour([255, 0, 0]),
                 opacity: 0.4,
                 gradient: None,
+                halftone: None,
             }),
         })
         .unwrap();
@@ -5590,25 +5592,65 @@ mod tests {
     }
 
     #[test]
-    fn v59_fixture_is_current_and_loads() {
+    fn v59_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v59/plate.locus"
         );
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v59()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 59"));
         assert!(text.contains("Percent(\"150\")"), "{text}");
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v59());
+        let out = save(&doc).unwrap();
+        assert!(out.contains(&current()));
+        assert!(!out.contains("halftone"));
+        assert_eq!(load(&out).unwrap(), doc);
+    }
+
+    /// `sample_v59()` with its first filled area as a halftone (#1043).
+    fn sample_v60() -> Document {
+        use crate::halftone::{DotPattern, Halftone};
+        let mut sk = crate::Sketcher::new(sample_v59());
+        let key = sk.regions().first().map(|r| r.key.clone()).unwrap();
+        sk.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(crate::region_fill::RegionFill {
+                halftone: Some(Box::new(Halftone {
+                    pattern: DotPattern::Diamond,
+                    whole_dots: true,
+                    ..Halftone::default()
+                })),
+                ..crate::region_fill::RegionFill::colour([10, 20, 30])
+            }),
+        })
+        .unwrap();
+        load(&save(sk.document()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v60_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v60/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v60()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 60"));
+        assert!(text.contains("pattern: Diamond"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v60());
         assert_eq!(save(&doc).unwrap(), text);
         // An older Locus refuses it by its version, with a clear message.
-        let newer = text.replacen("format_version: 59", "format_version: 60", 1);
+        let newer = text.replacen("format_version: 60", "format_version: 61", 1);
         let refused = load(&newer).unwrap_err();
         assert!(refused.to_string().contains("newer"), "{refused}");
+        // A file is untrusted: dots that would touch are refused.
+        let touching = text.replacen("largest: 1.6", "largest: 2.0", 1);
+        assert!(load(&touching).is_err());
     }
 
     #[test]
@@ -6236,6 +6278,7 @@ mod tests {
             fill: crate::style::Fill::Colour([243, 94, 94]),
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         };
         let fill = |ed: &mut Editor| {
             ed.apply(&Command::SetRegionFill {
@@ -6423,6 +6466,7 @@ mod tests {
                     fill: Fill::Colour([1, 2, 3]),
                     opacity: 1.5,
                     gradient: None,
+                    halftone: None,
                 }),
             })
             .is_err()

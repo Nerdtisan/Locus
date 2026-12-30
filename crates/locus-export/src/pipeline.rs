@@ -792,6 +792,19 @@ pub struct ExportFill {
     /// The gradient as lines, when it asks for that on machines (#436): what
     /// pen plotters, DXF and plugin writers draw in its place.
     pub hatch: Vec<ExportPath>,
+    /// A halftone's dots (#1043), closed paths filled even-odd in `colour`
+    /// in place of `paths`, which stays the outline. Empty when none are
+    /// made: a writer never fills the outline of a halftone.
+    pub halftone: Option<Vec<ExportPath>>,
+}
+
+impl ExportFill {
+    /// The closed paths a writer fills: the dots of a halftone, else the
+    /// outline and holes.
+    #[must_use]
+    pub fn filled_paths(&self) -> &[ExportPath] {
+        self.halftone.as_deref().unwrap_or(&self.paths)
+    }
 }
 
 /// Everything the exporters need, layers in export order.
@@ -817,6 +830,11 @@ pub struct ExportModel {
     pub results: BTreeMap<EntityId, Vec<EntityId>>,
     /// The Béziers' arc pieces, filled in by the prepare step (#837).
     pub pieces: Pieces,
+    /// Halftones left without their dots by a limit (#1043): layer, outline
+    /// entities and the numbers, in document order.
+    pub too_many_dots: Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
+    /// Halftone areas a machine profile's file doesn't take yet (#1043).
+    pub halftones_dropped: Vec<LostFill>,
 }
 
 /// One step of the paint order (#875): these fills, then these layers' lines.
@@ -1002,7 +1020,62 @@ impl ExportModel {
                 .filter(|t| t.1.iter().any(|e| keep.contains(e)))
                 .cloned()
                 .collect(),
+            too_many_dots: self
+                .too_many_dots
+                .iter()
+                .filter(|t| t.1.iter().any(|e| keep.contains(e)))
+                .cloned()
+                .collect(),
+            halftones_dropped: self
+                .halftones_dropped
+                .iter()
+                .filter(|f| f.entities.iter().any(|e| keep.contains(e)))
+                .cloned()
+                .collect(),
         }
+    }
+
+    /// Take the halftone fills out, for a file that can't have them yet
+    /// (#1043, build 2), remembering them so the export says so.
+    pub fn drop_halftones(&mut self) {
+        let dropped = &mut self.halftones_dropped;
+        self.fills.retain(|f| {
+            if f.halftone.is_none() {
+                return true;
+            }
+            dropped.push(LostFill {
+                layer: f.layer,
+                entities: f.paths.iter().flat_map(ExportPath::entities).collect(),
+            });
+            false
+        });
+    }
+
+    /// The halftone areas a `format` file won't have, counted by layer in
+    /// file order: those a machine profile dropped, and, in a format that
+    /// holds lines only, the rest. (A layer that isn't a Draw layer is in
+    /// [`lost_fills`](Self::lost_fills), like any fill.)
+    #[must_use]
+    pub fn lost_halftones(
+        &self,
+        format: &str,
+        keep: Option<&std::collections::BTreeSet<EntityId>>,
+    ) -> Vec<(LayerId, usize)> {
+        let part = keep.map(|k| self.only(k));
+        let m = part.as_ref().unwrap_or(self);
+        let lines_only = !matches!(format, "svg" | "pdf" | "png");
+        self.layers
+            .iter()
+            .map(|l| {
+                let dropped = m.halftones_dropped.iter().filter(|f| f.layer == l.id);
+                let unwritten = m
+                    .fills
+                    .iter()
+                    .filter(|f| lines_only && f.layer == l.id && f.halftone.is_some());
+                (l.id, dropped.count() + unwritten.count())
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     /// The coloured areas of exported layers that the file won't have
@@ -1052,6 +1125,7 @@ impl ExportModel {
     fn split(&self, corners_only: bool, hatch: bool) -> ExportModel {
         let mut m = self.with_extra_strokes();
         if hatch {
+            m.drop_halftones();
             m.hatch_fills(true);
         }
         for l in &mut m.layers {
@@ -1211,7 +1285,12 @@ impl ExportModel {
         for seg in self
             .fills
             .iter_mut()
-            .flat_map(|f| f.paths.iter_mut().chain(f.hatch.iter_mut()))
+            .flat_map(|f| {
+                f.paths
+                    .iter_mut()
+                    .chain(f.hatch.iter_mut())
+                    .chain(f.halftone.iter_mut().flatten())
+            })
             .flat_map(|p| p.segs.iter_mut())
         {
             seg.shape = translated(seg.shape, d);
@@ -1544,6 +1623,7 @@ fn collect_by(
         .collect();
     let mut too_dense = Vec::new();
     let mut lost = Vec::new();
+    let mut too_many_dots = Vec::new();
     let fills = collect_fills(
         doc,
         &mut layers,
@@ -1553,6 +1633,7 @@ fn collect_by(
         &mut Unwritten {
             too_dense: &mut too_dense,
             lost: &mut lost,
+            too_many_dots: &mut too_many_dots,
         },
         searched,
     );
@@ -1564,6 +1645,7 @@ fn collect_by(
         fills,
         lost,
         too_dense,
+        too_many_dots,
         results,
         ..Default::default()
     }
@@ -2185,6 +2267,7 @@ pub struct LostFill {
 struct Unwritten<'a> {
     too_dense: &'a mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
     lost: &'a mut Vec<LostFill>,
+    too_many_dots: &'a mut Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
 }
 
 /// Does a layer of this operation engrave a gradient's hatch lines (#436)?
@@ -2252,6 +2335,14 @@ fn collect_fills(
             locus_doc::layer_links::knocked_out(doc, regions, &fills, &cut)
         }
     };
+    let mut dots = halftone_paths(
+        doc,
+        regions,
+        &fills,
+        &knocked,
+        replaced,
+        unwritten.too_many_dots,
+    );
     // As the canvas paints them: by layer, and letters over the shapes they
     // lie on (#538).
     locus_doc::regions::paint_order(doc, regions)
@@ -2344,7 +2435,59 @@ fn collect_fills(
                 opacity: fill.opacity.clamp(0.0, 1.0),
                 gradient,
                 hatch: hatch.unwrap_or_default(),
+                halftone: fill
+                    .halftone
+                    .is_some()
+                    .then(|| dots.remove(&i).unwrap_or_default()),
             })
+        })
+        .collect()
+}
+
+/// The dots of every halftone as paths, by region. Those over a limit get
+/// none, and are noted, in document order (#1043).
+fn halftone_paths(
+    doc: &Document,
+    regions: &[locus_region::Region],
+    fills: &[Option<locus_doc::region_fill::RegionFill>],
+    knocked: &[Option<locus_region::Area>],
+    replaced: &locus_doc::boolean::Replaced,
+    over: &mut Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
+) -> BTreeMap<usize, Vec<ExportPath>> {
+    let areas = crate::halftone::painted(doc, regions, fills, knocked, replaced);
+    let made: Vec<_> = areas
+        .iter()
+        .map(|a| crate::halftone::dots(&a.area, a.halftone, &a.frame))
+        .collect();
+    let counts: Vec<_> = made
+        .iter()
+        .zip(&areas)
+        .map(|(m, a)| (m.as_ref().ok().map(|d| d.count), a.halftone.spacing))
+        .collect();
+    let limit = crate::halftone::file_limit(&counts);
+    areas
+        .iter()
+        .zip(made)
+        .zip(limit)
+        .filter_map(|((a, made), refused)| {
+            let refused = match made {
+                Ok(d) if refused.is_none() => {
+                    return Some((a.region, d.loops.iter().filter_map(loop_path).collect()));
+                }
+                Ok(_) => refused,
+                Err(e) => Some(e),
+            };
+            let r = &regions[a.region];
+            let layer = locus_doc::regions::layer_of(doc, r)?;
+            let mut ents: Vec<EntityId> = r
+                .outer
+                .edges
+                .iter()
+                .map(|e| EntityId::new(e.source))
+                .collect();
+            ents.dedup();
+            over.push((layer, ents, refused?));
+            None
         })
         .collect()
 }

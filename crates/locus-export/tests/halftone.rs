@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! #1043: halftone fills in the files (SPEC §6.3, §8).
+#![allow(clippy::unwrap_used)]
+
+use locus_doc::halftone::{Halftone, Tone};
+use locus_doc::region_fill::RegionFill;
+use locus_doc::{Command, Document, Editor, Geom, LayerProps, Operation, OperationKind};
+use locus_export::{
+    IssueKind, LeaveOut, PngOptions, collect, prepare_export, to_pdf_model, to_png_model,
+    to_svg_model,
+};
+use locus_geom::Vec2;
+
+fn halftone(spacing: f64) -> RegionFill {
+    RegionFill {
+        halftone: Some(Box::new(Halftone {
+            tone: Tone::Even,
+            angle: 0.0,
+            spacing,
+            smallest: 0.0,
+            largest: spacing / 2.0,
+            ..Halftone::default()
+        })),
+        ..RegionFill::colour([200, 0, 0])
+    }
+}
+
+fn add(ed: &mut Editor, geom: Geom) -> locus_doc::EntityId {
+    ed.apply(&Command::AddEntity {
+        layer: Document::default_layer(),
+        construction: false,
+        style: Default::default(),
+        geom,
+    })
+    .unwrap()
+    .entities[0]
+}
+
+/// A circle of radius `r` about `at`, filled with `fill`.
+fn circle(r: f64, at: Vec2, fill: RegionFill) -> Editor {
+    let mut ed = Editor::new(Document::new());
+    let center = add(&mut ed, Geom::Point { pos: at });
+    add(&mut ed, Geom::Circle { center, radius: r });
+    let regions = locus_doc::regions::regions(ed.document())
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    ed.apply(&Command::SetRegionFill {
+        regions,
+        fill: Some(fill),
+    })
+    .unwrap();
+    ed
+}
+
+fn set_operation(ed: &mut Editor, op: Operation) {
+    ed.apply(&Command::SetLayerProps {
+        id: Document::default_layer(),
+        props: LayerProps {
+            operation: Some(op),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[test]
+fn svg_and_pdf_write_the_dots_as_one_path_of_real_shapes() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let model = collect(ed.document());
+    let dots = model.fills[0].halftone.as_ref().unwrap();
+    assert!(dots.len() > 60, "{}", dots.len());
+    let svg = text(to_svg_model(&model));
+    let fills = svg.split("id=\"fills\"").nth(1).unwrap();
+    let group = fills.split("</g>").next().unwrap();
+    assert_eq!(group.matches("<path").count(), 1, "{group}");
+    assert_eq!(group.matches('Z').count(), dots.len());
+    assert!(group.contains('A') && !svg.contains("clipPath"), "{group}");
+    let pdf = text(to_pdf_model(&model));
+    assert_eq!(pdf.matches("\nf*\n").count(), 1);
+    assert!(!pdf.contains("W* n\n/") && pdf.matches("h\n").count() > 60);
+}
+
+#[test]
+fn png_paints_the_dots_and_leaves_the_gaps() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(4.0));
+    let png = to_png_model(&collect(ed.document()), &PngOptions::default()).unwrap();
+    let solid = circle(10.0, Vec2::new(0.0, 0.0), RegionFill::colour([200, 0, 0]));
+    let full = to_png_model(&collect(solid.document()), &PngOptions::default()).unwrap();
+    let red = |png: &[u8]| {
+        let map = tiny_skia::Pixmap::decode_png(png).unwrap();
+        map.pixels()
+            .iter()
+            .filter(|p| p.alpha() > 200 && p.red() > 150 && p.green() < 60)
+            .count() as f64
+    };
+    // Dots half the spacing across cover about a fifth (π/16).
+    let share = red(&png) / red(&full);
+    assert!((0.12..0.28).contains(&share), "{share}");
+}
+
+#[test]
+fn a_moved_drawing_keeps_its_dots() {
+    let at = |p: Vec2| {
+        let ed = circle(10.0, p, halftone(2.0));
+        collect(ed.document()).fills[0]
+            .halftone
+            .as_ref()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(at(Vec2::new(0.0, 0.0)), at(Vec2::new(37.13, -8.77)));
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let mut model = collect(ed.document());
+    let before = model.fills[0].halftone.as_ref().unwrap()[0].start();
+    model.translate(Vec2::new(5.0, 3.0));
+    let after = model.fills[0].halftone.as_ref().unwrap()[0].start();
+    assert!(after.distance(before + Vec2::new(5.0, 3.0)) < 1e-9);
+}
+
+#[test]
+fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let model = collect(ed.document());
+    let lost = |m: &locus_export::ExportModel, f: &str| -> usize {
+        m.lost_halftones(f, None).iter().map(|x| x.1).sum()
+    };
+    assert_eq!(lost(&model, "svg"), 0);
+    assert_eq!(lost(&model, "dxf"), 1);
+    // Every built-in machine profile.
+    for profile in locus_export::profile::presets() {
+        let prepared = prepare_export(
+            ed.document(),
+            false,
+            Some(&profile),
+            Default::default(),
+            LeaveOut::AtTheEdge,
+        );
+        if profile.is_machine() || !profile.keeps_fills() {
+            assert!(prepared.model.fills.is_empty(), "{}", profile.id);
+            assert_eq!(lost(&prepared.model, "svg"), 1, "{}", profile.id);
+            assert!(!text(to_svg_model(&prepared.model)).contains("#c80000"));
+        }
+    }
+    // A machine layer loses it as it does a colour.
+    for kind in OperationKind::ALL {
+        if kind == OperationKind::Draw {
+            continue;
+        }
+        let mut ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+        set_operation(&mut ed, kind.default_operation());
+        let model = collect(ed.document());
+        assert!(model.fills.is_empty(), "{kind:?}");
+        if kind != OperationKind::Reference {
+            assert_eq!(model.lost_fills(None).len(), 1, "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn too_many_dots_are_reported_with_the_spacing_that_fits() {
+    let ed = circle(400.0, Vec2::new(0.0, 0.0), halftone(1.0));
+    let prepared = prepare_export(
+        ed.document(),
+        false,
+        None,
+        Default::default(),
+        LeaveOut::AtTheEdge,
+    );
+    assert!(
+        prepared.model.fills[0]
+            .halftone
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+    let issue = prepared
+        .report
+        .issues
+        .iter()
+        .find(|i| i.kind == IssueKind::HalftoneDots)
+        .unwrap();
+    assert!(issue.message.contains("spacing of"), "{}", issue.message);
+    // Never the whole region in its colour.
+    assert!(!text(to_svg_model(&prepared.model)).contains("#c80000"));
+}

@@ -32,6 +32,10 @@ pub struct RegionFill {
     /// same "remember the last choice" as #388. Omitted while `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient: Option<Box<crate::gradient::Gradient>>,
+    /// Dots instead of the solid colour (#1043, format v60), painted in
+    /// `fill`. Never beside a gradient. Omitted while `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halftone: Option<Box<crate::halftone::Halftone>>,
 }
 
 impl RegionFill {
@@ -41,6 +45,7 @@ impl RegionFill {
             fill: Fill::None,
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         }
     }
 
@@ -51,6 +56,21 @@ impl RegionFill {
             fill: Fill::Colour(c),
             opacity: 1.0,
             gradient: None,
+            halftone: None,
+        }
+    }
+
+    /// Turn the frame of a **Rotate with shape** gradient or halftone by
+    /// `turn(frame_angle, frame_flip)`. Whether there was one.
+    pub(crate) fn turn_with_shape(&mut self, turn: impl Fn(&mut f64, &mut bool)) -> bool {
+        if let Some(g) = self.gradient.as_deref_mut().filter(|g| g.rotate_with_shape) {
+            turn(&mut g.frame_angle, &mut g.frame_flip);
+            true
+        } else if let Some(h) = self.halftone.as_deref_mut().filter(|h| h.rotate_with_shape) {
+            turn(&mut h.frame_angle, &mut h.frame_flip);
+            true
+        } else {
+            false
         }
     }
 
@@ -71,6 +91,14 @@ impl RegionFill {
         }
         if let Some(g) = &self.gradient {
             g.validate()?;
+        }
+        if let Some(h) = &self.halftone {
+            if self.gradient.is_some() {
+                return Err(DocError::Invalid(
+                    "a fill is a gradient or a halftone, not both".to_owned(),
+                ));
+            }
+            h.validate()?;
         }
         Ok(())
     }
@@ -456,9 +484,7 @@ fn resolve_one(
             && let Some(mut f) = resolve_one(doc, regions, split, Some(copies), *j, depth + 1)
         {
             // A gradient that turns with its shape turns with the copy.
-            if let Some(g) = f.gradient.as_deref_mut().filter(|g| g.rotate_with_shape) {
-                xf.turn(g);
-            }
+            f.turn_with_shape(|angle, flip| xf.turn(angle, flip));
             return Some(f);
         }
     }
@@ -652,6 +678,7 @@ pub(crate) fn migrate_object_fills(doc: &mut Document) {
                 fill: Fill::Colour(c),
                 opacity: s.opacity.clamp(0.0, 1.0),
                 gradient: None,
+                halftone: None,
             })
         });
         if let Some(f) = fill {
@@ -800,6 +827,7 @@ mod pattern_tests {
                     fill: Fill::None,
                     opacity: 1.0,
                     gradient: None,
+                    halftone: None,
                 }),
             );
             assert_eq!(painted(&sk).len(), 3);

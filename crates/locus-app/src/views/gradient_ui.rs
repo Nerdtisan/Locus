@@ -23,6 +23,8 @@ pub(crate) enum Type {
     Radial,
     Elliptical,
     Conic,
+    /// Dots, not a gradient (#1043): its settings are `halftone_ui`'s.
+    Halftone,
 }
 
 impl Type {
@@ -33,6 +35,7 @@ impl Type {
             Type::Radial => "Radial",
             Type::Elliptical => "Elliptical",
             Type::Conic => "Conic",
+            Type::Halftone => "Halftone",
         }
     }
 
@@ -43,6 +46,13 @@ impl Type {
             Some(GradientKind::Radial) => Type::Radial,
             Some(GradientKind::Elliptical { .. }) => Type::Elliptical,
             Some(GradientKind::Conic) => Type::Conic,
+        }
+    }
+
+    fn of_fill(f: Option<&RegionFill>) -> Self {
+        match f {
+            Some(f) if f.halftone.is_some() => Type::Halftone,
+            f => Type::of(f.and_then(|f| f.gradient.as_deref())),
         }
     }
 }
@@ -109,8 +119,14 @@ impl GradientPatch {
     }
 
     /// Back to a solid colour.
+    /// The edit takes the gradient away.
     fn is_solid(&self) -> bool {
-        self.kind == Some(Type::Solid)
+        matches!(self.kind, Some(Type::Solid | Type::Halftone))
+    }
+
+    /// The fill type chosen, if it was.
+    pub(crate) fn chosen(&self) -> Option<Type> {
+        self.kind
     }
 
     /// `g` (or a new gradient from `base`) with this edit; `None` is solid.
@@ -135,7 +151,7 @@ impl GradientPatch {
                     _ => GradientKind::Elliptical { ratio: 0.6 },
                 },
                 Type::Conic => GradientKind::Conic,
-                Type::Solid | Type::Linear => GradientKind::Linear,
+                Type::Solid | Type::Linear | Type::Halftone => GradientKind::Linear,
             };
             // Round kinds start from the middle.
             if t != Type::Linear && matches!(was, Type::Solid | Type::Linear) {
@@ -263,7 +279,7 @@ fn same<T: PartialEq>(mut v: impl Iterator<Item = T>) -> Option<T> {
     v.all(|x| x == first).then_some(first)
 }
 
-fn differ(ui: &mut Ui) {
+pub(crate) fn differ(ui: &mut Ui) {
     ui.weak("—")
         .on_hover_text("The selected regions differ: editing this sets it on all of them");
 }
@@ -277,11 +293,7 @@ pub(crate) fn fields(
 ) -> Option<GradientPatch> {
     let first = shown.iter().flatten().find(|f| f.painted().is_some())?;
     let base = first.fill.colour().unwrap_or(fallback);
-    let kind = same(
-        shown
-            .iter()
-            .map(|f| Type::of(f.as_ref().and_then(|f| f.gradient.as_deref()))),
-    );
+    let kind = same(shown.iter().map(|f| Type::of_fill(f.as_ref())));
     let mut out = GradientPatch::default();
     crate::theme::form_row(ui, "Type", |ui| {
         let choices = [
@@ -290,6 +302,7 @@ pub(crate) fn fields(
             Type::Radial,
             Type::Elliptical,
             Type::Conic,
+            Type::Halftone,
         ]
         .map(|t| (Some(t), t.name()));
         if let Some(t) = crate::theme::segmented(ui, kind, &choices) {
@@ -313,7 +326,7 @@ pub(crate) fn fields(
     // What this frame shows for the first one tells a real edit from none.
     let before = first.gradient.as_deref();
     let changed = out != GradientPatch::default()
-        && (shown.len() > 1 || out.apply(before, base).as_ref() != before);
+        && (shown.len() > 1 || out.kind.is_some() || out.apply(before, base).as_ref() != before);
     changed.then_some(out)
 }
 

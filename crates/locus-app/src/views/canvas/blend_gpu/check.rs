@@ -444,6 +444,7 @@ pub(crate) fn twelve_modes() -> ExportModel {
                     ay: Vec2::new(0.0, 120.0),
                 },
             )),
+            halftone: None,
             hatch: Vec::new(),
         }],
         ..ExportModel::default()
@@ -475,6 +476,7 @@ pub(crate) fn twelve_modes() -> ExportModel {
             colour: [c(0), c(1), c(2)],
             opacity: 1.0,
             gradient: None,
+            halftone: None,
             hatch: Vec::new(),
         });
     }

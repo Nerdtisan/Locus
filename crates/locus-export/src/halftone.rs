@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The dots of a halftone fill (#1043, SPEC §6.3): one function, used by the
+//! canvas, SVG, PDF and PNG, so every view agrees.
+//!
+//! Dots sit on a square grid laid from the region's frame: its origin at the
+//! frame's centre, its axes the frame's turned by the fill's angle. They are
+//! real shapes (arcs for circles). One that the outline reaches is cut by it;
+//! the rest are used as they are. The order is by grid row, then along the
+//! row, so the same input always gives the same output (SPEC §10).
+
+use locus_doc::Document;
+use locus_doc::boolean::Replaced;
+use locus_doc::gradient::{Frame, region_frame_at};
+use locus_doc::halftone::{DotPattern, Halftone, MIN_DOT, MIN_SPACING, Tone};
+use locus_doc::region_fill::RegionFill;
+use locus_geom::Vec2;
+use locus_region::{Area, BoolOp, Edge, Loop, Region, Seg, boolean};
+use std::collections::BTreeMap;
+use std::f64::consts::{PI, SQRT_2};
+
+/// Most dots in one region. A line pattern counts the points it is sampled at.
+pub const MAX_HALFTONE_DOTS: usize = 50_000;
+/// Most dots in one file.
+pub const MAX_FILE_DOTS: usize = 200_000;
+/// Most grid places looked at for one region: a thin region across a large
+/// box has far more places than dots (untrusted input).
+const MAX_PLACES: f64 = 2_000_000.0;
+/// Grid cells a side of the tiles the area is cut into, so a dot meets only
+/// the outline near it.
+const TILE: i64 = 16;
+
+/// A halftone with more dots than the limit: none are made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TooManyDots {
+    /// How many it would have (an estimate when far over).
+    pub dots: usize,
+    /// A spacing, mm, that fits.
+    pub fits: f64,
+}
+
+impl std::fmt::Display for TooManyDots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "too many dots ({}); a spacing of {:.2} mm fits",
+            self.dots, self.fits
+        )
+    }
+}
+
+/// The dots of one region.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Dots {
+    /// Outer loops run counter-clockwise, holes (a hole in the region
+    /// inside one dot) clockwise. They don't overlap one another.
+    pub loops: Vec<Loop>,
+    /// Where each dot, or strip, ends in `loops`.
+    pub ends: Vec<usize>,
+    /// How many dots, for the limits.
+    pub count: usize,
+}
+
+/// The grid: page = origin + x·gx + y·gy.
+struct Grid {
+    origin: Vec2,
+    gx: Vec2,
+    gy: Vec2,
+    s: f64,
+}
+
+impl Grid {
+    fn page(&self, x: f64, y: f64) -> Vec2 {
+        self.origin + self.gx * x + self.gy * y
+    }
+
+    fn local(&self, p: Vec2) -> (f64, f64) {
+        let q = p - self.origin;
+        (q.dot(self.gx), q.dot(self.gy))
+    }
+
+    /// The box of `area` in grid coordinates: (min x, min y, max x, max y).
+    fn bounds(&self, area: &Area) -> Option<(f64, f64, f64, f64)> {
+        let mut b: Option<(f64, f64, f64, f64)> = None;
+        for e in area.edges() {
+            // Exact for lines; an arc's samples miss at most a sliver, which
+            // the margin of one cell round the box takes in.
+            for k in 0..=8 {
+                let (x, y) = self.local(e.seg.at(f64::from(k) / 8.0));
+                let (a, c, d, f) = b.unwrap_or((x, y, x, y));
+                b = Some((a.min(x), c.min(y), d.max(x), f.max(y)));
+            }
+        }
+        b.filter(|b| [b.0, b.1, b.2, b.3].iter().all(|v| v.is_finite()))
+    }
+
+    /// The grid-aligned rectangle from (x0, y0) to (x1, y1).
+    fn rect(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Area {
+        polygon(vec![
+            self.page(x0, y0),
+            self.page(x1, y0),
+            self.page(x1, y1),
+            self.page(x0, y1),
+        ])
+    }
+}
+
+/// A closed polygon, turned counter-clockwise.
+fn polygon(mut pts: Vec<Vec2>) -> Area {
+    let twice: f64 = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(a, b)| a.cross(*b))
+        .sum();
+    if twice < 0.0 {
+        pts.reverse();
+    }
+    let edges = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(a, b)| Edge {
+            seg: Seg::Line { a: *a, b: *b },
+            source: 0,
+        })
+        .collect();
+    Area {
+        loops: vec![Loop { edges }],
+    }
+}
+
+/// A circle as two half arcs, counter-clockwise.
+fn circle(center: Vec2, radius: f64) -> Area {
+    let half = |start: f64| Edge {
+        seg: Seg::Arc {
+            center,
+            radius,
+            start,
+            sweep: PI,
+        },
+        source: 0,
+    };
+    Area {
+        loops: vec![Loop {
+            edges: vec![half(0.0), half(PI)],
+        }],
+    }
+}
+
+/// One dot of width `d` at `c`, and how far it reaches from there.
+fn dot(pattern: DotPattern, grid: &Grid, c: Vec2, d: f64) -> (Area, f64) {
+    let h = d / 2.0;
+    let (x, y) = (grid.gx * h, grid.gy * h);
+    match pattern {
+        DotPattern::Square => (
+            polygon(vec![c - x - y, c + x - y, c + x + y, c - x + y]),
+            h * SQRT_2,
+        ),
+        DotPattern::Diamond => (polygon(vec![c - y, c + x, c + y, c - x]), h),
+        // (Lines are strips, made apart.)
+        DotPattern::Circle | DotPattern::Line => (circle(c, h), h),
+    }
+}
+
+/// Is a cut piece narrower than [`MIN_DOT`] anywhere across it? The least
+/// width of its outline, or twice its mean width for a curved sliver.
+fn sliver(l: &Loop) -> bool {
+    let pts = l.flatten(MIN_DOT / 5.0);
+    let length: f64 = l.edges.iter().map(|e| e.seg.length()).sum();
+    if pts.len() < 3 || length <= 0.0 {
+        return true;
+    }
+    if 4.0 * l.area().abs() / length < MIN_DOT {
+        return true;
+    }
+    // Least width: across some edge's direction, the spread of all points.
+    // (A dot's piece has few points.)
+    let step = pts.len().div_ceil(128);
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .step_by(step)
+        .filter_map(|(a, b)| (*b - *a).normalized(1e-9))
+        .any(|d| {
+            let n = d.perp();
+            let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+                let v = p.dot(n);
+                (lo.min(v), hi.max(v))
+            });
+            hi - lo < MIN_DOT
+        })
+}
+
+/// Keep what is left of a cut shape: its loops that are wide enough.
+fn keep_wide(cut: Area, out: &mut Vec<Loop>) -> bool {
+    let before = out.len();
+    let mut holes = Vec::new();
+    for l in cut.loops {
+        if l.area() < 0.0 {
+            holes.push(l);
+        } else if !sliver(&l) {
+            out.push(l);
+        }
+    }
+    if out.len() > before {
+        out.append(&mut holes);
+        true
+    } else {
+        false
+    }
+}
+
+/// The area near one tile of the grid: the part of the region in it, and the
+/// outline pieces that reach it.
+struct Tile {
+    /// Outline pieces within reach of the tile's dots.
+    near: Vec<Seg>,
+    /// The region cut to the tile; `None` when no outline comes near, and
+    /// then `inside` says for the whole tile.
+    part: Option<Area>,
+    inside: bool,
+}
+
+fn too_many(dots: f64, spacing: f64, limit: usize) -> TooManyDots {
+    #[allow(clippy::cast_precision_loss)]
+    let factor = (dots / limit as f64).max(1.0).sqrt();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    TooManyDots {
+        dots: dots.min(1e12) as usize,
+        fits: (spacing * factor / 0.05 + 1.0).ceil() * 0.05,
+    }
+}
+
+/// The dots of `h` over `area`, its frame `frame`.
+///
+/// # Errors
+/// [`TooManyDots`] over [`MAX_HALFTONE_DOTS`].
+pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDots> {
+    let none = Ok(Dots::default());
+    if h.validate().is_err() {
+        return none;
+    }
+    let (Some(ux), Some(uy)) = (frame.ax.normalized(1e-12), frame.ay.normalized(1e-12)) else {
+        return none;
+    };
+    let (sin, cos) = h.angle.to_radians().sin_cos();
+    let grid = Grid {
+        origin: frame.to_page(Vec2::new(0.5, 0.5)),
+        gx: ux * cos + uy * sin,
+        gy: uy * cos - ux * sin,
+        s: h.spacing.max(MIN_SPACING),
+    };
+    let Some((x0, y0, x1, y1)) = grid.bounds(area) else {
+        return none;
+    };
+    let s = grid.s;
+    let places = ((x1 - x0) / s + 1.0) * ((y1 - y0) / s + 1.0);
+    if !(places.is_finite() && places <= MAX_PLACES) {
+        return Err(too_many(places, s, MAX_HALFTONE_DOTS));
+    }
+    if h.pattern == DotPattern::Line {
+        return lines(area, h, frame, &grid, (x0, y0, x1, y1));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let span = |lo: f64, hi: f64| (lo / s).floor() as i64..=(hi / s).ceil() as i64;
+    let size_at = |p: Vec2| h.size_at(frame.to_frame(p));
+    // Within this of its centre, any of the fill's dots may touch.
+    let widest = h.largest / 2.0 * SQRT_2;
+    let mut tiles: BTreeMap<(i64, i64), Tile> = BTreeMap::new();
+    let mut out = Dots::default();
+    let mut counted = 0_usize;
+    for j in span(y0, y1) {
+        for i in span(x0, x1) {
+            #[allow(clippy::cast_precision_loss)]
+            let (x, y) = (i as f64 * s, j as f64 * s);
+            let c = grid.page(x, y);
+            let d = size_at(c);
+            if d < MIN_DOT {
+                continue;
+            }
+            let key = (j.div_euclid(TILE), i.div_euclid(TILE));
+            let tile = tiles.entry(key).or_insert_with(|| {
+                #[allow(clippy::cast_precision_loss)]
+                let (tx, ty) = ((key.1 * TILE) as f64 * s, (key.0 * TILE) as f64 * s);
+                #[allow(clippy::cast_precision_loss)]
+                let side = TILE as f64 * s;
+                let (lx, ly, hx, hy) = (tx - s, ty - s, tx + side + s, ty + side + s);
+                let mid = grid.page((lx + hx) / 2.0, (ly + hy) / 2.0);
+                let reach = (hx - lx) / 2.0 * SQRT_2;
+                let near: Vec<Seg> = area
+                    .edges()
+                    .filter(|e| e.seg.distance(mid) <= reach)
+                    .map(|e| e.seg)
+                    .collect();
+                if near.is_empty() {
+                    Tile {
+                        near,
+                        part: None,
+                        inside: area.contains(mid),
+                    }
+                } else {
+                    Tile {
+                        near,
+                        part: Some(boolean(area, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect)),
+                        inside: false,
+                    }
+                }
+            });
+            // Nothing of the outline within its reach: wholly in or out. A
+            // hole or letter smaller than the dot and lying in it is within
+            // reach too.
+            let reach = if h.pattern == DotPattern::Square {
+                d / 2.0 * SQRT_2
+            } else {
+                d / 2.0
+            };
+            let crossed =
+                tile.part.is_some() && tile.near.iter().any(|seg| seg.distance(c) <= reach);
+            let inside = match &tile.part {
+                None => tile.inside,
+                Some(part) => !crossed && part.contains(c),
+            };
+            debug_assert!(reach <= widest + 1e-9);
+            if inside {
+                out.loops.extend(dot(h.pattern, &grid, c, d).0.loops);
+            } else if crossed {
+                let (shape, _) = dot(h.pattern, &grid, c, d);
+                let Some(part) = &tile.part else { continue };
+                let cut = boolean(&shape, part, BoolOp::Intersect);
+                if cut.is_empty() {
+                    continue;
+                }
+                if h.whole_dots {
+                    // Whole only: the cut took nothing off it.
+                    if (cut.area() - shape.area()).abs() > shape.area() * 1e-6 {
+                        continue;
+                    }
+                    out.loops.extend(shape.loops);
+                } else if !keep_wide(cut, &mut out.loops) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            out.ends.push(out.loops.len());
+            counted += 1;
+            if counted > MAX_HALFTONE_DOTS {
+                // Say how many there would be: the area's share of places.
+                #[allow(clippy::cast_precision_loss)]
+                let all = (area.area().abs() / (s * s)).max(counted as f64);
+                return Err(too_many(all, s, MAX_HALFTONE_DOTS));
+            }
+        }
+    }
+    out.count = counted;
+    Ok(out)
+}
+
+/// The line pattern: a strip along each grid row, as wide as the tone there.
+fn lines(
+    area: &Area,
+    h: &Halftone,
+    frame: &Frame,
+    grid: &Grid,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+) -> Result<Dots, TooManyDots> {
+    let s = grid.s;
+    let step = s / 2.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let samples = if h.tone == Tone::Even {
+        1
+    } else {
+        (((x1 - x0) / step).ceil() as usize).max(1) + 2
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let rows = (y0 / s).floor() as i64..=(y1 / s).ceil() as i64;
+    let mut out = Dots::default();
+    let mut counted = 0_usize;
+    // The area cut to a band of rows, so a strip meets only the outline near.
+    let mut band: Option<(i64, Area)> = None;
+    for j in rows {
+        let key = j.div_euclid(TILE);
+        if band.as_ref().is_none_or(|b| b.0 != key) {
+            #[allow(clippy::cast_precision_loss)]
+            let (lo, side) = ((key * TILE) as f64 * s, TILE as f64 * s);
+            let rect = grid.rect(x0 - s, lo - s, x1 + s, lo + side + s);
+            band = Some((key, boolean(area, &rect, BoolOp::Intersect)));
+        }
+        let Some((_, part)) = &band else { continue };
+        if part.is_empty() {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let y = j as f64 * s;
+        // (x, half width) along the row.
+        let mut run: Vec<(f64, f64)> = Vec::new();
+        let (start, end) = (x0 - s, x1 + s);
+        #[allow(clippy::cast_precision_loss)]
+        let each = (end - start) / samples as f64;
+        for k in 0..=samples + 1 {
+            #[allow(clippy::cast_precision_loss)]
+            let x = start + each * k as f64;
+            let w = if k <= samples {
+                h.size_at(frame.to_frame(grid.page(x, y)))
+            } else {
+                0.0
+            };
+            if w >= MIN_DOT {
+                // Points on a straight taper aren't needed.
+                if let [.., a, b] = run[..] {
+                    let at_b = a.1 + (w / 2.0 - a.1) * (b.0 - a.0) / (x - a.0);
+                    if (at_b - b.1).abs() < 1e-4 {
+                        run.pop();
+                    }
+                }
+                run.push((x, w / 2.0));
+                continue;
+            }
+            if run.len() > 1 {
+                counted += run.len();
+                if counted > MAX_HALFTONE_DOTS {
+                    #[allow(clippy::cast_precision_loss)]
+                    let all = (area.area().abs() / (s * step)).max(counted as f64);
+                    return Err(too_many(all, s, MAX_HALFTONE_DOTS));
+                }
+                let pts = run
+                    .iter()
+                    .map(|(x, w)| grid.page(*x, y - w))
+                    .chain(run.iter().rev().map(|(x, w)| grid.page(*x, y + w)))
+                    .collect();
+                if keep_wide(
+                    boolean(&polygon(pts), part, BoolOp::Intersect),
+                    &mut out.loops,
+                ) {
+                    out.ends.push(out.loops.len());
+                }
+            }
+            run.clear();
+        }
+    }
+    out.count = counted;
+    Ok(out)
+}
+
+/// One region that is painted with a halftone.
+#[derive(Debug)]
+pub struct HalftoneArea<'a> {
+    /// Its index in the regions, which are in document order.
+    pub region: usize,
+    /// What is painted: the region, or what knockouts leave of it.
+    pub area: Area,
+    pub halftone: &'a Halftone,
+    pub frame: Frame,
+}
+
+/// The regions painted with a halftone, in document order, whatever their
+/// layer: the canvas and every export take the same list, so the file's
+/// limit ([`file_limit`]) picks the same regions everywhere.
+pub fn painted<'a>(
+    doc: &Document,
+    regions: &[Region],
+    fills: &'a [Option<RegionFill>],
+    knocked: &[Option<Area>],
+    replaced: &Replaced,
+) -> Vec<HalftoneArea<'a>> {
+    fills
+        .iter()
+        .enumerate()
+        .take(regions.len())
+        .filter_map(|(i, fill)| {
+            let fill = fill.as_ref()?;
+            let halftone = fill.halftone.as_deref()?;
+            fill.painted()?;
+            if replaced.regions.contains(&regions[i].key) {
+                return None;
+            }
+            let (r, left) = replaced.pieces.painted(regions, i, knocked)?;
+            locus_doc::regions::layer_of(doc, r)?;
+            let frame = region_frame_at(r, halftone.frame_angle, halftone.frame_flip)?;
+            Some(HalftoneArea {
+                region: i,
+                area: left.unwrap_or_else(|| crate::gradient_hatch::area_of(r)),
+                halftone,
+                frame,
+            })
+        })
+        .collect()
+}
+
+/// The file's limit: given each halftone's dot count and spacing, in
+/// document order, which of them go without their dots. A region that
+/// doesn't fit in what is left is refused; a later, smaller one may still
+/// fit. `None` in `made` is a region already over its own limit.
+#[must_use]
+pub fn file_limit(made: &[(Option<usize>, f64)]) -> Vec<Option<TooManyDots>> {
+    let all: usize = made.iter().filter_map(|m| m.0).sum();
+    let mut used = 0;
+    made.iter()
+        .map(|&(count, spacing)| {
+            let count = count?;
+            if used + count <= MAX_FILE_DOTS {
+                used += count;
+                None
+            } else {
+                // The spacing at which all of them would fit.
+                Some(TooManyDots {
+                    dots: all,
+                    ..too_many(all as f64, spacing, MAX_FILE_DOTS)
+                })
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn square_at(x: f64, y: f64, side: f64) -> Area {
+        polygon(vec![
+            Vec2::new(x, y),
+            Vec2::new(x + side, y),
+            Vec2::new(x + side, y + side),
+            Vec2::new(x, y + side),
+        ])
+    }
+
+    /// `outer` with `hole` taken out.
+    fn holed(outer: &Area, hole: &Area) -> Area {
+        boolean(outer, hole, BoolOp::Subtract)
+    }
+
+    fn frame_of(a: &Area) -> Frame {
+        let pts: Vec<Vec2> = a
+            .edges()
+            .flat_map(|e| (0..=8).map(move |k| e.seg.at(f64::from(k) / 8.0)))
+            .collect();
+        Frame::fit(&pts, 0.0, false).unwrap()
+    }
+
+    fn made(a: &Area, h: &Halftone) -> Dots {
+        dots(a, h, &frame_of(a)).unwrap()
+    }
+
+    fn even(pattern: DotPattern) -> Halftone {
+        Halftone {
+            pattern,
+            tone: Tone::Even,
+            angle: 0.0,
+            spacing: 2.0,
+            smallest: 0.0,
+            largest: 1.0,
+            ..Halftone::default()
+        }
+    }
+
+    fn filled(d: &Dots) -> f64 {
+        d.loops.iter().map(Loop::area).sum()
+    }
+
+    /// The least distance between the outlines of two different dots.
+    fn closest(d: &Dots) -> f64 {
+        let pts: Vec<Vec<Vec2>> = d.loops.iter().map(|l| l.flatten(0.002)).collect();
+        let mut least = f64::MAX;
+        for (i, a) in d.loops.iter().enumerate() {
+            for (j, b) in pts.iter().enumerate() {
+                if i != j {
+                    for p in b {
+                        for e in &a.edges {
+                            least = least.min(e.seg.distance(*p));
+                        }
+                    }
+                }
+            }
+        }
+        least
+    }
+
+    #[test]
+    fn no_pattern_touches_at_any_angle() {
+        let a = square_at(0.0, 0.0, 12.0);
+        for pattern in [
+            DotPattern::Circle,
+            DotPattern::Square,
+            DotPattern::Diamond,
+            DotPattern::Line,
+        ] {
+            for angle in [0.0, 15.0, 45.0, 90.0, 137.0] {
+                let h = Halftone {
+                    largest: 1.9,
+                    angle,
+                    ..even(pattern)
+                };
+                let d = made(&a, &h);
+                assert!(d.loops.len() > 3, "{pattern:?} {angle}");
+                assert!(closest(&d) >= 0.1 - 1e-3, "{pattern:?} {angle}");
+            }
+        }
+    }
+
+    #[test]
+    fn dots_are_real_shapes_cut_at_the_outline() {
+        let a = square_at(0.0, 0.0, 20.0);
+        let h = even(DotPattern::Circle);
+        let d = made(&a, &h);
+        // A dot in the middle is two arcs.
+        let arcs = d
+            .loops
+            .iter()
+            .filter(|l| l.edges.len() == 2 && l.edges.iter().all(|e| e.seg.is_arc()))
+            .count();
+        assert!(arcs >= 81, "{arcs}");
+        // Nothing reaches outside, and the cut ones are there.
+        assert!(d.loops.len() > arcs);
+        for l in &d.loops {
+            let b = l.bbox().unwrap();
+            assert!(b.min.x > -1e-6 && b.max.x < 20.0 + 1e-6, "{b:?}");
+        }
+        let whole = made(
+            &a,
+            &Halftone {
+                whole_dots: true,
+                ..h
+            },
+        );
+        assert_eq!(whole.loops.len(), arcs);
+    }
+
+    #[test]
+    fn the_same_input_gives_the_same_dots_and_a_moved_shape_keeps_them() {
+        let a = square_at(0.0, 0.0, 15.0);
+        let h = Halftone {
+            angle: 30.0,
+            ..Halftone::default()
+        };
+        assert_eq!(made(&a, &h), made(&a, &h));
+        let b = square_at(101.3, -47.9, 15.0);
+        let (at_a, at_b) = (made(&a, &h), made(&b, &h));
+        assert_eq!(at_a.loops.len(), at_b.loops.len());
+        assert!((filled(&at_a) - filled(&at_b)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn holes_and_a_hole_smaller_than_a_dot_are_left_clear() {
+        let outer = square_at(0.0, 0.0, 20.0);
+        let h = Halftone {
+            largest: 1.8,
+            ..even(DotPattern::Circle)
+        };
+        // A large hole.
+        let ring = holed(&outer, &square_at(5.0, 5.0, 10.0));
+        let d = made(&ring, &h);
+        for l in &d.loops {
+            for p in l.flatten(0.01) {
+                assert!(
+                    !(p.x > 5.01 && p.x < 14.99 && p.y > 5.01 && p.y < 14.99),
+                    "{p:?}"
+                );
+            }
+        }
+        // A hole that no edge of the dot crosses: the grid's middle dot is
+        // at the frame's centre.
+        let pin = holed(&outer, &square_at(9.8, 9.8, 0.4));
+        let d = made(&pin, &h);
+        let at_centre: Vec<&Loop> = d
+            .loops
+            .iter()
+            .filter(|l| {
+                let b = l.bbox().unwrap();
+                ((b.min + b.max) * 0.5).distance(Vec2::new(10.0, 10.0)) < 0.5
+            })
+            .collect();
+        assert_eq!(at_centre.len(), 2, "the dot and the hole in it");
+        let area: f64 = at_centre.iter().map(|l| l.area()).sum();
+        assert!((area - (PI * 0.81 - 0.16)).abs() < 1e-3, "{area}");
+    }
+
+    #[test]
+    fn slivers_are_left_out() {
+        // The outline cuts a column of dots 0.02 mm in from their edges.
+        let h = even(DotPattern::Square);
+        let a = square_at(0.0, 0.0, 9.0);
+        let narrow = Area {
+            loops: square_at(0.0, 0.0, 9.04).loops,
+        };
+        for area in [a, narrow] {
+            for l in made(&area, &h).loops {
+                let b = l.bbox().unwrap();
+                assert!(b.max.x - b.min.x >= MIN_DOT && b.max.y - b.min.y >= MIN_DOT);
+            }
+        }
+        assert!(sliver(&square_at(0.0, 0.0, 0.04).loops[0]));
+        assert!(!sliver(&square_at(0.0, 0.0, 0.06).loops[0]));
+    }
+
+    #[test]
+    fn lines_ignore_whole_dots_and_taper() {
+        let a = square_at(0.0, 0.0, 20.0);
+        let h = Halftone {
+            pattern: DotPattern::Line,
+            angle: 0.0,
+            ..Halftone::default()
+        };
+        let d = made(&a, &h);
+        assert!(d.loops.len() >= 9, "{}", d.loops.len());
+        assert_eq!(
+            d,
+            made(
+                &a,
+                &Halftone {
+                    whole_dots: true,
+                    ..h
+                }
+            )
+        );
+        // Wider at the left than at the right.
+        let b = d.loops[3].bbox().unwrap();
+        let ys = |x: f64| {
+            let v: Vec<f64> = d.loops[3]
+                .flatten(0.01)
+                .iter()
+                .filter(|p| (p.x - x).abs() < 1e-6)
+                .map(|p| p.y)
+                .collect();
+            v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min)
+        };
+        assert!(ys(b.min.x) > ys(b.max.x), "{} {}", ys(b.min.x), ys(b.max.x));
+    }
+
+    #[test]
+    fn the_file_limit_refuses_in_document_order() {
+        let made = [
+            (Some(MAX_FILE_DOTS - 10), 1.0),
+            (Some(50), 1.0),
+            (None, 1.0),
+            (Some(10), 1.0),
+            (Some(1), 1.0),
+        ];
+        let out = file_limit(&made);
+        let refused: Vec<bool> = out.iter().map(Option::is_some).collect();
+        assert_eq!(refused, [false, true, false, false, true]);
+        let e = out[1].unwrap();
+        assert_eq!(e.dots, MAX_FILE_DOTS + 51);
+        assert!(e.fits > 1.0, "{}", e.fits);
+    }
+
+    #[test]
+    fn too_many_dots_makes_none_and_says_what_fits() {
+        let a = square_at(0.0, 0.0, 600.0);
+        let h = even(DotPattern::Circle);
+        let e = dots(&a, &h, &frame_of(&a)).unwrap_err();
+        assert!(e.dots > MAX_HALFTONE_DOTS);
+        let fits = Halftone {
+            spacing: e.fits,
+            ..h.clone()
+        };
+        let ok = dots(&a, &fits, &frame_of(&a)).unwrap();
+        assert!(ok.count <= MAX_HALFTONE_DOTS && ok.count > MAX_HALFTONE_DOTS / 2);
+        // A huge box is refused without looking at every place.
+        let huge = square_at(0.0, 0.0, 1.0e7);
+        assert!(dots(&huge, &h, &frame_of(&huge)).is_err());
+    }
+}

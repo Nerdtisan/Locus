@@ -788,7 +788,7 @@ impl AppState {
     }
 
     /// The knockouts, as for [`Self::regions`].
-    fn knocked_out_regions(&self) -> &[Option<locus_region::Area>] {
+    pub(crate) fn knocked_out_regions(&self) -> &[Option<locus_region::Area>] {
         if self.doc.paint_accepts_stale_regions.get() {
             self.doc.sketcher.regions_maybe_stale().knocked_out()
         } else {
@@ -806,7 +806,7 @@ impl AppState {
     }
 
     /// The regions' fills, as for [`Self::regions`].
-    fn region_fills_of_regions(&self) -> &[Option<locus_doc::region_fill::RegionFill>] {
+    pub(crate) fn region_fills_of_regions(&self) -> &[Option<locus_doc::region_fill::RegionFill>] {
         if self.doc.paint_accepts_stale_regions.get() {
             self.doc.sketcher.regions_maybe_stale().region_fills()
         } else {
@@ -847,6 +847,11 @@ impl AppState {
     fn piece(&self, k: &RegionKey) -> Option<&locus_doc::pieces::Piece> {
         let pieces = &self.doc.scene.replaced.pieces;
         pieces.of(k).filter(|p| p.own())
+    }
+
+    /// The whole shape of the piece `k` is a face of.
+    pub(crate) fn piece_shape(&self, k: &RegionKey) -> Option<&Region> {
+        self.piece(k).and_then(|p| p.shape.as_ref())
     }
 
     /// The one key a piece goes by, so a click anywhere on it is the same
@@ -1705,6 +1710,13 @@ impl AppState {
 
     /// Whether nothing shows through `r`'s fill.
     pub(crate) fn opaque(&self, r: &Region) -> bool {
+        // What is below shows through a halftone's gaps (#1043).
+        if self
+            .resolved_fill(&r.key)
+            .is_some_and(|f| f.halftone.is_some())
+        {
+            return false;
+        }
         match self.region_gradient(r) {
             Some((g, _, opacity)) => opacity >= 1.0 && g.stops.iter().all(|s| s.opacity >= 1.0),
             None => self.region_fill(r).is_some_and(|c| c.a() == 255),
@@ -1715,6 +1727,7 @@ impl AppState {
     fn draw_fills(&self, painter: &Painter, rect: Rect, keep: Option<&dyn Fn(LayerId) -> bool>) {
         let view = &self.view.camera;
         let doc = self.doc.sketcher.document();
+        let halftones = self.halftones(painter.ctx());
         for (r, loops) in self.shown_regions() {
             if self.flag_hides_region(r) {
                 continue;
@@ -1722,6 +1735,17 @@ impl AppState {
             if let Some(keep) = keep
                 && locus_doc::regions::layer_of(doc, r).is_some_and(|l| !keep(l))
             {
+                continue;
+            }
+            // A halftone paints its dots, never the whole region (#1043).
+            if !halftones.by_key.is_empty()
+                && let Some(shown) = halftones.by_key.get(&self.piece_key(&r.key))
+            {
+                if let Some(colour) = self.region_fill(r)
+                    && shown.refused.is_none()
+                {
+                    shown.dots.draw(painter, view, rect, colour);
+                }
                 continue;
             }
             // A gradient (#436), sampled per piece of each span.
@@ -2742,6 +2766,7 @@ mod tests {
                 fill: locus_doc::Fill::Colour([10, 200, 30]),
                 opacity: 0.5,
                 gradient: None,
+                halftone: None,
             }),
         }));
         let r = c.regions().first().cloned().expect("a region");

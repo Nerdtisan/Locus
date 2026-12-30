@@ -936,6 +936,18 @@ impl AppState {
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
+        edit.halftone = crate::views::halftone_ui::fields(ui, &shown);
+        // Never silent (#1043): dots over a limit aren't drawn or exported.
+        let halftones = self.halftones(ui.ctx());
+        if let Some(refused) = keys
+            .iter()
+            .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
+            .find_map(|s| s.refused)
+        {
+            let warn = ui.visuals().warn_fg_color;
+            let text = format!("Halftone left out: {refused}.");
+            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+        }
         if let Some(g) = crate::views::gradient_ui::presets_row(ui, &shown, settings) {
             match &mut edit.gradient {
                 Some(e) => e.merge(g),
@@ -1019,6 +1031,7 @@ impl AppState {
                             fill: Fill::None,
                             opacity: 1.0,
                             gradient: None,
+                            halftone: None,
                         });
                     }
                     (next != *stored).then(|| Command::SetRegionFill {
@@ -1192,6 +1205,8 @@ struct FillPatch {
     opacity: Option<f64>,
     /// The parts of a gradient that were edited (#436).
     gradient: Option<crate::views::gradient_ui::GradientPatch>,
+    /// The settings of a halftone that were edited (#1043).
+    halftone: Option<crate::views::halftone_ui::HalftonePatch>,
 }
 
 impl FillPatch {
@@ -1203,6 +1218,7 @@ impl FillPatch {
             fill: Fill::None,
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         });
         if let Some(on) = self.on {
             r.fill = r.fill.switched(on, Some(fallback));
@@ -1216,10 +1232,29 @@ impl FillPatch {
         if self.gradient.as_ref().is_some_and(|g| g.make.is_some()) && r.painted().is_none() {
             r.fill = r.fill.switched(true, Some(fallback));
         }
-        // Only a fill that is on has a gradient to edit.
+        // Only a fill that is on has a gradient or a halftone to edit.
         if let Some(g) = self.gradient.as_ref().filter(|_| r.painted().is_some()) {
+            use crate::views::gradient_ui::Type;
             let base = r.fill.colour().unwrap_or(fallback);
             r.gradient = g.apply(r.gradient.as_deref(), base).map(Box::new);
+            // A fill is one or the other.
+            match g.chosen() {
+                Some(Type::Halftone) => {
+                    r.halftone.get_or_insert_default();
+                }
+                Some(_) => r.halftone = None,
+                None if r.gradient.is_some() => r.halftone = None,
+                None => {}
+            }
+        }
+        if let Some(p) = &self.halftone
+            && let Some(h) = r.halftone.as_deref_mut()
+        {
+            let next = p.apply(h);
+            // Never one the drawing would refuse.
+            if next.validate().is_ok() {
+                *h = next;
+            }
         }
         (r.fill != Fill::None || r.opacity < 1.0).then_some(r)
     }
@@ -1233,6 +1268,12 @@ impl FillPatch {
         }
         self.colour = edit.colour.or(self.colour);
         self.opacity = edit.opacity.or(self.opacity);
+        if let Some(h) = edit.halftone {
+            match &mut self.halftone {
+                Some(held) => held.merge(h),
+                none => *none = Some(h),
+            }
+        }
         if let Some(g) = edit.gradient {
             match &mut self.gradient {
                 Some(held) => held.merge(g),
@@ -2370,6 +2411,7 @@ mod tests {
             fill: Fill::Colour([200, 0, 0]),
             opacity: 0.5,
             gradient: None,
+            halftone: None,
         });
         let off = FillPatch {
             on: Some(false),
@@ -2405,6 +2447,7 @@ mod tests {
                 fill: Fill::None,
                 opacity: 0.3,
                 gradient: None,
+                halftone: None,
             })
         );
         assert_eq!(off.apply(None, [9, 9, 9]), None);

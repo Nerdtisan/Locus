@@ -36,6 +36,7 @@ pub(crate) mod dialog;
 mod enter_tests;
 mod gradient_handles;
 mod group_drag;
+mod halftone_draw;
 pub(crate) mod images;
 pub(crate) mod link_view;
 mod machine;

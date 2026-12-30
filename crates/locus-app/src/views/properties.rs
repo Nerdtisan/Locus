@@ -1649,6 +1649,7 @@ mod tests {
                 fill: Fill::Colour([200, 40, 40]),
                 opacity: 0.6,
                 gradient: None,
+                halftone: None,
             }),
         }));
         let region = state.region(&key).unwrap().clone();
