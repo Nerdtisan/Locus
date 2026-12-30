@@ -187,20 +187,9 @@ fn painting(
 /// changed, as it was or as it is. `None` when it can't have made a face
 /// anywhere.
 fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
-    let painted: Vec<RegionKey> = doc
-        .region_fills
-        .iter()
-        .filter(|(k, f)| {
-            // A joined shape's and a letter's fills are not split this way.
-            f.painted().is_some()
-                && crate::boolean::result_of(doc, k).is_none()
-                && !matches!(k.bounds[..], [id] if doc.text(EntityId::new(id)).is_some())
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
     #[cfg(test)]
     if tests::BROAD.get() {
-        return Some(painted.into_iter().collect());
+        return Some(painted_fills(doc).into_iter().collect());
     }
     let ids: BTreeSet<EntityId> = step
         .iter()
@@ -221,11 +210,10 @@ fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
     let all = step
         .iter()
         .any(|p| matches!(p, Patch::LayersInteract { .. }));
-    let mut about: BTreeMap<&RegionKey, Option<Aabb>> = painted.iter().map(|k| (k, None)).collect();
-    let mut concerned: BTreeSet<&RegionKey> = BTreeSet::new();
     let mut changed: Vec<Aabb> = Vec::new();
     let mut quiet = layers.is_empty() && !all;
-    let mut look = |doc: &Document| {
+    // Asked before any fill is looked at: most edits end here.
+    as_is_and_was(doc, step, |doc| {
         // The changed entities and the curves on changed points.
         let moved: BTreeSet<u64> = doc
             .entities()
@@ -237,6 +225,24 @@ fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
             .iter()
             .filter_map(|id| place(doc, EntityId::new(*id)))
             .collect();
+        // Nothing to see: the changed curves bound no area by themselves
+        // and come near no other.
+        quiet = quiet
+            && !doc.entities().iter().any(|(id, e)| {
+                !moved.contains(&id.get())
+                    && !e.construction
+                    && place(doc, id).is_some_and(|b| boxes.iter().any(|c| near(b, *c)))
+            })
+            && locus_region::detect(&region_curves_of(doc, &moved)).is_empty();
+        changed.extend(boxes);
+    });
+    if quiet {
+        return None;
+    }
+    let painted = painted_fills(doc);
+    let mut about: BTreeMap<&RegionKey, Option<Aabb>> = painted.iter().map(|k| (k, None)).collect();
+    let mut concerned: BTreeSet<&RegionKey> = BTreeSet::new();
+    as_is_and_was(doc, step, |doc| {
         for (k, around) in &mut about {
             for id in &k.bounds {
                 if let Some(b) = place(doc, EntityId::new(*id)) {
@@ -250,28 +256,7 @@ fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
                 concerned.insert(*k);
             }
         }
-        // Nothing to see: the changed curves bound no area by themselves
-        // and come near no other.
-        quiet = quiet
-            && !doc.entities().iter().any(|(id, e)| {
-                !moved.contains(&id.get())
-                    && !e.construction
-                    && place(doc, id).is_some_and(|b| boxes.iter().any(|c| near(b, *c)))
-            })
-            && locus_region::detect(&region_curves_of(doc, &moved)).is_empty();
-        changed.extend(boxes);
-    };
-    look(doc);
-    for p in step.iter().rev() {
-        p.set(doc, false);
-    }
-    look(doc);
-    for p in step {
-        p.set(doc, true);
-    }
-    if quiet {
-        return None;
-    }
+    });
     let out: BTreeSet<RegionKey> = about
         .into_iter()
         .filter(|(k, around)| {
@@ -281,6 +266,33 @@ fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
         .map(|(k, _)| k.clone())
         .collect();
     (!out.is_empty()).then_some(out)
+}
+
+/// The painted fills that an edit of the geometry could split.
+fn painted_fills(doc: &Document) -> Vec<RegionKey> {
+    doc.region_fills
+        .iter()
+        .filter(|(k, f)| {
+            // A joined shape's and a letter's fills are not split this way.
+            f.painted().is_some()
+                && crate::boolean::result_of(doc, k).is_none()
+                && !matches!(k.bounds[..], [id] if doc.text(EntityId::new(id)).is_some())
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Looks at the drawing as it is, then as it was before `step`, and leaves
+/// it as it is.
+fn as_is_and_was(doc: &mut Document, step: &[Patch], mut look: impl FnMut(&Document)) {
+    look(doc);
+    for p in step.iter().rev() {
+        p.set(doc, false);
+    }
+    look(doc);
+    for p in step {
+        p.set(doc, true);
+    }
 }
 
 /// The points a curve is built on.
