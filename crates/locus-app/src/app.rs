@@ -3734,6 +3734,7 @@ mod clicks {
     /// #767: dropdowns on a small screen.
     mod small_windows {
         use super::*;
+        use crate::layout::Tab;
 
         /// The labels of everything in the open View menu.
         fn view_entries(rig: &mut Rig) -> Vec<(String, Rect)> {
@@ -3764,7 +3765,10 @@ mod clicks {
                 assert_eq!(listed, 1, "{}: {names:?}", tab.title());
             }
             assert!(names.iter().any(|l| l == "Brushes  (B)"), "{names:?}");
-            assert!(names.iter().any(|l| l.starts_with("Fit to content")), "{names:?}");
+            assert!(
+                names.iter().any(|l| l.starts_with("Fit to content")),
+                "{names:?}"
+            );
             let all = names.len();
             names.sort();
             names.dedup();
