@@ -1909,6 +1909,8 @@ fn drop_outside(
 fn pane_action(tab: Tab) -> Option<&'static str> {
     match tab {
         Tab::MachinePreview => Some("view.machine_preview"),
+        Tab::Brushes => Some("view.brushes"),
+        Tab::Colours => Some("view.colours"),
         _ => None,
     }
 }
@@ -3748,16 +3750,20 @@ mod clicks {
             })
         }
 
-        /// #1053. Brushes and Colours are still listed twice.
+        /// #1053. A pane's title starts one entry only, whether or not a key
+        /// follows it, and the Brushes entry carries its key.
         #[test]
         fn the_view_menu_names_nothing_twice() {
             let mut rig = sized(vec2(1456.0, 1400.0));
             let mut names: Vec<String> = view_entries(&mut rig)
                 .into_iter()
                 .map(|(label, _)| label)
-                .filter(|l| !l.starts_with("Brushes") && !l.starts_with("Colours"))
                 .collect();
-            assert!(names.iter().any(|l| l == "Machine preview"), "{names:?}");
+            for tab in Tab::PANES {
+                let listed = names.iter().filter(|l| l.starts_with(tab.title())).count();
+                assert_eq!(listed, 1, "{}: {names:?}", tab.title());
+            }
+            assert!(names.iter().any(|l| l == "Brushes  (B)"), "{names:?}");
             assert!(names.iter().any(|l| l == "Fit to content"), "{names:?}");
             let all = names.len();
             names.sort();

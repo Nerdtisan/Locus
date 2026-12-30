@@ -1576,7 +1576,7 @@ pub const EDIT_MENU: &[Item] = &[
 ];
 
 /// The View menu's action part; panes, theme and units follow it. An action
-/// that only shows a pane is left to the list of panes (#1053).
+/// that shows a pane is left to the list of panes (#1053).
 pub const VIEW_MENU: &[Item] = &[
     A("view.fit"),
     A("view.zoom_in"),
@@ -1625,7 +1625,7 @@ pub const DISPLAY_MENU: &[Item] = &[
 ];
 
 /// The View menu's layout part, after the panes.
-pub const LAYOUT_MENU: &[Item] = &[A("view.brushes"), A("view.colours"), A("view.reset_layout")];
+pub const LAYOUT_MENU: &[Item] = &[A("view.reset_layout")];
 
 /// Help menu: the shortcut map (design §5.1) and the report (#927).
 pub const HELP_MENU: &[Item] = &[
