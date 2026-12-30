@@ -404,6 +404,8 @@ impl AppState {
         self.view.esc_here = esc_here(ui.ctx(), &resp);
         self.view.rect = rect;
         self.keep_tab_for_fields(ui, &resp);
+        // Esc drops a brush being dragged (#1046).
+        crate::views::brushes::esc_drops_brush(ui.ctx());
         // Esc puts the eyedropper away, before it does anything else (#921).
         if self.tools.trace.dropping()
             && !ui.ctx().egui_wants_keyboard_input()
@@ -975,16 +977,10 @@ impl AppState {
         let (pick, pointer, released) = if let Some(far) = self.view.far_brush.take() {
             (far.pick, Some(far.at), far.released)
         } else {
-            let Some(drag) = egui::DragAndDrop::payload::<crate::views::brushes::BrushDrag>(ctx)
-            else {
+            let Some((pick, released)) = crate::views::brushes::held_brush(ctx) else {
                 return;
             };
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                egui::DragAndDrop::clear_payload(ctx);
-                return;
-            }
-            let released = ui.input(|i| i.pointer.any_released());
-            (drag.0, ctx.pointer_latest_pos(), released)
+            (pick, ctx.pointer_latest_pos(), released)
         };
         // Over the canvas itself, not a window above it.
         let Some(p) =
@@ -1001,7 +997,6 @@ impl AppState {
         let path = if chain.is_empty() { vec![id] } else { chain };
         ctx.set_cursor_icon(egui::CursorIcon::Copy);
         if released {
-            egui::DragAndDrop::clear_payload(ctx);
             self.selection.items.set_all(path);
             self.view.dropped_brush = Some(pick);
         } else {

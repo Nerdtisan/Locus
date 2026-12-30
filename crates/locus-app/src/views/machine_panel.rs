@@ -373,11 +373,15 @@ fn bed_canvas(
     let mut shift = Vec2::ZERO;
     if let (Some((start, travel)), Some(b)) = (st.drag.as_mut(), bounds) {
         // A pan with the middle button moves the view, not the job.
-        let d = if resp.dragged_by(PointerButton::Primary) {
-            resp.drag_delta()
-        } else {
-            egui::Vec2::ZERO
-        };
+        let d = ui.input(|i| {
+            let panned =
+                i.pointer.middle_down() || i.pointer.button_released(PointerButton::Middle);
+            if panned {
+                egui::Vec2::ZERO
+            } else {
+                i.pointer.delta()
+            }
+        });
         *travel += Vec2::new(f64::from(d.x), -f64::from(d.y)) / scale;
         let want = *start + *travel - offset;
         let (snapped, gx, gy) = snap(b, want, bed, tol);
@@ -385,7 +389,8 @@ fn bed_canvas(
         guides = (gx, gy);
     }
     let mut commit = None;
-    if resp.drag_stopped()
+    // The drag lasts as long as the left button, whatever the others do (#1046).
+    if !crate::views::canvas::left_held(ui)
         && let Some(_) = st.drag.take()
     {
         commit = Some(offset + shift);
@@ -1230,6 +1235,44 @@ mod tests {
         for p in [Vec2::ZERO, Vec2::new(bed.width_mm, bed.height_mm)] {
             assert!(small.contains(v.to_screen(p, small)), "the whole bed shows");
         }
+    }
+
+    /// #1046: letting the middle button go in the middle of a drag of the job
+    /// leaves the drag going; it commits once, when the left button goes.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_middle_release_leaves_the_job_drag_going() {
+        let mut b = Bench::new();
+        b.frame(Vec::new());
+        let (rect, bed) = (b.rect(), b.bed);
+        let scale = b.st.current(&bed, rect).pt_per_mm;
+        let from = rect.center();
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let to = |dx: f32| from + vec2(dx, -30.0);
+        let steps = [
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, PointerButton::Primary, true)],
+            vec![egui::Event::PointerMoved(to(10.0))],
+            vec![button(to(10.0), PointerButton::Middle, true)],
+            vec![button(to(10.0), PointerButton::Middle, false)],
+            vec![egui::Event::PointerMoved(to(40.0))],
+        ];
+        for events in steps {
+            assert_eq!(b.frame(events), None, "nothing is committed yet");
+        }
+        let up = button(to(40.0), PointerButton::Primary, false);
+        let moved = b.frame(vec![up]).expect("committed by the left release");
+        let want = Vec2::new(40.0, 30.0) * (1.0 / scale);
+        assert!(
+            moved.distance(want) <= 2.0 * SNAP_PT / scale,
+            "{moved:?} {want:?}"
+        );
+        assert_eq!(b.frame(Vec::new()), None, "once");
     }
 
     /// #529: a middle drag pans and leaves the job; a plain drag places the

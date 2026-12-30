@@ -586,7 +586,9 @@ impl Sketcher {
         // then constraints onto pattern instances are solved (ADR 0015).
         self.editor.regenerate_into_last()?;
         let solver = &mut self.solver;
-        self.editor.late_into_last(|doc| solve_late(solver, doc))
+        self.editor.late_into_last(|doc| solve_late(solver, doc))?;
+        self.editor.keep_empty_in_last();
+        Ok(())
     }
 
     /// Finish the drag and apply `join` (the constraints that hold the
@@ -1137,6 +1139,12 @@ impl Sketcher {
         self.not_dragging()?;
         self.precheck(cmd)?;
         let strict = self.state.converged;
+        // Lent the Béziers already fitted, as `apply` does.
+        let held = self
+            .pieces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.editor.lend_regions(held);
         let solver = &mut self.solver;
         let out = self.editor.apply_solved(cmd, |doc, phase| {
             let r = match phase {
@@ -1148,7 +1156,13 @@ impl Sketcher {
                 Err(e) if strict => Err(e),
                 Err(_) => Ok(None),
             }
-        })?;
+        });
+        let held = self
+            .pieces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.editor.lend_regions(held);
+        let out = out?;
         self.refresh_state();
         if let Some(d) = self.derived.take() {
             self.old = Some(d);
