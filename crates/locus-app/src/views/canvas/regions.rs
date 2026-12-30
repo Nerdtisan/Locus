@@ -1716,6 +1716,9 @@ impl AppState {
         let view = &self.view.camera;
         let doc = self.doc.sketcher.document();
         for (r, loops) in self.shown_regions() {
+            if self.flag_hides_region(r) {
+                continue;
+            }
             if let Some(keep) = keep
                 && locus_doc::regions::layer_of(doc, r).is_some_and(|l| !keep(l))
             {
@@ -1796,6 +1799,9 @@ impl AppState {
             let mut scratch = Scratch::default();
             let mut loops: Vec<&Loop> = Vec::new();
             for r in self.regions().iter().filter(|r| !replaced.contains(&r.key)) {
+                if self.flag_hides_region(r) {
+                    continue;
+                }
                 loops.clear();
                 loops.push(&r.outer);
                 loops.extend(r.holes.iter());

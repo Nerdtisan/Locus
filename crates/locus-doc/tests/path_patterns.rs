@@ -685,3 +685,27 @@ fn ends_say_where_start_and_end_are() {
         locus_doc::path_pattern::copies(sk.document(), &b, &[src]).unwrap()
     );
 }
+
+#[test]
+fn an_edit_that_leaves_no_width_keeps_the_copies_and_says_why() {
+    let mut sk = Sketcher::new(Document::new());
+    let path = line(&mut sk, v(0.0, 0.0), v(100.0, 0.0));
+    let (a, b) = (
+        point(&mut sk, v(-50.0, 80.0)),
+        point(&mut sk, v(-40.0, 80.0)),
+    );
+    let src = add(&mut sk, Geom::Line { start: a, end: b });
+    let id = pattern(&mut sk, &[path], &[src], &percent("200")).unwrap();
+    let copies = |sk: &Sketcher| sk.document().recipe(id).unwrap().instances().count();
+    let before = copies(&sk);
+    sk.apply(&Command::ModifyEntity {
+        id: b,
+        geom: Geom::Point {
+            pos: v(-50.0, 90.0),
+        },
+    })
+    .unwrap();
+    assert_eq!(copies(&sk), before);
+    let why = &sk.editor().recipe_failures()[&id];
+    assert!(why.contains("no width"), "{why}");
+}

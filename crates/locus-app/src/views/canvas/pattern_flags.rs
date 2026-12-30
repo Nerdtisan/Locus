@@ -23,7 +23,9 @@ use egui::{Align2, FontId, Pos2, Rect, Stroke, Vec2 as EVec2};
 use locus_doc::path_pattern::{self, Ends};
 use locus_doc::transform::Transform;
 use locus_doc::{Command, EntityId, RecipeId, RecipeKind, path_text};
-use locus_geom::Vec2;
+use locus_geom::{Aabb, Vec2};
+use locus_region::Region;
+use std::collections::BTreeSet;
 
 /// From the path to a flag's head, screen points.
 const STEM_PT: f32 = 16.0;
@@ -81,6 +83,12 @@ pub(crate) struct FlagDrag {
     /// The dialog's Start and End boxes as they were.
     boxes: (String, String),
     preview: Vec<Shape>,
+    /// A finished pattern's old copies, not drawn while the preview is.
+    hidden: BTreeSet<EntityId>,
+    /// The box round each of those copies, and the path's curves: for their
+    /// fills, which the path may cut in pieces.
+    boxes_of_copies: Vec<Aabb>,
+    path: BTreeSet<EntityId>,
 }
 
 /// The point `s` mm along `pts` and the unit way of travel there.
@@ -191,12 +199,22 @@ impl AppState {
         if self.modify().is_some() || self.tool() != Tool::Select {
             return None;
         }
-        let mut owners = self.selection.items.iter().map(|id| doc.driven_by(id));
-        let rid = owners.next()??;
-        if !owners.all(|r| r == Some(rid)) {
+        let rid = self
+            .selection
+            .items
+            .iter()
+            .find_map(|id| doc.driven_by(id))?;
+        let r = doc.recipe(rid)?;
+        // Its copies, and nothing else but what they were copied from.
+        let originals = locus_doc::recipe::closure(doc, &r.sources);
+        if !self
+            .selection
+            .items
+            .iter()
+            .all(|id| doc.driven_by(id) == Some(rid) || originals.contains(&id))
+        {
             return None;
         }
-        let r = doc.recipe(rid)?;
         if !matches!(r.kind, RecipeKind::AlongPath { .. }) {
             return None;
         }
@@ -251,6 +269,34 @@ impl AppState {
         let Some((whose, kind, sources)) = self.flag_target(units) else {
             return false;
         };
+        let doc = self.doc.sketcher.document();
+        let hidden = match whose {
+            Whose::Recipe(rid) => doc
+                .recipe(rid)
+                .map(|r| r.instances().collect())
+                .unwrap_or_default(),
+            Whose::Draft => BTreeSet::new(),
+        };
+        let boxes_of_copies = match whose {
+            Whose::Recipe(rid) => doc.recipe(rid).map(|r| {
+                let one = |set: &Vec<EntityId>| {
+                    self.doc
+                        .scene
+                        .items
+                        .iter()
+                        .filter(|i| set.contains(&i.id))
+                        .map(|i| i.bbox)
+                        .reduce(Aabb::union)
+                };
+                r.pool.iter().take(r.active).filter_map(one).collect()
+            }),
+            Whose::Draft => None,
+        }
+        .unwrap_or_default();
+        let path = match &kind {
+            RecipeKind::AlongPath { curves, .. } => curves.iter().copied().collect(),
+            _ => BTreeSet::new(),
+        };
         let d = &self.tools.path_pattern;
         self.tools.pattern_flag = Some(FlagDrag {
             whose,
@@ -260,8 +306,54 @@ impl AppState {
             sources,
             boxes: (d.start.clone(), d.end.clone()),
             preview: Vec::new(),
+            hidden,
+            boxes_of_copies,
+            path,
         });
         true
+    }
+
+    /// Whether `region` is a fill of an old copy, or of a piece of one: its
+    /// outline is made of their curves and the path's, and lies within one
+    /// copy's box (so a closed path's own disc stays).
+    pub(super) fn flag_hides_region(&self, region: &Region) -> bool {
+        let Some(d) = &self.tools.pattern_flag else {
+            return false;
+        };
+        if d.preview.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        for id in &region.key.bounds {
+            let id = EntityId::new(*id);
+            if d.hidden.contains(&id) {
+                any = true;
+            } else if !d.path.contains(&id) {
+                return false;
+            }
+        }
+        if !any {
+            return false;
+        }
+        let points = region.outer.flatten(1e-3);
+        d.boxes_of_copies.iter().any(|b| {
+            points.iter().all(|p| {
+                p.x >= b.min.x - 1e-3
+                    && p.x <= b.max.x + 1e-3
+                    && p.y >= b.min.y - 1e-3
+                    && p.y <= b.max.y + 1e-3
+            })
+        })
+    }
+
+    /// The old copies a drag stands in for, if there is one.
+    pub(crate) fn flag_hidden(&self) -> BTreeSet<EntityId> {
+        self.tools
+            .pattern_flag
+            .as_ref()
+            .filter(|d| !d.preview.is_empty())
+            .map(|d| d.hidden.clone())
+            .unwrap_or_default()
     }
 
     /// The drag at world point `w`.
@@ -782,6 +874,107 @@ mod tests {
         assert!(why.starts_with("End stops here"), "{why}");
         let (_, end) = ends(&before);
         assert_eq!(ends(&k.kind(id)).1, end);
+    }
+
+    /// How many items the canvas drew in the last frame.
+    fn drawn(k: &Canvas) -> usize {
+        k.c.view.drawn
+    }
+
+    #[test]
+    fn a_finished_patterns_old_copies_are_hidden_while_dragging() {
+        let mut k = Canvas::new();
+        k.finish();
+        let all = drawn(&k);
+        let to = k.hold(End::Start, 20.0);
+        assert!(drawn(&k) < all, "{} of {all}", drawn(&k));
+        // Their fills too; the original keeps its own.
+        let regions = k.c.doc.sketcher.regions();
+        let hidden = regions.iter().filter(|r| k.c.flag_hides_region(r));
+        assert_eq!(hidden.count() + 1, regions.len());
+        k.frame(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        k.button(to, false);
+        k.frame(Vec::new());
+        assert_eq!(drawn(&k), all);
+    }
+
+    #[test]
+    fn the_originals_selected_with_the_copies_still_show_flags() {
+        let mut k = Canvas::new();
+        let id = k.finish();
+        let (mut ids, sources) = {
+            let r = k.c.doc.sketcher.document().recipe(id).unwrap();
+            (r.instances().collect::<Vec<_>>(), r.sources.clone())
+        };
+        ids.extend(sources);
+        k.c.selection.items.set_all(ids.clone());
+        k.frame(Vec::new());
+        assert!(k.c.tools.pattern_flags.is_some());
+        // Anything else with them, and they go.
+        ids.extend(of(&k.c, |g| matches!(g, locus_doc::Geom::Line { .. })));
+        k.c.selection.items.set_all(ids);
+        k.frame(Vec::new());
+        assert!(k.c.tools.pattern_flags.is_none());
+    }
+
+    #[test]
+    fn no_flags_on_a_hidden_layer() {
+        let mut k = Canvas::new();
+        let id = k.finish();
+        let copies: Vec<_> = {
+            let doc = k.c.doc.sketcher.document();
+            doc.recipe(id).unwrap().instances().collect()
+        };
+        assert!(k.c.apply_reporting(&Command::SetLayerProps {
+            id: Document::default_layer(),
+            props: locus_doc::LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+        }));
+        k.c.selection.items.set_all(copies);
+        k.frame(Vec::new());
+        assert!(k.c.tools.pattern_flags.is_none());
+    }
+
+    #[test]
+    fn a_deleted_copy_stays_away_in_the_preview_and_after() {
+        let mut k = Canvas::new();
+        let id = k.finish();
+        assert!(k.c.apply_reporting(&Command::SetInstanceSuppressed {
+            id,
+            index: 2,
+            suppressed: true,
+        }));
+        let copies = |k: &Canvas| {
+            let doc = k.c.doc.sketcher.document();
+            doc.recipe(id).unwrap().instances().collect::<Vec<_>>()
+        };
+        let before = copies(&k);
+        k.c.selection.items.set_all(before.clone());
+        k.frame(Vec::new());
+        let to = k.hold(End::Finish, 50.0);
+        let drag = k.c.tools.pattern_flag.as_ref().unwrap();
+        let circles = drag
+            .preview
+            .iter()
+            .filter(|s| matches!(s, Shape::Circle(_)))
+            .count();
+        // Six copies less the deleted one; the original is the first.
+        let kept = before
+            .iter()
+            .filter(|e| k.c.doc.sketcher.document().circle(**e).is_some())
+            .count();
+        assert_eq!(circles, kept);
+        k.button(to, false);
+        k.frame(Vec::new());
+        assert_eq!(copies(&k).len(), before.len());
     }
 
     /// A spacing of 20 on a 10 mm object is 200 %.

@@ -517,8 +517,9 @@ impl AppState {
         self.draw_bed(&painter, rect, dark, settings);
         self.draw_stroke_preview(&frame);
         self.draw_stroke_guides(&frame, ui.ctx());
+        let dragged_away = self.flag_hidden();
         let emphasis = |item: &crate::scene::Item| {
-            if item.asleep {
+            if item.asleep || dragged_away.contains(&item.id) {
                 Emphasis::Hidden
             } else if flag_entities.contains(&item.id) {
                 Emphasis::Conflict

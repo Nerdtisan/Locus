@@ -80,6 +80,7 @@ impl AppState {
         // Caps and joins (#428): cached triangles, rebuilt when the scene is.
         let mut cache = self.doc.stroke_mesh.borrow_mut();
         cache.refresh(self.doc.scene_stamp, doc, &self.doc.scene);
+        cache.skip = self.flag_hidden();
         // The blend picture has the strokes of Draw layers in it already.
         let kerfs = self.blend_shown();
         // Physical pixels: the samples are per pixel, not per point (#617).
