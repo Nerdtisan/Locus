@@ -2462,7 +2462,7 @@ pub struct LeftOutNote {
 }
 
 /// What became of one region's dots on a layer that cuts them as holes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HoleNote {
     /// The region's outline.
     pub entities: Vec<EntityId>,
@@ -2476,6 +2476,8 @@ pub struct HoleNote {
     pub edge: usize,
     /// Holes cut smaller than the dot shown.
     pub smaller: usize,
+    /// What the fill asks to keep between them, mm.
+    pub keep: f64,
 }
 
 /// A coloured area whose colour no writer gets (#889).
@@ -2709,6 +2711,7 @@ fn cut_holes(
                 small: made.small,
                 edge: made.edge,
                 smaller: made.smaller,
+                keep: h.keep,
                 entities,
             });
             layer.holes.push(

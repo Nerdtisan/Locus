@@ -274,6 +274,12 @@ impl AppState {
             match locus_export::halftone::holes(&s.dots.area, h, &s.dots.frame, rule) {
                 Ok(made) => {
                     c.cutting = true;
+                    if made.smaller > 0 {
+                        c.kept = match c.kept {
+                            None => Some((h.keep, h.keep)),
+                            Some((a, b)) => Some((a.min(h.keep), b.max(h.keep))),
+                        };
+                    }
                     if h.pattern == DotPattern::Line {
                         c.slots += made.loops.len();
                     } else {
@@ -369,6 +375,8 @@ pub(crate) struct HoleCounts {
     pub small: usize,
     pub edge: usize,
     pub smaller: usize,
+    /// The least and most asked to be kept by those with smaller ones.
+    pub kept: Option<(f64, f64)>,
     /// Some region's layer cuts holes.
     pub cutting: bool,
     /// Some region's layer doesn't.
@@ -396,7 +404,9 @@ impl HoleCounts {
                 ),
             });
             if self.smaller > 0 {
-                out.push(format!("{} cut smaller than shown.", self.smaller));
+                let kept = self.kept.into_iter().flat_map(|(a, b)| [a, b]);
+                let why = locus_export::halftone::to_keep(kept);
+                out.push(format!("{} cut smaller than shown, {why}.", self.smaller));
             }
             if self.small > 0 {
                 out.push(format!("{} too small to cut, left out.", self.small));

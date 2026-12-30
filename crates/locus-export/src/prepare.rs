@@ -384,10 +384,12 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
         }
         let smaller: usize = l.hole_notes.iter().map(|n| n.smaller).sum();
         if smaller > 0 {
+            let notes = l.hole_notes.iter().filter(|n| n.smaller > 0);
+            let why = crate::halftone::to_keep(notes.map(|n| n.keep));
             say(
                 Severity::Info,
                 format!(
-                    "{smaller} halftone {} cut smaller than shown",
+                    "{smaller} halftone {} cut smaller than shown, {why}",
                     if smaller == 1 {
                         // "holes" or "slots"; of both, either.
                         what.split(' ').next().unwrap_or(what).trim_end_matches('s')

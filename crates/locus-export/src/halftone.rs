@@ -49,6 +49,20 @@ impl std::fmt::Display for TooManyDots {
     }
 }
 
+/// Why holes came out smaller than shown, ending its line: `kept` is what
+/// each asked to keep between them, mm.
+#[must_use]
+pub fn to_keep(kept: impl IntoIterator<Item = f64>) -> String {
+    let mut kept = kept.into_iter();
+    let first = kept.next();
+    match first {
+        Some(k) if kept.all(|o| o.to_bits() == k.to_bits()) => {
+            format!("to keep {k:.2} mm between them")
+        }
+        _ => "to keep enough between them".to_owned(),
+    }
+}
+
 /// Why a halftone has no dots.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Refused {

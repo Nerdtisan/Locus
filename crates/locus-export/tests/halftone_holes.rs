@@ -411,6 +411,22 @@ fn no_room_for_holes_is_not_called_too_many_dots() {
     );
 }
 
+#[test]
+fn smaller_holes_say_what_they_keep() {
+    let p = made(&disc(20.0, dots(2.0, 1.6), cut(0.0, Compensation::None)));
+    let said = p
+        .report
+        .issues
+        .iter()
+        .find(|i| i.message.contains("cut smaller than shown"))
+        .map(|i| i.message.clone())
+        .unwrap();
+    assert!(
+        said.ends_with("cut smaller than shown, to keep 0.50 mm between them"),
+        "{said}"
+    );
+}
+
 /// Figures for #1043, not a check: run with
 /// `cargo test --release -p locus-export --test halftone_holes -- --ignored --nocapture`.
 #[test]
