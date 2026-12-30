@@ -307,7 +307,10 @@ impl AppState {
     /// The copies to come, and the path picked or under the pointer.
     pub(crate) fn draw_path_pattern(&self, frame: &Frame<'_>) {
         let d = &self.tools.path_pattern;
-        if let Some((_, Ok(shapes))) = &d.preview {
+        // Stale while a flag is dragged, which draws its own.
+        if self.tools.pattern_flag.is_none()
+            && let Some((_, Ok(shapes))) = &d.preview
+        {
             frame.draw_preview(shapes);
         }
         let shapes: Vec<Shape> = self

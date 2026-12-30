@@ -432,7 +432,10 @@ impl AppState {
             if !self.flag_pointer(ui, &resp, rect, settings.units) {
                 self.path_pattern_input(ui, &resp, rect, settings.units);
             }
-            self.refresh_path_pattern_preview(settings.units);
+            // A dragged flag draws its own copies: one rebuild a frame.
+            if self.tools.pattern_flag.is_none() {
+                self.refresh_path_pattern_preview(settings.units);
+            }
         } else if self.modify() == Some(Modify::Calibrate) {
             self.calibrate_input(ui, &resp, rect, settings.units);
         } else if self.modify() == Some(Modify::TextOnPath) {
