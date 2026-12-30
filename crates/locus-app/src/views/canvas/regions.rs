@@ -789,8 +789,15 @@ impl AppState {
     /// stroke's regions be worked out in the frame it is released in (#795).
     /// They follow when the regions are worked out ([`Self::finish_regions`]).
     pub(crate) fn region_count(&self) -> usize {
-        let all = self.doc.sketcher.regions_maybe_stale().regions().len();
-        all.saturating_sub(self.doc.scene.replaced.regions.len())
+        // Counted one by one: what is hidden comes from the scene, which may
+        // be of another moment than the regions and name ones now gone.
+        let all = self.doc.sketcher.regions_maybe_stale().regions();
+        let hidden = &self.doc.scene.replaced;
+        if hidden.regions.is_empty() {
+            all.len()
+        } else {
+            all.iter().filter(|r| !hidden.hides(&r.key)).count()
+        }
     }
 
     /// The knockouts, as for [`Self::regions`].

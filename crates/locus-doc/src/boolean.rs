@@ -141,8 +141,6 @@ impl BooleanResult {
     }
 }
 
-/// Why a recipe has no result right now. The recipe itself is kept, so the
-/// result comes back if an edit (or undo) restores the sources.
 /// Why a subtract takes no area away (#706, #1054).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Idle {
@@ -152,6 +150,8 @@ pub enum Idle {
     InHoles,
 }
 
+/// Why a recipe has no result right now. The recipe itself is kept, so the
+/// result comes back if an edit (or undo) restores the sources.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BooleanError {
     #[error("{} source region(s) no longer exist", .0.len())]
