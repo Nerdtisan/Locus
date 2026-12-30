@@ -92,6 +92,26 @@ pub(crate) struct FlagDrag {
     path: BTreeSet<EntityId>,
 }
 
+/// Where a flag's name goes: outwards from the path, past the head, and
+/// inside `area` even by its edge. Where moving it in would cover the head,
+/// it goes on the head's other side.
+fn name_box(head: Pos2, out: EVec2, size: EVec2, area: Rect) -> Rect {
+    let side = |v: f32| match v {
+        v if v > 0.4 => Align::Min,
+        v if v < -0.4 => Align::Max,
+        _ => Align::Center,
+    };
+    let placed = |out: EVec2| {
+        let at = Align2([side(out.x), side(out.y)]).anchor_size(head + out * (HEAD_PT + 4.0), size);
+        // As far as it sticks out, on whichever sides.
+        let back = (area.min - at.min).max(EVec2::ZERO) + (area.max - at.max).min(EVec2::ZERO);
+        at.translate(back)
+    };
+    let dot = Rect::from_center_size(head, EVec2::splat(2.0 * HEAD_PT));
+    let at = placed(out);
+    if at.intersects(dot) { placed(-out) } else { at }
+}
+
 /// The point `s` mm along `pts` and the unit way of travel there.
 fn point_at(pts: &[Vec2], s: f64) -> (Vec2, Vec2) {
     let mut left = s.max(0.0);
@@ -299,6 +319,11 @@ impl AppState {
             RecipeKind::AlongPath { curves, .. } => curves.iter().copied().collect(),
             _ => BTreeSet::new(),
         };
+        // As in other drags, what was lit under the pointer before the press
+        // goes out: the hover isn't followed while a flag is held.
+        self.selection.hover = None;
+        self.selection.regions.hover = None;
+        self.tools.path_pattern.hover.clear();
         let d = &self.tools.path_pattern;
         self.tools.pattern_flag = Some(FlagDrag {
             whose,
@@ -586,18 +611,13 @@ impl AppState {
             if flags.named == Some(end) {
                 // Outwards from the path, past the head.
                 let out = (head - at).normalized();
-                let side = |v: f32| match v {
-                    v if v > 0.4 => Align::Min,
-                    v if v < -0.4 => Align::Max,
-                    _ => Align::Center,
-                };
-                p.text(
-                    head + out * (HEAD_PT + 4.0),
-                    Align2([side(out.x), side(out.y)]),
+                let text = p.layout_no_wrap(
                     format!("{} {}", end.name(), frame.units.format_len(f.mm)),
                     FontId::monospace(13.0),
                     frame.pal.hover,
                 );
+                let at = name_box(head, out, text.size(), frame.rect);
+                p.galley(at.min, text, frame.pal.hover);
             }
         }
     }
@@ -1072,6 +1092,67 @@ mod tests {
         set(&mut k);
         k.c.pick_pattern_path(other, false);
         assert_eq!(boxes(&k), zero, "another path");
+    }
+
+    #[test]
+    fn a_flags_name_stays_inside_the_drawing_area_and_off_its_head() {
+        let area = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0));
+        let size = vec2(110.0, 16.0);
+        let slant = std::f32::consts::FRAC_1_SQRT_2;
+        let outs = [
+            vec2(1.0, 0.0),
+            vec2(-1.0, 0.0),
+            vec2(0.0, 1.0),
+            vec2(0.0, -1.0),
+            vec2(slant, slant),
+            vec2(-slant, -slant),
+            vec2(slant, -slant),
+            vec2(-slant, slant),
+        ];
+        let heads = [
+            // Each edge, then two corners.
+            pos2(104.0, 200.0),
+            pos2(496.0, 200.0),
+            pos2(300.0, 54.0),
+            pos2(300.0, 346.0),
+            pos2(104.0, 54.0),
+            pos2(496.0, 346.0),
+        ];
+        for head in heads {
+            for out in outs {
+                let at = name_box(head, out, size, area);
+                assert!(area.contains_rect(at), "{head:?} {out:?}: {at:?}");
+                let dot = Rect::from_center_size(head, EVec2::splat(2.0 * HEAD_PT));
+                assert!(
+                    !at.intersects(dot),
+                    "over the head {head:?} {out:?}: {at:?}"
+                );
+            }
+        }
+        // With room, it stays where it was: past the head.
+        let at = name_box(pos2(300.0, 200.0), vec2(1.0, 0.0), size, area);
+        assert_eq!(at.left_center(), pos2(300.0 + HEAD_PT + 4.0, 200.0));
+    }
+
+    #[test]
+    fn holding_a_flag_puts_out_what_the_pointer_had_lit() {
+        let mut k = Canvas::new();
+        let inside = k.c.region_at(Vec2::new(20.0, 40.0));
+        let line = of(&k.c, |g| matches!(g, locus_doc::Geom::Line { .. }))[0];
+        for finished in [false, true] {
+            if finished {
+                k.finish();
+            }
+            k.c.selection.hover = Some(line);
+            k.c.selection.regions.hover = inside.clone();
+            k.c.tools.path_pattern.hover = vec![line];
+            assert!(k.c.selection.regions.hover.is_some());
+            assert!(k.c.flag_begin(End::Start, Units::Mm));
+            assert_eq!(k.c.selection.hover, None, "finished: {finished}");
+            assert_eq!(k.c.selection.regions.hover, None, "finished: {finished}");
+            assert!(k.c.tools.path_pattern.hover.is_empty());
+            k.c.flag_cancel();
+        }
     }
 
     /// A spacing of 20 on a 10 mm object is 200 %.
