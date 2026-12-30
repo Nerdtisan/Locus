@@ -612,7 +612,8 @@ pub fn fitting(area: &Area, h: &Halftone, frame: &Frame) -> Halftone {
             ..h.clone()
         }
     };
-    let room = |spacing: f64| about(area, &at(spacing), frame, MAX_HALFTONE_DOTS) <= MAX_HALFTONE_DOTS;
+    let room =
+        |spacing: f64| about(area, &at(spacing), frame, MAX_HALFTONE_DOTS) <= MAX_HALFTONE_DOTS;
     if h.validate().is_err() || room(h.spacing) {
         return h.clone();
     }
@@ -1541,7 +1542,7 @@ mod tests {
             for j in 0..cells {
                 let hole = square_at(f64::from(i) * 50.0 + 3.0, f64::from(j) * 50.0 + 3.0, 47.0);
                 let mut hole = hole.loops;
-                area.loops.extend(hole.pop().map(Loop::reversed));
+                area.loops.extend(hole.pop().map(|l| l.reversed()));
             }
         }
         area
@@ -1551,7 +1552,9 @@ mod tests {
     fn rough(seed: u64) -> Area {
         let mut state = seed;
         let mut next = move || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             f64::from(u32::try_from(state >> 40).unwrap()) / f64::from(1_u32 << 24)
         };
         let ring = |c: Vec2, r: f64, n: u32, next: &mut dyn FnMut() -> f64| {
@@ -1658,10 +1661,12 @@ mod tests {
     /// A loop's area, length and box.
     fn measure(l: &Loop) -> (f64, f64, [f64; 4]) {
         let tol = locus_geom::EXPORT_TOL;
-        let b = l.flatten(tol / 4.0).iter().fold(
-            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
-            |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
-        );
+        let b = l
+            .flatten(tol / 4.0)
+            .iter()
+            .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+                [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)]
+            });
         let length = l.edges.iter().map(|e| e.seg.length()).sum();
         (l.area(), length, b)
     }
@@ -1671,7 +1676,10 @@ mod tests {
         assert_eq!(new.len(), was.len(), "{what}");
         for (i, (a, b)) in new.iter().zip(was).enumerate() {
             let ((area, length, box_a), (other, _, box_b)) = (measure(a), measure(b));
-            assert!((area - other).abs() <= tol * length, "{what} {i}: {area} {other}");
+            assert!(
+                (area - other).abs() <= tol * length,
+                "{what} {i}: {area} {other}"
+            );
             for (p, q) in box_a.iter().zip(box_b) {
                 assert!((p - q).abs() <= tol, "{what} {i}: {box_a:?} {box_b:?}");
             }
@@ -1805,9 +1813,18 @@ mod tests {
         let made = dots(&area, &again, &frame).map(|d| d.count);
         println!("the click as a whole: {:?}, {made:?}", start.elapsed());
         let pattern = DotPattern::Line;
-        time("lines", &Halftone { pattern, ..fits.clone() });
+        time(
+            "lines",
+            &Halftone {
+                pattern,
+                ..fits.clone()
+            },
+        );
         let start = std::time::Instant::now();
-        let rule = HoleRule { gap: 0.5, least: 0.3 };
+        let rule = HoleRule {
+            gap: 0.5,
+            least: 0.3,
+        };
         let made = holes(&area, &fits, &frame, rule).map(|h| h.loops.len());
         println!("holes: {:?}, {made:?}", start.elapsed());
     }

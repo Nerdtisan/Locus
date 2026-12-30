@@ -1065,7 +1065,9 @@ impl AppState {
             edit.start = self.fitting_halftone(&keys, &shown);
             let note = edit.start.as_ref().map(|h| (keys.clone(), h.spacing));
             ui.data_mut(|d| match note {
-                Some(note) => d.insert_temp(egui::Id::unique(FITTED), note),
+                Some(note) => {
+                    d.insert_temp(egui::Id::unique(FITTED), note);
+                }
                 None => d.remove::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)),
             });
         }
@@ -1384,9 +1386,8 @@ impl FillPatch {
             // A fill is one or the other.
             match g.chosen() {
                 Some(Type::Halftone) => {
-                    r.halftone.get_or_insert_with(|| {
-                        Box::new(self.start.clone().unwrap_or_default())
-                    });
+                    r.halftone
+                        .get_or_insert_with(|| Box::new(self.start.clone().unwrap_or_default()));
                 }
                 Some(_) => r.halftone = None,
                 None if r.gradient.is_some() => r.halftone = None,
