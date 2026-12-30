@@ -121,6 +121,9 @@ impl FileIo {
             drawn: None,
         });
         self.take_opened(canvas);
+        if self.is_opening() {
+            crate::dialog::hold_input(&self.ctx, true);
+        }
     }
 
     /// Take the drawing in once it is ready. Called every frame.
@@ -136,6 +139,7 @@ impl FileIo {
         let Some(Opening { from, .. }) = self.opening.take() else {
             return;
         };
+        crate::dialog::hold_input(&self.ctx, false);
         self.opened_from(canvas, from, answer);
         self.ctx.request_repaint();
     }

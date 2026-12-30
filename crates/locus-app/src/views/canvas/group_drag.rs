@@ -10,7 +10,7 @@ use crate::render::Frame;
 use crate::scene::Shape;
 use crate::settings::Units;
 use crate::state::AppState;
-use egui::{Align2, FontId, PointerButton, Pos2, Rect};
+use egui::{Align2, FontId, Pos2, Rect};
 use locus_doc::transform::{Transform, transform};
 use locus_doc::{Command, Constraint, ConstraintId, Document, Editor, EntityId, Geom};
 use locus_geom::Vec2;
@@ -143,21 +143,13 @@ impl AppState {
 
     /// One frame of it. Returns `true` while it goes on and when it moved;
     /// `false` when the press turned out to be a click.
-    pub(crate) fn group_frame(
-        &mut self,
-        ui: &egui::Ui,
-        resp: &egui::Response,
-        rect: Rect,
-        units: Units,
-    ) -> bool {
+    pub(crate) fn group_frame(&mut self, ui: &egui::Ui, rect: Rect, units: Units) -> bool {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.tools.group = None;
             return true;
         }
         let pt_per_mm = self.view.camera.pt_per_mm;
-        let to = resp
-            .interact_pointer_pos()
-            .map(|p| self.view.camera.to_world(p, rect));
+        let to = super::drag_pos(ui).map(|p| self.view.camera.to_world(p, rect));
         let coarse = ui.input(|i| i.modifiers.shift);
         if let (Some(g), Some(to)) = (self.tools.group.as_mut(), to) {
             let d = to - g.from;
@@ -170,8 +162,7 @@ impl AppState {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         }
-        if resp.dragged_by(PointerButton::Primary) && !resp.drag_stopped_by(PointerButton::Primary)
-        {
+        if super::left_held(ui) {
             return true;
         }
         let Some(g) = self.tools.group.take() else {
@@ -345,7 +336,7 @@ mod tests {
             };
             let button = |pos, pressed| egui::Event::PointerButton {
                 pos,
-                button: PointerButton::Primary,
+                button: egui::PointerButton::Primary,
                 pressed,
                 modifiers,
             };

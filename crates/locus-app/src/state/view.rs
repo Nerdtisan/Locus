@@ -112,8 +112,9 @@ pub struct ViewState {
     pub(crate) glyph_menu: Option<(ConstraintId, Pos2)>,
     /// Screen rectangles of the offset / pattern labels drawn last frame (#164).
     pub(crate) offset_rects: Vec<(RecipeId, egui::Rect)>,
-    /// Screen position where a rubber-band box started.
-    pub(crate) rubber: Option<Pos2>,
+    /// Where in the drawing (mm) a rubber-band box started, so that it stays
+    /// there through a pan or zoom (#1044).
+    pub(crate) rubber: Option<locus_geom::Vec2>,
     /// Live touch/pen contacts (#250).
     pub(crate) touches: crate::touch::Touches,
     /// On-screen Shift (add) and Ctrl (toggle) for touch selection (#251).

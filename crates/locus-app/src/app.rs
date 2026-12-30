@@ -173,6 +173,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
+        cc.egui_ctx.add_plugin(crate::dialog::HeldInput);
         let mut settings = Settings::load(cc.storage);
         let registry = Registry::default();
         // Gradients, brushes, machine profiles and toolbar pins live in the
@@ -1657,8 +1658,8 @@ impl eframe::App for App {
             self.mcp.update(ui.ctx(), &mut self.state);
         }
         // A question that opens on this pass: nothing behind it acts (#844).
-        // An opening drawing holds input back before its sign shows.
-        let waiting = self.state.view.profile_offer.is_some() || self.files.is_opening();
+        // (An opening drawing holds its own input back, greying nothing.)
+        let waiting = self.state.view.profile_offer.is_some();
         crate::dialog::block_a_new_question(ui, waiting);
         let tk = crate::theme::tokens(ui);
         egui::Panel::top("menu")
@@ -3062,6 +3063,293 @@ mod clicks {
             }
             let selected = rig.app.state.selected().len();
             assert_eq!(selected, usize::from(asked.is_none()), "{asked:?}");
+        }
+    }
+
+    /// The shapes of a frame, one string each.
+    fn painted(out: &egui::FullOutput) -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter(|s| !matches!(s.shape, egui::Shape::Noop))
+            .map(|s| format!("{s:?}"))
+            .collect()
+    }
+
+    fn button_at(p: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// #1041: a drawing on its way in changes nothing to look at until its
+    /// box comes, which comes with its own dimming, and takes no input
+    /// meanwhile.
+    #[test]
+    fn an_opening_drawing_paints_nothing_new_until_its_box() {
+        use crate::file_io::work::test_hooks::{HOLD, THREADED};
+        let dir = std::env::temp_dir().join(format!("locus-app-flash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("new.lcs");
+        let empty = locus_doc::file::save(&locus_doc::Document::new()).unwrap();
+        std::fs::write(&path, empty).unwrap();
+
+        let mut rig = Rig::new();
+        for _ in 0..30 {
+            rig.frame(Vec::new());
+        }
+        let control = rig.find_like("Linetype")[0].1.center();
+        // The rig's widget outlines would be drawn for a box still invisible.
+        rig.ctx
+            .all_styles_mut(|s| s.debug.show_interactive_widgets = false);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = painted(&rig.frame(Vec::new()));
+        assert_eq!(before, painted(&rig.frame(Vec::new())));
+
+        THREADED.set(true);
+        let (go, wait) = std::sync::mpsc::channel();
+        HOLD.set(Some(wait));
+        rig.app.files.open_for_test(&mut rig.app.state, path);
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let inputs = [
+            vec![Event::PointerMoved(control)],
+            vec![button_at(control, PointerButton::Primary, true)],
+            vec![button_at(control, PointerButton::Primary, false)],
+            vec![key(egui::Key::L)],
+            vec![key(egui::Key::Tab)],
+            Vec::new(),
+        ];
+        for (k, events) in inputs.into_iter().enumerate() {
+            let now = painted(&rig.frame(events));
+            assert_eq!(now, before, "frame {k}");
+            assert_eq!(rig.app.state.tool(), Tool::Select, "frame {k}");
+        }
+        // Until the box: the first frame that differs has it, and its
+        // backdrop, over everything as it was.
+        let boxed = (0..60)
+            .map(|_| painted(&rig.frame(Vec::new())))
+            .find(|now| *now != before)
+            .unwrap();
+        assert!(
+            boxed.iter().any(|s| s.contains("Opening")),
+            "no sign in {}",
+            boxed.len()
+        );
+        let mut rest = boxed.iter();
+        for shape in &before {
+            assert!(rest.any(|s| s == shape), "changed under the box: {shape}");
+        }
+
+        go.send(()).unwrap();
+        for _ in 0..200 {
+            rig.frame(Vec::new());
+            if !rig.app.files.is_opening() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!rig.app.files.is_opening());
+        // egui forgets the box's layer a pass after it goes.
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        // Keys and the pointer both work again.
+        rig.frame(vec![key(egui::Key::L)]);
+        rig.frame(Vec::new());
+        assert_eq!(rig.app.state.tool(), Tool::Line);
+        let middle = rig.app.state.view.rect.center();
+        rig.click(middle - vec2(60.0, 0.0));
+        rig.click(middle + vec2(60.0, 0.0));
+        assert!(!rig.app.state.document().entities().is_empty());
+        THREADED.set(false);
+    }
+
+    /// A rig with a line from (0, 0) to (10, 0), and a place above and left
+    /// of it on the screen and one below and right.
+    fn boxing() -> (Rig, Pos2, Pos2) {
+        let mut rig = Rig::new();
+        rig.app.state.set_tool(Tool::Line);
+        for p in [(0.0, 0.0), (10.0, 0.0)] {
+            let at = Pick::free(Vec2::new(p.0, p.1));
+            let click = ToolEvent::Click(at);
+            rig.app.state.tool_event(click, None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let view = &rig.app.state.view;
+        let from = view.camera.to_screen(Vec2::new(0.0, 0.0), view.rect) - vec2(40.0, 40.0);
+        let to = view.camera.to_screen(Vec2::new(10.0, 0.0), view.rect) + vec2(40.0, 40.0);
+        (rig, from, to)
+    }
+
+    fn start_box(rig: &mut Rig, from: Pos2, to: Pos2) {
+        rig.frame(vec![Event::PointerMoved(from)]);
+        rig.frame(vec![button_at(from, PointerButton::Primary, true)]);
+        for k in 1..=3 {
+            rig.frame(vec![Event::PointerMoved(from.lerp(to, k as f32 / 3.0))]);
+        }
+    }
+
+    /// A middle button pan of `by` in the middle of a left drag at `at`;
+    /// where the pointer is left.
+    fn middle_pan(rig: &mut Rig, at: Pos2, by: egui::Vec2) -> Pos2 {
+        rig.frame(vec![button_at(at, PointerButton::Middle, true)]);
+        for k in 1..=3 {
+            rig.frame(vec![Event::PointerMoved(at + by * (k as f32 / 3.0))]);
+        }
+        rig.frame(vec![button_at(at + by, PointerButton::Middle, false)]);
+        rig.frame(Vec::new());
+        at + by
+    }
+
+    fn release(rig: &mut Rig, at: Pos2) {
+        rig.frame(vec![button_at(at, PointerButton::Primary, false)]);
+        rig.frame(Vec::new());
+    }
+
+    /// #1044: the box outlasts a pan, keeps its start in the drawing
+    /// through it and through a zoom, and selects when the left button goes.
+    #[test]
+    fn a_selection_box_outlasts_a_middle_button_pan_and_a_zoom() {
+        for wheel in [false, true] {
+            let (mut rig, from, to) = boxing();
+            start_box(&mut rig, from, to);
+            let start = rig.app.state.view.rubber.unwrap();
+            let camera = rig.app.state.view.camera;
+            let at = if wheel {
+                rig.frame(vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Wheel,
+                }]);
+                for _ in 0..30 {
+                    rig.frame(Vec::new());
+                }
+                to
+            } else {
+                // Twice: the second press finds no egui drag to join.
+                let at = middle_pan(&mut rig, to, vec2(-30.0, -20.0));
+                middle_pan(&mut rig, at, vec2(60.0, 40.0))
+            };
+            let view = &rig.app.state.view;
+            assert_ne!(
+                (view.camera.center, view.camera.pt_per_mm),
+                (camera.center, camera.pt_per_mm),
+                "{wheel}"
+            );
+            assert_eq!(view.rubber, Some(start), "{wheel}");
+            assert!(rig.app.state.selected().is_empty());
+            // Well past the line, wherever the zoom has put it.
+            let end = view.camera.to_screen(Vec2::new(10.0, 0.0), view.rect) + vec2(40.0, 40.0);
+            rig.frame(vec![Event::PointerMoved(end.max(at))]);
+            release(&mut rig, end.max(at));
+            assert!(rig.app.state.view.rubber.is_none(), "{wheel}");
+            assert!(!rig.app.state.selected().is_empty(), "{wheel}");
+        }
+    }
+
+    /// #1044: Esc and a lost focus drop the box, selecting nothing; a release
+    /// off the canvas ends it and selects.
+    #[test]
+    fn a_selection_box_never_stays_behind() {
+        for way in ["esc", "focus", "outside"] {
+            let (mut rig, from, to) = boxing();
+            start_box(&mut rig, from, to);
+            assert!(rig.app.state.view.rubber.is_some());
+            let mut end = to;
+            match way {
+                "esc" => {
+                    rig.frame(vec![Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }]);
+                }
+                "focus" => {
+                    rig.focused = false;
+                    rig.frame(Vec::new());
+                }
+                _ => {
+                    end = pos2(rig.size.x + 50.0, rig.size.y + 50.0);
+                    rig.frame(vec![Event::PointerMoved(end)]);
+                    assert!(rig.app.state.view.rubber.is_some());
+                }
+            }
+            release(&mut rig, end);
+            assert!(rig.app.state.view.rubber.is_none(), "{way}");
+            let selected = !rig.app.state.selected().is_empty();
+            assert_eq!(selected, way == "outside", "{way}");
+        }
+    }
+
+    /// #1044: a point, a shape, a brush stroke and a drawn shape carry on
+    /// through a middle button pan, and end with the left button as one undo
+    /// step.
+    #[test]
+    fn other_left_drags_outlast_a_middle_button_pan() {
+        for what in ["point", "line", "stroke", "shape"] {
+            let (mut rig, ..) = boxing();
+            match what {
+                "stroke" => rig.app.state.set_tool(Tool::Paint),
+                "shape" => rig.app.state.set_tool(Tool::Bezier),
+                _ => {}
+            }
+            rig.frame(Vec::new());
+            let view = &rig.app.state.view;
+            let world = match what {
+                "point" => Vec2::new(10.0, 0.0),
+                "line" => Vec2::new(5.0, 0.0),
+                _ => Vec2::new(0.0, -8.0),
+            };
+            let from = view.camera.to_screen(world, view.rect);
+            // The pen's first anchor, which the drag draws a curve from.
+            if what == "shape" {
+                rig.click(from - vec2(0.0, 150.0));
+            }
+            let steps = rig.app.state.doc.sketcher.editor().undo_len();
+            let count = rig.app.state.document().entities().len();
+            start_box(&mut rig, from, from + vec2(40.0, 30.0));
+            assert!(rig.app.state.view.rubber.is_none(), "{what}");
+            let at = middle_pan(&mut rig, from + vec2(40.0, 30.0), vec2(-30.0, 20.0));
+            // Still going.
+            let state = &rig.app.state;
+            assert_eq!(state.doc.sketcher.editor().undo_len(), steps, "{what}");
+            let going = match what {
+                "stroke" => state.tools.paint_stroke.is_some(),
+                "shape" => state.tools.pen.is_some(),
+                "point" => state.tools.dragging,
+                _ => state.tools.group.is_some() || state.tools.dragging,
+            };
+            assert!(going, "{what}");
+            let end = at + vec2(20.0, 20.0);
+            rig.frame(vec![Event::PointerMoved(end)]);
+            release(&mut rig, end);
+            let state = &rig.app.state;
+            assert_eq!(state.doc.sketcher.editor().undo_len(), steps + 1, "{what}");
+            assert!(state.tools.paint_stroke.is_none(), "{what}");
+            assert!(state.tools.pen.is_none(), "{what}");
+            assert!(
+                state.tools.group.is_none() && !state.tools.dragging,
+                "{what}"
+            );
+            let grew = state.document().entities().len() > count;
+            assert_eq!(grew, matches!(what, "stroke" | "shape"), "{what}");
         }
     }
 

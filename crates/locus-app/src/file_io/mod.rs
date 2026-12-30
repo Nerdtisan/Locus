@@ -1596,6 +1596,11 @@ impl FileIo {
         }
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn open_for_test(&mut self, canvas: &mut AppState, path: PathBuf) {
+        self.open_path(canvas, path);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn open_path(&mut self, canvas: &mut AppState, path: PathBuf) {
         let from = path.clone();

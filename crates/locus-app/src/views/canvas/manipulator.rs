@@ -329,7 +329,9 @@ impl AppState {
         };
         let center = self.transform_center(mode).unwrap_or(Vec2::ZERO);
         let world = |p: Pos2| self.view.camera.to_world(p, rect);
-        if resp.drag_started_by(PointerButton::Primary)
+        if self.tools.transform.grip.is_none()
+            && self.view.rubber.is_none()
+            && resp.drag_started_by(PointerButton::Primary)
             && let Some(o) = super::press_pos(ui, resp)
         {
             let tol = self.pick_tol();
@@ -348,7 +350,7 @@ impl AppState {
         }
         if let Some((grip, _, _)) = self.tools.transform.grip {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some(p) = resp.interact_pointer_pos() {
+            if let Some(p) = super::drag_pos(ui) {
                 let mut to = world(p);
                 if grip == Grip::Pivot {
                     // The pivot snaps to points (#69), so it can sit on a corner.
@@ -359,7 +361,7 @@ impl AppState {
                 let free = alt && self.reference_target().is_some();
                 self.tools.transform.drag_with(to, center, coarse, free);
             }
-            if !resp.dragged_by(PointerButton::Primary) {
+            if !super::left_held(ui) {
                 self.tools.transform.grip = None;
             }
             return;
@@ -372,7 +374,7 @@ impl AppState {
         let on_grip = super::press_pos(ui, resp)
             .and_then(|o| gizmo.grip_at(o))
             .is_some();
-        if !on_grip {
+        if !on_grip || self.view.rubber.is_some() {
             // Clicking or boxing away from an inserted drawing keeps it
             // where it is (#942).
             if self.tools.placing.is_some()
