@@ -6,8 +6,9 @@
 
 use crate::theme::LengthField as _;
 use egui::{DragValue, Ui};
-use locus_doc::halftone::{DotPattern, Halftone, MIN_DOT_GAP, Tone};
+use locus_doc::halftone::{DotPattern, Halftone, MIN_DOT, MIN_DOT_GAP, Tone};
 use locus_doc::region_fill::RegionFill;
+use locus_region::RegionKey;
 
 /// An edit of the settings that changed.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -84,9 +85,10 @@ fn same<T: PartialEq + Copy>(v: impl Iterator<Item = T>) -> Option<T> {
 /// What is said under the sizes when upright dots are drawn smaller than
 /// asked, so they don't touch.
 fn limit_note(hs: &[&Halftone], units: crate::settings::Units) -> Option<String> {
+    // (With no room at all, the panel's "left out" warning says it.)
     let h = hs
         .iter()
-        .filter(|h| h.largest > h.dot_limit() + 1e-9)
+        .filter(|h| h.dot_limit() >= MIN_DOT && h.largest > h.dot_limit() + 1e-9)
         .min_by(|a, b| a.dot_limit().total_cmp(&b.dot_limit()))?;
     let shapes = match h.pattern {
         DotPattern::Square => "Squares",
@@ -101,24 +103,62 @@ fn limit_note(hs: &[&Halftone], units: crate::settings::Units) -> Option<String>
     ))
 }
 
-/// A length or angle box. A value `check` refuses stays in the box, which
-/// stays open, with the reason under it.
+/// A value typed into a box and refused, while the box is still open on it.
+#[derive(Debug, Clone)]
+struct Kept {
+    value: f64,
+    why: String,
+    /// The stored values it was typed over.
+    over: Vec<f64>,
+    /// The pass it was last on show.
+    pass: u64,
+}
+
+/// The value nearest `to` that `allowed` takes, going from `from`: where a
+/// drag stops. `None` if `from` itself isn't taken.
+fn nearest_allowed(from: f64, to: f64, allowed: impl Fn(f64) -> bool) -> Option<f64> {
+    if allowed(to) {
+        return Some(to);
+    }
+    if !allowed(from) {
+        return None;
+    }
+    let (mut ok, mut bad) = (from, to);
+    for _ in 0..60 {
+        let mid = f64::midpoint(ok, bad);
+        if allowed(mid) {
+            ok = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    // The limit is a round figure more often than not.
+    let round = (ok * 1e6).round() / 1e6;
+    Some(if allowed(round) { round } else { ok })
+}
+
+/// A length or angle box for the selection `id` names. A typed value `check`
+/// refuses stays in the box, which stays open, with the reason under it,
+/// until the box is left (Esc too) or the stored value changes. A drag stops
+/// at the nearest allowed value.
 fn number(
     ui: &mut Ui,
+    id: egui::Id,
     label: &str,
     values: &[f64],
     angle: bool,
     check: &dyn Fn(f64) -> Option<String>,
-) -> Option<f64> {
-    let id = egui::Id::unique(("locus.halftone.refused", label));
-    let kept: Option<(f64, String)> = ui.data(|d| d.get_temp(id));
+) -> (Option<f64>, Option<egui::Response>) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let kept = ui
+        .data(|d| d.get_temp::<Kept>(id))
+        .filter(|k| k.over == values && pass <= k.pass + 1);
     let shared = same(values.iter().copied());
-    let mut value = kept
-        .as_ref()
-        .map(|k| k.0)
-        .or(shared)
-        .unwrap_or_else(|| values.first().copied().unwrap_or_default());
+    let stored = shared.unwrap_or_else(|| values.first().copied().unwrap_or_default());
+    let mut value = kept.as_ref().map_or(stored, |k| k.value);
     let mut out = None;
+    let mut response = None;
+    let mut next = kept.map(|k| Kept { pass, ..k });
     crate::theme::form_row(ui, label, |ui| {
         let field = DragValue::new(&mut value)
             .update_while_editing(false)
@@ -129,32 +169,69 @@ fn number(
             field.length(crate::theme::units(ui))
         };
         let r = crate::theme::named(ui.add(field), &format!("Halftone {}", label.to_lowercase()));
-        if r.changed() {
+        let (enter, escape) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let mut reopened = false;
+        if escape && r.lost_focus() {
+            next = None;
+        } else if r.changed() {
             match check(value) {
                 None => {
-                    ui.data_mut(|d| d.remove::<(f64, String)>(id));
+                    next = None;
                     out = Some(value);
                 }
-                Some(why) => {
-                    ui.data_mut(|d| d.insert_temp(id, (value, why)));
-                    r.request_focus();
+                Some(_) if r.dragged() || r.drag_stopped() => {
+                    next = None;
+                    out = nearest_allowed(stored, value, |v| check(v).is_none())
+                        .filter(|v| shared != Some(*v));
                 }
+                // Typed, then Enter: the box stays open on it. Leaving the
+                // box any other way drops it.
+                Some(why) if enter || r.has_focus() => {
+                    next = Some(Kept {
+                        value,
+                        why,
+                        over: values.to_vec(),
+                        pass,
+                    });
+                    r.request_focus();
+                    reopened = true;
+                }
+                Some(_) => next = None,
             }
+        }
+        if !reopened && !r.has_focus() {
+            next = None;
         }
         if shared.is_none() {
             crate::views::gradient_ui::differ(ui);
         }
+        response = Some(r);
     });
-    if let Some((_, why)) = ui.data(|d| d.get_temp::<(f64, String)>(id)) {
-        let colour = ui.visuals().warn_fg_color;
-        crate::views::gradient_ui::wrapped(ui, egui::RichText::new(why).color(colour));
+    match &next {
+        Some(k) => {
+            ui.data_mut(|d| d.insert_temp(id, k.clone()));
+            let colour = ui.visuals().warn_fg_color;
+            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(&k.why).color(colour));
+        }
+        None => ui.data_mut(|d| d.remove::<Kept>(id)),
     }
-    out
+    (out, response)
 }
 
 /// The settings of the selected regions' halftones. Returns this frame's
 /// edit. Nothing is shown while none has one.
-pub(crate) fn fields(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<HalftonePatch> {
+pub(crate) fn fields(
+    ui: &mut Ui,
+    shown: &[Option<RegionFill>],
+    selected: &[RegionKey],
+) -> Option<HalftonePatch> {
+    // A refused value belongs to the regions it was typed for.
+    let id = |label: &str| egui::Id::unique(("locus.halftone.refused", label, selected));
     let hs: Vec<&Halftone> = shown
         .iter()
         .flatten()
@@ -191,35 +268,43 @@ pub(crate) fn fields(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Halfto
     let of = |get: fn(&Halftone) -> f64| hs.iter().map(|h| get(h)).collect::<Vec<_>>();
     out.spacing = number(
         ui,
+        id("Spacing"),
         "Spacing",
         &of(|h| h.spacing),
         false,
         &check(|p, v| p.spacing = Some(v)),
-    );
+    )
+    .0;
     out.angle = number(
         ui,
+        id("Angle"),
         "Angle",
         &of(|h| h.angle),
         true,
         &check(|p, v| p.angle = Some(v)),
-    );
+    )
+    .0;
     let tone = same(hs.iter().map(|h| h.tone));
     ui.add_enabled_ui(tone != Some(Tone::Even), |ui| {
         out.smallest = number(
             ui,
+            id("Smallest dot"),
             "Smallest dot",
             &of(|h| h.smallest),
             false,
             &check(|p, v| p.smallest = Some(v)),
-        );
+        )
+        .0;
     });
     out.largest = number(
         ui,
+        id("Largest dot"),
         "Largest dot",
         &of(|h| h.largest),
         false,
         &check(|p, v| p.largest = Some(v)),
-    );
+    )
+    .0;
     if let Some(note) = limit_note(&hs, crate::theme::units(ui)) {
         crate::views::gradient_ui::wrapped(ui, egui::RichText::new(note).weak());
     }
@@ -265,6 +350,127 @@ pub(crate) fn fields(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Halfto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One pass showing a spacing box over `stored`; values of 2 and up are
+    /// taken.
+    #[allow(clippy::unwrap_used)]
+    fn pass(
+        ctx: &egui::Context,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+        stored: f64,
+    ) -> (Option<f64>, egui::Response) {
+        use crate::testutil::Cleared as _;
+        *time += 0.5;
+        let mut out = None;
+        let input = egui::RawInput {
+            time: Some(*time),
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let _ = ctx
+            .run_ui(input, |ui| {
+                let check = |v: f64| (v < 2.0).then(|| "too tight".to_owned());
+                out = Some(number(
+                    ui,
+                    egui::Id::unique("test.box"),
+                    "Spacing",
+                    &[stored],
+                    false,
+                    &check,
+                ));
+            })
+            .cleared();
+        let (value, r) = out.unwrap();
+        (value, r.unwrap())
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn click(ctx: &egui::Context, time: &mut f64, at: egui::Pos2, stored: f64) {
+        use egui::Event::PointerMoved;
+        pass(ctx, time, vec![PointerMoved(at)], stored);
+        pass(ctx, time, vec![button(at, true)], stored);
+        pass(ctx, time, vec![button(at, false)], stored);
+    }
+
+    fn type_and_enter(ctx: &egui::Context, time: &mut f64, text: &str, stored: f64) {
+        let at = pass(ctx, time, vec![], stored).1.rect.center();
+        click(ctx, time, at, stored);
+        pass(ctx, time, vec![], stored);
+        let select_all = key(egui::Key::A, egui::Modifiers::COMMAND);
+        pass(ctx, time, vec![select_all], stored);
+        pass(ctx, time, vec![egui::Event::Text(text.to_owned())], stored);
+        let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+        pass(ctx, time, vec![enter], stored);
+        pass(ctx, time, vec![], stored);
+    }
+
+    fn kept(ctx: &egui::Context) -> Option<f64> {
+        ctx.data(|d| d.get_temp::<Kept>(egui::Id::unique("test.box")))
+            .map(|k| k.value)
+    }
+
+    #[test]
+    fn a_refused_value_stays_only_while_its_box_is_open() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        for leave in ["click", "escape", "stored"] {
+            type_and_enter(&ctx, &mut time, "1", 3.0);
+            assert_eq!(kept(&ctx), Some(1.0), "{leave}");
+            assert!(pass(&ctx, &mut time, vec![], 3.0).1.has_focus(), "{leave}");
+            match leave {
+                "click" => click(&ctx, &mut time, egui::pos2(390.0, 290.0), 3.0),
+                "escape" => {
+                    let esc = key(egui::Key::Escape, egui::Modifiers::NONE);
+                    pass(&ctx, &mut time, vec![esc], 3.0);
+                }
+                _ => {
+                    pass(&ctx, &mut time, vec![], 4.0);
+                }
+            }
+            pass(&ctx, &mut time, vec![], 3.0);
+            assert_eq!(kept(&ctx), None, "{leave}");
+        }
+    }
+
+    #[test]
+    fn a_drag_stops_at_the_nearest_allowed_value() {
+        use egui::Event::PointerMoved;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let at = pass(&ctx, &mut time, vec![], 3.0).1.rect.center();
+        pass(&ctx, &mut time, vec![PointerMoved(at)], 3.0);
+        pass(&ctx, &mut time, vec![button(at, true)], 3.0);
+        let far = at - egui::vec2(300.0, 0.0);
+        let (value, r) = pass(&ctx, &mut time, vec![PointerMoved(far)], 3.0);
+        assert!(r.dragged());
+        assert_eq!(value, Some(2.0));
+        assert_eq!(kept(&ctx), None);
+        assert_eq!(nearest_allowed(1.69, 1.0, |v| v >= 1.7), None);
+        assert_eq!(nearest_allowed(3.0, 0.0, |v| v >= 1.7 - 1e-9), Some(1.7));
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

@@ -49,6 +49,31 @@ impl std::fmt::Display for TooManyDots {
     }
 }
 
+/// Why a halftone has no dots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Refused {
+    /// Over a limit.
+    TooMany(TooManyDots),
+    /// Not one dot [`MIN_DOT`] wide can stand at this spacing and angle
+    /// without touching the next.
+    NoRoom,
+}
+
+impl From<TooManyDots> for Refused {
+    fn from(e: TooManyDots) -> Self {
+        Self::TooMany(e)
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooMany(e) => e.fmt(f),
+            Self::NoRoom => f.write_str("no dots fit at this spacing and angle"),
+        }
+    }
+}
+
 /// The dots of one region.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dots {
@@ -233,11 +258,14 @@ fn too_many(dots: f64, spacing: f64, limit: usize) -> TooManyDots {
 /// The dots of `h` over `area`, its frame `frame`.
 ///
 /// # Errors
-/// [`TooManyDots`] over [`MAX_HALFTONE_DOTS`].
-pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDots> {
+/// [`Refused`] over [`MAX_HALFTONE_DOTS`], or when no dot can be drawn.
+pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
     let none = Ok(Dots::default());
     if h.validate().is_err() {
         return none;
+    }
+    if h.dot_limit() < MIN_DOT {
+        return Err(Refused::NoRoom);
     }
     let (Some(ux), Some(uy)) = (frame.ax.normalized(1e-12), frame.ay.normalized(1e-12)) else {
         return none;
@@ -255,7 +283,7 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDot
     let s = grid.s;
     let places = ((x1 - x0) / s + 1.0) * ((y1 - y0) / s + 1.0);
     if !(places.is_finite() && places <= MAX_PLACES) {
-        return Err(too_many(places, s, MAX_HALFTONE_DOTS));
+        return Err(too_many(places, s, MAX_HALFTONE_DOTS).into());
     }
     if h.pattern == DotPattern::Line {
         return lines(area, h, frame, &grid, (x0, y0, x1, y1));
@@ -348,7 +376,7 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDot
                 // Say how many there would be: the area's share of places.
                 #[allow(clippy::cast_precision_loss)]
                 let all = (area.area().abs() / (s * s)).max(counted as f64);
-                return Err(too_many(all, s, MAX_HALFTONE_DOTS));
+                return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
             }
         }
     }
@@ -363,7 +391,7 @@ fn lines(
     frame: &Frame,
     grid: &Grid,
     (x0, y0, x1, y1): (f64, f64, f64, f64),
-) -> Result<Dots, TooManyDots> {
+) -> Result<Dots, Refused> {
     let s = grid.s;
     let step = s / 2.0;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -421,7 +449,7 @@ fn lines(
                 if counted > MAX_HALFTONE_DOTS {
                     #[allow(clippy::cast_precision_loss)]
                     let all = (area.area().abs() / (s * step)).max(counted as f64);
-                    return Err(too_many(all, s, MAX_HALFTONE_DOTS));
+                    return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
                 }
                 let pts = run
                     .iter()
@@ -710,6 +738,22 @@ mod tests {
     }
 
     #[test]
+    fn a_spacing_too_tight_for_any_upright_square_says_so() {
+        let a = square_at(0.0, 0.0, 4.0);
+        let h = Halftone {
+            pattern: DotPattern::Square,
+            spacing: 0.2,
+            smallest: 0.05,
+            largest: 0.1,
+            ..Halftone::default()
+        };
+        assert!(h.validate().is_ok() && h.dot_limit() < MIN_DOT);
+        assert_eq!(dots(&a, &h, &frame_of(&a)), Err(Refused::NoRoom));
+        let square_on = Halftone { angle: 0.0, ..h };
+        assert!(!made(&a, &square_on).loops.is_empty());
+    }
+
+    #[test]
     fn dots_are_real_shapes_cut_at_the_outline() {
         let a = square_at(0.0, 0.0, 20.0);
         let h = even(DotPattern::Circle);
@@ -859,7 +903,9 @@ mod tests {
     fn too_many_dots_makes_none_and_says_what_fits() {
         let a = square_at(0.0, 0.0, 600.0);
         let h = even(DotPattern::Circle);
-        let e = dots(&a, &h, &frame_of(&a)).unwrap_err();
+        let Err(Refused::TooMany(e)) = dots(&a, &h, &frame_of(&a)) else {
+            panic!("over the limit");
+        };
         assert!(e.dots > MAX_HALFTONE_DOTS);
         let fits = Halftone {
             spacing: e.fits,

@@ -1748,6 +1748,14 @@ impl AppState {
                 }
                 continue;
             }
+            // One with no dots to show (no layer, no frame) paints nothing,
+            // as in the files.
+            if self
+                .resolved_fill(&r.key)
+                .is_some_and(|f| f.halftone.is_some())
+            {
+                continue;
+            }
             // A gradient (#436), sampled per piece of each span.
             if let Some((g, frame, opacity)) = self.region_gradient(r) {
                 let at = |w: Vec2| {

@@ -30,18 +30,18 @@ pub(crate) struct RegionDots {
     area: Area,
     halftone: Halftone,
     frame: Frame,
-    pub(crate) made: Result<Dots, TooManyDots>,
+    pub(crate) made: Result<Dots, Refused>,
     /// The triangles, and the zoom step they are fine enough for.
     mesh: Mutex<Option<(i32, Arc<Vec<DotMesh>>)>>,
 }
 
-use locus_export::halftone::{Dots, TooManyDots};
+use locus_export::halftone::{Dots, Refused};
 
 /// A region's dots, and why they aren't drawn if the file has too many.
 #[derive(Clone)]
 pub(crate) struct ShownDots {
     pub(crate) dots: Arc<RegionDots>,
-    pub(crate) refused: Option<TooManyDots>,
+    pub(crate) refused: Option<Refused>,
 }
 
 /// Every halftone on the canvas, by the piece's key.
@@ -198,7 +198,12 @@ impl AppState {
     pub(crate) fn halftones(&self, ctx: &egui::Context) -> Arc<Halftones> {
         let stamp = self.doc.scene_stamp;
         let preview = self.halftone_preview_now();
-        let id = egui::Id::unique("locus.halftones");
+        // Painting may be given the regions from before the latest strokes
+        // (#795) under the same stamp, so its dots are kept apart from the
+        // ones every other reader gets, as the cover's are.
+        let stale = self.doc.paint_accepts_stale_regions.get();
+        let slot = |stale: bool| egui::Id::unique(("locus.halftones", stale));
+        let id = slot(stale);
         let kept: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(id));
         if let Some(k) = &kept
             && k.stamp == stamp
@@ -206,7 +211,9 @@ impl AppState {
         {
             return k.clone();
         }
-        let next = Arc::new(self.make_halftones(stamp, preview, kept.as_deref()));
+        let other: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(slot(!stale)));
+        let old: Vec<&Halftones> = kept.iter().chain(&other).map(Arc::as_ref).collect();
+        let next = Arc::new(self.make_halftones(stamp, preview, &old));
         ctx.data_mut(|d| d.insert_temp(id, next.clone()));
         next
     }
@@ -215,7 +222,7 @@ impl AppState {
         &self,
         stamp: u64,
         preview: Option<(RegionKey, Halftone)>,
-        old: Option<&Halftones>,
+        old: &[&Halftones],
     ) -> Halftones {
         let regions = self.regions();
         let fills = self.region_fills_of_regions();
@@ -249,7 +256,7 @@ impl AppState {
                     frame = locus_doc::gradient::region_frame_at(r, h.frame_angle, h.frame_flip)
                         .unwrap_or(frame);
                 }
-                let same = old.and_then(|o| o.by_key.get(&key)).filter(|s| {
+                let same = old.iter().filter_map(|o| o.by_key.get(&key)).find(|s| {
                     s.dots.halftone == halftone && s.dots.frame == frame && s.dots.area == a.area
                 });
                 let dots = match same {
@@ -268,7 +275,9 @@ impl AppState {
             .into_iter()
             .zip(limit)
             .map(|((key, dots), refused)| {
-                let refused = refused.or_else(|| dots.made.as_ref().err().copied());
+                let refused = refused
+                    .map(Refused::TooMany)
+                    .or_else(|| dots.made.as_ref().err().copied());
                 (key, ShownDots { dots, refused })
             })
             .collect();
@@ -504,5 +513,103 @@ mod tests {
                 assert!(least >= 0.1 - 1e-3, "{pattern:?} {angle}: {least}");
             }
         }
+    }
+
+    /// A stroke that splits a halftone region: the dots painted before the
+    /// pause don't stay once the regions are worked out, and nothing but
+    /// painting is ever given them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn dots_of_stale_regions_do_not_outlive_the_pause() {
+        use crate::testutil::Cleared as _;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(40.0, 20.0)] {
+            c.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+        c.set_tool(Tool::Select);
+        let key = c.regions()[0].key.clone();
+        assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        c.view.display.fills = true;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let paint = |c: &AppState| {
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.draw_regions(ui.painter(), rect, false);
+                })
+                .cleared();
+            c.doc.paint_accepts_stale_regions.set(true);
+            let shown = c.halftones(&ctx);
+            c.doc.paint_accepts_stale_regions.set(false);
+            shown
+        };
+        let areas = |h: &Halftones| {
+            h.by_key
+                .values()
+                .map(|s| s.dots.area.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = areas(&paint(&c));
+
+        // A line across the middle, as a stroke is committed.
+        let mut ends = Vec::new();
+        for y in [-5.0, 25.0] {
+            let pos = Vec2::new(20.0, y);
+            c.apply(&locus_doc::Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point { pos },
+            })
+            .unwrap();
+            let id = c
+                .document()
+                .entities()
+                .iter()
+                .find(|(id, _)| c.document().point_pos(*id) == Some(pos))
+                .map(|(id, _)| id)
+                .unwrap();
+            ends.push(id);
+        }
+        c.apply_stroke(&locus_doc::Command::AddEntity {
+            layer: locus_doc::Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Line {
+                start: ends[0],
+                end: ends[1],
+            },
+        })
+        .unwrap();
+        assert!(c.doc.sketcher.regions_pending());
+        assert_eq!(areas(&paint(&c)), before, "painting waits");
+
+        // The pause.
+        for time in [1.0, 2.0] {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run_ui(input, |ui| c.drive_regions(ui.ctx())).cleared();
+        }
+        assert!(!c.doc.sketcher.regions_pending());
+        let fresh = areas(&c.halftones(&ctx));
+        assert_ne!(fresh, before);
+        assert_eq!(areas(&paint(&c)), fresh);
     }
 }

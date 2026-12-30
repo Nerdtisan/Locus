@@ -832,7 +832,7 @@ pub struct ExportModel {
     pub pieces: Pieces,
     /// Halftones left without their dots by a limit (#1043): layer, outline
     /// entities and the numbers, in document order.
-    pub too_many_dots: Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
+    pub too_many_dots: Vec<(LayerId, Vec<EntityId>, crate::halftone::Refused)>,
     /// Halftone areas a machine profile's file doesn't take yet (#1043).
     pub halftones_dropped: Vec<LostFill>,
 }
@@ -2267,7 +2267,7 @@ pub struct LostFill {
 struct Unwritten<'a> {
     too_dense: &'a mut Vec<(LayerId, Vec<EntityId>, crate::gradient_hatch::TooDense)>,
     lost: &'a mut Vec<LostFill>,
-    too_many_dots: &'a mut Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
+    too_many_dots: &'a mut Vec<(LayerId, Vec<EntityId>, crate::halftone::Refused)>,
 }
 
 /// Does a layer of this operation engrave a gradient's hatch lines (#436)?
@@ -2452,7 +2452,7 @@ fn halftone_paths(
     fills: &[Option<locus_doc::region_fill::RegionFill>],
     knocked: &[Option<locus_region::Area>],
     replaced: &locus_doc::boolean::Replaced,
-    over: &mut Vec<(LayerId, Vec<EntityId>, crate::halftone::TooManyDots)>,
+    over: &mut Vec<(LayerId, Vec<EntityId>, crate::halftone::Refused)>,
 ) -> BTreeMap<usize, Vec<ExportPath>> {
     let areas = crate::halftone::painted(doc, regions, fills, knocked, replaced);
     let made: Vec<_> = areas
@@ -2474,7 +2474,7 @@ fn halftone_paths(
                 Ok(d) if refused.is_none() => {
                     return Some((a.region, d.loops.iter().filter_map(loop_path).collect()));
                 }
-                Ok(_) => refused,
+                Ok(_) => refused.map(crate::halftone::Refused::TooMany),
                 Err(e) => Some(e),
             };
             let r = &regions[a.region];

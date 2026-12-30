@@ -936,13 +936,15 @@ impl AppState {
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
-        edit.halftone = crate::views::halftone_ui::fields(ui, &shown);
+        edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
         // Never silent (#1043): dots over a limit aren't drawn or exported.
-        let halftones = self.halftones(ui.ctx());
-        if let Some(refused) = keys
-            .iter()
-            .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
-            .find_map(|s| s.refused)
+        // (Asked only for a halftone: it needs the regions worked out.)
+        if shown.iter().flatten().any(|f| f.halftone.is_some())
+            && let halftones = self.halftones(ui.ctx())
+            && let Some(refused) = keys
+                .iter()
+                .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
+                .find_map(|s| s.refused)
         {
             let warn = ui.visuals().warn_fg_color;
             let text = format!("Halftone left out: {refused}.");
