@@ -621,7 +621,7 @@ pub(crate) enum Patch {
 }
 
 impl Patch {
-    fn set(&self, doc: &mut Document, forward: bool) {
+    pub(crate) fn set(&self, doc: &mut Document, forward: bool) {
         match self {
             Patch::Layer { id, before, after } => {
                 match if forward { after } else { before }.clone() {
@@ -2785,6 +2785,26 @@ fn carry_fills(doc: &mut Document, step: &[Patch]) -> Vec<Patch> {
     out
 }
 
+/// Store "no fill" for the pieces a split fill would paint where nothing was
+/// painted (#1050, [`crate::empty_kept`]). Applied, and part of `step`'s
+/// undo step.
+fn keep_empty(
+    doc: &mut Document,
+    step: &[Patch],
+    cache: &mut crate::regions::RegionCache,
+) -> Vec<Patch> {
+    let mut out = Vec::new();
+    for (key, fill) in crate::empty_kept::kept_empty(doc, step, cache) {
+        let p = Patch::RegionFill {
+            before: doc.region_fills.get(&key).cloned(),
+            key,
+            after: Some(fill),
+        };
+        record(doc, &mut out, p);
+    }
+    out
+}
+
 /// Drop the fills of shapes that are gone, in the step that removed them
 /// (#592), so undo brings them back together.
 fn drop_orphan_fills(doc: &mut Document) -> Vec<Patch> {
@@ -3049,6 +3069,8 @@ impl Editor {
         patches.extend(carried);
         let joined = carry_joined(&mut self.doc, &patches);
         patches.extend(joined);
+        let empty = keep_empty(&mut self.doc, &patches, &mut self.regions);
+        patches.extend(empty);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
         if !patches.is_empty() {
@@ -3240,6 +3262,8 @@ impl Editor {
         patches.extend(carried);
         let joined = carry_joined(&mut self.doc, &patches);
         patches.extend(joined);
+        let empty = keep_empty(&mut self.doc, &patches, &mut self.regions);
+        patches.extend(empty);
         let dropped = drop_orphan_fills(&mut self.doc);
         patches.extend(dropped);
         if !patches.is_empty() {
@@ -3345,6 +3369,18 @@ impl Editor {
         {
             prev.patches.extend(t.patches);
         }
+    }
+
+    /// [`crate::empty_kept`] for a step put together in parts, a drag's.
+    pub(crate) fn keep_empty_in_last(&mut self) {
+        if !self.stepped {
+            return;
+        }
+        let Some(t) = self.undo.last_mut() else {
+            return;
+        };
+        let empty = keep_empty(&mut self.doc, &t.patches, &mut self.regions);
+        t.patches.extend(empty);
     }
 
     /// Run the second solve phase and add its changes to the last undo step
