@@ -75,12 +75,15 @@ pub enum Spread {
     Count(String),
     /// One every so many millimetres from Start, as far as End.
     Spacing(String),
+    /// Like `Spacing`, as a percentage of the sources' size along the path
+    /// (#755): at 100 the copies' boxes touch on a straight run. Format v59.
+    Percent(String),
 }
 
 impl Spread {
     fn expression(&self) -> &str {
         match self {
-            Self::Count(s) | Self::Spacing(s) => s,
+            Self::Count(s) | Self::Spacing(s) | Self::Percent(s) => s,
         }
     }
 }
@@ -300,6 +303,7 @@ impl RecipeKind {
                 spread: match spread {
                     Spread::Count(s) => Spread::Count(f(s)),
                     Spread::Spacing(s) => Spread::Spacing(f(s)),
+                    Spread::Percent(s) => Spread::Percent(f(s)),
                 },
                 start: f(start),
                 end: f(end),

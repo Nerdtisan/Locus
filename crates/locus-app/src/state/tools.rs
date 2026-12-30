@@ -11,6 +11,7 @@ use crate::views::canvas::{
     CalibrateDraft, CornerHandle, MirrorDraft, OffsetArrow, OffsetAxis, OffsetDraft, OffsetEdit,
     PathPatternDraft, PathTextDraft, PatternDraft, ResizePreview, Slide, WidthDraft,
 };
+use crate::views::canvas::{FlagDrag, Flags};
 use crate::views::text_ui::{FontCatalog, TextSettings};
 use locus_doc::{ConstraintId, EntityId, RecipeId};
 use locus_geom::Vec2;
@@ -84,6 +85,9 @@ pub struct ToolState {
     /// The Text on path tool's picks and options (#392).
     pub(crate) path_text: PathTextDraft,
     pub(crate) path_pattern: PathPatternDraft,
+    /// A pattern's Start or End flag being dragged, and the flags to draw.
+    pub(crate) pattern_flag: Option<FlagDrag>,
+    pub(crate) pattern_flags: Option<Flags>,
     /// Bound text being slid along its path by a drag (#392).
     pub(crate) slide: Option<Slide>,
     /// What a point drag snaps to (#647), while one runs.
@@ -156,6 +160,8 @@ impl Default for ToolState {
             trace: Default::default(),
             path_text: PathTextDraft::default(),
             path_pattern: PathPatternDraft::default(),
+            pattern_flag: None,
+            pattern_flags: None,
             slide: None,
             drag_snap: None,
             group: None,

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// The version this build writes.
-pub const CURRENT_VERSION: u32 = 58;
+pub const CURRENT_VERSION: u32 = 59;
 
 /// Upper bound on accepted input, to bound memory on hostile files.
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
@@ -2372,7 +2372,9 @@ impl From<FileV44> for FileV47 {
 /// `BrushUse.tweaks`, v52 (#625) only fields of brushes and v53 (#688) only
 /// `LineStyle.pressure`, v55 (#870) only `BooleanResult.fill_over` and v56
 /// (#875) only `Layer.cover_below`,
-/// v57 (#939) only the `Offset` recipe's `of`, each omitted while unset. When a version changes
+/// v57 (#939) only the `Offset` recipe's `of`, each omitted while unset, and
+/// v59 (#755) only the `Spread::Percent` of a pattern on a path. When a
+/// version changes
 /// the shape, point this at its struct.
 type Latest = FileV47;
 
@@ -5553,28 +5555,58 @@ mod tests {
     }
 
     #[test]
-    fn v58_fixture_is_current_and_loads() {
+    fn v58_fixture_migrates() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/v58/plate.locus"
         );
-        // v58 changes what loading does, not what is written.
-        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
-            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-            std::fs::write(path, save(&sample_v57()).unwrap()).unwrap();
-        }
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("format_version: 58"));
         let doc = load(&text).unwrap();
         assert_eq!(doc, sample_v57());
-        assert_eq!(save(&doc).unwrap(), text);
+        // Only the version changes on saving.
         assert_eq!(
-            save(&sample_v57()).unwrap(),
-            text,
-            "fixture differs: output format changed (ADR-0004 rule 3)"
+            save(&doc).unwrap(),
+            text.replacen("format_version: 58", &current(), 1)
         );
+    }
+
+    /// `sample_v50()` with its pattern on a path spread by percentage (#755).
+    fn sample_v59() -> Document {
+        use crate::recipe::{RecipeKind, Spread};
+        let mut sk = crate::Sketcher::new(sample_v50());
+        let (id, mut kind) = sk
+            .document()
+            .recipes()
+            .iter()
+            .find(|(_, r)| matches!(r.kind, RecipeKind::AlongPath { .. }))
+            .map(|(id, r)| (*id, r.kind.clone()))
+            .unwrap();
+        if let RecipeKind::AlongPath { spread, .. } = &mut kind {
+            *spread = Spread::Percent("150".to_owned());
+        }
+        sk.apply(&Command::EditRecipe { id, kind }).unwrap();
+        load(&save(sk.document()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v59_fixture_is_current_and_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/v59/plate.locus"
+        );
+        if std::env::var_os("LOCUS_UPDATE_FIXTURES").is_some() {
+            std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+            std::fs::write(path, save(&sample_v59()).unwrap()).unwrap();
+        }
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("format_version: 59"));
+        assert!(text.contains("Percent(\"150\")"), "{text}");
+        let doc = load(&text).unwrap();
+        assert_eq!(doc, sample_v59());
+        assert_eq!(save(&doc).unwrap(), text);
         // An older Locus refuses it by its version, with a clear message.
-        let newer = text.replacen("format_version: 58", "format_version: 59", 1);
+        let newer = text.replacen("format_version: 59", "format_version: 60", 1);
         let refused = load(&newer).unwrap_err();
         assert!(refused.to_string().contains("newer"), "{refused}");
     }

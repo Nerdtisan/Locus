@@ -17,6 +17,75 @@ use egui::{PointerButton, Rect};
 use locus_doc::path_text;
 use locus_doc::{Command, EntityId, Geom, RecipeKind, Rotation, Spread};
 
+/// Count, a distance apart, or a percentage of the objects' size apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum By {
+    #[default]
+    Count,
+    Spacing,
+    Percent,
+}
+
+pub(crate) const BY: [(By, &str); 3] = [
+    (By::Count, "Count"),
+    (By::Spacing, "Spacing"),
+    (By::Percent, "% of size"),
+];
+
+/// What the percentage means, on hover.
+pub(crate) const PERCENT_HINT: &str = "Centre to centre, as a percentage of the objects' size \
+     along the path. At 100 the copies touch on a straight run.";
+
+/// A number to type into a box: three decimals at most.
+fn short(v: f64) -> String {
+    format!("{}", (v * 1000.0).round() / 1000.0)
+}
+
+/// The spread of `to`'s kind that keeps the copies of `kind` as near as can
+/// be to where they are (#755); None if the pattern doesn't work out.
+pub(crate) fn same_spread(
+    doc: &locus_doc::Document,
+    kind: &RecipeKind,
+    sources: &[EntityId],
+    to: By,
+    units: Units,
+) -> Option<Spread> {
+    let m = locus_doc::path_pattern::measure(doc, kind, sources)?;
+    // One copy has no distance to the next.
+    let apart = m.step > 0.0;
+    Some(match to {
+        By::Count => Spread::Count(m.count.max(1).to_string()),
+        By::Spacing if apart => {
+            let v = match units {
+                Units::Mm => m.step,
+                Units::Inch => m.step / 25.4,
+            };
+            Spread::Spacing(to_stored(&short(v), units))
+        }
+        By::Percent if apart && m.size > 0.0 => Spread::Percent(short(m.step / m.size * 100.0)),
+        _ => return None,
+    })
+}
+
+impl AppState {
+    /// Switch the dialog's Count, Spacing or %, starting the new box from
+    /// where the copies are now.
+    pub(crate) fn switch_spread(&mut self, to: By, units: Units) {
+        if let Ok((kind, sources)) = self.path_pattern_kind(units)
+            && let Some(spread) =
+                same_spread(self.doc.sketcher.document(), &kind, &sources, to, units)
+        {
+            let d = &mut self.tools.path_pattern;
+            match spread {
+                Spread::Count(s) => d.count = s,
+                Spread::Spacing(s) => d.spacing = crate::state::to_display(&s, units),
+                Spread::Percent(s) => d.percent = s,
+            }
+        }
+        self.tools.path_pattern.by = to;
+    }
+}
+
 /// The tool's values. They stay for the next pattern; the path does not.
 #[derive(Clone, Debug)]
 pub struct PathPatternDraft {
@@ -26,10 +95,12 @@ pub struct PathPatternDraft {
     pub hover: Vec<EntityId>,
     /// The next clicks select objects; otherwise a click picks the path.
     pub objects: bool,
-    /// One every `spacing`, rather than `count` of them.
-    pub by_spacing: bool,
+    /// How the copies are spread: which of the three below is used.
+    pub by: By,
     pub count: String,
     pub spacing: String,
+    /// Of the objects' size along the path (#755).
+    pub percent: String,
     pub start: String,
     pub end: String,
     pub offset: String,
@@ -47,9 +118,10 @@ impl Default for PathPatternDraft {
             curves: Vec::new(),
             hover: Vec::new(),
             objects: true,
-            by_spacing: false,
+            by: By::Count,
             count: "6".to_owned(),
             spacing: "20".to_owned(),
+            percent: "150".to_owned(),
             start: "0".to_owned(),
             end: "0".to_owned(),
             offset: "0".to_owned(),
@@ -73,7 +145,11 @@ impl PathPatternDraft {
 }
 
 impl AppState {
-    fn path_pattern_command(&self, units: Units) -> Result<Command, String> {
+    /// The pattern the dialog describes, and what it copies.
+    pub(super) fn path_pattern_kind(
+        &self,
+        units: Units,
+    ) -> Result<(RecipeKind, Vec<EntityId>), String> {
         let sources: Vec<EntityId> = self.selection.items.iter().collect();
         if sources.is_empty() {
             return Err("Select the objects to copy".to_owned());
@@ -85,10 +161,10 @@ impl AppState {
         let doc = self.doc.sketcher.document();
         let kind = RecipeKind::AlongPath {
             curves: d.curves.clone(),
-            spread: if d.by_spacing {
-                Spread::Spacing(to_stored(&d.spacing, units))
-            } else {
-                Spread::Count(d.count.clone())
+            spread: match d.by {
+                By::Count => Spread::Count(d.count.clone()),
+                By::Spacing => Spread::Spacing(to_stored(&d.spacing, units)),
+                By::Percent => Spread::Percent(d.percent.clone()),
             },
             start: to_stored(&d.start, units),
             end: to_stored(&d.end, units),
@@ -97,8 +173,14 @@ impl AppState {
             flip: d.flip,
             reverse: path_text::runs_leftwards(doc, &d.curves),
         };
+        Ok((kind, sources))
+    }
+
+    fn path_pattern_command(&self, units: Units) -> Result<Command, String> {
+        let (kind, sources) = self.path_pattern_kind(units)?;
+        let d = &self.tools.path_pattern;
         Ok(crate::views::recipes::with_include(
-            doc,
+            self.doc.sketcher.document(),
             Command::AddRecipe { kind, sources },
             d.include_fill,
             d.include_style,
@@ -249,6 +331,7 @@ impl AppState {
         };
         let error = self.path_pattern_command(units).err().or(refused);
         let (mut ok, mut cancel, mut clear) = (false, false, false);
+        let mut switch = None;
         let unit = units.label();
         let header = super::dialog::Header::new("sketch.pattern_path", "Pattern on Path");
         super::dialog::command_dialog(
@@ -290,20 +373,20 @@ impl AppState {
                     super::dialog::field_enter(ui, &r);
                 };
                 row(ui, "Spread", |ui| {
-                    let opts = [(false, "Count"), (true, "Spacing")];
-                    if let Some(v) = segmented(ui, d.by_spacing, &opts) {
-                        d.by_spacing = v;
-                    }
+                    switch = segmented(ui, d.by, &BY).filter(|v| *v != d.by);
                 });
-                if d.by_spacing {
-                    row(ui, "Every", |ui| {
+                match d.by {
+                    By::Spacing => row(ui, "Every", |ui| {
                         field(ui, &mut d.spacing, DragStep::length(units, 0.1));
                         ui.weak(unit);
-                    });
-                } else {
-                    row(ui, "Quantity", |ui| {
+                    }),
+                    By::Percent => row(ui, "Every", |ui| {
+                        field(ui, &mut d.percent, DragStep::count(1.0));
+                        ui.weak("% of size").on_hover_text(PERCENT_HINT);
+                    }),
+                    By::Count => row(ui, "Quantity", |ui| {
                         field(ui, &mut d.count, DragStep::count(1.0));
-                    });
+                    }),
                 }
                 row(ui, "Start", |ui| {
                     field(ui, &mut d.start, DragStep::length(units, 0.0));
@@ -341,6 +424,9 @@ impl AppState {
                 (ok, cancel) = footer(ui, error.as_deref().map_or(Ok(()), Err));
             },
         );
+        if let Some(to) = switch {
+            self.switch_spread(to, units);
+        }
         if clear {
             self.clear_selection();
             self.tools.path_pattern.objects = true;
@@ -437,7 +523,7 @@ mod tests {
         for flip in [false, true] {
             let (mut c, line) = ready();
             c.pick_pattern_path(line, false);
-            c.tools.path_pattern.by_spacing = true;
+            c.tools.path_pattern.by = By::Spacing;
             c.tools.path_pattern.spacing = "150".to_owned();
             c.tools.path_pattern.flip = flip;
             assert!(c.path_pattern_ok(Units::Mm));

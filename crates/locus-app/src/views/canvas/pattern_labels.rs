@@ -23,6 +23,7 @@ fn label_text(kind: &RecipeKind, units: Units) -> Option<String> {
         RecipeKind::AlongPath { spread, .. } => match spread {
             locus_doc::Spread::Count(n) => format!("{n} on path"),
             locus_doc::Spread::Spacing(mm) => format!("every {mm} on path"),
+            locus_doc::Spread::Percent(p) => format!("every {p}% on path"),
         },
         _ => return None,
     })
