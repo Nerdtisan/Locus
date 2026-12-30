@@ -1433,8 +1433,9 @@ impl FillPatch {
 /// Beside Fill for a halftone on a layer that could cut it, box off (#1043).
 const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out as holes to \
      cut the dots, or change the layer to Draw to export the colour.";
-/// The same with the box ticked, and there are holes, or slots.
+/// Where the panel remembers the spacing a new halftone was given (#1055).
 const FITTED: &str = "locus.halftone.fitted";
+/// The same with the box ticked, and there are holes, or slots.
 const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
 const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
 

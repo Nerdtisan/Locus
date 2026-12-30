@@ -356,6 +356,10 @@ impl<'a> Cutter<'a> {
 
     /// The tile (row, column), or the band (row, 0).
     fn tile(&mut self, key: (i64, i64)) -> Rc<Tile> {
+        #[cfg(test)]
+        if tests::OLD_CUT.get() {
+            return Rc::new(tests::old_cut(self, key));
+        }
         self.node(0, key.0, key.1)
     }
 
@@ -441,6 +445,8 @@ struct Scan {
     sides: Vec<(Vec2, Vec2, i32)>,
     next: usize,
     open: Vec<usize>,
+    /// The last row asked for.
+    last: f64,
 }
 
 impl Scan {
@@ -467,10 +473,13 @@ impl Scan {
             sides,
             next: 0,
             open: Vec::new(),
+            last: f64::NEG_INFINITY,
         }
     }
 
     fn row(&mut self, y: f64) -> Vec<(f64, f64)> {
+        debug_assert!(y >= self.last, "rows are asked for from the lowest up");
+        self.last = y;
         while self.sides.get(self.next).is_some_and(|s| s.0.y <= y) {
             self.open.push(self.next);
             self.next += 1;
@@ -1596,6 +1605,139 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Cut every tile and band from the whole region, as before #1055.
+        pub(super) static OLD_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn old_cut(c: &Cutter<'_>, key: (i64, i64)) -> Tile {
+        let (area, grid, s) = (c.area, c.grid, c.grid.s);
+        #[allow(clippy::cast_precision_loss)]
+        let (tx, ty) = ((key.1 * TILE) as f64 * s, (key.0 * TILE) as f64 * s);
+        #[allow(clippy::cast_precision_loss)]
+        let side = TILE as f64 * s;
+        let (ly, hy) = (ty - s, ty + side + s);
+        if let Some((x0, x1)) = c.across {
+            let rect = grid.rect(x0 - s, ly, x1 + s, hy);
+            return Tile {
+                near: Vec::new(),
+                part: Some(boolean(area, &rect, BoolOp::Intersect)),
+                inside: false,
+            };
+        }
+        let (lx, hx) = (tx - s, tx + side + s);
+        let mid = grid.page((lx + hx) / 2.0, (ly + hy) / 2.0);
+        let reach = (hx - lx) / 2.0 * SQRT_2;
+        let near: Vec<Seg> = area
+            .edges()
+            .filter(|e| e.seg.distance(mid) <= reach)
+            .map(|e| e.seg)
+            .collect();
+        if near.is_empty() {
+            Tile {
+                near,
+                part: None,
+                inside: area.contains(mid),
+            }
+        } else {
+            Tile {
+                near,
+                part: Some(boolean(area, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect)),
+                inside: false,
+            }
+        }
+    }
+
+    fn old<T>(f: impl FnOnce() -> T) -> T {
+        OLD_CUT.set(true);
+        let out = f();
+        OLD_CUT.set(false);
+        out
+    }
+
+    /// A loop's area, length and box.
+    fn measure(l: &Loop) -> (f64, f64, [f64; 4]) {
+        let tol = locus_geom::EXPORT_TOL;
+        let b = l.flatten(tol / 4.0).iter().fold(
+            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)],
+        );
+        let length = l.edges.iter().map(|e| e.seg.length()).sum();
+        (l.area(), length, b)
+    }
+
+    fn same_loops(new: &[Loop], was: &[Loop], what: &str) {
+        let tol = locus_geom::EXPORT_TOL;
+        assert_eq!(new.len(), was.len(), "{what}");
+        for (i, (a, b)) in new.iter().zip(was).enumerate() {
+            let ((area, length, box_a), (other, _, box_b)) = (measure(a), measure(b));
+            assert!((area - other).abs() <= tol * length, "{what} {i}: {area} {other}");
+            for (p, q) in box_a.iter().zip(box_b) {
+                assert!((p - q).abs() <= tol, "{what} {i}: {box_a:?} {box_b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dots_lines_and_holes_are_those_cut_from_the_whole_region() {
+        for seed in 1..=4 {
+            let area = rough(seed);
+            let frame = frame_of(&area);
+            let circles = Halftone::default();
+            let squares = Halftone {
+                pattern: DotPattern::Square,
+                angle: 30.0,
+                largest: 1.3,
+                ..Halftone::default()
+            };
+            let lines = Halftone {
+                pattern: DotPattern::Line,
+                ..Halftone::default()
+            };
+            for h in [&circles, &squares, &lines] {
+                let what = format!("{seed} {:?}", h.pattern);
+                let new = dots(&area, h, &frame).unwrap();
+                let was = old(|| dots(&area, h, &frame)).unwrap();
+                assert!(new.count > 0, "{what}");
+                assert_eq!((new.count, &new.ends), (was.count, &was.ends), "{what}");
+                same_loops(&new.loops, &was.loops, &what);
+            }
+            let rule = HoleRule {
+                gap: 0.5,
+                least: 0.3,
+            };
+            for h in [&circles, &lines] {
+                let what = format!("{seed} holes {:?}", h.pattern);
+                let new = holes(&area, h, &frame, rule).unwrap();
+                let was = old(|| holes(&area, h, &frame, rule)).unwrap();
+                assert!(!new.loops.is_empty(), "{what}");
+                assert_eq!(
+                    (new.small, new.edge, new.smaller),
+                    (was.small, was.edge, was.smaller),
+                    "{what}"
+                );
+                same_loops(&new.loops, &was.loops, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_are_counted_near_the_smallest_spacing() {
+        let area = square_at(0.0, 0.0, 100.0);
+        let frame = frame_of(&area);
+        let even = |spacing: f64, size: f64| Halftone {
+            spacing,
+            smallest: size,
+            largest: size,
+            tone: Tone::Even,
+            ..Halftone::default()
+        };
+        let made = dots(&area, &even(0.35, 0.25), &frame);
+        assert!(matches!(made, Err(Refused::TooMany(_))), "{made:?}");
+        let h = fitting(&area, &even(MIN_SPACING, 0.1), &frame);
+        assert!(h.spacing > MIN_SPACING);
+    }
+
     #[test]
     fn a_huge_net_is_refused_before_any_dot_is_made() {
         let area = net(50);
@@ -1657,6 +1799,11 @@ mod tests {
         let fits = fitting(&area, &Halftone::default(), &frame);
         println!("fitting: {:?}, spacing {}", start.elapsed(), fits.spacing);
         time("circles just under the limit", &fits);
+        // What a click on Halftone does: fit, then the canvas's dots.
+        let start = std::time::Instant::now();
+        let again = fitting(&area, &Halftone::default(), &frame);
+        let made = dots(&area, &again, &frame).map(|d| d.count);
+        println!("the click as a whole: {:?}, {made:?}", start.elapsed());
         let pattern = DotPattern::Line;
         time("lines", &Halftone { pattern, ..fits.clone() });
         let start = std::time::Instant::now();
