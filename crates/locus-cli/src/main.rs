@@ -203,6 +203,15 @@ fn run(args: &[String]) -> Result<(), CliError> {
                     locus_export::no_hatch_settings_note(prepared.unhatched)
                 );
             }
+            for (id, n) in prepared.model.lost_halftones(&format, None) {
+                eprintln!(
+                    "warning: {n} halftone area(s) on layer {id} left out: halftones go out in \
+                     SVG, PDF and PNG only, and not with a machine profile"
+                );
+            }
+            for (.., e) in &prepared.model.too_many_dots {
+                eprintln!("warning: halftone left out: {e}");
+            }
             let found = plugin::validator_findings(
                 &opts.plugin_files,
                 opts.plugins_dir.as_deref(),

@@ -186,7 +186,7 @@ fn paint(
     // the holes stay open.
     let draw_fill = |pixmap: &mut Pixmap, f: &crate::pipeline::ExportFill| {
         let mut pb = PathBuilder::new();
-        for p in &f.paths {
+        for p in f.filled_paths() {
             push(&mut pb, p, &map, k, &to32);
         }
         let Some(skpath) = pb.finish() else {

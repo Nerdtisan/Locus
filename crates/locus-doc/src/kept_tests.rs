@@ -82,6 +82,7 @@ fn moving_deleting_undo_and_redo_search_around_the_edit() {
             fill: Fill::Colour([9, 9, 9]),
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         }),
     })
     .unwrap();
@@ -149,6 +150,7 @@ fn fills_and_booleans_stay_when_shapes_are_added_across_them() {
             fill: Fill::Colour([9, 9, 9]),
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         }),
     })
     .unwrap();

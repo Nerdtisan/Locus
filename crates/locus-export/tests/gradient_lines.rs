@@ -84,6 +84,7 @@ fn doc() -> Document {
                 fill: Fill::Colour([0, 0, 0]),
                 opacity: 1.0,
                 gradient: Some(Box::new(g)),
+                halftone: None,
             }),
         })
         .unwrap();

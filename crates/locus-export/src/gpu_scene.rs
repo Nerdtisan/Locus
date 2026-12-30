@@ -140,7 +140,7 @@ impl Scene {
                         Some((g, frame)) => Paint::Gradient(s.gradient(g, frame, f.opacity)),
                         None => Paint::Solid(solid(f.colour, f.opacity)),
                     };
-                    if let Some(shape) = s.shape(&f.paths, Rule::EvenOdd, paint, None) {
+                    if let Some(shape) = s.shape(f.filled_paths(), Rule::EvenOdd, paint, None) {
                         shapes.push(shape);
                     }
                 }
@@ -535,6 +535,7 @@ mod tests {
             colour,
             opacity: 1.0,
             gradient: None,
+            halftone: None,
             hatch: Vec::new(),
         }
     }

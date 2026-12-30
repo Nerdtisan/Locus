@@ -91,8 +91,7 @@ impl ColoursView {
                     }
                 })
             });
-        let settled = !ui.input(|i| i.pointer.any_down())
-            && ui.memory(|m| m.focused().is_none())
+        let settled = crate::views::style::settled(ui, app.view.canvas_id)
             && !egui::Popup::is_any_open(ui.ctx());
         if settled || todo.is_some() {
             self.commit(&mut settings.library);
@@ -516,6 +515,33 @@ mod tests {
 
     fn names(s: &Settings) -> Vec<&str> {
         s.library.schemes.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    /// #1043: the drawing having the keyboard holds no edit back.
+    #[test]
+    fn an_edit_is_written_while_the_drawing_has_the_keyboard() {
+        let mut v = ColoursView::default();
+        let mut s = settings_with(&["a"]);
+        let mut app = AppState::default();
+        let canvas = egui::Id::unique("test.canvas");
+        app.view.canvas_id = Some(canvas);
+        let ctx = egui::Context::default();
+        for pass in 0..3 {
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    let at = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(4.0));
+                    let r = ui.interact(at, canvas, egui::Sense::click_and_drag());
+                    r.request_focus();
+                    v.ui(ui, &mut app, &mut s);
+                })
+                .cleared();
+            if pass == 0
+                && let Some(d) = &mut v.draft
+            {
+                "b".clone_into(&mut d.shown.name);
+            }
+        }
+        assert_eq!(names(&s), ["b"]);
     }
 
     #[test]

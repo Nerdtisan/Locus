@@ -62,6 +62,7 @@ fn doc() -> Document {
             fill: Fill::Colour([243, 94, 94]),
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         }),
     })
     .unwrap();

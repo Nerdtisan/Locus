@@ -149,6 +149,10 @@ fn write_model(model: &ExportModel, compress: bool) -> Vec<u8> {
                 alpha = 1.0;
             }
             for f in fills {
+                // A halftone with no dots paints nothing (#1043).
+                if f.filled_paths().is_empty() {
+                    continue;
+                }
                 if f.opacity != alpha
                     && let Some(k) = alphas.iter().position(|a| *a == f.opacity)
                 {
@@ -156,7 +160,7 @@ fn write_model(model: &ExportModel, compress: bool) -> Vec<u8> {
                     let _ = writeln!(content, "/GS{k} gs");
                 }
                 let outline = |content: &mut String| {
-                    for p in &f.paths {
+                    for p in f.filled_paths() {
                         let s = map(p.start());
                         let _ = writeln!(content, "{} {} m", num(s.x), num(s.y));
                         for seg in &p.segs {

@@ -119,6 +119,10 @@ pub fn prepare_export(
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
+    // No machine's file takes a halftone yet (#1043, build 2).
+    if machine.is_some() || plotter || profile.is_some_and(|p| !p.keeps_fills()) {
+        model.drop_halftones();
+    }
     let gradient_fills = model.fills.iter().filter(|f| f.gradient.is_some()).count();
     let unhatched = model.hatch_fills_as(plotter, gradients);
     // Nor has it opacity: its strokes stay apart, in the order that travels
@@ -168,6 +172,15 @@ pub fn prepare_export(
             layer: *layer,
             entities: entities.clone(),
             message: format!("gradient hatch left out: {e}"),
+        });
+    }
+    for (layer, entities, e) in &model.too_many_dots {
+        report.issues.push(Issue {
+            severity: Severity::Warning,
+            kind: IssueKind::HalftoneDots,
+            layer: *layer,
+            entities: entities.clone(),
+            message: format!("halftone left out: {e}"),
         });
     }
     // A picture is trimmed after the checks, which are about the drawing's
@@ -287,6 +300,7 @@ mod tests {
                 fill: Fill::Colour([1, 2, 3]),
                 opacity: 1.0,
                 gradient: None,
+                halftone: None,
             }),
         })
         .unwrap();

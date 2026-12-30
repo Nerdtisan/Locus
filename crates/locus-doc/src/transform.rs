@@ -761,24 +761,21 @@ fn in_place(
             });
         }
     }
-    // Rotate with shape (#436, ADR 0019 decision 1): a gradient fill on a
-    // region whose curves all turn turns with them, in the same step.
+    // Rotate with shape (#436, ADR 0019 decision 1): a gradient or halftone
+    // fill on a region whose curves all turn turns with them, in the same
+    // step.
     if let Transform::Rotate { angle, .. } = t {
         for (key, fill) in doc.region_fills() {
-            let Some(g) = fill.gradient.as_deref().filter(|g| g.rotate_with_shape) else {
+            let mut next = fill.clone();
+            if !next.turn_with_shape(|a, _| *a = crate::image::wrap_angle(*a + angle)) {
                 continue;
-            };
+            }
             // (A key may name its layer too, #459.)
             let curves = key.bounds.iter().map(|e| EntityId::new(*e));
             if curves
                 .filter(|e| doc.entity(*e).is_some())
                 .all(|e| all.contains(&e))
             {
-                let mut next = fill.clone();
-                next.gradient = Some(Box::new(crate::gradient::Gradient {
-                    frame_angle: crate::image::wrap_angle(g.frame_angle + angle),
-                    ..g.clone()
-                }));
                 b.commands.push(Command::SetRegionFill {
                     regions: vec![key.clone()],
                     fill: Some(next),
@@ -1785,6 +1782,7 @@ mod tests {
                     fill: crate::style::Fill::Colour([0, 0, 0]),
                     opacity: 1.0,
                     gradient: Some(Box::new(g)),
+                    halftone: None,
                 }),
             })
             .unwrap();
@@ -1810,5 +1808,41 @@ mod tests {
             };
             assert_eq!(has_fill, follow, "follow = {follow}");
         }
+    }
+    #[test]
+    fn a_halftone_turns_with_its_shape_and_is_one_undo_step() {
+        let mut d = Document::new();
+        let _ = rectangle(&mut d);
+        let mut sk = Sketcher::new(d);
+        let key = sk.regions().first().unwrap().key.clone();
+        let fill = crate::region_fill::RegionFill {
+            halftone: Some(Box::default()),
+            ..crate::region_fill::RegionFill::colour([0, 0, 0])
+        };
+        sk.apply(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(fill.clone()),
+        })
+        .unwrap();
+        assert_eq!(sk.document().region_fill(&key), Some(&fill));
+        let curves: Vec<EntityId> = key.bounds.iter().map(|b| EntityId::new(*b)).collect();
+        let plan = transform(
+            sk.document(),
+            &curves,
+            Transform::Rotate {
+                center: v(0.0, 0.0),
+                angle: 0.3,
+            },
+            false,
+        )
+        .unwrap();
+        sk.apply(&plan.command).unwrap();
+        let turned = sk.region_fills().iter().flatten().next().unwrap();
+        let h = turned.halftone.as_deref().unwrap();
+        assert!((h.frame_angle - 0.3).abs() < 1e-12, "{}", h.frame_angle);
+        sk.undo().unwrap();
+        assert_eq!(sk.document().region_fill(&key), Some(&fill));
+        sk.undo().unwrap();
+        assert_eq!(sk.document().region_fill(&key), None);
     }
 }

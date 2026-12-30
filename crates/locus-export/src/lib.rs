@@ -20,6 +20,7 @@ pub mod gpu_scene;
 pub mod gradient;
 pub mod gradient_expand;
 pub mod gradient_hatch;
+pub mod halftone;
 pub mod layers;
 pub mod library;
 pub mod ops;

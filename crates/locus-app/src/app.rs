@@ -10961,6 +10961,359 @@ mod clicks {
         rig.click(p);
         assert!(picked(&rig).is_empty());
     }
+
+    /// #1043: what is dragged or typed in the Inspector is applied though
+    /// the drawing has the keyboard, as it does after any click on it.
+    mod held_edits {
+        use super::*;
+        use locus_doc::region_fill::RegionFill;
+        use locus_region::RegionKey;
+
+        /// Two squares with a halftone each, and a click on the first.
+        fn rig() -> (Rig, [RegionKey; 2]) {
+            let mut rig = Rig::new();
+            rig.size = vec2(1456.0, 1600.0);
+            let s = &mut rig.app.state;
+            s.load(locus_doc::Document::new());
+            s.set_tool(Tool::RectCorner);
+            for p in [(0.0, 0.0), (40.0, 40.0), (60.0, 0.0), (100.0, 40.0)] {
+                let p = Pick::free(Vec2::new(p.0, p.1));
+                s.tool_event(ToolEvent::Click(p), None, Units::Mm);
+            }
+            s.set_tool(Tool::Select);
+            s.rebuild();
+            let keys = [20.0, 80.0].map(|x| s.region_at(Vec2::new(x, 20.0)).unwrap());
+            assert!(s.apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: keys.to_vec(),
+                fill: Some(RegionFill {
+                    halftone: Some(Box::default()),
+                    ..RegionFill::colour([0, 0, 0])
+                }),
+            }));
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            click_on(&mut rig, Vec2::new(20.0, 20.0));
+            assert_eq!(rig.focused(), "Drawing");
+            (rig, keys)
+        }
+
+        fn click_on(rig: &mut Rig, world: Vec2) {
+            let view = &rig.app.state.view;
+            let p = view.camera.to_screen(world, view.rect);
+            rig.click(p);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn button(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        /// The value box a screen reader calls `label`.
+        fn widget(rig: &mut Rig, label: &str) -> Rect {
+            rig.ctx.enable_accesskit();
+            let out = rig.frame(Vec::new());
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let b = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::SpinButton)
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("no {label}"));
+            #[allow(clippy::cast_possible_truncation)]
+            Rect::from_min_max(
+                pos2(b.x0 as f32, b.y0 as f32),
+                pos2(b.x1 as f32, b.y1 as f32),
+            )
+        }
+
+        /// Drag the box at `at` by `by` points; `held` looks before the
+        /// button comes up.
+        fn drag_at(rig: &mut Rig, at: Pos2, by: f32, held: impl FnOnce(&mut Rig)) {
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.frame(vec![button(at, true)]);
+            for i in 1..=5u8 {
+                let p = at + vec2(by * f32::from(i) / 5.0, 0.0);
+                rig.frame(vec![Event::PointerMoved(p)]);
+            }
+            held(rig);
+            rig.frame(vec![button(at + vec2(by, 0.0), false)]);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+        }
+
+        fn drag(rig: &mut Rig, label: &str, by: f32) {
+            let at = widget(rig, label).center();
+            drag_at(rig, at, by, |_| {});
+        }
+
+        fn stored(rig: &Rig, key: &RegionKey) -> RegionFill {
+            rig.app.state.resolved_fill(key).unwrap()
+        }
+
+        fn halftone(rig: &Rig, key: &RegionKey) -> locus_doc::halftone::Halftone {
+            *stored(rig, key).halftone.unwrap()
+        }
+
+        /// The settings the dots on show were made with.
+        fn drawn(rig: &Rig, key: &RegionKey) -> locus_doc::halftone::Halftone {
+            let all = rig.app.state.halftones(&rig.ctx);
+            all.by_key[key].dots.settings().clone()
+        }
+
+        type Value = fn(&locus_doc::halftone::Halftone) -> f64;
+
+        #[test]
+        fn a_dragged_halftone_box_applies_on_release_as_one_step() {
+            let boxes: [(&str, f32, Value); 4] = [
+                ("Halftone spacing", 60.0, |h| h.spacing),
+                ("Halftone angle", 40.0, |h| h.angle),
+                ("Halftone smallest dot", 10.0, |h| h.smallest),
+                ("Halftone largest dot", -10.0, |h| h.largest),
+            ];
+            for (label, by, value) in boxes {
+                let (mut rig, [a, _]) = rig();
+                let before = value(&halftone(&rig, &a));
+                drag(&mut rig, label, by);
+                let after = value(&halftone(&rig, &a));
+                assert_ne!(after, before, "{label}: stored");
+                assert_eq!(value(&drawn(&rig, &a)), after, "{label}: dots");
+                rig.app.state.undo();
+                assert_eq!(value(&halftone(&rig, &a)), before, "{label}: one step");
+            }
+        }
+
+        #[test]
+        fn the_dots_follow_a_drag_before_it_ends() {
+            let (mut rig, keys) = rig();
+            for k in &keys {
+                rig.app.state.selection.regions.selected.insert(k.clone());
+            }
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let at = widget(&mut rig, "Halftone spacing").center();
+            drag_at(&mut rig, at, 60.0, |rig| {
+                for k in &keys {
+                    assert_eq!(halftone(rig, k).spacing, 2.0, "not stored yet");
+                    assert!(drawn(rig, k).spacing > 2.5, "{}", drawn(rig, k).spacing);
+                }
+            });
+            for k in &keys {
+                assert_eq!(drawn(&rig, k), halftone(&rig, k));
+            }
+        }
+
+        /// Too many dots to make on every step: they are made on release.
+        #[test]
+        fn a_big_areas_dots_wait_for_the_drag_to_end() {
+            let (mut rig, _) = rig();
+            let s = &mut rig.app.state;
+            s.load(locus_doc::Document::new());
+            s.set_tool(Tool::RectCorner);
+            for p in [(0.0, 0.0), (400.0, 400.0)] {
+                let p = Pick::free(Vec2::new(p.0, p.1));
+                s.tool_event(ToolEvent::Click(p), None, Units::Mm);
+            }
+            s.set_tool(Tool::Select);
+            s.rebuild();
+            let key = s.region_at(Vec2::new(200.0, 200.0)).unwrap();
+            assert!(s.apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![key.clone()],
+                fill: Some(RegionFill {
+                    halftone: Some(Box::default()),
+                    ..RegionFill::colour([0, 0, 0])
+                }),
+            }));
+            s.selection.regions.selected.clear();
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            click_on(&mut rig, Vec2::new(10.0, 10.0));
+            let at = widget(&mut rig, "Halftone spacing").center();
+            drag_at(&mut rig, at, 10.0, |rig| {
+                assert_eq!(drawn(rig, &key).spacing, 2.0);
+            });
+            assert!(halftone(&rig, &key).spacing > 2.0);
+            assert_eq!(drawn(&rig, &key), halftone(&rig, &key));
+        }
+
+        #[test]
+        fn a_typed_halftone_value_applies_on_enter() {
+            let (mut rig, [a, _]) = rig();
+            let at = widget(&mut rig, "Halftone spacing").center();
+            rig.click(at);
+            rig.key(egui::Key::A, Modifiers::COMMAND);
+            rig.frame(vec![Event::Text("3".to_owned())]);
+            rig.key(egui::Key::Enter, Modifiers::NONE);
+            assert_eq!(halftone(&rig, &a).spacing, 3.0);
+            assert_eq!(drawn(&rig, &a).spacing, 3.0);
+        }
+
+        #[test]
+        fn two_drags_are_two_steps_and_another_selection_keeps_the_first() {
+            let (mut rig, [a, b]) = rig();
+            drag(&mut rig, "Halftone spacing", 40.0);
+            let first = halftone(&rig, &a).spacing;
+            drag(&mut rig, "Halftone spacing", 40.0);
+            let second = halftone(&rig, &a).spacing;
+            assert!(second > first && first > 2.0, "{first} {second}");
+            click_on(&mut rig, Vec2::new(80.0, 20.0));
+            assert_eq!(halftone(&rig, &a).spacing, second);
+            assert_eq!(halftone(&rig, &b).spacing, 2.0);
+            rig.app.state.undo();
+            assert_eq!(halftone(&rig, &a).spacing, first);
+            rig.app.state.undo();
+            assert_eq!(halftone(&rig, &a).spacing, 2.0);
+        }
+
+        #[test]
+        fn a_dragged_fill_opacity_applies() {
+            let (mut rig, [a, _]) = rig();
+            drag(&mut rig, "Fill opacity", -30.0);
+            assert!(stored(&rig, &a).opacity < 1.0);
+        }
+
+        #[test]
+        fn a_dragged_line_width_applies() {
+            let (mut rig, _) = rig();
+            click_on(&mut rig, Vec2::new(20.0, 0.0));
+            assert_eq!(rig.focused(), "Drawing");
+            let widths = |rig: &Rig| {
+                let doc = rig.app.state.document();
+                let mut w: Vec<f64> = doc.entities().iter().map(|(_, e)| e.style.width).collect();
+                w.sort_by(f64::total_cmp);
+                w.dedup();
+                w
+            };
+            let before = widths(&rig);
+            drag(&mut rig, "Width", 40.0);
+            assert_ne!(widths(&rig), before);
+        }
+
+        #[test]
+        fn a_dragged_joined_shapes_line_width_applies() {
+            let (mut rig, _) = rig();
+            let s = &mut rig.app.state;
+            s.load(locus_doc::Document::new());
+            s.set_tool(Tool::RectCorner);
+            for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+                let p = Pick::free(Vec2::new(p.0, p.1));
+                s.tool_event(ToolEvent::Click(p), None, Units::Mm);
+            }
+            s.set_tool(Tool::Select);
+            let a = s.region_at(Vec2::new(5.0, 5.0)).unwrap();
+            let b = s.region_at(Vec2::new(30.0, 20.0)).unwrap();
+            s.selection.regions.selected.clear();
+            s.selection.regions.selected.insert(a);
+            s.start_combine(locus_region::BoolOp::Subtract);
+            s.combine_click(Some(b));
+            s.finish_combine();
+            s.selection.regions.selected.clear();
+            let id = *s.document().booleans().keys().next().unwrap();
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            click_on(&mut rig, Vec2::new(5.0, 5.0));
+            assert_eq!(rig.focused(), "Drawing");
+            let width = |rig: &Rig| {
+                let b = rig.app.state.document().boolean(id).unwrap();
+                b.result.as_ref().unwrap().style.width
+            };
+            let before = width(&rig);
+            drag(&mut rig, "Width", 40.0);
+            assert_ne!(width(&rig), before);
+        }
+
+        #[test]
+        fn a_dragged_picture_size_applies() {
+            let (mut rig, _) = rig();
+            let s = &mut rig.app.state;
+            assert!(s.apply_reporting(&locus_doc::Command::AddLayer {
+                name: "picture".to_owned(),
+                colour: [0, 0, 0],
+                operation: locus_doc::Operation::Reference,
+            }));
+            let layer = *s.document().layers().keys().last().unwrap();
+            let image = locus_doc::RefImage {
+                format: locus_doc::image::ImageFormat::Png,
+                width_px: 4,
+                height_px: 2,
+                data: std::sync::Arc::from(two_by_four()),
+                placement: locus_doc::ImagePlacement {
+                    origin: Vec2::new(0.0, 60.0),
+                    mm_per_px: 10.0,
+                    opacity: 1.0,
+                    rotation: 0.0,
+                    mm_per_px_y: None,
+                },
+                svg: None,
+            };
+            assert!(s.apply_reporting(&locus_doc::Command::AddImage {
+                layer,
+                image: Box::new(image),
+            }));
+            click_on(&mut rig, Vec2::new(50.0, 50.0));
+            rig.app.state.selection.regions.selected.clear();
+            rig.app.state.view.browser_layer = Some(layer);
+            for _ in 0..8 {
+                rig.frame(Vec::new());
+            }
+            assert_eq!(rig.focused(), "Drawing");
+            let size = |rig: &Rig| {
+                let img = rig.app.state.document().image(layer).unwrap();
+                img.size_mm()
+            };
+            let before = size(&rig);
+            // The Width box has no name of its own: the box right of "Width".
+            let at = beside(&mut rig, "Width");
+            drag_at(&mut rig, at, 40.0, |_| {});
+            assert_ne!(size(&rig), before);
+        }
+
+        fn two_by_four() -> Vec<u8> {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let img = image::GrayImage::new(4, 2);
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        }
+
+        /// The middle of the value box on the row labelled `label`.
+        fn beside(rig: &mut Rig, label: &str) -> Pos2 {
+            let out = rig.frame(Vec::new());
+            let row = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {label} row"));
+            rig.ctx
+                .viewport(|v| {
+                    v.prev_pass
+                        .widgets
+                        .layers()
+                        .flat_map(|(_, w)| w.iter())
+                        .map(|w| w.interact_rect)
+                        .filter(|r| r.left() > row.x && r.y_range().contains(row.y))
+                        .min_by(|a, b| a.left().total_cmp(&b.left()))
+                })
+                .unwrap_or_else(|| panic!("no box beside {label}"))
+                .center()
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

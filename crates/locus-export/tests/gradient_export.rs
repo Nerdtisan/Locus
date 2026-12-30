@@ -60,6 +60,7 @@ fn sized_doc(g: Gradient, w: f64, h: f64) -> Document {
             fill: Fill::Colour([0, 0, 255]),
             opacity: 1.0,
             gradient: Some(Box::new(g)),
+            halftone: None,
         }),
     })
     .unwrap();
