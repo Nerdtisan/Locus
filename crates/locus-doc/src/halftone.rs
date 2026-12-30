@@ -25,6 +25,8 @@ pub const MIN_DOT_GAP: f64 = 0.1;
 /// Nothing narrower than this is made, mm: a small dot, or what is left of a
 /// dot cut off at the outline.
 pub const MIN_DOT: f64 = 0.05;
+/// The material kept between holes and round them unless it is changed, mm.
+pub const DEFAULT_KEEP: f64 = 0.5;
 /// The range of the spacing, mm.
 pub const MIN_SPACING: f64 = 0.2;
 pub const MAX_SPACING: f64 = 1000.0;
@@ -63,6 +65,12 @@ fn is_true(v: &bool) -> bool {
 fn yes() -> bool {
     true
 }
+fn default_keep() -> f64 {
+    DEFAULT_KEEP
+}
+fn is_default_keep(v: &f64) -> bool {
+    *v == DEFAULT_KEEP
+}
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -94,6 +102,15 @@ pub struct Halftone {
     pub frame_angle: f64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub frame_flip: bool,
+    /// On a Cut or Drag knife layer, cut the dots out as holes (format
+    /// v61).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_holes: bool,
+    /// The least material kept between holes, and between a hole and the
+    /// outline, mm (format v61). Dots too big for it are cut smaller; the
+    /// sizes above are kept.
+    #[serde(default = "default_keep", skip_serializing_if = "is_default_keep")]
+    pub keep: f64,
 }
 
 impl Default for Halftone {
@@ -113,6 +130,8 @@ impl Default for Halftone {
             rotate_with_shape: true,
             frame_angle: 0.0,
             frame_flip: false,
+            cut_holes: false,
+            keep: DEFAULT_KEEP,
         }
     }
 }
@@ -152,6 +171,9 @@ impl Halftone {
         if !(self.frame_angle.is_finite() && self.frame_angle.abs() <= 1.0e3) {
             return Err(bad("halftone frame angle", self.frame_angle));
         }
+        if !(MIN_DOT_GAP..=MAX_SPACING).contains(&self.keep) {
+            return Err(bad("halftone material kept between holes", self.keep));
+        }
         Ok(())
     }
 
@@ -163,15 +185,20 @@ impl Halftone {
     /// along its corners' measure, where the gap counts `√2` times.
     #[must_use]
     pub fn dot_limit(&self) -> f64 {
+        self.limit_with_gap(MIN_DOT_GAP)
+    }
+
+    /// [`Self::dot_limit`] for dots that are to stand `gap` apart, mm.
+    #[must_use]
+    pub fn limit_with_gap(&self, gap: f64) -> f64 {
+        let gap = gap.max(MIN_DOT_GAP);
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let (sin, cos) = (sin.abs(), cos.abs());
-        let round = self.spacing - MIN_DOT_GAP;
+        let round = self.spacing - gap;
         let upright = match self.pattern {
             DotPattern::Circle | DotPattern::Line => round,
-            DotPattern::Square => self.spacing * sin.max(cos) - MIN_DOT_GAP,
-            DotPattern::Diamond => {
-                self.spacing * (sin + cos) - MIN_DOT_GAP * std::f64::consts::SQRT_2
-            }
+            DotPattern::Square => self.spacing * sin.max(cos) - gap,
+            DotPattern::Diamond => self.spacing * (sin + cos) - gap * std::f64::consts::SQRT_2,
         };
         upright.min(round).max(0.0)
     }
@@ -181,6 +208,12 @@ impl Halftone {
     /// it uses its whole length at any angle.
     #[must_use]
     pub fn size_at(&self, p: Vec2) -> f64 {
+        self.size_within(p, self.dot_limit())
+    }
+
+    /// [`Self::size_at`] with the sizes held to `limit` instead.
+    #[must_use]
+    pub fn size_within(&self, p: Vec2, limit: f64) -> f64 {
         let t = match self.tone {
             Tone::Even => 0.0,
             Tone::Linear => crate::gradient::linear_param(self.from, self.to, p),
@@ -191,7 +224,6 @@ impl Halftone {
         } else {
             0.0
         };
-        let limit = self.dot_limit();
         let (large, small) = (self.largest.min(limit), self.smallest.min(limit));
         large + (small - large) * t
     }
@@ -225,9 +257,18 @@ mod tests {
     }
 
     #[test]
+    fn a_wider_gap_makes_the_dots_smaller_and_keeps_the_sizes_typed() {
+        let h = Halftone::default();
+        assert!((h.limit_with_gap(0.5) - 1.5).abs() < 1e-12);
+        assert!((h.size_within(Vec2::new(0.0, 0.5), 1.5) - 1.5).abs() < 1e-12);
+        assert_eq!(h.size_at(Vec2::new(0.0, 0.5)), 1.6);
+        assert_eq!(h.largest, 1.6);
+    }
+
+    #[test]
     fn bad_halftones_are_refused() {
         let ok = Halftone::default();
-        let cases: [fn(&mut Halftone); 10] = [
+        let cases: [fn(&mut Halftone); 12] = [
             |h| h.spacing = 0.1,
             |h| h.spacing = f64::NAN,
             |h| h.spacing = 2000.0,
@@ -238,6 +279,8 @@ mod tests {
             |h| h.angle = f64::INFINITY,
             |h| h.to = h.from,
             |h| h.frame_angle = f64::NAN,
+            |h| h.keep = 0.05,
+            |h| h.keep = f64::NAN,
         ];
         for (i, f) in cases.iter().enumerate() {
             let mut h = ok.clone();

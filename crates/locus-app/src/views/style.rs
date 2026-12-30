@@ -898,8 +898,16 @@ impl AppState {
             .map(|f| pending.apply(f.clone(), fallback))
             .collect();
         let mut edit = region_fields(ui, &shown, fallback);
+        // #1043: what the holes of the selected halftones come to.
+        let counts = shown
+            .iter()
+            .flatten()
+            .any(|f| f.halftone.is_some())
+            .then(|| self.hole_counts(ui.ctx(), &keys))
+            .flatten();
         // #889: say when the colour beside Fill is for the screen only.
-        let mut notes: Vec<String> = Vec::new();
+        // Each with whether it is a warning.
+        let mut notes: Vec<(String, bool)> = Vec::new();
         for (k, f) in keys.iter().zip(&shown) {
             let Some(f) = f.as_ref().filter(|f| f.painted().is_some()) else {
                 continue;
@@ -914,17 +922,43 @@ impl AppState {
                     locus_doc::gradient::GradientMachine::Hatch { .. }
                 )
             });
-            if let Some(note) = layer.and_then(|l| screen_only_note(&l.operation, hatched))
+            let Some(layer) = layer else {
+                continue;
+            };
+            let cut = f
+                .halftone
+                .as_deref()
+                .filter(|h| locus_export::halftone::hole_rule(&layer.operation, h.keep).is_some());
+            let note = match cut {
+                // What is cut is said below, once for all of them.
+                Some(h) if h.cut_holes => None,
+                Some(_) => Some((HALFTONE_OUTLINE_ONLY.to_owned(), true)),
+                None => screen_only_note(&layer.operation, hatched).map(|n| (n, true)),
+            };
+            if let Some(note) = note
                 && !notes.contains(&note)
             {
                 notes.push(note);
             }
         }
+        if let Some(c) = counts {
+            // Only where there are some: with no room, the line below says so.
+            for (some, note) in [(c.holes, HOLES_CUT), (c.slots, SLOTS_CUT)] {
+                if some > 0 {
+                    notes.push((note.to_owned(), false));
+                }
+            }
+        }
         // A scope is one widget however many notes it holds, so those after
         // it keep their ids and the keyboard its place (#854).
         ui.scope(|ui| {
-            for note in notes {
-                let text = egui::RichText::new(note).color(ui.visuals().warn_fg_color);
+            for (note, warn) in notes {
+                let text = egui::RichText::new(note);
+                let text = if warn {
+                    text.color(ui.visuals().warn_fg_color)
+                } else {
+                    text
+                };
                 // Focusable, so the keyboard and a screen reader come to it.
                 ui.add(
                     egui::Label::new(text)
@@ -937,6 +971,11 @@ impl AppState {
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
+        if let Some(counts) = counts {
+            for line in counts.said() {
+                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
+            }
+        }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
         if shown.iter().flatten().any(|f| f.halftone.is_some())
@@ -1334,6 +1373,13 @@ impl FillPatch {
         }
     }
 }
+
+/// Beside Fill for a halftone on a layer that could cut it, box off (#1043).
+const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out as holes to \
+     cut the dots, or change the layer to Draw to export the colour.";
+/// The same with the box ticked, and there are holes, or slots.
+const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
+const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
 
 /// What to say beside Fill (#889): a layer that isn't a Draw layer writes no
 /// fill colour (SPEC §6.3, §7). `hatched`: the fill is a gradient with hatch

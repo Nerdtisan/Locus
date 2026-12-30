@@ -674,6 +674,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::PlotFill => "plot_fill",
         K::GradientHatch => "gradient_hatch",
         K::HalftoneDots => "halftone_dots",
+        K::HalftoneHoles => "halftone_holes",
         K::HiddenStroke => "hidden_stroke",
         K::EmptyIntersect => "empty_intersect",
         K::OldBoolean => "old_boolean",
@@ -695,9 +696,9 @@ fn prepare_export(ws: &(impl Workspace + ?Sized), a: &ExportArgs) -> Prepared {
     prepared
 }
 
-fn report_json(p: &locus_export::Prepared) -> Value {
+fn report_json(p: &locus_export::Prepared, format: &str) -> Value {
     let c = p.report.counts();
-    let issues: Vec<Value> = p
+    let mut issues: Vec<Value> = p
         .report
         .issues
         .iter()
@@ -715,6 +716,21 @@ fn report_json(p: &locus_export::Prepared) -> Value {
             })
         })
         .collect();
+    // What the file won't have of the fills, as the app says it (#1043).
+    for n in p.model.left_out(format, None, false) {
+        let kind = if n.halftone {
+            "halftone_left_out"
+        } else {
+            "colour_left_out"
+        };
+        issues.push(json!({
+            "severity": "warning",
+            "kind": kind,
+            "layer": n.layer,
+            "entities": n.entities,
+            "message": n.message,
+        }));
+    }
     let fixes: Vec<Value> = p
         .fixes
         .iter()
@@ -732,7 +748,8 @@ fn report_json(p: &locus_export::Prepared) -> Value {
 /// `validate_export` (SPEC §8).
 #[must_use]
 pub fn validate(doc: &Document, fix: bool) -> Value {
-    report_json(&locus_export::prepare(doc, fix))
+    // With no format asked for, what an SVG would leave out.
+    report_json(&locus_export::prepare(doc, fix), "svg")
 }
 
 /// `list_plugins` and the plugin catalogue resource.
@@ -1347,7 +1364,7 @@ fn export(
         ))
     })?;
     let prepared = ready.unwrap_or_else(|| prepare_export(ws, a));
-    let report = report_json(&prepared);
+    let report = report_json(&prepared, &a.format);
     if locus_export::stops_export(prepared.blocked(), a.force) {
         return Err(ToolError::Export(format!(
             "blocked by {} validation error(s); fix them, pass fix:true, or force:true (report: {report})",
