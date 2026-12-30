@@ -1189,8 +1189,6 @@ const REGION_PENDING: &str = "locus.region_fill.pending";
 const LIVE_DOTS: f64 = 20_000.0;
 
 impl AppState {
-    /// Show the dots a halftone box is being dragged to, before anything is
-    /// stored (#1043). A typed value shows once it is entered.
     /// The halftone to start these regions with, where the usual one would
     /// have too many dots in one of those that have none yet (#1055).
     fn fitting_halftone(
@@ -1213,6 +1211,8 @@ impl AppState {
             .filter(|h| h.spacing > usual.spacing)
     }
 
+    /// Show the dots a halftone box is being dragged to, before anything is
+    /// stored (#1043). A typed value shows once it is entered.
     fn preview_held_halftones(
         &mut self,
         ui: &Ui,
