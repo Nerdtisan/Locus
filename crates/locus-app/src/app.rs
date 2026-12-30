@@ -11271,13 +11271,17 @@ mod clicks {
         fn the_line_under_fill_says_what_is_cut() {
             use locus_doc::halftone::DotPattern::{Circle, Line};
             let (mut rig, [a, _]) = rig();
-            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetLayerProps {
-                id: locus_doc::Document::default_layer(),
-                props: locus_doc::LayerProps {
-                    operation: Some(locus_doc::OperationKind::Cut.default_operation()),
-                    ..Default::default()
-                },
-            }));
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
             let off = "Only the outline is cut. Tick Cut dots out as holes to cut the dots, \
                        or change the layer to Draw to export the colour.";
             let holes = "The dots are cut out as holes. Their colour isn't exported.";
@@ -11286,16 +11290,20 @@ mod clicks {
                 let mut fill = stored(&rig, &a);
                 let h = fill.halftone.as_mut().unwrap();
                 (h.cut_holes, h.pattern, h.keep) = (cut, pattern, keep);
-                rig.app.state.apply_reporting(&locus_doc::Command::SetRegionFill {
-                    regions: vec![a.clone()],
-                    fill: Some(fill),
-                });
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetRegionFill {
+                        regions: vec![a.clone()],
+                        fill: Some(fill),
+                    });
                 for _ in 0..4 {
                     rig.frame(Vec::new());
                 }
                 let (_, said) = read(&mut rig);
                 said.into_iter()
-                    .filter(|s| s == off || s == holes || s == slots || s.contains("on screen only"))
+                    .filter(|s| {
+                        s == off || s == holes || s == slots || s.contains("on screen only")
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(lines(false, Circle, 0.5), [off]);

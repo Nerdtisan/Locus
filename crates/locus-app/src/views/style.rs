@@ -925,9 +925,10 @@ impl AppState {
             let Some(layer) = layer else {
                 continue;
             };
-            let cut = f.halftone.as_deref().filter(|h| {
-                locus_export::halftone::hole_rule(&layer.operation, h.keep).is_some()
-            });
+            let cut = f
+                .halftone
+                .as_deref()
+                .filter(|h| locus_export::halftone::hole_rule(&layer.operation, h.keep).is_some());
             let note = match cut {
                 // What is cut is said below, once for all of them.
                 Some(h) if h.cut_holes => None,
