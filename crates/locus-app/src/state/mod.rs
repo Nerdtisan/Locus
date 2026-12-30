@@ -1182,7 +1182,14 @@ impl AppState {
             &self.selection.handles,
         );
         self.doc.stroke_mesh.get_mut().moved_items(&went);
+        // As after a rebuild, only what is shown stays selected: nothing may
+        // move or delete a control point that has gone.
+        let shown: std::collections::HashSet<EntityId> =
+            self.doc.scene.items.iter().map(|i| i.id).collect();
+        self.selection.items.retain(|id| shown.contains(&id));
         self.selection.hover = None;
+        // The handles count in the size it says (#642).
+        self.view.summary.1 = None;
     }
 
     pub(crate) fn rebuild(&mut self) {

@@ -2789,6 +2789,9 @@ fn load_filled(
     .map(|mut loaded| {
         if header.format_version < 55 {
             crate::boolean::migrate_fill_over(&mut loaded.document);
+            // Changed after it was searched: the sketcher searches for
+            // itself.
+            loaded.search = None;
         }
         (loaded, dropped, missing)
     })

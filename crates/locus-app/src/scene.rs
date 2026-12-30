@@ -1183,24 +1183,44 @@ mod tests {
                 },
             },
         );
+        // A control point of the first curve, kept selected while it is shown:
+        // past the most that show handles it goes, and isn't left selected.
+        let Some(Geom::Bezier { start_ctrl, .. }) =
+            editor.document().entity(curves[0]).map(|e| e.geom.clone())
+        else {
+            unreachable!()
+        };
         for construction in [true, false] {
             let mut c = AppState::default();
             c.load(editor.document().clone());
             c.view.display.construction = construction;
             c.rebuild();
-            // One curve, a few, the most, one too many, one again, none.
-            // Curves 3 and 5 are the hidden and the construction one.
-            for take in [0..1, 2..7, 0..512, 0..513, 8..9, 0..0] {
+            // One curve, a few, the most, one too many, many more, one
+            // again, none. Curves 3 and 5 are the hidden and the
+            // construction one.
+            const MOST: usize = crate::state::MAX_HANDLE_BEZIERS;
+            let mut dropped = false;
+            for take in [0..1, 2..7, 0..MOST, 0..MOST + 1, 0..513, 8..9, 0..0] {
                 let say = format!("{take:?}, construction {construction}");
-                c.selection
-                    .items
-                    .apply_box(&curves[take], Default::default());
+                let mut boxed = curves[take].to_vec();
+                let held = c.doc.scene.items.iter().any(|i| i.id == start_ctrl);
+                if held {
+                    boxed.push(start_ctrl);
+                }
+                c.selection.items.apply_box(&boxed, Default::default());
+                let before = c.selection.items.clone();
                 let (stamp, shown) = (c.doc.scene_stamp, c.doc.sketcher.document().clone());
                 c.doc
                     .stroke_mesh
                     .get_mut()
                     .refresh(stamp, &shown, &c.doc.scene);
+                // Where the handles don't change, nothing is built or
+                // patched, so a box round a hidden curve stays as it is.
+                let changes = c.wanted_handles() != c.selection.handles;
                 c.show_wanted_handles();
+                let selected: Vec<_> = c.selection.items.iter().collect();
+                dropped |= held && !selected.contains(&start_ctrl);
+                assert!(c.view.summary.1.is_none(), "said again: {say}");
                 assert_eq!(c.doc.scene_stamp, stamp, "nothing to remake: {say}");
                 let got = c.doc.scene.clone();
                 // The stroke bands run along the items' new places.
@@ -1208,7 +1228,12 @@ mod tests {
                 fresh.refresh(stamp, &shown, &got);
                 let kept = c.doc.stroke_mesh.get_mut().places();
                 assert_eq!(kept, fresh.places(), "{say}");
+                c.selection.items = before;
                 c.rebuild();
+                let rebuilt: Vec<_> = c.selection.items.iter().collect();
+                if changes {
+                    assert_eq!(selected, rebuilt, "{say}");
+                }
                 assert_eq!(
                     format!("{:?}", got.items),
                     format!("{:?}", c.doc.scene.items),
@@ -1217,6 +1242,10 @@ mod tests {
                 assert_eq!(got.bounds, c.doc.scene.bounds, "{say}");
                 c.doc.scene = got;
             }
+            assert!(
+                dropped,
+                "a selected control point went with its curve's handles"
+            );
         }
     }
 

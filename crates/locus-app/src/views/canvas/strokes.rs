@@ -339,12 +339,6 @@ impl StrokeMesh {
         }
     }
 
-    /// [`refresh`](Self::refresh) after a drag frame that only reshaped the
-    /// scene's `patched` items (#732): the strokes running along them are
-    /// made again, and no others are looked at.
-    ///
-    /// False when it can't tell, leaving the bands as they were, for the
-    /// next refresh to make them all.
     /// The scene's items have new places (#1041), each from `went` by its
     /// old one. None of the items a stroke runs along is ever taken away.
     pub(crate) fn moved_items(&mut self, went: &[Option<usize>]) {
@@ -370,6 +364,12 @@ impl StrokeMesh {
         format!("{at:?}{from:?}")
     }
 
+    /// [`refresh`](Self::refresh) after a drag frame that only reshaped the
+    /// scene's `patched` items (#732): the strokes running along them are
+    /// made again, and no others are looked at.
+    ///
+    /// False when it can't tell, leaving the bands as they were, for the
+    /// next refresh to make them all.
     pub(crate) fn patch(
         &mut self,
         was: u64,

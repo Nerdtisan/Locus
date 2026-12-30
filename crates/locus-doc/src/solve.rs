@@ -2841,6 +2841,17 @@ mod one_search_1041 {
         assert_eq!(opened.region_mismatches(), 0);
     }
 
+    /// A file from before v55 is changed after it is searched (#870), so
+    /// the search isn't handed on.
+    #[test]
+    fn an_old_drawing_is_searched_again() {
+        let text = include_str!("../tests/fixtures/v54/plate.locus");
+        assert!(text.contains("format_version: 54"));
+        let (loaded, _) = crate::file::load_to_open(text, &|_| true).unwrap();
+        assert!(!loaded.document.booleans.is_empty());
+        assert!(loaded.search.is_none());
+    }
+
     /// A source the file had lost is repaired on reading, and then the
     /// sketcher searches for itself.
     #[test]
