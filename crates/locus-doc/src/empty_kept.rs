@@ -173,6 +173,10 @@ fn painting(
     regions: &[Region],
     candidates: &BTreeSet<RegionKey>,
 ) -> Vec<Option<RegionFill>> {
+    #[cfg(test)]
+    if tests::BROAD.get() {
+        return resolve(doc, regions);
+    }
     if doc.booleans().values().any(|b| b.result.is_some()) {
         return resolve(doc, regions);
     }
