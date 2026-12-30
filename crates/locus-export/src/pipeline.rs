@@ -997,8 +997,7 @@ impl ExportModel {
                         .and_then(|p| p.segs.first())
                         .is_some_and(|s| kept(&s.entity))
                 });
-                out.hole_notes
-                    .retain(|n| n.entities.iter().any(|e| kept(e)));
+                out.hole_notes.retain(|n| n.entities.iter().any(&kept));
                 out.degenerate.retain(|e| keep.contains(e));
                 for u in &mut out.unstroked {
                     u.entities.retain(&kept);
@@ -2711,9 +2710,12 @@ fn cut_holes(
                 smaller: made.smaller,
                 entities,
             });
-            layer
-                .holes
-                .push(made.loops.iter().filter_map(|l| hole_path(l, entity)).collect());
+            layer.holes.push(
+                made.loops
+                    .iter()
+                    .filter_map(|l| hole_path(l, entity))
+                    .collect(),
+            );
         }
         Err(refused) => unwritten.too_many_dots.push((layer.id, entities, refused)),
     }
@@ -2728,7 +2730,10 @@ fn start_near(path: &mut ExportPath, pen: Vec2) {
         .segs
         .iter()
         .enumerate()
-        .min_by(|a, b| pen.distance(a.1.start()).total_cmp(&pen.distance(b.1.start())))
+        .min_by(|a, b| {
+            pen.distance(a.1.start())
+                .total_cmp(&pen.distance(b.1.start()))
+        })
         .map_or(0, |(k, _)| k);
     path.segs.rotate_left(nearest);
 }

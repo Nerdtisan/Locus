@@ -11189,26 +11189,30 @@ mod clicks {
         #[test]
         fn ticking_cut_holes_asks_what_to_keep_and_counts_the_holes() {
             let (mut rig, [a, _]) = rig();
-            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetLayerProps {
-                id: locus_doc::Document::default_layer(),
-                props: locus_doc::LayerProps {
-                    operation: Some(locus_doc::OperationKind::Cut.default_operation()),
-                    ..Default::default()
-                },
-            }));
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
             for _ in 0..4 {
                 rig.frame(Vec::new());
             }
             let count = |said: &[String]| said.iter().find(|s| s.ends_with(" to cut.")).cloned();
             let (tick, said) = read(&mut rig);
             assert_eq!(count(&said), None, "{said:?}");
-            rig.click(tick.expect("the tick box").center());
+            rig.click(tick.unwrap().center());
             for _ in 0..4 {
                 rig.frame(Vec::new());
             }
             assert!(halftone(&rig, &a).cut_holes);
             let (_, said) = read(&mut rig);
-            let holes = count(&said).expect("the count");
+            let holes = count(&said).unwrap();
             assert!(holes.contains("holes"), "{holes}");
             // More kept between them: the box is there and the dots shrink.
             drag(&mut rig, "Halftone keep at least", 30.0);

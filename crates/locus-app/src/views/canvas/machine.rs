@@ -1730,11 +1730,7 @@ mod tests {
         println!("prepare: {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let preview = preview_of(&doc, &prepared, None);
-        println!(
-            "preview: {:?}, {} paths",
-            t.elapsed(),
-            preview.paths.len()
-        );
+        println!("preview: {:?}, {} paths", t.elapsed(), preview.paths.len());
     }
 
     /// #574: the preview follows a Bézier without doubling back, whichever

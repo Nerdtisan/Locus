@@ -76,7 +76,7 @@ pub(crate) use corner_handle::{CornerHandle, ResizePreview};
 pub(crate) use dialog::count;
 pub(crate) use gradient_handles::GradientDrag;
 pub(crate) use group_drag::{GroupDrag, MoveWithout};
-pub(crate) use halftone_draw::{HalftoneLive, HoleCounts};
+pub(crate) use halftone_draw::HalftoneLive;
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{

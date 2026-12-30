@@ -10,6 +10,7 @@ use locus_doc::{
     Operation,
 };
 use locus_export::{ExportModel, IssueKind, Prepared, Shape, prepare, to_dxf_model, validate};
+use locus_export::{Severity, travel_length};
 use locus_geom::Vec2;
 
 fn dots(spacing: f64, largest: f64) -> Halftone {
@@ -120,7 +121,10 @@ fn with_the_box_off_only_the_outline_is_cut() {
     assert!(p.model.layers[0].hole_notes.is_empty());
     let said = p.model.left_out("svg", None, false);
     assert!(said[0].halftone, "{said:?}");
-    assert!(said[0].message.contains("Tick Cut dots out as holes"), "{said:?}");
+    assert!(
+        said[0].message.contains("Tick Cut dots out as holes"),
+        "{said:?}"
+    );
     assert!(p.model.left_out("dxf", None, false)[0].halftone);
 }
 
@@ -385,7 +389,7 @@ fn a_line_ending_inside_the_halftone_is_said_to_cross_its_holes() {
         pos: Vec2::new(5.0, 0.0),
     });
     add(Geom::Line { start, end });
-    let said = crossing(&made(&ed)).expect("a warning");
+    let said = crossing(&made(&ed)).unwrap();
     assert!(said.contains("cross 5 halftone holes"), "{said}");
 }
 
