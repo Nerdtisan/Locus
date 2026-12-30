@@ -244,7 +244,8 @@ fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
                 }
             }
             if let Some(layer) = crate::regions::key_layer(doc, k)
-                && (layers.contains(&layer) || doc.cutters(layer).iter().any(|c| layers.contains(c)))
+                && (layers.contains(&layer)
+                    || doc.cutters(layer).iter().any(|c| layers.contains(c)))
             {
                 concerned.insert(*k);
             }
@@ -433,10 +434,7 @@ mod tests {
 
     /// Lines through `corners` that share their points.
     fn joined(s: &mut Sketcher, layer: LayerId, corners: &[Vec2]) -> bool {
-        let p: Vec<EntityId> = corners
-            .iter()
-            .filter_map(|&c| point(s, layer, c))
-            .collect();
+        let p: Vec<EntityId> = corners.iter().filter_map(|&c| point(s, layer, c)).collect();
         p.len() == corners.len()
             && (0..p.len()).all(|i| {
                 let (start, end) = (p[i], p[(i + 1) % p.len()]);
@@ -552,7 +550,11 @@ mod tests {
         let layers = s.document().layer_order();
         let first = Document::default_layer();
         // An undo may have taken the second layer back.
-        let other = layers.iter().copied().find(|l| *l != first).unwrap_or(first);
+        let other = layers
+            .iter()
+            .copied()
+            .find(|l| *l != first)
+            .unwrap_or(first);
         let layer = layers[usize::from(e.which) % layers.len()];
         let pick = |v: &[EntityId]| v.get(usize::from(e.which) % v.len().max(1)).copied();
         let radius = 1.0 + f64::from(e.which % 8);
