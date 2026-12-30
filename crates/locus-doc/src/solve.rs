@@ -855,19 +855,23 @@ impl Sketcher {
             &self.outlines,
             places,
         ));
-        if !moves.is_empty() {
+        let mut moved = !moves.is_empty();
+        if moved {
             self.editor.carry_into_last(moves);
-            self.refresh_shapes();
         }
         // Sources picked, not followed, come from the picks, whatever has
-        // been drawn since (#868).
+        // been drawn since (#868). The faces don't depend on which of them
+        // are sources, so the two moves share one search (#883).
         if !curves.is_empty() {
             let moves =
                 crate::faces::from_picks(self.editor.document(), self.fresh().regions(), &curves);
             if !moves.is_empty() {
                 self.editor.carry_into_last(moves);
-                self.refresh_shapes();
+                moved = true;
             }
+        }
+        if moved {
+            self.refresh_shapes();
         }
         // With the sources found, the results' pieces are final: their
         // fills follow them (#602).
@@ -2669,5 +2673,86 @@ mod kept_fits_883 {
         assert_eq!(checked, 1, "fitted");
         let fresh = crate::boolean::replaced(s.document(), s.regions());
         assert_eq!(*s.replaced(), fresh);
+    }
+}
+
+#[cfg(test)]
+mod one_search_883 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::{Geom, Style};
+
+    fn circle(s: &mut Sketcher, x: f64, r: f64) {
+        let mut add = |geom| {
+            s.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Style::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point {
+            pos: Vec2::new(x, 0.0),
+        });
+        add(Geom::Circle { center, radius: r });
+    }
+
+    /// A shape drawn over a joined shape's outline changes its source's face, and the
+    /// two ways sources follow are both taken: one search after them, not one
+    /// after each.
+    #[test]
+    fn moving_the_sources_searches_once() {
+        let mut s = Sketcher::new(Document::new());
+        circle(&mut s, 0.0, 10.0);
+        circle(&mut s, 12.0, 10.0);
+        let keys: Vec<_> = s.regions().iter().map(|r| r.key.clone()).collect();
+        s.apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: locus_region::BoolOp::Union,
+                targets: keys,
+                tools: Vec::new(),
+                result: Some(BooleanResult {
+                    style: Style::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        })
+        .unwrap();
+        let center = s
+            .apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Style::default(),
+                geom: Geom::Point {
+                    pos: Vec2::new(-10.0, 0.0),
+                },
+            })
+            .unwrap()
+            .entities[0];
+        let was = s.document().booleans().clone();
+        let before = s.detections.load(std::sync::atomic::Ordering::Relaxed);
+        s.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Style::default(),
+            geom: Geom::Circle {
+                center,
+                radius: 2.0,
+            },
+        })
+        .unwrap();
+        let searches = s.detections.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_ne!(s.document().booleans(), &was, "the sources moved");
+        assert_eq!(searches, 2);
+        let (_, b) = s.document().booleans().iter().next().unwrap();
+        assert!(b.evaluate(s.regions(), &[]).is_ok());
+        s.undo().unwrap();
+        assert_eq!(s.document().booleans(), &was);
     }
 }
