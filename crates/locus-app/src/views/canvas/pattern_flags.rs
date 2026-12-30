@@ -977,6 +977,71 @@ mod tests {
         assert_eq!(copies(&k).len(), before.len());
     }
 
+    /// The label sits where the Start flag does.
+    #[test]
+    fn a_pattern_showing_flags_draws_no_label() {
+        let mut k = Canvas::new();
+        let id = k.finish();
+        let labelled = |k: &Canvas| k.c.view.offset_rects.iter().any(|(r, _)| *r == id);
+        assert!(!labelled(&k));
+        k.c.selection.items.clear();
+        k.frame(Vec::new());
+        assert!(labelled(&k));
+    }
+
+    #[test]
+    fn a_drag_that_takes_the_selected_copy_selects_one_still_there() {
+        let mut k = Canvas::new();
+        k.c.tools.path_pattern.by = By::Spacing;
+        k.c.tools.path_pattern.spacing = "20".to_owned();
+        k.frame(Vec::new());
+        let id = k.finish();
+        let last = {
+            let r = k.c.doc.sketcher.document().recipe(id).unwrap();
+            r.pool[r.active - 1].clone()
+        };
+        k.c.selection.items.set_all(last);
+        k.frame(Vec::new());
+        k.drag(End::Finish, 50.0);
+        assert!(k.c.tools.pattern_flags.is_some(), "after the release");
+        k.c.undo().unwrap();
+        k.frame(Vec::new());
+        assert!(k.c.tools.pattern_flags.is_some(), "after Undo");
+    }
+
+    #[test]
+    fn a_new_window_or_another_path_starts_from_the_whole_path() {
+        let mut k = Canvas::new();
+        let set = |k: &mut Canvas| {
+            k.c.tools.path_pattern.start = "10".to_owned();
+            k.c.tools.path_pattern.end = "20".to_owned();
+        };
+        let boxes = |k: &Canvas| {
+            let d = &k.c.tools.path_pattern;
+            (d.start.clone(), d.end.clone())
+        };
+        let zero = ("0".to_owned(), "0".to_owned());
+        let first = k.c.tools.path_pattern.curves[0];
+        set(&mut k);
+        k.c.pick_pattern_path(first, false);
+        assert_eq!(boxes(&k).0, "10", "the same path again");
+        draw(
+            &mut k.c,
+            Tool::Line,
+            [Vec2::new(0.0, -20.0), Vec2::new(100.0, -20.0)],
+        );
+        let lines = of(&k.c, |g| matches!(g, locus_doc::Geom::Line { .. }));
+        let other = *lines.iter().find(|l| **l != first).unwrap();
+        let circles = of(&k.c, |g| matches!(g, locus_doc::Geom::Circle { .. }));
+        k.c.selection.items.set_all(circles);
+        k.c.set_modify(Modify::PatternOnPath);
+        assert_eq!(boxes(&k), zero, "the window opening");
+        k.c.pick_pattern_path(first, false);
+        set(&mut k);
+        k.c.pick_pattern_path(other, false);
+        assert_eq!(boxes(&k), zero, "another path");
+    }
+
     /// A spacing of 20 on a 10 mm object is 200 %.
     #[test]
     fn switching_the_spread_keeps_the_copies_where_they_are() {
