@@ -31,6 +31,7 @@ pub mod file;
 pub mod follow;
 pub mod generated;
 pub mod gradient;
+pub mod halftone;
 pub mod holes;
 pub mod ids;
 pub mod image;

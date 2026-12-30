@@ -274,6 +274,8 @@ fn union_meeting(areas: Vec<Area>) -> Area {
 /// Does nothing show through this fill?
 fn solid(f: &ExportFill) -> bool {
     f.opacity >= 1.0
+        // What is below shows through a halftone's gaps (#1043).
+        && f.halftone.is_none()
         && f.gradient
             .as_ref()
             .is_none_or(|(g, _)| g.stops.iter().all(|s| s.opacity >= 1.0))

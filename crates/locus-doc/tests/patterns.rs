@@ -1160,6 +1160,7 @@ fn a_fill_bounded_by_an_offset_survives_editing_it() {
         fill: locus_doc::Fill::Colour([200, 30, 30]),
         opacity: 1.0,
         gradient: Some(Box::new(Gradient::linear_from([200, 30, 30]))),
+        halftone: None,
     };
     s.apply(&Command::SetRegionFill {
         regions: vec![ring],

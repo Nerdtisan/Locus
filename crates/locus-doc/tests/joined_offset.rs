@@ -302,6 +302,7 @@ fn include_region_fill_follows_the_shape() {
                 fill: Fill::Colour(rgb),
                 opacity: 1.0,
                 gradient: None,
+                halftone: None,
             }),
         })
         .unwrap();

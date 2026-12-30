@@ -231,14 +231,8 @@ impl Gradient {
         let (a, b) = (self.from, self.to);
         let d = b - a;
         match self.kind {
-            GradientKind::Linear => {
-                let l2 = d.length_sq();
-                if l2 > 0.0 { (p - a).dot(d) / l2 } else { 0.0 }
-            }
-            GradientKind::Radial => {
-                let r = d.length();
-                if r > 0.0 { p.distance(a) / r } else { 0.0 }
-            }
+            GradientKind::Linear => linear_param(a, b, p),
+            GradientKind::Radial => radial_param(a, b, p),
             GradientKind::Elliptical { ratio } => {
                 let r = d.length();
                 if r <= 0.0 {
@@ -258,17 +252,41 @@ impl Gradient {
     }
 }
 
-/// `g`'s frame on region `r` (#436): fitted to the region's outer loop,
-/// sampled along each edge, at the gradient's angle and flip.
+/// How far frame point `p` is along the line `from` → `to`: 0 at its start,
+/// 1 at its end.
+pub(crate) fn linear_param(from: Vec2, to: Vec2, p: Vec2) -> f64 {
+    let d = to - from;
+    let l2 = d.length_sq();
+    if l2 > 0.0 {
+        (p - from).dot(d) / l2
+    } else {
+        0.0
+    }
+}
+
+/// How far `p` is from `from`, in lengths of `from` → `to`.
+pub(crate) fn radial_param(from: Vec2, to: Vec2, p: Vec2) -> f64 {
+    let r = (to - from).length();
+    if r > 0.0 { p.distance(from) / r } else { 0.0 }
+}
+
+/// The frame of `r` for a gradient: see [`region_frame_at`].
 #[must_use]
 pub fn region_frame(r: &locus_region::Region, g: &Gradient) -> Option<Frame> {
+    region_frame_at(r, g.frame_angle, g.frame_flip)
+}
+
+/// A region's frame: its bounding box along axes turned by `angle`, mirrored
+/// by `flip`. `None` for a region with no area.
+#[must_use]
+pub fn region_frame_at(r: &locus_region::Region, angle: f64, flip: bool) -> Option<Frame> {
     let pts: Vec<Vec2> = r
         .outer
         .edges
         .iter()
         .flat_map(|e| (0..=8).map(move |k| e.seg.at(f64::from(k) / 8.0)))
         .collect();
-    Frame::fit(&pts, g.frame_angle, g.frame_flip)
+    Frame::fit(&pts, angle, flip)
 }
 
 /// The colour and opacity a gradient paints at page point `w` in `frame`,

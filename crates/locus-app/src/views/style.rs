@@ -551,7 +551,7 @@ impl AppState {
             .response
             .on_hover_text("For the whole layer: cut the path itself, or the styled strokes (dashes perforate, extra strokes cut in parallel, wide strokes cut their outline)");
         }
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        let settled = settled(ui, self.view.canvas_id);
         if show {
             self.set_stroke_preview(true);
         }
@@ -642,7 +642,7 @@ impl AppState {
         if let Some(preset) = scaled {
             self.apply_result_styles(&ids, |s| scaled_patch(&preset, s));
         }
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        let settled = settled(ui, self.view.canvas_id);
         if !pending.is_empty() && settled {
             ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
             self.apply_result_style(&ids, pending);
@@ -936,6 +936,20 @@ impl AppState {
         // The gradient (#436): an edit changes that part of every selected
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
+        edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
+        // Never silent (#1043): dots over a limit aren't drawn or exported.
+        // (Asked only for a halftone: it needs the regions worked out.)
+        if shown.iter().flatten().any(|f| f.halftone.is_some())
+            && let halftones = self.halftones(ui.ctx())
+            && let Some(refused) = keys
+                .iter()
+                .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
+                .find_map(|s| s.refused)
+        {
+            let warn = ui.visuals().warn_fg_color;
+            let text = format!("Halftone left out: {refused}.");
+            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+        }
         if let Some(g) = crate::views::gradient_ui::presets_row(ui, &shown, settings) {
             match &mut edit.gradient {
                 Some(e) => e.merge(g),
@@ -1004,7 +1018,8 @@ impl AppState {
         }
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);
         pending.merge(edit);
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        self.preview_held_halftones(ui, &keys, &fills, &pending, fallback);
+        let settled = settled(ui, self.view.canvas_id);
         if pending != FillPatch::default() && settled {
             ui.data_mut(|d| d.remove::<(Vec<RegionKey>, FillPatch)>(key));
             let commands: Vec<Command> = keys
@@ -1019,6 +1034,7 @@ impl AppState {
                             fill: Fill::None,
                             opacity: 1.0,
                             gradient: None,
+                            halftone: None,
                         });
                     }
                     (next != *stored).then(|| Command::SetRegionFill {
@@ -1090,9 +1106,58 @@ impl AppState {
     }
 }
 
+/// Whether an edit held while a box was dragged or typed in is over: the
+/// pointer is up and nothing has the keyboard but the drawing. A click on
+/// the canvas gives it the focus (#642), and a drag doesn't take it away,
+/// so a focused canvas is no edit in progress (#1043).
+pub(crate) fn settled(ui: &Ui, canvas: Option<egui::Id>) -> bool {
+    !ui.input(|i| i.pointer.any_down())
+        && ui.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
+}
+
 const REGION_PENDING: &str = "locus.region_fill.pending";
 
+/// The most dots made anew on each step of a drag; over this they are made
+/// when it ends. About 14 ms of a frame.
+const LIVE_DOTS: f64 = 20_000.0;
+
 impl AppState {
+    /// Show the dots a halftone box is being dragged to, before anything is
+    /// stored (#1043). A typed value shows once it is entered.
+    fn preview_held_halftones(
+        &mut self,
+        ui: &Ui,
+        keys: &[RegionKey],
+        fills: &[Option<RegionFill>],
+        pending: &FillPatch,
+        fallback: [u8; 3],
+    ) {
+        let dragging = pending.halftone.is_some() && ui.input(|i| i.pointer.any_down());
+        let mut dots = 0.0;
+        let pieces: Vec<_> = keys
+            .iter()
+            .zip(fills)
+            .filter(|_| dragging)
+            .filter_map(|(k, f)| {
+                let h = *pending.apply(f.clone(), fallback)?.halftone?;
+                dots += self.region(k)?.area() / (h.spacing * h.spacing);
+                Some((self.piece_key(k), h))
+            })
+            .collect();
+        let live =
+            (!pieces.is_empty() && dots <= LIVE_DOTS).then(|| crate::views::canvas::HalftoneLive {
+                pass: crate::dialog::pass_nr(ui.ctx()),
+                pieces,
+            });
+        let pieces_of =
+            |l: &Option<crate::views::canvas::HalftoneLive>| l.as_ref().map(|l| l.pieces.clone());
+        // The canvas may have been drawn already this frame.
+        if pieces_of(&live) != pieces_of(&self.tools.halftone_live) {
+            ui.ctx().request_repaint();
+        }
+        self.tools.halftone_live = live;
+    }
+
     /// A click on a colour in the Colours pane (#623): the fill of the
     /// selected regions, or of the closed shapes that are selected whole,
     /// and with `stroke` the outline of the selected curves. One undo step
@@ -1192,6 +1257,8 @@ struct FillPatch {
     opacity: Option<f64>,
     /// The parts of a gradient that were edited (#436).
     gradient: Option<crate::views::gradient_ui::GradientPatch>,
+    /// The settings of a halftone that were edited (#1043).
+    halftone: Option<crate::views::halftone_ui::HalftonePatch>,
 }
 
 impl FillPatch {
@@ -1203,6 +1270,7 @@ impl FillPatch {
             fill: Fill::None,
             opacity: 1.0,
             gradient: None,
+            halftone: None,
         });
         if let Some(on) = self.on {
             r.fill = r.fill.switched(on, Some(fallback));
@@ -1216,10 +1284,29 @@ impl FillPatch {
         if self.gradient.as_ref().is_some_and(|g| g.make.is_some()) && r.painted().is_none() {
             r.fill = r.fill.switched(true, Some(fallback));
         }
-        // Only a fill that is on has a gradient to edit.
+        // Only a fill that is on has a gradient or a halftone to edit.
         if let Some(g) = self.gradient.as_ref().filter(|_| r.painted().is_some()) {
+            use crate::views::gradient_ui::Type;
             let base = r.fill.colour().unwrap_or(fallback);
             r.gradient = g.apply(r.gradient.as_deref(), base).map(Box::new);
+            // A fill is one or the other.
+            match g.chosen() {
+                Some(Type::Halftone) => {
+                    r.halftone.get_or_insert_default();
+                }
+                Some(_) => r.halftone = None,
+                None if r.gradient.is_some() => r.halftone = None,
+                None => {}
+            }
+        }
+        if let Some(p) = &self.halftone
+            && let Some(h) = r.halftone.as_deref_mut()
+        {
+            let next = p.apply(h);
+            // Never one the drawing would refuse.
+            if next.validate().is_ok() {
+                *h = next;
+            }
         }
         (r.fill != Fill::None || r.opacity < 1.0).then_some(r)
     }
@@ -1233,6 +1320,12 @@ impl FillPatch {
         }
         self.colour = edit.colour.or(self.colour);
         self.opacity = edit.opacity.or(self.opacity);
+        if let Some(h) = edit.halftone {
+            match &mut self.halftone {
+                Some(held) => held.merge(h),
+                none => *none = Some(h),
+            }
+        }
         if let Some(g) = edit.gradient {
             match &mut self.gradient {
                 Some(held) => held.merge(g),
@@ -2370,6 +2463,7 @@ mod tests {
             fill: Fill::Colour([200, 0, 0]),
             opacity: 0.5,
             gradient: None,
+            halftone: None,
         });
         let off = FillPatch {
             on: Some(false),
@@ -2405,6 +2499,7 @@ mod tests {
                 fill: Fill::None,
                 opacity: 0.3,
                 gradient: None,
+                halftone: None,
             })
         );
         assert_eq!(off.apply(None, [9, 9, 9]), None);

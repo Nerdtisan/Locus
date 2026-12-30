@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Halftone fills on the canvas (#1043). The dots come from the function the
+//! exports use ([`locus_export::halftone`]), are made again only when their
+//! region or fill changes, and are cut into triangles in drawing units, so a
+//! pan or a zoom only moves them to the screen.
+
+use crate::state::AppState;
+use crate::view::View;
+use egui::{Color32, Mesh, Painter, Rect};
+use locus_doc::gradient::Frame;
+use locus_doc::halftone::Halftone;
+use locus_geom::{Aabb, Vec2};
+use locus_region::{Area, Loop, RegionKey};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Curves are drawn within this of their true shape, screen points.
+const SAG_PT: f64 = 0.2;
+
+/// One dot as triangles, in drawing units.
+struct DotMesh {
+    bounds: Aabb,
+    points: Vec<Vec2>,
+    triangles: Vec<[u32; 3]>,
+}
+
+/// The dots of one region, with what they were made from.
+pub(crate) struct RegionDots {
+    area: Area,
+    halftone: Halftone,
+    frame: Frame,
+    pub(crate) made: Result<Dots, Refused>,
+    /// The triangles, and the zoom step they are fine enough for.
+    mesh: Mutex<Option<(i32, Arc<Vec<DotMesh>>)>>,
+}
+
+use locus_export::halftone::{Dots, Refused};
+
+/// A region's dots, and why they aren't drawn if the file has too many.
+#[derive(Clone)]
+pub(crate) struct ShownDots {
+    pub(crate) dots: Arc<RegionDots>,
+    pub(crate) refused: Option<Refused>,
+}
+
+/// What a box of the Inspector is being dragged over, not yet stored.
+#[derive(Debug, Clone)]
+pub(crate) struct HalftoneLive {
+    pub(crate) pass: u64,
+    pub(crate) pieces: Vec<(RegionKey, Halftone)>,
+}
+
+/// Every halftone on the canvas, by the piece's key.
+pub(crate) struct Halftones {
+    stamp: u64,
+    preview: Vec<(RegionKey, Halftone)>,
+    pub(crate) by_key: BTreeMap<RegionKey, ShownDots>,
+}
+
+/// Loops as triangles (even-odd, so holes stay open): the space between each
+/// pair of neighbouring corner heights, cut into trapezoids.
+fn triangulate(loops: &[Vec<Vec2>]) -> (Vec<Vec2>, Vec<[u32; 3]>) {
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    #[allow(clippy::cast_possible_truncation)]
+    let index = |points: &Vec<Vec2>| points.len() as u32;
+    // A lone convex loop is a fan.
+    if let [one] = loops
+        && convex(one)
+    {
+        points.extend_from_slice(one);
+        for i in 1..index(&points).saturating_sub(1) {
+            triangles.push([0, i, i + 1]);
+        }
+        return (points, triangles);
+    }
+    let edges: Vec<(Vec2, Vec2)> = loops
+        .iter()
+        .flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
+        .map(|(a, b)| if a.y <= b.y { (*a, *b) } else { (*b, *a) })
+        .collect();
+    let mut heights: Vec<f64> = edges.iter().flat_map(|e| [e.0.y, e.1.y]).collect();
+    heights.sort_by(f64::total_cmp);
+    heights.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    for band in heights.windows(2) {
+        let (lo, hi) = (band[0], band[1]);
+        let mid = f64::midpoint(lo, hi);
+        let x = |e: &(Vec2, Vec2), y: f64| e.0.x + (e.1.x - e.0.x) * (y - e.0.y) / (e.1.y - e.0.y);
+        let mut across: Vec<&(Vec2, Vec2)> = edges
+            .iter()
+            .filter(|e| e.0.y < mid && e.1.y > mid)
+            .collect();
+        across.sort_by(|a, b| x(a, mid).total_cmp(&x(b, mid)));
+        for pair in across.as_chunks::<2>().0 {
+            let n = index(&points);
+            points.extend([
+                Vec2::new(x(pair[0], lo), lo),
+                Vec2::new(x(pair[1], lo), lo),
+                Vec2::new(x(pair[1], hi), hi),
+                Vec2::new(x(pair[0], hi), hi),
+            ]);
+            triangles.push([n, n + 1, n + 2]);
+            triangles.push([n, n + 2, n + 3]);
+        }
+    }
+    (points, triangles)
+}
+
+fn convex(pts: &[Vec2]) -> bool {
+    let n = pts.len();
+    let turn = |i: usize| (pts[(i + 1) % n] - pts[i]).cross(pts[(i + 2) % n] - pts[(i + 1) % n]);
+    n >= 3 && ((0..n).all(|i| turn(i) >= -1e-12) || (0..n).all(|i| turn(i) <= 1e-12))
+}
+
+impl RegionDots {
+    fn new(area: Area, halftone: Halftone, frame: Frame) -> Self {
+        let made = locus_export::halftone::dots(&area, &halftone, &frame);
+        Self {
+            area,
+            halftone,
+            frame,
+            made,
+            mesh: Mutex::new(None),
+        }
+    }
+
+    /// What these dots were made with.
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> &Halftone {
+        &self.halftone
+    }
+
+    /// The triangles for a zoom of `pt_per_mm`: finer curves as it grows.
+    fn mesh(&self, pt_per_mm: f64) -> Arc<Vec<DotMesh>> {
+        #[allow(clippy::cast_possible_truncation)]
+        let step = (pt_per_mm.max(1e-6).log2() / 2.0).ceil() as i32;
+        let mut kept = self.mesh.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((s, mesh)) = &*kept
+            && *s == step
+        {
+            return mesh.clone();
+        }
+        let sag = SAG_PT / 4_f64.powi(step);
+        let mut out = Vec::new();
+        if let Ok(dots) = &self.made {
+            let mut from = 0;
+            for &to in &dots.ends {
+                let loops: Vec<Vec<Vec2>> = dots.loops[from..to]
+                    .iter()
+                    .map(|l: &Loop| {
+                        let mut pts = l.flatten(sag);
+                        pts.dedup_by(|a, b| a.distance(*b) < 1e-9);
+                        pts
+                    })
+                    .collect();
+                from = to;
+                let (points, triangles) = triangulate(&loops);
+                let Some(first) = points.first() else {
+                    continue;
+                };
+                let bounds = points.iter().fold(Aabb::from_point(*first), |mut b, p| {
+                    b = b.union(Aabb::from_point(*p));
+                    b
+                });
+                out.push(DotMesh {
+                    bounds,
+                    points,
+                    triangles,
+                });
+            }
+        }
+        let out = Arc::new(out);
+        *kept = Some((step, out.clone()));
+        out
+    }
+
+    /// Draw the dots that can be seen.
+    pub(crate) fn draw(&self, painter: &Painter, view: &View, rect: Rect, colour: Color32) {
+        let dots = self.mesh(view.pt_per_mm);
+        let seen = Aabb::from_points(
+            view.to_world(rect.left_top(), rect),
+            view.to_world(rect.right_bottom(), rect),
+        );
+        let mut mesh = Mesh::default();
+        for d in dots.iter() {
+            if d.bounds.max.x < seen.min.x
+                || d.bounds.min.x > seen.max.x
+                || d.bounds.max.y < seen.min.y
+                || d.bounds.min.y > seen.max.y
+            {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let base = mesh.vertices.len() as u32;
+            for p in &d.points {
+                mesh.colored_vertex(view.to_screen(*p, rect), colour);
+            }
+            for [a, b, c] in &d.triangles {
+                mesh.add_triangle(base + a, base + b, base + c);
+            }
+        }
+        painter.add(mesh);
+    }
+}
+
+impl AppState {
+    /// The dots of every halftone, kept until the drawing or a handle being
+    /// dragged changes; a region whose outline and fill are as they were
+    /// keeps its dots.
+    pub(crate) fn halftones(&self, ctx: &egui::Context) -> Arc<Halftones> {
+        let stamp = self.doc.scene_stamp;
+        let preview = self.halftone_preview_now(ctx);
+        // Painting may be given the regions from before the latest strokes
+        // (#795) under the same stamp, so its dots are kept apart from the
+        // ones every other reader gets, as the cover's are.
+        let stale = self.doc.paint_accepts_stale_regions.get();
+        let slot = |stale: bool| egui::Id::unique(("locus.halftones", stale));
+        let id = slot(stale);
+        let kept: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(id));
+        if let Some(k) = &kept
+            && k.stamp == stamp
+            && k.preview == preview
+        {
+            return k.clone();
+        }
+        let other: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(slot(!stale)));
+        let old: Vec<&Halftones> = kept.iter().chain(&other).map(Arc::as_ref).collect();
+        let next = Arc::new(self.make_halftones(stamp, preview, &old));
+        ctx.data_mut(|d| d.insert_temp(id, next.clone()));
+        next
+    }
+
+    fn make_halftones(
+        &self,
+        stamp: u64,
+        preview: Vec<(RegionKey, Halftone)>,
+        old: &[&Halftones],
+    ) -> Halftones {
+        let regions = self.regions();
+        let fills = self.region_fills_of_regions();
+        let areas = if fills
+            .iter()
+            .any(|f| f.as_ref().is_some_and(|f| f.halftone.is_some()))
+        {
+            locus_export::halftone::painted(
+                self.doc.sketcher.document(),
+                regions,
+                fills,
+                self.knocked_out_regions(),
+                &self.doc.scene.replaced,
+            )
+        } else {
+            Vec::new()
+        };
+        let made: Vec<(RegionKey, Arc<RegionDots>)> = areas
+            .into_iter()
+            .map(|a| {
+                let key = self.piece_key(&regions[a.region].key);
+                let (mut halftone, mut frame) = (a.halftone.clone(), a.frame);
+                // While a handle or a box is dragged, what it makes.
+                if let Some((_, h)) = preview.iter().find(|(k, _)| *k == key) {
+                    halftone = h.clone();
+                    let r = self
+                        .piece_shape(&regions[a.region].key)
+                        .unwrap_or(&regions[a.region]);
+                    frame = locus_doc::gradient::region_frame_at(r, h.frame_angle, h.frame_flip)
+                        .unwrap_or(frame);
+                }
+                let same = old.iter().filter_map(|o| o.by_key.get(&key)).find(|s| {
+                    s.dots.halftone == halftone && s.dots.frame == frame && s.dots.area == a.area
+                });
+                let dots = match same {
+                    Some(s) => s.dots.clone(),
+                    None => Arc::new(RegionDots::new(a.area, halftone, frame)),
+                };
+                (key, dots)
+            })
+            .collect();
+        let counts: Vec<_> = made
+            .iter()
+            .map(|(_, d)| (d.made.as_ref().ok().map(|m| m.count), d.halftone.spacing))
+            .collect();
+        let limit = locus_export::halftone::file_limit(&counts);
+        let by_key = made
+            .into_iter()
+            .zip(limit)
+            .map(|((key, dots), refused)| {
+                let refused = refused
+                    .map(Refused::TooMany)
+                    .or_else(|| dots.made.as_ref().err().copied());
+                (key, ShownDots { dots, refused })
+            })
+            .collect();
+        Halftones {
+            stamp,
+            preview,
+            by_key,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use locus_doc::halftone::DotPattern;
+
+    fn area_of(points: &[Vec2], triangles: &[[u32; 3]]) -> f64 {
+        triangles
+            .iter()
+            .map(|[a, b, c]| {
+                let (a, b, c) = (
+                    points[*a as usize],
+                    points[*b as usize],
+                    points[*c as usize],
+                );
+                (b - a).cross(c - a).abs() / 2.0
+            })
+            .sum()
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> Vec<Vec2> {
+        vec![
+            Vec2::new(x, y),
+            Vec2::new(x + w, y),
+            Vec2::new(x + w, y + h),
+            Vec2::new(x, y + h),
+        ]
+    }
+
+    #[test]
+    fn triangles_keep_holes_open_and_follow_dents() {
+        let (p, t) = triangulate(&[rect(0.0, 0.0, 4.0, 4.0)]);
+        assert_eq!(t.len(), 2);
+        assert!((area_of(&p, &t) - 16.0).abs() < 1e-9);
+        let mut hole = rect(1.0, 1.0, 2.0, 2.0);
+        hole.reverse();
+        let (p, t) = triangulate(&[rect(0.0, 0.0, 4.0, 4.0), hole]);
+        assert!((area_of(&p, &t) - 12.0).abs() < 1e-9);
+        // An L shape isn't convex.
+        let l = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 2.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        assert!(!convex(&l));
+        let (p, t) = triangulate(&[l]);
+        assert!((area_of(&p, &t) - 3.0).abs() < 1e-9);
+    }
+
+    /// Every painted triangle of `colour`, on screen.
+    fn painted(shape: &egui::Shape, colour: Color32, out: &mut Vec<[egui::Pos2; 3]>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| painted(s, colour, out)),
+            egui::Shape::Mesh(m) => {
+                for t in m.indices.chunks(3) {
+                    let v = |i: usize| m.vertices[t[i] as usize];
+                    if v(0).color == colour {
+                        out.push([v(0).pos, v(1).pos, v(2).pos]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn holds(t: &[egui::Pos2; 3], p: egui::Pos2) -> bool {
+        let side =
+            |a: egui::Pos2, b: egui::Pos2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        let s = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+        s.iter().all(|v| *v >= -1e-3) || s.iter().all(|v| *v <= 1e-3)
+    }
+
+    /// The dots are in the frame: on the first one, after a pan and after a
+    /// zoom, with a hole left clear.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_painted_frame_holds_the_dots() {
+        use crate::testutil::Cleared as _;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        let click = |c: &mut AppState, tool, at: [Vec2; 2]| {
+            c.set_tool(tool);
+            for p in at {
+                c.tool_event(
+                    ToolEvent::Click(Pick::free(p)),
+                    None,
+                    crate::settings::Units::Mm,
+                );
+            }
+        };
+        let middle = Vec2::new(20.0, 20.0);
+        click(
+            &mut c,
+            Tool::RectCorner,
+            [Vec2::ZERO, Vec2::new(40.0, 40.0)],
+        );
+        click(&mut c, Tool::Circle, [middle, Vec2::new(28.0, 20.0)]);
+        c.set_tool(Tool::Select);
+        let key = c
+            .regions()
+            .iter()
+            .find(|r| !r.holes.is_empty())
+            .map(|r| r.key.clone())
+            .unwrap();
+        let colour = Color32::from_rgb(200, 0, 0);
+        assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([200, 0, 0])
+            }),
+        }));
+        c.view.display.fills = true;
+        c.view.display.profiles = false;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let ctx = egui::Context::default();
+        let views = [
+            (8.0, middle),
+            (8.0, Vec2::new(32.0, 14.0)),
+            (20.0, Vec2::new(8.0, 30.0)),
+        ];
+        for (zoom, centre) in views {
+            c.view.camera.pt_per_mm = zoom;
+            c.view.camera.center = centre;
+            let out = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.draw_regions(ui.painter(), rect, false);
+                })
+                .cleared();
+            let mut triangles = Vec::new();
+            for s in &out.shapes {
+                painted(&s.shape, colour, &mut triangles);
+            }
+            let shown = c.halftones(&ctx);
+            let dots = &shown.by_key.values().next().unwrap().dots;
+            let mut seen = 0;
+            for d in dots.mesh(zoom).iter() {
+                let at = d.bounds.min.lerp(d.bounds.max, 0.5);
+                let p = c.view.camera.to_screen(at, rect);
+                // Whole circles: their middles are painted.
+                let size = d.bounds.max - d.bounds.min;
+                if rect.contains(p) && (size.x - size.y).abs() < 1e-3 {
+                    seen += 1;
+                    assert!(
+                        triangles.iter().any(|t| holds(t, p)),
+                        "no dot at {at:?}, zoom {zoom}"
+                    );
+                }
+            }
+            assert!(seen > 20, "{seen} dots on show at zoom {zoom}");
+            let hole = c.view.camera.to_screen(middle, rect);
+            assert!(!triangles.iter().any(|t| holds(t, hole)), "zoom {zoom}");
+        }
+    }
+
+    /// The canvas's own triangles keep upright dots apart at any angle.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn upright_dots_stay_apart_on_the_canvas() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let from = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
+            let d = b - a;
+            let t = ((p - a).dot(d) / d.length_sq().max(1e-12)).clamp(0.0, 1.0);
+            p.distance(a + d * t)
+        };
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(12.0, 12.0)] {
+            c.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+        let key = c.regions()[0].key.clone();
+        c.view.display.fills = true;
+        let ctx = egui::Context::default();
+        for pattern in [DotPattern::Square, DotPattern::Diamond] {
+            for angle in [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0] {
+                assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+                    regions: vec![key.clone()],
+                    fill: Some(locus_doc::region_fill::RegionFill {
+                        halftone: Some(Box::new(Halftone {
+                            pattern,
+                            angle,
+                            tone: locus_doc::halftone::Tone::Even,
+                            largest: 1.9,
+                            ..Halftone::default()
+                        })),
+                        ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+                    }),
+                }));
+                let shown = c.halftones(&ctx);
+                let meshes = shown.by_key.values().next().unwrap().dots.mesh(8.0);
+                assert!(meshes.len() > 20, "{pattern:?} {angle}");
+                let mut least = f32::MAX;
+                for (i, a) in meshes.iter().enumerate() {
+                    for (j, b) in meshes.iter().enumerate() {
+                        let middle = |d: &DotMesh| d.bounds.min.lerp(d.bounds.max, 0.5);
+                        if i == j || middle(a).distance(middle(b)) > 4.0 {
+                            continue;
+                        }
+                        let at = |v: Vec2| egui::pos2(v.x as f32, v.y as f32);
+                        for p in &a.points {
+                            for t in &b.triangles {
+                                let v = |k: usize| at(b.points[t[k] as usize]);
+                                for k in 0..3 {
+                                    least = least.min(from(at(*p), v(k), v((k + 1) % 3)));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(least >= 0.1 - 1e-3, "{pattern:?} {angle}: {least}");
+            }
+        }
+    }
+
+    /// A stroke that splits a halftone region: the dots painted before the
+    /// pause don't stay once the regions are worked out, and nothing but
+    /// painting is ever given them.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn dots_of_stale_regions_do_not_outlive_the_pause() {
+        use crate::testutil::Cleared as _;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(40.0, 20.0)] {
+            c.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+        c.set_tool(Tool::Select);
+        let key = c.regions()[0].key.clone();
+        assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        c.view.display.fills = true;
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let paint = |c: &AppState| {
+            let _ = ctx
+                .run_ui(egui::RawInput::default(), |ui| {
+                    c.draw_regions(ui.painter(), rect, false);
+                })
+                .cleared();
+            c.doc.paint_accepts_stale_regions.set(true);
+            let shown = c.halftones(&ctx);
+            c.doc.paint_accepts_stale_regions.set(false);
+            shown
+        };
+        let areas = |h: &Halftones| {
+            h.by_key
+                .values()
+                .map(|s| s.dots.area.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = areas(&paint(&c));
+
+        // A line across the middle, as a stroke is committed.
+        let mut ends = Vec::new();
+        for y in [-5.0, 25.0] {
+            let pos = Vec2::new(20.0, y);
+            c.apply(&locus_doc::Command::AddEntity {
+                layer: locus_doc::Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom: locus_doc::Geom::Point { pos },
+            })
+            .unwrap();
+            let id = c
+                .document()
+                .entities()
+                .iter()
+                .find(|(id, _)| c.document().point_pos(*id) == Some(pos))
+                .map(|(id, _)| id)
+                .unwrap();
+            ends.push(id);
+        }
+        c.apply_stroke(&locus_doc::Command::AddEntity {
+            layer: locus_doc::Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom: locus_doc::Geom::Line {
+                start: ends[0],
+                end: ends[1],
+            },
+        })
+        .unwrap();
+        assert!(c.doc.sketcher.regions_pending());
+        assert_eq!(areas(&paint(&c)), before, "painting waits");
+
+        // The pause.
+        for time in [1.0, 2.0] {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..egui::RawInput::default()
+            };
+            let _ = ctx.run_ui(input, |ui| c.drive_regions(ui.ctx())).cleared();
+        }
+        assert!(!c.doc.sketcher.regions_pending());
+        let fresh = areas(&c.halftones(&ctx));
+        assert_ne!(fresh, before);
+        assert_eq!(areas(&paint(&c)), fresh);
+    }
+}

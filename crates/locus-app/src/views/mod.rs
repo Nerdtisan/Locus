@@ -12,6 +12,7 @@ pub mod canvas;
 pub mod colours;
 pub mod constraints;
 pub(crate) mod gradient_ui;
+pub(crate) mod halftone_ui;
 pub mod history;
 pub mod icons;
 pub mod layers;

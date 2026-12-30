@@ -12,6 +12,7 @@
 use egui::{Color32, Pos2, Rect, Stroke};
 use locus_doc::Command;
 use locus_doc::gradient::{Frame as GFrame, Gradient, GradientKind};
+use locus_doc::halftone::{Halftone, Tone};
 use locus_geom::Vec2;
 use locus_region::RegionKey;
 
@@ -139,8 +140,48 @@ impl AppState {
         let mut picked = self.selection.regions.selected.iter();
         let key = picked.next().filter(|_| picked.next().is_none())?;
         let r = self.region(key)?;
-        let (g, frame, _) = self.region_gradient(r)?;
+        let (g, frame) = match self.region_gradient(r) {
+            Some((g, frame, _)) => (g, frame),
+            None => self.halftone_fade(r)?,
+        };
         Some((key.clone(), g, frame))
+    }
+
+    /// A halftone's fade as a two-stop gradient, so the same handles move it
+    /// (#1043). None for an even tone.
+    fn halftone_fade(&self, r: &locus_region::Region) -> Option<(Gradient, GFrame)> {
+        let fill = self.resolved_fill(&r.key)?;
+        let colour = fill.painted()?;
+        let h = fill.halftone.as_deref()?;
+        let mut g = Gradient::linear_from(colour);
+        g.kind = match h.tone {
+            Tone::Even => return None,
+            Tone::Linear => GradientKind::Linear,
+            Tone::Radial => GradientKind::Radial,
+        };
+        (g.from, g.to) = (h.from, h.to);
+        let shape = self.piece_shape(&r.key).unwrap_or(r);
+        let frame = locus_doc::gradient::region_frame_at(shape, h.frame_angle, h.frame_flip)?;
+        Some((g, frame))
+    }
+
+    /// The halftones being dragged, by a handle or a box of the Inspector:
+    /// the preview the canvas draws.
+    pub(crate) fn halftone_preview_now(&self, ctx: &egui::Context) -> Vec<(RegionKey, Halftone)> {
+        if let Some(d) = &self.tools.gradient_drag {
+            let Some(mut h) = self.resolved_fill(&d.key).and_then(|f| f.halftone) else {
+                return Vec::new();
+            };
+            (h.from, h.to) = (d.now.from, d.now.to);
+            return vec![(d.key.clone(), *h)];
+        }
+        self.tools
+            .halftone_live
+            .as_ref()
+            // Dropped if the Inspector stopped being drawn mid-drag.
+            .filter(|l| crate::dialog::pass_nr(ctx) <= l.pass + 1)
+            .map(|l| l.pieces.clone())
+            .unwrap_or_default()
     }
 
     /// The gradient being dragged on region `key`, if any: the preview.
@@ -176,7 +217,10 @@ impl AppState {
         let Some(mut fill) = self.resolved_fill(key) else {
             return false;
         };
-        fill.gradient = Some(Box::new(g));
+        match fill.halftone.as_deref_mut() {
+            Some(h) => (h.from, h.to) = (g.from, g.to),
+            None => fill.gradient = Some(Box::new(g)),
+        }
         self.apply_reporting(&Command::SetRegionFill {
             regions: vec![key.clone()],
             fill: Some(fill),
@@ -225,7 +269,10 @@ impl AppState {
             && let Some(t) = self.on_gradient_line(&g, &frame, p, rect)
         {
             let mut next = g;
-            if insert_stop(&mut next, t) {
+            let halftone = self
+                .resolved_fill(&key)
+                .is_some_and(|f| f.halftone.is_some());
+            if !halftone && insert_stop(&mut next, t) {
                 self.set_gradient(&key, next);
             }
             return true;

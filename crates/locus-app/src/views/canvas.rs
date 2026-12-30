@@ -36,6 +36,7 @@ pub(crate) mod dialog;
 mod enter_tests;
 mod gradient_handles;
 mod group_drag;
+mod halftone_draw;
 pub(crate) mod images;
 pub(crate) mod link_view;
 mod machine;
@@ -75,6 +76,7 @@ pub(crate) use corner_handle::{CornerHandle, ResizePreview};
 pub(crate) use dialog::count;
 pub(crate) use gradient_handles::GradientDrag;
 pub(crate) use group_drag::{GroupDrag, MoveWithout};
+pub(crate) use halftone_draw::HalftoneLive;
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{

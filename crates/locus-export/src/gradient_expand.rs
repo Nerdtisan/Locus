@@ -95,6 +95,7 @@ pub fn expand_gradient(
                     fill: Fill::None,
                     opacity: 1.0,
                     gradient: None,
+                    halftone: None,
                 }),
             });
             Ok(Command::Compound {
@@ -150,6 +151,7 @@ fn bands(
                 fill: Fill::Colour(colour),
                 opacity: (fill.opacity * a).clamp(0.0, 1.0),
                 gradient: None,
+                halftone: None,
             }),
         });
     }

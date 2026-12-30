@@ -96,6 +96,10 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
             }
             let mut group = None;
             for f in band.fills {
+                // A halftone with no dots paints nothing (#1043).
+                if f.filled_paths().is_empty() {
+                    continue;
+                }
                 // A blended layer's fills are a group of their own (#459).
                 let layer = model.layers.iter().find(|l| l.id == f.layer);
                 let want = layer.filter(|l| l.blended()).map(|l| l.id);
@@ -109,7 +113,8 @@ pub fn to_svg_model(model: &ExportModel) -> Vec<u8> {
                     group = want;
                 }
                 let mut d = String::new();
-                for p in &f.paths {
+                // A halftone's dots are one compound path (#1043).
+                for p in f.filled_paths() {
                     write_loop(&mut d, p, &map);
                 }
                 let hex = |[r, g, b]: [u8; 3]| format!("#{r:02x}{g:02x}{b:02x}");

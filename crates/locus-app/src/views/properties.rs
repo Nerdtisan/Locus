@@ -799,7 +799,7 @@ impl AppState {
         } else {
             "Type a size: the image keeps its centre. Or Calibrate from a known distance."
         });
-        let settled = !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none());
+        let settled = crate::views::style::settled(ui, self.view.canvas_id);
         self.image_position(ui, id, &img, settled);
         if settled && let Some((w, h)) = ui.data(|d| d.get_temp::<(f64, f64)>(size_key)) {
             ui.data_mut(|d| d.remove::<(f64, f64)>(size_key));
@@ -1649,6 +1649,7 @@ mod tests {
                 fill: Fill::Colour([200, 40, 40]),
                 opacity: 0.6,
                 gradient: None,
+                halftone: None,
             }),
         }));
         let region = state.region(&key).unwrap().clone();

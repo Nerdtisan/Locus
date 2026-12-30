@@ -533,18 +533,18 @@ impl Xf {
         }
     }
 
-    /// Turn or flip a **Rotate with shape** gradient as the copy is.
-    pub(crate) fn turn(self, g: &mut crate::gradient::Gradient) {
+    /// Turn or flip a **Rotate with shape** fill's frame as the copy is.
+    pub(crate) fn turn(self, angle_of: &mut f64, flip: &mut bool) {
         match self {
-            Self::Rotate { angle, .. } | Self::Rigid { angle, .. } => g.frame_angle += angle,
+            Self::Rotate { angle, .. } | Self::Rigid { angle, .. } => *angle_of += angle,
             Self::Reflect { a, b } => {
                 let d = b - a;
-                g.frame_angle = 2.0 * d.y.atan2(d.x) - g.frame_angle;
-                g.frame_flip = !g.frame_flip;
+                *angle_of = 2.0 * d.y.atan2(d.x) - *angle_of;
+                *flip = !*flip;
             }
             Self::Translate(_) => {}
         }
-        g.frame_angle = crate::image::wrap_angle(g.frame_angle);
+        *angle_of = crate::image::wrap_angle(*angle_of);
     }
 
     /// Reflections reverse orientation, so a counter-clockwise arc must swap

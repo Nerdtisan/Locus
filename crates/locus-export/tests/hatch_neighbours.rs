@@ -84,6 +84,7 @@ fn neighbouring_hatched_regions_report_no_duplicates() {
                     fill: Fill::Colour([0, 0, 0]),
                     opacity: 1.0,
                     gradient: Some(Box::new(g)),
+                    halftone: None,
                 }),
             })
             .unwrap();
