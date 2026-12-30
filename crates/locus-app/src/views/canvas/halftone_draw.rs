@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Rect};
 use locus_doc::gradient::Frame;
-use locus_doc::halftone::Halftone;
+use locus_doc::halftone::{DotPattern, Halftone};
 use locus_geom::{Aabb, Vec2};
 use locus_region::{Area, Loop, RegionKey};
 use std::collections::BTreeMap;
@@ -231,6 +231,71 @@ impl AppState {
         next
     }
 
+    /// What cutting the holes of the regions `keys` comes to, for the line
+    /// under the tick box. `None` while none of them asks for holes.
+    pub(crate) fn hole_counts(
+        &self,
+        ctx: &egui::Context,
+        keys: &[RegionKey],
+    ) -> Option<HoleCounts> {
+        let shown = self.halftones(ctx);
+        let stamp = (shown.stamp, shown.preview.clone(), keys.to_vec());
+        let id = egui::Id::unique("locus.halftone.holes");
+        if let Some(kept) = ctx.data(|d| d.get_temp::<Arc<(HoleStamp, Option<HoleCounts>)>>(id))
+            && kept.0 == stamp
+        {
+            return kept.1;
+        }
+        let doc = self.doc.sketcher.document();
+        let mut counts: Option<HoleCounts> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for k in keys {
+            let key = self.piece_key(k);
+            let Some(s) = shown.by_key.get(&key) else {
+                continue;
+            };
+            let h = &s.dots.halftone;
+            if !h.cut_holes || !seen.insert(key) {
+                continue;
+            }
+            let c = counts.get_or_insert_default();
+            let rule = self
+                .region(k)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|l| doc.layer(l))
+                .and_then(|l| locus_export::halftone::hole_rule(&l.operation, h.keep));
+            let Some(rule) = rule else {
+                c.other_layers = true;
+                continue;
+            };
+            if s.refused.is_some() {
+                continue;
+            }
+            match locus_export::halftone::holes(&s.dots.area, h, &s.dots.frame, rule) {
+                Ok(made) => {
+                    c.cutting = true;
+                    if made.smaller > 0 {
+                        c.kept = match c.kept {
+                            None => Some((h.keep, h.keep)),
+                            Some((a, b)) => Some((a.min(h.keep), b.max(h.keep))),
+                        };
+                    }
+                    if h.pattern == DotPattern::Line {
+                        c.slots += made.loops.len();
+                    } else {
+                        c.holes += made.loops.len();
+                    }
+                    c.small += made.small;
+                    c.edge += made.edge;
+                    c.smaller += made.smaller;
+                }
+                Err(why) => c.refused = Some(why),
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
+        counts
+    }
+
     fn make_halftones(
         &self,
         stamp: u64,
@@ -300,10 +365,72 @@ impl AppState {
     }
 }
 
+type HoleStamp = (u64, Vec<(RegionKey, Halftone)>, Vec<RegionKey>);
+
+/// The holes of the selected halftones.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct HoleCounts {
+    pub holes: usize,
+    pub slots: usize,
+    pub small: usize,
+    pub edge: usize,
+    pub smaller: usize,
+    /// The least and most asked to be kept by those with smaller ones.
+    pub kept: Option<(f64, f64)>,
+    /// Some region's layer cuts holes.
+    pub cutting: bool,
+    /// Some region's layer doesn't.
+    pub other_layers: bool,
+    /// Why a region that should be cut has no holes.
+    pub refused: Option<Refused>,
+}
+
+impl HoleCounts {
+    /// The lines said under the tick box.
+    pub(crate) fn said(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.cutting {
+            let many = |n: usize, one: &str| {
+                let s = if n == 1 { "" } else { "s" };
+                format!("{n} {one}{s}")
+            };
+            out.push(match (self.holes, self.slots) {
+                (holes, 0) => format!("{} to cut.", many(holes, "hole")),
+                (0, slots) => format!("{} to cut.", many(slots, "slot")),
+                (holes, slots) => format!(
+                    "{} and {} to cut.",
+                    many(holes, "hole"),
+                    many(slots, "slot")
+                ),
+            });
+            if self.smaller > 0 {
+                let kept = self.kept.into_iter().flat_map(|(a, b)| [a, b]);
+                let why = locus_export::halftone::to_keep(kept);
+                out.push(format!("{} cut smaller than shown, {why}.", self.smaller));
+            }
+            if self.small > 0 {
+                out.push(format!("{} too small to cut, left out.", self.small));
+            }
+            if self.edge > 0 {
+                out.push(format!("{} left out at the edge.", self.edge));
+            }
+        }
+        if let Some(why) = self.refused {
+            let why = why.to_string();
+            let mut rest = why.chars();
+            let first: String = rest.by_ref().take(1).flat_map(char::to_uppercase).collect();
+            out.push(format!("{first}{}.", rest.as_str()));
+        }
+        if self.other_layers {
+            out.push("Holes are cut only on Cut and Drag knife layers.".to_owned());
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use locus_doc::halftone::DotPattern;
 
     fn area_of(points: &[Vec2], triangles: &[[u32; 3]]) -> f64 {
         triangles

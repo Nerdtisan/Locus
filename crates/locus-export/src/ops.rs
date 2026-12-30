@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 /// Applies every layer's operation transform.
 pub fn apply_operations(model: &mut ExportModel) {
     for layer in &mut model.layers {
+        holes(layer);
         match layer.operation {
             Operation::Cut(p) if p.compensation != Compensation::None && p.kerf_width > 0.0 => {
                 kerf(layer, p.kerf_width / 2.0, p.compensation);
@@ -212,6 +213,67 @@ fn kerf(layer: &mut ExportLayer, half: f64, comp: Compensation) {
         out.extend(r.loops.iter().map(path_of));
     }
     layer.paths = out;
+}
+
+/// Kerf or blade offset for a halftone's holes (#1043). Each is a hole, so
+/// none needs its depth worked out: `Outside` shrinks them all, `Inside`
+/// grows them all.
+fn holes(layer: &mut ExportLayer) {
+    match layer.operation {
+        Operation::Cut(p) if p.compensation != Compensation::None && p.kerf_width > 0.0 => {
+            let half = p.kerf_width / 2.0;
+            let by = if p.compensation == Compensation::Outside {
+                -half
+            } else {
+                half
+            };
+            for region in &mut layer.holes {
+                *region = region.iter().flat_map(|h| offset_hole(h, by)).collect();
+            }
+        }
+        Operation::DragKnife(p) if p.blade_offset > 0.0 => {
+            for h in layer.holes.iter_mut().flatten() {
+                *h = blade_path(h, p.blade_offset);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn offset_hole(hole: &ExportPath, by: f64) -> Vec<ExportPath> {
+    if let [
+        PathSeg {
+            entity,
+            shape: Shape::Circle(c),
+            reversed,
+        },
+    ] = hole.segs[..]
+    {
+        let radius = c.radius + by;
+        return (radius > 0.0)
+            .then(|| ExportPath {
+                segs: vec![PathSeg {
+                    entity,
+                    shape: Shape::Circle(Circle {
+                        center: c.center,
+                        radius,
+                    }),
+                    reversed,
+                }],
+                closed: true,
+                paint: hole.paint.clone(),
+            })
+            .into_iter()
+            .collect();
+    }
+    let area = Area {
+        loops: vec![loop_of(hole)],
+    };
+    locus_region::offset(&area, by, Join::Round)
+        .loops
+        .iter()
+        .map(path_of)
+        .collect()
 }
 
 // ── Drag-knife blade offset (#174) ──────────────────────────────────────

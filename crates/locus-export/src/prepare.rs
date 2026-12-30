@@ -11,12 +11,13 @@ use crate::covered::{LeaveOut, Rule, work_out};
 use crate::fix::{Fix, autofix};
 use crate::ops::apply_operations;
 use crate::order::order;
-use crate::pipeline::{ExportModel, GradientsAs, Reach};
+use crate::pipeline::{ExportLayer, ExportModel, ExportPath, GradientsAs, Reach};
 use crate::profile::{MachineKind, MachineProfile};
 use crate::validate::{Issue, IssueKind, Report, Severity, covered_note, validate_counted};
 use locus_doc::{Document, LayerId};
+use locus_geom::Aabb;
 use locus_region::Area;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Result of preparing a document for export.
 #[derive(Debug, Clone, PartialEq)]
@@ -228,7 +229,9 @@ pub fn prepare_export(
     if leave_out != LeaveOut::Nothing {
         report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
     }
+    hole_issues(&model, &mut report.issues);
     order(&mut model);
+    model.place_holes();
     Prepared {
         model,
         fixes,
@@ -239,6 +242,163 @@ pub fn prepare_export(
         left_under,
         under,
         searched: searched.map(std::sync::Arc::new),
+    }
+}
+
+/// Above this many holes in one file, the export warns (#1043). It never
+/// blocks.
+pub const MANY_HOLES: usize = 1000;
+
+/// The layer's other lines that cross a hole (#1043): an open line, a
+/// letter or another shape's line that ends inside a halftone. Holes aren't
+/// compared with each other, which can't cross.
+fn crossed_holes(l: &ExportLayer) -> Option<Issue> {
+    let mut holes: Vec<(Aabb, &ExportPath)> = l
+        .holes
+        .iter()
+        .flatten()
+        .filter_map(|h| Some((h.bbox()?, h)))
+        .collect();
+    holes.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+    let widest = holes
+        .iter()
+        .map(|(b, _)| b.max.x - b.min.x)
+        .fold(0.0, f64::max);
+    let mut crossed = BTreeSet::new();
+    let mut entities = Vec::new();
+    for seg in l.paths.iter().flat_map(|p| &p.segs) {
+        for piece in seg.shape.pieces() {
+            let at = piece.bbox();
+            let from = holes.partition_point(|(b, _)| b.min.x < at.min.x - widest);
+            for (i, (b, hole)) in holes.iter().enumerate().skip(from) {
+                if b.min.x > at.max.x {
+                    break;
+                }
+                let apart = b.max.x < at.min.x || b.min.y > at.max.y || b.max.y < at.min.y;
+                if !apart
+                    && hole
+                        .segs
+                        .iter()
+                        .any(|s| !s.shape.intersections(&piece).is_empty())
+                {
+                    crossed.insert(i);
+                    entities.push(seg.entity);
+                }
+            }
+        }
+    }
+    entities.sort_unstable();
+    entities.dedup();
+    let n = crossed.len();
+    let s = if n == 1 { "" } else { "s" };
+    (n > 0).then(|| Issue {
+        severity: Severity::Warning,
+        kind: IssueKind::SelfIntersection,
+        layer: l.id,
+        entities,
+        message: format!("lines cross {n} halftone hole{s} or slot{s}"),
+    })
+}
+
+/// What the holes of halftones come to, and which dots are missing from them,
+/// by layer (#1043). Called while the holes are still apart from the paths.
+fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
+    let all: usize = model
+        .layers
+        .iter()
+        .flat_map(|l| &l.holes)
+        .map(Vec::len)
+        .sum();
+    for l in &model.layers {
+        if l.hole_notes.is_empty() {
+            continue;
+        }
+        if let Some(issue) = crossed_holes(l) {
+            issues.push(issue);
+        }
+        let kind = |slots: bool, holes: bool| match (slots, holes) {
+            (true, false) => "slots",
+            (true, true) => "holes and slots",
+            _ => "holes",
+        };
+        let what = kind(
+            l.hole_notes.iter().any(|n| n.slots),
+            l.hole_notes.iter().any(|n| !n.slots),
+        );
+        let mut say = |severity, message| {
+            issues.push(Issue {
+                severity,
+                kind: IssueKind::HalftoneHoles,
+                layer: l.id,
+                entities: l
+                    .hole_notes
+                    .iter()
+                    .flat_map(|n| n.entities.iter().copied())
+                    .collect(),
+                message,
+            });
+        };
+        let count: usize = l.holes.iter().map(Vec::len).sum();
+        if all > MANY_HOLES && count > 0 {
+            let length: f64 = l
+                .holes
+                .iter()
+                .flatten()
+                .flat_map(|p| &p.segs)
+                .map(|s| s.shape.length())
+                .sum();
+            say(
+                Severity::Warning,
+                format!(
+                    "{} halftone {what}, {:.1} m of cutting",
+                    count,
+                    length / 1000.0
+                ),
+            );
+        }
+        for (slots, one) in [(false, "dot"), (true, "slot")] {
+            let small: usize = l
+                .hole_notes
+                .iter()
+                .filter(|n| n.slots == slots)
+                .map(|n| n.small)
+                .sum();
+            if small > 0 {
+                let s = if small == 1 { "" } else { "s" };
+                say(
+                    Severity::Warning,
+                    format!("{small} halftone {one}{s} left out: too small to cut"),
+                );
+            }
+        }
+        // By design, so only said: what the file differs from the screen by.
+        let edge: usize = l.hole_notes.iter().map(|n| n.edge).sum();
+        if edge > 0 {
+            say(
+                Severity::Info,
+                format!(
+                    "{edge} halftone dot{} left out to keep a solid edge",
+                    if edge == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        let smaller: usize = l.hole_notes.iter().map(|n| n.smaller).sum();
+        if smaller > 0 {
+            let notes = l.hole_notes.iter().filter(|n| n.smaller > 0);
+            let why = crate::halftone::to_keep(notes.map(|n| n.keep));
+            say(
+                Severity::Info,
+                format!(
+                    "{smaller} halftone {} cut smaller than shown, {why}",
+                    if smaller == 1 {
+                        // "holes" or "slots"; of both, either.
+                        what.split(' ').next().unwrap_or(what).trim_end_matches('s')
+                    } else {
+                        what
+                    }
+                ),
+            );
+        }
     }
 }
 
