@@ -11225,6 +11225,36 @@ mod clicks {
             );
         }
 
+        /// #1043: no holes fit, so the reason is said instead of a count.
+        #[test]
+        fn keeping_as_much_as_the_spacing_says_there_is_no_room_for_holes() {
+            let (mut rig, [a, _]) = rig();
+            let mut fill = stored(&rig, &a);
+            let h = fill.halftone.as_mut().unwrap();
+            h.cut_holes = true;
+            h.keep = h.spacing;
+            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![a.clone()],
+                fill: Some(fill),
+            }));
+            assert!(rig.app.state.apply_reporting(&locus_doc::Command::SetLayerProps {
+                id: locus_doc::Document::default_layer(),
+                props: locus_doc::LayerProps {
+                    operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                    ..Default::default()
+                },
+            }));
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let (_, said) = read(&mut rig);
+            assert!(
+                said.iter().any(|s| s.starts_with("No room for holes: make")),
+                "{said:?}"
+            );
+            assert!(!said.iter().any(|s| s.ends_with(" to cut.")), "{said:?}");
+        }
+
         #[test]
         fn two_drags_are_two_steps_and_another_selection_keeps_the_first() {
             let (mut rig, [a, b]) = rig();

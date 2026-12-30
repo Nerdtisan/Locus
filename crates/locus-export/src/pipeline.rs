@@ -1223,8 +1223,7 @@ impl ExportModel {
                 message,
             };
             let dots = others(l.id, true);
-            // A lines-only file can still have them as holes.
-            let dots = (dots > 0 && (tick || !lines_only)).then(|| {
+            let dots = (dots > 0).then(|| {
                 let (areas, their) = if dots == 1 {
                     ("halftone", "its dots")
                 } else {
@@ -1245,7 +1244,9 @@ impl ExportModel {
                         "only the outline is cut. Tick Cut dots out as holes to cut them."
                             .to_owned()
                     }
-                    (false, _) => format!(
+                    // Draw wouldn't keep them in a lines-only file.
+                    (false, true) => "only the outline is there.".to_owned(),
+                    (false, false) => format!(
                         "because the layer is {}. To export them, change the layer to Draw.",
                         l.operation.kind().name()
                     ),

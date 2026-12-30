@@ -271,16 +271,19 @@ impl AppState {
             if s.refused.is_some() {
                 continue;
             }
-            c.cutting = true;
-            if let Ok(made) = locus_export::halftone::holes(&s.dots.area, h, &s.dots.frame, rule) {
-                if h.pattern == DotPattern::Line {
-                    c.slots += made.loops.len();
-                } else {
-                    c.holes += made.loops.len();
+            match locus_export::halftone::holes(&s.dots.area, h, &s.dots.frame, rule) {
+                Ok(made) => {
+                    c.cutting = true;
+                    if h.pattern == DotPattern::Line {
+                        c.slots += made.loops.len();
+                    } else {
+                        c.holes += made.loops.len();
+                    }
+                    c.small += made.small;
+                    c.edge += made.edge;
+                    c.smaller += made.smaller;
                 }
-                c.small += made.small;
-                c.edge += made.edge;
-                c.smaller += made.smaller;
+                Err(why) => c.refused = Some(why),
             }
         }
         ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
@@ -359,7 +362,7 @@ impl AppState {
 type HoleStamp = (u64, Vec<(RegionKey, Halftone)>, Vec<RegionKey>);
 
 /// The holes of the selected halftones.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct HoleCounts {
     pub holes: usize,
     pub slots: usize,
@@ -370,6 +373,8 @@ pub(crate) struct HoleCounts {
     pub cutting: bool,
     /// Some region's layer doesn't.
     pub other_layers: bool,
+    /// Why a region that should be cut has no holes.
+    pub refused: Option<Refused>,
 }
 
 impl HoleCounts {
@@ -399,6 +404,12 @@ impl HoleCounts {
             if self.edge > 0 {
                 out.push(format!("{} left out at the edge.", self.edge));
             }
+        }
+        if let Some(why) = self.refused {
+            let why = why.to_string();
+            let mut rest = why.chars();
+            let first: String = rest.by_ref().take(1).flat_map(char::to_uppercase).collect();
+            out.push(format!("{first}{}.", rest.as_str()));
         }
         if self.other_layers {
             out.push("Holes are cut only on Cut and Drag knife layers.".to_owned());

@@ -57,6 +57,8 @@ pub enum Refused {
     /// Not one dot [`MIN_DOT`] wide can stand at this spacing and angle
     /// without touching the next.
     NoRoom,
+    /// Holes (#1043): what is kept between them leaves none that wide.
+    NoRoomForHoles,
 }
 
 impl From<TooManyDots> for Refused {
@@ -70,6 +72,9 @@ impl std::fmt::Display for Refused {
         match self {
             Self::TooMany(e) => e.fmt(f),
             Self::NoRoom => f.write_str("no dots fit at this spacing and angle"),
+            Self::NoRoomForHoles => f.write_str(
+                "no room for holes: make the spacing larger or keep less between them",
+            ),
         }
     }
 }
@@ -407,7 +412,7 @@ pub fn holes(area: &Area, h: &Halftone, frame: &Frame, rule: HoleRule) -> Result
     }
     let limit = h.limit_with_gap(rule.gap);
     if limit < MIN_DOT {
-        return Err(Refused::NoRoom);
+        return Err(Refused::NoRoomForHoles);
     }
     let shown = h.dot_limit();
     let Some(Laid {

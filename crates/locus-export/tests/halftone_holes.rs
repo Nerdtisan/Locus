@@ -393,6 +393,24 @@ fn a_line_ending_inside_the_halftone_is_said_to_cross_its_holes() {
     assert!(said.contains("cross 5 halftone holes"), "{said}");
 }
 
+#[test]
+fn no_room_for_holes_is_not_called_too_many_dots() {
+    let mut h = dots(2.0, 1.0);
+    h.keep = 2.0;
+    let p = made(&disc(20.0, h, cut(0.0, Compensation::None)));
+    let said: Vec<_> = p
+        .report
+        .issues
+        .iter()
+        .filter(|i| i.kind == IssueKind::HalftoneDots)
+        .map(|i| i.message.as_str())
+        .collect();
+    assert_eq!(
+        said,
+        ["halftone left out: no room for holes: make the spacing larger or keep less between them"]
+    );
+}
+
 /// Figures for #1043, not a check: run with
 /// `cargo test --release -p locus-export --test halftone_holes -- --ignored --nocapture`.
 #[test]

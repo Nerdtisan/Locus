@@ -356,10 +356,7 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
                 ),
             );
         }
-        for (slots, said) in [
-            (false, "halftone dots left out: too small to cut"),
-            (true, "halftone slots left out: too small to cut"),
-        ] {
+        for (slots, one) in [(false, "dot"), (true, "slot")] {
             let small: usize = l
                 .hole_notes
                 .iter()
@@ -367,7 +364,11 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
                 .map(|n| n.small)
                 .sum();
             if small > 0 {
-                say(Severity::Warning, format!("{small} {said}"));
+                let s = if small == 1 { "" } else { "s" };
+                say(
+                    Severity::Warning,
+                    format!("{small} halftone {one}{s} left out: too small to cut"),
+                );
             }
         }
         // By design, so only said: what the file differs from the screen by.
@@ -375,14 +376,25 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
         if edge > 0 {
             say(
                 Severity::Info,
-                format!("{edge} halftone dots left out to keep a solid edge"),
+                format!(
+                    "{edge} halftone dot{} left out to keep a solid edge",
+                    if edge == 1 { "" } else { "s" }
+                ),
             );
         }
         let smaller: usize = l.hole_notes.iter().map(|n| n.smaller).sum();
         if smaller > 0 {
             say(
                 Severity::Info,
-                format!("{smaller} halftone {what} cut smaller than shown"),
+                format!(
+                    "{smaller} halftone {} cut smaller than shown",
+                    if smaller == 1 {
+                        // "holes" or "slots"; of both, either.
+                        what.split(' ').next().unwrap_or(what).trim_end_matches('s')
+                    } else {
+                        what
+                    }
+                ),
             );
         }
     }
