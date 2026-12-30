@@ -479,7 +479,6 @@ fn a_line_across_a_joined_shape_leaves_it_as_it_was() {
     let before: Vec<_> = points.iter().map(|&(x, y)| colours_at(&s, x, y)).collect();
     across(&mut s);
     let after: Vec<_> = points.iter().map(|&(x, y)| colours_at(&s, x, y)).collect();
-    println!("JOINED before {before:?} after {after:?}");
     assert_eq!(before, [vec![], vec![], vec![RED], vec![RED]]);
     assert_eq!(after, before);
 }

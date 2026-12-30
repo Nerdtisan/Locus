@@ -340,24 +340,46 @@ fn near(a: Aabb, b: Aabb) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use locus_geom::Vec2;
     use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
 
-    use crate::command::Command;
+    use crate::command::{Command, LayerProps};
+    use crate::layer_links::RegionLinks;
     use crate::region_fill::RegionFill;
-    use crate::{Document, EntityId, Geom, Sketcher};
+    use crate::{Document, EntityId, Geom, LayerId, Operation, Sketcher};
 
     thread_local! {
         /// Look at every painted fill and search whatever the edit changed.
         pub(super) static BROAD: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// What the random edits do, and each must be seen to happen.
+    const KINDS: [&str; 16] = [
+        "line",
+        "circle",
+        "open triangle",
+        "drag",
+        "delete",
+        "fill",
+        "undo",
+        "joined triangle",
+        "shared corner drag",
+        "arc",
+        "bezier",
+        "other layer",
+        "move to layer",
+        "layer change",
+        "link on",
+        "link off",
+    ];
+
     /// One random edit: what to do and where.
     #[derive(Debug, Clone, Copy)]
     struct Edit {
-        kind: u8,
+        kind: usize,
         a: (i8, i8),
         b: (i8, i8),
         which: u8,
@@ -365,7 +387,12 @@ mod tests {
 
     fn edit() -> impl Strategy<Value = Edit> {
         let at = || (-2i8..22, -2i8..17);
-        (0u8..7, at(), at(), any::<u8>()).prop_map(|(kind, a, b, which)| Edit { kind, a, b, which })
+        (0..KINDS.len(), at(), at(), any::<u8>()).prop_map(|(kind, a, b, which)| Edit {
+            kind,
+            a,
+            b,
+            which,
+        })
     }
 
     /// A step of 2 mm, so that curves often meet.
@@ -373,9 +400,9 @@ mod tests {
         Vec2::new(f64::from(x) * 2.0, f64::from(y) * 2.0)
     }
 
-    fn add(s: &mut Sketcher, geom: Geom) -> Option<EntityId> {
+    fn add_on(s: &mut Sketcher, layer: LayerId, geom: Geom) -> Option<EntityId> {
         s.apply(&Command::AddEntity {
-            layer: Document::default_layer(),
+            layer,
             construction: false,
             style: Default::default(),
             geom,
@@ -384,130 +411,251 @@ mod tests {
         .map(|a| a.entities[0])
     }
 
-    fn line(s: &mut Sketcher, a: Vec2, b: Vec2) {
-        if a == b {
-            return;
-        }
-        let p = add(s, Geom::Point { pos: a }).unwrap();
-        let q = add(s, Geom::Point { pos: b }).unwrap();
-        add(s, Geom::Line { start: p, end: q });
+    fn point(s: &mut Sketcher, layer: LayerId, pos: Vec2) -> Option<EntityId> {
+        add_on(s, layer, Geom::Point { pos })
     }
 
-    fn circle(s: &mut Sketcher, at: Vec2, radius: f64) {
-        let center = add(s, Geom::Point { pos: at }).unwrap();
-        add(s, Geom::Circle { center, radius });
+    fn line(s: &mut Sketcher, layer: LayerId, a: Vec2, b: Vec2) -> bool {
+        if a == b {
+            return false;
+        }
+        let (Some(start), Some(end)) = (point(s, layer, a), point(s, layer, b)) else {
+            return false;
+        };
+        add_on(s, layer, Geom::Line { start, end }).is_some()
+    }
+
+    fn circle(s: &mut Sketcher, layer: LayerId, at: Vec2, radius: f64) -> bool {
+        point(s, layer, at)
+            .and_then(|center| add_on(s, layer, Geom::Circle { center, radius }))
+            .is_some()
+    }
+
+    /// Lines through `corners` that share their points.
+    fn joined(s: &mut Sketcher, layer: LayerId, corners: &[Vec2]) -> bool {
+        let p: Vec<EntityId> = corners
+            .iter()
+            .filter_map(|&c| point(s, layer, c))
+            .collect();
+        p.len() == corners.len()
+            && (0..p.len()).all(|i| {
+                let (start, end) = (p[i], p[(i + 1) % p.len()]);
+                add_on(s, layer, Geom::Line { start, end }).is_some()
+            })
+    }
+
+    /// A quarter circle about `at`, from the right round to the top.
+    fn arc(s: &mut Sketcher, layer: LayerId, at: Vec2, radius: f64) -> bool {
+        let (Some(center), Some(start), Some(end)) = (
+            point(s, layer, at),
+            point(s, layer, at + Vec2::new(radius, 0.0)),
+            point(s, layer, at + Vec2::new(0.0, radius)),
+        ) else {
+            return false;
+        };
+        add_on(s, layer, Geom::Arc { center, start, end }).is_some()
+    }
+
+    fn bezier(s: &mut Sketcher, layer: LayerId, a: Vec2, b: Vec2) -> bool {
+        if a == b {
+            return false;
+        }
+        let out = Vec2::new(0.0, 8.0);
+        let p: Vec<EntityId> = [a, a + out, b + out, b]
+            .into_iter()
+            .filter_map(|c| point(s, layer, c))
+            .collect();
+        let [start, start_ctrl, end_ctrl, end] = p[..] else {
+            return false;
+        };
+        let geom = Geom::Bezier {
+            start,
+            start_ctrl,
+            end_ctrl,
+            end,
+        };
+        add_on(s, layer, geom).is_some()
     }
 
     /// Fills the area at `p`, if there is one.
-    fn fill(s: &mut Sketcher, p: Vec2) {
+    fn fill(s: &mut Sketcher, p: Vec2) -> bool {
         let Some(key) = s
             .regions()
             .iter()
             .find(|r| r.contains(p))
             .map(|r| r.key.clone())
         else {
-            return;
+            return false;
         };
-        let _ = s.apply(&Command::SetRegionFill {
+        s.apply(&Command::SetRegionFill {
             regions: vec![key],
             fill: Some(RegionFill::colour([200, 0, 0])),
-        });
+        })
+        .is_ok()
     }
 
-    /// A filled plate with two holes and two small filled squares beside it.
+    fn corners(x: f64, y: f64, w: f64, h: f64) -> [Vec2; 4] {
+        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| Vec2::new(x, y))
+    }
+
+    /// A filled plate with two holes and two small filled squares beside it,
+    /// one of them joined corner to corner, and a filled square on a second
+    /// layer.
     fn start() -> Sketcher {
         let mut s = Sketcher::new(Document::new());
-        let square = |s: &mut Sketcher, x: f64, y: f64, w: f64, h: f64| {
-            let p = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
-            for i in 0..4 {
-                let (a, b) = (p[i], p[(i + 1) % 4]);
-                line(s, Vec2::new(a.0, a.1), Vec2::new(b.0, b.1));
-            }
-        };
-        square(&mut s, 0.0, 0.0, 40.0, 30.0);
-        circle(&mut s, Vec2::new(12.0, 14.0), 6.0);
-        circle(&mut s, Vec2::new(28.0, 14.0), 4.0);
-        square(&mut s, 50.0, 0.0, 6.0, 6.0);
-        square(&mut s, 50.0, 12.0, 6.0, 6.0);
-        // Lines drawn end to end share no points: fill by place.
-        fill(&mut s, Vec2::new(2.0, 2.0));
-        fill(&mut s, Vec2::new(53.0, 3.0));
-        fill(&mut s, Vec2::new(53.0, 15.0));
+        let first = Document::default_layer();
+        let second = s
+            .apply(&Command::AddLayer {
+                name: "Second".to_owned(),
+                colour: [0, 0, 200],
+                operation: Operation::Score,
+            })
+            .unwrap()
+            .layers[0];
+        let plate = corners(0.0, 0.0, 40.0, 30.0);
+        for i in 0..4 {
+            line(&mut s, first, plate[i], plate[(i + 1) % 4]);
+        }
+        circle(&mut s, first, Vec2::new(12.0, 14.0), 6.0);
+        circle(&mut s, first, Vec2::new(28.0, 14.0), 4.0);
+        let square = corners(50.0, 0.0, 6.0, 6.0);
+        for i in 0..4 {
+            line(&mut s, first, square[i], square[(i + 1) % 4]);
+        }
+        joined(&mut s, first, &corners(50.0, 12.0, 6.0, 6.0));
+        joined(&mut s, second, &corners(4.0, 34.0, 20.0, 12.0));
+        for p in [(2.0, 2.0), (53.0, 3.0), (53.0, 15.0), (6.0, 36.0)] {
+            assert!(fill(&mut s, Vec2::new(p.0, p.1)));
+        }
         s
     }
 
-    fn run(s: &mut Sketcher, e: Edit) {
-        let curves: Vec<EntityId> = s
-            .document()
-            .entities()
+    /// Does the edit; which of [`KINDS`] happened, if any did.
+    fn run(s: &mut Sketcher, e: Edit) -> Option<usize> {
+        let (mut curves, mut points) = (Vec::new(), Vec::new());
+        let mut uses = std::collections::BTreeMap::<EntityId, usize>::new();
+        for (id, x) in s.document().entities().iter() {
+            if matches!(x.geom, Geom::Point { .. }) {
+                points.push(id);
+            } else {
+                curves.push(id);
+                for p in super::points(&x.geom) {
+                    *uses.entry(p).or_default() += 1;
+                }
+            }
+        }
+        let shared: Vec<EntityId> = uses
             .iter()
-            .filter(|(_, x)| !matches!(x.geom, Geom::Point { .. }))
-            .map(|(id, _)| id)
+            .filter(|(_, n)| **n > 1)
+            .map(|(id, _)| *id)
             .collect();
-        let points: Vec<EntityId> = s
-            .document()
-            .entities()
-            .iter()
-            .filter(|(_, x)| matches!(x.geom, Geom::Point { .. }))
-            .map(|(id, _)| id)
-            .collect();
+        let layers = s.document().layer_order();
+        let first = Document::default_layer();
+        // An undo may have taken the second layer back.
+        let other = layers.iter().copied().find(|l| *l != first).unwrap_or(first);
+        let layer = layers[usize::from(e.which) % layers.len()];
         let pick = |v: &[EntityId]| v.get(usize::from(e.which) % v.len().max(1)).copied();
-        match e.kind {
-            0 => line(s, at(e.a), at(e.b)),
-            1 => circle(s, at(e.a), 1.0 + f64::from(e.which % 8)),
+        let radius = 1.0 + f64::from(e.which % 8);
+        let (a, b) = (at(e.a), at(e.b));
+        let corner = Vec2::new(a.x, b.y);
+        let drag = |s: &mut Sketcher, p: Option<EntityId>| {
+            p.is_some_and(|p| {
+                if s.begin_drag(p).is_err() {
+                    return false;
+                }
+                let moved = s.drag_to(a).is_ok();
+                s.end_drag().is_ok() && moved
+            })
+        };
+        let done = match e.kind {
+            0 => line(s, first, a, b),
+            1 => circle(s, first, a, radius),
             2 => {
-                let (a, b) = (at(e.a), at(e.b));
-                let c = Vec2::new(a.x, b.y);
-                line(s, a, b);
-                line(s, b, c);
-                line(s, c, a);
+                let l = line(s, first, a, b);
+                let m = line(s, first, b, corner);
+                let n = line(s, first, corner, a);
+                l && m && n
             }
-            3 => {
-                if let Some(p) = pick(&points)
-                    && s.begin_drag(p).is_ok()
-                {
-                    let _ = s.drag_to(at(e.a));
-                    s.end_drag().unwrap();
-                }
+            3 => drag(s, pick(&points)),
+            4 => pick(&curves).is_some_and(|id| s.apply(&Command::DeleteEntity { id }).is_ok()),
+            5 => fill(s, a),
+            6 => s.undo().is_ok(),
+            7 => a.x != b.x && a.y != b.y && joined(s, layer, &[a, b, corner]),
+            8 => drag(s, pick(&shared)),
+            9 => arc(s, layer, a, radius),
+            10 => bezier(s, layer, a, b),
+            11 => line(s, other, a, b),
+            12 => pick(&curves).is_some_and(|id| {
+                let to = if s.document().entity(id).map(|x| x.layer) == Some(first) {
+                    other
+                } else {
+                    first
+                };
+                s.apply(&Command::MoveToLayer {
+                    entities: vec![id],
+                    layer: to,
+                })
+                .is_ok()
+            }),
+            13 => {
+                let visible = s.document().layers().get(&layer).map(|l| !l.visible);
+                s.apply(&Command::SetLayerProps {
+                    id: layer,
+                    props: LayerProps {
+                        visible,
+                        ..LayerProps::default()
+                    },
+                })
+                .is_ok()
             }
-            4 => {
-                if let Some(id) = pick(&curves) {
-                    let _ = s.apply(&Command::DeleteEntity { id });
-                }
+            14 | 15 => {
+                let cut_by = if e.kind == 14 {
+                    layers.iter().copied().filter(|l| *l != layer).collect()
+                } else {
+                    Vec::new()
+                };
+                s.apply(&Command::SetLayerRegions {
+                    id: layer,
+                    links: RegionLinks {
+                        cut_by,
+                        knockout_by: Vec::new(),
+                    },
+                })
+                .is_ok()
             }
-            5 => fill(s, at(e.a)),
-            _ => {
-                let _ = s.undo();
-            }
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(96))]
-
-        /// Starting from what an edit changed finds what looking at every
-        /// fill does.
-        #[test]
-        fn the_narrow_search_answers_as_the_broad_one(
-            edits in proptest::collection::vec(edit(), 1..14),
-        ) {
-            let (mut narrow, mut broad) = (start(), start());
-            for e in edits {
-                run(&mut narrow, e);
-                BROAD.set(true);
-                run(&mut broad, e);
-                BROAD.set(false);
-                prop_assert_eq!(
-                    saved(&narrow),
-                    saved(&broad),
-                    "after {:?}",
-                    e
-                );
-            }
-        }
+            _ => false,
+        };
+        done.then_some(e.kind)
     }
 
     fn saved(s: &Sketcher) -> String {
         crate::file::save(s.document()).unwrap()
+    }
+
+    /// Starting from what an edit changed finds what looking at every fill
+    /// does.
+    #[test]
+    fn the_narrow_search_answers_as_the_broad_one() {
+        let seen = RefCell::new([0_usize; KINDS.len()]);
+        let edits = proptest::collection::vec(edit(), 1..14);
+        TestRunner::new(ProptestConfig::with_cases(96))
+            .run(&edits, |edits| {
+                let (mut narrow, mut broad) = (start(), start());
+                for e in edits {
+                    let done = run(&mut narrow, e);
+                    BROAD.set(true);
+                    run(&mut broad, e);
+                    BROAD.set(false);
+                    if let Some(k) = done {
+                        seen.borrow_mut()[k] += 1;
+                    }
+                    prop_assert_eq!(saved(&narrow), saved(&broad), "after {:?}", e);
+                }
+                Ok(())
+            })
+            .unwrap();
+        for (kind, n) in KINDS.iter().zip(seen.into_inner()) {
+            assert!(n > 0, "no {kind} happened");
+        }
     }
 }
