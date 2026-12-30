@@ -467,6 +467,36 @@ pub(crate) fn regions_following(
     out
 }
 
+/// The regions of `curves` alone, divided between layers as
+/// [`regions`] divides them: faces only, no letters and no booleans. For a
+/// look at part of a drawing (#1050).
+pub(crate) fn regions_among(doc: &Document, curves: Vec<Curve>) -> Vec<Region> {
+    let mut layers: std::collections::BTreeMap<crate::LayerId, Vec<Curve>> =
+        std::collections::BTreeMap::new();
+    for c in curves {
+        if let Some(e) = doc.entity(crate::EntityId::new(c.key)) {
+            layers.entry(e.layer).or_default().push(c);
+        }
+    }
+    let mut out = Vec::new();
+    for (layer, own) in &layers {
+        let rs = locus_region::detect(own);
+        let mut curves = own.clone();
+        for other in doc.cutters(*layer) {
+            curves.extend(layers.get(&other).into_iter().flatten().cloned());
+        }
+        if curves.len() == own.len() {
+            out.extend(rs);
+            continue;
+        }
+        curves.sort_by_key(|c| c.key);
+        crate::end_gaps::close(doc, &mut curves, &[], false);
+        out.extend(cut_pieces(doc, *layer, &curves, &rs));
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
 /// `layer`'s regions `own`, divided by every curve in `curves` (its own and
 /// its cutters'): the faces that lie inside its own regions.
 fn cut_pieces(

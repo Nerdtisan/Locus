@@ -89,22 +89,28 @@ pub(crate) fn check_key(k: &RegionKey) -> Result<(), DocError> {
 /// inside the middle of one of its outer edges.
 #[must_use]
 pub fn interior_point(r: &locus_region::Region) -> Option<locus_geom::Vec2> {
+    inside_edges(r).next()
+}
+
+/// [`interior_point`] by each outer edge of `r` that has one.
+pub(crate) fn inner_points(r: &locus_region::Region) -> Vec<locus_geom::Vec2> {
+    inside_edges(r).collect()
+}
+
+fn inside_edges(r: &locus_region::Region) -> impl Iterator<Item = locus_geom::Vec2> + '_ {
     let size = r
         .outer
         .bbox()
         .map_or(1.0, |b| (b.max.x - b.min.x).max(b.max.y - b.min.y));
-    for e in &r.outer.edges {
+    r.outer.edges.iter().filter_map(move |e| {
         let m = e.seg.at(0.5);
         // The outer loop runs counter-clockwise: the inside is on the left.
         let n = e.seg.tangent(0.5).perp();
-        for k in [1e-4, 1e-3, 1e-2] {
-            let p = m + n * (size * k);
-            if r.contains(p) {
-                return Some(p);
-            }
-        }
-    }
-    None
+        [1e-4, 1e-3, 1e-2]
+            .into_iter()
+            .map(|k| m + n * (size * k))
+            .find(|&p| r.contains(p))
+    })
 }
 
 /// The fills whose region can never come back (#592): one of the curves in
@@ -193,12 +199,29 @@ pub(crate) fn carry(
             .filter(|r| crate::regions::layer_of(doc, r) == layer && r.contains(p))
             .min_by(|a, b| a.area().abs().total_cmp(&b.area().abs()));
         if let Some(t) = target
+            // A "no fill" is not taken into an area a split fill would
+            // paint: what stays empty there is judged by what was (#1050).
+            // Carried on, a deleted hole's would blank the ring round it.
+            && (doc.region_fills.get(k).is_some_and(|f| f.painted().is_some())
+                || !in_split_fill(doc, &live, p))
             && taken.insert(t.key.clone())
         {
             out.push((k.clone(), t.key.clone()));
         }
     }
     out
+}
+
+/// Is `p` inside a painted region that the curves no longer make whole?
+fn in_split_fill(
+    doc: &Document,
+    live: &std::collections::BTreeSet<&RegionKey>,
+    p: locus_geom::Vec2,
+) -> bool {
+    doc.region_fills
+        .iter()
+        .filter(|(k, f)| !live.contains(k) && f.painted().is_some())
+        .any(|(k, _)| crate::regions::rebuild(doc, k).is_some_and(|r| r.contains(p)))
 }
 
 /// Fills of boolean results whose pieces an edit changed (#602). A result's

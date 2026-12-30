@@ -19,6 +19,7 @@ pub mod delete;
 mod depends;
 pub mod document;
 pub mod ellipse;
+mod empty_kept;
 mod end_gaps;
 pub mod entity;
 pub mod error;
