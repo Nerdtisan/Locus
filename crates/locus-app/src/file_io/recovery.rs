@@ -818,7 +818,8 @@ mod tests {
     }
 
     fn recovered(s: &Store) -> (String, usize) {
-        let (doc, _, missing) = crate::file_io::read_copy(&s.file("locus")).unwrap();
+        let read = crate::file_io::read_copy(&s.file("locus")).unwrap();
+        let (doc, missing) = (read.loaded.document, read.missing);
         (locus_doc::file::save(&doc).unwrap(), missing.pictures)
     }
 

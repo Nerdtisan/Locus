@@ -2524,6 +2524,18 @@ pub fn load_stored(
         .map(|(loaded, dropped, missing)| (loaded.document, dropped, missing))
 }
 
+/// [`load_stored`] for a caller that goes on to make a sketcher of it.
+///
+/// # Errors
+/// As [`load`].
+pub fn load_stored_to_open(
+    text: &str,
+    keep_svg: &dyn Fn(&str) -> bool,
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Result<(Loaded, usize, Missing), FileError> {
+    load_filled(text, keep_svg, Some(fetch))
+}
+
 /// [`save`], with each picture and SVG source handed to `keep` and only its
 /// name and length written (#935).
 ///

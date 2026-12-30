@@ -1632,24 +1632,34 @@ impl eframe::App for App {
         self.registry.sync_plugins(self.plugins.plugin_actions());
         // A short dialog is modal: the app behind it takes no keys (#642).
         crate::dialog::hold_keys(ui.ctx());
-        if !crate::dialog::modal_open(ui.ctx()) && self.state.view.profile_offer.is_none() {
+        if !crate::dialog::modal_open(ui.ctx())
+            && self.state.view.profile_offer.is_none()
+            && !self.files.is_opening()
+        {
             self.shortcuts(ui.ctx());
         }
         self.files
             .update(ui.ctx(), &mut self.state, &mut self.settings);
+        // Neither writes to a drawing that is being replaced (#1041).
         #[cfg(not(target_arch = "wasm32"))]
-        self.plugins
-            .windows(ui.ctx(), &mut self.state, &mut self.files);
+        if !self.files.is_opening() {
+            self.plugins
+                .windows(ui.ctx(), &mut self.state, &mut self.files);
+        }
         #[cfg(target_arch = "wasm32")]
-        {
+        if !self.files.is_opening() {
             self.plugins.windows(ui.ctx(), &mut self.state);
             self.plugins
                 .exchange(&mut self.files, &self.state, &self.settings);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.mcp.update(ui.ctx(), &mut self.state);
+        if !self.files.is_opening() {
+            self.mcp.update(ui.ctx(), &mut self.state);
+        }
         // A question that opens on this pass: nothing behind it acts (#844).
-        crate::dialog::block_a_new_question(ui, self.state.view.profile_offer.is_some());
+        // An opening drawing holds input back before its sign shows.
+        let waiting = self.state.view.profile_offer.is_some() || self.files.is_opening();
+        crate::dialog::block_a_new_question(ui, waiting);
         let tk = crate::theme::tokens(ui);
         egui::Panel::top("menu")
             .frame(crate::theme::bar(ui, tk.panel_2))

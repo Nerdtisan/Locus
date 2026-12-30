@@ -112,9 +112,19 @@ impl AppState {
 
     /// Replace the document (new / sample). Clears the undo history.
     pub fn load(&mut self, doc: Document) {
+        self.load_sketcher(Sketcher::new(doc), None);
+    }
+
+    /// [`Self::load`] with the sketcher and first scene a worker has made
+    /// (#1041).
+    pub(crate) fn load_made(&mut self, sketcher: Sketcher, scene: Scene) {
+        self.load_sketcher(sketcher, Some(scene));
+    }
+
+    fn load_sketcher(&mut self, sketcher: Sketcher, scene: Option<Scene>) {
         // Whatever was being placed goes with the drawing it was in.
         self.tools.placing = None;
-        self.doc.sketcher = Sketcher::new(doc);
+        self.doc.sketcher = sketcher;
         self.doc
             .sketcher
             .set_plugin_runner(self.doc.plugin_runner.clone());
@@ -137,7 +147,18 @@ impl AppState {
         // and its curves' arcs aren't held on to (#732).
         self.clear_machine();
         self.doc.stroke_mesh.get_mut().forget_fits();
-        self.rebuild();
+        match scene {
+            // Built with no handles, as nothing is selected yet.
+            Some(scene) => {
+                self.selection.handles.clear();
+                self.drop_old_history();
+                self.doc.scene_stamp += 1;
+                self.doc.scene = scene;
+                self.doc.regions_followup = false;
+                self.settle_scene(false);
+            }
+            None => self.rebuild(),
+        }
         // Re-fit, keeping whether it centres the origin (#366): the start-up
         // document (or a restored autosave) does; callers that open a file
         // ask for a content fit.
@@ -1167,23 +1188,20 @@ impl AppState {
     pub(crate) fn rebuild(&mut self) {
         self.drop_old_history();
         self.doc.scene_stamp += 1;
-        self.doc.scene = Scene::build_showing(
-            self.doc.sketcher.document(),
-            &self.doc.sketcher.state().fully_constrained,
-            &self.selection.handles,
-            self.view.display.construction,
-        );
         // Regions a stroke left to be worked out wait (#795); the rest of
         // this follows when they are ([`Self::finish_regions`]).
         let waiting = self.doc.sketcher.regions_pending();
         self.doc.regions_followup = waiting;
-        if !waiting {
-            self.doc.scene.add_results(
-                self.doc.sketcher.document(),
-                self.doc.sketcher.regions(),
-                self.doc.sketcher.replaced(),
-            );
-        }
+        self.doc.scene = built_scene(
+            &self.doc.sketcher,
+            &self.selection.handles,
+            self.view.display.construction,
+        );
+        self.settle_scene(waiting);
+    }
+
+    /// What follows a new scene.
+    fn settle_scene(&mut self, waiting: bool) {
         let scene = &self.doc.scene;
         self.selection
             .items
@@ -2069,6 +2087,26 @@ fn history_said(did: &str, label: &str, left: usize, what: &str) -> String {
         1 => format!("{did} {label}. 1 more to {what}"),
         n => format!("{did} {label}. {n} more to {what}"),
     }
+}
+
+/// The scene of `sketcher`'s drawing, with the handles of the Béziers in
+/// `handles`. The joined shapes' outlines are left out while their regions
+/// are still to be worked out (#795).
+pub(crate) fn built_scene(
+    sketcher: &Sketcher,
+    handles: &BTreeSet<EntityId>,
+    construction: bool,
+) -> Scene {
+    let mut scene = Scene::build_showing(
+        sketcher.document(),
+        &sketcher.state().fully_constrained,
+        handles,
+        construction,
+    );
+    if !sketcher.regions_pending() {
+        scene.add_results(sketcher.document(), sketcher.regions(), sketcher.replaced());
+    }
+    scene
 }
 
 #[cfg(test)]

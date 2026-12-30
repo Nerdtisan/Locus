@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! One piece of export work off the UI thread (#837).
+//! One piece of work off the UI thread: an export (#837) or an open (#1041).
 //!
 //! The desktop runs it on a thread of its own. The web build has none, so it
 //! runs on the second time it is asked for, after a frame has been drawn to
@@ -46,7 +46,7 @@ impl<T: Send + 'static> Job<T> {
         let ctx = ctx.clone();
         // A thread that can't start drops `tx`, which reads as `Died`.
         let _ = std::thread::Builder::new()
-            .name("locus-export".to_owned())
+            .name("locus-work".to_owned())
             .spawn(move || {
                 #[cfg(test)]
                 {
