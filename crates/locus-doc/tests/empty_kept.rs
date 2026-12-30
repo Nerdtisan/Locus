@@ -6,6 +6,7 @@
 
 use locus_doc::boolean::BooleanResult;
 use locus_doc::gradient::Gradient;
+use locus_doc::halftone::Halftone;
 use locus_doc::recipe::RecipeKind;
 use locus_doc::region_fill::{RegionFill, resolve};
 use locus_doc::{
@@ -534,6 +535,34 @@ fn a_gradient_ring_split_leaves_its_hole_empty() {
     assert_ring_split(&s);
     let fills = resolve(s.document(), s.regions());
     let passed = fills.iter().flatten().filter(|f| **f == gradient).count();
+    assert_eq!(passed, 2, "both halves of the ring");
+}
+
+#[test]
+fn a_halftone_ring_split_leaves_its_hole_empty() {
+    let mut s = Sketcher::new(Document::new());
+    rect(&mut s);
+    circle(&mut s, 20.0, 15.0, 6.0);
+    let halftone = RegionFill {
+        halftone: Some(Box::new(Halftone::default())),
+        ..RegionFill::colour(RED)
+    };
+    let key = s
+        .regions()
+        .iter()
+        .find(|r| r.contains(Vec2::new(2.0, 2.0)))
+        .unwrap()
+        .key
+        .clone();
+    s.apply(&Command::SetRegionFill {
+        regions: vec![key],
+        fill: Some(halftone.clone()),
+    })
+    .unwrap();
+    across(&mut s);
+    assert_ring_split(&s);
+    let fills = resolve(s.document(), s.regions());
+    let passed = fills.iter().flatten().filter(|f| **f == halftone).count();
     assert_eq!(passed, 2, "both halves of the ring");
 }
 
