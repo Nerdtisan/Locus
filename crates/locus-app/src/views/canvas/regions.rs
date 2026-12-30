@@ -15,6 +15,7 @@ use crate::render::{CASING_PT, FULL_LOOK_MAX, HALO_PT, HOVER_W, Palette, SELECTE
 use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
+use locus_doc::boolean::Idle;
 use locus_doc::recipe::RecipeKind;
 use locus_doc::shapes::Shapes;
 use locus_doc::{Boolean, BooleanId, Command, EntityId, LayerId};
@@ -175,6 +176,10 @@ const FILL_OVER_UNKNOWN: &str = "What was picked for this boolean isn't stored: 
 
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
+
+/// Said while setting up a subtract of what is already a hole (#1054).
+const ALREADY_A_HOLE: &str =
+    "This is already a hole in the shape you keep. Apply makes them one shape.";
 
 /// What to click next while setting a boolean up (#602).
 fn pick_prompt(op: BoolOp, picked: usize) -> &'static str {
@@ -779,12 +784,13 @@ impl AppState {
         }
     }
 
-    /// How many regions there are, as the last picture has them: for the
-    /// Browser's heading and the canvas description, which must not make a
+    /// How many regions can be selected (#1054), as the last picture has
+    /// them: for the Browser's heading and the canvas description, which must not make a
     /// stroke's regions be worked out in the frame it is released in (#795).
     /// They follow when the regions are worked out ([`Self::finish_regions`]).
     pub(crate) fn region_count(&self) -> usize {
-        self.doc.sketcher.regions_maybe_stale().regions().len()
+        let all = self.doc.sketcher.regions_maybe_stale().regions().len();
+        all.saturating_sub(self.doc.scene.replaced.regions.len())
     }
 
     /// The knockouts, as for [`Self::regions`].
@@ -816,25 +822,22 @@ impl AppState {
 
     /// The region under a world point. Regions are per layer (#457), so
     /// layers' regions may overlap: the active layer's wins, then the
-    /// innermost.
+    /// innermost. What a joined shape replaces is not there to be found
+    /// (#1054), except while a boolean's sources are picked (#602).
     pub(crate) fn region_at(&self, w: Vec2) -> Option<RegionKey> {
         let doc = self.doc.sketcher.document();
         // The layer See the result shows (#597), else the active one.
         let active = self.seen_result().unwrap_or(self.doc.active_layer);
-        // A boolean's result over its replaced sources (#602), except while
-        // picking sources for a boolean.
         let picking = self.selection.regions.combine.is_some();
         let replaced = &self.doc.scene.replaced;
         let face = self
             .regions()
             .iter()
-            .filter(|r| r.contains(w))
+            .filter(|r| r.contains(w) && (picking || !replaced.hides(&r.key)))
             .min_by(|a, b| {
-                let under = |r: &Region| !picking && replaced.hides(&r.key);
                 let off = |r: &Region| locus_doc::regions::layer_of(doc, r) != Some(active);
-                under(a)
-                    .cmp(&under(b))
-                    .then(off(a).cmp(&off(b)))
+                off(a)
+                    .cmp(&off(b))
                     .then(a.area().abs().total_cmp(&b.area().abs()))
             })
             .map(|r| r.key.clone())?;
@@ -961,12 +964,20 @@ impl AppState {
         rs.binary_search_by(|r| r.key.cmp(k)).ok().map(|i| &rs[i])
     }
 
-    /// Drop selected or picked regions that no longer exist.
+    /// Drop selected or picked regions that no longer exist, and from the
+    /// selection any that a joined shape now hides (#1054).
     pub(crate) fn retain_regions(&mut self) {
         let keys: BTreeSet<RegionKey> = self.regions().iter().map(|r| r.key.clone()).collect();
+        let hidden = &self.doc.scene.replaced;
         let ui = &mut self.selection.regions;
-        ui.selected.retain(|k| keys.contains(k));
-        if ui.hover.as_ref().is_some_and(|k| !keys.contains(k)) {
+        ui.selected
+            .retain(|k| keys.contains(k) && !hidden.hides(k));
+        let picking = ui.combine.is_some();
+        if ui
+            .hover
+            .as_ref()
+            .is_some_and(|k| !keys.contains(k) || !picking && hidden.hides(k))
+        {
             ui.hover = None;
         }
         if let Some(c) = &mut ui.combine {
@@ -1060,7 +1071,8 @@ impl AppState {
         }
     }
 
-    /// The stored booleans that cut nothing away (#706).
+    /// The stored booleans that cut nothing away because the sides are apart
+    /// (#706). A hole cut again is as meant, and says nothing (#1054).
     fn idle_booleans(&self) -> Arc<BTreeSet<BooleanId>> {
         let stamp = self.doc.scene_stamp;
         let mut kept = self.selection.regions.idle.borrow_mut();
@@ -1072,7 +1084,7 @@ impl AppState {
                     .document()
                     .booleans()
                     .iter()
-                    .filter(|(_, b)| b.cuts_nothing(self.regions(), s.cut_out()))
+                    .filter(|(_, b)| b.cuts_nothing(self.regions(), s.cut_out()) == Some(Idle::Apart))
                     .map(|(id, _)| *id)
                     .collect();
                 let ids = Arc::new(ids);
@@ -1313,12 +1325,13 @@ impl AppState {
         }
     }
 
-    /// Whether the subtract being set up would cut nothing away (#706). It
-    /// can still be applied: the shapes may be moved together later.
-    pub(crate) fn combine_cuts_nothing(&self) -> bool {
-        self.combine_recipe().is_some_and(|(_, b)| {
-            b.validate().is_ok() && b.cuts_nothing(self.regions(), self.doc.sketcher.cut_out())
-        })
+    /// Why the subtract being set up would cut nothing away (#706), if it
+    /// would. It can still be applied: the shapes may be moved together
+    /// later.
+    pub(crate) fn combine_cuts_nothing(&self) -> Option<Idle> {
+        let (_, b) = self.combine_recipe()?;
+        b.validate().ok()?;
+        b.cuts_nothing(self.regions(), self.doc.sketcher.cut_out())
     }
 
     pub(crate) fn finish_combine(&mut self) {
@@ -2084,11 +2097,8 @@ impl AppState {
             let shapes = self.shapes();
             let (op, picked) = (c.op, shapes.count(&c.tools));
             let kept = shapes.count(&c.targets.iter().cloned().collect());
-            let verb = if c.editing.is_some() {
-                "Editing"
-            } else {
-                "New"
-            };
+            let new = c.editing.is_none();
+            let verb = if new { "New" } else { "Editing" };
             ui.separator();
             ui.strong(format!("{verb} {}", op_name(op)));
             let (keep, cut) = sides(op);
@@ -2102,8 +2112,17 @@ impl AppState {
                 .filter(|_| picked > 0 || op == BoolOp::Union)
             {
                 ui.colored_label(ui.visuals().warn_fg_color, why);
-            } else if self.combine_cuts_nothing() {
-                ui.colored_label(ui.visuals().warn_fg_color, CUTS_NOTHING);
+            } else {
+                match self.combine_cuts_nothing() {
+                    Some(Idle::Apart) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, CUTS_NOTHING);
+                    }
+                    // Editing one, there is nothing to tell.
+                    Some(Idle::InHoles) if new => {
+                        ui.label(ALREADY_A_HOLE);
+                    }
+                    _ => {}
+                }
             }
             if op == BoolOp::Subtract
                 && ui
@@ -4260,6 +4279,101 @@ mod tests {
         assert!(!panel_text(&mut c).contains(CUTS_NOTHING));
     }
 
+    /// A square with a square hole drawn in it, and one more apart.
+    #[allow(clippy::unwrap_used)]
+    fn a_hole_and_one_apart() -> AppState {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [
+            (0.0, 0.0),
+            (60.0, 50.0),
+            (20.0, 20.0),
+            (30.0, 30.0),
+            (80.0, 0.0),
+            (90.0, 10.0),
+        ] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        assert_eq!(c.regions().len(), 3);
+        c
+    }
+
+    /// #1054: a subtract of what is already a hole says so while it is set
+    /// up, and nothing afterwards; with something apart as well it warns.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_subtract_of_a_hole_says_it_is_one() {
+        let mut c = a_hole_and_one_apart();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (ring, hole, apart) = (at(&c, 5.0, 5.0), at(&c, 25.0, 25.0), at(&c, 85.0, 5.0));
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(hole));
+        let text = panel_text(&mut c);
+        assert!(text.contains(ALREADY_A_HOLE), "{text}");
+        assert!(!text.contains(CUTS_NOTHING), "{text}");
+        c.combine_click(Some(apart.clone()));
+        let text = panel_text(&mut c);
+        assert!(text.contains(CUTS_NOTHING), "{text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "{text}");
+        c.combine_click(Some(apart));
+        assert_eq!(c.combine_blocker(), None);
+        c.finish_combine();
+        let text = panel_text(&mut c);
+        assert!(!text.contains(CUTS_NOTHING), "on its row: {text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "on its row: {text}");
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.edit_recipe(id);
+        let text = panel_text(&mut c);
+        assert!(!text.contains(CUTS_NOTHING), "editing: {text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "editing: {text}");
+    }
+
+    /// #1054: the area a joined shape hides is empty canvas: not found, not
+    /// counted, and out of the selection when an edit or Redo hides it.
+    /// While the boolean is edited, and with Keep sources, it is an area.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn what_a_joined_shape_hides_is_not_there() {
+        let mut c = a_hole_and_one_apart();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y));
+        let (ring, hole) = (at(&c, 5.0, 5.0).unwrap(), at(&c, 25.0, 25.0).unwrap());
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(hole.clone()));
+        c.finish_combine();
+        assert_eq!(at(&c, 25.0, 25.0), None);
+        assert!(at(&c, 5.0, 5.0).is_some());
+        assert_eq!(c.region_count(), 2);
+        assert_eq!(c.select_regions(false), 2);
+
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.edit_recipe(id);
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole.clone()));
+        c.cancel_combine();
+
+        c.clear_selection();
+        c.undo();
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole.clone()));
+        assert_eq!(c.region_count(), 3);
+        c.selection.regions.selected.insert(hole.clone());
+        c.selection.regions.hover = Some(hole.clone());
+        c.redo();
+        assert!(c.selection.regions.selected.is_empty());
+        assert_eq!(c.selection.regions.hover, None);
+
+        let mut result = c.document().boolean(id).unwrap().result.clone();
+        result.as_mut().unwrap().keep_sources = true;
+        c.apply_reporting(&Command::SetBooleanResult { id, result });
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole));
+    }
+
     /// #706: a stored boolean, or one a command brings (MCP, plugins), keeps
     /// the regions it names: loading, showing and editing it without a click
     /// change nothing in the file.
@@ -4357,7 +4471,7 @@ mod tests {
             println!("{what}: {:.2?}", t.elapsed() / 20);
         };
         time("why Apply waits", &|| drop(c.combine_blocker()));
-        time("cuts nothing", &|| assert!(!c.combine_cuts_nothing()));
+        time("cuts nothing", &|| assert!(c.combine_cuts_nothing().is_none()));
         time("hover", &|| drop(c.combine_pick(&at(&c, 12.0))));
     }
 }
