@@ -557,13 +557,17 @@ fn export_per_layer_writes_one_file_per_exported_layer() {
 /// build before `--leave-out-covered` existed (#931).
 const COVERED: [(&str, &[&str]); 6] = [
     ("plain.svg", &["--format", "svg"]),
-    ("plain.pdf", &["--format", "pdf"]),
+    ("plain.pdf", &["--format", "pdf", "--no-compress"]),
     ("plain.dxf", &["--format", "dxf"]),
     ("lightburn.svg", &["--profile", "lightburn"]),
     ("generic-dxf.dxf", &["--profile", "generic-dxf"]),
     (
         "machine.pdf",
-        &["--profile-file", "covered-pdf-profile.json"],
+        &[
+            "--profile-file",
+            "covered-pdf-profile.json",
+            "--no-compress",
+        ],
     ),
 ];
 
@@ -658,4 +662,48 @@ fn leave_out_covered_writes_what_the_window_writes() {
             "{name}"
         );
     }
+}
+
+/// A compressed PDF's streams inflated in place, up to its cross-reference
+/// table: what the same export writes uncompressed (#1045).
+fn inflated(file: &[u8]) -> Vec<u8> {
+    let find = |from: usize, what: &[u8]| {
+        file[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|at| from + at)
+    };
+    let mark = b"/Filter /FlateDecode /Length ";
+    let (mut out, mut from) = (Vec::new(), 0);
+    while let Some(at) = find(from, mark) {
+        let start = find(at, b"\nstream\n").unwrap() + 8;
+        let digits = file[at + mark.len()..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit());
+        let length = digits.fold(0, |n, d| n * 10 + usize::from(d - b'0'));
+        let data = &file[start..start + length];
+        let data = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+        out.extend_from_slice(&file[from..at]);
+        out.extend(format!("/Length {} >>\nstream\n", data.len()).bytes());
+        out.extend(data);
+        out.extend_from_slice(b"endstream");
+        from = start + length + b"\nendstream".len();
+    }
+    out.extend_from_slice(&file[from..]);
+    before_xref(&out)
+}
+
+fn before_xref(file: &[u8]) -> Vec<u8> {
+    let at = file.windows(6).rposition(|w| w == b"\nxref\n").unwrap();
+    file[..at].to_vec()
+}
+
+/// #1045: a PDF is compressed unless `--no-compress`, and inflates to the
+/// golden file's content.
+#[test]
+fn a_pdf_from_the_cli_is_compressed_by_default() {
+    let golden = std::fs::read(fixture("covered").join("plain.pdf")).unwrap();
+    let (small, _) = export_covered("plain.pdf", &["--format", "pdf"], &[]);
+    assert!(small.len() < golden.len());
+    assert_eq!(inflated(&small), before_xref(&golden));
 }

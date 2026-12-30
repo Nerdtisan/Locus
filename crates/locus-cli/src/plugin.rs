@@ -241,6 +241,7 @@ struct RunOpts {
     format: Option<String>,
     plugins_dir: Option<PathBuf>,
     force: bool,
+    no_compress: bool,
 }
 
 /// `locus-cli plugin run <plugin> [--params params.ron] --out out.svg`:
@@ -261,6 +262,7 @@ fn run_generator(args: &[String]) -> Result<(), CliError> {
             "--format" => o.format = Some(value("--format")?),
             "--plugins" => o.plugins_dir = Some(PathBuf::from(value("--plugins")?)),
             "--force" => o.force = true,
+            "--no-compress" => o.no_compress = true,
             s if s.starts_with("--") => {
                 return Err(CliError::Usage(format!("unknown option `{s}`")));
             }
@@ -277,12 +279,21 @@ fn run_generator(args: &[String]) -> Result<(), CliError> {
     let out = o
         .out
         .ok_or_else(|| CliError::Usage("--out is required".into()))?;
-    let registry = locus_export::Registry::builtin();
+    let mut registry = locus_export::Registry::builtin();
     let format = o.format.unwrap_or_else(|| {
         out.extension()
             .and_then(|e| e.to_str())
             .map_or_else(|| "svg".to_owned(), str::to_ascii_lowercase)
     });
+    // A PDF is compressed unless asked not to be, as `export` does (#1045).
+    if format == "pdf" {
+        let compress = !o.no_compress;
+        registry.register(Box::new(locus_export::PdfExporter { compress }));
+    } else if o.no_compress {
+        return Err(CliError::Usage(
+            "--no-compress applies to --format pdf only".into(),
+        ));
+    }
     if registry.get(&format).is_none() {
         return Err(CliError::Usage(format!(
             "unsupported format `{format}` (one of: {})",

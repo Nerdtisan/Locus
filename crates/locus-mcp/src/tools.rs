@@ -1353,6 +1353,11 @@ fn export(
             prepared.report.counts().errors
         )));
     }
+    // The registry's PDF writer is the plain one; `compress` picks (#1045).
+    let pdf = locus_export::PdfExporter {
+        compress: a.compress,
+    };
+    let exporter: &dyn locus_export::Exporter = if a.format == "pdf" { &pdf } else { exporter };
     let out = exporter
         .export(&prepared.model)
         .map_err(|e| ToolError::Export(e.to_string()))?;

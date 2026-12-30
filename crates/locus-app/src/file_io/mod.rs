@@ -2056,6 +2056,19 @@ impl FileIo {
                         {
                             act = Some(Do::Regrade);
                         }
+                        if panel.format == "pdf" {
+                            // Read when the file is written, so nothing is
+                            // prepared again for it.
+                            crate::theme::checkbox(
+                                ui,
+                                &mut settings.export_pdf_compress,
+                                "Compress the file (smaller)",
+                            )
+                            .on_hover_text(
+                                "The drawing looks the same. Untick for a program that can't \
+                                 read a compressed file.",
+                            );
+                        }
                 });
                 // A plugin format written in the background is one file.
                 let one_file = self.deferred.is(&panel.format);
@@ -4148,6 +4161,31 @@ mod tests {
         made!();
     }
 
+    /// #1045: the Export window's box picks the PDF writer; other formats
+    /// are untouched.
+    #[test]
+    fn the_pdf_compression_setting_picks_the_writer() {
+        let files = FileIo::new(&egui::Context::default(), None);
+        let mut settings = Settings::default();
+        assert!(settings.export_pdf_compress, "ticked to start with");
+        let model = locus_export::ExportModel::default();
+        for compress in [true, false] {
+            settings.export_pdf_compress = compress;
+            let made = files.writer("pdf", &settings).unwrap();
+            let want = if compress {
+                locus_export::to_pdf_model_compressed(&model)
+            } else {
+                locus_export::to_pdf_model(&model)
+            };
+            assert_eq!(made.export(&model).unwrap().bytes, want);
+            let svg = files.writer("svg", &settings).unwrap();
+            assert_eq!(
+                svg.export(&model).unwrap().bytes,
+                locus_export::to_svg_model(&model)
+            );
+        }
+    }
+
     /// #889: the Export window says how many coloured areas, on which
     /// layer, a file won't have; its labels can be reached and read.
     #[test]
@@ -5536,7 +5574,10 @@ mod tests {
                 format,
                 self.settings.export_gradients,
             );
-            let registry = locus_export::Registry::builtin();
+            let mut registry = locus_export::Registry::builtin();
+            // As the Export window's box has it (#1045).
+            let compress = self.settings.export_pdf_compress;
+            registry.register(Box::new(locus_export::PdfExporter { compress }));
             let exporter = registry.get(format).expect("built in");
             exporter.export(&prepared.model).expect("written").bytes
         }

@@ -1102,11 +1102,20 @@ fn input_held(ctx: &Context) -> bool {
 /// Leaves only what lets go of something: a key or button that went down
 /// before must not stay down. A button lets go away from every control, so
 /// that it clicks none, and the pointer then leaves, so that none looks
-/// hovered.
+/// hovered. A lifted or cancelled touch goes through the same way, or the
+/// finger or pen would stay down.
 fn take_away(events: &mut Vec<egui::Event>) {
     events.retain_mut(|e| match e {
         egui::Event::PointerButton {
             pressed: false,
+            pos,
+            ..
+        } => {
+            *pos = Pos2::new(-1.0e4, -1.0e4);
+            true
+        }
+        egui::Event::Touch {
+            phase: egui::TouchPhase::End | egui::TouchPhase::Cancel,
             pos,
             ..
         } => {
@@ -1495,6 +1504,40 @@ fn centred(parent: egui::Rect, size: Vec2) -> Pos2 {
 mod tests {
     use super::*;
     use crate::testutil::Cleared as _;
+
+    /// #1045: a finger or pen lifted while a drawing opens isn't left down,
+    /// and nothing else of the touch gets through.
+    #[test]
+    fn a_touch_that_ends_while_input_is_held_is_let_go() {
+        use egui::{Event, TouchPhase};
+        let at = Pos2::new(50.0, 50.0);
+        let touch = |id, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos: at,
+            force: None,
+        };
+        let mut fingers = crate::touch::Touches::default();
+        fingers.frame(&[touch(1, TouchPhase::Start), touch(2, TouchPhase::Start)]);
+        for end in [TouchPhase::End, TouchPhase::Cancel] {
+            let id = if end == TouchPhase::End { 1 } else { 2 };
+            let mut events = vec![
+                touch(3, TouchPhase::Start),
+                touch(id, TouchPhase::Move),
+                touch(id, end),
+            ];
+            take_away(&mut events);
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert!(matches!(
+                &events[0],
+                Event::Touch { phase, pos, .. } if *phase == end && pos.x < 0.0
+            ));
+            assert_eq!(events[1], Event::PointerGone);
+            fingers.frame(&events);
+        }
+        assert!(!fingers.any());
+    }
 
     #[test]
     fn a_window_opens_beside_what_it_is_about() {
