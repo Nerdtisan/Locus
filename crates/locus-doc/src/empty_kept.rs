@@ -113,12 +113,14 @@ pub(crate) fn kept_empty(
     let before = (layers || was != now).then(|| {
         let regions = regions_among(doc, was.into_iter().map(|c| c.0).collect());
         let fills = resolve(doc, &regions);
-        (regions, fills)
+        // Read now: the edit may delete the curves that say a layer.
+        let layers: Vec<_> = regions.iter().map(|r| layer_of(doc, r)).collect();
+        (regions, fills, layers)
     });
     for p in step {
         p.set(doc, true);
     }
-    let Some((before, painted)) = before else {
+    let Some((before, painted, layers)) = before else {
         return Vec::new();
     };
 
@@ -151,8 +153,11 @@ pub(crate) fn kept_empty(
                         && before
                             .iter()
                             .zip(&painted)
-                            .find(|(b, _)| layer_of(doc, b) == layer && b.contains(p))
-                            .is_some_and(|(_, f)| f.as_ref().is_none_or(|f| f.painted().is_none()))
+                            .zip(&layers)
+                            .find(|((b, _), l)| **l == layer && b.contains(p))
+                            .is_some_and(|((_, f), _)| {
+                                f.as_ref().is_none_or(|f| f.painted().is_none())
+                            })
                 })
         })
         .map(|(r, _)| (r.key.clone(), RegionFill::unfilled()))

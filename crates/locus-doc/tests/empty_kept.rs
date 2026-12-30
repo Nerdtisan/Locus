@@ -4,12 +4,16 @@
 //! it (#1050, SPEC §4).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use locus_doc::boolean::BooleanResult;
+use locus_doc::gradient::Gradient;
+use locus_doc::recipe::RecipeKind;
 use locus_doc::region_fill::{RegionFill, resolve};
 use locus_doc::{
-    Command, Constraint, Dimension, Document, EntityId, Geom, LayerId, Operation, RegionLinks,
-    Sketcher, modify,
+    Boolean, Command, Constraint, Dimension, Document, EntityId, Geom, LayerId, Operation,
+    RegionLinks, Sketcher, modify,
 };
 use locus_geom::Vec2;
+use locus_region::BoolOp;
 
 const RED: [u8; 3] = [200, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 200];
@@ -375,4 +379,175 @@ fn deferred_strokes_keep_the_hole_empty() {
         assert_eq!(&saved(&s), state);
         empty(&s);
     }
+}
+
+#[test]
+fn a_line_across_a_mirrored_ring_leaves_its_hole_empty() {
+    let (mut s, _) = ring();
+    let sources: Vec<EntityId> = s
+        .document()
+        .entities()
+        .iter()
+        .filter(|(_, e)| !matches!(e.geom, Geom::Point { .. }))
+        .map(|(id, _)| id)
+        .collect();
+    let [a, b, axis] = line(&mut s, (50.0, -30.0), (50.0, 60.0));
+    let _ = (a, b);
+    s.apply(&Command::SetConstruction {
+        entities: vec![axis],
+        construction: true,
+    })
+    .unwrap();
+    let mirror = s
+        .apply(&Command::AddRecipe {
+            kind: RecipeKind::Mirror { axis },
+            sources,
+        })
+        .unwrap()
+        .recipes[0];
+    s.apply(&Command::SetRecipeInclude {
+        id: mirror,
+        fill: true,
+        style: false,
+    })
+    .unwrap();
+    assert_eq!(seen(&s, 62.0, 2.0), Some(RED), "the copy is filled");
+    assert_eq!(seen(&s, 80.0, 15.0), None, "and its hole is not");
+    line(&mut s, (55.0, 15.0), (105.0, 15.0));
+    assert_eq!(seen(&s, 80.0, 18.0), None);
+    assert_eq!(seen(&s, 80.0, 12.0), None);
+    assert_eq!(seen(&s, 62.0, 25.0), Some(RED));
+    assert_eq!(seen(&s, 62.0, 5.0), Some(RED));
+}
+
+/// Every colour among the areas at (`x`, `y`): a joined shape lies over the
+/// faces it was made from.
+fn colours_at(s: &Sketcher, x: f64, y: f64) -> Vec<[u8; 3]> {
+    let regions = s.regions();
+    regions
+        .iter()
+        .zip(resolve(s.document(), regions))
+        .filter(|(r, _)| r.contains(Vec2::new(x, y)))
+        .filter_map(|(_, f)| f.and_then(|f| f.painted()))
+        .collect()
+}
+
+/// A joined shape's own fill is not judged here (#1050 changes nothing of
+/// it): its hole is as empty after a line across as before.
+#[test]
+fn a_line_across_a_joined_shape_leaves_it_as_it_was() {
+    let mut s = Sketcher::new(Document::new());
+    rect(&mut s);
+    circle(&mut s, 20.0, 15.0, 6.0);
+    let at = |s: &Sketcher, x, y| {
+        s.regions()
+            .iter()
+            .find(|r| r.contains(Vec2::new(x, y)))
+            .unwrap()
+            .key
+            .clone()
+    };
+    let (outer, disc) = (at(&s, 2.0, 2.0), at(&s, 20.0, 15.0));
+    let id = s
+        .apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: BoolOp::Subtract,
+                targets: vec![outer, disc.clone()],
+                tools: vec![disc],
+                result: Some(BooleanResult {
+                    style: Default::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        })
+        .unwrap()
+        .booleans[0];
+    s.apply(&Command::SetRegionFill {
+        regions: vec![locus_region::RegionKey {
+            bounds: vec![id.get()],
+            index: 0,
+        }],
+        fill: Some(RegionFill::colour(RED)),
+    })
+    .unwrap();
+    let points = [(20.0, 18.0), (20.0, 12.0), (2.0, 25.0), (2.0, 5.0)];
+    let before: Vec<_> = points.iter().map(|&(x, y)| colours_at(&s, x, y)).collect();
+    across(&mut s);
+    let after: Vec<_> = points.iter().map(|&(x, y)| colours_at(&s, x, y)).collect();
+    println!("JOINED before {before:?} after {after:?}");
+    assert_eq!(before, [vec![], vec![], vec![RED], vec![RED]]);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_hole_cut_open_leaves_the_merged_piece_painted() {
+    let (mut s, hole) = ring();
+    across(&mut s);
+    let plan = modify::trim(s.document(), hole, Vec2::new(20.0, 21.0)).unwrap();
+    s.apply(&plan.command).unwrap();
+    assert_eq!(seen(&s, 20.0, 18.0), Some(RED), "one piece with the ring");
+    assert_eq!(seen(&s, 2.0, 25.0), Some(RED));
+    assert_eq!(seen(&s, 20.0, 12.0), None, "still closed below");
+}
+
+#[test]
+fn a_hole_in_a_hole_stays_empty() {
+    let (mut s, _) = ring();
+    circle(&mut s, 20.0, 15.0, 4.0);
+    fill(&mut s, 20.0, 15.0, BLUE);
+    circle(&mut s, 20.0, 15.0, 2.0);
+    across(&mut s);
+    for up in [1.0, -1.0] {
+        assert_eq!(seen(&s, 20.0, 15.0 + 5.0 * up), None);
+        assert_eq!(seen(&s, 20.0, 15.0 + 3.0 * up), Some(BLUE));
+        assert_eq!(seen(&s, 20.0, 15.0 + up), None);
+    }
+    assert_eq!(seen(&s, 2.0, 25.0), Some(RED));
+}
+
+#[test]
+fn a_gradient_ring_split_leaves_its_hole_empty() {
+    let mut s = Sketcher::new(Document::new());
+    rect(&mut s);
+    circle(&mut s, 20.0, 15.0, 6.0);
+    let gradient = RegionFill {
+        gradient: Some(Box::new(Gradient::linear_from(RED))),
+        ..RegionFill::colour(RED)
+    };
+    let key = s
+        .regions()
+        .iter()
+        .find(|r| r.contains(Vec2::new(2.0, 2.0)))
+        .unwrap()
+        .key
+        .clone();
+    s.apply(&Command::SetRegionFill {
+        regions: vec![key],
+        fill: Some(gradient.clone()),
+    })
+    .unwrap();
+    across(&mut s);
+    assert_ring_split(&s);
+    let fills = resolve(s.document(), s.regions());
+    let passed = fills.iter().flatten().filter(|f| **f == gradient).count();
+    assert_eq!(passed, 2, "both halves of the ring");
+}
+
+#[test]
+fn a_drag_that_brings_a_line_across_keeps_the_hole_empty() {
+    let (mut s, _) = ring();
+    let [_, b, _] = line(&mut s, (-5.0, 15.0), (10.0, 15.0));
+    let before = saved(&s);
+    s.begin_drag(b).unwrap();
+    s.drag_to(Vec2::new(45.0, 15.0)).unwrap();
+    s.end_drag().unwrap();
+    assert_ring_split(&s);
+    s.undo().unwrap();
+    assert_eq!(saved(&s), before);
+    s.redo().unwrap();
+    assert_ring_split(&s);
 }
