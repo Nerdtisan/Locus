@@ -2619,59 +2619,10 @@ fn lost_fills_said(
     keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
     written: bool,
 ) -> Vec<String> {
-    let mut said = halftones_said(format, model, keep, written);
-    // DXF and HPGL hold lines only, so Draw wouldn't keep a colour there.
-    if !matches!(format, "svg" | "pdf" | "png") {
-        return said;
-    }
-    let colours = model.lost_fills(keep).into_iter().filter_map(|(id, n)| {
-        let l = model.layers.iter().find(|l| l.id == id)?;
-        let (areas, their) = if n == 1 {
-            ("coloured area", "its colour")
-        } else {
-            ("coloured areas", "their colours")
-        };
-        let have = match (written, n) {
-            (false, _) => "won't have",
-            (true, 1) => "doesn't have",
-            (true, _) => "don't have",
-        };
-        Some(format!(
-            "{n} {areas} on {} {have} {their} in the file, because the layer is {}. To \
-                 export a colour, change the layer to Draw.",
-            l.name,
-            l.operation.kind().name()
-        ))
-    });
-    said.extend(colours);
-    said
-}
-
-/// One sentence for each layer whose halftones the file won't have (#1043):
-/// only SVG, PDF and PNG take them yet.
-fn halftones_said(
-    format: &str,
-    model: &locus_export::ExportModel,
-    keep: Option<&std::collections::BTreeSet<locus_doc::EntityId>>,
-    written: bool,
-) -> Vec<String> {
     model
-        .lost_halftones(format, keep)
+        .left_out(format, keep, written)
         .into_iter()
-        .filter_map(|(id, n)| {
-            let l = model.layers.iter().find(|l| l.id == id)?;
-            let areas = if n == 1 { "halftone" } else { "halftones" };
-            let have = match (written, n) {
-                (false, _) => "won't be",
-                (true, 1) => "isn't",
-                (true, _) => "aren't",
-            };
-            Some(format!(
-                "{n} {areas} on {} {have} in the file. Halftones go out in SVG, PDF and PNG \
-                 only, and not with a machine chosen.",
-                l.name
-            ))
-        })
+        .map(|n| n.message)
         .collect()
 }
 

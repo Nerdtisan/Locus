@@ -48,8 +48,8 @@ pub use ops::apply_operations;
 pub use order::{order, travel_length};
 pub use pdf::{to_pdf, to_pdf_model, to_pdf_model_compressed};
 pub use pipeline::{
-    ExportFill, ExportLayer, ExportModel, ExportPath, GradientsAs, LostFill, PathSeg, Shape, chain,
-    collect, engraves_hatch, no_hatch_settings_note,
+    ExportFill, ExportLayer, ExportModel, ExportPath, GradientsAs, HoleNote, LeftOutNote, LostFill,
+    PathSeg, Shape, chain, collect, engraves_hatch, no_hatch_settings_note,
 };
 pub use png::{Background, PngExporter, PngOptions, Resolution, to_png_model};
 pub use prepare::{Prepared, prepare, prepare_export, prepare_for, prepare_with, stops_export};

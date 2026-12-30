@@ -228,7 +228,9 @@ pub fn prepare_export(
     if leave_out != LeaveOut::Nothing {
         report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
     }
+    hole_issues(&model, &mut report.issues);
     order(&mut model);
+    model.place_holes();
     Prepared {
         model,
         fixes,
@@ -239,6 +241,73 @@ pub fn prepare_export(
         left_under,
         under,
         searched: searched.map(std::sync::Arc::new),
+    }
+}
+
+/// Above this many holes in one file, the export warns (#1043). It never
+/// blocks.
+pub const MANY_HOLES: usize = 1000;
+
+/// What the holes of halftones come to, and which dots are missing from them,
+/// by layer (#1043). Called while the holes are still apart from the paths.
+fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
+    let all: usize = model.layers.iter().map(|l| l.holes.len()).sum();
+    for l in &model.layers {
+        if l.hole_notes.is_empty() {
+            continue;
+        }
+        let kind = |slots: bool, holes: bool| match (slots, holes) {
+            (true, false) => "slots",
+            (true, true) => "holes and slots",
+            _ => "holes",
+        };
+        let what = kind(
+            l.hole_notes.iter().any(|n| n.slots),
+            l.hole_notes.iter().any(|n| !n.slots),
+        );
+        let mut say = |severity, message| {
+            issues.push(Issue {
+                severity,
+                kind: IssueKind::HalftoneHoles,
+                layer: l.id,
+                entities: l
+                    .hole_notes
+                    .iter()
+                    .flat_map(|n| n.entities.iter().copied())
+                    .collect(),
+                message,
+            });
+        };
+        if all > MANY_HOLES && !l.holes.is_empty() {
+            let length: f64 = l
+                .holes
+                .iter()
+                .flat_map(|p| &p.segs)
+                .map(|s| s.shape.length())
+                .sum();
+            say(
+                Severity::Warning,
+                format!(
+                    "{} halftone {what}, {:.1} m of cutting",
+                    l.holes.len(),
+                    length / 1000.0
+                ),
+            );
+        }
+        for (slots, said) in [
+            (false, "halftone dots left out: too small to cut"),
+            (true, "halftone slots left out: too small to cut"),
+        ] {
+            let small: usize = l
+                .hole_notes
+                .iter()
+                .filter(|n| n.slots == slots)
+                .map(|n| n.small)
+                .sum();
+            if small > 0 {
+                say(Severity::Warning, format!("{small} {said}"));
+            }
+        }
     }
 }
 

@@ -937,6 +937,13 @@ impl AppState {
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
+        if shown.iter().flatten().any(|f| f.halftone.is_some())
+            && let Some(counts) = self.hole_counts(ui.ctx(), &keys)
+        {
+            for line in counts.said() {
+                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
+            }
+        }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
         if shown.iter().flatten().any(|f| f.halftone.is_some())
