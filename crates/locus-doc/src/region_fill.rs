@@ -389,7 +389,7 @@ pub(crate) fn resolve_stored(
 
 /// [`resolve_stored`], passing nothing on from a split region that `skip`
 /// names.
-fn resolve_without(
+pub(crate) fn resolve_without(
     doc: &Document,
     regions: &[locus_region::Region],
     skip: &dyn Fn(&RegionKey) -> bool,

@@ -6,18 +6,24 @@
 //! edit that makes such a piece where nothing was painted stores an ordinary
 //! "no fill" for it, in its own undo step. Nothing runs when a file is opened.
 //!
-//! Only the curves about the split fills are searched, never the whole
-//! drawing, so that a brush stroke doesn't wait for its regions (#795).
+//! A brush stroke mustn't wait for this (#795), so it starts from what the
+//! edit changed: only the fills about that are looked at, only the curves
+//! about those are searched, and nothing is when the changed curves bound
+//! no area and touch nothing. The tests compare this with looking at every
+//! fill.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use locus_geom::Aabb;
 use locus_region::{Curve, Region, RegionKey, Shape};
 
 use crate::command::Patch;
 use crate::document::Document;
-use crate::region_fill::{RegionFill, inner_points, resolve};
-use crate::regions::{RegionCache, layer_of, rebuild, region_curves_with, regions_among};
+use crate::entity::Geom;
+use crate::region_fill::{RegionFill, inner_points, resolve, resolve_without};
+use crate::regions::{
+    RegionCache, layer_of, rebuild, region_curves_of, region_curves_with, regions_among,
+};
 use crate::{EntityId, LayerId};
 
 /// Curves this near a filled outline may cross it, in mm.
@@ -46,16 +52,12 @@ pub(crate) fn kept_empty(
     if !shapes || !doc.region_fills.values().any(|f| f.painted().is_some()) {
         return Vec::new();
     }
-    let filled: Vec<Filled> = doc
-        .region_fills
+    let Some(candidates) = reached(doc, step) else {
+        return Vec::new();
+    };
+    let filled: Vec<Filled> = candidates
         .iter()
-        .filter(|(k, f)| {
-            // A joined shape's and a letter's fills are not split this way.
-            f.painted().is_some()
-                && crate::boolean::result_of(doc, k).is_none()
-                && !matches!(k.bounds[..], [id] if doc.text(EntityId::new(id)).is_some())
-        })
-        .filter_map(|(k, _)| {
+        .filter_map(|k| {
             let outline = rebuild(doc, k)?;
             Some(Filled {
                 key: k.clone(),
@@ -112,7 +114,7 @@ pub(crate) fn kept_empty(
         .any(|p| matches!(p, Patch::Layer { .. } | Patch::LayersInteract { .. }));
     let before = (layers || was != now).then(|| {
         let regions = regions_among(doc, was.into_iter().map(|c| c.0).collect());
-        let fills = resolve(doc, &regions);
+        let fills = painting(doc, &regions, &candidates);
         // Read now: the edit may delete the curves that say a layer.
         let layers: Vec<_> = regions.iter().map(|r| layer_of(doc, r)).collect();
         (regions, fills, layers)
@@ -131,7 +133,7 @@ pub(crate) fn kept_empty(
         return Vec::new();
     }
     let had: BTreeSet<&RegionKey> = before.iter().map(|r| &r.key).collect();
-    let fills = resolve(doc, &after);
+    let fills = painting(doc, &after, &candidates);
     after
         .iter()
         .zip(&fills)
@@ -164,6 +166,158 @@ pub(crate) fn kept_empty(
         .collect()
 }
 
+/// Each region's fill as [`resolve`] has it, building no filled region but
+/// `candidates`: the others are nowhere near what is judged.
+fn painting(
+    doc: &Document,
+    regions: &[Region],
+    candidates: &BTreeSet<RegionKey>,
+) -> Vec<Option<RegionFill>> {
+    if doc.booleans().values().any(|b| b.result.is_some()) {
+        return resolve(doc, regions);
+    }
+    resolve_without(doc, regions, &|k| !candidates.contains(k))
+}
+
+/// The painted fills `step` can have split further: those about what it
+/// changed, as it was or as it is. `None` when it can't have made a face
+/// anywhere.
+fn reached(doc: &mut Document, step: &[Patch]) -> Option<BTreeSet<RegionKey>> {
+    let painted: Vec<RegionKey> = doc
+        .region_fills
+        .iter()
+        .filter(|(k, f)| {
+            // A joined shape's and a letter's fills are not split this way.
+            f.painted().is_some()
+                && crate::boolean::result_of(doc, k).is_none()
+                && !matches!(k.bounds[..], [id] if doc.text(EntityId::new(id)).is_some())
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    #[cfg(test)]
+    if tests::BROAD.get() {
+        return Some(painted.into_iter().collect());
+    }
+    let ids: BTreeSet<EntityId> = step
+        .iter()
+        .filter_map(|p| match p {
+            Patch::Entity { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    // A layer or its links have no place: every fill on the layers
+    // concerned counts.
+    let layers: BTreeSet<LayerId> = step
+        .iter()
+        .filter_map(|p| match p {
+            Patch::Layer { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let all = step
+        .iter()
+        .any(|p| matches!(p, Patch::LayersInteract { .. }));
+    let mut about: BTreeMap<&RegionKey, Option<Aabb>> = painted.iter().map(|k| (k, None)).collect();
+    let mut concerned: BTreeSet<&RegionKey> = BTreeSet::new();
+    let mut changed: Vec<Aabb> = Vec::new();
+    let mut quiet = layers.is_empty() && !all;
+    let mut look = |doc: &Document| {
+        // The changed entities and the curves on changed points.
+        let moved: BTreeSet<u64> = doc
+            .entities()
+            .iter()
+            .filter(|(id, e)| ids.contains(id) || points(&e.geom).any(|p| ids.contains(&p)))
+            .map(|(id, _)| id.get())
+            .collect();
+        let boxes: Vec<Aabb> = moved
+            .iter()
+            .filter_map(|id| place(doc, EntityId::new(*id)))
+            .collect();
+        for (k, around) in &mut about {
+            for id in &k.bounds {
+                if let Some(b) = place(doc, EntityId::new(*id)) {
+                    *around = Some(around.map_or(b, |a| a.union(b)));
+                }
+            }
+            if let Some(layer) = crate::regions::key_layer(doc, k)
+                && (layers.contains(&layer) || doc.cutters(layer).iter().any(|c| layers.contains(c)))
+            {
+                concerned.insert(*k);
+            }
+        }
+        // Nothing to see: the changed curves bound no area by themselves
+        // and come near no other.
+        quiet = quiet
+            && !doc.entities().iter().any(|(id, e)| {
+                !moved.contains(&id.get())
+                    && !e.construction
+                    && place(doc, id).is_some_and(|b| boxes.iter().any(|c| near(b, *c)))
+            })
+            && locus_region::detect(&region_curves_of(doc, &moved)).is_empty();
+        changed.extend(boxes);
+    };
+    look(doc);
+    for p in step.iter().rev() {
+        p.set(doc, false);
+    }
+    look(doc);
+    for p in step {
+        p.set(doc, true);
+    }
+    if quiet {
+        return None;
+    }
+    let out: BTreeSet<RegionKey> = about
+        .into_iter()
+        .filter(|(k, around)| {
+            all || concerned.contains(k)
+                || around.is_none_or(|a| changed.iter().any(|c| near(a, *c)))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// The points a curve is built on.
+fn points(geom: &Geom) -> impl Iterator<Item = EntityId> {
+    let p = match *geom {
+        Geom::Point { .. } | Geom::Text { .. } => [None; 4],
+        Geom::Line { start, end } => [Some(start), Some(end), None, None],
+        Geom::Circle { center, .. } => [Some(center), None, None, None],
+        Geom::Arc { center, start, end } => [Some(center), Some(start), Some(end), None],
+        Geom::Bezier {
+            start,
+            start_ctrl,
+            end_ctrl,
+            end,
+        } => [Some(start), Some(start_ctrl), Some(end_ctrl), Some(end)],
+    };
+    p.into_iter().flatten()
+}
+
+/// A box holding the curve `id`, if it is one.
+fn place(doc: &Document, id: EntityId) -> Option<Aabb> {
+    let e = doc.entity(id)?;
+    let at = |p: EntityId| doc.point_pos(p);
+    match e.geom {
+        Geom::Point { .. } | Geom::Text { .. } => None,
+        Geom::Circle { .. } => doc.circle(id).map(|c| c.bbox()),
+        // The whole circle of an arc: more than enough.
+        Geom::Arc { center, start, .. } => {
+            let (c, s) = (at(center)?, at(start)?);
+            let r = (s - c).length();
+            let d = locus_geom::Vec2::new(r, r);
+            Some(Aabb::from_points(c - d, c + d))
+        }
+        // A line's ends; a Bézier lies within its four points.
+        _ => {
+            let mut ps = points(&e.geom).filter_map(at);
+            let first = Aabb::from_point(ps.next()?);
+            Some(ps.fold(first, Aabb::include))
+        }
+    }
+}
+
 fn bbox(c: &Curve) -> Aabb {
     match c.shape {
         Shape::Line(l) => l.bbox(),
@@ -177,4 +331,179 @@ fn near(a: Aabb, b: Aabb) -> bool {
         && b.min.x <= a.max.x + NEAR
         && a.min.y <= b.max.y + NEAR
         && b.min.y <= a.max.y + NEAR
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::cell::Cell;
+
+    use locus_geom::Vec2;
+    use proptest::prelude::*;
+
+    use crate::command::Command;
+    use crate::region_fill::RegionFill;
+    use crate::{Document, EntityId, Geom, Sketcher};
+
+    thread_local! {
+        /// Look at every painted fill and search whatever the edit changed.
+        pub(super) static BROAD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// One random edit: what to do and where.
+    #[derive(Debug, Clone, Copy)]
+    struct Edit {
+        kind: u8,
+        a: (i8, i8),
+        b: (i8, i8),
+        which: u8,
+    }
+
+    fn edit() -> impl Strategy<Value = Edit> {
+        let at = || (-2i8..22, -2i8..17);
+        (0u8..7, at(), at(), any::<u8>()).prop_map(|(kind, a, b, which)| Edit { kind, a, b, which })
+    }
+
+    /// A step of 2 mm, so that curves often meet.
+    fn at((x, y): (i8, i8)) -> Vec2 {
+        Vec2::new(f64::from(x) * 2.0, f64::from(y) * 2.0)
+    }
+
+    fn add(s: &mut Sketcher, geom: Geom) -> Option<EntityId> {
+        s.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .ok()
+        .map(|a| a.entities[0])
+    }
+
+    fn line(s: &mut Sketcher, a: Vec2, b: Vec2) {
+        if a == b {
+            return;
+        }
+        let p = add(s, Geom::Point { pos: a }).unwrap();
+        let q = add(s, Geom::Point { pos: b }).unwrap();
+        add(s, Geom::Line { start: p, end: q });
+    }
+
+    fn circle(s: &mut Sketcher, at: Vec2, radius: f64) {
+        let center = add(s, Geom::Point { pos: at }).unwrap();
+        add(s, Geom::Circle { center, radius });
+    }
+
+    /// Fills the area at `p`, if there is one.
+    fn fill(s: &mut Sketcher, p: Vec2) {
+        let Some(key) = s
+            .regions()
+            .iter()
+            .find(|r| r.contains(p))
+            .map(|r| r.key.clone())
+        else {
+            return;
+        };
+        let _ = s.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(RegionFill::colour([200, 0, 0])),
+        });
+    }
+
+    /// A filled plate with two holes and two small filled squares beside it.
+    fn start() -> Sketcher {
+        let mut s = Sketcher::new(Document::new());
+        let square = |s: &mut Sketcher, x: f64, y: f64, w: f64, h: f64| {
+            let p = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+            for i in 0..4 {
+                let (a, b) = (p[i], p[(i + 1) % 4]);
+                line(s, Vec2::new(a.0, a.1), Vec2::new(b.0, b.1));
+            }
+        };
+        square(&mut s, 0.0, 0.0, 40.0, 30.0);
+        circle(&mut s, Vec2::new(12.0, 14.0), 6.0);
+        circle(&mut s, Vec2::new(28.0, 14.0), 4.0);
+        square(&mut s, 50.0, 0.0, 6.0, 6.0);
+        square(&mut s, 50.0, 12.0, 6.0, 6.0);
+        // Lines drawn end to end share no points: fill by place.
+        fill(&mut s, Vec2::new(2.0, 2.0));
+        fill(&mut s, Vec2::new(53.0, 3.0));
+        fill(&mut s, Vec2::new(53.0, 15.0));
+        s
+    }
+
+    fn run(s: &mut Sketcher, e: Edit) {
+        let curves: Vec<EntityId> = s
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, x)| !matches!(x.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .collect();
+        let points: Vec<EntityId> = s
+            .document()
+            .entities()
+            .iter()
+            .filter(|(_, x)| matches!(x.geom, Geom::Point { .. }))
+            .map(|(id, _)| id)
+            .collect();
+        let pick = |v: &[EntityId]| v.get(usize::from(e.which) % v.len().max(1)).copied();
+        match e.kind {
+            0 => line(s, at(e.a), at(e.b)),
+            1 => circle(s, at(e.a), 1.0 + f64::from(e.which % 8)),
+            2 => {
+                let (a, b) = (at(e.a), at(e.b));
+                let c = Vec2::new(a.x, b.y);
+                line(s, a, b);
+                line(s, b, c);
+                line(s, c, a);
+            }
+            3 => {
+                if let Some(p) = pick(&points)
+                    && s.begin_drag(p).is_ok()
+                {
+                    let _ = s.drag_to(at(e.a));
+                    s.end_drag().unwrap();
+                }
+            }
+            4 => {
+                if let Some(id) = pick(&curves) {
+                    let _ = s.apply(&Command::DeleteEntity { id });
+                }
+            }
+            5 => fill(s, at(e.a)),
+            _ => {
+                let _ = s.undo();
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// Starting from what an edit changed finds what looking at every
+        /// fill does.
+        #[test]
+        fn the_narrow_search_answers_as_the_broad_one(
+            edits in proptest::collection::vec(edit(), 1..14),
+        ) {
+            let (mut narrow, mut broad) = (start(), start());
+            for e in edits {
+                run(&mut narrow, e);
+                BROAD.set(true);
+                run(&mut broad, e);
+                BROAD.set(false);
+                prop_assert_eq!(
+                    saved(&narrow),
+                    saved(&broad),
+                    "after {:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn saved(s: &Sketcher) -> String {
+        crate::file::save(s.document()).unwrap()
+    }
 }
