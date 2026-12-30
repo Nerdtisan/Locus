@@ -965,14 +965,23 @@ impl Sketcher {
         self.detections
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let doc = self.editor.document();
-        let (regions, mut unions) = {
-            let mut pieces = self
-                .pieces
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let regions = crate::regions::regions_following(doc, &self.outlines, &mut pieces);
-            (regions, std::mem::take(&mut pieces.unions))
-        };
+        let mut pieces = self
+            .pieces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let regions = crate::regions::regions_following(doc, &self.outlines, &mut pieces);
+        let unions = std::mem::take(&mut pieces.unions);
+        // What follows asks for the shapes of many of the same curves.
+        pieces.lending(|| self.derive(regions, unions))
+    }
+
+    /// Everything that hangs on `regions`.
+    fn derive(
+        &self,
+        regions: Vec<locus_region::Region>,
+        mut unions: BTreeMap<crate::BooleanId, locus_region::Area>,
+    ) -> Derived {
+        let doc = self.editor.document();
         let replaced = std::sync::Arc::new(replaced_of(doc, &regions));
         let fills = crate::region_fill::resolve_with(doc, &regions, &replaced);
         let cut = crate::text_regions::cut_out(doc, &regions);
@@ -2553,5 +2562,112 @@ mod joined_drop_939 {
         apart.end_drag().unwrap();
         apart.apply(&join(end, target)).unwrap();
         assert_same(&s, &apart);
+    }
+}
+
+#[cfg(test)]
+mod kept_fits_883 {
+    use super::*;
+    use crate::boolean::{Boolean, BooleanResult};
+    use crate::{Geom, Style};
+
+    fn add(s: &mut Sketcher, geom: Geom) -> EntityId {
+        s.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Style::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    }
+
+    fn point(s: &mut Sketcher, x: f64, y: f64) -> EntityId {
+        add(
+            s,
+            Geom::Point {
+                pos: Vec2::new(x, y),
+            },
+        )
+    }
+
+    /// A closed ring of four Beziers, and the control point of one of them.
+    fn ring(s: &mut Sketcher, x: f64, r: f64) -> EntityId {
+        let k = r * 0.55;
+        let ends = [(r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)].map(|(a, b)| point(s, x + a, b));
+        let controls = [
+            [(r, k), (k, r)],
+            [(-k, r), (-r, k)],
+            [(-r, -k), (-k, -r)],
+            [(k, -r), (r, -k)],
+        ]
+        .map(|pair| pair.map(|(a, b)| point(s, x + a, b)));
+        for i in 0..4 {
+            add(
+                s,
+                Geom::Bezier {
+                    start: ends[i],
+                    start_ctrl: controls[i][0],
+                    end_ctrl: controls[i][1],
+                    end: ends[(i + 1) % 4],
+                },
+            );
+        }
+        controls[0][0]
+    }
+
+    /// A joined shape round two circles, with rings inside it as holes.
+    fn drawing() -> (Sketcher, EntityId) {
+        let mut s = Sketcher::new(Document::new());
+        for x in [0.0, 60.0] {
+            let center = point(&mut s, x, 0.0);
+            add(
+                &mut s,
+                Geom::Circle {
+                    center,
+                    radius: 40.0,
+                },
+            );
+        }
+        let keys: Vec<_> = s.regions().iter().map(|r| r.key.clone()).collect();
+        s.apply(&Command::AddBoolean {
+            boolean: Boolean {
+                op: locus_region::BoolOp::Union,
+                targets: keys,
+                tools: Vec::new(),
+                result: Some(BooleanResult {
+                    style: Style::default(),
+                    keep_sources: false,
+                    fill_over: false,
+                }),
+                follow: None,
+                picked: None,
+                old_search: false,
+            },
+        })
+        .unwrap();
+        let control = ring(&mut s, 0.0, 8.0);
+        ring(&mut s, -20.0, 5.0);
+        ring(&mut s, 60.0, 8.0);
+        (s, control)
+    }
+
+    /// Moving one control point fits the one curve it bends, and what is
+    /// drawn is what fitting everything afresh gives.
+    #[test]
+    fn a_small_move_fits_only_the_curve_it_bends() {
+        let (mut s, control) = drawing();
+        let at = s.document().point_pos(control).unwrap() + Vec2::new(0.1, 0.1);
+        crate::regions::fits::COUNT.set(0);
+        s.apply(&Command::ModifyEntity {
+            id: control,
+            geom: Geom::Point { pos: at },
+        })
+        .unwrap();
+        // Debug builds also search afresh, to hold the kept regions to it.
+        let checked = crate::regions::fits::COUNT.get();
+        assert_eq!(checked, 1, "fitted");
+        let fresh = crate::boolean::replaced(s.document(), s.regions());
+        assert_eq!(*s.replaced(), fresh);
     }
 }

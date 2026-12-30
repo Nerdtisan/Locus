@@ -70,6 +70,15 @@ impl RegionCache {
         }
     }
 
+    /// Runs `f` with these arc chains to hand, so that what it asks for is
+    /// not fitted again (#883).
+    pub(crate) fn lending<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        let before = LENT.replace(Some(std::mem::take(&mut self.beziers)));
+        let out = f();
+        self.beziers = LENT.replace(before).unwrap_or_default();
+        out
+    }
+
     /// A cache for a search that joins short ends, with these Béziers' arcs.
     pub(crate) fn arcs_only(&self) -> Self {
         Self {
@@ -210,6 +219,29 @@ pub(crate) fn region_curves_of(
     out
 }
 
+/// Béziers' arc chains by entity, each with the curve it was fitted to.
+type Fits = std::collections::HashMap<u64, (Cubic, Vec<Shape>)>;
+
+thread_local! {
+    /// The arc chains of the search in hand, for what asks for some curves'
+    /// shapes while it works (#883).
+    static LENT: std::cell::RefCell<Option<Fits>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The chain `fits` has for curve `c` of entity `key`, as the area search
+/// gives it: its own, or one moved with it (#991).
+fn lent(key: u64, c: &Cubic) -> Option<Vec<Shape>> {
+    LENT.with_borrow(|fits| {
+        let (fit, shapes) = fits.as_ref()?.get(&key)?;
+        if fit == c {
+            return Some(shapes.clone());
+        }
+        translation(fit, c)?;
+        let by = c.p0 - fit.p0;
+        Some(shapes.iter().map(|&s| shifted(s, fit, c, by)).collect())
+    })
+}
+
 /// [`region_curves_of`] without the pieces that join ends to Béziers (#1010):
 /// only what is drawn.
 pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u64>) -> Vec<Curve> {
@@ -256,6 +288,10 @@ fn curves_where(
                 });
                 if let Some(chain) = cache.gone.remove(&key) {
                     cache.beziers.entry(key).or_insert(chain);
+                }
+                if let Some(shapes) = lent(key, &c) {
+                    out.extend(shapes.into_iter().map(|shape| Curve { key, shape }));
+                    continue;
                 }
                 match cache.beziers.get(&key) {
                     // A Bézier that has not changed: its arc chain is copied
@@ -427,7 +463,7 @@ pub(crate) fn regions_following(
     out.sort_by(|a, b| a.key.cmp(&b.key));
     // Booleans' results are regions too (#602), so fills, export and every
     // other reader of regions see them without asking.
-    cache.unions = crate::boolean::add_results(doc, outlines, &mut out);
+    cache.unions = cache.lending(|| crate::boolean::add_results(doc, outlines, &mut out));
     out
 }
 
