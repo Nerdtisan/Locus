@@ -6,8 +6,8 @@ use locus_doc::halftone::{Halftone, Tone};
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{Command, Document, Editor, Geom, LayerProps, Operation, OperationKind};
 use locus_export::{
-    IssueKind, LeaveOut, PngOptions, collect, prepare_export, to_pdf_model, to_png_model,
-    to_svg_model,
+    IssueKind, LeaveOut, PngOptions, collect, prepare_export, to_pdf_model,
+    to_pdf_model_compressed, to_png_model, to_svg_model,
 };
 use locus_geom::Vec2;
 
@@ -187,4 +187,43 @@ fn too_many_dots_are_reported_with_the_spacing_that_fits() {
     assert!(issue.message.contains("spacing of"), "{}", issue.message);
     // Never the whole region in its colour.
     assert!(!text(to_svg_model(&prepared.model)).contains("#c80000"));
+}
+
+/// The stream of each object of a PDF, inflated where it is compressed.
+fn streams(file: &[u8]) -> Vec<Vec<u8>> {
+    let mark = b"/Length ";
+    let mut out = Vec::new();
+    let mut rest = file;
+    while let Some(at) = rest.windows(mark.len()).position(|w| w == mark) {
+        let dict = &rest[..at];
+        rest = &rest[at + mark.len()..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let length: usize = std::str::from_utf8(&rest[..digits])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let data = &rest[digits..].strip_prefix(b" >>\nstream\n").unwrap()[..length];
+        out.push(if dict.ends_with(b"/Filter /FlateDecode ") {
+            miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap()
+        } else {
+            data.to_vec()
+        });
+    }
+    out
+}
+
+/// #1043, #1045: compressing changes nothing of the dots.
+#[test]
+fn a_compressed_pdf_inflates_to_the_same_dots() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let model = collect(ed.document());
+    let plain = to_pdf_model(&model);
+    let small = to_pdf_model_compressed(&model);
+    assert!(small.len() < plain.len());
+    assert_eq!(streams(&small), streams(&plain));
+    assert!(
+        streams(&small)
+            .iter()
+            .any(|s| text(s.clone()).contains("\nf*\n"))
+    );
 }

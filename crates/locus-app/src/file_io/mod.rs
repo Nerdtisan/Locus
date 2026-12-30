@@ -5677,6 +5677,47 @@ mod tests {
         assert_eq!(saved(), [("pdf".to_owned(), t.direct("pdf"))]);
     }
 
+    /// #1043, #1045: a halftone on a layer that isn't Draw: File ▸ Export ▸
+    /// PDF… opens the window, which says before writing that it is left out.
+    #[test]
+    fn a_pdf_of_a_halftone_on_a_cut_layer_says_it_is_left_out() {
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{LayerProps, OperationKind};
+        let mut canvas = AppState::untitled();
+        let layer = Document::default_layer();
+        coloured_circle(&mut canvas, layer, 10.0);
+        let regions = canvas.regions().iter().map(|r| r.key.clone()).collect();
+        canvas.apply_reporting(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                halftone: Some(Box::default()),
+                ..RegionFill::colour([200, 0, 0])
+            }),
+        });
+        let props = LayerProps {
+            operation: Some(OperationKind::Cut.default_operation()),
+            ..Default::default()
+        };
+        canvas.apply_reporting(&Command::SetLayerProps { id: layer, props });
+        let mut t = Threaded::new(canvas);
+        t.export("pdf");
+        t.finish();
+        assert!(t.files.export.is_some(), "the window");
+        let note = "Note: 1 coloured area on Layer 1 won't have its colour in the file, \
+                    because the layer is Cut. To export a colour, change the layer to Draw.";
+        assert!(
+            t.nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some(note) || n.label() == Some(note)),
+            "{:?}",
+            t.nodes
+                .iter()
+                .filter_map(|(_, n)| n.value().or(n.label()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(saved(), [], "nothing before Export");
+    }
+
     #[test]
     fn png_and_per_layer_files_are_the_same_bytes_too() {
         let mut t = Threaded::rectangle();
