@@ -48,4 +48,6 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std", "si
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-std", "net", "time"] }
 
 [dev-dependencies]
+# To read a compressed PDF back (#1045).
+miniz_oxide = "0.8"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }

@@ -451,4 +451,11 @@ pub struct ExportArgs {
     /// Leave the hidden parts of covered Draw lines out of the file.
     #[serde(default)]
     pub leave_out_covered: bool,
+    /// PDF only: compress the file's streams. Default true.
+    #[serde(default = "yes")]
+    pub compress: bool,
+}
+
+fn yes() -> bool {
+    true
 }

@@ -38,6 +38,17 @@ pub fn to_pdf(doc: &Document) -> Vec<u8> {
 /// Write a prepared model as a one-page PDF 1.5.
 #[must_use]
 pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
+    write_model(model, false)
+}
+
+/// [`to_pdf_model`] with every stream compressed (`FlateDecode`, PDF 32000-1
+/// 7.4.4, #1045): the same drawing in a smaller file.
+#[must_use]
+pub fn to_pdf_model_compressed(model: &ExportModel) -> Vec<u8> {
+    write_model(model, true)
+}
+
+fn write_model(model: &ExportModel, compress: bool) -> Vec<u8> {
     // Corner-aligned dashes are drawn as paths of their own; exact ones
     // natively (#427).
     let model = &model.dashes_as_paths(true);
@@ -456,7 +467,12 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     let mut offsets = Vec::with_capacity(objs.len());
     for (i, body) in objs.iter().enumerate() {
         offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        match compress.then(|| deflated(body)).flatten() {
+            Some(small) => out.extend_from_slice(&small),
+            None => out.extend_from_slice(body.as_bytes()),
+        }
+        out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
     let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1);
@@ -470,6 +486,34 @@ pub fn to_pdf_model(model: &ExportModel) -> Vec<u8> {
     );
     out.extend_from_slice(tail.as_bytes());
     out
+}
+
+/// `body`, an object, with its stream compressed; `None` for an object with
+/// no stream, or one compressing wouldn't make smaller. The same input gives
+/// the same bytes.
+///
+/// Level 6. On 20,000 circles (4.80 MB uncompressed), in WebAssembly and
+/// natively alike:
+///
+/// | Level | Size    | Time   |
+/// |-------|---------|--------|
+/// | 1     | 1.70 MB |  25 ms |
+/// | 6     | 1.27 MB | 160 ms |
+/// | 9     | 1.27 MB | 205 ms |
+fn deflated(body: &str) -> Option<Vec<u8>> {
+    let (dict, data) = body.split_once("\nstream\n")?;
+    let data = data.strip_suffix("endstream")?;
+    // Every stream dictionary written here ends with its length.
+    let dict = dict.strip_suffix(&format!("/Length {} >>", data.len()))?;
+    let small = miniz_oxide::deflate::compress_to_vec_zlib(data.as_bytes(), 6);
+    let mut out = format!(
+        "{dict}/Filter /FlateDecode /Length {} >>\nstream\n",
+        small.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&small);
+    out.extend_from_slice(b"\nendstream");
+    (out.len() < body.len()).then_some(out)
 }
 
 /// A gradient as native PDF shading (#513): the shading dictionary in
@@ -832,6 +876,91 @@ mod tests {
                 i + 1
             );
         }
+    }
+
+    /// The objects of a file, found through its cross-reference table.
+    fn objects(file: &[u8]) -> Vec<Vec<u8>> {
+        let find = |from: usize, what: &[u8]| {
+            from + file[from..]
+                .windows(what.len())
+                .position(|w| w == what)
+                .unwrap()
+        };
+        let number = |from: usize| -> usize {
+            let digits = file[from..].iter().take_while(|b| b.is_ascii_digit());
+            digits.fold(0, |n, d| n * 10 + usize::from(d - b'0'))
+        };
+        let tail = file.windows(10).rposition(|w| w == b"startxref\n").unwrap();
+        let xref = number(tail + 10);
+        assert!(file[xref..].starts_with(b"xref\n0 "));
+        let count = number(xref + 7);
+        // The free entry's line, then one of twenty bytes each.
+        let first = find(find(xref + 5, b"\n") + 1, b"\n") + 1;
+        (0..count - 1)
+            .map(|i| {
+                let at = number(first + 20 * i);
+                let head = format!("{} 0 obj\n", i + 1);
+                assert!(file[at..].starts_with(head.as_bytes()), "object {}", i + 1);
+                let end = find(at, b"\nendobj\n");
+                file[at + head.len()..end].to_vec()
+            })
+            .collect()
+    }
+
+    /// #1045: compressed streams inflate to exactly the uncompressed ones,
+    /// nothing else differs, the table is right and the bytes don't vary.
+    #[test]
+    fn compressed_streams_inflate_to_the_uncompressed_file() {
+        let mut blended = layer(OperationKind::Draw, rect(1, 0.0, 0.0, 10.0, 10.0));
+        blended.opacity = 0.5;
+        let mut cut = layer(OperationKind::Cut, rect(2, 5.0, 5.0, 10.0, 10.0));
+        for id in 3..40 {
+            let at = id as f64;
+            cut.paths
+                .extend(layer(OperationKind::Cut, rect(id, at, at, 10.0, 10.0)).paths);
+        }
+        let mut drawn = cut.clone();
+        drawn.operation = blended.operation;
+        drawn.id = blended.id;
+        blended.paths.extend(drawn.paths);
+        let m = ExportModel {
+            layers: vec![blended, cut],
+            ..Default::default()
+        };
+        let plain = to_pdf_model(&m);
+        let small = to_pdf_model_compressed(&m);
+        assert_eq!(small, to_pdf_model_compressed(&m));
+        let mut streams = 0;
+        let (a, b) = (objects(&plain), objects(&small));
+        assert_eq!(a.len(), b.len());
+        for (a, b) in a.iter().zip(&b) {
+            let mark = b"/Filter /FlateDecode /Length ";
+            let Some(at) = b.windows(mark.len()).position(|w| w == mark) else {
+                assert_eq!(a, b);
+                continue;
+            };
+            streams += 1;
+            let start = b.windows(8).position(|w| w == b"\nstream\n").unwrap() + 8;
+            let data = b[start..].strip_suffix(b"\nendstream").unwrap();
+            let length = format!("{} >>", data.len());
+            assert!(b[at + mark.len()..].starts_with(length.as_bytes()));
+            let data = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+            let mut whole = b[..at].to_vec();
+            whole.extend(format!("/Length {} >>\nstream\n", data.len()).bytes());
+            whole.extend(data);
+            whole.extend(b"endstream");
+            assert_eq!(&whole, a);
+        }
+        // The page and the blended layer's group.
+        assert!(streams >= 2, "{streams}");
+        assert!(small.len() < plain.len());
+    }
+
+    /// #1045: a stream compression would only grow is written as it is.
+    #[test]
+    fn a_stream_too_short_to_shrink_stays_plain() {
+        let empty = ExportModel::default();
+        assert_eq!(to_pdf_model_compressed(&empty), to_pdf_model(&empty));
     }
 
     #[test]

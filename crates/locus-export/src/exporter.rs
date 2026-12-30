@@ -89,14 +89,39 @@ builtin!(
     "image/svg+xml",
     crate::svg::to_svg_model
 );
-builtin!(
-    PdfExporter,
-    "pdf",
-    "PDF",
-    "pdf",
-    "application/pdf",
-    crate::pdf::to_pdf_model
-);
+/// The PDF exporter. By default it writes uncompressed streams.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PdfExporter {
+    /// Compress the streams (#1045).
+    pub compress: bool,
+}
+
+impl Exporter for PdfExporter {
+    fn id(&self) -> &str {
+        "pdf"
+    }
+    fn name(&self) -> &str {
+        "PDF"
+    }
+    fn extension(&self) -> &str {
+        "pdf"
+    }
+    fn mime(&self) -> &str {
+        "application/pdf"
+    }
+    fn export(&self, model: &ExportModel) -> Result<Exported, ExportError> {
+        let write = if self.compress {
+            crate::pdf::to_pdf_model_compressed
+        } else {
+            crate::pdf::to_pdf_model
+        };
+        Ok(Exported {
+            bytes: write(model),
+            extension: "pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+        })
+    }
+}
 builtin!(
     DxfExporter,
     "dxf",
@@ -128,7 +153,7 @@ impl Registry {
     pub fn builtin() -> Self {
         let mut r = Self::default();
         r.register(Box::new(SvgExporter));
-        r.register(Box::new(PdfExporter));
+        r.register(Box::new(PdfExporter::default()));
         r.register(Box::new(DxfExporter));
         r.register(Box::new(crate::png::PngExporter::default()));
         r

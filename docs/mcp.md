@@ -198,7 +198,7 @@ Units are millimetres; **angles in tool arguments and results are degrees**. Poi
 | `create_layer`, `set_layer_props`, `move_to_layer` | write | Layers and their machine operation |
 | `run_generator`, `apply_modifier` | write | Installed plugins |
 | `save` | write | Headless only: save to the `--doc` file |
-| `export` | export | `svg`, `pdf`, `dxf` or a plugin format; returns the file |
+| `export` | export | `svg`, `pdf`, `dxf` or a plugin format; returns the file. A PDF is compressed unless `compress` is false |
 
 Resources: `locus://document` (the drawing file's text), `locus://layers`, `locus://plugins`.
 

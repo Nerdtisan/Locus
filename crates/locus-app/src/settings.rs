@@ -219,6 +219,9 @@ pub struct Settings {
     /// What SVG, PDF and PNG export writes gradients as (#649), asked in the
     /// export dialog and kept between runs.
     pub export_gradients: locus_export::GradientsAs,
+    /// Whether an exported PDF is compressed (#1045), ticked in the export
+    /// dialog and kept between runs.
+    pub export_pdf_compress: bool,
     /// The Brush section's Edit switch (#625): a changed setting goes to
     /// every line with the brush, not only the selected one.
     pub brush_edit_all: bool,
@@ -562,6 +565,7 @@ impl Default for Settings {
             blend_renderer: BlendRenderer::default(),
             drawing: Drawing::default(),
             export_gradients: locus_export::GradientsAs::default(),
+            export_pdf_compress: true,
             brush_edit_all: false,
             library_moved: Vec::new(),
             library_folder: None,
@@ -694,6 +698,7 @@ mod tests {
                 close_pt: 20.0,
             },
             export_gradients: locus_export::GradientsAs::Both,
+            export_pdf_compress: false,
             brush_edit_all: true,
             library_moved: vec!["gradients".into()],
             library_folder: Some("/cloud/locus".into()),

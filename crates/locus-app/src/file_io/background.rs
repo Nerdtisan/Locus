@@ -596,6 +596,20 @@ impl FileIo {
         }
     }
 
+    /// The writer for `format`, with the settings it takes.
+    pub(super) fn writer(
+        &self,
+        format: &str,
+        settings: &Settings,
+    ) -> Option<std::sync::Arc<dyn locus_export::Exporter>> {
+        let writer = self.exporters.shared(format)?;
+        if format == "pdf" {
+            let compress = settings.export_pdf_compress;
+            return Some(std::sync::Arc::new(locus_export::PdfExporter { compress }));
+        }
+        Some(writer)
+    }
+
     /// Start what the order, or else the window, is waiting for, or else
     /// Machine preview. False when there is nothing to start.
     fn start(&mut self, canvas: &AppState, settings: &Settings) -> bool {
@@ -627,7 +641,7 @@ impl FileIo {
                 return true;
             };
             if let Some(order) = order {
-                return self.fill(order, shown);
+                return self.fill(order, shown, settings);
             }
         }
         // Machine preview (#932): not while a button is held, and not to
@@ -677,7 +691,7 @@ impl FileIo {
     }
 
     /// The prepared export for `order` is here: write it, or say why not.
-    fn fill(&mut self, order: Order, shown: Rc<Shown>) -> bool {
+    fn fill(&mut self, order: Order, shown: Rc<Shown>, settings: &Settings) -> bool {
         let format = order.format.clone();
         if order.ask_first {
             // A file with gradients asks "Gradients as" first (#649).
@@ -711,7 +725,7 @@ impl FileIo {
             }
             return false;
         }
-        let Some(exporter) = self.exporters.shared(&format) else {
+        let Some(exporter) = self.writer(&format, settings) else {
             self.filled(&order);
             self.error = Some("That export format is not available.".to_owned());
             return false;

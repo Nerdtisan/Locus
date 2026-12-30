@@ -21,12 +21,12 @@ usage:
   locus-cli export <file.lcs> (--format <id> | --profile <id> | --profile-file <profile.json>) [--per-layer]
                    --out <file> [--fix] [--force]
                    [--dpi <n> | --width-px <n>] [--background transparent|white]
-                   [--gradients gradient|lines|both] [--leave-out-covered]
+                   [--gradients gradient|lines|both] [--leave-out-covered] [--no-compress]
                    [--plugin <file.locusplugin>]... [--plugins <dir>]
   locus-cli plugin pack --manifest <plugin.toml> --wasm <file.wasm> --out <file.locusplugin>
                         [--readme <README.md>] [--icon <icon.png>]
   locus-cli plugin run <file.locusplugin | id> [--params <params.ron>] --out <file>
-                       [--format svg|pdf|dxf] [--plugins <dir>] [--force]
+                       [--format svg|pdf|dxf] [--plugins <dir>] [--force] [--no-compress]
   locus-cli mcp --doc <file.lcs> [--scopes read,write,export] [--plugins <dir>]
 
 profiles lists the built-in machine profiles (SPEC §7). export --profile applies one:
@@ -45,6 +45,7 @@ hatch lines of its own hatch settings, or both; a gradient with no hatch setting
 stays a gradient, and a warning says how many.
 --leave-out-covered leaves the hidden parts of covered Draw lines out of the
 file, as the app's Export window does, and says how many lines on stderr.
+A PDF is compressed by default; --no-compress writes its streams plain.
 A drawing may end in .lcs or .locus.
 plugin pack wraps a wasm32 build of a plugin into a checked .locusplugin.
 plugin run runs a generator headlessly and exports its output; params.ron is
@@ -150,6 +151,14 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 ));
             };
             let mut registry = plugin::exporters(&opts.plugin_files, opts.plugins_dir.as_deref())?;
+            if format == "pdf" {
+                let compress = !opts.no_compress;
+                registry.register(Box::new(locus_export::PdfExporter { compress }));
+            } else if opts.no_compress {
+                return Err(CliError::Usage(
+                    "--no-compress applies to --format pdf only".into(),
+                ));
+            }
             match (format.as_str(), opts.png) {
                 ("png", Some(o)) => {
                     registry.register(Box::new(locus_export::PngExporter { options: o }))
@@ -309,6 +318,8 @@ struct ExportOpts {
     png: Option<locus_export::PngOptions>,
     /// What SVG, PDF and PNG write gradients as (#649).
     gradients: Option<locus_export::GradientsAs>,
+    /// `--no-compress`: a PDF's streams are written plain (#1045).
+    no_compress: bool,
 }
 
 impl ExportOpts {
@@ -329,6 +340,7 @@ impl ExportOpts {
         let (mut dpi, mut width_px, mut background) = (None, None, None);
         let mut gradients = None;
         let mut leave_out_covered = false;
+        let mut no_compress = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -339,6 +351,7 @@ impl ExportOpts {
                     plugins_dir = Some(PathBuf::from(it.next().ok_or("--plugins needs a value")?));
                 }
                 "--leave-out-covered" => leave_out_covered = true,
+                "--no-compress" => no_compress = true,
                 "--dpi" => {
                     let v = it.next().ok_or("--dpi needs a value")?;
                     let n: f64 = v.parse().map_err(|_| "--dpi needs a number")?;
@@ -417,6 +430,7 @@ impl ExportOpts {
             per_layer,
             plugin_files,
             plugins_dir,
+            no_compress,
             png,
             gradients,
             leave_out_covered,

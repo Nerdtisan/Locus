@@ -30,4 +30,6 @@ locus-mcp = { path = "../locus-mcp" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+# To read a compressed PDF back (#1045).
+miniz_oxide = "0.8"
 serde_json.workspace = true

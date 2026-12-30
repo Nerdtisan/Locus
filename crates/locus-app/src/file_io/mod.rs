@@ -1731,11 +1731,12 @@ impl FileIo {
         self.background.abandon();
         self.deferred.leave_window();
         self.background.forget_changed(canvas, true);
-        // A PNG always asks for its resolution and background first (#332).
+        // A PNG always asks for its resolution and background first (#332),
+        // and a PDF whether to compress it (#1045).
         // With the Export window already open, that window becomes this
         // format's and comes to the front, rather than staying behind while
         // a file is written past it.
-        if format == "png" || self.export.is_some() {
+        if matches!(format, "png" | "pdf") || self.export.is_some() {
             self.open_window(format.to_owned(), profile, false, per_layer);
         } else {
             self.background.place(
@@ -2055,6 +2056,19 @@ impl FileIo {
                             && gradients_options(ui, &mut settings.export_gradients, shown.unhatched)
                         {
                             act = Some(Do::Regrade);
+                        }
+                        if panel.format == "pdf" {
+                            // Read when the file is written, so nothing is
+                            // prepared again for it.
+                            crate::theme::checkbox(
+                                ui,
+                                &mut settings.export_pdf_compress,
+                                "Compress the file (smaller)",
+                            )
+                            .on_hover_text(
+                                "The drawing looks the same. Untick for a program that can't \
+                                 read a compressed file.",
+                            );
                         }
                 });
                 // A plugin format written in the background is one file.
@@ -4183,6 +4197,31 @@ mod tests {
         made!();
     }
 
+    /// #1045: the Export window's box picks the PDF writer; other formats
+    /// are untouched.
+    #[test]
+    fn the_pdf_compression_setting_picks_the_writer() {
+        let files = FileIo::new(&egui::Context::default(), None);
+        let mut settings = Settings::default();
+        assert!(settings.export_pdf_compress, "ticked to start with");
+        let model = locus_export::ExportModel::default();
+        for compress in [true, false] {
+            settings.export_pdf_compress = compress;
+            let made = files.writer("pdf", &settings).unwrap();
+            let want = if compress {
+                locus_export::to_pdf_model_compressed(&model)
+            } else {
+                locus_export::to_pdf_model(&model)
+            };
+            assert_eq!(made.export(&model).unwrap().bytes, want);
+            let svg = files.writer("svg", &settings).unwrap();
+            assert_eq!(
+                svg.export(&model).unwrap().bytes,
+                locus_export::to_svg_model(&model)
+            );
+        }
+    }
+
     /// #889: the Export window says how many coloured areas, on which
     /// layer, a file won't have; its labels can be reached and read.
     #[test]
@@ -4601,9 +4640,8 @@ mod tests {
              layer is Cut. To export a colour, change the layer to Draw."
                 .to_owned(),
         );
-        for format in ["svg", "pdf"] {
-            assert_eq!(said(format, &canvas), Some(one.clone()));
-        }
+        // A PDF is never quick: it shows the window, which says so (#1045).
+        assert_eq!(said("svg", &canvas), Some(one.clone()));
         assert_eq!(said("dxf", &canvas), None);
 
         // A second layer, Draw: only the Cut one is named.
@@ -5571,7 +5609,10 @@ mod tests {
                 format,
                 self.settings.export_gradients,
             );
-            let registry = locus_export::Registry::builtin();
+            let mut registry = locus_export::Registry::builtin();
+            // As the Export window's box has it (#1045).
+            let compress = self.settings.export_pdf_compress;
+            registry.register(Box::new(locus_export::PdfExporter { compress }));
             let exporter = registry.get(format).expect("built in");
             exporter.export(&prepared.model).expect("written").bytes
         }
@@ -5602,9 +5643,38 @@ mod tests {
             let mut t = Threaded::rectangle();
             t.export(format);
             t.finish();
+            // A PDF asks first (#1045).
+            if format == "pdf" {
+                t.press("Export…");
+                t.finish();
+            }
             assert!(t.files.export.is_none(), "{format}: nothing to ask");
             assert_eq!(saved(), [(format.to_owned(), t.direct(format))], "{format}");
         }
+    }
+
+    /// #1045: File ▸ Export ▸ PDF… opens the Export window with the box, and
+    /// writes nothing until Export is pressed; SVG and DXF have nothing to ask.
+    #[test]
+    fn a_pdf_asks_before_it_is_written_and_svg_and_dxf_do_not() {
+        for format in ["svg", "dxf"] {
+            let mut t = Threaded::rectangle();
+            t.export(format);
+            t.finish();
+            assert!(t.files.export.is_none(), "{format}");
+            assert_eq!(saved().len(), 1, "{format}");
+        }
+        let mut t = Threaded::rectangle();
+        t.export("pdf");
+        t.finish();
+        assert!(t.files.export.is_some(), "the window");
+        assert!(named(&t.nodes, "Compress the file (smaller)").is_some());
+        assert_eq!(saved(), [], "nothing before Export");
+        t.press("Compress the file (smaller)");
+        assert!(!t.settings.export_pdf_compress);
+        t.press("Export…");
+        t.finish();
+        assert_eq!(saved(), [("pdf".to_owned(), t.direct("pdf"))]);
     }
 
     #[test]
