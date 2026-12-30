@@ -164,6 +164,7 @@ impl AppState {
         self.tools.corner_drag = None;
         self.tools.offset_draft = None;
         self.tools.offset_edit = None;
+        self.tools.pattern_flag = None;
         self.tools.width.reset();
         self.doc.notice = None;
     }

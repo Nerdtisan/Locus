@@ -207,6 +207,8 @@ pub(crate) struct StrokeMesh {
     stamp: Option<u64>,
     /// With each object's first curve, bottom layer first, as fills paint.
     drawn: Vec<(EntityId, Drawn)>,
+    /// Objects, by their first curve, not to draw this time (#755).
+    pub(crate) skip: std::collections::BTreeSet<EntityId>,
     /// Where see-through strokes of one path overlap, on layers shown, while
     /// the document keeps overlaps (#619).
     joints: Vec<Vec2>,
@@ -447,8 +449,10 @@ impl StrokeMesh {
                 d.mesh(px_per_mm);
             }
         }
+        let skip = &self.skip;
         self.drawn
             .iter()
+            .filter(move |(id, _)| !skip.contains(id))
             .map(|(_, d)| d)
             .filter(move |d| keep(d.layer))
             .filter(move |d| !(kerfs && d.ink) && !d.of.iter().all(|o| o.hairline(px_per_mm)))
@@ -475,8 +479,8 @@ impl StrokeMesh {
     ) -> Vec<(&[Vec<Vec2>], Color32)> {
         let mut out = Vec::new();
         let tol = hair_tol(px_per_mm);
-        for (_, d) in &mut self.drawn {
-            if (kerfs && d.ink) || !keep(d.layer) {
+        for (id, d) in &mut self.drawn {
+            if (kerfs && d.ink) || !keep(d.layer) || self.skip.contains(id) {
                 continue;
             }
             let ([r, g, b], opacity) = (d.colour, d.alpha());
