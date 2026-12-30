@@ -1731,11 +1731,12 @@ impl FileIo {
         self.background.abandon();
         self.deferred.leave_window();
         self.background.forget_changed(canvas, true);
-        // A PNG always asks for its resolution and background first (#332).
+        // A PNG always asks for its resolution and background first (#332),
+        // and a PDF whether to compress it (#1045).
         // With the Export window already open, that window becomes this
         // format's and comes to the front, rather than staying behind while
         // a file is written past it.
-        if format == "png" || self.export.is_some() {
+        if matches!(format, "png" | "pdf") || self.export.is_some() {
             self.open_window(format.to_owned(), profile, false, per_layer);
         } else {
             self.background.place(
@@ -4604,9 +4605,8 @@ mod tests {
              layer is Cut. To export a colour, change the layer to Draw."
                 .to_owned(),
         );
-        for format in ["svg", "pdf"] {
-            assert_eq!(said(format, &canvas), Some(one.clone()));
-        }
+        // A PDF is never quick: it shows the window, which says so (#1045).
+        assert_eq!(said("svg", &canvas), Some(one.clone()));
         assert_eq!(said("dxf", &canvas), None);
 
         // A second layer, Draw: only the Cut one is named.
@@ -5608,9 +5608,38 @@ mod tests {
             let mut t = Threaded::rectangle();
             t.export(format);
             t.finish();
+            // A PDF asks first (#1045).
+            if format == "pdf" {
+                t.press("Export…");
+                t.finish();
+            }
             assert!(t.files.export.is_none(), "{format}: nothing to ask");
             assert_eq!(saved(), [(format.to_owned(), t.direct(format))], "{format}");
         }
+    }
+
+    /// #1045: File ▸ Export ▸ PDF… opens the Export window with the box, and
+    /// writes nothing until Export is pressed; SVG and DXF have nothing to ask.
+    #[test]
+    fn a_pdf_asks_before_it_is_written_and_svg_and_dxf_do_not() {
+        for format in ["svg", "dxf"] {
+            let mut t = Threaded::rectangle();
+            t.export(format);
+            t.finish();
+            assert!(t.files.export.is_none(), "{format}");
+            assert_eq!(saved().len(), 1, "{format}");
+        }
+        let mut t = Threaded::rectangle();
+        t.export("pdf");
+        t.finish();
+        assert!(t.files.export.is_some(), "the window");
+        assert!(named(&t.nodes, "Compress the file (smaller)").is_some());
+        assert_eq!(saved(), [], "nothing before Export");
+        t.press("Compress the file (smaller)");
+        assert!(!t.settings.export_pdf_compress);
+        t.press("Export…");
+        t.finish();
+        assert_eq!(saved(), [("pdf".to_owned(), t.direct("pdf"))]);
     }
 
     #[test]
