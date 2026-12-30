@@ -920,3 +920,55 @@ async fn a_forced_export_can_leave_out_covered_lines() {
     // Trimming can make a file longer: a line becomes two pieces.
     assert_ne!(left, all_lines);
 }
+
+/// A compressed PDF's streams inflated in place, up to its cross-reference
+/// table: what the same export writes uncompressed (#1045).
+fn inflated(file: &[u8]) -> Vec<u8> {
+    let find = |from: usize, what: &[u8]| {
+        file[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|at| from + at)
+    };
+    let mark = b"/Filter /FlateDecode /Length ";
+    let (mut out, mut from) = (Vec::new(), 0);
+    while let Some(at) = find(from, mark) {
+        let start = find(at, b"\nstream\n").unwrap() + 8;
+        let digits = file[at + mark.len()..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit());
+        let length = digits.fold(0, |n, d| n * 10 + usize::from(d - b'0'));
+        let data = &file[start..start + length];
+        let data = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap();
+        out.extend_from_slice(&file[from..at]);
+        out.extend(format!("/Length {} >>\nstream\n", data.len()).bytes());
+        out.extend(data);
+        out.extend_from_slice(b"endstream");
+        from = start + length + b"\nendstream".len();
+    }
+    out.extend_from_slice(&file[from..]);
+    before_xref(&out)
+}
+
+fn before_xref(file: &[u8]) -> Vec<u8> {
+    let at = file.windows(6).rposition(|w| w == b"\nxref\n").unwrap();
+    file[..at].to_vec()
+}
+
+/// #1045: a PDF is compressed unless `compress` is false, and inflates to
+/// the uncompressed content.
+#[tokio::test]
+async fn an_exported_pdf_is_compressed_by_default() {
+    let doc = "../../../locus-cli/tests/fixtures/covered.locus";
+    let t = setup(doc, all(), true);
+    let file = async |args: Value| {
+        let Ok(Output::File { bytes, .. }) = t.call("export", args).await else {
+            panic!("no file");
+        };
+        bytes
+    };
+    let plain = file(json!({"format": "pdf", "force": true, "compress": false})).await;
+    let small = file(json!({"format": "pdf", "force": true})).await;
+    assert!(small.len() < plain.len());
+    assert_eq!(inflated(&small), before_xref(&plain));
+}

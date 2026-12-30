@@ -45,7 +45,7 @@ pub use fix::{Fix, FixKind, autofix};
 pub use layers::{LayerFile, file_names, split_layers};
 pub use ops::apply_operations;
 pub use order::{order, travel_length};
-pub use pdf::{to_pdf, to_pdf_model};
+pub use pdf::{to_pdf, to_pdf_model, to_pdf_model_compressed};
 pub use pipeline::{
     ExportFill, ExportLayer, ExportModel, ExportPath, GradientsAs, LostFill, PathSeg, Shape, chain,
     collect, engraves_hatch, no_hatch_settings_note,

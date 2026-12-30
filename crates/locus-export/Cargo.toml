@@ -23,6 +23,9 @@ thiserror.workspace = true
 # PNG export (#332): pure-Rust rasteriser and encoder, BSD-3-Clause / MIT.
 # No `simd`, so the crate still builds for wasm32 (SPEC §3).
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "png-format"] }
+# PDF compression (#1045): pure Rust, MIT / Zlib / Apache-2.0. The version
+# the PNG encoder above already brings in.
+miniz_oxide = "0.8"
 
 [dev-dependencies]
 proptest = "1"
