@@ -146,10 +146,11 @@ fn circle(center: Vec2, radius: f64) -> Area {
     }
 }
 
-/// One dot of width `d` at `c`, and how far it reaches from there.
-fn dot(pattern: DotPattern, grid: &Grid, c: Vec2, d: f64) -> (Area, f64) {
+/// One dot of size `d` at `c`, and how far it reaches from there. Squares
+/// and diamonds stand along `axes`, the frame's, not the grid's.
+fn dot(pattern: DotPattern, (ux, uy): (Vec2, Vec2), c: Vec2, d: f64) -> (Area, f64) {
     let h = d / 2.0;
-    let (x, y) = (grid.gx * h, grid.gy * h);
+    let (x, y) = (ux * h, uy * h);
     match pattern {
         DotPattern::Square => (
             polygon(vec![c - x - y, c + x - y, c + x + y, c - x + y]),
@@ -306,7 +307,8 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDot
             });
             // Nothing of the outline within its reach: wholly in or out. A
             // hole or letter smaller than the dot and lying in it is within
-            // reach too.
+            // reach too. The reach is the circle round the shape, so it
+            // holds however the shape stands.
             let reach = if h.pattern == DotPattern::Square {
                 d / 2.0 * SQRT_2
             } else {
@@ -320,9 +322,9 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, TooManyDot
             };
             debug_assert!(reach <= widest + 1e-9);
             if inside {
-                out.loops.extend(dot(h.pattern, &grid, c, d).0.loops);
+                out.loops.extend(dot(h.pattern, (ux, uy), c, d).0.loops);
             } else if crossed {
-                let (shape, _) = dot(h.pattern, &grid, c, d);
+                let (shape, _) = dot(h.pattern, (ux, uy), c, d);
                 let Some(part) = &tile.part else { continue };
                 let cut = boolean(&shape, part, BoolOp::Intersect);
                 if cut.is_empty() {
@@ -594,6 +596,116 @@ mod tests {
                 assert!(d.loops.len() > 3, "{pattern:?} {angle}");
                 assert!(closest(&d) >= 0.1 - 1e-3, "{pattern:?} {angle}");
             }
+        }
+    }
+
+    #[test]
+    fn upright_dots_never_touch_at_any_angle() {
+        let a = square_at(0.0, 0.0, 14.0);
+        for pattern in [DotPattern::Square, DotPattern::Diamond] {
+            for tenth in 0..=36 {
+                let angle = f64::from(tenth) * 2.5;
+                let h = Halftone {
+                    largest: 1.9,
+                    angle,
+                    ..even(pattern)
+                };
+                let d = made(&a, &h);
+                assert!(d.loops.len() > 20, "{pattern:?} {angle}");
+                assert!(closest(&d) >= 0.1 - 1e-3, "{pattern:?} {angle}");
+                // Drawn at the limit, not smaller than need be.
+                let widest = d
+                    .loops
+                    .iter()
+                    .map(|l| {
+                        let b = l.bbox().unwrap();
+                        b.max.x - b.min.x
+                    })
+                    .fold(0.0, f64::max);
+                assert!(
+                    (widest - h.dot_limit().min(1.9)).abs() < 1e-6,
+                    "{pattern:?} {angle}: {widest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_square_is_upright_in_the_frame_whatever_the_grid_does() {
+        let a = square_at(0.0, 0.0, 12.0);
+        for (pattern, corners) in [(DotPattern::Square, 1.0), (DotPattern::Diamond, 0.0)] {
+            let h = Halftone {
+                angle: 30.0,
+                ..even(pattern)
+            };
+            // Turned with the frame by a quarter of a right angle.
+            let turn: f64 = 22.5_f64.to_radians();
+            let frame = Frame::fit(&[Vec2::ZERO, Vec2::new(12.0, 12.0)], turn, false).unwrap();
+            let whole = Halftone {
+                whole_dots: true,
+                ..h
+            };
+            let d = dots(&a, &whole, &frame).unwrap();
+            assert!(!d.loops.is_empty());
+            for l in &d.loops {
+                for e in &l.edges {
+                    let v = (e.seg.at(1.0) - e.seg.at(0.0)).normalized(1e-9).unwrap();
+                    // A side's angle from the frame: 0° or 90° for a square,
+                    // 45° for a diamond.
+                    let off = (v.y.atan2(v.x) - turn).rem_euclid(PI / 2.0);
+                    let off = off.min(PI / 2.0 - off);
+                    let want = if corners > 0.0 { 0.0 } else { PI / 4.0 };
+                    assert!((off - want).abs() < 1e-6, "{pattern:?} {off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fade_over_the_limit_still_runs_its_whole_length() {
+        let h = Halftone {
+            pattern: DotPattern::Square,
+            ..Halftone::default()
+        };
+        let limit = 2.0 * std::f64::consts::FRAC_1_SQRT_2 - 0.1;
+        assert!((h.dot_limit() - limit).abs() < 1e-12);
+        let at = |x: f64| h.size_at(Vec2::new(x, 0.5));
+        assert!((at(0.0) - limit).abs() < 1e-12);
+        assert!((at(0.5) - (limit + 0.4) / 2.0).abs() < 1e-12);
+        assert!((at(1.0) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_hole_by_a_squares_corner_is_left_clear() {
+        let outer = square_at(0.0, 0.0, 20.0);
+        for angle in [45.0, 30.0] {
+            let h = Halftone {
+                angle,
+                largest: 1.8,
+                ..even(DotPattern::Square)
+            };
+            // The middle dot is at (10, 10), upright: a pinhole just inside
+            // its corner, outside the circle of half its side.
+            let half = h.dot_limit().min(1.8) / 2.0;
+            let at = 10.0 + half - 0.09;
+            let pin = square_at(at - 0.08, at - 0.08, 0.16);
+            let d = made(&holed(&outer, &pin), &h);
+            assert!(closest(&d) > 0.0);
+            let centre = Vec2::new(at, at);
+            for l in &d.loops {
+                let pts = l.flatten(0.01);
+                for p in &pts {
+                    assert!(
+                        (p.x - at).abs() > 0.079 || (p.y - at).abs() > 0.079,
+                        "{angle}: {p:?}"
+                    );
+                }
+            }
+            let cut = d
+                .loops
+                .iter()
+                .any(|l| l.area() < 0.0 && l.bbox().unwrap().min.distance(centre) < 0.2);
+            assert!(cut, "{angle}: the pinhole is a hole in the dot");
         }
     }
 

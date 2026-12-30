@@ -81,6 +81,26 @@ fn same<T: PartialEq + Copy>(v: impl Iterator<Item = T>) -> Option<T> {
     v.all(|x| x == first).then_some(first)
 }
 
+/// What is said under the sizes when upright dots are drawn smaller than
+/// asked, so they don't touch.
+fn limit_note(hs: &[&Halftone], units: crate::settings::Units) -> Option<String> {
+    let h = hs
+        .iter()
+        .filter(|h| h.largest > h.dot_limit() + 1e-9)
+        .min_by(|a, b| a.dot_limit().total_cmp(&b.dot_limit()))?;
+    let shapes = match h.pattern {
+        DotPattern::Square => "Squares",
+        DotPattern::Diamond => "Diamonds",
+        DotPattern::Circle => "Circles",
+        DotPattern::Line => "Lines",
+    };
+    Some(format!(
+        "{shapes} at {} degrees are drawn at most {}",
+        (h.angle * 100.0).round() / 100.0,
+        units.format_len(h.dot_limit())
+    ))
+}
+
 /// A length or angle box. A value `check` refuses stays in the box, which
 /// stays open, with the reason under it.
 fn number(
@@ -200,6 +220,9 @@ pub(crate) fn fields(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Halfto
         false,
         &check(|p, v| p.largest = Some(v)),
     );
+    if let Some(note) = limit_note(&hs, crate::theme::units(ui)) {
+        crate::views::gradient_ui::wrapped(ui, egui::RichText::new(note).weak());
+    }
     crate::theme::form_row(ui, "Tone", |ui| {
         let choices = [
             (Tone::Even, "Even"),
@@ -242,6 +265,24 @@ pub(crate) fn fields(ui: &mut Ui, shown: &[Option<RegionFill>]) -> Option<Halfto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_note_names_the_figure_only_when_the_limit_bites() {
+        let units = crate::settings::Units::Mm;
+        let circle = Halftone::default();
+        assert_eq!(limit_note(&[&circle], units), None);
+        let square = Halftone {
+            pattern: DotPattern::Square,
+            ..circle.clone()
+        };
+        let note = limit_note(&[&circle, &square], units).unwrap();
+        assert!(
+            note.starts_with("Squares at 45 degrees are drawn at most 1.31"),
+            "{note}"
+        );
+        assert_eq!(refusal(&square), None);
+    }
 
     #[test]
     fn a_patch_changes_only_what_was_edited_and_bad_values_are_named() {

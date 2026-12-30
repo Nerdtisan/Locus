@@ -5,10 +5,12 @@
 //! The dots sit on a square grid laid from the region's **frame** (the
 //! gradient's, [`crate::gradient::Frame`]), so a moved shape keeps its
 //! pattern; spacing and sizes are millimetres and don't scale with it. A
-//! dot's size is its width **along the grid** (a circle's diameter, a
-//! square's side, a diamond's diagonal, a line's width). Shapes turn with
-//! the grid, so holding the largest size [`MIN_DOT_GAP`] below the spacing
-//! keeps dots from touching at any angle.
+//! dot's size is a circle's diameter, a square's side, a diamond's diagonal
+//! or a line's width. Squares and diamonds stand **upright in the frame**,
+//! whatever the grid's angle (owner, #1043), so each looks like its name.
+//! Upright shapes on a turned grid come closer than the spacing says, so
+//! they are drawn no larger than [`Halftone::dot_limit`]; the stored sizes
+//! are kept.
 //!
 //! The dots themselves are made in `locus-export`, one function for every
 //! view.
@@ -153,7 +155,30 @@ impl Halftone {
         Ok(())
     }
 
-    /// The dot size, mm, at frame point `p` (0..1 per axis).
+    /// The largest dot drawn, mm, that leaves [`MIN_DOT_GAP`] between
+    /// neighbours at this pattern, spacing and angle. A circle or a line:
+    /// the gap under the spacing. An upright square on a grid turned by `a`:
+    /// neighbours are `spacing × max(|cos a|, |sin a|)` apart across its
+    /// nearer sides. An upright diamond: `spacing × (|cos a| + |sin a|)`
+    /// along its corners' measure, where the gap counts `√2` times.
+    #[must_use]
+    pub fn dot_limit(&self) -> f64 {
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let (sin, cos) = (sin.abs(), cos.abs());
+        let round = self.spacing - MIN_DOT_GAP;
+        let upright = match self.pattern {
+            DotPattern::Circle | DotPattern::Line => round,
+            DotPattern::Square => self.spacing * sin.max(cos) - MIN_DOT_GAP,
+            DotPattern::Diamond => {
+                self.spacing * (sin + cos) - MIN_DOT_GAP * std::f64::consts::SQRT_2
+            }
+        };
+        upright.min(round).max(0.0)
+    }
+
+    /// The dot size, mm, at frame point `p` (0..1 per axis). The fade runs
+    /// between the two sizes as drawn, each held to [`Self::dot_limit`], so
+    /// it uses its whole length at any angle.
     #[must_use]
     pub fn size_at(&self, p: Vec2) -> f64 {
         let t = match self.tone {
@@ -166,7 +191,9 @@ impl Halftone {
         } else {
             0.0
         };
-        self.largest + (self.smallest - self.largest) * t
+        let limit = self.dot_limit();
+        let (large, small) = (self.largest.min(limit), self.smallest.min(limit));
+        large + (small - large) * t
     }
 }
 

@@ -283,6 +283,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use locus_doc::halftone::DotPattern;
 
     fn area_of(points: &[Vec2], triangles: &[[u32; 3]]) -> f64 {
         triangles
@@ -436,6 +437,72 @@ mod tests {
             assert!(seen > 20, "{seen} dots on show at zoom {zoom}");
             let hole = c.view.camera.to_screen(middle, rect);
             assert!(!triangles.iter().any(|t| holds(t, hole)), "zoom {zoom}");
+        }
+    }
+
+    /// The canvas's own triangles keep upright dots apart at any angle.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn upright_dots_stay_apart_on_the_canvas() {
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+
+        let from = |p: egui::Pos2, a: egui::Pos2, b: egui::Pos2| {
+            let d = b - a;
+            let t = ((p - a).dot(d) / d.length_sq().max(1e-12)).clamp(0.0, 1.0);
+            p.distance(a + d * t)
+        };
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [Vec2::ZERO, Vec2::new(12.0, 12.0)] {
+            c.tool_event(
+                ToolEvent::Click(Pick::free(p)),
+                None,
+                crate::settings::Units::Mm,
+            );
+        }
+        let key = c.regions()[0].key.clone();
+        c.view.display.fills = true;
+        let ctx = egui::Context::default();
+        for pattern in [DotPattern::Square, DotPattern::Diamond] {
+            for angle in [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0] {
+                assert!(c.apply_reporting(&locus_doc::Command::SetRegionFill {
+                    regions: vec![key.clone()],
+                    fill: Some(locus_doc::region_fill::RegionFill {
+                        halftone: Some(Box::new(Halftone {
+                            pattern,
+                            angle,
+                            tone: locus_doc::halftone::Tone::Even,
+                            largest: 1.9,
+                            ..Halftone::default()
+                        })),
+                        ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+                    }),
+                }));
+                let shown = c.halftones(&ctx);
+                let meshes = shown.by_key.values().next().unwrap().dots.mesh(8.0);
+                assert!(meshes.len() > 20, "{pattern:?} {angle}");
+                let mut least = f32::MAX;
+                for (i, a) in meshes.iter().enumerate() {
+                    for (j, b) in meshes.iter().enumerate() {
+                        let middle = |d: &DotMesh| d.bounds.min.lerp(d.bounds.max, 0.5);
+                        if i == j || middle(a).distance(middle(b)) > 4.0 {
+                            continue;
+                        }
+                        let at = |v: Vec2| egui::pos2(v.x as f32, v.y as f32);
+                        for p in &a.points {
+                            for t in &b.triangles {
+                                let v = |k: usize| at(b.points[t[k] as usize]);
+                                for k in 0..3 {
+                                    least = least.min(from(at(*p), v(k), v((k + 1) % 3)));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(least >= 0.1 - 1e-3, "{pattern:?} {angle}: {least}");
+            }
         }
     }
 }
