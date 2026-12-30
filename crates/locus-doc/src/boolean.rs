@@ -853,15 +853,22 @@ pub(crate) fn carry(
 /// source's face is rebuilt from its own curves on the current geometry,
 /// which finds one that its own curves now cross; a source whose curves no
 /// longer close anything stays lost.
-pub(crate) fn repair_sources(doc: &mut Document) {
+///
+/// Where nothing needed repair, the area search this made is handed back,
+/// for the sketcher that opens the document to start from (#1041): on a big
+/// drawing the search is most of the time it takes to open.
+pub(crate) fn repair_sources(doc: &mut Document) -> Option<crate::regions::RegionCache> {
     if doc.booleans.is_empty() {
-        return;
+        return None;
     }
-    let now = crate::regions::regions(doc);
+    let mut search = crate::regions::RegionCache::keeping();
+    let now = crate::regions::regions_with(doc, &mut search);
     let moves = carry(doc, &now, |k| own_faces(doc, k));
+    let repaired = !moves.is_empty();
     for (id, b) in moves {
         doc.booleans.insert(id, b);
     }
+    (!repaired).then_some(search)
 }
 
 /// The faces the curves of `key` close on their own, on the current
