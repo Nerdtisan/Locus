@@ -905,6 +905,15 @@ impl AppState {
             .any(|f| f.halftone.is_some())
             .then(|| self.hole_counts(ui.ctx(), &keys))
             .flatten();
+        // And what a pen or an engraver does with them.
+        let pen = crate::views::machine_profile::current(doc, settings)
+            .and_then(|p| p.plot_pen());
+        let marks = shown
+            .iter()
+            .flatten()
+            .any(|f| f.halftone.is_some())
+            .then(|| self.mark_counts(ui.ctx(), &keys, pen))
+            .flatten();
         // #889: say when the colour beside Fill is for the screen only.
         // Each with whether it is a warning.
         let mut notes: Vec<(String, bool)> = Vec::new();
@@ -933,6 +942,12 @@ impl AppState {
                 // What is cut is said below, once for all of them.
                 Some(h) if h.cut_holes => None,
                 Some(_) => Some((HALFTONE_OUTLINE_ONLY.to_owned(), true)),
+                // Engraved dots are said below, like holes.
+                None if f.halftone.is_some()
+                    && locus_export::engraves_hatch(&layer.operation) =>
+                {
+                    None
+                }
                 None => screen_only_note(&layer.operation, hatched).map(|n| (n, true)),
             };
             if let Some(note) = note
@@ -944,6 +959,18 @@ impl AppState {
         if let Some(c) = counts {
             // Only where there are some: with no room, the line below says so.
             for (some, note) in [(c.holes, HOLES_CUT), (c.slots, SLOTS_CUT)] {
+                if some > 0 {
+                    notes.push((note.to_owned(), false));
+                }
+            }
+        }
+        if let Some(m) = marks {
+            let drawn = if m.outlines {
+                DOTS_OUTLINED
+            } else {
+                DOTS_DRAWN
+            };
+            for (some, note) in [(m.drawn, drawn), (m.engraved, DOTS_ENGRAVED)] {
                 if some > 0 {
                     notes.push((note.to_owned(), false));
                 }
@@ -971,10 +998,9 @@ impl AppState {
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
-        if let Some(counts) = counts {
-            for line in counts.said() {
-                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
-            }
+        let said = counts.map(|c| c.said()).into_iter();
+        for line in said.chain(marks.map(|m| m.said())).flatten() {
+            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
         }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
@@ -1378,6 +1404,9 @@ impl FillPatch {
 const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out as holes to \
      cut the dots, or change the layer to Draw to export the colour.";
 /// The same with the box ticked, and there are holes, or slots.
+const DOTS_DRAWN: &str = "The dots are drawn with the pen.";
+const DOTS_OUTLINED: &str = "Each dot's outline is drawn with the pen.";
+const DOTS_ENGRAVED: &str = "The dots are engraved. Their colour isn't exported.";
 const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
 const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
 

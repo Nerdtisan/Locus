@@ -296,6 +296,65 @@ impl AppState {
         counts
     }
 
+    /// What a pen or an engraver does with the dots of the regions `keys`,
+    /// for the lines beside the fill (#1043). `pen` is a plotter's.
+    pub(crate) fn mark_counts(
+        &self,
+        ctx: &egui::Context,
+        keys: &[RegionKey],
+        pen: Option<f64>,
+    ) -> Option<MarkCounts> {
+        let shown = self.halftones(ctx);
+        let stamp = (
+            (shown.stamp, shown.preview.clone(), keys.to_vec()),
+            pen.map(f64::to_bits),
+        );
+        let id = egui::Id::unique("locus.halftone.marks");
+        if let Some(kept) = ctx.data(|d| d.get_temp::<Arc<(MarkStamp, Option<MarkCounts>)>>(id))
+            && kept.0 == stamp
+        {
+            return kept.1;
+        }
+        let doc = self.doc.sketcher.document();
+        let mut counts: Option<MarkCounts> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for k in keys {
+            let key = self.piece_key(k);
+            let Some(s) = shown.by_key.get(&key) else {
+                continue;
+            };
+            let Some(layer) = self
+                .region(k)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|l| doc.layer(l))
+            else {
+                continue;
+            };
+            if !seen.insert(key) || s.refused.is_some() {
+                continue;
+            }
+            let Ok(made) = &s.dots.made else {
+                continue;
+            };
+            let Some(note) =
+                locus_export::dot_note(made, layer.operation, layer.plot_fill, pen)
+            else {
+                continue;
+            };
+            let c = counts.get_or_insert_default();
+            if note.pen {
+                c.drawn += note.dots;
+                c.outlines |= layer.plot_fill != locus_doc::PlotFill::OutlineHatch;
+            } else {
+                c.engraved += note.dots;
+            }
+            c.touched += note.touched;
+            c.single += note.single;
+        }
+        ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
+        counts
+    }
+
     fn make_halftones(
         &self,
         stamp: u64,
@@ -366,6 +425,44 @@ impl AppState {
 }
 
 type HoleStamp = (u64, Vec<(RegionKey, Halftone)>, Vec<RegionKey>);
+
+type MarkStamp = (HoleStamp, Option<u64>);
+
+/// The dots of the selected halftones that a pen draws or an engraver marks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MarkCounts {
+    pub drawn: usize,
+    pub engraved: usize,
+    /// No wider than the pen: one touch each.
+    pub touched: usize,
+    /// No hatch line crosses them: one line each.
+    pub single: usize,
+    /// A plotter layer that draws outlines only.
+    pub outlines: bool,
+}
+
+impl MarkCounts {
+    /// The lines said under the fields.
+    pub(crate) fn said(&self) -> Vec<String> {
+        let dots = |n: usize| format!("{n} dot{}", if n == 1 { "" } else { "s" });
+        let mut out = Vec::new();
+        for (n, to) in [(self.drawn, "draw"), (self.engraved, "engrave")] {
+            if n > 0 {
+                out.push(format!("{} to {to}.", dots(n)));
+            }
+        }
+        if self.touched > 0 {
+            out.push(format!(
+                "{} drawn as one touch, wider than shown.",
+                self.touched
+            ));
+        }
+        if self.single > 0 {
+            out.push(format!("{} engraved as one line.", self.single));
+        }
+        out
+    }
+}
 
 /// The holes of the selected halftones.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

@@ -120,7 +120,11 @@ pub fn prepare_export(
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
-    // No machine's file takes a halftone yet (#1043, build 2).
+    // A pen plotter draws the dots (#1043); no other machine's Draw layer
+    // takes a halftone yet.
+    if plotter {
+        model.pen_halftones();
+    }
     if machine.is_some() || plotter || profile.is_some_and(|p| !p.keeps_fills()) {
         model.drop_halftones();
     }
@@ -153,6 +157,8 @@ pub fn prepare_export(
     // SPEC §8: operation transforms before validation, so what is checked
     // is what will be cut.
     apply_operations(&mut model);
+    // Halftone dots as a pen or an engraver marks them (#1043).
+    crate::marks::mark_dots(&mut model, profile.and_then(MachineProfile::plot_pen));
     // The job placed on the bed (SPEC §7, #443), before the bed check.
     if let Some((offset, bed)) = placement(doc, profile) {
         model.translate(offset);
@@ -230,6 +236,7 @@ pub fn prepare_export(
         report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
     }
     hole_issues(&model, &mut report.issues);
+    dot_issues(&model, &mut report.issues);
     order(&mut model);
     model.place_holes();
     Prepared {
@@ -306,6 +313,7 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
     let all: usize = model
         .layers
         .iter()
+        .filter(|l| !l.hole_notes.is_empty())
         .flat_map(|l| &l.holes)
         .map(Vec::len)
         .sum();
@@ -397,6 +405,69 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
                         what
                     }
                 ),
+            );
+        }
+    }
+}
+
+/// What the file does with the dots of halftones it draws or engraves
+/// (#1043), by layer.
+fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
+    for l in &model.layers {
+        if l.dot_notes.is_empty() {
+            continue;
+        }
+        let mut say = |severity, message| {
+            issues.push(Issue {
+                severity,
+                kind: IssueKind::HalftoneMarks,
+                layer: l.id,
+                entities: l
+                    .dot_notes
+                    .iter()
+                    .flat_map(|n| n.entities.iter().copied())
+                    .collect(),
+                message,
+            });
+        };
+        let dots = |n: usize| if n == 1 { "dot" } else { "dots" };
+        if l.dot_notes.iter().any(|n| !n.pen) {
+            say(
+                Severity::Info,
+                "halftone: only the dots are engraved".to_owned(),
+            );
+        }
+        let touched: usize = l.dot_notes.iter().map(|n| n.touched).sum();
+        if touched > 0 {
+            say(
+                Severity::Info,
+                format!(
+                    "{touched} halftone {} drawn as one touch, wider than shown",
+                    dots(touched)
+                ),
+            );
+        }
+        let single: usize = l.dot_notes.iter().map(|n| n.single).sum();
+        if single > 0 {
+            say(
+                Severity::Info,
+                format!("{single} halftone {} engraved as one line", dots(single)),
+            );
+        }
+        if l.dot_notes.iter().any(|n| n.over && n.pen) {
+            say(
+                Severity::Warning,
+                "too many lines to fill the halftone dots: some are outlines only; use a wider \
+                 pen in the machine profile, or a larger spacing"
+                    .to_owned(),
+            );
+        }
+        if l.dot_notes.iter().any(|n| n.over && !n.pen) {
+            say(
+                Severity::Warning,
+                "halftone left out: too many hatch lines; use a larger hatch spacing on the \
+                 layer, or a larger halftone spacing"
+                    .to_owned(),
             );
         }
     }

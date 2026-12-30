@@ -142,7 +142,14 @@ fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
         );
         if profile.is_machine() || !profile.keeps_fills() {
             assert!(prepared.model.fills.is_empty(), "{}", profile.id);
-            assert_eq!(lost(&prepared.model, "svg"), 1, "{}", profile.id);
+            // A pen plotter draws the dots (#1043).
+            let drawn = profile.plot_pen().is_some();
+            assert_eq!(
+                lost(&prepared.model, "svg"),
+                usize::from(!drawn),
+                "{}",
+                profile.id
+            );
             assert!(!text(to_svg_model(&prepared.model)).contains("#c80000"));
         }
     }
@@ -155,7 +162,8 @@ fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
         set_operation(&mut ed, kind.default_operation());
         let model = collect(ed.document());
         assert!(model.fills.is_empty(), "{kind:?}");
-        if kind != OperationKind::Reference {
+        // An Engrave layer engraves the dots (#1043).
+        if !matches!(kind, OperationKind::Reference | OperationKind::Engrave) {
             assert_eq!(model.lost_fills(None).len(), 1, "{kind:?}");
         }
     }

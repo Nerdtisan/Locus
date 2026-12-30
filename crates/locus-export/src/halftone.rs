@@ -103,6 +103,8 @@ pub struct Dots {
     pub ends: Vec<usize>,
     /// How many dots, for the limits.
     pub count: usize,
+    /// Where each grid row ends in `ends`, so a machine can go back and forth.
+    pub rows: Vec<usize>,
 }
 
 /// The grid: page = origin + x·gx + y·gy.
@@ -603,6 +605,7 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
                 return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
             }
         }
+        out.rows.push(out.ends.len());
     }
     out.count = counted;
     Ok(out)
@@ -799,6 +802,7 @@ fn lines(
             }
             run.clear();
         }
+        out.rows.push(out.ends.len());
     }
     out.count = counted;
     Ok(out)
