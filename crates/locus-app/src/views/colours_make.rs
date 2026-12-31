@@ -131,14 +131,15 @@ pub(super) fn gather(uses: &BTreeMap<[u8; 3], usize>) -> Gathered {
     let mut out = Gathered::default();
     for (&c, _) in all {
         let same = |k: &[u8; 3]| (0..3).all(|i| k[i].abs_diff(c[i]) <= SAME);
+        // A full list is kept, so each is compared with that many at most.
         if out.colours.iter().any(same) {
             out.joined += 1;
+        } else if out.colours.len() == MAX_SCHEME_COLOURS {
+            out.cut += 1;
         } else {
             out.colours.push(c);
         }
     }
-    out.cut = out.colours.len().saturating_sub(MAX_SCHEME_COLOURS);
-    out.colours.truncate(MAX_SCHEME_COLOURS);
     out
 }
 
@@ -204,8 +205,22 @@ pub(super) fn colours_seen(app: &AppState, selection: bool) -> BTreeMap<[u8; 3],
         }
     }
 
-    for (region, fill) in sk.regions().iter().zip(sk.region_fills()) {
+    // What a boolean replaces isn't painted (SPEC §6.3), and a piece of
+    // faces is painted once: as the export does it.
+    let regions = sk.regions();
+    let replaced = locus_doc::boolean::replaced(doc, regions);
+    let knocked = sk.knocked_out();
+    for (i, fill) in sk.region_fills().iter().enumerate() {
         let Some(fill) = fill else { continue };
+        if replaced.regions.contains(&regions[i].key) {
+            continue;
+        }
+        let Some((region, left)) = replaced.pieces.painted(regions, i, knocked) else {
+            continue;
+        };
+        if left.is_some_and(|area| area.loops.is_empty()) {
+            continue;
+        }
         let shown = locus_doc::regions::layer_of(doc, region)
             .and_then(|l| doc.layer(l))
             .is_some_and(|l| l.visible);
@@ -281,8 +296,12 @@ fn preview(ui: &mut Ui, colours: &[[u8; 3]]) {
             let (rect, resp) =
                 ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
             let [r, g, b] = c;
+            let fill = egui::Color32::from_rgb(r, g, b);
+            // Edged as the pane's other squares, so white and black show.
+            let edge = egui::Stroke::new(1.0, theme::tokens(ui).line);
+            ui.painter().rect_filled(rect.shrink(1.0), 3, fill);
             ui.painter()
-                .rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                .rect_stroke(rect, 4, edge, egui::StrokeKind::Inside);
             let resp = resp.on_hover_text(theme::hex(c));
             theme::named(resp, &format!("Colour {}, {}", i + 1, theme::hex(c)));
         }
@@ -351,7 +370,11 @@ impl Maker {
             false => (Vec::new(), BTreeSet::new()),
         };
         let now: Seen = (app.doc.scene_stamp, selection, items, areas);
-        if self.seen.as_ref().is_none_or(|(was, _)| *was != now) {
+        // A drag changes the drawing every frame: gather once, after it.
+        let stale = self.seen.as_ref().is_none_or(|(was, _)| {
+            was.1 != selection || (*was != now && !app.tools.dragging)
+        });
+        if stale {
             self.seen = Some((now, gather(&colours_seen(app, selection))));
         }
         let (_, got) = self.seen.as_ref()?;
@@ -466,6 +489,40 @@ mod tests {
         assert_eq!(colours_seen(&app, false)[&RED], 1);
         app.selection.regions.selected.insert(region);
         assert_eq!(colours_seen(&app, true), BTreeMap::from([(RED, 1)]));
+    }
+
+    #[test]
+    fn a_booleans_hidden_sources_give_no_colour() {
+        const GREEN: [u8; 3] = [0, 200, 0];
+        const BLUE: [u8; 3] = [0, 0, 255];
+        let mut app = AppState::default();
+        draw(&mut app, (0.0, 0.0), (10.0, 10.0));
+        draw(&mut app, (20.0, 0.0), (30.0, 10.0));
+        app.rebuild();
+        let fill = |app: &mut AppState, key: RegionKey, c: [u8; 3]| {
+            assert!(app.apply_reporting(&Command::SetRegionFill {
+                regions: vec![key],
+                fill: Some(locus_doc::region_fill::RegionFill::colour(c)),
+            }));
+            app.rebuild();
+        };
+        let at = |app: &AppState, x: f64| app.region_at(Vec2::new(x, 5.0)).unwrap();
+        let (a, b) = (at(&app, 5.0), at(&app, 25.0));
+        fill(&mut app, a.clone(), RED);
+        fill(&mut app, b.clone(), GREEN);
+        app.selection.regions.selected.insert(a);
+        app.start_combine(locus_region::BoolOp::Union);
+        app.combine_click(Some(b));
+        app.finish_combine();
+        app.rebuild();
+        let id = *app.document().booleans().keys().next().unwrap();
+        for key in app.body_keys(id) {
+            fill(&mut app, key, BLUE);
+        }
+        app.selection.regions.selected.clear();
+        let seen = colours_seen(&app, false);
+        assert!(!seen.contains_key(&RED) && !seen.contains_key(&GREEN), "{seen:?}");
+        assert!(seen.contains_key(&BLUE), "{seen:?}");
     }
 
     #[test]

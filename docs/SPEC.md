@@ -488,6 +488,8 @@ Export is always one-way. Native file is the source of truth.
 
 ---
 
+**Colour schemes (M7, #623).** A scheme is a named set of named colours in the user library (ADR 0020), not part of a drawing; using one of its colours copies the colour, as one undo step. **Make a scheme** builds one from a colour (**Opposite**, **Neighbours**, **Three spaced**, **Four spaced**, **Light to dark**; greys, black and white have no hue and give only the last), from the selection, or from the colours the drawing shows. The colours are shown before **Save**, near-identical ones are joined, and a scheme holds 256.
+
 ## 11. Undo/redo
 
 - **Architectural requirement (from M1):** every mutation goes through a **serialisable command API** in `locus-doc` (serde-derived, schema-describable). The GUI, CLI, plugins and MCP server are all just clients of this API. Never mutate the document from UI code directly — retrofitting this later is what makes MCP/automation painful.
