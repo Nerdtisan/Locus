@@ -790,6 +790,8 @@ mod tests {
                 fill: Some(locus_doc::region_fill::RegionFill {
                     halftone: Some(Box::new(Halftone {
                         spacing,
+                        largest: spacing * 0.6,
+                        smallest: spacing * 0.2,
                         cut_holes: true,
                         ..Halftone::default()
                     })),
