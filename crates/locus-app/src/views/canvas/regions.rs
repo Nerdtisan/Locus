@@ -2378,6 +2378,8 @@ impl AppState {
                             keep = Some((id, k));
                         }
                         let mut o = filled;
+                        // Hidden, there is no telling what it could cover (#1064).
+                        let blocked = if hidden { Some(LAYER_HIDDEN) } else { blocked };
                         let holes = ui.add_enabled(
                             blocked.is_none(),
                             crate::theme::Checkbox::new(&mut o, "Fill over holes"),
@@ -4383,6 +4385,58 @@ mod tests {
             let text = panel_text(&mut c);
             assert!(!text.contains(LAYER_HIDDEN), "{follows}: {text}");
             assert!(text.contains('⚠'), "{follows}: {text}");
+        }
+    }
+
+    /// Whether Fill over holes is greyed, and whether it is ticked.
+    fn fill_over_box(c: &mut AppState) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx
+            .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+            .cleared();
+        let out = ctx
+            .run_ui(egui::RawInput::default(), |ui| c.regions_ui(ui))
+            .cleared();
+        let tree = out.platform_output.accesskit_update.unwrap_or_else(|| {
+            panic!("no AccessKit tree");
+        });
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Fill over holes"))
+            .unwrap_or_else(|| panic!("no Fill over holes box"));
+        let ticked = node.toggled() == Some(egui::accesskit::Toggled::True);
+        (node.is_disabled(), ticked)
+    }
+
+    /// #1064: with its layer hidden the box is greyed, ticked or not, and
+    /// keeps its tick.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fill_over_holes_is_greyed_while_the_layer_is_hidden() {
+        for ticked in [false, true] {
+            let mut c = two_rectangles();
+            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+            let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+            c.selection.regions.selected.insert(a);
+            c.start_combine(BoolOp::Union);
+            c.combine_click(Some(b));
+            c.finish_combine();
+            let id = *c.document().booleans().keys().next().unwrap();
+            if ticked {
+                c.fill_over_holes(id, true);
+            }
+            let layer = c.active_layer();
+            assert!(c.apply_reporting(&Command::SetLayerProps {
+                id: layer,
+                props: LayerProps {
+                    visible: Some(false),
+                    ..LayerProps::default()
+                },
+            }));
+            c.rebuild();
+            assert_eq!(fill_over_box(&mut c), (true, ticked));
         }
     }
 
