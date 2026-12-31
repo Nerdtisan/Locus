@@ -977,8 +977,7 @@ impl AppState {
         let keys: BTreeSet<RegionKey> = self.regions().iter().map(|r| r.key.clone()).collect();
         let hidden = &self.doc.scene.replaced;
         let ui = &mut self.selection.regions;
-        ui.selected
-            .retain(|k| keys.contains(k) && !hidden.hides(k));
+        ui.selected.retain(|k| keys.contains(k) && !hidden.hides(k));
         let picking = ui.combine.is_some();
         if ui
             .hover
@@ -1091,7 +1090,9 @@ impl AppState {
                     .document()
                     .booleans()
                     .iter()
-                    .filter(|(_, b)| b.cuts_nothing(self.regions(), s.cut_out()) == Some(Idle::Apart))
+                    .filter(|(_, b)| {
+                        b.cuts_nothing(self.regions(), s.cut_out()) == Some(Idle::Apart)
+                    })
                     .map(|(id, _)| *id)
                     .collect();
                 let ids = Arc::new(ids);
@@ -4478,7 +4479,9 @@ mod tests {
             println!("{what}: {:.2?}", t.elapsed() / 20);
         };
         time("why Apply waits", &|| drop(c.combine_blocker()));
-        time("cuts nothing", &|| assert!(c.combine_cuts_nothing().is_none()));
+        time("cuts nothing", &|| {
+            assert!(c.combine_cuts_nothing().is_none())
+        });
         time("hover", &|| drop(c.combine_pick(&at(&c, 12.0))));
     }
 }

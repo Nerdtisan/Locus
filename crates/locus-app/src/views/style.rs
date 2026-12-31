@@ -3363,7 +3363,16 @@ mod tests {
         let mut c = AppState::default();
         c.load(Document::new());
         c.set_tool(Tool::RectCorner);
-        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+        // The third rectangle is the plain region: the part of the second
+        // that the first doesn't cover is hidden by the subtract (#1054).
+        for p in [
+            (0.0, 0.0),
+            (40.0, 30.0),
+            (20.0, 10.0),
+            (60.0, 50.0),
+            (80.0, 0.0),
+            (100.0, 20.0),
+        ] {
             let p = Vec2::new(p.0, p.1);
             c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
         }
@@ -3408,7 +3417,7 @@ mod tests {
         c.selection
             .regions
             .selected
-            .insert(c.region_at(Vec2::new(50.0, 40.0)).unwrap());
+            .insert(c.region_at(Vec2::new(90.0, 10.0)).unwrap());
         assert!(!shows(&mut c));
         // An edit: one step, on the result only.
         let before = width(&c);
