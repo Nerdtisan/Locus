@@ -30,6 +30,8 @@ const MAX_PLACES: f64 = 2_000_000.0;
 /// Grid cells a side of the tiles the area is cut into, so a dot meets only
 /// the outline near it.
 const TILE: i64 = 16;
+/// Dots are cut from smaller tiles, so each meets little of the outline.
+const DOT_TILE: i64 = 4;
 
 /// A halftone with more dots than the limit: none are made.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -319,6 +321,8 @@ fn span(lo: f64, hi: f64, s: f64) -> std::ops::RangeInclusive<i64> {
     range
 }
 
+mod clip;
+
 /// Where a halftone's time goes, in test builds only (#1055).
 #[cfg(test)]
 mod probe {
@@ -357,6 +361,8 @@ struct Cutter<'a> {
     grid: &'a Grid,
     /// Bands of rows: the columns they all span. Tiles otherwise.
     across: Option<(f64, f64)>,
+    /// Rows or columns in a tile, or rows in a band.
+    size: i64,
     /// The level whose parent is the whole area.
     top: u32,
     nodes: BTreeMap<(u32, i64, i64), Rc<Tile>>,
@@ -369,8 +375,9 @@ impl<'a> Cutter<'a> {
         (x0, y0, x1, y1): (f64, f64, f64, f64),
         bands: bool,
     ) -> Self {
+        let size = if bands { TILE } else { DOT_TILE };
         #[allow(clippy::cast_precision_loss)]
-        let side = TILE as f64 * grid.s;
+        let side = size as f64 * grid.s;
         let wide = if bands { 0.0 } else { x1 - x0 };
         let tiles = (wide.max(y1 - y0) / side).ceil() + 2.0;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -379,6 +386,7 @@ impl<'a> Cutter<'a> {
             area,
             grid,
             across: bands.then_some((x0, x1)),
+            size,
             top,
             nodes: BTreeMap::new(),
         }
@@ -409,7 +417,7 @@ impl<'a> Cutter<'a> {
     fn make(&self, level: u32, row: i64, col: i64, parent: Option<&Tile>) -> Tile {
         let (grid, s) = (self.grid, self.grid.s);
         #[allow(clippy::cast_precision_loss)]
-        let tile = TILE as f64 * s;
+        let tile = self.size as f64 * s;
         let count = f64::from(1_u32 << level);
         let side = tile * count;
         // A parent reaches further out than its children, so their sides
@@ -438,7 +446,19 @@ impl<'a> Cutter<'a> {
         let cut = || {
             #[cfg(test)]
             let started = std::time::Instant::now();
-            let part = boolean(base, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect);
+            let (ox, oy) = (grid.gx.dot(grid.origin), grid.gy.dot(grid.origin));
+            let sides = [
+                (grid.gx, ox + lx),
+                (grid.gx * -1.0, -(ox + hx)),
+                (grid.gy, oy + ly),
+                (grid.gy * -1.0, -(oy + hy)),
+            ];
+            // Far less than the margin, so never out to the parent's side.
+            let part = clip::keep(base, &sides, s * 0.0137).unwrap_or_else(|| {
+                #[cfg(test)]
+                probe::add("fallback", level, std::time::Instant::now(), (0, 0));
+                boolean(base, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect)
+            });
             #[cfg(test)]
             probe::add(
                 "cut",
@@ -803,7 +823,7 @@ pub fn holes(area: &Area, h: &Halftone, frame: &Frame, rule: HoleRule) -> Result
             if d < MIN_DOT {
                 continue;
             }
-            let key = (j.div_euclid(TILE), i.div_euclid(TILE));
+            let key = (j.div_euclid(tiles.size), i.div_euclid(tiles.size));
             let tile = tiles.tile(key);
             let inside = match &tile.part {
                 None => tile.inside,
@@ -909,7 +929,7 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
             if d < MIN_DOT {
                 continue;
             }
-            let key = (j.div_euclid(TILE), i.div_euclid(TILE));
+            let key = (j.div_euclid(tiles.size), i.div_euclid(tiles.size));
             let tile = tiles.tile(key);
             // Nothing of the outline within its reach: wholly in or out. A
             // hole or letter smaller than the dot and lying in it is within
@@ -975,6 +995,14 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
     Ok(out)
 }
 
+/// The slice of a band that the row at `y` can touch.
+fn row_of(part: &Area, grid: &Grid, y: f64) -> Option<Area> {
+    let at = grid.gy.dot(grid.origin) + y;
+    let reach = 0.6 * grid.s;
+    let sides = [(grid.gy, at - reach), (grid.gy * -1.0, -(at + reach))];
+    clip::keep(part, &sides, grid.s * 0.0137)
+}
+
 /// The line pattern as slots: each row's strip, cut to the area drawn in by
 /// `rule.gap`, so a solid rim is left round the outline and every hole.
 fn slots(
@@ -1005,11 +1033,13 @@ fn slots(
         let row = out.loops.len();
         let band = bands.tile((j.div_euclid(TILE), 0));
         let Some(part) = &band.part else { continue };
+        #[allow(clippy::cast_precision_loss)]
+        let y = j as f64 * s;
+        let slice = row_of(part, grid, y);
+        let part = slice.as_ref().unwrap_or(part);
         if part.is_empty() {
             continue;
         }
-        #[allow(clippy::cast_precision_loss)]
-        let y = j as f64 * s;
         // (x, half width) along the row: where the slot is wide enough to
         // cut, and where it shows but isn't.
         let mut run: Vec<(f64, f64)> = Vec::new();
@@ -1125,11 +1155,13 @@ fn lines(
     for j in rows {
         let band = bands.tile((j.div_euclid(TILE), 0));
         let Some(part) = &band.part else { continue };
+        #[allow(clippy::cast_precision_loss)]
+        let y = j as f64 * s;
+        let slice = row_of(part, grid, y);
+        let part = slice.as_ref().unwrap_or(part);
         if part.is_empty() {
             continue;
         }
-        #[allow(clippy::cast_precision_loss)]
-        let y = j as f64 * s;
         // (x, half width) along the row.
         let mut run: Vec<(f64, f64)> = Vec::new();
         let (start, end) = (x0 - s, x1 + s);
@@ -1154,10 +1186,17 @@ fn lines(
                     let all = (area.area().abs() / (s * step)).max(counted as f64);
                     return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
                 }
-                if keep_wide(
-                    boolean(&strip(grid, &run, y), part, BoolOp::Intersect),
-                    &mut out.loops,
-                ) {
+                #[cfg(test)]
+                let started = std::time::Instant::now();
+                let cut = boolean(&strip(grid, &run, y), part, BoolOp::Intersect);
+                #[cfg(test)]
+                probe::add(
+                    "strip cut",
+                    0,
+                    started,
+                    (part.edges().count(), cut.edges().count()),
+                );
+                if keep_wide(cut, &mut out.loops) {
                     out.ends.push(out.loops.len());
                 }
             }
@@ -1243,7 +1282,7 @@ pub fn file_limit(made: &[(Option<usize>, f64)]) -> Vec<Option<TooManyDots>> {
 mod tests {
     use super::*;
 
-    fn square_at(x: f64, y: f64, side: f64) -> Area {
+    pub(super) fn square_at(x: f64, y: f64, side: f64) -> Area {
         polygon(vec![
             Vec2::new(x, y),
             Vec2::new(x + side, y),
@@ -1633,7 +1672,7 @@ mod tests {
 
     /// A net as large as a traced drawing gets: 1.8 m across, 18 mm bands
     /// and about 50,000 edges, every hole's side wavy.
-    fn wavy_net(cells: u32, pieces: u32, wave: f64) -> Area {
+    fn wavy_net(cells: u32, pieces: u32, wave: f64, uneven: f64) -> Area {
         let cell = 1800.0 / f64::from(cells);
         let side = cell - 18.0;
         let mut area = square_at(0.0, 0.0, 1800.0 + 18.0);
@@ -1650,7 +1689,9 @@ mod tests {
                     let (a, b) = (corners[k], corners[(k + 1) % 4]);
                     let out = (b - a).perp() * (wave / side);
                     for n in 0..pieces {
-                        let t = f64::from(n) / f64::from(pieces);
+                        // Steps from very short to long.
+                        let slid = uneven * (f64::from(n) * 2.4).sin() * 0.49;
+                        let t = (f64::from(n) + slid) / f64::from(pieces);
                         points.push(a.lerp(b, t) + out * (t * 16.0 * PI).sin());
                     }
                 }
@@ -1666,12 +1707,14 @@ mod tests {
     #[test]
     #[ignore = "timing, run by hand"]
     fn wavy_net_split() {
-        for (pieces, wave) in [(64, 2.0), (64, 6.0)] {
-            let area = wavy_net(14, pieces, wave);
+        for (cells, pieces, wave, uneven) in
+            [(14, 64, 2.0, 0.0), (14, 64, 6.0, 0.0), (5, 500, 6.0, 1.0)]
+        {
+            let area = wavy_net(cells, pieces, wave, uneven);
             let frame = frame_of(&area);
             let fits = fitting(&area, &Halftone::default(), &frame);
             println!(
-                "{} edges, wave {wave}, spacing {}",
+                "{} edges, {cells} cells, wave {wave}, spacing {}",
                 area.edges().count(),
                 fits.spacing
             );
@@ -1699,7 +1742,7 @@ mod tests {
     }
 
     /// A rough star with holes, from `seed`.
-    fn rough(seed: u64) -> Area {
+    pub(super) fn rough(seed: u64) -> Area {
         let mut state = seed;
         let mut next = move || {
             state = state
@@ -1737,7 +1780,7 @@ mod tests {
             let (grid, s) = (&laid.grid, laid.grid.s);
             let (x0, y0, x1, y1) = laid.bounds;
             let mut cutter = Cutter::new(&area, grid, laid.bounds, false);
-            let side = TILE as f64 * s;
+            let side = cutter.size as f64 * s;
             for row in (y0 / side).floor() as i64..=(y1 / side).floor() as i64 {
                 for col in (x0 / side).floor() as i64..=(x1 / side).floor() as i64 {
                     let made = cutter.tile((row, col));
@@ -1766,9 +1809,9 @@ mod tests {
     pub(super) fn old_cut(c: &Cutter<'_>, key: (i64, i64)) -> Tile {
         let (area, grid, s) = (c.area, c.grid, c.grid.s);
         #[allow(clippy::cast_precision_loss)]
-        let (tx, ty) = ((key.1 * TILE) as f64 * s, (key.0 * TILE) as f64 * s);
+        let (tx, ty) = ((key.1 * c.size) as f64 * s, (key.0 * c.size) as f64 * s);
         #[allow(clippy::cast_precision_loss)]
-        let side = TILE as f64 * s;
+        let side = c.size as f64 * s;
         let (ly, hy) = (ty - s, ty + side + s);
         if let Some((x0, x1)) = c.across {
             let rect = grid.rect(x0 - s, ly, x1 + s, hy);

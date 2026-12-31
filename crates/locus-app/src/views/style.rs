@@ -1189,6 +1189,16 @@ const REGION_PENDING: &str = "locus.region_fill.pending";
 /// The most dots made anew on each step of a drag; over this they are made
 /// when it ends. About 14 ms of a frame.
 const LIVE_DOTS: f64 = 20_000.0;
+/// Dots that took longer than this to make show when the drag ends, not
+/// during it, ms (#1055). (Tests run slow, unoptimised code.)
+const LIVE_MS: f64 = if cfg!(test) { 60_000.0 } else { 30.0 };
+/// Set once a drag has met slow dots, so it doesn't turn live again.
+const SLOW: &str = "locus.halftone.slow";
+
+/// Does a drag show its dots as it goes? `about`: how many by area.
+fn shows_live(about: f64, slowest_ms: f64) -> bool {
+    about <= LIVE_DOTS && slowest_ms <= LIVE_MS
+}
 
 impl AppState {
     /// The halftone to start these regions with, where the usual one would
@@ -1235,11 +1245,31 @@ impl AppState {
                 Some((self.piece_key(k), h))
             })
             .collect();
-        let live =
-            (!pieces.is_empty() && dots <= LIVE_DOTS).then(|| crate::views::canvas::HalftoneLive {
+        let slow_id = egui::Id::unique(SLOW);
+        let mut slowest = 0.0_f64;
+        if pieces.is_empty() {
+            ui.data_mut(|d| d.remove::<bool>(slow_id));
+        } else if ui.data(|d| d.get_temp::<bool>(slow_id)).is_some() {
+            slowest = f64::INFINITY;
+        } else {
+            let shown = self.halftones(ui.ctx());
+            for (key, _) in &pieces {
+                if let Some(s) = shown.by_key.get(key) {
+                    slowest = slowest.max(s.dots.took);
+                }
+            }
+            if slowest > LIVE_MS {
+                ui.data_mut(|d| {
+                    d.insert_temp(slow_id, true);
+                });
+            }
+        }
+        let live = (!pieces.is_empty() && shows_live(dots, slowest)).then(|| {
+            crate::views::canvas::HalftoneLive {
                 pass: crate::dialog::pass_nr(ui.ctx()),
                 pieces,
-            });
+            }
+        });
         let pieces_of =
             |l: &Option<crate::views::canvas::HalftoneLive>| l.as_ref().map(|l| l.pieces.clone());
         // The canvas may have been drawn already this frame.
@@ -2459,6 +2489,13 @@ mod tests {
 
     /// #623: a colour from a scheme fills a closed shape that is selected
     /// whole, or with Shift colours its outline, each one undo step.
+    #[test]
+    fn a_drag_over_slow_dots_waits_for_its_end() {
+        assert!(shows_live(100.0, 0.0));
+        assert!(!shows_live(100.0, LIVE_MS + 1.0));
+        assert!(!shows_live(LIVE_DOTS + 1.0, 0.0));
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_scheme_colour_fills_or_strokes_the_selection_in_one_step() {

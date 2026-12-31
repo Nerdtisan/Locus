@@ -31,6 +31,8 @@ pub(crate) struct RegionDots {
     halftone: Halftone,
     frame: Frame,
     pub(crate) made: Result<Dots, Refused>,
+    /// How long they took to make, ms (#1055).
+    pub(crate) took: f64,
     /// The triangles, and the zoom step they are fine enough for.
     mesh: Mutex<Option<(i32, Arc<Vec<DotMesh>>)>>,
 }
@@ -56,6 +58,19 @@ pub(crate) struct Halftones {
     stamp: u64,
     preview: Vec<(RegionKey, Halftone)>,
     pub(crate) by_key: BTreeMap<RegionKey, ShownDots>,
+}
+
+/// A clock in milliseconds, to see what the dots cost.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> f64 {
+    static FIRST: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    FIRST.elapsed().as_secs_f64() * 1e3
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> f64 {
+    js_sys::Date::now()
 }
 
 /// Loops as triangles (even-odd, so holes stay open): the space between each
@@ -115,8 +130,11 @@ fn convex(pts: &[Vec2]) -> bool {
 
 impl RegionDots {
     fn new(area: Area, halftone: Halftone, frame: Frame) -> Self {
+        let started = now_ms();
         let made = locus_export::halftone::dots(&area, &halftone, &frame);
+        let took = now_ms() - started;
         Self {
+            took,
             area,
             halftone,
             frame,
