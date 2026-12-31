@@ -10,6 +10,7 @@
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::theme;
+use crate::views::colours_make::{Made, Maker};
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 use locus_export::library::{
     LibColour, LibScheme, Library, MAX_NAME, MAX_SCHEME_COLOURS, MAX_SCHEMES,
@@ -55,6 +56,8 @@ pub struct ColoursView {
     draft: Option<Draft>,
     /// The scheme that asked to be deleted.
     confirm: Option<u64>,
+    /// "Make a scheme" (#623), while it is open.
+    maker: Option<Maker>,
 }
 
 /// What a button asks for, done after the pane is drawn.
@@ -72,11 +75,13 @@ enum Do {
 impl ColoursView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         let mut todo = None;
+        let mut made = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::theme::follow_focus_in(ui, |ui| {
                     todo = self.schemes_ui(ui, settings);
+                    made = self.make_ui(ui, app, settings);
                     if let Some(s) = chosen(settings) {
                         self.follow(s);
                         ui.separator();
@@ -93,12 +98,44 @@ impl ColoursView {
             });
         let settled = crate::views::style::settled(ui, app.view.canvas_id)
             && !egui::Popup::is_any_open(ui.ctx());
-        if settled || todo.is_some() {
+        if settled || todo.is_some() || made.is_some() {
             self.commit(&mut settings.library);
         }
         if let Some(todo) = todo {
             self.act(todo, settings);
         }
+        if let Some(made) = made {
+            self.keep(made, settings);
+        }
+    }
+
+    fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Made> {
+        let open = self.maker.is_some();
+        let toggle = ui
+            .selectable_label(open, "Make a scheme…")
+            .on_hover_text("From a colour, the selection or the whole drawing");
+        if toggle.clicked() {
+            self.maker = (!open).then(Maker::default);
+        }
+        let room = settings.library.schemes.len() < MAX_SCHEMES;
+        let maker = self.maker.as_mut()?;
+        ui.group(|ui| maker.ui(ui, app, room)).inner
+    }
+
+    /// Saves what was made as an ordinary scheme, and shows it.
+    fn keep(&mut self, made: Made, settings: &mut Settings) {
+        let list = &mut settings.library.schemes;
+        if list.len() >= MAX_SCHEMES {
+            return;
+        }
+        let uid = next_uid(list);
+        list.push(LibScheme {
+            uid,
+            name: free_name(made.name, list),
+            colours: made.colours,
+        });
+        settings.scheme = Some(uid);
+        self.maker = None;
     }
 
     /// Takes `stored` for editing, unless it is being edited already. A
@@ -561,6 +598,27 @@ mod tests {
         v.act(Do::Delete, &mut s);
         assert_eq!(names(&s), ["Scheme", "Scheme 2"]);
         assert_eq!(chosen(&s).unwrap().name, "Scheme 2");
+    }
+
+    #[test]
+    fn a_made_scheme_is_saved_under_a_free_name_and_shown() {
+        let mut v = ColoursView {
+            maker: Some(Maker::default()),
+            ..ColoursView::default()
+        };
+        let mut s = settings_with(&["Opposite"]);
+        let colour = LibColour {
+            name: String::new(),
+            rgb: [1, 2, 3],
+        };
+        let made = Made {
+            name: "Opposite",
+            colours: vec![colour.clone()],
+        };
+        v.keep(made, &mut s);
+        assert_eq!(names(&s), ["Opposite", "Opposite 2"]);
+        assert_eq!(chosen(&s).unwrap().colours, [colour]);
+        assert!(v.maker.is_none());
     }
 
     #[test]
