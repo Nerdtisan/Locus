@@ -368,6 +368,25 @@ impl App {
         }
     }
 
+    /// One entry of the View menu's list of panes. A pane that has an action
+    /// of its own is listed here only, with that action's key and tooltip
+    /// (#1053).
+    fn pane_tick(&mut self, ui: &mut egui::Ui, tab: Tab) {
+        let action = pane_action(tab).and_then(|id| self.registry.get(id));
+        let label = match action.and_then(|a| self.registry.shortcut(a)) {
+            Some(k) => format!("{}  ({})", tab.title(), actions::key_text(ui.ctx(), &k)),
+            None => tab.title().to_owned(),
+        };
+        let mut shown = self.is_shown(tab);
+        let mut entry = crate::theme::checkbox(ui, &mut shown, label);
+        if let Some(a) = action {
+            entry = entry.on_hover_text(a.hint.as_ref());
+        }
+        if entry.changed() {
+            self.toggle_tab(tab);
+        }
+    }
+
     fn sync_machine_pane(&mut self) {
         let shown = self.is_shown(Tab::MachinePreview);
         let on = self.state.machine_preview();
@@ -1065,10 +1084,7 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
             }
             ui.separator();
             for tab in Tab::PANES {
-                let mut shown = self.is_shown(tab);
-                if crate::theme::checkbox(ui, &mut shown, tab.title()).changed() {
-                    self.toggle_tab(tab);
-                }
+                self.pane_tick(ui, tab);
             }
             if ui
                 .add_enabled(
@@ -1886,6 +1902,16 @@ fn drop_outside(
     match pointer {
         Some(p) => (!dock.contains(p)).then_some(p),
         None => last.filter(|p| !dock.shrink(EDGE).contains(*p)),
+    }
+}
+
+/// The action that shows the same thing as a pane's tick in the View menu.
+fn pane_action(tab: Tab) -> Option<&'static str> {
+    match tab {
+        Tab::MachinePreview => Some("view.machine_preview"),
+        Tab::Brushes => Some("view.brushes"),
+        Tab::Colours => Some("view.colours"),
+        _ => None,
     }
 }
 
@@ -3708,6 +3734,98 @@ mod clicks {
     /// #767: dropdowns on a small screen.
     mod small_windows {
         use super::*;
+        use crate::layout::Tab;
+
+        /// The labels of everything in the open View menu.
+        fn view_entries(rig: &mut Rig) -> Vec<(String, Rect)> {
+            let (layer, _) = open(rig, "View");
+            rig.ctx.viewport(|v| {
+                v.prev_pass
+                    .widgets
+                    .get_layer(layer)
+                    .filter_map(|w| {
+                        let label = v.prev_pass.widgets.info(w.id)?.label.clone()?;
+                        (!label.is_empty()).then_some((label, w.rect))
+                    })
+                    .collect()
+            })
+        }
+
+        /// #1053. A pane's title starts one entry only, whether or not a key
+        /// follows it, and the Brushes entry carries its key.
+        #[test]
+        fn the_view_menu_names_nothing_twice() {
+            let mut rig = sized(vec2(1456.0, 1400.0));
+            let mut names: Vec<String> = view_entries(&mut rig)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
+            for tab in Tab::PANES {
+                let listed = names.iter().filter(|l| l.starts_with(tab.title())).count();
+                assert_eq!(listed, 1, "{}: {names:?}", tab.title());
+            }
+            assert!(names.iter().any(|l| l == "Brushes  (B)"), "{names:?}");
+            assert!(
+                names.iter().any(|l| l.starts_with("Fit to content")),
+                "{names:?}"
+            );
+            let all = names.len();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), all, "{names:?}");
+        }
+
+        /// #1053: the one entry opens and closes the pane and the preview
+        /// over the drawing together, also with the pane behind another tab.
+        #[test]
+        fn the_view_menu_tick_runs_the_machine_preview() {
+            fn tick(rig: &mut Rig) {
+                let entries = view_entries(rig);
+                let Some((_, r)) = entries.iter().find(|(l, _)| l == "Machine preview") else {
+                    panic!("{entries:?}");
+                };
+                rig.click(r.center());
+                close(rig);
+            }
+            fn state(rig: &Rig) -> (bool, bool) {
+                (
+                    rig.app.state.machine_preview(),
+                    rig.app.tab_on_show(Tab::MachinePreview),
+                )
+            }
+            let mut rig = sized(vec2(1456.0, 1400.0));
+            assert_eq!(state(&rig), (false, false));
+            tick(&mut rig);
+            assert_eq!(state(&rig), (true, true));
+            tick(&mut rig);
+            assert_eq!(state(&rig), (false, false));
+            assert!(!rig.app.is_shown(Tab::MachinePreview));
+
+            // Stacked behind the Inspector's tab.
+            tick(&mut rig);
+            let Some(at) = rig.app.dock.find_tab(&Tab::MachinePreview) else {
+                panic!("no Machine preview");
+            };
+            rig.app.dock.remove_tab(at);
+            let Some(other) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                panic!("no Inspector");
+            };
+            let Ok(leaf) = rig.app.dock.leaf_mut(other.node_path()) else {
+                panic!("no leaf");
+            };
+            leaf.append_tab(Tab::MachinePreview);
+            let Some(front) = rig.app.dock.find_tab(&Tab::Inspector) else {
+                panic!("no Inspector");
+            };
+            assert!(rig.app.dock.set_active_tab(front).is_ok());
+            settle(&mut rig);
+            assert_eq!(state(&rig), (true, false));
+            tick(&mut rig);
+            assert_eq!(state(&rig), (false, false));
+            assert!(!rig.app.is_shown(Tab::MachinePreview));
+            tick(&mut rig);
+            assert_eq!(state(&rig), (true, true));
+        }
 
         /// The open menus and popups, outermost first.
         fn popups(rig: &Rig) -> Vec<(egui::LayerId, Rect)> {
