@@ -263,7 +263,10 @@ mod tests {
                 (k * 0.754_877_666).fract() * 500.0 - 250.0,
                 (k * 0.569_840_291).fract() * 500.0 - 250.0,
             );
-            if lines.iter().any(|(n, c)| (n.dot(p) - c).abs() <= slack + 1e-3) {
+            if lines
+                .iter()
+                .any(|(n, c)| (n.dot(p) - c).abs() <= slack + 1e-3)
+            {
                 continue;
             }
             assert_eq!(cut.contains(p), whole.contains(p), "{what} at {p:?}");
