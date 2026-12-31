@@ -2283,6 +2283,146 @@ mod tests {
         assert!(st.undo_label().is_none());
     }
 
+    /// A drawing with a line on the first layer from (100, 50) to
+    /// (140, 70), and, if asked, a second layer with one far off.
+    #[allow(clippy::unwrap_used)]
+    fn lines(second: bool) -> (Document, Vec<locus_doc::LayerId>) {
+        let mut ed = locus_doc::Editor::new(Document::new());
+        let mut layers = vec![Document::default_layer()];
+        if second {
+            let add = Command::AddLayer {
+                name: "more".to_owned(),
+                colour: [0, 0, 0],
+                operation: locus_doc::OperationKind::Draw.default_operation(),
+            };
+            layers.push(ed.apply(&add).unwrap().layers[0]);
+        }
+        for (i, layer) in layers.iter().enumerate() {
+            let far = 1000.0 * i as f64;
+            let mut add = |geom| {
+                let add = Command::AddEntity {
+                    layer: *layer,
+                    construction: false,
+                    style: Default::default(),
+                    geom,
+                };
+                ed.apply(&add).unwrap().entities[0]
+            };
+            let start = add(Geom::Point {
+                pos: Vec2::new(100.0 + far, 50.0),
+            });
+            let end = add(Geom::Point {
+                pos: Vec2::new(140.0 + far, 70.0),
+            });
+            add(Geom::Line { start, end });
+        }
+        (ed.into_document(), layers)
+    }
+
+    fn hide(c: &mut AppState, layer: locus_doc::LayerId) {
+        assert!(c.apply_reporting(&Command::SetLayerProps {
+            id: layer,
+            props: locus_doc::LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+        }));
+    }
+
+    /// The middle of the box the next fit shows.
+    fn fit_middle(c: &AppState) -> Vec2 {
+        let (lo, hi) = c.fit_box();
+        (lo + hi) * 0.5
+    }
+
+    /// #1067: opened with its only layer hidden, a drawing shows the origin
+    /// mid-view, as a new one does.
+    #[test]
+    fn a_drawing_opened_with_its_only_layer_hidden_centres_the_origin() {
+        let (doc, layers) = lines(false);
+        let mut made = AppState::default();
+        made.load(doc);
+        hide(&mut made, layers[0]);
+        let mut c = AppState::default();
+        c.load(made.document().clone());
+        // As opening a file does.
+        c.request_fit();
+        assert_eq!(fit_middle(&c), Vec2::ZERO);
+        assert_eq!(c.fit_box(), AppState::untitled().fit_box());
+    }
+
+    /// #1067
+    #[test]
+    fn zoom_to_fit_on_an_empty_drawing_centres_the_origin() {
+        let mut c = AppState::default();
+        c.load(Document::new());
+        c.request_fit();
+        assert_eq!(fit_middle(&c), Vec2::ZERO);
+    }
+
+    /// #1067
+    #[test]
+    fn zoom_to_fit_with_every_layer_hidden_centres_the_origin() {
+        let (doc, layers) = lines(true);
+        let mut c = AppState::default();
+        c.load(doc);
+        for layer in layers {
+            hide(&mut c, layer);
+        }
+        c.request_fit();
+        assert_eq!(fit_middle(&c), Vec2::ZERO);
+    }
+
+    /// #1067: what is shown is still what is fitted.
+    #[test]
+    fn a_shown_layer_beside_a_hidden_one_is_what_is_fitted() {
+        let (doc, layers) = lines(true);
+        let mut c = AppState::default();
+        c.load(doc);
+        hide(&mut c, layers[1]);
+        c.request_fit();
+        assert!(fit_middle(&c).distance(Vec2::new(120.0, 60.0)) < 1e-9);
+    }
+
+    /// #1067: a picture on a shown layer is something to fit.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_picture_alone_on_show_is_what_is_fitted() {
+        let (doc, layers) = lines(false);
+        let mut c = AppState::default();
+        c.load(doc);
+        hide(&mut c, layers[0]);
+        assert!(c.apply_reporting(&Command::AddLayer {
+            name: "picture".to_owned(),
+            colour: [0, 0, 0],
+            operation: locus_doc::Operation::Reference,
+        }));
+        let layer = *c.document().layers().keys().last().unwrap();
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(100, 0);
+        let image = locus_doc::RefImage {
+            format: locus_doc::image::ImageFormat::Png,
+            width_px: 4,
+            height_px: 2,
+            data: data.into(),
+            placement: locus_doc::ImagePlacement {
+                origin: Vec2::new(400.0, 300.0),
+                mm_per_px: 10.0,
+                opacity: 1.0,
+                rotation: 0.0,
+                mm_per_px_y: None,
+            },
+            svg: None,
+        };
+        let shown = image.bounds();
+        assert!(c.apply_reporting(&Command::AddImage {
+            layer,
+            image: Box::new(image),
+        }));
+        c.request_fit();
+        assert!(fit_middle(&c).distance((shown.min + shown.max) * 0.5) < 1e-9);
+    }
+
     #[test]
     fn describe_reports_a_line_and_a_circle() {
         let doc = demo::sketch();
