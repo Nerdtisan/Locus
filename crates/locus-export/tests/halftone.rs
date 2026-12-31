@@ -247,9 +247,9 @@ fn huge_net_drawing_timings() {
             add(ed, Geom::Line { start, end });
         }
     };
-    rect(&mut ed, 0.0, 0.0, 2503.0);
-    for i in 0..50 {
-        for j in 0..50 {
+    rect(&mut ed, 0.0, 0.0, 1803.0);
+    for i in 0..36 {
+        for j in 0..36 {
             rect(
                 &mut ed,
                 f64::from(i) * 50.0 + 3.0,
@@ -261,7 +261,7 @@ fn huge_net_drawing_timings() {
     println!("built: {:?}", start.elapsed());
     let regions = locus_doc::regions::regions(ed.document());
     let net = regions.iter().max_by_key(|r| r.holes.len()).unwrap();
-    assert_eq!(net.holes.len(), 2500);
+    assert_eq!(net.holes.len(), 36 * 36);
     let frame = locus_doc::gradient::region_frame_at(net, 0.0, false).unwrap();
     let loops = std::iter::once(&net.outer)
         .chain(&net.holes)

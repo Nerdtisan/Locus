@@ -569,34 +569,50 @@ fn about(area: &Area, h: &Halftone, frame: &Frame, cap: usize) -> usize {
     else {
         return 0;
     };
-    let (s, r) = (grid.s, h.largest / 2.0);
+    let (s, r) = (grid.s, h.largest.min(h.dot_limit()) / 2.0);
     let mut scan = Scan::new(area, &grid);
     let mut count = 0;
     for j in span(y0, y1, s) {
         #[allow(clippy::cast_precision_loss)]
         let y = j as f64 * s;
-        let mut near: Vec<(f64, f64)> = [y - r, y, y + r]
-            .into_iter()
-            .flat_map(|y| scan.row(y))
-            .map(|(a, b)| (a - r, b + r))
+        // Lines across the widest dot's disc, lowest first.
+        let rows = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+            .map(|k| (r * k / 3.0, scan.row(y + r * k / 3.0)));
+        let mut near: Vec<(f64, f64)> = rows
+            .iter()
+            .flat_map(|(_, row)| row.iter().map(|&(a, b)| (a - r, b + r)))
             .collect();
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // The places in their union.
         let mut done = i64::MIN;
         for (a, b) in near {
             #[allow(clippy::cast_possible_truncation)]
             let (from, to) = ((a / s).ceil() as i64, (b / s).floor() as i64);
-            let from = from.max(done.saturating_add(1));
-            if to >= from {
-                count += usize::try_from(to - from + 1).unwrap_or(cap);
-                done = to;
+            for i in from.max(done.saturating_add(1))..=to {
+                #[allow(clippy::cast_precision_loss)]
+                let x = i as f64 * s;
+                // Does this place's own dot, smaller along a fade, reach in?
+                let own = h.size_at(frame.to_frame(grid.page(x, y))) / 2.0;
+                if 2.0 * own >= MIN_DOT
+                    && rows.iter().any(|(dy, row)| {
+                        dy.abs() <= own && touches(row, x, (own * own - dy * dy).sqrt())
+                    })
+                {
+                    count += 1;
+                }
             }
+            done = done.max(to);
         }
         if count > cap {
             break;
         }
     }
     count
+}
+
+/// Is `x` within `by` of one of a row's stretches?
+fn touches(row: &[(f64, f64)], x: f64, by: f64) -> bool {
+    let i = row.partition_point(|r| r.1 + by < x);
+    row.get(i).is_some_and(|r| r.0 - by <= x)
 }
 
 /// `h` for a new fill of `area`: itself where it fits, else at the smallest
@@ -612,8 +628,9 @@ pub fn fitting(area: &Area, h: &Halftone, frame: &Frame) -> Halftone {
             ..h.clone()
         }
     };
-    let room =
-        |spacing: f64| about(area, &at(spacing), frame, MAX_HALFTONE_DOTS) <= MAX_HALFTONE_DOTS;
+    // A little under the limit: the estimate can miss a sliver.
+    let cap = MAX_HALFTONE_DOTS - MAX_HALFTONE_DOTS / 25;
+    let room = |spacing: f64| about(area, &at(spacing), frame, cap) <= cap;
     if h.validate().is_err() || room(h.spacing) {
         return h.clone();
     }
@@ -626,15 +643,7 @@ pub fn fitting(area: &Area, h: &Halftone, frame: &Frame) -> Halftone {
             low = mid;
         }
     }
-    let mut out = at((high / 0.1).ceil() * 0.1);
-    // The estimate can be short where the region is thinner than a dot.
-    for _ in 0..3 {
-        match dots(area, &out, frame) {
-            Err(Refused::TooMany(t)) => out = at(t.fits.max(out.spacing + 0.1).min(MAX_SPACING)),
-            _ => break,
-        }
-    }
-    out
+    at((high / 0.1).ceil() * 0.1)
 }
 
 /// How a machine layer cuts a halftone's dots out as holes.
@@ -1535,7 +1544,8 @@ mod tests {
     }
 
     /// A made-up net of 3 mm bands, `cells` square holes a side, 50 mm apart:
-    /// 2.5 m across and 10,000 edges at 50 (#1055).
+    /// 1.8 m across and 5,200 edges at 36 (#1055). Much wider, and the grid
+    /// over its box alone is refused at 2 mm, before any of this.
     fn net(cells: u32) -> Area {
         let mut area = square_at(0.0, 0.0, f64::from(cells) * 50.0 + 3.0);
         for i in 0..cells {
@@ -1748,7 +1758,7 @@ mod tests {
 
     #[test]
     fn a_huge_net_is_refused_before_any_dot_is_made() {
-        let area = net(50);
+        let area = net(36);
         let h = Halftone::default();
         let start = std::time::Instant::now();
         let made = dots(&area, &h, &frame_of(&area));
@@ -1778,7 +1788,7 @@ mod tests {
         let small = square_at(0.0, 0.0, 100.0);
         let new = Halftone::default();
         assert_eq!(fitting(&small, &new, &frame_of(&small)), new);
-        let large = net(50);
+        let large = net(36);
         let frame = frame_of(&large);
         let h = fitting(&large, &new, &frame);
         assert!(h.spacing > 2.0, "{}", h.spacing);
@@ -1794,7 +1804,7 @@ mod tests {
     #[test]
     #[ignore = "timing, run by hand"]
     fn huge_net_timings() {
-        let area = net(50);
+        let area = net(36);
         let frame = frame_of(&area);
         let time = |what: &str, h: &Halftone| {
             let start = std::time::Instant::now();
@@ -1807,6 +1817,16 @@ mod tests {
         let fits = fitting(&area, &Halftone::default(), &frame);
         println!("fitting: {:?}, spacing {}", start.elapsed(), fits.spacing);
         time("circles just under the limit", &fits);
+        // The finest a drag still shows live (20,000 by area).
+        let spacing = (area.area() / 20_000.0).sqrt();
+        let k = spacing / 2.0;
+        let live = Halftone {
+            spacing,
+            smallest: 0.4 * k,
+            largest: 1.6 * k,
+            ..Halftone::default()
+        };
+        time("one frame of a live drag", &live);
         // What a click on Halftone does: fit, then the canvas's dots.
         let start = std::time::Instant::now();
         let again = fitting(&area, &Halftone::default(), &frame);
