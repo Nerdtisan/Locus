@@ -994,9 +994,11 @@ impl AppState {
             // Through a drag, what was said before it (#1055).
             let held = of().any(|s| s.held);
             let refused = if held {
-                ui.data(|d| d.get_temp::<(Vec<RegionKey>, Option<locus_export::halftone::Refused>)>(id))
-                    .filter(|(sel, _)| *sel == keys)
-                    .and_then(|(_, r)| r)
+                ui.data(|d| {
+                    d.get_temp::<(Vec<RegionKey>, Option<locus_export::halftone::Refused>)>(id)
+                })
+                .filter(|(sel, _)| *sel == keys)
+                .and_then(|(_, r)| r)
             } else {
                 let now = of().find_map(|s| s.refused);
                 ui.data_mut(|d| d.insert_temp(id, (keys.clone(), now)));
