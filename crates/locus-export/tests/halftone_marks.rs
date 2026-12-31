@@ -375,3 +375,56 @@ fn a_dot_cut_thinner_than_the_pen_is_one_touch() {
         .collect();
     assert_eq!(at_the_edge.len(), 6);
 }
+
+/// Not a check: what engraving about 10,000 dots costs as the hatch gets
+/// finer, to set the cap from (#1043). Run in release with `--ignored`.
+#[test]
+#[ignore = "a timing, run by hand"]
+fn engrave_cap_timing() {
+    use std::time::Instant;
+
+    for hatch in [0.5, 0.2, 0.1, 0.085, 0.05] {
+        let mut ed = Editor::new(Document::new());
+        let center = add(&mut ed, Geom::Point { pos: Vec2::ZERO });
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 113.0,
+            },
+        );
+        let regions = locus_doc::regions::regions(ed.document())
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        ed.apply(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                halftone: Some(Box::new(halftone(2.0, 1.6))),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: Document::default_layer(),
+            props: LayerProps {
+                operation: Some(engrave(hatch, EngraveMode::Fill)),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let start = Instant::now();
+        let p = prepare_for(ed.document(), false, None);
+        let prepared = start.elapsed();
+        let lines = paths(&p).len();
+        let start = Instant::now();
+        let svg = to_svg_model(&p.model);
+        let written = start.elapsed();
+        println!(
+            "hatch {hatch} mm: {lines} lines, prepare {prepared:?}, SVG {written:?}, {} bytes, \
+             over the cap: {}",
+            svg.len(),
+            said(&p, "too many hatch lines"),
+        );
+    }
+}
