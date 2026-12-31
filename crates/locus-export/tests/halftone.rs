@@ -150,7 +150,9 @@ fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
                 "{}",
                 profile.id
             );
-            assert!(!text(to_svg_model(&prepared.model)).contains("#c80000"));
+            // Where they are drawn, it is in the fill's colour.
+            let coloured = text(to_svg_model(&prepared.model)).contains("#c80000");
+            assert_eq!(coloured, drawn, "{}", profile.id);
         }
     }
     // A machine layer loses it as it does a colour.

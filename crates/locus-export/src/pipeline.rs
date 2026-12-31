@@ -2771,7 +2771,11 @@ fn collect_fills(
 }
 
 /// A region's dots, row by row.
-pub(crate) fn dot_fill(dots: &crate::halftone::Dots, outline: &[ExportPath], colour: [u8; 3]) -> DotFill {
+pub(crate) fn dot_fill(
+    dots: &crate::halftone::Dots,
+    outline: &[ExportPath],
+    colour: [u8; 3],
+) -> DotFill {
     let dot = |k: usize| {
         let from = k.checked_sub(1).and_then(|k| dots.ends.get(k));
         Dot {

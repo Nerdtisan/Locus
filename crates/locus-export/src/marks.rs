@@ -72,9 +72,7 @@ pub(crate) fn mark_dots_within(model: &mut ExportModel, pen: Option<f64>, mut le
                 (Operation::Engrave(p), _) if p.hatch_spacing > 0.0 => {
                     engrave(&fill, &p, pen, &mut left.engrave, false)
                 }
-                (Operation::Draw, Some(pen)) => {
-                    Some(draw(layer, &fill, pen, &mut left.pen, false))
-                }
+                (Operation::Draw, Some(pen)) => Some(draw(layer, &fill, pen, &mut left.pen, false)),
                 _ => None,
             };
             if let Some((mut paths, note)) = made {
@@ -586,11 +584,17 @@ fn strip(
                 // of one is clipped out of it.
                 let part = match (run.first(), run.last()) {
                     _ if stretches.len() == 1 => Some(piece.clone()),
-                    (Some(a), Some(b)) => crate::halftone::between(&piece, a.0, b.0).or_else(|| {
-                        band(run).map(|band| {
-                            locus_region::boolean(&band, &piece, locus_region::BoolOp::Intersect)
+                    (Some(a), Some(b)) => {
+                        crate::halftone::between(&piece, a.0, b.0).or_else(|| {
+                            band(run).map(|band| {
+                                locus_region::boolean(
+                                    &band,
+                                    &piece,
+                                    locus_region::BoolOp::Intersect,
+                                )
+                            })
                         })
-                    }),
+                    }
                     _ => None,
                 };
                 let Some(part) = part else { continue };
@@ -661,7 +665,9 @@ fn middle_line(area: &Area, angle: f64, entity: EntityId) -> Vec<ExportPath> {
     hits.sort_by(f64::total_cmp);
     hits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     let paths: Vec<ExportPath> = hits
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|h| ExportPath {
             segs: vec![PathSeg {
                 entity,
@@ -727,15 +733,30 @@ fn engrave(
             out.push(touch(at, entity, None));
         } else if counting {
             // Only whether a hatch line crosses, and about how many.
+            let across = angle + core::f64::consts::FRAC_PI_2;
             let mut lines = match p.mode {
                 EngraveMode::OffsetFill => ring_count(&area, p.hatch_spacing),
-                _ => {
-                    let mut n = rows(&area, p.hatch_spacing, angle);
+                // A dot this wide is crossed whatever the angle.
+                _ if round(dot).is_some_and(|r| r.inner >= p.hatch_spacing) => {
+                    let n = rows(&area, p.hatch_spacing, angle);
                     if p.crosshatch {
-                        let across = angle + core::f64::consts::FRAC_PI_2;
-                        n += rows(&area, p.hatch_spacing, across);
+                        n + rows(&area, p.hatch_spacing, across)
+                    } else {
+                        n
                     }
-                    n
+                }
+                // Else only the file's own hatch can tell.
+                _ => {
+                    let shape = Fillable {
+                        area: area.clone(),
+                        overlap: Overlap::EvenOdd,
+                    };
+                    let n = scan(&shape, p.hatch_spacing, angle).len();
+                    if p.crosshatch {
+                        n + scan(&shape, p.hatch_spacing, across).len()
+                    } else {
+                        n
+                    }
                 }
             };
             if lines == 0 {
@@ -782,4 +803,227 @@ fn engrave(
     }
     *left -= out.len() + estimated;
     Some((out, note))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engrave as engrave_marks;
+    use super::*;
+    use locus_doc::halftone::{DotPattern, Halftone, Tone};
+    use locus_doc::region_fill::RegionFill;
+    use locus_doc::{Command, Document, Editor, Geom, LayerProps};
+
+    /// A disc of radius 10 with a halftone, on the default layer set to `op`.
+    #[allow(clippy::unwrap_used)]
+    fn disc(h: Halftone, op: Operation) -> ExportModel {
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let add = |ed: &mut Editor, geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(&mut ed, Geom::Point { pos: Vec2::ZERO });
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 10.0,
+            },
+        );
+        let regions = locus_doc::regions::regions(ed.document())
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        ed.apply(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                halftone: Some(Box::new(h)),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(op),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let (mut model, _) = crate::pipeline::collect_searched(ed.document());
+        if op == Operation::Draw {
+            model.pen_halftones();
+        }
+        model
+    }
+
+    /// The Inspector's counts are the file's (#1043): the same dots, touches
+    /// and single lines, though counting makes no fill.
+    #[test]
+    fn counting_says_what_the_file_says() {
+        let engrave = |spacing: f64, mode: EngraveMode, crosshatch: bool, angle: f64| {
+            Operation::Engrave(EngraveParams {
+                hatch_spacing: spacing,
+                hatch_angle: angle,
+                crosshatch,
+                mode,
+                ..EngraveParams::default()
+            })
+        };
+        let mut ops = vec![(Operation::Draw, Some(0.4))];
+        for spacing in [0.3, 0.7, 1.1] {
+            for angle in [0.0, 30.0, 45.0] {
+                for pen in [None, Some(0.4)] {
+                    ops.push((engrave(spacing, EngraveMode::Fill, false, angle), pen));
+                    ops.push((engrave(spacing, EngraveMode::Fill, true, angle), pen));
+                    ops.push((engrave(spacing, EngraveMode::OffsetFill, false, angle), pen));
+                    ops.push((engrave(spacing, EngraveMode::LineFill, false, angle), pen));
+                }
+            }
+        }
+        let shapes = [
+            DotPattern::Circle,
+            DotPattern::Square,
+            DotPattern::Diamond,
+            DotPattern::Line,
+        ];
+        let mut wrong = Vec::new();
+        for pattern in shapes {
+            for (smallest, largest) in [(0.0, 1.6), (0.2, 0.9), (0.6, 0.6)] {
+                let h = Halftone {
+                    pattern,
+                    tone: if smallest < largest {
+                        Tone::Radial
+                    } else {
+                        Tone::Even
+                    },
+                    angle: 0.0,
+                    spacing: 2.0,
+                    smallest,
+                    largest,
+                    ..Halftone::default()
+                };
+                for &(op, pen) in &ops {
+                    let model = disc(h.clone(), op);
+                    let layer = &model.layers[0];
+                    let budget = 1_000_000;
+                    for fill in &layer.dot_fills {
+                        let (mut l1, mut l2) = (budget, budget);
+                        let made = |counting, left: &mut usize| match op {
+                            Operation::Engrave(p) => engrave_marks(fill, &p, pen, left, counting),
+                            _ => Some(draw(layer, fill, pen.unwrap_or(0.4), left, counting)),
+                        };
+                        let file = made(false, &mut l1).map(|m| m.1);
+                        let said = made(true, &mut l2).map(|m| m.1);
+                        let few = |n: &Option<DotNote>| {
+                            n.as_ref().map(|n| (n.dots, n.touched, n.single, n.over))
+                        };
+                        let what = format!("{pattern:?} {smallest}-{largest} {op:?} pen {pen:?}");
+                        if few(&file) != few(&said) {
+                            wrong.push(format!(
+                                "{what}: file {:?} said {:?}",
+                                few(&file),
+                                few(&said)
+                            ));
+                        }
+                        println!(
+                            "lines: {what}: file {} estimate {}",
+                            budget - l1,
+                            budget - l2
+                        );
+                    }
+                    assert!(!layer.dot_fills.is_empty(), "{op:?}");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Not a check: what the Inspector's count and the export take on a
+    /// large drawing, named by `LOCUS_MEASURE_LCS`. Run in release.
+    #[test]
+    #[ignore = "a timing, run by hand"]
+    #[allow(clippy::unwrap_used)]
+    fn count_timing() {
+        use std::time::Instant;
+        let Ok(path) = std::env::var("LOCUS_MEASURE_LCS") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let loaded = locus_doc::file::load(&text).unwrap();
+        let pen = crate::profile::find("hpgl", &[]).unwrap();
+        let engraving = Operation::Engrave(EngraveParams::default());
+        for pattern in [DotPattern::Circle, DotPattern::Line] {
+            for (op, machine) in [(Operation::Draw, Some(&pen)), (engraving, None)] {
+                let mut ed = Editor::new(loaded.clone());
+                // The band round the holes.
+                let regions = locus_doc::regions::regions(ed.document())
+                    .iter()
+                    .filter(|r| r.contains(Vec2::new(9.0, 9.0)))
+                    .map(|r| r.key.clone())
+                    .collect();
+                ed.apply(&Command::SetRegionFill {
+                    regions,
+                    fill: Some(RegionFill {
+                        halftone: Some(Box::new(Halftone {
+                            pattern,
+                            spacing: 7.4,
+                            smallest: 1.0,
+                            largest: 6.0,
+                            ..Halftone::default()
+                        })),
+                        ..RegionFill::colour([0, 0, 0])
+                    }),
+                })
+                .unwrap();
+                ed.apply(&Command::SetLayerProps {
+                    id: Document::default_layer(),
+                    props: LayerProps {
+                        operation: Some(op),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+                let (mut model, _) = crate::pipeline::collect_searched(ed.document());
+                if machine.is_some() {
+                    model.pen_halftones();
+                }
+                let width = machine.and_then(|p| p.plot_pen());
+                let layer = &model.layers[0];
+                let start = Instant::now();
+                let mut dots = 0;
+                let mut left = DotBudget::default();
+                for fill in &layer.dot_fills {
+                    let note = match (op, width) {
+                        (Operation::Engrave(p), _) => {
+                            super::engrave(fill, &p, width, &mut left.engrave, true).map(|m| m.1)
+                        }
+                        (_, Some(w)) => Some(draw(layer, fill, w, &mut left.pen, true).1),
+                        _ => None,
+                    };
+                    let note = note.unwrap();
+                    dots += note.dots;
+                    println!(
+                        "over {} touched {} single {}",
+                        note.over, note.touched, note.single
+                    );
+                }
+                let counted = start.elapsed();
+                let start = Instant::now();
+                let p = crate::prepare::prepare_for(ed.document(), false, machine);
+                let exported = start.elapsed();
+                let lines: usize = p.model.layers.iter().map(|l| l.paths.len()).sum();
+                println!(
+                    "{pattern:?} {op:?}: {dots} dots, count {counted:?}, export {exported:?}, \
+                     {lines} paths"
+                );
+            }
+        }
+    }
 }

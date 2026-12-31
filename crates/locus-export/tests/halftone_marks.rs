@@ -45,7 +45,13 @@ fn discs(at: &[(f64, Option<Halftone>)], op: Operation) -> Editor {
                 pos: Vec2::new(*x, 0.0),
             },
         );
-        add(&mut ed, Geom::Circle { center, radius: 10.0 });
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 10.0,
+            },
+        );
         let Some(h) = h else { continue };
         let regions = locus_doc::regions::regions(ed.document())
             .iter()
@@ -114,10 +120,16 @@ fn a_dot_narrower_than_the_pen_is_one_touch_in_every_writer() {
     let touches = paths(&p).iter().filter(|p| is_touch(p)).count();
     assert!(touches > 250, "{touches}");
     clean(&p);
-    assert!(said(&p, "no wider than the pen: drawn one pen wide, wider than shown"));
+    assert!(said(
+        &p,
+        "no wider than the pen: drawn one pen wide, wider than shown"
+    ));
     // Auto-fix drops short and doubled segments; not these.
     let fixed = plotted(&ed, true);
-    assert_eq!(paths(&fixed).iter().filter(|p| is_touch(p)).count(), touches);
+    assert_eq!(
+        paths(&fixed).iter().filter(|p| is_touch(p)).count(),
+        touches
+    );
 
     let dxf = String::from_utf8(to_dxf_model(&p.model)).unwrap();
     let lines = dxf.lines().filter(|l| l.trim() == "LINE").count();
@@ -218,7 +230,11 @@ fn plain_shapes_beside_a_halftone_are_engraved_as_before() {
             .filter(|s| s.shape.bbox().min.x >= 19.0)
             .map(|s| {
                 let b = s.shape.bbox();
-                format!("{:?} {:?}", b.min, b.max)
+                // Cut round the dots' area, the ends come back within rounding.
+                format!(
+                    "{:.9} {:.9} {:.9} {:.9}",
+                    b.min.x, b.min.y, b.max.x, b.max.y
+                )
             })
             .collect();
         ends.sort();
@@ -267,7 +283,10 @@ fn open_lines(p: &Prepared) -> Vec<(Vec2, Vec2)> {
 
 #[test]
 fn a_strip_thinner_than_the_pen_is_one_line_and_rows_go_back_and_forth() {
-    let ed = discs(&[(0.0, Some(strips(Tone::Even, 0.0, 0.1)))], Operation::Draw);
+    let ed = discs(
+        &[(0.0, Some(strips(Tone::Even, 0.0, 0.1)))],
+        Operation::Draw,
+    );
     let p = plotted(&ed, false);
     clean(&p);
     assert!(said(&p, "halftone lines no wider than the pen"));
@@ -287,17 +306,23 @@ fn a_strip_thinner_than_the_pen_is_one_line_and_rows_go_back_and_forth() {
 
 #[test]
 fn a_fading_strip_has_no_bare_part_and_no_doubled_stretch() {
-    let ed = discs(&[(0.0, Some(strips(Tone::Linear, 0.1, 1.6)))], Operation::Draw);
+    let ed = discs(
+        &[(0.0, Some(strips(Tone::Linear, 0.1, 1.6)))],
+        Operation::Draw,
+    );
     let p = plotted(&ed, false);
     let inked = |q: Vec2| {
-        paths(&p).iter().flat_map(|p| &p.segs).any(|s| match s.shape {
-            Shape::Line(l) => {
-                let d = l.b - l.a;
-                let t = ((q - l.a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
-                q.distance(l.a + d * t) <= 0.2 + 0.02
-            }
-            _ => false,
-        })
+        paths(&p)
+            .iter()
+            .flat_map(|p| &p.segs)
+            .any(|s| match s.shape {
+                Shape::Line(l) => {
+                    let d = l.b - l.a;
+                    let t = ((q - l.a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                    q.distance(l.a + d * t) <= 0.2 + 0.02
+                }
+                _ => false,
+            })
     };
     // Where each segment along the row crosses x, near the middle row.
     let crossing = |x: f64| -> Vec<f64> {
@@ -437,11 +462,17 @@ fn a_selection_export_keeps_only_its_own_dots() {
         let ed = discs(&[(0.0, h.clone()), (40.0, h)], op);
         let p = plotted(&ed, false);
         // The first disc's circle and its centre.
-        let keep = ed.document().entities().iter().map(|(id, _)| id).take(2).collect();
+        let keep = ed
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .take(2)
+            .collect();
         let part = p.model.only(&keep);
         let segs: Vec<_> = part.layers[0].paths.iter().flat_map(|p| &p.segs).collect();
         assert!(segs.len() > 50, "{}", segs.len());
-        assert!(segs.iter().all(|s| s.shape.start().x < 11.0));
+        assert!(segs.iter().all(|s| s.shape.bbox().max.x < 11.0));
         assert_eq!(part.layers[0].dot_notes.len(), 1);
     }
 }

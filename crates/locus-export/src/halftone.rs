@@ -1215,8 +1215,11 @@ fn lines(
                 );
                 if keep_wide(cut, &mut out.loops) {
                     out.ends.push(out.loops.len());
-                    out.spines
-                        .push(run.iter().map(|&(x, w)| (grid.page(x, y), 2.0 * w)).collect());
+                    out.spines.push(
+                        run.iter()
+                            .map(|&(x, w)| (grid.page(x, y), 2.0 * w))
+                            .collect(),
+                    );
                 }
             }
             run.clear();

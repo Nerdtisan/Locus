@@ -784,11 +784,7 @@ mod tests {
     }
 
     /// What the dots of `model` are reported as, under a budget of `lines`.
-    fn marked_within(
-        mut model: ExportModel,
-        pen: Option<f64>,
-        lines: usize,
-    ) -> Vec<Issue> {
+    fn marked_within(mut model: ExportModel, pen: Option<f64>, lines: usize) -> Vec<Issue> {
         let left = crate::marks::DotBudget {
             pen: lines,
             engrave: lines,
@@ -822,8 +818,8 @@ mod tests {
             l.plot_fill = locus_doc::PlotFill::Outline;
         }
         model.pen_halftones();
+        assert!(model.layers.iter().any(|l| !l.dot_fills.is_empty()));
         let issues = marked_within(model, Some(0.4), 0);
-        assert!(!issues.is_empty());
         assert!(
             !issues.iter().any(|i| i.message.contains("too many")),
             "{issues:?}"

@@ -911,12 +911,10 @@ mod tests {
             let out = ctx
                 .run_ui(input, |ui| c.region_style_ui(ui, &mut settings))
                 .cleared();
-            out.shapes
-                .iter()
-                .any(|s| match &s.shape {
-                    egui::Shape::Text(t) => t.galley.text().contains("too many hatch lines"),
-                    _ => false,
-                })
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text().contains("too many hatch lines"),
+                _ => false,
+            })
         };
         said(&mut c);
         assert!(!said(&mut c));

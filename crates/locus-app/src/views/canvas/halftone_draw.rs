@@ -556,9 +556,9 @@ impl MarkCounts {
 
     /// The file's own warnings, for what is over a limit.
     pub(crate) fn warnings(&self) -> Vec<String> {
-        let pen = self.over_pen.map(|lines| {
-            locus_export::over_words(true, if lines { "lines" } else { "dots" })
-        });
+        let pen = self
+            .over_pen
+            .map(|lines| locus_export::over_words(true, if lines { "lines" } else { "dots" }));
         let engrave = self
             .over_engrave
             .then(|| locus_export::over_words(false, "dots"));

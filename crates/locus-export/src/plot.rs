@@ -171,7 +171,12 @@ impl Job<'_> {
 
     /// `area` as outline and hatch, with `thin` drawn where they leave it
     /// bare; `traced` when that is the shape's own edge.
-    pub(crate) fn area(&self, area: &Area, thin: Option<Vec<Chain>>, traced: bool) -> Option<Plotted> {
+    pub(crate) fn area(
+        &self,
+        area: &Area,
+        thin: Option<Vec<Chain>>,
+        traced: bool,
+    ) -> Option<Plotted> {
         let pen = self.pen;
         let inset = locus_region::offset(area, -pen / 2.0, Join::Round);
         let mut lines: Vec<ExportPath> = inset

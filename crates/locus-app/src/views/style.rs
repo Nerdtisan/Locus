@@ -943,9 +943,7 @@ impl AppState {
                 Some(h) if h.cut_holes => None,
                 Some(_) => Some((HALFTONE_OUTLINE_ONLY.to_owned(), true)),
                 // Engraved dots are said below, like holes.
-                None if f.halftone.is_some()
-                    && locus_export::engraves_hatch(&layer.operation) =>
-                {
+                None if f.halftone.is_some() && locus_export::engraves_hatch(&layer.operation) => {
                     None
                 }
                 None => screen_only_note(&layer.operation, hatched).map(|n| (n, true)),
