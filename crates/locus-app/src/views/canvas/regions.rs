@@ -4415,6 +4415,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn fill_over_holes_is_greyed_while_the_layer_is_hidden() {
+        use locus_doc::LayerProps;
         for ticked in [false, true] {
             let mut c = two_rectangles();
             let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
