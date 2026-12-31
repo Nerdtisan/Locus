@@ -29,6 +29,7 @@ pub mod expr;
 mod faces;
 pub mod file;
 pub mod follow;
+pub mod for_export;
 pub mod generated;
 pub mod gradient;
 pub mod halftone;

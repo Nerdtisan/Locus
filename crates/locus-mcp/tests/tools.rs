@@ -115,7 +115,11 @@ struct T {
 }
 
 fn setup(doc: &str, grants: Grants, yes: bool) -> T {
-    let mut h = Headless::new(fixture(doc));
+    setup_with(fixture(doc), grants, yes)
+}
+
+fn setup_with(doc: locus_doc::Document, grants: Grants, yes: bool) -> T {
+    let mut h = Headless::new(doc);
     h.plugins = Some(Box::new(FakePlugins));
     let ws = Arc::new(Mutex::new(h));
     let approver = Arc::new(Answer {
@@ -574,6 +578,51 @@ async fn generator_and_modifier_plugins() {
         )
         .await;
     assert_eq!(v["created"]["recipes"].as_array().unwrap().len(), 1);
+}
+
+/// #1064: a hidden layer goes out over MCP as the app writes it.
+#[tokio::test]
+async fn a_hidden_layers_fill_is_exported_as_the_app_writes_it() {
+    use locus_doc::{Command, Document, Editor, Geom, LayerProps};
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let center = add(Geom::Point {
+        pos: locus_geom::Vec2::ZERO,
+    });
+    add(Geom::Circle {
+        center,
+        radius: 5.0,
+    });
+    let regions = locus_doc::regions::regions(ed.document());
+    ed.apply(&Command::SetRegionFill {
+        regions: regions.into_iter().map(|r| r.key).collect(),
+        fill: Some(locus_doc::region_fill::RegionFill::colour([200, 0, 0])),
+    })
+    .unwrap();
+    ed.apply(&Command::SetLayerProps {
+        id: Document::default_layer(),
+        props: LayerProps {
+            visible: Some(false),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let t = setup_with(ed.document().clone(), all(), true);
+    let Ok(Output::File { bytes, .. }) = t.call("export", json!({"format": "svg"})).await else {
+        panic!("expected a file")
+    };
+    let app = locus_export::prepare(ed.document(), false).model;
+    assert!(!app.fills.is_empty());
+    assert_eq!(bytes, locus_export::to_svg_model(&app));
 }
 
 #[tokio::test]

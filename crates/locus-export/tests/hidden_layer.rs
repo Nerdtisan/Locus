@@ -5,6 +5,7 @@
 
 use locus_doc::boolean::BooleanResult;
 use locus_doc::halftone::{DotPattern, Halftone, Tone};
+use locus_doc::gradient::Gradient;
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{
     Boolean, Command, Compensation, CutParams, Document, Editor, EngraveMode, EngraveParams, Geom,
@@ -186,4 +187,172 @@ fn hidden_halftone_holes_export_the_same() {
         ..RegionFill::colour([200, 0, 0])
     };
     same_hidden(filled(fill, Some(cut())));
+}
+
+#[test]
+fn a_hidden_gradient_exports_the_same() {
+    let fill = RegionFill {
+        gradient: Some(Box::new(Gradient::linear_from([200, 0, 0]))),
+        ..RegionFill::colour([200, 0, 0])
+    };
+    same_hidden(filled(fill, None));
+}
+
+#[test]
+fn a_hidden_layer_with_export_off_stays_out() {
+    let mut ed = joined(BoolOp::Union);
+    set_layer(
+        &mut ed,
+        LayerProps {
+            visible: Some(false),
+            export_enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    let made = prepare(ed.document(), false);
+    assert!(made.model.layers.is_empty() && made.model.fills.is_empty());
+}
+
+/// The regions of the adjusted copy aren't the drawing's, so none are handed
+/// back for it, and the drawing is left as it was.
+#[test]
+fn exporting_a_hidden_layer_changes_nothing() {
+    let mut ed = joined(BoolOp::Subtract);
+    assert!(prepare(ed.document(), false).searched.is_some());
+    set_layer(
+        &mut ed,
+        LayerProps {
+            visible: Some(false),
+            ..Default::default()
+        },
+    );
+    let before = ed.document().clone();
+    assert!(prepare(ed.document(), false).searched.is_none());
+    assert!(*ed.document() == before);
+}
+
+/// A union of a disc on a shown layer with one on a hidden layer: the result
+/// once, on the first one's layer, and neither source.
+#[test]
+fn a_union_across_a_shown_and_a_hidden_layer_is_written_once() {
+    let mut ed = circles(&[0.0]);
+    let second = ed
+        .apply(&Command::AddLayer {
+            name: "second".to_owned(),
+            colour: [0, 0, 0],
+            operation: cut(),
+        })
+        .unwrap()
+        .layers[0];
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: second,
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let center = add(Geom::Point {
+        pos: Vec2::new(6.0, 0.0),
+    });
+    add(Geom::Circle {
+        center,
+        radius: 5.0,
+    });
+    let regions = locus_doc::regions::regions(ed.document());
+    let at = |x: f64| {
+        let r = regions.iter().find(|r| r.contains(Vec2::new(x, 0.0)));
+        r.unwrap().key.clone()
+    };
+    let (left, right) = (at(-2.0), at(8.0));
+    ed.apply(&Command::AddBoolean {
+        boolean: Boolean {
+            op: BoolOp::Union,
+            targets: vec![left],
+            tools: vec![right],
+            result: Some(BooleanResult {
+                style: Default::default(),
+                keep_sources: false,
+                fill_over: false,
+            }),
+            follow: None,
+            picked: None,
+            old_search: false,
+        },
+    })
+    .unwrap();
+    let shown = written(&ed);
+    ed.apply(&Command::SetLayerProps {
+        id: second,
+        props: LayerProps {
+            visible: Some(false),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert!(written(&ed) == shown);
+    let model = prepare(ed.document(), false).model;
+    let paths: Vec<usize> = model.layers.iter().map(|l| l.paths.len()).collect();
+    assert_eq!(paths, [1]);
+}
+
+/// A rectangle filled, with letters cut out of it.
+#[test]
+fn hidden_cut_out_letters_export_the_same() {
+    use locus_doc::TextData;
+    use locus_text::{Align, BundledFont, BundledProvider, FontRef};
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let mut pt = |x, y| {
+        add(Geom::Point {
+            pos: Vec2::new(x, y),
+        })
+    };
+    let (anchor, dir) = (pt(0.0, 0.0), pt(10.0, 0.0));
+    let p = [
+        pt(-20.0, -20.0),
+        pt(200.0, -20.0),
+        pt(200.0, 60.0),
+        pt(-20.0, 60.0),
+    ];
+    let mut t = TextData::new(
+        "Ab".to_owned(),
+        FontRef::bundled(BundledFont::Figtree),
+        20.0,
+        Align::Left,
+        1.0,
+        &BundledProvider,
+    )
+    .unwrap();
+    t.create_regions = true;
+    t.cut_out = true;
+    add(Geom::Text {
+        anchor,
+        dir,
+        text: Box::new(t),
+    });
+    for i in 0..4 {
+        add(Geom::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        });
+    }
+    let regions = keys(&ed);
+    ed.apply(&Command::SetRegionFill {
+        regions,
+        fill: Some(RegionFill::colour([200, 0, 0])),
+    })
+    .unwrap();
+    same_hidden(ed);
 }
