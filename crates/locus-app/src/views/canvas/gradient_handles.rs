@@ -592,4 +592,116 @@ mod tests {
             "still selected"
         );
     }
+
+    /// #1055: through a drag of a fade handle, of the outline or of the
+    /// shape, slow dots are made once at most, on release; quick ones on
+    /// every step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn slow_dots_wait_for_the_release_of_any_drag() {
+        use super::super::halftone_draw::test_hooks::{MADE, SLOW_MS};
+        use crate::testutil::Cleared as _;
+        use locus_doc::{Command, Document, Editor, Geom};
+
+        let mut ed = Editor::new(Document::new());
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let pos = Vec2::ZERO;
+        let center = add(Geom::Point { pos });
+        let circle = add(Geom::Circle {
+            center,
+            radius: 20.0,
+        });
+        let mut c = AppState::default();
+        c.load(ed.document().clone());
+        let key = c.regions()[0].key.clone();
+        assert!(c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        let ctx = egui::Context::default();
+        let button = |pressed: bool| {
+            let at = egui::pos2(5.0, 5.0);
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_| {}).cleared();
+        };
+        let mut far = 0.0_f64;
+        for slow in [false, true] {
+            SLOW_MS.set(if slow { -1.0 } else { f64::MAX });
+            for drag in ["handle", "outline", "shape"] {
+                c.halftones(&ctx);
+                button(true);
+                let before = MADE.get();
+                for _ in 0..3 {
+                    far += 1.0;
+                    match drag {
+                        "handle" => {
+                            let r = &c.regions()[0];
+                            let frame =
+                                locus_doc::gradient::region_frame_at(r, 0.0, false).unwrap();
+                            let start = Gradient::linear_from([0, 0, 0]);
+                            let mut now = start.clone();
+                            now.to = Vec2::new(1.0 + far / 100.0, 0.5);
+                            c.tools.gradient_drag = Some(GradientDrag {
+                                key: key.clone(),
+                                part: Part::To,
+                                start,
+                                frame,
+                                now,
+                            });
+                        }
+                        "outline" => assert!(c.apply_reporting(&Command::ModifyEntity {
+                            id: circle,
+                            geom: Geom::Circle {
+                                center,
+                                radius: 20.0 + far,
+                            },
+                        })),
+                        _ => assert!(c.apply_reporting(&Command::ModifyEntity {
+                            id: center,
+                            geom: Geom::Point {
+                                pos: Vec2::new(far, 0.0),
+                            },
+                        })),
+                    }
+                    let shown = c.halftones(&ctx);
+                    assert_eq!(shown.by_key.values().all(|s| s.held), slow, "{drag}");
+                }
+                c.tools.gradient_drag = None;
+                button(false);
+                let shown = c.halftones(&ctx);
+                assert!(shown.by_key.values().all(|s| !s.held), "{drag}");
+                let made = MADE.get() - before;
+                // (A handle let go of without a change needs none.)
+                match (slow, drag) {
+                    (true, "handle") => assert!(made <= 1, "{drag}: {made}"),
+                    (true, _) => assert_eq!(made, 1, "{drag}"),
+                    (false, _) => assert!(made >= 3, "{drag}: {made}"),
+                }
+            }
+        }
+        SLOW_MS.set(f64::MAX);
+    }
 }
