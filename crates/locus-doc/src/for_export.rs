@@ -27,7 +27,10 @@ pub fn for_export(doc: &Document) -> Option<Document> {
         .collect();
     let needed = !doc.booleans.is_empty()
         || !doc.region_fills.is_empty()
-        || doc.layers.values().any(|l| !l.regions.knockout_by.is_empty());
+        || doc
+            .layers
+            .values()
+            .any(|l| !l.regions.knockout_by.is_empty());
     if hidden.is_empty() || !needed {
         return None;
     }

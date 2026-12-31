@@ -4,13 +4,13 @@
 #![allow(clippy::unwrap_used)]
 
 use locus_doc::boolean::BooleanResult;
-use locus_doc::halftone::{DotPattern, Halftone, Tone};
 use locus_doc::gradient::Gradient;
+use locus_doc::halftone::{DotPattern, Halftone, Tone};
 use locus_doc::layer_links::RegionLinks;
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{
     Boolean, Command, Compensation, CutParams, Document, Editor, EngraveMode, EngraveParams, Geom,
-    LayerProps, Operation,
+    LayerId, LayerProps, Operation,
 };
 use locus_export::{prepare, to_dxf_model, to_pdf_model, to_svg_model};
 use locus_geom::Vec2;
