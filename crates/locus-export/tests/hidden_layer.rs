@@ -327,7 +327,7 @@ fn hidden_cut_out_letters_export_the_same() {
         pt(-20.0, 60.0),
     ];
     let mut t = TextData::new(
-        "Ab".to_owned(),
+        "Ab",
         FontRef::bundled(BundledFont::Figtree),
         20.0,
         Align::Left,
