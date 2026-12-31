@@ -787,8 +787,7 @@ pub fn fillable(
                     .is_none()
                 && result_of(doc, &r.key).is_none()
                 && crate::regions::layer_of(doc, r) == Some(m.layer)
-                && interior_point(r)
-                    .is_some_and(|p| m.area.loops.iter().any(|l| l.winding(p) != 0))
+                && interior_point(r).is_some_and(|p| m.area.loops.iter().any(|l| l.winding(p) != 0))
         });
         if bare {
             out.insert(m.boolean);

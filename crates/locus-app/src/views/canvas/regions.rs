@@ -185,7 +185,12 @@ const FILL_OVER_CUT: &str =
 
 /// Why Fill over holes is greyed, if it is. A ticked box can always be
 /// unticked; an older file's own reason comes first (#1060).
-fn fill_over_blocked(knows: bool, ticked: bool, fillable: bool, cuts: bool) -> Option<&'static str> {
+fn fill_over_blocked(
+    knows: bool,
+    ticked: bool,
+    fillable: bool,
+    cuts: bool,
+) -> Option<&'static str> {
     if !knows {
         Some(FILL_OVER_UNKNOWN)
     } else if ticked || fillable {
@@ -4216,7 +4221,10 @@ mod tests {
 
     #[test]
     fn what_greys_fill_over_holes() {
-        assert_eq!(fill_over_blocked(true, false, false, false), Some(FILL_OVER_NOTHING));
+        assert_eq!(
+            fill_over_blocked(true, false, false, false),
+            Some(FILL_OVER_NOTHING)
+        );
         // An older file's reason comes before the rest.
         for (ticked, fillable) in [(false, false), (true, false), (false, true)] {
             let why = fill_over_blocked(false, ticked, fillable, true);
