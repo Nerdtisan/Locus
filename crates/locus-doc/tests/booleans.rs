@@ -5,6 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use core::f64::consts::PI;
+use locus_doc::boolean::Idle;
 use locus_doc::{Boolean, BooleanError, Command, Document, EntityId, Geom, Sketcher};
 use locus_geom::Vec2;
 use locus_region::{BoolOp, RegionKey, Seg};
@@ -816,21 +817,60 @@ fn a_subtract_that_cuts_nothing_says_so() {
         .cuts_nothing(s.regions(), s.cut_out())
     };
     let [plate, corner, outside] = [&keys[0], &keys[1], &keys[2]];
-    assert!(nothing(BoolOp::Subtract, &[plate], &[corner]));
-    assert!(nothing(BoolOp::Subtract, &[plate], &[outside]));
-    assert!(!nothing(
-        BoolOp::Subtract,
-        &[plate, corner],
-        &[corner, outside]
-    ));
-    assert!(
-        !nothing(BoolOp::Subtract, &[plate], &[&hole]),
+    let apart = Some(Idle::Apart);
+    assert_eq!(nothing(BoolOp::Subtract, &[plate], &[corner]), apart);
+    assert_eq!(nothing(BoolOp::Subtract, &[plate], &[outside]), apart);
+    assert_eq!(
+        nothing(BoolOp::Subtract, &[plate, corner], &[corner, outside]),
+        None
+    );
+    assert_eq!(
+        nothing(BoolOp::Subtract, &[plate], &[&hole]),
+        None,
         "another layer's"
     );
-    assert!(nothing(BoolOp::Subtract, &[outside], &[&hole]));
-    assert!(
-        !nothing(BoolOp::Subtract, &[&hole], &[plate]),
+    assert_eq!(nothing(BoolOp::Subtract, &[outside], &[&hole]), apart);
+    assert_eq!(
+        nothing(BoolOp::Subtract, &[&hole], &[plate]),
+        None,
         "nothing left"
     );
-    assert!(!nothing(BoolOp::Union, &[plate], &[corner]));
+    assert_eq!(nothing(BoolOp::Union, &[plate], &[corner]), None);
+}
+
+/// #1054: what is cut away lies in holes of what is kept, or some of it
+/// doesn't.
+#[test]
+fn a_tool_in_a_hole_of_what_is_kept_is_told_apart() {
+    let mut s = Sketcher::new(Document::new());
+    plate_and_circle(&mut s);
+    for x in [5.0, 15.0] {
+        let center = pt(&mut s, x, 10.0);
+        add(
+            &mut s,
+            Geom::Circle {
+                center,
+                radius: 2.0,
+            },
+        );
+    }
+    // The plate with two holes, the discs in them, and the circle's part
+    // outside the plate.
+    let keys = keys_at(&s, &[(1.0, 1.0), (5.0, 10.0), (15.0, 10.0), (42.0, 22.0)]);
+    let idle = |tools: &[&RegionKey]| {
+        Boolean {
+            op: BoolOp::Subtract,
+            targets: vec![keys[0].clone()],
+            tools: tools.iter().map(|k| (*k).clone()).collect(),
+            result: None,
+            follow: None,
+            picked: None,
+            old_search: false,
+        }
+        .cuts_nothing(s.regions(), s.cut_out())
+    };
+    assert_eq!(idle(&[&keys[1]]), Some(Idle::InHoles));
+    assert_eq!(idle(&[&keys[1], &keys[2]]), Some(Idle::InHoles));
+    assert_eq!(idle(&[&keys[3]]), Some(Idle::Apart));
+    assert_eq!(idle(&[&keys[1], &keys[3]]), Some(Idle::Apart), "mixed");
 }
