@@ -437,7 +437,11 @@ impl AppState {
                 c.over_pen = Some(note.lines);
             }
             c.over_engrave |= note.over && !note.pen;
-            if rough {
+            if !rough {
+                c.touched += note.touched;
+                c.single += note.single;
+            } else if note.dots > 0 {
+                // (Dots left out over a limit have nothing to check.)
                 let u = c.unchecked.get_or_insert(Unchecked {
                     lines: true,
                     ..Unchecked::default()
@@ -446,9 +450,6 @@ impl AppState {
                 u.pen |= pen.is_some();
                 u.engraved |= !note.pen;
                 u.lines &= note.lines;
-            } else {
-                c.touched += note.touched;
-                c.single += note.single;
             }
         }
         ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));

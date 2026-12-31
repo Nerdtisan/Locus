@@ -14,7 +14,7 @@
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::view::View;
-use crate::views::canvas::{LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, draw_band, thin};
+use crate::views::canvas::{LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, draw_band, path_shape};
 use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use locus_doc::{Command, OperationKind};
 use locus_export::profile::{Bed, Origin};
@@ -424,7 +424,9 @@ fn bed_canvas(
         } else {
             (1.25, c)
         };
-        painter.add(egui::Shape::line(thin(&pts), Stroke::new(width, c)));
+        if let Some(shape) = path_shape(&pts, Stroke::new(width, c)) {
+            painter.add(shape);
+        }
     }
     if let Some(b) = visual {
         let moved = Aabb::from_points(b.min + shift, b.max + shift);
@@ -1149,6 +1151,53 @@ mod tests {
             let done = self.frame(vec![press(from + by, false)]);
             done.or(self.frame(Vec::new()))
         }
+    }
+
+    /// A mark too small to see apart still shows: a pen's touch, and a
+    /// ring smaller than a third of a point.
+    #[test]
+    fn a_mark_smaller_than_a_point_shows_in_the_pane() {
+        let mut b = Bench::new();
+        let at = Vec2::new(200.0, 150.0);
+        let ring = (0..=16)
+            .map(|k| {
+                let a = f64::from(k) * core::f64::consts::TAU / 16.0;
+                at + Vec2::new(a.cos(), a.sin()) * 0.15
+            })
+            .collect();
+        let plain = b.paths[0].clone();
+        b.paths = [vec![at, at + Vec2::new(0.025, 0.0)], ring]
+            .into_iter()
+            .map(|points| MachinePath {
+                points,
+                ..plain.clone()
+            })
+            .collect();
+        b.frame(Vec::new());
+        let (rect, bed) = (b.rect(), b.bed);
+        let now = b.st.current(&bed, rect).pt_per_mm;
+        let bounds = job_bounds(&b.paths);
+        b.st.zoom(&bed, bounds, rect, rect.center(), 1.0 / now);
+        assert!((b.st.current(&bed, rect).pt_per_mm - 1.0).abs() < 1e-9);
+        let (st, bed, paths) = (&mut b.st, &b.bed, &b.paths);
+        let out = b
+            .ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                let size = vec2(280.0, 210.0);
+                let _ = bed_canvas(ui, st, bed, paths, Vec2::ZERO, true, size);
+            })
+            .cleared();
+        let colour = crate::views::op_chip::colour(OperationKind::Draw, false);
+        let dark = crate::views::op_chip::colour(OperationKind::Draw, true);
+        let dots = out
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape, egui::Shape::Circle(c)
+                    if (c.fill == colour || c.fill == dark) && c.radius > 0.0)
+            })
+            .count();
+        assert_eq!(dots, 2);
     }
 
     /// #707: the dashed box says what it is, inside the view at any zoom.

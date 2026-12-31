@@ -734,10 +734,9 @@ impl AppState {
                 let (line, c) = (LineStyle::default(), colour.gamma_multiply(0.25));
                 super::band::draw(painter, (&p.chain, &line), &[], to, pt_per_mm, w + 5.0, c);
             }
-            painter.add(egui::Shape::line(
-                super::band::thin(&pts),
-                Stroke::new(w, c),
-            ));
+            if let Some(shape) = super::band::path_shape(&pts, Stroke::new(w, c)) {
+                painter.add(shape);
+            }
         }
     }
 }
@@ -827,6 +826,51 @@ mod tests {
             geom: Geom::Line { start: a, end: b },
         })
         .unwrap();
+    }
+
+    /// A mark too small to see apart still shows on the canvas too.
+    #[test]
+    fn a_mark_smaller_than_a_point_shows_on_the_canvas() {
+        use crate::testutil::Cleared as _;
+        let ring = (0..=16)
+            .map(|k| {
+                let a = f64::from(k) * core::f64::consts::TAU / 16.0;
+                Vec2::new(a.cos(), a.sin()) * 0.15
+            })
+            .collect();
+        let marks = [vec![Vec2::ZERO, Vec2::new(0.025, 0.0)], ring]
+            .into_iter()
+            .map(|points| MachinePath {
+                points,
+                kind: OperationKind::Draw,
+                hatch: false,
+                band: 0.0,
+                row: None,
+                styled: false,
+                line: LineStyle::default(),
+                under: Vec::new(),
+                chain: Chain::default(),
+            })
+            .collect();
+        let mut c = AppState::default();
+        c.view.machine_on = true;
+        c.view.camera.pt_per_mm = 1.0;
+        c.view.machine = Arc::new(marks);
+        let out = egui::Context::default()
+            .run_ui(egui::RawInput::default(), |ui| {
+                let rect = ui.max_rect();
+                c.draw_machine(ui.painter(), rect, false);
+            })
+            .cleared();
+        let colour = crate::views::op_chip::colour(OperationKind::Draw, false);
+        let dots = out
+            .shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape, egui::Shape::Circle(d) if d.fill == colour && d.radius > 0.0)
+            })
+            .count();
+        assert_eq!(dots, 2);
     }
 
     /// #503: a hidden layer is not drawn in the preview, with or without a

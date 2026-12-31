@@ -932,6 +932,78 @@ mod tests {
         said(&mut c, over);
         // Still said, from the rough estimate.
         assert!(said(&mut c, over));
+        // Dots left out aren't also said to be unchecked.
+        assert!(!said(&mut c, many));
+        MANY_CUT.set(None);
+        MARK_LIMIT.set(None);
+    }
+
+    /// With one region left out over the limit and one engraved, the line
+    /// about unchecked dots is for the engraved one only.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn unchecked_dots_are_only_those_still_marked() {
+        use super::super::halftone_draw::test_hooks::{MANY_CUT, MARK_LIMIT};
+        use locus_doc::{Command, Document, Editor, Geom, Operation};
+
+        let mut ed = Editor::new(Document::new());
+        let layer = ed
+            .apply(&Command::AddLayer {
+                name: "Engrave".to_owned(),
+                colour: [255, 0, 0],
+                operation: Operation::Engrave(Default::default()),
+            })
+            .unwrap()
+            .layers[0];
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        for (x, radius) in [(0.0, 4.0), (100.0, 30.0)] {
+            let center = add(Geom::Point {
+                pos: Vec2::new(x, 0.0),
+            });
+            add(Geom::Circle { center, radius });
+        }
+        let mut c = AppState::default();
+        c.load(ed.document().clone());
+        let keys: Vec<_> = c.regions().iter().map(|r| r.key.clone()).collect();
+        assert_eq!(keys.len(), 2);
+        c.selection.regions.selected.extend(keys.iter().cloned());
+        assert!(c.apply_reporting(&Command::SetRegionFill {
+            regions: keys.clone(),
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::new(Halftone::default())),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        MANY_CUT.set(Some(0));
+        // Room for the small circle's lines, not the big one's.
+        MARK_LIMIT.set(Some(1000));
+        let ctx = egui::Context::default();
+        let counts = |keys: &[_]| c.mark_counts(&ctx, keys, None).0.unwrap();
+        let each: Vec<_> = keys
+            .iter()
+            .map(|k| counts(std::slice::from_ref(k)))
+            .collect();
+        let left_out: Vec<_> = each.iter().filter(|m| m.over_engrave).collect();
+        assert_eq!(left_out.len(), 1, "{each:?}");
+        assert_eq!(left_out[0].unchecked, None);
+        assert_eq!(left_out[0].said(), Vec::<String>::new());
+        let both = counts(&keys);
+        assert!(both.over_engrave && both.engraved[0] > 0, "{both:?}");
+        assert!(
+            both.said()
+                .iter()
+                .any(|l| l.starts_with("Too many cut dots")),
+            "{both:?}"
+        );
         MANY_CUT.set(None);
         MARK_LIMIT.set(None);
     }
