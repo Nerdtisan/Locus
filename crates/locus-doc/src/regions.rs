@@ -249,7 +249,13 @@ pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u
         return Vec::new();
     }
     let want = |id| ids.contains(&id);
-    curves_where(doc, &mut RegionCache::default(), &mut Vec::new(), true, want)
+    curves_where(
+        doc,
+        &mut RegionCache::default(),
+        &mut Vec::new(),
+        true,
+        want,
+    )
 }
 
 /// [`region_curves_of`] hidden layers included: for what is said about a

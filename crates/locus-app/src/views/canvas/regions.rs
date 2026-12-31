@@ -4310,10 +4310,23 @@ mod tests {
                 }
                 assert!(panel_text(&mut c).contains(want), "{}", panel_text(&mut c));
                 // A shape inside, then a line across both.
-                draw(&mut c, crate::tools::Tool::RectCorner, (2.0, 2.0), (8.0, 8.0));
-                assert!(panel_text(&mut c).contains(want), "{follows}: {}", panel_text(&mut c));
+                draw(
+                    &mut c,
+                    crate::tools::Tool::RectCorner,
+                    (2.0, 2.0),
+                    (8.0, 8.0),
+                );
+                assert!(
+                    panel_text(&mut c).contains(want),
+                    "{follows}: {}",
+                    panel_text(&mut c)
+                );
                 draw(&mut c, crate::tools::Tool::Line, (-5.0, 15.0), (70.0, 15.0));
-                assert!(panel_text(&mut c).contains(want), "{follows}: {}", panel_text(&mut c));
+                assert!(
+                    panel_text(&mut c).contains(want),
+                    "{follows}: {}",
+                    panel_text(&mut c)
+                );
             }
         }
     }
@@ -4361,7 +4374,7 @@ mod tests {
                 .entities()
                 .iter()
                 .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Line { .. }))
-                .map(|(i, _)| *i)
+                .map(|(i, _)| i)
                 .unwrap();
             let plan = locus_doc::delete::delete_plan(doc, &[side]).unwrap();
             assert!(c.apply_reporting(&plan.command));

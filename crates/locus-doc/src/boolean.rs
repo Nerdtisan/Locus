@@ -228,9 +228,8 @@ impl Boolean {
         }
         faces.sort_by(|a, b| a.key.cmp(&b.key));
         let shapes = crate::shapes::Shapes::find(doc, &faces, curves);
-        let count = |side: &[PickedArea]| {
-            shapes.count(&side.iter().map(|a| a.key.clone()).collect())
-        };
+        let count =
+            |side: &[PickedArea]| shapes.count(&side.iter().map(|a| a.key.clone()).collect());
         Some((count(&p.targets), count(&p.tools)))
     }
 
