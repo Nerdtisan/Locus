@@ -11159,6 +11159,159 @@ mod clicks {
             assert_eq!(drawn(&rig, &a).spacing, 3.0);
         }
 
+        /// The box and the words a screen reader is given.
+        fn read(rig: &mut Rig) -> (Option<Rect>, Vec<String>) {
+            rig.ctx.enable_accesskit();
+            let out = rig.frame(Vec::new());
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let tick = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some("Cut dots out as holes"))
+                .find_map(|(_, n)| n.bounds())
+                .map(|b| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Rect::from_min_max(
+                        pos2(b.x0 as f32, b.y0 as f32),
+                        pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                });
+            let said = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.value().or(n.label()))
+                .map(str::to_owned)
+                .collect();
+            (tick, said)
+        }
+
+        /// #1043: the tick box, the box for what is kept and the count.
+        #[test]
+        fn ticking_cut_holes_asks_what_to_keep_and_counts_the_holes() {
+            let (mut rig, [a, _]) = rig();
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let count = |said: &[String]| said.iter().find(|s| s.ends_with(" to cut.")).cloned();
+            let (tick, said) = read(&mut rig);
+            assert_eq!(count(&said), None, "{said:?}");
+            rig.click(tick.unwrap().center());
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(halftone(&rig, &a).cut_holes);
+            let (_, said) = read(&mut rig);
+            let holes = count(&said).unwrap();
+            assert!(holes.contains("holes"), "{holes}");
+            // More kept between them: the box is there and the dots shrink.
+            drag(&mut rig, "Halftone keep at least", 30.0);
+            assert!(halftone(&rig, &a).keep > 0.5);
+            assert_eq!(halftone(&rig, &a).largest, 1.6, "what was typed");
+            let (_, said) = read(&mut rig);
+            assert!(
+                said.iter()
+                    .any(|s| s.contains(" cut smaller than shown, to keep ")),
+                "{said:?}"
+            );
+        }
+
+        /// #1043: no holes fit, so the reason is said instead of a count.
+        #[test]
+        fn keeping_as_much_as_the_spacing_says_there_is_no_room_for_holes() {
+            let (mut rig, [a, _]) = rig();
+            let mut fill = stored(&rig, &a);
+            let h = fill.halftone.as_mut().unwrap();
+            h.cut_holes = true;
+            h.keep = h.spacing;
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetRegionFill {
+                        regions: vec![a.clone()],
+                        fill: Some(fill),
+                    })
+            );
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            let (_, said) = read(&mut rig);
+            assert!(
+                said.iter()
+                    .any(|s| s.starts_with("No room for holes: make")),
+                "{said:?}"
+            );
+            assert!(!said.iter().any(|s| s.ends_with(" to cut.")), "{said:?}");
+        }
+
+        /// #1043: the line under Fill says what a Cut layer does with the
+        /// dots: box off, ticked, slots, and nothing when none fit.
+        #[test]
+        fn the_line_under_fill_says_what_is_cut() {
+            use locus_doc::halftone::DotPattern::{Circle, Line};
+            let (mut rig, [a, _]) = rig();
+            assert!(
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetLayerProps {
+                        id: locus_doc::Document::default_layer(),
+                        props: locus_doc::LayerProps {
+                            operation: Some(locus_doc::OperationKind::Cut.default_operation()),
+                            ..Default::default()
+                        },
+                    })
+            );
+            let off = "Only the outline is cut. Tick Cut dots out as holes to cut the dots, \
+                       or change the layer to Draw to export the colour.";
+            let holes = "The dots are cut out as holes. Their colour isn't exported.";
+            let slots = "The lines are cut out as slots. Their colour isn't exported.";
+            let mut lines = |cut: bool, pattern, keep: f64| {
+                let mut fill = stored(&rig, &a);
+                let h = fill.halftone.as_mut().unwrap();
+                (h.cut_holes, h.pattern, h.keep) = (cut, pattern, keep);
+                rig.app
+                    .state
+                    .apply_reporting(&locus_doc::Command::SetRegionFill {
+                        regions: vec![a.clone()],
+                        fill: Some(fill),
+                    });
+                for _ in 0..4 {
+                    rig.frame(Vec::new());
+                }
+                let (_, said) = read(&mut rig);
+                said.into_iter()
+                    .filter(|s| {
+                        s == off || s == holes || s == slots || s.contains("on screen only")
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lines(false, Circle, 0.5), [off]);
+            assert_eq!(lines(true, Circle, 0.5), [holes]);
+            assert_eq!(lines(true, Line, 0.5), [slots]);
+            assert_eq!(lines(true, Circle, 2.0), Vec::<String>::new());
+        }
+
         #[test]
         fn two_drags_are_two_steps_and_another_selection_keeps_the_first() {
             let (mut rig, [a, b]) = rig();

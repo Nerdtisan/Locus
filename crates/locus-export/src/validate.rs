@@ -40,8 +40,11 @@ pub enum IssueKind {
     /// A gradient asks for hatch but is too dense to make (#620): written
     /// without its lines.
     GradientHatch,
-    /// A halftone with too many dots to make (#1043).
+    /// A halftone whose dots can't be made: too many, or no room (#1043).
     HalftoneDots,
+    /// What became of halftones cut out as holes (#1043): a warning for very
+    /// many holes, or for dots left out.
+    HalftoneHoles,
     /// Objects whose outline is hidden (#698): their fill goes out, their
     /// outline isn't drawn, cut or scored.
     HiddenStroke,

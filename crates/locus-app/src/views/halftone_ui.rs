@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The halftone settings under the Inspector's region Fill fields (#1043):
-//! Pattern, Spacing, Angle, Smallest dot, Largest dot, Tone, Whole dots only.
+//! Pattern, Spacing, Angle, Smallest dot, Largest dot, Tone, Whole dots only,
+//! Cut dots out as holes and what to keep between them.
 //! With several regions selected an edit changes only that setting of each
 //! one's halftone ([`HalftonePatch`]).
 
@@ -21,6 +22,8 @@ pub(crate) struct HalftonePatch {
     tone: Option<Tone>,
     whole: Option<bool>,
     rotate: Option<bool>,
+    cut: Option<bool>,
+    keep: Option<f64>,
 }
 
 impl HalftonePatch {
@@ -34,6 +37,8 @@ impl HalftonePatch {
         out.tone = self.tone.unwrap_or(out.tone);
         out.whole_dots = self.whole.unwrap_or(out.whole_dots);
         out.rotate_with_shape = self.rotate.unwrap_or(out.rotate_with_shape);
+        out.cut_holes = self.cut.unwrap_or(out.cut_holes);
+        out.keep = self.keep.unwrap_or(out.keep);
         // Turning to a radial tone starts it from the middle, and back.
         if let Some(tone) = self.tone
             && tone != h.tone
@@ -58,6 +63,8 @@ impl HalftonePatch {
         self.tone = e.tone.or(self.tone);
         self.whole = e.whole.or(self.whole);
         self.rotate = e.rotate.or(self.rotate);
+        self.cut = e.cut.or(self.cut);
+        self.keep = e.keep.or(self.keep);
     }
 }
 
@@ -69,6 +76,8 @@ fn refusal(h: &Halftone) -> Option<String> {
             "The largest dot must be at least {MIN_DOT_GAP} mm smaller than the spacing, \
              so dots don't touch."
         )
+    } else if h.keep < MIN_DOT_GAP {
+        format!("Keep at least {MIN_DOT_GAP} mm between holes.")
     } else if h.smallest > h.largest {
         "The smallest dot can't be larger than the largest.".to_owned()
     } else {
@@ -343,7 +352,34 @@ pub(crate) fn fields(
         {
             out.rotate = Some(on);
         }
+        let cut = same(hs.iter().map(|h| h.cut_holes));
+        let mut on = cut.unwrap_or(false);
+        if crate::theme::checkbox(ui, &mut on, "Cut dots out as holes")
+            .on_hover_text(
+                "On Cut and Drag knife layers. Off, only the outline is cut. On, a solid \
+                 edge is kept: dots that would break it are left out, and lines become \
+                 slots that stop short of it.",
+            )
+            .changed()
+        {
+            out.cut = Some(on);
+        }
     });
+    if hs.iter().any(|h| h.cut_holes) {
+        out.keep = number(
+            ui,
+            id("Keep at least"),
+            "Keep at least",
+            &of(|h| h.keep),
+            false,
+            &check(|p, v| p.keep = Some(v)),
+        )
+        .0;
+        crate::views::gradient_ui::wrapped(
+            ui,
+            egui::RichText::new("Material kept between holes and to the edge").weak(),
+        );
+    }
     (out != HalftonePatch::default()).then_some(out)
 }
 
