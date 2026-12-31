@@ -202,7 +202,7 @@ pub fn region_curves(doc: &Document) -> Vec<Curve> {
 /// [`region_curves`], reusing (and refreshing) `cache` for Béziers.
 pub fn region_curves_with(doc: &Document, cache: &mut RegionCache) -> Vec<Curve> {
     let mut known = Vec::new();
-    let mut out = curves_where(doc, cache, &mut known, |_| true);
+    let mut out = curves_where(doc, cache, &mut known, true, |_| true);
     if !cache.unjoined {
         crate::end_gaps::close(doc, &mut out, &known, true);
     }
@@ -248,21 +248,37 @@ pub(crate) fn curves_as_drawn(doc: &Document, ids: &std::collections::BTreeSet<u
     if ids.is_empty() {
         return Vec::new();
     }
-    curves_where(doc, &mut RegionCache::default(), &mut Vec::new(), |id| {
-        ids.contains(&id)
-    })
+    let want = |id| ids.contains(&id);
+    curves_where(doc, &mut RegionCache::default(), &mut Vec::new(), true, want)
+}
+
+/// [`region_curves_of`] hidden layers included: for what is said about a
+/// drawing, never for what is drawn or exported (#1063).
+pub(crate) fn curves_hidden_too(
+    doc: &Document,
+    ids: &std::collections::BTreeSet<u64>,
+) -> Vec<Curve> {
+    let want = |id| ids.contains(&id);
+    let cache = &mut RegionCache::default();
+    let mut out = curves_where(doc, cache, &mut Vec::new(), false, want);
+    crate::end_gaps::close(doc, &mut out, &[], true);
+    out
 }
 
 fn curves_where(
     doc: &Document,
     cache: &mut RegionCache,
     known: &mut Vec<crate::end_gaps::Known>,
+    shown_only: bool,
     want: impl Fn(u64) -> bool,
 ) -> Vec<Curve> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, e) in doc.entities().iter() {
-        if !want(id.get()) || e.construction || !doc.layer(e.layer).is_some_and(|l| l.visible) {
+        if !want(id.get())
+            || e.construction
+            || (shown_only && !doc.layer(e.layer).is_some_and(|l| l.visible))
+        {
             continue;
         }
         let key = id.get();

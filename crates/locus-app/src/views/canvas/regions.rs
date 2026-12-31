@@ -86,6 +86,8 @@ pub(crate) struct RegionUi {
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
     /// The booleans Fill over holes has something to cover (#1060).
     fillable: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
+    /// How many things each side of each boolean was picked as (#1063).
+    counts: RefCell<Option<(u64, Arc<PickedCounts>)>>,
     /// Why each boolean that isn't following its shapes can't (#708).
     unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
 }
@@ -98,6 +100,8 @@ struct Shade {
     view: View,
     mesh: Arc<Mesh>,
 }
+
+type PickedCounts = std::collections::BTreeMap<BooleanId, (usize, usize)>;
 
 type Unfollowables = std::collections::BTreeMap<BooleanId, locus_doc::follow::Unfollowable>;
 
@@ -201,6 +205,10 @@ fn fill_over_blocked(
         Some(FILL_OVER_NOTHING)
     }
 }
+
+/// Said on a row in place of a result, while a source is on a hidden layer
+/// (#1063).
+const LAYER_HIDDEN: &str = "The layer is hidden.";
 
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
@@ -1146,6 +1154,27 @@ impl AppState {
                 ));
                 *kept = Some((stamp, ids.clone()));
                 ids
+            }
+        }
+    }
+
+    /// What was picked for each boolean whose picks are stored, worked out
+    /// once per drawing change (#1063).
+    fn picked_counts(&self) -> Arc<PickedCounts> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.counts.borrow_mut();
+        match &*kept {
+            Some((s, counts)) if *s == stamp || self.tools.dragging => counts.clone(),
+            _ => {
+                let doc = self.doc.sketcher.document();
+                let counts: PickedCounts = doc
+                    .booleans()
+                    .iter()
+                    .filter_map(|(id, b)| Some((*id, b.picked_count(doc)?)))
+                    .collect();
+                let counts = Arc::new(counts);
+                *kept = Some((stamp, counts.clone()));
+                counts
             }
         }
     }
@@ -2231,10 +2260,13 @@ impl AppState {
             bool,
             Option<Shaped>,
             bool,
+            bool,
         );
         let idle = self.idle_booleans();
         let fillable = self.fillable_booleans();
         let unfollowable = self.unfollowable();
+        let picked = self.picked_counts();
+        // A file that doesn't store the picks counts what its areas are now.
         let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
         let rows: Vec<Row> = self
             .doc
@@ -2244,13 +2276,15 @@ impl AppState {
             .iter()
             .map(|(id, b)| {
                 let (keep, cut) = sides(b.op);
+                let (kept, taken) = picked
+                    .get(id)
+                    .copied()
+                    .unwrap_or_else(|| (count(&b.targets), count(&b.tools)));
                 let label = format!(
-                    "{} · {} {}, {} {}",
+                    "{} · {} {kept}, {} {taken}",
                     op_name(b.op),
                     keep.to_lowercase(),
-                    count(&b.targets),
                     cut.to_lowercase(),
-                    count(&b.tools)
                 );
                 let (err, swap) = match self.doc.sketcher.boolean_results().get(id) {
                     Some(Err(e)) => (Some(e.to_string()), false),
@@ -2266,7 +2300,8 @@ impl AppState {
                     let why = fill_over_blocked(knows, r.fill_over, fillable.contains(id), cuts);
                     (r.keep_sources, r.fill_over, why)
                 });
-                (*id, label, err, swap, shape, b.follow.is_some())
+                let hidden = err.is_some() && b.waits_for_a_layer(self.doc.sketcher.document());
+                (*id, label, err, swap, shape, b.follow.is_some(), hidden)
             })
             .collect();
         if rows.is_empty() {
@@ -2279,7 +2314,7 @@ impl AppState {
         let mut convert = None;
         let mut follow = None;
         let mut over = None;
-        for (id, label, err, swap, shape, follows) in rows {
+        for (id, label, err, swap, shape, follows, hidden) in rows {
             ui.horizontal_wrapped(|ui| {
                 let focused = self.lit_boolean() == Some(id);
                 let row = ui.selectable_label(focused, label);
@@ -2303,7 +2338,11 @@ impl AppState {
             });
             whole_controls(ui, |ui| {
                 ui.add_space(12.0);
-                let why = unfollowable.get(&id);
+                // A hidden source reads as a missing one there too (#1063).
+                let why = unfollowable.get(&id).map(|why| match hidden {
+                    true => LAYER_HIDDEN.to_owned(),
+                    false => why.to_string(),
+                });
                 let mut on = follows;
                 // Not add_enabled_ui: a nested ui doesn't wrap with the row.
                 let switch = ui.add_enabled(
@@ -2311,7 +2350,7 @@ impl AppState {
                     crate::theme::Checkbox::new(&mut on, "Follow shapes"),
                 );
                 let switch = match why {
-                    Some(why) => switch.on_disabled_hover_text(why.to_string()),
+                    Some(why) => switch.on_disabled_hover_text(why),
                     None => switch.on_hover_text(FOLLOW_TIP),
                 };
                 if switch.changed() {
@@ -2365,7 +2404,9 @@ impl AppState {
             if idle.contains(&id) {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("  ⚠ {CUTS_NOTHING}"));
             }
-            if let Some(e) = err {
+            if hidden {
+                ui.weak(format!("  {LAYER_HIDDEN}"));
+            } else if let Some(e) = err {
                 let e = if shape.is_some() {
                     format!("{e}: its sources are shown and exported as they are")
                 } else {
@@ -3942,6 +3983,18 @@ mod tests {
     }
 
     /// The text the Regions panel shows.
+    fn draw(c: &mut AppState, tool: crate::tools::Tool, a: (f64, f64), b: (f64, f64)) {
+        use crate::tools::{Pick, Tool};
+        c.set_tool(tool);
+        for p in [a, b] {
+            let p = Vec2::new(p.0, p.1);
+            let click = crate::tool::ToolEvent::Click(Pick::free(p));
+            c.tool_event(click, None, crate::settings::Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        c.rebuild();
+    }
+
     fn panel_text(c: &mut AppState) -> String {
         let ctx = egui::Context::default();
         let mut texts = String::new();
@@ -4229,6 +4282,93 @@ mod tests {
         for (ticked, fillable) in [(false, false), (true, false), (false, true)] {
             let why = fill_over_blocked(false, ticked, fillable, true);
             assert_eq!(why, Some(FILL_OVER_UNKNOWN));
+        }
+    }
+
+    /// #1063: the row counts what was picked, whatever is drawn after, with
+    /// Follow shapes on and off.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_boolean_row_counts_what_was_picked() {
+        for (op, want) in [
+            (BoolOp::Subtract, "Subtract · keep 1, cut away 1"),
+            (BoolOp::Union, "Union · shapes 1, add 1"),
+            (BoolOp::Intersect, "Intersect · shapes 1, with 1"),
+        ] {
+            for follows in [true, false] {
+                let mut c = two_rectangles();
+                let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+                let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+                c.selection.regions.selected.insert(a);
+                c.start_combine(op);
+                c.combine_click(Some(b));
+                c.finish_combine();
+                let id = *c.document().booleans().keys().next().unwrap();
+                if !follows {
+                    c.follow_shapes(id, false);
+                }
+                assert!(panel_text(&mut c).contains(want), "{}", panel_text(&mut c));
+                // A shape inside, then a line across both.
+                draw(&mut c, crate::tools::Tool::RectCorner, (2.0, 2.0), (8.0, 8.0));
+                assert!(panel_text(&mut c).contains(want), "{follows}: {}", panel_text(&mut c));
+                draw(&mut c, crate::tools::Tool::Line, (-5.0, 15.0), (70.0, 15.0));
+                assert!(panel_text(&mut c).contains(want), "{follows}: {}", panel_text(&mut c));
+            }
+        }
+    }
+
+    /// #1063: a hidden layer is said to be one; a shape that is gone keeps
+    /// its warning.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_hidden_layer_is_not_a_missing_shape() {
+        use locus_doc::LayerProps;
+        for follows in [true, false] {
+            let mut c = two_rectangles();
+            let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+            let (a, b) = (at(&c, 5.0, 5.0), at(&c, 50.0, 40.0));
+            c.selection.regions.selected.insert(a);
+            c.start_combine(BoolOp::Union);
+            c.combine_click(Some(b));
+            c.finish_combine();
+            let id = *c.document().booleans().keys().next().unwrap();
+            if !follows {
+                c.follow_shapes(id, false);
+            }
+            let layer = c.active_layer();
+            let show = |c: &mut AppState, on: bool| {
+                assert!(c.apply_reporting(&Command::SetLayerProps {
+                    id: layer,
+                    props: LayerProps {
+                        visible: Some(on),
+                        ..LayerProps::default()
+                    },
+                }));
+                c.rebuild();
+            };
+            show(&mut c, false);
+            let text = panel_text(&mut c);
+            assert!(text.contains(LAYER_HIDDEN), "{follows}: {text}");
+            assert!(!text.contains('⚠'), "{follows}: {text}");
+            assert!(text.contains("shapes 1, add 1"), "{follows}: {text}");
+            show(&mut c, true);
+            assert!(!panel_text(&mut c).contains(LAYER_HIDDEN));
+
+            // One side of one rectangle goes: that is not the layer's doing.
+            let doc = c.doc.sketcher.document();
+            let side = doc
+                .entities()
+                .iter()
+                .find(|(_, e)| matches!(e.geom, locus_doc::Geom::Line { .. }))
+                .map(|(i, _)| *i)
+                .unwrap();
+            let plan = locus_doc::delete::delete_plan(doc, &[side]).unwrap();
+            assert!(c.apply_reporting(&plan.command));
+            c.rebuild();
+            show(&mut c, false);
+            let text = panel_text(&mut c);
+            assert!(!text.contains(LAYER_HIDDEN), "{follows}: {text}");
+            assert!(text.contains('⚠'), "{follows}: {text}");
         }
     }
 

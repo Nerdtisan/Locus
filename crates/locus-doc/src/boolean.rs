@@ -203,6 +203,80 @@ impl Boolean {
         })
     }
 
+    /// How many things each side was picked as, targets then tools (#1063):
+    /// what a later line divides, or a shape drawn inside, changes neither.
+    /// `None` where the file doesn't store the picks.
+    #[must_use]
+    pub fn picked_count(&self, doc: &Document) -> Option<(usize, usize)> {
+        if let Some(f) = &self.follow {
+            return Some((f.targets.len(), f.tools.len()));
+        }
+        let p = self.picked.as_ref().filter(|p| !p.targets.is_empty())?;
+        // The shapes among the picked curves alone, so nothing drawn since
+        // is counted.
+        let mut on: BTreeMap<crate::LayerId, BTreeSet<u64>> = BTreeMap::new();
+        for &id in p.targets.iter().chain(&p.tools).flat_map(|a| &a.key.bounds) {
+            if let Some(e) = doc.entity(EntityId::new(id)) {
+                on.entry(e.layer).or_default().insert(id);
+            }
+        }
+        let (mut faces, mut curves) = (Vec::new(), Vec::new());
+        for ids in on.values() {
+            let own = crate::regions::curves_hidden_too(doc, ids);
+            faces.extend(locus_region::detect(&own));
+            curves.extend(own);
+        }
+        faces.sort_by(|a, b| a.key.cmp(&b.key));
+        let shapes = crate::shapes::Shapes::find(doc, &faces, curves);
+        let count = |side: &[PickedArea]| {
+            shapes.count(&side.iter().map(|a| a.key.clone()).collect())
+        };
+        Some((count(&p.targets), count(&p.tools)))
+    }
+
+    /// Whether it can't be worked out only because a layer it was made from
+    /// is hidden: every curve of it is still there (#1063).
+    #[must_use]
+    pub fn waits_for_a_layer(&self, doc: &Document) -> bool {
+        let mut todo = self.source_curves();
+        let mut seen = BTreeSet::new();
+        let mut hidden = false;
+        while let Some(id) = todo.pop() {
+            // A source that is another boolean's result: its own sources.
+            if let Some(b) = doc.boolean(BooleanId::new(id)) {
+                if seen.insert(id) {
+                    todo.extend(b.source_curves());
+                }
+                continue;
+            }
+            let Some(e) = doc.entity(EntityId::new(id)).filter(|e| !e.construction) else {
+                return false;
+            };
+            hidden |= !doc.layer(e.layer).is_some_and(|l| l.visible);
+        }
+        hidden
+    }
+
+    /// The ids its sources are named by: curves, texts and booleans.
+    fn source_curves(&self) -> Vec<u64> {
+        use crate::follow::Source;
+        match &self.follow {
+            Some(f) => f
+                .sources()
+                .flat_map(|s| match s {
+                    Source::Shape { outline, .. } => outline.clone(),
+                    Source::Region(k) => k.bounds.clone(),
+                })
+                .collect(),
+            None => self
+                .targets
+                .iter()
+                .chain(&self.tools)
+                .flat_map(|k| k.bounds.iter().copied())
+                .collect(),
+        }
+    }
+
     /// Why this is a subtract that takes nothing away (#706), if it is one:
     /// something is left, as big as what it keeps.
     #[must_use]
