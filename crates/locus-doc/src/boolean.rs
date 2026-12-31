@@ -141,6 +141,15 @@ impl BooleanResult {
     }
 }
 
+/// Why a subtract takes no area away (#706, #1054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Idle {
+    /// Some of what is cut away lies outside what is kept.
+    Apart,
+    /// All of it lies in holes of what is kept.
+    InHoles,
+}
+
 /// Why a recipe has no result right now. The recipe itself is kept, so the
 /// result comes back if an edit (or undo) restores the sources.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -194,31 +203,50 @@ impl Boolean {
         })
     }
 
-    /// Whether this is a subtract that takes nothing away (#706): something
-    /// is left, as big as what it keeps.
+    /// Why this is a subtract that takes nothing away (#706), if it is one:
+    /// something is left, as big as what it keeps.
     #[must_use]
-    pub fn cuts_nothing(&self, regions: &[Region], cut: &[Option<Area>]) -> bool {
+    pub fn cuts_nothing(&self, regions: &[Region], cut: &[Option<Area>]) -> Option<Idle> {
         let tools: BTreeSet<&RegionKey> = self.tools.iter().collect();
         // A region on both sides is cut away: no need to work it out.
         if self.op != BoolOp::Subtract || self.targets.iter().any(|k| tools.contains(k)) {
-            return false;
+            return None;
         }
-        let Ok(result) = self.evaluate(regions, cut) else {
-            return false;
+        let result = self.evaluate(regions, cut).ok()?;
+        let side = |keys: &[RegionKey]| {
+            let union = Self {
+                op: BoolOp::Union,
+                targets: keys.to_vec(),
+                tools: Vec::new(),
+                result: None,
+                follow: None,
+                picked: None,
+                old_search: false,
+            };
+            union.evaluate(regions, cut).ok()
         };
-        let kept = Self {
-            op: BoolOp::Union,
-            targets: self.targets.clone(),
-            tools: Vec::new(),
-            result: None,
-            follow: None,
-            picked: None,
-            old_search: false,
+        // Thinner than points can be told apart, all the way round.
+        let sliver = |a: &Area| locus_region::SNAP * a.edges().map(|e| e.seg.length()).sum::<f64>();
+        let kept = side(&self.targets)?;
+        if result.is_empty() || kept.area() - result.area() > sliver(&kept) {
+            return None;
+        }
+        // Inside the kept outline, holes filled in, yet taking no area: in
+        // its holes. By where it lies, whatever the keys say (#1054).
+        let outline = Area {
+            loops: kept
+                .loops
+                .iter()
+                .filter(|l| l.area() > 0.0)
+                .cloned()
+                .collect(),
         };
-        kept.evaluate(regions, cut).is_ok_and(|kept| {
-            // Thinner than points can be told apart, all the way round.
-            let round: f64 = kept.edges().map(|e| e.seg.length()).sum();
-            !result.is_empty() && kept.area() - result.area() <= locus_region::SNAP * round
+        let cut_away = side(&self.tools)?;
+        let outside = boolean(&cut_away, &outline, BoolOp::Subtract).area();
+        Some(if outside <= sliver(&cut_away) {
+            Idle::InHoles
+        } else {
+            Idle::Apart
         })
     }
 
@@ -563,7 +591,8 @@ impl Replaced {
         locus_region::Loop { edges }
     }
 
-    /// Whether a click passes over region `key` to the result on it.
+    /// Whether region `key` is out of the pointer's reach: a joined shape
+    /// stands in its place (#1054).
     #[must_use]
     pub fn hides(&self, key: &RegionKey) -> bool {
         self.regions.contains(key)
