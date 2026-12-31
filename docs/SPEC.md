@@ -486,9 +486,9 @@ Export is always one-way. Native file is the source of truth.
 - Halftone region fills (format v60, #1043): `RegionFill.halftone` (pattern, spacing, angle, sizes, tone, `from`, `to`; `whole_dots`, `rotate_with_shape`, `frame_angle` and `frame_flip` omitted at their defaults). Files without it read and export unchanged.
 - Halftone holes (format v61, #1043): `Halftone.cut_holes` (omitted while off) and `Halftone.keep` (omitted at 0.5). v60 files read and export unchanged.
 
----
-
 **Colour schemes (M7, #623).** A scheme is a named set of named colours in the user library (ADR 0020), not part of a drawing; using one of its colours copies the colour, as one undo step. **Make a scheme** builds one from a colour (**Opposite**, **Neighbours**, **Three spaced**, **Four spaced**, **Light to dark**; greys, black and white have no hue and give only the last), from the selection, or from the colours the drawing shows. The colours are shown before **Save**, near-identical ones are joined, and a scheme holds 256.
+
+---
 
 ## 11. Undo/redo
 
