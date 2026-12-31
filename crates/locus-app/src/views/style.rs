@@ -899,12 +899,13 @@ impl AppState {
             .collect();
         let mut edit = region_fields(ui, &shown, fallback);
         // #1043: what the holes of the selected halftones come to.
-        let counts = shown
-            .iter()
-            .flatten()
-            .any(|f| f.halftone.is_some())
-            .then(|| self.hole_counts(ui.ctx(), &keys))
-            .flatten();
+        // Held through a drag, the lines stay as they were, greyed (#1055).
+        let (counts, held) = if shown.iter().flatten().any(|f| f.halftone.is_some()) {
+            self.hole_counts(ui.ctx(), &keys)
+        } else {
+            (None, false)
+        };
+        let grey = ui.visuals().weak_text_color().gamma_multiply(0.6);
         // #889: say when the colour beside Fill is for the screen only.
         // Each with whether it is a warning.
         let mut notes: Vec<(String, bool)> = Vec::new();
@@ -953,9 +954,12 @@ impl AppState {
         // it keep their ids and the keyboard its place (#854).
         ui.scope(|ui| {
             for (note, warn) in notes {
+                let of_counts = note == HOLES_CUT || note == SLOTS_CUT;
                 let text = egui::RichText::new(note);
                 let text = if warn {
                     text.color(ui.visuals().warn_fg_color)
+                } else if held && of_counts {
+                    text.color(grey)
                 } else {
                     text
                 };
@@ -973,23 +977,37 @@ impl AppState {
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
         if let Some(counts) = counts {
             for line in counts.said() {
-                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
+                let text = egui::RichText::new(line).weak();
+                let text = if held { text.color(grey) } else { text };
+                crate::views::gradient_ui::wrapped(ui, text);
             }
         }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
-        if shown.iter().flatten().any(|f| f.halftone.is_some())
-            && let halftones = self.halftones(ui.ctx())
-            && let Some(refused) = keys
-                .iter()
-                .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
-                // Not what was said of dots held through a drag.
-                .filter(|s| !s.held)
-                .find_map(|s| s.refused)
-        {
-            let warn = ui.visuals().warn_fg_color;
-            let text = format!("Halftone left out: {refused}.");
-            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+        if shown.iter().flatten().any(|f| f.halftone.is_some()) {
+            let halftones = self.halftones(ui.ctx());
+            let of = || {
+                keys.iter()
+                    .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
+            };
+            let id = egui::Id::unique("locus.halftone.left-out");
+            // Through a drag, what was said before it (#1055).
+            let held = of().any(|s| s.held);
+            let refused = if held {
+                ui.data(|d| d.get_temp::<(Vec<RegionKey>, Option<locus_export::halftone::Refused>)>(id))
+                    .filter(|(sel, _)| *sel == keys)
+                    .and_then(|(_, r)| r)
+            } else {
+                let now = of().find_map(|s| s.refused);
+                ui.data_mut(|d| d.insert_temp(id, (keys.clone(), now)));
+                now
+            };
+            if let Some(refused) = refused {
+                let warn = ui.visuals().warn_fg_color;
+                let warn = if held { warn.gamma_multiply(0.5) } else { warn };
+                let text = format!("Halftone left out: {refused}.");
+                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+            }
         }
         if let Some(g) = crate::views::gradient_ui::presets_row(ui, &shown, settings) {
             match &mut edit.gradient {
@@ -1077,8 +1095,9 @@ impl AppState {
         let fitted = ui
             .data(|d| d.get_temp::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)))
             .filter(|(of, mm)| {
+                // (Or still stored: a box mid-drag takes no line away.)
                 *of == keys
-                    && shown.iter().flatten().any(|f| {
+                    && shown.iter().chain(&stored).flatten().any(|f| {
                         f.halftone
                             .as_ref()
                             .is_some_and(|h| h.spacing.to_bits() == mm.to_bits())

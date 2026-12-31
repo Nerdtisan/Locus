@@ -279,22 +279,25 @@ impl AppState {
     }
 
     /// What cutting the holes of the regions `keys` comes to, for the line
-    /// under the tick box. `None` while none of them asks for holes.
+    /// under the tick box. `None` while none of them asks for holes. While
+    /// dots are held through a drag (#1055), the last said, and `true`: for
+    /// the panel to show greyed, and nothing else to read.
     pub(crate) fn hole_counts(
         &self,
         ctx: &egui::Context,
         keys: &[RegionKey],
-    ) -> Option<HoleCounts> {
+    ) -> (Option<HoleCounts>, bool) {
         let shown = self.halftones(ctx);
+        let id = egui::Id::unique("locus.halftone.holes");
+        let last = ctx.data(|d| d.get_temp::<Arc<(HoleStamp, Option<HoleCounts>)>>(id));
         if shown.by_key.values().any(|s| s.held) {
-            return None;
+            return (last.filter(|k| k.0.2 == keys).and_then(|k| k.1), true);
         }
         let stamp = (shown.stamp, shown.preview.clone(), keys.to_vec());
-        let id = egui::Id::unique("locus.halftone.holes");
-        if let Some(kept) = ctx.data(|d| d.get_temp::<Arc<(HoleStamp, Option<HoleCounts>)>>(id))
+        if let Some(kept) = last
             && kept.0 == stamp
         {
-            return kept.1;
+            return (kept.1, false);
         }
         let doc = self.doc.sketcher.document();
         let mut counts: Option<HoleCounts> = None;
@@ -343,7 +346,7 @@ impl AppState {
             }
         }
         ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
-        counts
+        (counts, false)
     }
 
     fn make_halftones(
