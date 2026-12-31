@@ -227,3 +227,86 @@ fn a_compressed_pdf_inflates_to_the_same_dots() {
             .any(|s| text(s.clone()).contains("\nf*\n"))
     );
 }
+
+/// Timings on a whole drawing for #1055: `cargo test --release -p
+/// locus-export huge_net_drawing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing, run by hand"]
+fn huge_net_drawing_timings() {
+    use std::time::Instant;
+    let mut ed = Editor::new(Document::new());
+    let start = Instant::now();
+    let rect = |ed: &mut Editor, x: f64, y: f64, side: f64| {
+        let corners = [(0.0, 0.0), (side, 0.0), (side, side), (0.0, side)];
+        let points = corners.map(|(u, v)| {
+            let pos = Vec2::new(x + u, y + v);
+            add(ed, Geom::Point { pos })
+        });
+        for i in 0..4 {
+            let (start, end) = (points[i], points[(i + 1) % 4]);
+            add(ed, Geom::Line { start, end });
+        }
+    };
+    rect(&mut ed, 0.0, 0.0, 1803.0);
+    for i in 0..36 {
+        for j in 0..36 {
+            rect(
+                &mut ed,
+                f64::from(i) * 50.0 + 3.0,
+                f64::from(j) * 50.0 + 3.0,
+                47.0,
+            );
+        }
+    }
+    println!("built: {:?}", start.elapsed());
+    let regions = locus_doc::regions::regions(ed.document());
+    let net = regions.iter().max_by_key(|r| r.holes.len()).unwrap();
+    assert_eq!(net.holes.len(), 36 * 36);
+    let frame = locus_doc::gradient::region_frame_at(net, 0.0, false).unwrap();
+    let loops = std::iter::once(&net.outer)
+        .chain(&net.holes)
+        .cloned()
+        .collect();
+    let area = locus_region::Area { loops };
+    let key = net.key.clone();
+    drop(regions);
+    let click = || {
+        let start = Instant::now();
+        let h = locus_export::halftone::fitting(&area, &Halftone::default(), &frame);
+        let fitted = start.elapsed();
+        let made = locus_export::halftone::dots(&area, &h, &frame).map(|d| d.count);
+        println!(
+            "  fit {fitted:?}, whole click {:?}, {made:?}",
+            start.elapsed()
+        );
+        h
+    };
+    println!("click, preview off:");
+    let h = click();
+    ed.apply(&Command::SetRegionFill {
+        regions: vec![key],
+        fill: Some(RegionFill {
+            halftone: Some(Box::new(h)),
+            ..RegionFill::colour([0, 0, 0])
+        }),
+    })
+    .unwrap();
+    let doc = ed.document();
+    let export = || {
+        let start = Instant::now();
+        let model = locus_export::prepare(doc, false).model;
+        let prepared = start.elapsed();
+        let bytes = to_svg_model(&model).len();
+        println!(
+            "  prepare {prepared:?}, with SVG {:?}, {bytes} bytes",
+            start.elapsed()
+        );
+    };
+    println!("export, or the preview's work:");
+    export();
+    println!("click, preview at work beside it:");
+    std::thread::scope(|s| {
+        s.spawn(export);
+        click();
+    });
+}
