@@ -84,6 +84,8 @@ pub(crate) struct RegionUi {
     seen: std::cell::Cell<Option<[u64; 3]>>,
     area: RefCell<Option<(u64, f64)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
+    /// The booleans Fill over holes has something to cover (#1060).
+    fillable: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
     /// Why each boolean that isn't following its shapes can't (#708).
     unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
 }
@@ -173,6 +175,27 @@ const FILL_OVER_TIP: &str = "On: the result covers closed shapes inside it that 
 /// Why it has nothing to switch on a boolean from an older file.
 const FILL_OVER_UNKNOWN: &str = "What was picked for this boolean isn't stored: \
     Edit it and press Apply first.";
+
+/// Why it has nothing to switch: no shape it could cover (#1060).
+const FILL_OVER_NOTHING: &str = "There are no other shapes inside to fill.";
+
+/// The same, of a Subtract that cuts something away.
+const FILL_OVER_CUT: &str =
+    "There are no other shapes inside to fill. The part you cut away stays empty.";
+
+/// Why Fill over holes is greyed, if it is. A ticked box can always be
+/// unticked; an older file's own reason comes first (#1060).
+fn fill_over_blocked(knows: bool, ticked: bool, fillable: bool, cuts: bool) -> Option<&'static str> {
+    if !knows {
+        Some(FILL_OVER_UNKNOWN)
+    } else if ticked || fillable {
+        None
+    } else if cuts {
+        Some(FILL_OVER_CUT)
+    } else {
+        Some(FILL_OVER_NOTHING)
+    }
+}
 
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
@@ -1096,6 +1119,26 @@ impl AppState {
                     .map(|(id, _)| *id)
                     .collect();
                 let ids = Arc::new(ids);
+                *kept = Some((stamp, ids.clone()));
+                ids
+            }
+        }
+    }
+
+    /// The booleans with something Fill over holes could cover, worked out
+    /// once per drawing change (#1060).
+    fn fillable_booleans(&self) -> Arc<BTreeSet<BooleanId>> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.fillable.borrow_mut();
+        match &*kept {
+            Some((s, ids)) if *s == stamp || self.tools.dragging => ids.clone(),
+            _ => {
+                let ids = Arc::new(locus_doc::holes::fillable(
+                    self.doc.sketcher.document(),
+                    self.regions(),
+                    self.region_fills_of_regions(),
+                    &self.doc.sketcher.replaced().met,
+                ));
                 *kept = Some((stamp, ids.clone()));
                 ids
             }
@@ -2174,8 +2217,8 @@ impl AppState {
         ui.separator();
         ui.strong("Booleans");
         // Each row: its result, and Keep sources, when it is a shape (#602).
-        // With it, whether Fill over holes is on; none where it can't tell.
-        type Shaped = (bool, bool, bool);
+        // With it, whether Fill over holes is on, and why it is greyed.
+        type Shaped = (bool, bool, Option<&'static str>);
         type Row = (
             BooleanId,
             String,
@@ -2185,6 +2228,7 @@ impl AppState {
             bool,
         );
         let idle = self.idle_booleans();
+        let fillable = self.fillable_booleans();
         let unfollowable = self.unfollowable();
         let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
         let rows: Vec<Row> = self
@@ -2212,10 +2256,11 @@ impl AppState {
                     _ => (None, false),
                 };
                 let knows = b.follow.is_some() || b.picked.is_some();
-                let shape = b
-                    .result
-                    .as_ref()
-                    .map(|r| (r.keep_sources, r.fill_over, knows));
+                let cuts = b.op == BoolOp::Subtract && !idle.contains(id);
+                let shape = b.result.as_ref().map(|r| {
+                    let why = fill_over_blocked(knows, r.fill_over, fillable.contains(id), cuts);
+                    (r.keep_sources, r.fill_over, why)
+                });
                 (*id, label, err, swap, shape, b.follow.is_some())
             })
             .collect();
@@ -2280,7 +2325,7 @@ impl AppState {
                             made = Some(id);
                         }
                     }
-                    Some((kept, filled, knows)) => {
+                    Some((kept, filled, blocked)) => {
                         let mut k = kept;
                         if crate::theme::checkbox(ui, &mut k, "Keep sources")
                             .on_hover_text("Fill and export the sources too, not only the result")
@@ -2289,13 +2334,14 @@ impl AppState {
                             keep = Some((id, k));
                         }
                         let mut o = filled;
-                        let holes = ui
-                            .add_enabled(
-                                knows,
-                                crate::theme::Checkbox::new(&mut o, "Fill over holes"),
-                            )
-                            .on_hover_text(FILL_OVER_TIP)
-                            .on_disabled_hover_text(FILL_OVER_UNKNOWN);
+                        let holes = ui.add_enabled(
+                            blocked.is_none(),
+                            crate::theme::Checkbox::new(&mut o, "Fill over holes"),
+                        );
+                        let holes = match blocked {
+                            Some(why) => holes.on_disabled_hover_text(why),
+                            None => holes.on_hover_text(FILL_OVER_TIP),
+                        };
                         if holes.changed() {
                             over = Some((id, o));
                         }
@@ -4121,6 +4167,61 @@ mod tests {
         c.undo();
         c.undo();
         assert!(!over(&c));
+    }
+
+    /// #1060: the box is greyed while there is nothing it could cover, says
+    /// why, and is never greyed while ticked.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fill_over_holes_is_greyed_with_nothing_to_fill() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let rect = |c: &mut AppState, a: (f64, f64), b: (f64, f64)| {
+            c.set_tool(Tool::RectCorner);
+            for p in [a, b] {
+                let p = Vec2::new(p.0, p.1);
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            c.set_tool(Tool::Select);
+            c.rebuild();
+        };
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        rect(&mut c, (0.0, 0.0), (100.0, 100.0));
+        rect(&mut c, (40.0, 40.0), (60.0, 60.0));
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (ring, inner) = (at(&c, 5.0, 5.0), at(&c, 50.0, 50.0));
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(inner));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let why = |c: &AppState| {
+            let b = c.document().boolean(id).unwrap();
+            let ticked = b.result.as_ref().unwrap().fill_over;
+            let cuts = !c.idle_booleans().contains(&id);
+            fill_over_blocked(true, ticked, c.fillable_booleans().contains(&id), cuts)
+        };
+        assert_eq!(why(&c), Some(FILL_OVER_CUT), "only the cut-away hole");
+        c.fill_over_holes(id, true);
+        assert_eq!(why(&c), None, "a ticked box can be unticked");
+        c.fill_over_holes(id, false);
+        assert_eq!(why(&c), Some(FILL_OVER_CUT));
+        rect(&mut c, (10.0, 10.0), (30.0, 30.0));
+        assert_eq!(why(&c), None, "a shape drawn inside afterwards");
+        tap_fill(&mut c, (20.0, 20.0), [200, 30, 30]);
+        assert_eq!(why(&c), Some(FILL_OVER_CUT), "it shows its own fill anyway");
+    }
+
+    #[test]
+    fn what_greys_fill_over_holes() {
+        assert_eq!(fill_over_blocked(true, false, false, false), Some(FILL_OVER_NOTHING));
+        // An older file's reason comes before the rest.
+        for (ticked, fillable) in [(false, false), (true, false), (false, true)] {
+            let why = fill_over_blocked(false, ticked, fillable, true);
+            assert_eq!(why, Some(FILL_OVER_UNKNOWN));
+        }
     }
 
     /// The clicks and the colour, through the calls the app makes: the
