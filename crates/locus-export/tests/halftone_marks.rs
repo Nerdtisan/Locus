@@ -114,7 +114,7 @@ fn a_dot_narrower_than_the_pen_is_one_touch_in_every_writer() {
     let touches = paths(&p).iter().filter(|p| is_touch(p)).count();
     assert!(touches > 250, "{touches}");
     clean(&p);
-    assert!(said(&p, "drawn as one touch, wider than shown"));
+    assert!(said(&p, "no wider than the pen: drawn one pen wide, wider than shown"));
     // Auto-fix drops short and doubled segments; not these.
     let fixed = plotted(&ed, true);
     assert_eq!(paths(&fixed).iter().filter(|p| is_touch(p)).count(), touches);
@@ -270,7 +270,7 @@ fn a_strip_thinner_than_the_pen_is_one_line_and_rows_go_back_and_forth() {
     let ed = discs(&[(0.0, Some(strips(Tone::Even, 0.0, 0.1)))], Operation::Draw);
     let p = plotted(&ed, false);
     clean(&p);
-    assert!(said(&p, "halftone lines drawn as one touch"));
+    assert!(said(&p, "halftone lines no wider than the pen"));
     let mut lines = open_lines(&p);
     // One for each row, and nothing but them and the outline.
     assert_eq!(lines.len() + 1, paths(&p).len());
@@ -367,7 +367,7 @@ fn a_dot_cut_thinner_than_the_pen_is_one_touch() {
     })
     .unwrap();
     let p = plotted(&ed, false);
-    assert!(said(&p, "6 halftone dots drawn as one touch"));
+    assert!(said(&p, "6 halftone dots no wider than the pen"));
     let at_the_edge: Vec<&ExportPath> = paths(&p)
         .iter()
         .filter(|p| p.segs.iter().all(|s| s.shape.bbox().min.x.abs() > 3.0))
@@ -426,5 +426,22 @@ fn engrave_cap_timing() {
             svg.len(),
             said(&p, "too many hatch lines"),
         );
+    }
+}
+
+/// An export of the selection keeps that shape's dots, and only those.
+#[test]
+fn a_selection_export_keeps_only_its_own_dots() {
+    for op in [Operation::Draw, engrave(0.2, EngraveMode::Fill)] {
+        let h = Some(halftone(2.0, 1.6));
+        let ed = discs(&[(0.0, h.clone()), (40.0, h)], op);
+        let p = plotted(&ed, false);
+        // The first disc's circle and its centre.
+        let keep = ed.document().entities().iter().map(|(id, _)| id).take(2).collect();
+        let part = p.model.only(&keep);
+        let segs: Vec<_> = part.layers[0].paths.iter().flat_map(|p| &p.segs).collect();
+        assert!(segs.len() > 50, "{}", segs.len());
+        assert!(segs.iter().all(|s| s.shape.start().x < 11.0));
+        assert_eq!(part.layers[0].dot_notes.len(), 1);
     }
 }

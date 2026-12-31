@@ -93,6 +93,9 @@ pub(super) mod test_hooks {
         pub(in crate::views::canvas) static SLOW_MS: Cell<f64> = const { Cell::new(f64::MAX) };
         /// How many times a region's dots have been made.
         pub(in crate::views::canvas) static MADE: Cell<usize> = const { Cell::new(0) };
+        /// A small line limit for the dots' counts.
+        pub(in crate::views::canvas) static MARK_LIMIT: Cell<Option<usize>> =
+            const { Cell::new(None) };
     }
 }
 
@@ -377,6 +380,8 @@ impl AppState {
         }
         let doc = self.doc.sketcher.document();
         let mut counts: Option<MarkCounts> = None;
+        // One budget for the selection; the job's own is the last word.
+        let mut left = mark_budget();
         let mut seen = std::collections::BTreeSet::new();
         for k in keys {
             let key = self.piece_key(k);
@@ -397,7 +402,7 @@ impl AppState {
                 continue;
             };
             let Some(note) =
-                locus_export::dot_note(made, layer.operation, layer.plot_fill, pen)
+                locus_export::dot_note(made, layer.operation, layer.plot_fill, pen, &mut left)
             else {
                 continue;
             };
@@ -409,6 +414,10 @@ impl AppState {
                 &mut c.engraved
             };
             n[usize::from(note.lines)] += note.dots;
+            if note.over && note.pen {
+                c.over_pen = Some(note.lines);
+            }
+            c.over_engrave |= note.over && !note.pen;
             c.touched += note.touched;
             c.single += note.single;
         }
@@ -516,6 +525,9 @@ pub(crate) struct MarkCounts {
     pub single: usize,
     /// A plotter layer that draws outlines only.
     pub outlines: bool,
+    /// Over a pen's limit, for lines (`true`) or dots.
+    pub over_pen: Option<bool>,
+    pub over_engrave: bool,
 }
 
 impl MarkCounts {
@@ -532,7 +544,7 @@ impl MarkCounts {
         }
         if self.touched > 0 {
             out.push(format!(
-                "{} drawn as one touch, wider than shown.",
+                "{} no wider than the pen: drawn one pen wide, wider than shown.",
                 self.touched
             ));
         }
@@ -541,6 +553,33 @@ impl MarkCounts {
         }
         out
     }
+
+    /// The file's own warnings, for what is over a limit.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let pen = self.over_pen.map(|lines| {
+            locus_export::over_words(true, if lines { "lines" } else { "dots" })
+        });
+        let engrave = self
+            .over_engrave
+            .then(|| locus_export::over_words(false, "dots"));
+        pen.into_iter()
+            .chain(engrave)
+            .map(|w| {
+                let mut letters = w.chars();
+                let first = letters.next().map(|c| c.to_ascii_uppercase());
+                format!("{}.", first.into_iter().chain(letters).collect::<String>())
+            })
+            .collect()
+    }
+}
+
+/// The lines the selection's dots may take.
+fn mark_budget() -> locus_export::DotBudget {
+    #[cfg(test)]
+    if let Some(n) = test_hooks::MARK_LIMIT.get() {
+        return locus_export::DotBudget { pen: n, engrave: n };
+    }
+    locus_export::DotBudget::default()
 }
 
 /// The holes of the selected halftones.

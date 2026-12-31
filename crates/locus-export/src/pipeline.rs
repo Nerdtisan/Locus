@@ -1008,6 +1008,7 @@ impl ExportModel {
                 });
                 out.hole_notes.retain(|n| n.entities.iter().any(&kept));
                 out.dot_fills.retain(|d| d.entities.iter().all(&kept));
+                out.dot_notes.retain(|n| n.entities.iter().any(&kept));
                 out.degenerate.retain(|e| keep.contains(e));
                 for u in &mut out.unstroked {
                     u.entities.retain(&kept);

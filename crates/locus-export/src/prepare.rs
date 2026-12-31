@@ -455,7 +455,8 @@ fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
             say(
                 Severity::Info,
                 format!(
-                    "{touched} halftone {} drawn as one touch, wider than shown",
+                    "{touched} halftone {} no wider than the pen: drawn one pen wide, wider than \
+                     shown",
                     dots(touched)
                 ),
             );
@@ -468,21 +469,10 @@ fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
             );
         }
         if l.dot_notes.iter().any(|n| n.over && n.pen) {
-            say(
-                Severity::Warning,
-                format!(
-                    "too many lines to fill the halftone {kind}: some are outlines only; use a \
-                     wider pen in the machine profile, or a larger spacing"
-                ),
-            );
+            say(Severity::Warning, crate::marks::over_words(true, kind));
         }
         if l.dot_notes.iter().any(|n| n.over && !n.pen) {
-            say(
-                Severity::Warning,
-                "halftone left out: too many hatch lines; use a larger hatch spacing on the \
-                 layer, or a larger halftone spacing"
-                    .to_owned(),
-            );
+            say(Severity::Warning, crate::marks::over_words(false, kind));
         }
     }
 }
@@ -734,5 +724,109 @@ mod tests {
             let want = if dashed { -10.0 } else { 1.0 };
             assert!((start.x - want).abs() < 1e-9, "dashed {dashed}: {start:?}");
         }
+    }
+
+    /// A halftone disc of radius 10 on the default layer, set to `op`.
+    #[allow(clippy::unwrap_used)]
+    fn halftone_disc(op: locus_doc::Operation) -> Document {
+        use locus_doc::halftone::{Halftone, Tone};
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{Command, Editor, Geom, LayerProps};
+        use locus_geom::Vec2;
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let add = |ed: &mut Editor, geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(&mut ed, Geom::Point { pos: Vec2::ZERO });
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 10.0,
+            },
+        );
+        let regions = locus_doc::regions::regions(ed.document())
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        ed.apply(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                halftone: Some(Box::new(Halftone {
+                    tone: Tone::Even,
+                    angle: 0.0,
+                    spacing: 2.0,
+                    smallest: 0.0,
+                    largest: 1.6,
+                    ..Halftone::default()
+                })),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(op),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        ed.document().clone()
+    }
+
+    /// What the dots of `model` are reported as, under a budget of `lines`.
+    fn marked_within(
+        mut model: ExportModel,
+        pen: Option<f64>,
+        lines: usize,
+    ) -> Vec<Issue> {
+        let left = crate::marks::DotBudget {
+            pen: lines,
+            engrave: lines,
+        };
+        crate::marks::mark_dots_within(&mut model, pen, left);
+        let mut issues = Vec::new();
+        dot_issues(&model, &mut issues);
+        issues
+    }
+
+    /// #1043: over the engraver's limit the dots are left out, and said so.
+    #[test]
+    fn an_engraved_halftone_over_the_limit_is_warned_of() {
+        let doc = halftone_disc(locus_doc::Operation::Engrave(Default::default()));
+        let (model, _) = crate::pipeline::collect_searched(&doc);
+        let issues = marked_within(model, None, 3);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message == crate::marks::over_words(false, "dots")),
+            "{issues:?}"
+        );
+    }
+
+    /// #1043: outlines alone take no fill lines, a cut dot's included.
+    #[test]
+    fn a_pen_drawing_outlines_only_is_never_over_the_limit() {
+        let doc = halftone_disc(locus_doc::Operation::Draw);
+        let (mut model, _) = crate::pipeline::collect_searched(&doc);
+        for l in &mut model.layers {
+            l.plot_fill = locus_doc::PlotFill::Outline;
+        }
+        model.pen_halftones();
+        let issues = marked_within(model, Some(0.4), 0);
+        assert!(!issues.is_empty());
+        assert!(
+            !issues.iter().any(|i| i.message.contains("too many")),
+            "{issues:?}"
+        );
     }
 }

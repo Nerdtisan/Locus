@@ -748,6 +748,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut settings = crate::settings::Settings::default();
         let at = egui::pos2(2.0, 2.0);
+        let colours = std::cell::RefCell::new(Vec::new());
         let mut frame = |c: &mut AppState, pressed: Option<bool>| {
             let events = pressed.map_or_else(Vec::new, |pressed| {
                 vec![
@@ -771,6 +772,17 @@ mod tests {
             let out = ctx
                 .run_ui(input, |ui| c.region_style_ui(ui, &mut settings))
                 .cleared();
+            *colours.borrow_mut() = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let format = &t.galley.job.sections.first()?.format;
+                        Some((t.galley.text().to_owned(), format.color))
+                    }
+                    _ => None,
+                })
+                .collect();
             out.shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
@@ -784,6 +796,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut radius = 100.0;
+        // The colour of the line holding `told`, as last laid out.
+        let colour = |told: &str| {
+            let colours = colours.borrow();
+            colours.iter().find(|c| c.0.contains(told)).map(|c| c.1)
+        };
         for (cut_holes, spacing, told) in [
             (true, 5.0, "to cut."),
             (true, 0.3, "Halftone left out"),
@@ -816,6 +833,7 @@ mod tests {
             frame(&mut c, None);
             let before = frame(&mut c, None);
             assert!(before.iter().any(|t| t.0.contains(told)), "{before:?}");
+            let plain = colour(told);
             frame(&mut c, Some(true));
             for _ in 0..3 {
                 radius += 5.0;
@@ -825,11 +843,88 @@ mod tests {
                 }));
                 assert_eq!(frame(&mut c, None), before);
             }
+            // The counts of what a pen or an engraver does are greyed.
+            if !cut_holes {
+                assert_ne!(colour(told), plain);
+            }
             frame(&mut c, Some(false));
             let after = frame(&mut c, None);
             assert_ne!(after, before, "{spacing}");
             assert!(after.iter().any(|t| t.0.contains(told)), "{after:?}");
         }
         SLOW_MS.set(f64::MAX);
+    }
+
+    /// #1043: an Engrave region over the limit says so in the Inspector.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_inspector_warns_of_dots_over_the_engrave_limit() {
+        use super::super::halftone_draw::test_hooks::MARK_LIMIT;
+        use crate::testutil::Cleared as _;
+        use locus_doc::{Command, Document, Editor, Geom, Operation};
+
+        let mut ed = Editor::new(Document::new());
+        let layer = ed
+            .apply(&Command::AddLayer {
+                name: "Engrave".to_owned(),
+                colour: [255, 0, 0],
+                operation: Operation::Engrave(Default::default()),
+            })
+            .unwrap()
+            .layers[0];
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point { pos: Vec2::ZERO });
+        add(Geom::Circle {
+            center,
+            radius: 20.0,
+        });
+        let mut c = AppState::default();
+        c.load(ed.document().clone());
+        let key = c.regions()[0].key.clone();
+        c.selection.regions.selected.insert(key.clone());
+        assert!(c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::new(Halftone::default())),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        let ctx = egui::Context::default();
+        let mut settings = crate::settings::Settings::default();
+        let mut said = |c: &mut AppState| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 3000.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx
+                .run_ui(input, |ui| c.region_style_ui(ui, &mut settings))
+                .cleared();
+            out.shapes
+                .iter()
+                .any(|s| match &s.shape {
+                    egui::Shape::Text(t) => t.galley.text().contains("too many hatch lines"),
+                    _ => false,
+                })
+        };
+        said(&mut c);
+        assert!(!said(&mut c));
+        MARK_LIMIT.set(Some(3));
+        // The counts are kept until something changes.
+        ctx.data_mut(|d| d.clear());
+        said(&mut c);
+        assert!(said(&mut c));
+        MARK_LIMIT.set(None);
     }
 }
