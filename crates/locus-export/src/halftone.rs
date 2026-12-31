@@ -319,6 +319,36 @@ fn span(lo: f64, hi: f64, s: f64) -> std::ops::RangeInclusive<i64> {
     range
 }
 
+/// Where a halftone's time goes, in test builds only (#1055).
+#[cfg(test)]
+mod probe {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    /// Time, calls, edges in and edges out.
+    pub type Spent = (Duration, usize, usize, usize);
+
+    thread_local! {
+        static SPENT: RefCell<BTreeMap<(&'static str, u32), Spent>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub fn add(what: &'static str, level: u32, since: Instant, edges: (usize, usize)) {
+        SPENT.with_borrow_mut(|s| {
+            let e = s.entry((what, level)).or_default();
+            e.0 += since.elapsed();
+            e.1 += 1;
+            e.2 += edges.0;
+            e.3 += edges.1;
+        });
+    }
+
+    pub fn take() -> BTreeMap<(&'static str, u32), Spent> {
+        SPENT.take()
+    }
+}
+
 /// Cuts an area into the tiles or bands of a grid by halves: each node is cut
 /// from its parent's part and looks only at its parent's outline, so a large,
 /// detailed region isn't cut whole once for every tile (#1055).
@@ -405,7 +435,19 @@ impl<'a> Cutter<'a> {
             Some(p) => p.part.as_ref().unwrap_or(self.area),
             None => self.area,
         };
-        let cut = || boolean(base, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect);
+        let cut = || {
+            #[cfg(test)]
+            let started = std::time::Instant::now();
+            let part = boolean(base, &grid.rect(lx, ly, hx, hy), BoolOp::Intersect);
+            #[cfg(test)]
+            probe::add(
+                "cut",
+                level,
+                started,
+                (base.edges().count(), part.edges().count()),
+            );
+            part
+        };
         if self.across.is_some() {
             return Tile {
                 near: Vec::new(),
@@ -418,10 +460,19 @@ impl<'a> Cutter<'a> {
         // the tiles under this node.
         let reach = (count - 1.0) * tile / 2.0 * SQRT_2 + (tile / 2.0 + s) * SQRT_2;
         let within = |seg: &Seg| seg.distance(mid) <= reach;
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         let near: Vec<Seg> = match parent {
             Some(p) => p.near.iter().filter(|g| within(g)).copied().collect(),
             None => self.area.edges().map(|e| e.seg).filter(within).collect(),
         };
+        #[cfg(test)]
+        probe::add(
+            "near",
+            level,
+            started,
+            (parent.map_or(0, |p| p.near.len()), near.len()),
+        );
         if near.is_empty() {
             Tile {
                 near,
@@ -869,8 +920,12 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
             } else {
                 d / 2.0
             };
+            #[cfg(test)]
+            let started = std::time::Instant::now();
             let crossed =
                 tile.part.is_some() && tile.near.iter().any(|seg| seg.distance(c) <= reach);
+            #[cfg(test)]
+            probe::add("crossed?", 0, started, (tile.near.len(), 0));
             let inside = match &tile.part {
                 None => tile.inside,
                 Some(part) => !crossed && part.contains(c),
@@ -881,7 +936,16 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
             } else if crossed {
                 let (shape, _) = dot(h.pattern, (ux, uy), c, d);
                 let Some(part) = &tile.part else { continue };
+                #[cfg(test)]
+                let started = std::time::Instant::now();
                 let cut = boolean(&shape, part, BoolOp::Intersect);
+                #[cfg(test)]
+                probe::add(
+                    "dot cut",
+                    0,
+                    started,
+                    (part.edges().count(), cut.edges().count()),
+                );
                 if cut.is_empty() {
                     continue;
                 }
@@ -980,7 +1044,16 @@ fn slots(
                     let all = (area.area().abs() / (s * step)).max(counted as f64);
                     return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
                 }
+                #[cfg(test)]
+                let started = std::time::Instant::now();
                 let cut = boolean(&strip(grid, &run, y), part, BoolOp::Intersect);
+                #[cfg(test)]
+                probe::add(
+                    "strip cut",
+                    0,
+                    started,
+                    (part.edges().count(), cut.edges().count()),
+                );
                 for l in cut.loops {
                     if l.area() <= 0.0 || sliver(&l) {
                         continue;
@@ -1556,6 +1629,73 @@ mod tests {
             }
         }
         area
+    }
+
+    /// A net as large as a traced drawing gets: 1.8 m across, 18 mm bands
+    /// and about 50,000 edges, every hole's side wavy.
+    fn wavy_net(cells: u32, pieces: u32, wave: f64) -> Area {
+        let cell = 1800.0 / f64::from(cells);
+        let side = cell - 18.0;
+        let mut area = square_at(0.0, 0.0, 1800.0 + 18.0);
+        for i in 0..cells {
+            for j in 0..cells {
+                let c = [
+                    Vec2::new(f64::from(i) * cell + 18.0, f64::from(j) * cell + 18.0),
+                    Vec2::new(side, 0.0),
+                    Vec2::new(0.0, side),
+                ];
+                let corners = [c[0], c[0] + c[1], c[0] + c[1] + c[2], c[0] + c[2]];
+                let mut points = Vec::new();
+                for k in 0..4 {
+                    let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                    let out = (b - a).perp() * (wave / side);
+                    for n in 0..pieces {
+                        let t = f64::from(n) / f64::from(pieces);
+                        points.push(a.lerp(b, t) + out * (t * 16.0 * PI).sin());
+                    }
+                }
+                let mut hole = polygon(points).loops;
+                area.loops.extend(hole.pop().map(|l| l.reversed()));
+            }
+        }
+        area
+    }
+
+    /// Where the time goes on a detailed region: `cargo test --release -p
+    /// locus-export wavy_net_split -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn wavy_net_split() {
+        for (pieces, wave) in [(64, 2.0), (64, 6.0)] {
+            let area = wavy_net(14, pieces, wave);
+            let frame = frame_of(&area);
+            let fits = fitting(&area, &Halftone::default(), &frame);
+            println!(
+                "{} edges, wave {wave}, spacing {}",
+                area.edges().count(),
+                fits.spacing
+            );
+            let lines = Halftone {
+                pattern: DotPattern::Line,
+                ..fits.clone()
+            };
+            for (what, h) in [("dots", &fits), ("lines", &lines)] {
+                probe::take();
+                let start = std::time::Instant::now();
+                let made = dots(&area, h, &frame).map(|d| d.count);
+                let all = start.elapsed();
+                println!("{what}: {all:?}, {made:?}");
+                let mut known = std::time::Duration::ZERO;
+                for ((name, level), (time, calls, into, out)) in probe::take() {
+                    known += time;
+                    println!(
+                        "  {name} level {level}: {time:?}, {calls} calls, \
+                         edges in {into}, out {out}"
+                    );
+                }
+                println!("  the rest: {:?}", all.saturating_sub(known));
+            }
+        }
     }
 
     /// A rough star with holes, from `seed`.
