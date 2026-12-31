@@ -4294,7 +4294,7 @@ mod tests {
         for (op, want) in [
             (BoolOp::Subtract, "Subtract · keep 1, cut away 1"),
             (BoolOp::Union, "Union · shapes 1, add 1"),
-            (BoolOp::Intersect, "Intersect · shapes 1, with 1"),
+            (BoolOp::Intersect, "Intersect · keep 1, only inside 1"),
         ] {
             for follows in [true, false] {
                 let mut c = two_rectangles();
