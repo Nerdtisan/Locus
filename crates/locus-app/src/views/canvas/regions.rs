@@ -3982,7 +3982,7 @@ mod tests {
         assert_eq!(contents(&c), before);
     }
 
-    /// The text the Regions panel shows.
+    /// Draws with a two-click tool, then selects again.
     fn draw(c: &mut AppState, tool: crate::tools::Tool, a: (f64, f64), b: (f64, f64)) {
         use crate::tools::{Pick, Tool};
         c.set_tool(tool);
@@ -3995,6 +3995,7 @@ mod tests {
         c.rebuild();
     }
 
+    /// The text the Regions panel shows.
     fn panel_text(c: &mut AppState) -> String {
         let ctx = egui::Context::default();
         let mut texts = String::new();
