@@ -1009,6 +1009,17 @@ fn row_of(part: &Area, grid: &Grid, y: f64) -> Option<Area> {
     clip::keep(part, &sides, grid.s * 0.0137)
 }
 
+/// What of a cut strip lies between `a` and `b`, two points along its
+/// middle: the straight-line clip, and `None` where only `boolean` can tell.
+pub(crate) fn between(piece: &Area, a: Vec2, b: Vec2) -> Option<Area> {
+    let along = (b - a).normalized(1e-9)?;
+    let sides = [(along, along.dot(a)), (along * -1.0, -along.dot(b))];
+    clip::keep(piece, &sides, TOUCH_NUDGE)
+}
+
+/// How far a side of [`between`] that can't be cut along is moved, mm.
+const TOUCH_NUDGE: f64 = 1e-3;
+
 /// The line pattern as slots: each row's strip, cut to the area drawn in by
 /// `rule.gap`, so a solid rim is left round the outline and every hole.
 fn slots(

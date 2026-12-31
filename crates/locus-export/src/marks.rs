@@ -458,8 +458,18 @@ fn strip(
         let mut broad = false;
         for (is_wide, run) in &stretches {
             if *is_wide {
-                let Some(part) = band(run) else { continue };
-                let part = locus_region::boolean(&part, &piece, locus_region::BoolOp::Intersect);
+                // A strip wide from end to end is its own piece; a stretch
+                // of one is clipped out of it.
+                let part = match (run.first(), run.last()) {
+                    _ if stretches.len() == 1 => Some(piece.clone()),
+                    (Some(a), Some(b)) => crate::halftone::between(&piece, a.0, b.0).or_else(|| {
+                        band(run).map(|band| {
+                            locus_region::boolean(&band, &piece, locus_region::BoolOp::Intersect)
+                        })
+                    }),
+                    _ => None,
+                };
+                let Some(part) = part else { continue };
                 broad |= wide(job, &part, left, note, out);
                 continue;
             }
