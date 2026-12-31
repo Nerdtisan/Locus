@@ -1368,8 +1368,8 @@ impl AppState {
         self.retain_regions();
     }
 
-    /// World bounds of the content; a sheet-sized default while empty.
-    pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
+    /// World bounds of what is on show; `None` while nothing is.
+    fn shown_bounds(&self) -> Option<Aabb> {
         let doc = self.doc.sketcher.document();
         // Pictures count, as far as they are on show (#988).
         let pictures = doc
@@ -1377,13 +1377,18 @@ impl AppState {
             .iter()
             .filter(|(l, _)| doc.layer(**l).is_some_and(|l| l.visible))
             .map(|(_, i)| i.bounds());
-        let (lo, hi) = self
-            .doc
+        self.doc
             .scene
             .bounds
             .into_iter()
             .chain(pictures)
-            .reduce(locus_geom::Aabb::union)
+            .reduce(Aabb::union)
+    }
+
+    /// World bounds of the content; a sheet-sized default while empty.
+    pub(crate) fn bounds(&self) -> (Vec2, Vec2) {
+        let (lo, hi) = self
+            .shown_bounds()
             .map_or((Vec2::new(0.0, 0.0), Vec2::new(300.0, 200.0)), |b| {
                 (b.min, b.max)
             });
@@ -1408,9 +1413,11 @@ impl AppState {
 
     /// The box the next auto-fit shows: the content, or (centring on the
     /// origin) the content mirrored round (0, 0) so the origin is mid-view.
+    /// With nothing on show there is no content to fit, so the stand-in
+    /// sheet goes round the origin too (#1067).
     pub(crate) fn fit_box(&self) -> (Vec2, Vec2) {
         let (lo, hi) = self.bounds();
-        if !self.view.fit_origin {
+        if !self.view.fit_origin && self.shown_bounds().is_some() {
             return (lo, hi);
         }
         let m = Vec2::new(lo.x.abs().max(hi.x.abs()), lo.y.abs().max(hi.y.abs()));
