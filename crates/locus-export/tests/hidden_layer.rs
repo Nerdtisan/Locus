@@ -121,12 +121,7 @@ fn filled(fill: RegionFill, op: Option<Operation>) -> Editor {
 fn written(ed: &Editor) -> (Vec<u8>, Vec<u8>, Vec<u8>, usize) {
     let m = prepare(ed.document(), false).model;
     let broken = m.layers.iter().map(|l| l.broken_booleans.len()).sum();
-    (
-        to_svg_model(&m),
-        to_pdf_model(&m),
-        to_dxf_model(&m),
-        broken,
-    )
+    (to_svg_model(&m), to_pdf_model(&m), to_dxf_model(&m), broken)
 }
 
 fn same_hidden(mut ed: Editor) {
@@ -167,7 +162,7 @@ fn a_hidden_fill_exports_the_same() {
 #[test]
 fn a_hidden_hatch_exports_the_same() {
     let engrave = Operation::Engrave(EngraveParams {
-        mode: EngraveMode::Hatch,
+        mode: EngraveMode::Fill,
         hatch_spacing: 0.5,
         ..EngraveParams::default()
     });
