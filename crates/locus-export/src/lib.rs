@@ -45,7 +45,7 @@ pub use exporter::{
 };
 pub use fix::{Fix, FixKind, autofix};
 pub use layers::{LayerFile, file_names, split_layers};
-pub use marks::{DotBudget, dot_note, over_words};
+pub use marks::{DotBudget, MANY_CUT, cut_dots, dot_note, over_words};
 pub use ops::apply_operations;
 pub use order::{order, travel_length};
 pub use pdf::{to_pdf, to_pdf_model, to_pdf_model_compressed};

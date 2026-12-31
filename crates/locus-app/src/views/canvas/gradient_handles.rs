@@ -859,7 +859,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_inspector_warns_of_dots_over_the_engrave_limit() {
-        use super::super::halftone_draw::test_hooks::MARK_LIMIT;
+        use super::super::halftone_draw::test_hooks::{MANY_CUT, MARK_LIMIT};
         use crate::testutil::Cleared as _;
         use locus_doc::{Command, Document, Editor, Geom, Operation};
 
@@ -900,7 +900,7 @@ mod tests {
         }));
         let ctx = egui::Context::default();
         let mut settings = crate::settings::Settings::default();
-        let mut said = |c: &mut AppState| {
+        let mut said = |c: &mut AppState, words: &str| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -912,17 +912,27 @@ mod tests {
                 .run_ui(input, |ui| c.region_style_ui(ui, &mut settings))
                 .cleared();
             out.shapes.iter().any(|s| match &s.shape {
-                egui::Shape::Text(t) => t.galley.text().contains("too many hatch lines"),
+                egui::Shape::Text(t) => t.galley.text().contains(words),
                 _ => false,
             })
         };
-        said(&mut c);
-        assert!(!said(&mut c));
+        let (over, many) = ("too many hatch lines", "Too many cut dots to check here.");
+        said(&mut c, over);
+        assert!(!said(&mut c, over));
+        assert!(!said(&mut c, many));
+        // With many cut dots, one line says they weren't checked.
+        MANY_CUT.set(Some(0));
+        ctx.data_mut(|d| d.clear());
+        said(&mut c, many);
+        assert!(said(&mut c, many));
+        assert!(said(&mut c, "to engrave."));
         MARK_LIMIT.set(Some(3));
         // The counts are kept until something changes.
         ctx.data_mut(|d| d.clear());
-        said(&mut c);
-        assert!(said(&mut c));
+        said(&mut c, over);
+        // Still said, from the rough estimate.
+        assert!(said(&mut c, over));
+        MANY_CUT.set(None);
         MARK_LIMIT.set(None);
     }
 }

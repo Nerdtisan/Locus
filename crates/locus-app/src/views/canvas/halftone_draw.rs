@@ -93,6 +93,9 @@ pub(super) mod test_hooks {
         pub(in crate::views::canvas) static SLOW_MS: Cell<f64> = const { Cell::new(f64::MAX) };
         /// How many times a region's dots have been made.
         pub(in crate::views::canvas) static MADE: Cell<usize> = const { Cell::new(0) };
+        /// A small number of cut dots to check one by one.
+        pub(in crate::views::canvas) static MANY_CUT: Cell<Option<usize>> =
+            const { Cell::new(None) };
         /// A small line limit for the dots' counts.
         pub(in crate::views::canvas) static MARK_LIMIT: Cell<Option<usize>> =
             const { Cell::new(None) };
@@ -383,6 +386,8 @@ impl AppState {
         // One budget for the selection; the job's own is the last word.
         let mut left = mark_budget();
         let mut seen = std::collections::BTreeSet::new();
+        // Each selected region's dots, once, with its layer.
+        let mut marked = Vec::new();
         for k in keys {
             let key = self.piece_key(k);
             let Some(s) = shown.by_key.get(&key) else {
@@ -401,9 +406,23 @@ impl AppState {
             let Ok(made) = &s.dots.made else {
                 continue;
             };
-            let Some(note) =
-                locus_export::dot_note(made, layer.operation, layer.plot_fill, pen, &mut left)
-            else {
+            marked.push((made, layer));
+        }
+        // With many cut dots, checking each would hold up the window.
+        let cut: usize = marked
+            .iter()
+            .map(|(made, _)| locus_export::cut_dots(made))
+            .sum();
+        let rough = cut > many_cut();
+        for (made, layer) in marked {
+            let Some(note) = locus_export::dot_note(
+                made,
+                layer.operation,
+                layer.plot_fill,
+                pen,
+                &mut left,
+                rough,
+            ) else {
                 continue;
             };
             let c = counts.get_or_insert_default();
@@ -418,8 +437,19 @@ impl AppState {
                 c.over_pen = Some(note.lines);
             }
             c.over_engrave |= note.over && !note.pen;
-            c.touched += note.touched;
-            c.single += note.single;
+            if rough {
+                let u = c.unchecked.get_or_insert(Unchecked {
+                    lines: true,
+                    ..Unchecked::default()
+                });
+                // A pen may touch a dot; an engraver's hatch may miss one.
+                u.pen |= pen.is_some();
+                u.engraved |= !note.pen;
+                u.lines &= note.lines;
+            } else {
+                c.touched += note.touched;
+                c.single += note.single;
+            }
         }
         ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
         (counts, false)
@@ -528,6 +558,17 @@ pub(crate) struct MarkCounts {
     /// Over a pen's limit, for lines (`true`) or dots.
     pub over_pen: Option<bool>,
     pub over_engrave: bool,
+    /// Too many cut dots to say which are touched or single.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// What wasn't checked, one dot at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Unchecked {
+    pub pen: bool,
+    pub engraved: bool,
+    /// All of them lines.
+    pub lines: bool,
 }
 
 impl MarkCounts {
@@ -551,6 +592,17 @@ impl MarkCounts {
         if self.single > 0 {
             out.push(format!("{} engraved as one line.", self.single));
         }
+        if let Some(u) = self.unchecked {
+            let what = if u.lines { "lines" } else { "dots" };
+            let says = match (u.pen, u.engraved) {
+                (true, false) => "drawn wider than shown",
+                (false, _) => "engraved as one line",
+                (true, true) => "drawn wider than shown or engraved as one line",
+            };
+            out.push(format!(
+                "Too many cut {what} to check here. The Export window says how many are {says}."
+            ));
+        }
         out
     }
 
@@ -571,6 +623,15 @@ impl MarkCounts {
             })
             .collect()
     }
+}
+
+/// The most cut dots checked one by one.
+fn many_cut() -> usize {
+    #[cfg(test)]
+    if let Some(n) = test_hooks::MANY_CUT.get() {
+        return n;
+    }
+    locus_export::MANY_CUT
 }
 
 /// The lines the selection's dots may take.

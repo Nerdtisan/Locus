@@ -40,6 +40,32 @@ impl Default for DotBudget {
     }
 }
 
+/// What to make of the dots: the file's lines, or only the counts, exactly or
+/// (with many cut dots) from boxes alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Make {
+    Lines,
+    Count,
+    Rough,
+}
+
+/// The most cut dots and strips the Inspector checks one by one; over it, it
+/// doesn't say which are touched or single.
+pub const MANY_CUT: usize = 500;
+
+/// How many of `dots` are strips, or cut by an outline.
+#[must_use]
+pub fn cut_dots(dots: &crate::halftone::Dots) -> usize {
+    if !dots.spines.is_empty() {
+        return dots.spines.len();
+    }
+    let starts = std::iter::once(&0).chain(&dots.ends);
+    starts
+        .zip(&dots.ends)
+        .filter(|(a, b)| dots.loops.get(**a..**b).is_some_and(|d| round(d).is_none()))
+        .count()
+}
+
 /// What a file says of dots left as outlines, or left out, over a limit;
 /// the Inspector says the same. `kind` is "dots", "lines" or both.
 #[must_use]
@@ -70,9 +96,11 @@ pub(crate) fn mark_dots_within(model: &mut ExportModel, pen: Option<f64>, mut le
         for fill in fills {
             let made = match (layer.operation, pen) {
                 (Operation::Engrave(p), _) if p.hatch_spacing > 0.0 => {
-                    engrave(&fill, &p, pen, &mut left.engrave, false)
+                    engrave(&fill, &p, pen, &mut left.engrave, Make::Lines)
                 }
-                (Operation::Draw, Some(pen)) => Some(draw(layer, &fill, pen, &mut left.pen, false)),
+                (Operation::Draw, Some(pen)) => {
+                    Some(draw(layer, &fill, pen, &mut left.pen, Make::Lines))
+                }
                 _ => None,
             };
             if let Some((mut paths, note)) = made {
@@ -102,17 +130,19 @@ pub fn dot_note(
     plot_fill: PlotFill,
     pen: Option<f64>,
     left: &mut DotBudget,
+    rough: bool,
 ) -> Option<DotNote> {
     let pen = pen.filter(|p| p.is_finite() && *p > 0.0);
     let fill = dot_fill(dots, &[], [0; 3]);
+    let make = if rough { Make::Rough } else { Make::Count };
     match (op, pen) {
         (Operation::Engrave(p), _) if p.hatch_spacing > 0.0 => {
-            engrave(&fill, &p, pen, &mut left.engrave, true).map(|m| m.1)
+            engrave(&fill, &p, pen, &mut left.engrave, make).map(|m| m.1)
         }
         (Operation::Draw, Some(pen)) => {
             let mut layer = ExportLayer::new(LayerId::new(0), String::new(), [0; 3], op);
             layer.plot_fill = plot_fill;
-            Some(draw(&layer, &fill, pen, &mut left.pen, true).1)
+            Some(draw(&layer, &fill, pen, &mut left.pen, make).1)
         }
         _ => None,
     }
@@ -261,7 +291,7 @@ fn draw(
     fill: &DotFill,
     pen: f64,
     left: &mut usize,
-    counting: bool,
+    make: Make,
 ) -> (Vec<ExportPath>, DotNote) {
     let entity = fill.entities.first().copied().unwrap_or(EntityId::new(0));
     // The shape's own pen number, the fill's colour and the machine's pen.
@@ -289,8 +319,8 @@ fn draw(
     for (back, dot) in back_and_forth(fill) {
         note.dots += 1;
         if !dot.spine.is_empty() {
-            if counting {
-                count_strip(&job, dot, left, &mut note);
+            if make != Make::Lines {
+                count_strip(&job, dot, left, &mut note, make);
             } else {
                 strip(&job, dot, back, left, &mut note, &mut out);
             }
@@ -303,7 +333,7 @@ fn draw(
                 continue;
             }
             let mut inner = (r.inner - pen / 2.0).max(TOUCH / 2.0);
-            if counting {
+            if make != Make::Lines {
                 if filled {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let lines = ((inner - TOUCH) / pen).floor().max(0.0) as usize;
@@ -334,12 +364,13 @@ fn draw(
         let area = Area {
             loops: dot.loops.clone(),
         };
-        if counting {
+        if make != Make::Lines {
             // Only whether the pen's outline fits, never the fill itself.
-            if too_thin(&area, pen) {
+            let rough = make == Make::Rough;
+            if !rough && too_thin(&area, pen, inside(&area)) {
                 note.touched += 1;
             } else if filled {
-                take(left, fill_lines(&area, pen), &mut note);
+                take(left, fill_lines(&area, pen, rough), &mut note);
             }
             continue;
         }
@@ -351,17 +382,83 @@ fn draw(
     (out, note)
 }
 
-/// Whether nowhere is wide enough for a pen's outline inside `area`.
-fn too_thin(area: &Area, pen: f64) -> bool {
-    locus_region::offset(area, -pen / 2.0, Join::Round)
-        .loops
-        .is_empty()
+/// Whether nowhere is wide enough for a pen's outline inside `area`. A point
+/// of `tries` with room round it says so without the offset.
+fn too_thin(area: &Area, pen: f64, tries: impl IntoIterator<Item = Vec2>) -> bool {
+    let room = tries.into_iter().any(|p| {
+        area.contains(p)
+            && area
+                .edges()
+                .all(|e| e.seg.distance(p) > pen / 2.0 + locus_region::SNAP)
+    });
+    !room
+        && locus_region::offset(area, -pen / 2.0, Join::Round)
+            .loops
+            .is_empty()
 }
 
-/// About how many fill lines a pen takes for `area`: its hatch's rows, less
-/// those the outline covers.
-fn fill_lines(area: &Area, pen: f64) -> usize {
-    rows(area, pen, core::f64::consts::FRAC_PI_4).saturating_sub(2)
+/// The width and height of the box round `area`, from its pieces' own.
+fn size(area: &Area) -> Vec2 {
+    area.loops
+        .iter()
+        .filter_map(Loop::bbox)
+        .reduce(locus_geom::Aabb::union)
+        .map_or(Vec2::ZERO, |b| b.max - b.min)
+}
+
+/// A count as a number of lines.
+fn whole(n: f64) -> usize {
+    if n.is_finite() && n > 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = n as usize;
+        n
+    } else {
+        0
+    }
+}
+
+/// About how many fill lines a pen takes for a cut dot `extent` across: the
+/// rows of the gap inside its outline. Under two pens across there is none.
+fn fill_lines(area: &Area, pen: f64, rough: bool) -> usize {
+    let size = size(area);
+    if size.x.min(size.y) <= 2.0 * pen {
+        return 0;
+    }
+    if rough {
+        // The mean of the two sides: right for a circle.
+        whole((f64::midpoint(size.x, size.y) - 2.0 * pen) / pen)
+    } else {
+        rows(area, pen, core::f64::consts::FRAC_PI_4).saturating_sub(2)
+    }
+}
+
+/// How far a strip reaches square to lines at `angle`, its half width less
+/// `inset`: from its middle and widths alone.
+fn reach(run: &[(Vec2, f64)], angle: f64, inset: f64) -> f64 {
+    let square = Vec2::from_angle(angle).perp();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for pair in run.windows(2) {
+        let Some(along) = (pair[1].0 - pair[0].0).normalized(1e-9) else {
+            continue;
+        };
+        let side = along.perp().dot(square).abs();
+        for (p, w) in [pair[0], pair[1]] {
+            let half = (w / 2.0 - inset).max(0.0) * side;
+            lo = lo.min(p.dot(square) - half);
+            hi = hi.max(p.dot(square) + half);
+        }
+    }
+    (hi - lo).max(0.0)
+}
+
+/// About how many fill lines a pen takes for a strip: only where it is wider
+/// than two pens is there a gap to hatch.
+fn strip_lines(spine: &[(Vec2, f64)], pen: f64) -> usize {
+    runs(spine, 2.0 * pen)
+        .iter()
+        .filter(|(wide, _)| *wide)
+        .map(|(_, run)| whole(reach(run, core::f64::consts::FRAC_PI_4, pen) / pen))
+        .sum()
 }
 
 /// How many hatch lines `spacing` apart at `angle` cross `area`.
@@ -376,14 +473,7 @@ fn rows(area: &Area, spacing: f64, angle: f64) -> usize {
             (lo.min(x), hi.max(x))
         });
     // A line along the very edge is the outline, not a hatch line.
-    let n = ((hi - TOUCH / 4.0) / spacing).floor() - ((lo + TOUCH / 4.0) / spacing).ceil() + 1.0;
-    if n.is_finite() && n > 0.0 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = n as usize;
-        n
-    } else {
-        0
-    }
+    whole(((hi - TOUCH / 4.0) / spacing).floor() - ((lo + TOUCH / 4.0) / spacing).ceil() + 1.0)
 }
 
 /// Take `lines` from what is left, or say there are too many.
@@ -395,15 +485,54 @@ fn take(left: &mut usize, lines: usize, note: &mut DotNote) {
 }
 
 /// What [`strip`] would say of a strip, without making its lines.
-fn count_strip(job: &Job<'_>, dot: &Dot, left: &mut usize, note: &mut DotNote) {
+fn count_strip(job: &Job<'_>, dot: &Dot, left: &mut usize, note: &mut DotNote, make: Make) {
+    if make == Make::Rough {
+        if job.fill {
+            take(left, strip_lines(&dot.spine, job.pen), note);
+        }
+        return;
+    }
     let broad = runs(&dot.spine, job.pen + TOUCH).iter().any(|r| r.0);
+    let mut hatched = false;
     for piece in pieces(dot) {
-        if !broad || too_thin(&piece, job.pen) {
+        if !broad || too_thin(&piece, job.pen, middles(dot, &piece, job.pen)) {
             note.touched += 1;
-        } else if job.fill {
-            take(left, fill_lines(&piece, job.pen), note);
+        } else {
+            hatched = true;
         }
     }
+    if hatched && job.fill {
+        take(left, strip_lines(&dot.spine, job.pen), note);
+    }
+}
+
+/// Points of a strip's middle inside the box round `piece`, where the strip
+/// is wider than the pen: places the piece itself is likely to be.
+fn middles(dot: &Dot, piece: &Area, pen: f64) -> Vec<Vec2> {
+    let Some(b) = piece.loops.first().and_then(Loop::bbox) else {
+        return Vec::new();
+    };
+    // The part of `a`..`a + d` between `lo` and `hi`, as shares of it.
+    let inside = |a: f64, d: f64, lo: f64, hi: f64| {
+        if d.abs() < 1e-9 {
+            return (lo < a && a < hi).then_some((0.0, 1.0));
+        }
+        let (s, t) = ((lo - a) / d, (hi - a) / d);
+        Some((s.min(t).max(0.0), s.max(t).min(1.0)))
+    };
+    dot.spine
+        .windows(2)
+        .filter(|w| w[0].1.min(w[1].1) > pen + TOUCH)
+        .filter_map(|w| {
+            let (from, d) = (w[0].0, w[1].0 - w[0].0);
+            let x = inside(from.x, d.x, b.min.x, b.max.x)?;
+            let y = inside(from.y, d.y, b.min.y, b.max.y)?;
+            let (s, t) = (x.0.max(y.0), x.1.min(y.1));
+            (s < t).then_some((from + d * s, d * (t - s)))
+        })
+        .flat_map(|(from, d)| [0.5, 0.2, 0.8].map(|k| from + d * k))
+        .take(12)
+        .collect()
 }
 
 /// Each piece the outline leaves of a strip, with its holes.
@@ -687,18 +816,51 @@ fn middle_line(area: &Area, angle: f64, entity: EntityId) -> Vec<ExportPath> {
 
 /// About how many rings an offset fill makes: none, or one for each
 /// `spacing` across half the narrower side.
-fn ring_count(area: &Area, spacing: f64) -> usize {
-    if locus_region::offset(area, -spacing, Join::Round).is_empty() {
+fn ring_count(area: &Area, spacing: f64, rough: bool) -> usize {
+    if !rough && locus_region::offset(area, -spacing, Join::Round).is_empty() {
         return 0;
     }
-    let narrow = area
-        .loops
-        .iter()
-        .filter_map(Loop::bbox)
-        .map(|b| (b.max.x - b.min.x).min(b.max.y - b.min.y))
-        .fold(0.0, f64::max);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let n = (narrow / 2.0 / spacing).floor().max(1.0) as usize;
+    let size = size(area);
+    whole(size.x.min(size.y) / 2.0 / spacing).max(1)
+}
+
+/// About how many hatch lines a dot takes, from its box, or its strip's
+/// middle and widths.
+fn rough_lines(dot: &Dot, area: &Area, p: &EngraveParams) -> usize {
+    if p.mode == EngraveMode::OffsetFill {
+        return ring_count(area, p.hatch_spacing, true);
+    }
+    let across = |angle: f64| {
+        let square = Vec2::from_angle(angle).perp();
+        let boxed = || {
+            let size = size(area);
+            square.x.abs() * size.x + square.y.abs() * size.y
+        };
+        let far = match round(&dot.loops) {
+            Some(r) if r.corners.is_empty() => 2.0 * r.inner,
+            // A square or a diamond: from corner to corner.
+            Some(r) => {
+                let (lo, hi) = r
+                    .corners
+                    .iter()
+                    .map(|c| c.dot(square))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+                        (lo.min(x), hi.max(x))
+                    });
+                (hi - lo).max(0.0)
+            }
+            None if dot.spine.is_empty() => boxed(),
+            // A strip: its box is right square to it, its middle and
+            // widths where the box runs on the slant.
+            None => boxed().min(reach(&dot.spine, angle, 0.0)),
+        };
+        whole(far / p.hatch_spacing)
+    };
+    let angle = p.hatch_angle.to_radians();
+    let mut n = across(angle);
+    if p.crosshatch {
+        n += across(angle + core::f64::consts::FRAC_PI_2);
+    }
     n
 }
 
@@ -709,7 +871,7 @@ fn engrave(
     p: &EngraveParams,
     pen: Option<f64>,
     left: &mut usize,
-    counting: bool,
+    make: Make,
 ) -> Option<(Vec<ExportPath>, DotNote)> {
     if p.mode == EngraveMode::Line {
         return None;
@@ -720,42 +882,46 @@ fn engrave(
     let angle = p.hatch_angle.to_radians();
     // Lines only estimated, when counting.
     let mut estimated = 0;
-    for (_, dot) in back_and_forth(fill) {
-        let dot = &dot.loops;
+    for (_, dot_of) in back_and_forth(fill) {
+        let dot = &dot_of.loops;
         note.dots += 1;
         let area = Area { loops: dot.clone() };
         // A plotter's Engrave layer: a dot no wider than the pen.
-        if let Some(pen) = pen
+        if make == Make::Rough {
+            estimated += rough_lines(dot_of, &area, p);
+        } else if let Some(pen) = pen
             && round(dot).is_some_and(|r| 2.0 * r.inner <= pen)
             && let Some(at) = inside(&area)
         {
             note.touched += 1;
             out.push(touch(at, entity, None));
-        } else if counting {
+        } else if make == Make::Count {
             // Only whether a hatch line crosses, and about how many.
             let across = angle + core::f64::consts::FRAC_PI_2;
             let mut lines = match p.mode {
-                EngraveMode::OffsetFill => ring_count(&area, p.hatch_spacing),
-                // A dot this wide is crossed whatever the angle.
-                _ if round(dot).is_some_and(|r| r.inner >= p.hatch_spacing) => {
-                    let n = rows(&area, p.hatch_spacing, angle);
-                    if p.crosshatch {
-                        n + rows(&area, p.hatch_spacing, across)
-                    } else {
-                        n
-                    }
-                }
-                // Else only the file's own hatch can tell.
+                EngraveMode::OffsetFill => ring_count(&area, p.hatch_spacing, false),
                 _ => {
-                    let shape = Fillable {
-                        area: area.clone(),
-                        overlap: Overlap::EvenOdd,
-                    };
-                    let n = scan(&shape, p.hatch_spacing, angle).len();
-                    if p.crosshatch {
-                        n + scan(&shape, p.hatch_spacing, across).len()
+                    let first = rows(&area, p.hatch_spacing, angle);
+                    let second = if p.crosshatch {
+                        rows(&area, p.hatch_spacing, across)
                     } else {
-                        n
+                        0
+                    };
+                    // Two rows across it and one is surely inside; else only
+                    // the file's own hatch can tell.
+                    if first.max(second) >= 2 {
+                        first + second
+                    } else {
+                        let shape = Fillable {
+                            area: area.clone(),
+                            overlap: Overlap::EvenOdd,
+                        };
+                        let n = scan(&shape, p.hatch_spacing, angle).len();
+                        if p.crosshatch {
+                            n + scan(&shape, p.hatch_spacing, across).len()
+                        } else {
+                            n
+                        }
                     }
                 }
             };
@@ -813,9 +979,10 @@ mod tests {
     use locus_doc::region_fill::RegionFill;
     use locus_doc::{Command, Document, Editor, Geom, LayerProps};
 
-    /// A disc of radius 10 with a halftone, on the default layer set to `op`.
+    /// A disc of radius `radius` with a halftone, on the default layer set
+    /// to `op`.
     #[allow(clippy::unwrap_used)]
-    fn disc(h: Halftone, op: Operation) -> ExportModel {
+    fn disc(h: Halftone, op: Operation, radius: f64) -> ExportModel {
         let mut ed = Editor::new(Document::new());
         let layer = Document::default_layer();
         let add = |ed: &mut Editor, geom| {
@@ -829,13 +996,7 @@ mod tests {
             .entities[0]
         };
         let center = add(&mut ed, Geom::Point { pos: Vec2::ZERO });
-        add(
-            &mut ed,
-            Geom::Circle {
-                center,
-                radius: 10.0,
-            },
-        );
+        add(&mut ed, Geom::Circle { center, radius });
         let regions = locus_doc::regions::regions(ed.document())
             .iter()
             .map(|r| r.key.clone())
@@ -910,17 +1071,17 @@ mod tests {
                     ..Halftone::default()
                 };
                 for &(op, pen) in &ops {
-                    let model = disc(h.clone(), op);
+                    let model = disc(h.clone(), op, 10.0);
                     let layer = &model.layers[0];
                     let budget = 1_000_000;
                     for fill in &layer.dot_fills {
                         let (mut l1, mut l2) = (budget, budget);
-                        let made = |counting, left: &mut usize| match op {
-                            Operation::Engrave(p) => engrave_marks(fill, &p, pen, left, counting),
-                            _ => Some(draw(layer, fill, pen.unwrap_or(0.4), left, counting)),
+                        let made = |make, left: &mut usize| match op {
+                            Operation::Engrave(p) => engrave_marks(fill, &p, pen, left, make),
+                            _ => Some(draw(layer, fill, pen.unwrap_or(0.4), left, make)),
                         };
-                        let file = made(false, &mut l1).map(|m| m.1);
-                        let said = made(true, &mut l2).map(|m| m.1);
+                        let file = made(Make::Lines, &mut l1).map(|m| m.1);
+                        let said = made(Make::Count, &mut l2).map(|m| m.1);
                         let few = |n: &Option<DotNote>| {
                             n.as_ref().map(|n| (n.dots, n.touched, n.single, n.over))
                         };
@@ -943,6 +1104,56 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The lines estimated for the job's limit are near the file's, for dots
+    /// of 3 to 6 mm and a 0.4 mm pen, from boxes alone too.
+    #[test]
+    fn the_line_estimates_are_near_the_files() {
+        let engraving = Operation::Engrave(EngraveParams::default());
+        let mut far = Vec::new();
+        for pattern in [
+            DotPattern::Circle,
+            DotPattern::Square,
+            DotPattern::Diamond,
+            DotPattern::Line,
+        ] {
+            for (op, pen) in [(Operation::Draw, Some(0.4)), (engraving, None)] {
+                let h = Halftone {
+                    pattern,
+                    spacing: 8.0,
+                    smallest: 3.0,
+                    largest: 6.0,
+                    ..Halftone::default()
+                };
+                let model = disc(h, op, 60.0);
+                let layer = &model.layers[0];
+                let budget = 1_000_000;
+                let used = |make| {
+                    let mut left = budget;
+                    for fill in &layer.dot_fills {
+                        match op {
+                            Operation::Engrave(p) => {
+                                engrave_marks(fill, &p, pen, &mut left, make);
+                            }
+                            _ => {
+                                draw(layer, fill, 0.4, &mut left, make);
+                            }
+                        }
+                    }
+                    budget - left
+                };
+                let (file, count, rough) =
+                    (used(Make::Lines), used(Make::Count), used(Make::Rough));
+                println!("estimate: {pattern:?} {op:?}: file {file} count {count} rough {rough}");
+                for n in [count, rough] {
+                    if n.abs_diff(file) * 4 > file {
+                        far.push(format!("{pattern:?} {pen:?}: file {file} estimate {n}"));
+                    }
+                }
+            }
+        }
+        assert!(far.is_empty(), "{}", far.join("\n"));
     }
 
     /// Not a check: what the Inspector's count and the export take on a
@@ -996,25 +1207,57 @@ mod tests {
                 }
                 let width = machine.and_then(|p| p.plot_pen());
                 let layer = &model.layers[0];
-                let start = Instant::now();
-                let mut dots = 0;
-                let mut left = DotBudget::default();
-                for fill in &layer.dot_fills {
-                    let note = match (op, width) {
-                        (Operation::Engrave(p), _) => {
-                            super::engrave(fill, &p, width, &mut left.engrave, true).map(|m| m.1)
+                let run = |fills: &[DotFill], make| {
+                    let start = Instant::now();
+                    let mut dots = 0;
+                    let mut left = DotBudget::default();
+                    let mut over = false;
+                    for fill in fills {
+                        let note = match (op, width) {
+                            (Operation::Engrave(p), _) => {
+                                super::engrave(fill, &p, width, &mut left.engrave, make)
+                                    .map(|m| m.1)
+                            }
+                            (_, Some(w)) => Some(draw(layer, fill, w, &mut left.pen, make).1),
+                            _ => None,
+                        };
+                        let note = note.unwrap();
+                        dots += note.dots;
+                        over |= note.over;
+                    }
+                    (start.elapsed(), dots, over)
+                };
+                let started = Instant::now();
+                let is_cut = |d: &&Dot| !d.spine.is_empty() || round(&d.loops).is_none();
+                let cut = layer
+                    .dot_fills
+                    .iter()
+                    .flat_map(|f| f.rows.iter().flatten())
+                    .filter(is_cut)
+                    .count();
+                let looked = started.elapsed();
+                let make = if cut > MANY_CUT {
+                    Make::Rough
+                } else {
+                    Make::Count
+                };
+                let (counted, dots, over) = run(&layer.dot_fills, make);
+                // Just the first of them, checked one by one.
+                let mut few = layer.dot_fills.clone();
+                let mut room = MANY_CUT;
+                for row in few.iter_mut().flat_map(|f| &mut f.rows) {
+                    row.retain(|d| {
+                        let keep = !is_cut(&d) || room > 0;
+                        if is_cut(&d) {
+                            room = room.saturating_sub(1);
                         }
-                        (_, Some(w)) => Some(draw(layer, fill, w, &mut left.pen, true).1),
-                        _ => None,
-                    };
-                    let note = note.unwrap();
-                    dots += note.dots;
-                    println!(
-                        "over {} touched {} single {}",
-                        note.over, note.touched, note.single
-                    );
+                        keep
+                    });
                 }
-                let counted = start.elapsed();
+                let (at_the_limit, ..) = run(&few, Make::Count);
+                println!(
+                    "{cut} cut, told in {looked:?}; over {over}; {make:?}; first {MANY_CUT} exactly {at_the_limit:?}"
+                );
                 let start = Instant::now();
                 let p = crate::prepare::prepare_for(ed.document(), false, machine);
                 let exported = start.elapsed();
