@@ -12,9 +12,11 @@ use std::collections::BTreeSet;
 /// itself will do: no hidden layer is exported, or nothing in it needs
 /// regions.
 ///
-/// In the copy every hidden layer that is exported is shown, and still acts
-/// on no other layer, as a hidden one doesn't (§6.3): it cuts and knocks
-/// out nothing and covers nothing. What shown layers do to it is as before.
+/// In the copy every hidden layer that is exported is shown, and still does
+/// nothing to a layer that was shown (§6.3): it cuts and knocks out nothing
+/// there and covers nothing. Layers hidden together act on each other as
+/// when shown, so their pieces are the ones their fills name; what shown
+/// layers do to them is as before.
 #[must_use]
 pub fn for_export(doc: &Document) -> Option<Document> {
     let hidden: BTreeSet<LayerId> = doc
@@ -31,20 +33,22 @@ pub fn for_export(doc: &Document) -> Option<Document> {
     }
     let mut out = doc.clone();
     // "All layers interact" would let the layers shown here cut the others:
-    // written out as each layer's cutters, the layers really visible.
+    // written out as each layer's cutters, those on show or exported.
     if doc.layers_interact {
         for (id, layer) in &mut out.layers {
             layer.regions.cut_by = doc.cutters(*id);
             layer
                 .regions
                 .cut_by
-                .retain(|c| doc.layer(*c).is_some_and(|l| l.visible));
+                .retain(|c| hidden.contains(c) || doc.layer(*c).is_some_and(|l| l.visible));
         }
         out.layers_interact = false;
     }
     for (id, layer) in &mut out.layers {
-        layer.regions.cut_by.retain(|c| !hidden.contains(c));
-        layer.regions.knockout_by.retain(|c| !hidden.contains(c));
+        if doc.layer(*id).is_some_and(|l| l.visible) {
+            layer.regions.cut_by.retain(|c| !hidden.contains(c));
+            layer.regions.knockout_by.retain(|c| !hidden.contains(c));
+        }
         if hidden.contains(id) {
             layer.visible = true;
             layer.cover_below = false;
@@ -155,10 +159,10 @@ mod tests {
         assert!(for_export(plain.document()).is_none());
     }
 
-    /// Hidden beside hidden: neither cuts the other, a shown layer still
-    /// cuts both, and they cut nothing of it.
+    /// Hidden beside hidden: they cut each other as when shown and a shown
+    /// layer cuts both, but neither cuts anything of it.
     #[test]
-    fn hidden_layers_cut_nothing_and_are_still_cut() {
+    fn hidden_layers_cut_each_other_and_nothing_shown() {
         for interact in [true, false] {
             let (mut ed, ids) = three();
             if interact {
@@ -177,9 +181,9 @@ mod tests {
             hide(&mut ed, ids[2]);
             let before = ed.document().clone();
             let copy = for_export(ed.document()).unwrap();
-            // The shown disc whole, each hidden one cut as when shown, but
-            // not by the other hidden one.
-            assert_eq!(pieces(&copy, ids), [1, 2, 1], "{interact}");
+            // The shown disc whole, each hidden one cut as when shown: the
+            // middle one by both its neighbours.
+            assert_eq!(pieces(&copy, ids), [1, 3, 2], "{interact}");
             assert!(*ed.document() == before);
         }
     }

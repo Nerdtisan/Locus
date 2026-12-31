@@ -6,6 +6,7 @@
 use locus_doc::boolean::BooleanResult;
 use locus_doc::halftone::{DotPattern, Halftone, Tone};
 use locus_doc::gradient::Gradient;
+use locus_doc::layer_links::RegionLinks;
 use locus_doc::region_fill::RegionFill;
 use locus_doc::{
     Boolean, Command, Compensation, CutParams, Document, Editor, EngraveMode, EngraveParams, Geom,
@@ -355,4 +356,103 @@ fn hidden_cut_out_letters_export_the_same() {
     })
     .unwrap();
     same_hidden(ed);
+}
+
+/// A disc on each of two layers, overlapping: the layers, and A's two
+/// pieces filled in different colours.
+fn overlapping(interact: bool, knockout: bool) -> (Editor, LayerId, LayerId) {
+    let mut ed = circles(&[0.0]);
+    let a = Document::default_layer();
+    let b = ed
+        .apply(&Command::AddLayer {
+            name: "second".to_owned(),
+            colour: [0, 0, 0],
+            operation: cut(),
+        })
+        .unwrap()
+        .layers[0];
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: b,
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let center = add(Geom::Point {
+        pos: Vec2::new(6.0, 0.0),
+    });
+    add(Geom::Circle {
+        center,
+        radius: 5.0,
+    });
+    if interact {
+        ed.apply(&Command::SetLayersInteract { on: true }).unwrap();
+    } else {
+        for (id, other) in [(a, b), (b, a)] {
+            let links = RegionLinks {
+                cut_by: vec![other],
+                knockout_by: Vec::new(),
+            };
+            ed.apply(&Command::SetLayerRegions { id, links }).unwrap();
+        }
+    }
+    let regions = locus_doc::regions::regions(ed.document());
+    for (x, colour) in [(-3.0, [200, 0, 0]), (3.0, [0, 200, 0])] {
+        let on_a = regions.iter().find(|r| {
+            locus_doc::regions::layer_of(ed.document(), r) == Some(a)
+                && r.contains(Vec2::new(x, 0.0))
+        });
+        let key = on_a.unwrap().key.clone();
+        ed.apply(&Command::SetRegionFill {
+            regions: vec![key],
+            fill: Some(RegionFill::colour(colour)),
+        })
+        .unwrap();
+    }
+    if knockout {
+        let mut links = ed.document().layer(a).unwrap().regions.clone();
+        links.knockout_by = vec![b];
+        ed.apply(&Command::SetLayerRegions { id: a, links })
+            .unwrap();
+    }
+    (ed, a, b)
+}
+
+fn hide(ed: &mut Editor, id: LayerId) {
+    ed.apply(&Command::SetLayerProps {
+        id,
+        props: LayerProps {
+            visible: Some(false),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+}
+
+/// Layers hidden together cut each other as when shown, so a fill on a
+/// piece one made of the other is still written.
+#[test]
+fn layers_hidden_together_export_as_when_shown() {
+    for interact in [true, false] {
+        let (mut ed, a, b) = overlapping(interact, false);
+        let shown = written(&ed);
+        assert_eq!(prepare(ed.document(), false).model.fills.len(), 2);
+        hide(&mut ed, b);
+        hide(&mut ed, a);
+        assert!(written(&ed) == shown, "{interact}");
+    }
+}
+
+#[test]
+fn a_hidden_layer_knocks_out_another_hidden_one_as_when_shown() {
+    let plain = written(&overlapping(false, false).0);
+    let (mut ed, a, b) = overlapping(false, true);
+    let shown = written(&ed);
+    assert!(shown != plain, "the knockout takes something out");
+    hide(&mut ed, b);
+    hide(&mut ed, a);
+    assert!(written(&ed) == shown);
 }
