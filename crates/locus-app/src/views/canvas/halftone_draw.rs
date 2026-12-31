@@ -31,6 +31,8 @@ pub(crate) struct RegionDots {
     halftone: Halftone,
     frame: Frame,
     pub(crate) made: Result<Dots, Refused>,
+    /// How long they took to make, ms (#1055).
+    pub(crate) took: f64,
     /// The triangles, and the zoom step they are fine enough for.
     mesh: Mutex<Option<(i32, Arc<Vec<DotMesh>>)>>,
 }
@@ -42,6 +44,8 @@ use locus_export::halftone::{Dots, Refused};
 pub(crate) struct ShownDots {
     pub(crate) dots: Arc<RegionDots>,
     pub(crate) refused: Option<Refused>,
+    /// Dots from before the drag now going on: for the picture only.
+    pub(crate) held: bool,
 }
 
 /// What a box of the Inspector is being dragged over, not yet stored.
@@ -56,6 +60,40 @@ pub(crate) struct Halftones {
     stamp: u64,
     preview: Vec<(RegionKey, Halftone)>,
     pub(crate) by_key: BTreeMap<RegionKey, ShownDots>,
+}
+
+/// A clock in milliseconds, to see what the dots cost.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> f64 {
+    static FIRST: std::sync::LazyLock<std::time::Instant> =
+        std::sync::LazyLock::new(std::time::Instant::now);
+    FIRST.elapsed().as_secs_f64() * 1e3
+}
+
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+/// Dots that took longer than this to make stay as they are while a button
+/// is down, and are made anew on release, ms (#1055).
+fn slow_ms() -> f64 {
+    #[cfg(test)]
+    return test_hooks::SLOW_MS.get();
+    #[cfg(not(test))]
+    30.0
+}
+
+/// Tests run slow, unoptimised code: nothing is slow unless a test says so.
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(in crate::views::canvas) static SLOW_MS: Cell<f64> = const { Cell::new(f64::MAX) };
+        /// How many times a region's dots have been made.
+        pub(in crate::views::canvas) static MADE: Cell<usize> = const { Cell::new(0) };
+    }
 }
 
 /// Loops as triangles (even-odd, so holes stay open): the space between each
@@ -115,8 +153,13 @@ fn convex(pts: &[Vec2]) -> bool {
 
 impl RegionDots {
     fn new(area: Area, halftone: Halftone, frame: Frame) -> Self {
+        #[cfg(test)]
+        test_hooks::MADE.set(test_hooks::MADE.get() + 1);
+        let started = now_ms();
         let made = locus_export::halftone::dots(&area, &halftone, &frame);
+        let took = now_ms() - started;
         Self {
+            took,
             area,
             halftone,
             frame,
@@ -218,33 +261,43 @@ impl AppState {
         let slot = |stale: bool| egui::Id::unique(("locus.halftones", stale));
         let id = slot(stale);
         let kept: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(id));
+        let down = ctx.input(|i| i.pointer.any_down());
+        // Old dots held through a drag are made anew once it is over, even
+        // where nothing else has changed (a cancelled one).
         if let Some(k) = &kept
             && k.stamp == stamp
             && k.preview == preview
+            && (down || k.by_key.values().all(|s| !s.held))
         {
             return k.clone();
         }
         let other: Option<Arc<Halftones>> = ctx.data(|d| d.get_temp(slot(!stale)));
         let old: Vec<&Halftones> = kept.iter().chain(&other).map(Arc::as_ref).collect();
-        let next = Arc::new(self.make_halftones(stamp, preview, &old));
+        let next = Arc::new(self.make_halftones(stamp, preview, &old, down));
         ctx.data_mut(|d| d.insert_temp(id, next.clone()));
         next
     }
 
     /// What cutting the holes of the regions `keys` comes to, for the line
-    /// under the tick box. `None` while none of them asks for holes.
+    /// under the tick box. `None` while none of them asks for holes. While
+    /// dots are held through a drag (#1055), the last said, and `true`: for
+    /// the panel to show greyed, and nothing else to read.
     pub(crate) fn hole_counts(
         &self,
         ctx: &egui::Context,
         keys: &[RegionKey],
-    ) -> Option<HoleCounts> {
+    ) -> (Option<HoleCounts>, bool) {
         let shown = self.halftones(ctx);
-        let stamp = (shown.stamp, shown.preview.clone(), keys.to_vec());
         let id = egui::Id::unique("locus.halftone.holes");
-        if let Some(kept) = ctx.data(|d| d.get_temp::<Arc<(HoleStamp, Option<HoleCounts>)>>(id))
+        let last = ctx.data(|d| d.get_temp::<Arc<(HoleStamp, Option<HoleCounts>)>>(id));
+        if shown.by_key.values().any(|s| s.held) {
+            return (last.filter(|k| k.0.2 == keys).and_then(|k| k.1), true);
+        }
+        let stamp = (shown.stamp, shown.preview.clone(), keys.to_vec());
+        if let Some(kept) = last
             && kept.0 == stamp
         {
-            return kept.1;
+            return (kept.1, false);
         }
         let doc = self.doc.sketcher.document();
         let mut counts: Option<HoleCounts> = None;
@@ -293,7 +346,7 @@ impl AppState {
             }
         }
         ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
-        counts
+        (counts, false)
     }
 
     fn make_halftones(
@@ -301,6 +354,7 @@ impl AppState {
         stamp: u64,
         preview: Vec<(RegionKey, Halftone)>,
         old: &[&Halftones],
+        down: bool,
     ) -> Halftones {
         let regions = self.regions();
         let fills = self.region_fills_of_regions();
@@ -318,7 +372,7 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let made: Vec<(RegionKey, Arc<RegionDots>)> = areas
+        let made: Vec<(RegionKey, Arc<RegionDots>, bool)> = areas
             .into_iter()
             .map(|a| {
                 let key = self.piece_key(&regions[a.region].key);
@@ -335,26 +389,40 @@ impl AppState {
                 let same = old.iter().filter_map(|o| o.by_key.get(&key)).find(|s| {
                     s.dots.halftone == halftone && s.dots.frame == frame && s.dots.area == a.area
                 });
-                let dots = match same {
-                    Some(s) => s.dots.clone(),
-                    None => Arc::new(RegionDots::new(a.area, halftone, frame)),
+                // While a button is down, slow dots wait for its release.
+                let held = || {
+                    old.iter()
+                        .find_map(|o| o.by_key.get(&key))
+                        .filter(|s| down && s.dots.took > slow_ms())
                 };
-                (key, dots)
+                let (dots, held) = match same {
+                    Some(s) => (s.dots.clone(), false),
+                    None => match held() {
+                        Some(s) => (s.dots.clone(), true),
+                        None => (Arc::new(RegionDots::new(a.area, halftone, frame)), false),
+                    },
+                };
+                (key, dots, held)
             })
             .collect();
         let counts: Vec<_> = made
             .iter()
-            .map(|(_, d)| (d.made.as_ref().ok().map(|m| m.count), d.halftone.spacing))
+            .map(|(_, d, _)| (d.made.as_ref().ok().map(|m| m.count), d.halftone.spacing))
             .collect();
         let limit = locus_export::halftone::file_limit(&counts);
         let by_key = made
             .into_iter()
             .zip(limit)
-            .map(|((key, dots), refused)| {
+            .map(|((key, dots, held), refused)| {
                 let refused = refused
                     .map(Refused::TooMany)
                     .or_else(|| dots.made.as_ref().err().copied());
-                (key, ShownDots { dots, refused })
+                let shown = ShownDots {
+                    dots,
+                    refused,
+                    held,
+                };
+                (key, shown)
             })
             .collect();
         Halftones {
