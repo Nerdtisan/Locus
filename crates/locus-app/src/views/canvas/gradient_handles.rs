@@ -592,4 +592,244 @@ mod tests {
             "still selected"
         );
     }
+
+    /// #1055: through a drag of a fade handle, of the outline or of the
+    /// shape, slow dots are made once at most, on release; quick ones on
+    /// every step.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn slow_dots_wait_for_the_release_of_any_drag() {
+        use super::super::halftone_draw::test_hooks::{MADE, SLOW_MS};
+        use crate::testutil::Cleared as _;
+        use locus_doc::{Command, Document, Editor, Geom};
+
+        let mut ed = Editor::new(Document::new());
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer: Document::default_layer(),
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let pos = Vec2::ZERO;
+        let center = add(Geom::Point { pos });
+        let circle = add(Geom::Circle {
+            center,
+            radius: 20.0,
+        });
+        let mut c = AppState::default();
+        c.load(ed.document().clone());
+        let key = c.regions()[0].key.clone();
+        assert!(c.apply_reporting(&Command::SetRegionFill {
+            regions: vec![key.clone()],
+            fill: Some(locus_doc::region_fill::RegionFill {
+                halftone: Some(Box::default()),
+                ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+            }),
+        }));
+        let ctx = egui::Context::default();
+        let button = |pressed: bool| {
+            let at = egui::pos2(5.0, 5.0);
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |_| {}).cleared();
+        };
+        let mut far = 0.0_f64;
+        for slow in [false, true] {
+            SLOW_MS.set(if slow { -1.0 } else { f64::MAX });
+            for drag in ["handle", "outline", "shape"] {
+                c.halftones(&ctx);
+                button(true);
+                let before = MADE.get();
+                for _ in 0..3 {
+                    far += 1.0;
+                    match drag {
+                        "handle" => {
+                            let r = &c.regions()[0];
+                            let frame =
+                                locus_doc::gradient::region_frame_at(r, 0.0, false).unwrap();
+                            let start = Gradient::linear_from([0, 0, 0]);
+                            let mut now = start.clone();
+                            now.to = Vec2::new(1.0 + far / 100.0, 0.5);
+                            c.tools.gradient_drag = Some(GradientDrag {
+                                key: key.clone(),
+                                part: Part::To,
+                                start,
+                                frame,
+                                now,
+                            });
+                        }
+                        "outline" => assert!(c.apply_reporting(&Command::ModifyEntity {
+                            id: circle,
+                            geom: Geom::Circle {
+                                center,
+                                radius: 20.0 + far,
+                            },
+                        })),
+                        _ => assert!(c.apply_reporting(&Command::ModifyEntity {
+                            id: center,
+                            geom: Geom::Point {
+                                pos: Vec2::new(far, 0.0),
+                            },
+                        })),
+                    }
+                    let shown = c.halftones(&ctx);
+                    assert_eq!(shown.by_key.values().all(|s| s.held), slow, "{drag}");
+                }
+                c.tools.gradient_drag = None;
+                button(false);
+                let shown = c.halftones(&ctx);
+                assert!(shown.by_key.values().all(|s| !s.held), "{drag}");
+                let made = MADE.get() - before;
+                match (slow, drag) {
+                    // A drag that ends with the drawing and the preview as
+                    // they were (Esc, or a handle let go of without a
+                    // change) shows the dots kept and makes none.
+                    (true, "handle") => assert_eq!(made, 0, "{drag}"),
+                    (true, _) => assert_eq!(made, 1, "{drag}"),
+                    (false, _) => assert!(made >= 3, "{drag}: {made}"),
+                }
+            }
+        }
+        SLOW_MS.set(f64::MAX);
+    }
+
+    /// #1055: from press to release the Inspector says the same, in the same
+    /// places, with holes counted and with a halftone left out; after the
+    /// release it says what is true then.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_inspector_stands_still_through_a_drag() {
+        use super::super::halftone_draw::test_hooks::SLOW_MS;
+        use crate::testutil::Cleared as _;
+        use locus_doc::{Command, CutParams, Document, Editor, Geom, Operation};
+
+        let mut ed = Editor::new(Document::new());
+        let layer = ed
+            .apply(&Command::AddLayer {
+                name: "Cut".to_owned(),
+                colour: [255, 0, 0],
+                operation: Operation::Cut(CutParams::default()),
+            })
+            .unwrap()
+            .layers[0];
+        let mut add = |geom: Geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(Geom::Point { pos: Vec2::ZERO });
+        let circle = add(Geom::Circle {
+            center,
+            radius: 100.0,
+        });
+        let mut c = AppState::default();
+        c.load(ed.document().clone());
+        let key = c.regions()[0].key.clone();
+        c.selection.regions.selected.insert(key.clone());
+        let ctx = egui::Context::default();
+        let mut settings = crate::settings::Settings::default();
+        let at = egui::pos2(2.0, 2.0);
+        let mut frame = |c: &mut AppState, pressed: Option<bool>| {
+            let events = pressed.map_or_else(Vec::new, |pressed| {
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ]
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 3000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let out = ctx
+                .run_ui(input, |ui| c.region_style_ui(ui, &mut settings))
+                .cleared();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        // The area of the region does change with it.
+                        let text = t.galley.text();
+                        (!text.contains("area")).then(|| (text.to_owned(), t.pos.y))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut radius = 100.0;
+        for (cut_holes, spacing, told) in [
+            (true, 5.0, "to cut."),
+            (true, 0.3, "Halftone left out"),
+            // What an engraver makes of the dots (#1043).
+            (false, 5.0, "to engrave."),
+        ] {
+            if !cut_holes {
+                assert!(c.apply_reporting(&Command::SetLayerProps {
+                    id: layer,
+                    props: locus_doc::LayerProps {
+                        operation: Some(Operation::Engrave(Default::default())),
+                        ..Default::default()
+                    },
+                }));
+            }
+            assert!(c.apply_reporting(&Command::SetRegionFill {
+                regions: vec![key.clone()],
+                fill: Some(locus_doc::region_fill::RegionFill {
+                    halftone: Some(Box::new(Halftone {
+                        spacing,
+                        largest: spacing * 0.6,
+                        smallest: spacing * 0.2,
+                        cut_holes,
+                        ..Halftone::default()
+                    })),
+                    ..locus_doc::region_fill::RegionFill::colour([0, 0, 0])
+                }),
+            }));
+            SLOW_MS.set(-1.0);
+            frame(&mut c, None);
+            let before = frame(&mut c, None);
+            assert!(before.iter().any(|t| t.0.contains(told)), "{before:?}");
+            frame(&mut c, Some(true));
+            for _ in 0..3 {
+                radius += 5.0;
+                assert!(c.apply_reporting(&Command::ModifyEntity {
+                    id: circle,
+                    geom: Geom::Circle { center, radius },
+                }));
+                assert_eq!(frame(&mut c, None), before);
+            }
+            frame(&mut c, Some(false));
+            let after = frame(&mut c, None);
+            assert_ne!(after, before, "{spacing}");
+            assert!(after.iter().any(|t| t.0.contains(told)), "{after:?}");
+        }
+        SLOW_MS.set(f64::MAX);
+    }
 }

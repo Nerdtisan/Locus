@@ -15,6 +15,7 @@ use crate::render::{CASING_PT, FULL_LOOK_MAX, HALO_PT, HOVER_W, Palette, SELECTE
 use crate::state::AppState;
 use crate::view::View;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Stroke, Ui};
+use locus_doc::boolean::Idle;
 use locus_doc::recipe::RecipeKind;
 use locus_doc::shapes::Shapes;
 use locus_doc::{Boolean, BooleanId, Command, EntityId, LayerId};
@@ -83,6 +84,8 @@ pub(crate) struct RegionUi {
     seen: std::cell::Cell<Option<[u64; 3]>>,
     area: RefCell<Option<(u64, f64)>>,
     idle: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
+    /// The booleans Fill over holes has something to cover (#1060).
+    fillable: RefCell<Option<(u64, Arc<BTreeSet<BooleanId>>)>>,
     /// Why each boolean that isn't following its shapes can't (#708).
     unfollowable: RefCell<Option<(u64, Arc<Unfollowables>)>>,
 }
@@ -173,8 +176,38 @@ const FILL_OVER_TIP: &str = "On: the result covers closed shapes inside it that 
 const FILL_OVER_UNKNOWN: &str = "What was picked for this boolean isn't stored: \
     Edit it and press Apply first.";
 
+/// Why it has nothing to switch: no shape it could cover (#1060).
+const FILL_OVER_NOTHING: &str = "There are no other shapes inside to fill.";
+
+/// The same, of a Subtract that cuts something away.
+const FILL_OVER_CUT: &str =
+    "There are no other shapes inside to fill. The part you cut away stays empty.";
+
+/// Why Fill over holes is greyed, if it is. A ticked box can always be
+/// unticked; an older file's own reason comes first (#1060).
+fn fill_over_blocked(
+    knows: bool,
+    ticked: bool,
+    fillable: bool,
+    cuts: bool,
+) -> Option<&'static str> {
+    if !knows {
+        Some(FILL_OVER_UNKNOWN)
+    } else if ticked || fillable {
+        None
+    } else if cuts {
+        Some(FILL_OVER_CUT)
+    } else {
+        Some(FILL_OVER_NOTHING)
+    }
+}
+
 /// Why a subtract changes nothing (#706).
 const CUTS_NOTHING: &str = "Nothing is cut away: the two sides don't overlap.";
+
+/// Said while setting up a subtract of what is already a hole (#1054).
+const ALREADY_A_HOLE: &str =
+    "This is already a hole in the shape you keep. Apply makes them one shape.";
 
 /// What to click next while setting a boolean up (#602).
 fn pick_prompt(op: BoolOp, picked: usize) -> &'static str {
@@ -779,12 +812,20 @@ impl AppState {
         }
     }
 
-    /// How many regions there are, as the last picture has them: for the
-    /// Browser's heading and the canvas description, which must not make a
+    /// How many regions can be selected (#1054), as the last picture has
+    /// them: for the Browser's heading and the canvas description, which must not make a
     /// stroke's regions be worked out in the frame it is released in (#795).
     /// They follow when the regions are worked out ([`Self::finish_regions`]).
     pub(crate) fn region_count(&self) -> usize {
-        self.doc.sketcher.regions_maybe_stale().regions().len()
+        // Counted one by one: what is hidden comes from the scene, which may
+        // be of another moment than the regions and name ones now gone.
+        let all = self.doc.sketcher.regions_maybe_stale().regions();
+        let hidden = &self.doc.scene.replaced;
+        if hidden.regions.is_empty() {
+            all.len()
+        } else {
+            all.iter().filter(|r| !hidden.hides(&r.key)).count()
+        }
     }
 
     /// The knockouts, as for [`Self::regions`].
@@ -816,25 +857,22 @@ impl AppState {
 
     /// The region under a world point. Regions are per layer (#457), so
     /// layers' regions may overlap: the active layer's wins, then the
-    /// innermost.
+    /// innermost. What a joined shape replaces is not there to be found
+    /// (#1054), except while a boolean's sources are picked (#602).
     pub(crate) fn region_at(&self, w: Vec2) -> Option<RegionKey> {
         let doc = self.doc.sketcher.document();
         // The layer See the result shows (#597), else the active one.
         let active = self.seen_result().unwrap_or(self.doc.active_layer);
-        // A boolean's result over its replaced sources (#602), except while
-        // picking sources for a boolean.
         let picking = self.selection.regions.combine.is_some();
         let replaced = &self.doc.scene.replaced;
         let face = self
             .regions()
             .iter()
-            .filter(|r| r.contains(w))
+            .filter(|r| r.contains(w) && (picking || !replaced.hides(&r.key)))
             .min_by(|a, b| {
-                let under = |r: &Region| !picking && replaced.hides(&r.key);
                 let off = |r: &Region| locus_doc::regions::layer_of(doc, r) != Some(active);
-                under(a)
-                    .cmp(&under(b))
-                    .then(off(a).cmp(&off(b)))
+                off(a)
+                    .cmp(&off(b))
                     .then(a.area().abs().total_cmp(&b.area().abs()))
             })
             .map(|r| r.key.clone())?;
@@ -961,12 +999,19 @@ impl AppState {
         rs.binary_search_by(|r| r.key.cmp(k)).ok().map(|i| &rs[i])
     }
 
-    /// Drop selected or picked regions that no longer exist.
+    /// Drop selected or picked regions that no longer exist, and from the
+    /// selection any that a joined shape now hides (#1054).
     pub(crate) fn retain_regions(&mut self) {
         let keys: BTreeSet<RegionKey> = self.regions().iter().map(|r| r.key.clone()).collect();
+        let hidden = &self.doc.scene.replaced;
         let ui = &mut self.selection.regions;
-        ui.selected.retain(|k| keys.contains(k));
-        if ui.hover.as_ref().is_some_and(|k| !keys.contains(k)) {
+        ui.selected.retain(|k| keys.contains(k) && !hidden.hides(k));
+        let picking = ui.combine.is_some();
+        if ui
+            .hover
+            .as_ref()
+            .is_some_and(|k| !keys.contains(k) || !picking && hidden.hides(k))
+        {
             ui.hover = None;
         }
         if let Some(c) = &mut ui.combine {
@@ -1060,7 +1105,8 @@ impl AppState {
         }
     }
 
-    /// The stored booleans that cut nothing away (#706).
+    /// The stored booleans that cut nothing away because the sides are apart
+    /// (#706). A hole cut again is as meant, and says nothing (#1054).
     fn idle_booleans(&self) -> Arc<BTreeSet<BooleanId>> {
         let stamp = self.doc.scene_stamp;
         let mut kept = self.selection.regions.idle.borrow_mut();
@@ -1072,10 +1118,32 @@ impl AppState {
                     .document()
                     .booleans()
                     .iter()
-                    .filter(|(_, b)| b.cuts_nothing(self.regions(), s.cut_out()))
+                    .filter(|(_, b)| {
+                        b.cuts_nothing(self.regions(), s.cut_out()) == Some(Idle::Apart)
+                    })
                     .map(|(id, _)| *id)
                     .collect();
                 let ids = Arc::new(ids);
+                *kept = Some((stamp, ids.clone()));
+                ids
+            }
+        }
+    }
+
+    /// The booleans with something Fill over holes could cover, worked out
+    /// once per drawing change (#1060).
+    fn fillable_booleans(&self) -> Arc<BTreeSet<BooleanId>> {
+        let stamp = self.doc.scene_stamp;
+        let mut kept = self.selection.regions.fillable.borrow_mut();
+        match &*kept {
+            Some((s, ids)) if *s == stamp || self.tools.dragging => ids.clone(),
+            _ => {
+                let ids = Arc::new(locus_doc::holes::fillable(
+                    self.doc.sketcher.document(),
+                    self.regions(),
+                    self.region_fills_of_regions(),
+                    &self.doc.sketcher.replaced().met,
+                ));
                 *kept = Some((stamp, ids.clone()));
                 ids
             }
@@ -1313,12 +1381,13 @@ impl AppState {
         }
     }
 
-    /// Whether the subtract being set up would cut nothing away (#706). It
-    /// can still be applied: the shapes may be moved together later.
-    pub(crate) fn combine_cuts_nothing(&self) -> bool {
-        self.combine_recipe().is_some_and(|(_, b)| {
-            b.validate().is_ok() && b.cuts_nothing(self.regions(), self.doc.sketcher.cut_out())
-        })
+    /// Why the subtract being set up would cut nothing away (#706), if it
+    /// would. It can still be applied: the shapes may be moved together
+    /// later.
+    pub(crate) fn combine_cuts_nothing(&self) -> Option<Idle> {
+        let (_, b) = self.combine_recipe()?;
+        b.validate().ok()?;
+        b.cuts_nothing(self.regions(), self.doc.sketcher.cut_out())
     }
 
     pub(crate) fn finish_combine(&mut self) {
@@ -2084,11 +2153,8 @@ impl AppState {
             let shapes = self.shapes();
             let (op, picked) = (c.op, shapes.count(&c.tools));
             let kept = shapes.count(&c.targets.iter().cloned().collect());
-            let verb = if c.editing.is_some() {
-                "Editing"
-            } else {
-                "New"
-            };
+            let new = c.editing.is_none();
+            let verb = if new { "New" } else { "Editing" };
             ui.separator();
             ui.strong(format!("{verb} {}", op_name(op)));
             let (keep, cut) = sides(op);
@@ -2102,8 +2168,17 @@ impl AppState {
                 .filter(|_| picked > 0 || op == BoolOp::Union)
             {
                 ui.colored_label(ui.visuals().warn_fg_color, why);
-            } else if self.combine_cuts_nothing() {
-                ui.colored_label(ui.visuals().warn_fg_color, CUTS_NOTHING);
+            } else {
+                match self.combine_cuts_nothing() {
+                    Some(Idle::Apart) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, CUTS_NOTHING);
+                    }
+                    // Editing one, there is nothing to tell.
+                    Some(Idle::InHoles) if new => {
+                        ui.label(ALREADY_A_HOLE);
+                    }
+                    _ => {}
+                }
             }
             if op == BoolOp::Subtract
                 && ui
@@ -2147,8 +2222,8 @@ impl AppState {
         ui.separator();
         ui.strong("Booleans");
         // Each row: its result, and Keep sources, when it is a shape (#602).
-        // With it, whether Fill over holes is on; none where it can't tell.
-        type Shaped = (bool, bool, bool);
+        // With it, whether Fill over holes is on, and why it is greyed.
+        type Shaped = (bool, bool, Option<&'static str>);
         type Row = (
             BooleanId,
             String,
@@ -2158,6 +2233,7 @@ impl AppState {
             bool,
         );
         let idle = self.idle_booleans();
+        let fillable = self.fillable_booleans();
         let unfollowable = self.unfollowable();
         let count = |keys: &[RegionKey]| self.shapes().count(&keys.iter().cloned().collect());
         let rows: Vec<Row> = self
@@ -2185,10 +2261,11 @@ impl AppState {
                     _ => (None, false),
                 };
                 let knows = b.follow.is_some() || b.picked.is_some();
-                let shape = b
-                    .result
-                    .as_ref()
-                    .map(|r| (r.keep_sources, r.fill_over, knows));
+                let cuts = b.op == BoolOp::Subtract && !idle.contains(id);
+                let shape = b.result.as_ref().map(|r| {
+                    let why = fill_over_blocked(knows, r.fill_over, fillable.contains(id), cuts);
+                    (r.keep_sources, r.fill_over, why)
+                });
                 (*id, label, err, swap, shape, b.follow.is_some())
             })
             .collect();
@@ -2253,7 +2330,7 @@ impl AppState {
                             made = Some(id);
                         }
                     }
-                    Some((kept, filled, knows)) => {
+                    Some((kept, filled, blocked)) => {
                         let mut k = kept;
                         if crate::theme::checkbox(ui, &mut k, "Keep sources")
                             .on_hover_text("Fill and export the sources too, not only the result")
@@ -2262,13 +2339,14 @@ impl AppState {
                             keep = Some((id, k));
                         }
                         let mut o = filled;
-                        let holes = ui
-                            .add_enabled(
-                                knows,
-                                crate::theme::Checkbox::new(&mut o, "Fill over holes"),
-                            )
-                            .on_hover_text(FILL_OVER_TIP)
-                            .on_disabled_hover_text(FILL_OVER_UNKNOWN);
+                        let holes = ui.add_enabled(
+                            blocked.is_none(),
+                            crate::theme::Checkbox::new(&mut o, "Fill over holes"),
+                        );
+                        let holes = match blocked {
+                            Some(why) => holes.on_disabled_hover_text(why),
+                            None => holes.on_hover_text(FILL_OVER_TIP),
+                        };
                         if holes.changed() {
                             over = Some((id, o));
                         }
@@ -4096,6 +4174,64 @@ mod tests {
         assert!(!over(&c));
     }
 
+    /// #1060: the box is greyed while there is nothing it could cover, says
+    /// why, and is never greyed while ticked.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn fill_over_holes_is_greyed_with_nothing_to_fill() {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let rect = |c: &mut AppState, a: (f64, f64), b: (f64, f64)| {
+            c.set_tool(Tool::RectCorner);
+            for p in [a, b] {
+                let p = Vec2::new(p.0, p.1);
+                c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+            }
+            c.set_tool(Tool::Select);
+            c.rebuild();
+        };
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        rect(&mut c, (0.0, 0.0), (100.0, 100.0));
+        rect(&mut c, (40.0, 40.0), (60.0, 60.0));
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (ring, inner) = (at(&c, 5.0, 5.0), at(&c, 50.0, 50.0));
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(inner));
+        c.finish_combine();
+        let id = *c.document().booleans().keys().next().unwrap();
+        let why = |c: &AppState| {
+            let b = c.document().boolean(id).unwrap();
+            let ticked = b.result.as_ref().unwrap().fill_over;
+            let cuts = !c.idle_booleans().contains(&id);
+            fill_over_blocked(true, ticked, c.fillable_booleans().contains(&id), cuts)
+        };
+        assert_eq!(why(&c), Some(FILL_OVER_CUT), "only the cut-away hole");
+        c.fill_over_holes(id, true);
+        assert_eq!(why(&c), None, "a ticked box can be unticked");
+        c.fill_over_holes(id, false);
+        assert_eq!(why(&c), Some(FILL_OVER_CUT));
+        rect(&mut c, (10.0, 10.0), (30.0, 30.0));
+        assert_eq!(why(&c), None, "a shape drawn inside afterwards");
+        tap_fill(&mut c, (20.0, 20.0), [200, 30, 30]);
+        assert_eq!(why(&c), Some(FILL_OVER_CUT), "it shows its own fill anyway");
+    }
+
+    #[test]
+    fn what_greys_fill_over_holes() {
+        assert_eq!(
+            fill_over_blocked(true, false, false, false),
+            Some(FILL_OVER_NOTHING)
+        );
+        // An older file's reason comes before the rest.
+        for (ticked, fillable) in [(false, false), (true, false), (false, true)] {
+            let why = fill_over_blocked(false, ticked, fillable, true);
+            assert_eq!(why, Some(FILL_OVER_UNKNOWN));
+        }
+    }
+
     /// The clicks and the colour, through the calls the app makes: the
     /// canvas's pick, the selection, and the Properties fill on what is
     /// selected.
@@ -4260,6 +4396,101 @@ mod tests {
         assert!(!panel_text(&mut c).contains(CUTS_NOTHING));
     }
 
+    /// A square with a square hole drawn in it, and one more apart.
+    #[allow(clippy::unwrap_used)]
+    fn a_hole_and_one_apart() -> AppState {
+        use crate::settings::Units;
+        use crate::tool::ToolEvent;
+        use crate::tools::{Pick, Tool};
+        let mut c = AppState::default();
+        c.load(locus_doc::Document::new());
+        c.set_tool(Tool::RectCorner);
+        for p in [
+            (0.0, 0.0),
+            (60.0, 50.0),
+            (20.0, 20.0),
+            (30.0, 30.0),
+            (80.0, 0.0),
+            (90.0, 10.0),
+        ] {
+            let p = Vec2::new(p.0, p.1);
+            c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        c.set_tool(Tool::Select);
+        assert_eq!(c.regions().len(), 3);
+        c
+    }
+
+    /// #1054: a subtract of what is already a hole says so while it is set
+    /// up, and nothing afterwards; with something apart as well it warns.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_subtract_of_a_hole_says_it_is_one() {
+        let mut c = a_hole_and_one_apart();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y)).unwrap();
+        let (ring, hole, apart) = (at(&c, 5.0, 5.0), at(&c, 25.0, 25.0), at(&c, 85.0, 5.0));
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(hole));
+        let text = panel_text(&mut c);
+        assert!(text.contains(ALREADY_A_HOLE), "{text}");
+        assert!(!text.contains(CUTS_NOTHING), "{text}");
+        c.combine_click(Some(apart.clone()));
+        let text = panel_text(&mut c);
+        assert!(text.contains(CUTS_NOTHING), "{text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "{text}");
+        c.combine_click(Some(apart));
+        assert_eq!(c.combine_blocker(), None);
+        c.finish_combine();
+        let text = panel_text(&mut c);
+        assert!(!text.contains(CUTS_NOTHING), "on its row: {text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "on its row: {text}");
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.edit_recipe(id);
+        let text = panel_text(&mut c);
+        assert!(!text.contains(CUTS_NOTHING), "editing: {text}");
+        assert!(!text.contains(ALREADY_A_HOLE), "editing: {text}");
+    }
+
+    /// #1054: the area a joined shape hides is empty canvas: not found, not
+    /// counted, and out of the selection when an edit or Redo hides it.
+    /// While the boolean is edited, and with Keep sources, it is an area.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn what_a_joined_shape_hides_is_not_there() {
+        let mut c = a_hole_and_one_apart();
+        let at = |c: &AppState, x: f64, y: f64| c.region_at(Vec2::new(x, y));
+        let (ring, hole) = (at(&c, 5.0, 5.0).unwrap(), at(&c, 25.0, 25.0).unwrap());
+        c.selection.regions.selected.insert(ring);
+        c.start_combine(BoolOp::Subtract);
+        c.combine_click(Some(hole.clone()));
+        c.finish_combine();
+        assert_eq!(at(&c, 25.0, 25.0), None);
+        assert!(at(&c, 5.0, 5.0).is_some());
+        assert_eq!(c.region_count(), 2);
+        assert_eq!(c.select_regions(false), 2);
+
+        let id = *c.document().booleans().keys().next().unwrap();
+        c.edit_recipe(id);
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole.clone()));
+        c.cancel_combine();
+
+        c.clear_selection();
+        c.undo();
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole.clone()));
+        assert_eq!(c.region_count(), 3);
+        c.selection.regions.selected.insert(hole.clone());
+        c.selection.regions.hover = Some(hole.clone());
+        c.redo();
+        assert!(c.selection.regions.selected.is_empty());
+        assert_eq!(c.selection.regions.hover, None);
+
+        let mut result = c.document().boolean(id).unwrap().result.clone();
+        result.as_mut().unwrap().keep_sources = true;
+        c.apply_reporting(&Command::SetBooleanResult { id, result });
+        assert_eq!(at(&c, 25.0, 25.0), Some(hole));
+    }
+
     /// #706: a stored boolean, or one a command brings (MCP, plugins), keeps
     /// the regions it names: loading, showing and editing it without a click
     /// change nothing in the file.
@@ -4357,7 +4588,9 @@ mod tests {
             println!("{what}: {:.2?}", t.elapsed() / 20);
         };
         time("why Apply waits", &|| drop(c.combine_blocker()));
-        time("cuts nothing", &|| assert!(!c.combine_cuts_nothing()));
+        time("cuts nothing", &|| {
+            assert!(c.combine_cuts_nothing().is_none())
+        });
         time("hover", &|| drop(c.combine_pick(&at(&c, 12.0))));
     }
 }

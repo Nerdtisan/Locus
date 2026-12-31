@@ -899,21 +899,21 @@ impl AppState {
             .collect();
         let mut edit = region_fields(ui, &shown, fallback);
         // #1043: what the holes of the selected halftones come to.
-        let counts = shown
-            .iter()
-            .flatten()
-            .any(|f| f.halftone.is_some())
-            .then(|| self.hole_counts(ui.ctx(), &keys))
-            .flatten();
+        // Held through a drag, the lines stay as they were, greyed (#1055).
+        let halftoned = shown.iter().flatten().any(|f| f.halftone.is_some());
+        let (counts, held) = if halftoned {
+            self.hole_counts(ui.ctx(), &keys)
+        } else {
+            (None, false)
+        };
         // And what a pen or an engraver does with them.
-        let pen = crate::views::machine_profile::current(doc, settings)
-            .and_then(|p| p.plot_pen());
-        let marks = shown
-            .iter()
-            .flatten()
-            .any(|f| f.halftone.is_some())
-            .then(|| self.mark_counts(ui.ctx(), &keys, pen))
-            .flatten();
+        let pen = crate::views::machine_profile::current(doc, settings).and_then(|p| p.plot_pen());
+        let (marks, marks_held) = if halftoned {
+            self.mark_counts(ui.ctx(), &keys, pen)
+        } else {
+            (None, false)
+        };
+        let grey = ui.visuals().weak_text_color().gamma_multiply(0.6);
         // #889: say when the colour beside Fill is for the screen only.
         // Each with whether it is a warning.
         let mut notes: Vec<(String, bool)> = Vec::new();
@@ -982,9 +982,21 @@ impl AppState {
         // it keep their ids and the keyboard its place (#854).
         ui.scope(|ui| {
             for (note, warn) in notes {
+                let of_counts = note == HOLES_CUT || note == SLOTS_CUT;
+                let of_marks = [
+                    DOTS_DRAWN,
+                    DOTS_OUTLINED,
+                    DOTS_ENGRAVED,
+                    LINES_DRAWN,
+                    LINES_OUTLINED,
+                    LINES_ENGRAVED,
+                ]
+                .contains(&note.as_str());
                 let text = egui::RichText::new(note);
                 let text = if warn {
                     text.color(ui.visuals().warn_fg_color)
+                } else if (held && of_counts) || (marks_held && of_marks) {
+                    text.color(grey)
                 } else {
                     text
                 };
@@ -1000,22 +1012,42 @@ impl AppState {
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
-        let said = counts.map(|c| c.said()).into_iter();
-        for line in said.chain(marks.map(|m| m.said())).flatten() {
-            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
+        let said = counts.map(|c| (c.said(), held)).into_iter();
+        for (lines, held) in said.chain(marks.map(|m| (m.said(), marks_held))) {
+            for line in lines {
+                let text = egui::RichText::new(line).weak();
+                let text = if held { text.color(grey) } else { text };
+                crate::views::gradient_ui::wrapped(ui, text);
+            }
         }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
-        if shown.iter().flatten().any(|f| f.halftone.is_some())
-            && let halftones = self.halftones(ui.ctx())
-            && let Some(refused) = keys
-                .iter()
-                .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
-                .find_map(|s| s.refused)
-        {
-            let warn = ui.visuals().warn_fg_color;
-            let text = format!("Halftone left out: {refused}.");
-            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+        if shown.iter().flatten().any(|f| f.halftone.is_some()) {
+            let halftones = self.halftones(ui.ctx());
+            let of = || {
+                keys.iter()
+                    .filter_map(|k| halftones.by_key.get(&self.piece_key(k)))
+            };
+            let id = egui::Id::unique("locus.halftone.left-out");
+            // Through a drag, what was said before it (#1055).
+            let held = of().any(|s| s.held);
+            let refused = if held {
+                ui.data(|d| {
+                    d.get_temp::<(Vec<RegionKey>, Option<locus_export::halftone::Refused>)>(id)
+                })
+                .filter(|(sel, _)| *sel == keys)
+                .and_then(|(_, r)| r)
+            } else {
+                let now = of().find_map(|s| s.refused);
+                ui.data_mut(|d| d.insert_temp(id, (keys.clone(), now)));
+                now
+            };
+            if let Some(refused) = refused {
+                let warn = ui.visuals().warn_fg_color;
+                let warn = if held { warn.gamma_multiply(0.5) } else { warn };
+                let text = format!("Halftone left out: {refused}.");
+                crate::views::gradient_ui::wrapped(ui, egui::RichText::new(text).color(warn));
+            }
         }
         if let Some(g) = crate::views::gradient_ui::presets_row(ui, &shown, settings) {
             match &mut edit.gradient {
@@ -1084,6 +1116,37 @@ impl AppState {
             }
         }
         let expand = crate::views::gradient_ui::expand_row(ui, &shown);
+        // At the click on Halftone only: a stored one is never changed.
+        let chosen = edit
+            .gradient
+            .as_ref()
+            .is_some_and(|g| g.chosen() == Some(crate::views::gradient_ui::Type::Halftone));
+        if chosen {
+            edit.start = self.fitting_halftone(&keys, &shown);
+            let note = edit.start.as_ref().map(|h| (keys.clone(), h.spacing));
+            ui.data_mut(|d| match note {
+                Some(note) => {
+                    d.insert_temp(egui::Id::unique(FITTED), note);
+                }
+                None => d.remove::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)),
+            });
+        }
+        // Said while the fill keeps the spacing it was given.
+        let fitted = ui
+            .data(|d| d.get_temp::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)))
+            .filter(|(of, mm)| {
+                // (Or still stored: a box mid-drag takes no line away.)
+                *of == keys
+                    && shown.iter().chain(&stored).flatten().any(|f| {
+                        f.halftone
+                            .as_ref()
+                            .is_some_and(|h| h.spacing.to_bits() == mm.to_bits())
+                    })
+            });
+        if let Some((_, mm)) = fitted {
+            let line = format!("Spacing set to {mm:.1} mm so the dots fit this large shape.");
+            crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
+        }
         pending.merge(edit);
         self.preview_held_halftones(ui, &keys, &fills, &pending, fallback);
         let settled = settled(ui, self.view.canvas_id);
@@ -1189,6 +1252,28 @@ const REGION_PENDING: &str = "locus.region_fill.pending";
 const LIVE_DOTS: f64 = 20_000.0;
 
 impl AppState {
+    /// The halftone to start these regions with, where the usual one would
+    /// have too many dots in one of those that have none yet (#1055).
+    fn fitting_halftone(
+        &self,
+        keys: &[RegionKey],
+        shown: &[Option<RegionFill>],
+    ) -> Option<locus_doc::halftone::Halftone> {
+        let usual = locus_doc::halftone::Halftone::default();
+        keys.iter()
+            .zip(shown)
+            .filter(|(_, f)| f.as_ref().is_none_or(|f| f.halftone.is_none()))
+            .filter_map(|(k, _)| {
+                let r = self.piece_shape(k).or_else(|| self.region(k))?;
+                let frame = locus_doc::gradient::region_frame_at(r, 0.0, false)?;
+                let loops = std::iter::once(&r.outer).chain(&r.holes).cloned().collect();
+                let area = locus_region::Area { loops };
+                Some(locus_export::halftone::fitting(&area, &usual, &frame))
+            })
+            .max_by(|a, b| a.spacing.total_cmp(&b.spacing))
+            .filter(|h| h.spacing > usual.spacing)
+    }
+
     /// Show the dots a halftone box is being dragged to, before anything is
     /// stored (#1043). A typed value shows once it is entered.
     fn preview_held_halftones(
@@ -1326,6 +1411,9 @@ struct FillPatch {
     gradient: Option<crate::views::gradient_ui::GradientPatch>,
     /// The settings of a halftone that were edited (#1043).
     halftone: Option<crate::views::halftone_ui::HalftonePatch>,
+    /// What a halftone newly chosen starts as, when the usual one has too
+    /// many dots for these regions (#1055).
+    start: Option<locus_doc::halftone::Halftone>,
 }
 
 impl FillPatch {
@@ -1359,7 +1447,8 @@ impl FillPatch {
             // A fill is one or the other.
             match g.chosen() {
                 Some(Type::Halftone) => {
-                    r.halftone.get_or_insert_default();
+                    r.halftone
+                        .get_or_insert_with(|| Box::new(self.start.clone().unwrap_or_default()));
                 }
                 Some(_) => r.halftone = None,
                 None if r.gradient.is_some() => r.halftone = None,
@@ -1386,6 +1475,7 @@ impl FillPatch {
             self.colour = None;
         }
         self.colour = edit.colour.or(self.colour);
+        self.start = edit.start.or(self.start.take());
         self.opacity = edit.opacity.or(self.opacity);
         if let Some(h) = edit.halftone {
             match &mut self.halftone {
@@ -1405,13 +1495,16 @@ impl FillPatch {
 /// Beside Fill for a halftone on a layer that could cut it, box off (#1043).
 const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out as holes to \
      cut the dots, or change the layer to Draw to export the colour.";
-/// The same with the box ticked, and there are holes, or slots.
+/// Where the panel remembers the spacing a new halftone was given (#1055).
+const FITTED: &str = "locus.halftone.fitted";
+/// What a pen or an engraver does with the dots, or the lines (#1043).
 const DOTS_DRAWN: &str = "The dots are drawn with the pen.";
 const DOTS_OUTLINED: &str = "Each dot's outline is drawn with the pen.";
 const DOTS_ENGRAVED: &str = "The dots are engraved. Their colour isn't exported.";
 const LINES_DRAWN: &str = "The lines are drawn with the pen.";
 const LINES_OUTLINED: &str = "Each line's outline is drawn with the pen.";
 const LINES_ENGRAVED: &str = "The lines are engraved. Their colour isn't exported.";
+/// The same with the box ticked, and there are holes, or slots.
 const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
 const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
 
@@ -3397,7 +3490,16 @@ mod tests {
         let mut c = AppState::default();
         c.load(Document::new());
         c.set_tool(Tool::RectCorner);
-        for p in [(0.0, 0.0), (40.0, 30.0), (20.0, 10.0), (60.0, 50.0)] {
+        // The third rectangle is the plain region: the part of the second
+        // that the first doesn't cover is hidden by the subtract (#1054).
+        for p in [
+            (0.0, 0.0),
+            (40.0, 30.0),
+            (20.0, 10.0),
+            (60.0, 50.0),
+            (80.0, 0.0),
+            (100.0, 20.0),
+        ] {
             let p = Vec2::new(p.0, p.1);
             c.tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
         }
@@ -3442,7 +3544,7 @@ mod tests {
         c.selection
             .regions
             .selected
-            .insert(c.region_at(Vec2::new(50.0, 40.0)).unwrap());
+            .insert(c.region_at(Vec2::new(90.0, 10.0)).unwrap());
         assert!(!shows(&mut c));
         // An edit: one step, on the result only.
         let before = width(&c);

@@ -16,7 +16,7 @@ use crate::document::Document;
 use crate::entity::Geom;
 use crate::follow::Source;
 use crate::ids::{BooleanId, EntityId, LayerId};
-use crate::region_fill::interior_point;
+use crate::region_fill::{RegionFill, interior_point};
 use crate::regions::region_curves_of;
 use crate::shapes::{Outline, outlines};
 use locus_geom::{Aabb, Vec2};
@@ -745,6 +745,52 @@ pub fn covering(doc: &Document, regions: &[Region]) -> BTreeMap<usize, Area> {
         if !holes.loops.is_empty() {
             let area = regions[i].to_area();
             out.insert(i, boolean(&area, &holes, BoolOp::Union));
+        }
+    }
+    out
+}
+
+/// The booleans whose result has something **Fill over holes** could cover
+/// (#1060): a hole as `met` found it ([`Across::drawn`]), with a part that
+/// has no fill of its own. A result on a hidden layer can't be told, so it
+/// counts. `fills` is in the order of `regions`.
+#[must_use]
+pub fn fillable(
+    doc: &Document,
+    regions: &[Region],
+    fills: &[Option<RegionFill>],
+    met: &[Across],
+) -> BTreeSet<BooleanId> {
+    let hidden = |b: &Boolean| {
+        let layer = b
+            .targets
+            .first()
+            .and_then(|k| crate::regions::key_layer(doc, k));
+        layer.is_some_and(|l| !doc.layer(l).is_some_and(|l| l.visible))
+    };
+    let mut out: BTreeSet<BooleanId> = doc
+        .booleans()
+        .iter()
+        .filter(|(_, b)| b.result.is_some() && hidden(b))
+        .map(|(id, _)| *id)
+        .collect();
+    for m in met.iter().filter(|m| m.drawn) {
+        if out.contains(&m.boolean) {
+            continue;
+        }
+        let bare = regions.iter().enumerate().any(|(i, r)| {
+            r.outer.bbox().is_some_and(|b| holds(m.bbox, b))
+                && fills
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .and_then(RegionFill::painted)
+                    .is_none()
+                && result_of(doc, &r.key).is_none()
+                && crate::regions::layer_of(doc, r) == Some(m.layer)
+                && interior_point(r).is_some_and(|p| m.area.loops.iter().any(|l| l.winding(p) != 0))
+        });
+        if bare {
+            out.insert(m.boolean);
         }
     }
     out
