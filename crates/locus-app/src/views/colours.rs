@@ -390,11 +390,16 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     // egui drops the keyboard on Esc before the frame runs, so "had it a
     // frame ago" is how the box knows Esc was pressed in it.
     let had_before = ui.data(|d| d.get_temp::<bool>(id.with("had")).unwrap_or(false));
-    // The colour has changed since the box was last drawn, and not by typing
-    // here (a click in another window, an undo): what was typed is spent, and
-    // must not go on again when the box is left (#1081).
-    let shown = id.with("shown");
-    if ui.data(|d| d.get_temp::<[u8; 3]>(shown)).is_some_and(|was| was != *rgb) {
+    // A colour that is neither what the box was given last time nor what it
+    // gave back was changed by something else (a click in another window, an
+    // undo): what was typed is spent, and must not go on again when the box
+    // is left (#1081). Typing that the caller takes, holds or only previews
+    // comes back as one of the two.
+    let (seen, came) = (id.with("seen"), *rgb);
+    if ui
+        .data(|d| d.get_temp::<([u8; 3], [u8; 3])>(seen))
+        .is_some_and(|(given, gave)| came != given && came != gave)
+    {
         ui.data_mut(|d| d.remove_temp::<String>(id));
     }
     // What was typed, kept to judge when the box is left (it is dropped then).
@@ -478,7 +483,7 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
-    ui.data_mut(|d| d.insert_temp(shown, *rgb));
+    ui.data_mut(|d| d.insert_temp(seen, (came, *rgb)));
     theme::named(r, "Hex colour code")
 }
 
@@ -885,6 +890,35 @@ mod tests {
         };
         run(&ctx, vec![enter], &mut rgb);
         assert_eq!(rgb, [0xff, 0xaa, 0x00]);
+    }
+
+    /// #1081: a caller that doesn't keep the colour while it is typed (a
+    /// preview, a value held elsewhere) doesn't lose the box its text.
+    #[test]
+    fn typing_the_caller_does_not_keep_stays_in_the_box() {
+        let (ctx, run) = typing_rig();
+        const OLD: [u8; 3] = [183, 65, 14];
+        let mut rgb = OLD;
+        let id = run(&ctx, Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, vec![egui::Event::Text("00ff00".into())], &mut rgb);
+        assert_eq!(rgb, [0, 255, 0]);
+        for _ in 0..3 {
+            rgb = OLD;
+            run(&ctx, Vec::new(), &mut rgb);
+        }
+        rgb = OLD;
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&ctx, vec![enter], &mut rgb);
+        assert_eq!(rgb, [0, 255, 0]);
     }
 
     /// #808: Esc in the box puts back the colour from before typing and
