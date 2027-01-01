@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Making a colour scheme (#623): harmonies of one colour, or the colours
-//! seen in the selection or the whole drawing. The colours show before
-//! anything is saved; saving makes an ordinary scheme of the library, so
-//! nothing here touches the document.
+//! Making a colour scheme (#623, #1085): points on a colour wheel that hold
+//! a rule, or the colours seen in the selection or the whole drawing. The
+//! colours show before anything is saved; saving makes an ordinary scheme of
+//! the library, so nothing here touches the document.
 
 use crate::state::AppState;
 use crate::theme;
-use egui::Ui;
+use crate::views::colour_wheel::{self, Dot, Turned, Wheel, from_hsl, to_hsl};
+use crate::views::colours::{clean, hex_box};
+use egui::{ComboBox, RichText, TextEdit, Ui};
 use locus_doc::style::Stroke;
 use locus_doc::{EntityId, Operation};
-use locus_export::library::{LibColour, MAX_SCHEME_COLOURS};
+use locus_export::library::{LibColour, MAX_NAME, MAX_SCHEME_COLOURS};
 use locus_region::RegionKey;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,97 +22,134 @@ const SAME: u8 = 4;
 /// Channels closer together than this have no hue to speak of.
 const GREY: u8 = 8;
 
+/// The colour a maker starts from until one has been used.
+pub(super) const START: [u8; 3] = [31, 111, 209];
+
+/// The most colours that each get a point and a hex box of their own; of
+/// more, the wheel shows the most used and the one chosen.
+const OWN: usize = 16;
+
+/// Light to dark's lightness steps.
+const STEPS: [f64; 5] = [0.85, 0.68, 0.5, 0.32, 0.16];
+
 /// The names on screen, in order.
-pub(super) const HARMONIES: [(&str, Harmony); 5] = [
-    ("Opposite", Harmony::Opposite),
-    ("Neighbours", Harmony::Neighbours),
-    ("Three spaced", Harmony::Three),
-    ("Four spaced", Harmony::Four),
-    ("Light to dark", Harmony::LightToDark),
+pub(super) const RULES: [(&str, Rule); 6] = [
+    ("Opposite", Rule::Opposite),
+    ("Neighbours", Rule::Neighbours),
+    ("Three spaced", Rule::Three),
+    ("Four spaced", Rule::Four),
+    ("Light to dark", Rule::LightToDark),
+    ("Move each freely", Rule::Free),
 ];
 
-const NO_HUE: &str = "Greys, black and white have no hue, so only Light to dark can be made.";
+const NO_HUE: &str = "Greys, black and white have no hue: drag a point outwards to give it one.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Harmony {
+pub(super) enum Rule {
     Opposite,
     Neighbours,
     Three,
     Four,
     LightToDark,
+    Free,
 }
 
-/// Hue in degrees, saturation and lightness in `0..=1`.
-fn to_hsl(rgb: [u8; 3]) -> (f64, f64, f64) {
-    let [r, g, b] = rgb.map(|c| f64::from(c) / 255.0);
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let (l, d) = ((max + min) / 2.0, max - min);
-    if d == 0.0 {
-        return (0.0, 0.0, l);
+impl Rule {
+    fn name(self) -> &'static str {
+        RULES
+            .iter()
+            .find(|(_, r)| *r == self)
+            .map_or("Scheme", |(name, _)| name)
     }
-    let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let h = if max == r {
-        ((g - b) / d).rem_euclid(6.0)
-    } else if max == g {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (h * 60.0, s, l)
+
+    /// Each point's turn of the hue from the start colour.
+    fn turns(self) -> &'static [f64] {
+        match self {
+            Rule::Opposite => &[0.0, 180.0],
+            Rule::Neighbours => &[-30.0, 0.0, 30.0],
+            Rule::Three => &[0.0, 120.0, 240.0],
+            Rule::Four => &[0.0, 90.0, 180.0, 270.0],
+            Rule::LightToDark | Rule::Free => &[0.0],
+        }
+    }
+
+    /// Where the start colour sits among the points.
+    fn home(self) -> usize {
+        usize::from(self == Rule::Neighbours)
+    }
 }
 
-fn from_hsl(h: f64, s: f64, l: f64) -> [u8; 3] {
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let h = h.rem_euclid(360.0) / 60.0;
-    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let (r, g, b) = match h as u8 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
+/// One colour of the set. The hue, strength and lightness are kept beside
+/// the colour, so that at black, white or grey the hue doesn't jump to red.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Swatch {
+    h: f64,
+    s: f64,
+    l: f64,
+    pub rgb: [u8; 3],
+}
+
+impl Swatch {
+    fn at(h: f64, s: f64, l: f64) -> Self {
+        let h = h.rem_euclid(360.0);
+        Self {
+            h,
+            s,
+            l,
+            rgb: from_hsl(h, s, l),
+        }
+    }
+
+    /// A colour given as it is: a grey keeps the hue it had (`was`).
+    fn typed(rgb: [u8; 3], was: f64) -> Self {
+        let (h, s, l) = to_hsl(rgb);
+        let h = if s == 0.0 { was } else { h };
+        Self { h, s, l, rgb }
+    }
+}
+
+/// The set that `rule` makes with `p` as its point `at`, and which point
+/// `p` then is. Light to dark has one: `p` takes the step nearest its
+/// lightness, so it is in the set.
+pub(super) fn lay(rule: Rule, at: usize, p: Swatch) -> (Vec<Swatch>, usize) {
+    if rule == Rule::Free {
+        return (vec![p], 0);
+    }
+    if rule == Rule::LightToDark {
+        let near = (0..STEPS.len())
+            .min_by(|&a, &b| (STEPS[a] - p.l).abs().total_cmp(&(STEPS[b] - p.l).abs()))
+            .unwrap_or(2);
+        let shade = |(i, &step): (usize, &f64)| match i == near {
+            true => p,
+            false => Swatch::at(p.h, p.s, step),
+        };
+        return (STEPS.iter().enumerate().map(shade).collect(), near);
+    }
+    let turns = rule.turns();
+    let at = at.min(turns.len() - 1);
+    let one = |(i, &turn): (usize, &f64)| match i == at {
+        true => p,
+        false => Swatch::at(p.h + turn - turns[at], p.s, p.l),
     };
-    let m = l - c / 2.0;
-    [r, g, b].map(|v| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8)
+    (turns.iter().enumerate().map(one).collect(), at)
+}
+
+/// A click in another window keeps what was typed in a box here, as in the
+/// floating Inspector (#1081): the box is left, and gives its value, before
+/// the click can change what it shows.
+fn leaves_its_box(ui: &Ui) {
+    let away = !ui.ctx().embed_viewports() && ui.input(|i| i.viewport().focused == Some(false));
+    if away
+        && ui.ctx().text_edit_focused()
+        && let Some(id) = ui.memory(|m| m.focused())
+    {
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
 }
 
 fn is_grey(rgb: [u8; 3]) -> bool {
     let [r, g, b] = rgb;
     r.max(g).max(b) - r.min(g).min(b) < GREY
-}
-
-/// The colours of `harmony` from `base`, `base` itself among them; `None`
-/// where a grey has no hue to turn.
-pub(super) fn harmony(base: [u8; 3], harmony: Harmony) -> Option<Vec<[u8; 3]>> {
-    let (h, s, l) = to_hsl(base);
-    let turns: &[f64] = match harmony {
-        Harmony::Opposite => &[0.0, 180.0],
-        Harmony::Neighbours => &[-30.0, 0.0, 30.0],
-        Harmony::Three => &[0.0, 120.0, 240.0],
-        Harmony::Four => &[0.0, 90.0, 180.0, 270.0],
-        Harmony::LightToDark => {
-            let mut steps = [0.85, 0.68, 0.5, 0.32, 0.16];
-            // The base takes the step nearest it, so it is in the set.
-            let near = (0..steps.len())
-                .min_by(|&a, &b| (steps[a] - l).abs().total_cmp(&(steps[b] - l).abs()))
-                .unwrap_or(2);
-            steps[near] = l;
-            let shade = |(i, &step): (usize, &f64)| match i == near {
-                true => base,
-                false => from_hsl(h, s, step),
-            };
-            return Some(steps.iter().enumerate().map(shade).collect());
-        }
-    };
-    if is_grey(base) {
-        return None;
-    }
-    let turned = |&turn: &f64| match turn == 0.0 {
-        true => base,
-        false => from_hsl(h + turn, s, l),
-    };
-    Some(turns.iter().map(turned).collect())
 }
 
 /// Colours gathered from a drawing.
@@ -251,126 +290,124 @@ pub(super) enum Source {
     Drawing,
 }
 
-/// The "Make a scheme" part of the Colours pane, while it is open.
+const SOURCES: [(&str, Source); 3] = [
+    ("A colour", Source::Colour),
+    ("The selection", Source::Selection),
+    ("The drawing", Source::Drawing),
+];
+
+/// The "Make a scheme" window's contents, while it is open.
 #[derive(Debug)]
 pub(super) struct Maker {
     from: Source,
-    base: [u8; 3],
+    rule: Rule,
+    /// Every colour of the set, in the order it is saved.
+    set: Vec<Swatch>,
+    chosen: usize,
+    /// The set still follows the selection or the drawing: nothing of it
+    /// has been changed here.
+    follows: bool,
     /// What was gathered, and for which drawing and selection.
     seen: Option<(Seen, Gathered)>,
+    /// The name typed, if one was.
+    name: Option<String>,
+    wheel: Wheel,
+    /// The drawing last seen, to know when another takes its place.
+    drawing: Option<u64>,
+    /// The height of everything but the wheel, as last drawn.
+    rest: Option<f32>,
 }
 
 type Seen = (u64, bool, Vec<EntityId>, BTreeSet<RegionKey>);
 
 impl Default for Maker {
     fn default() -> Self {
-        Self {
-            from: Source::Colour,
-            base: [31, 111, 209],
-            seen: None,
-        }
+        Self::new(START)
     }
 }
 
-/// A scheme to be saved: the name it is offered and its colours.
+/// A scheme to be saved: its name and its colours.
+#[derive(Debug)]
 pub(super) struct Made {
-    pub name: &'static str,
+    pub name: String,
     pub colours: Vec<LibColour>,
 }
 
-impl Made {
-    fn new(name: &'static str, colours: &[[u8; 3]]) -> Self {
-        let colour = |&rgb: &[u8; 3]| LibColour {
-            name: String::new(),
-            rgb,
-        };
-        Self {
-            name,
-            colours: colours.iter().map(colour).collect(),
-        }
-    }
-}
-
-/// The colours as squares that only show, each named for a screen reader.
-fn preview(ui: &mut Ui, colours: &[[u8; 3]]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for (i, &c) in colours.iter().enumerate() {
-            let (rect, resp) =
-                ui.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
-            let [r, g, b] = c;
-            let fill = egui::Color32::from_rgb(r, g, b);
-            // Edged as the pane's other squares, so white and black show.
-            let edge = egui::Stroke::new(1.0, theme::tokens(ui).line);
-            ui.painter().rect_filled(rect.shrink(1.0), 3, fill);
-            ui.painter()
-                .rect_stroke(rect, 4, edge, egui::StrokeKind::Inside);
-            let resp = resp.on_hover_text(theme::hex(c));
-            theme::named(resp, &format!("Colour {}, {}", i + 1, theme::hex(c)));
-        }
-    });
-}
-
-/// "Save", named for what it saves. `room`: the library takes another.
-fn save(ui: &mut Ui, room: bool, what: &str) -> bool {
-    let b = ui
-        .add_enabled(room, egui::Button::new("Save").small())
-        .on_disabled_hover_text("There is no room for another scheme");
-    theme::named(b, &format!("Save {what} as a scheme")).clicked()
+/// What ends the panel.
+#[derive(Debug)]
+pub(super) enum Done {
+    Save(Made),
+    Cancel,
 }
 
 impl Maker {
-    /// The scheme to save, once one is asked for.
-    pub fn ui(&mut self, ui: &mut Ui, app: &AppState, room: bool) -> Option<Made> {
-        ui.horizontal_wrapped(|ui| {
-            for (from, text) in [
-                (Source::Colour, "From a colour"),
-                (Source::Selection, "From the selection"),
-                (Source::Drawing, "From the drawing"),
-            ] {
-                ui.selectable_value(&mut self.from, from, text);
-            }
-        });
-        match self.from {
-            Source::Colour => self.colour_ui(ui, room),
-            Source::Selection => self.seen_ui(ui, app, room, true),
-            Source::Drawing => self.seen_ui(ui, app, room, false),
+    /// Three spaced from `colour`.
+    pub fn new(colour: [u8; 3]) -> Self {
+        let (set, chosen) = lay(Rule::Three, 0, Swatch::typed(colour, 0.0));
+        Self {
+            from: Source::Colour,
+            rule: Rule::Three,
+            set,
+            chosen,
+            follows: false,
+            seen: None,
+            name: None,
+            wheel: Wheel::default(),
+            drawing: None,
+            rest: None,
         }
     }
 
-    fn colour_ui(&mut self, ui: &mut Ui, room: bool) -> Option<Made> {
-        ui.horizontal(|ui| {
-            ui.label("Colour");
-            let swatch = theme::swatch(ui, &mut self.base);
-            theme::named(swatch, "Colour to make a scheme from");
-            super::colours::hex_box(ui, &mut self.base);
-        });
-        let mut made = None;
-        for (name, kind) in HARMONIES {
-            let Some(colours) = harmony(self.base, kind) else {
-                continue;
-            };
-            ui.horizontal(|ui| {
-                ui.label(name);
-                if save(ui, room, name) {
-                    made = Some(Made::new(name, &colours));
-                }
-            });
-            preview(ui, &colours);
-        }
-        if is_grey(self.base) {
-            ui.weak(NO_HUE);
-        }
-        made
+    /// The chosen colour, for the next maker to start from.
+    pub fn colour(&self) -> Option<[u8; 3]> {
+        self.set.get(self.chosen).map(|p| p.rgb)
     }
 
-    fn seen_ui(
-        &mut self,
-        ui: &mut Ui,
-        app: &AppState,
-        room: bool,
-        selection: bool,
-    ) -> Option<Made> {
+    fn start_from(&mut self, from: Source) {
+        self.from = from;
+        self.follows = from != Source::Colour;
+        self.seen = None;
+        if self.set.is_empty() && from == Source::Colour {
+            self.rule = Rule::Three;
+            (self.set, self.chosen) = lay(Rule::Three, 0, Swatch::typed(START, 0.0));
+        }
+    }
+
+    /// A rule takes the chosen colour as its start.
+    fn set_rule(&mut self, rule: Rule) {
+        let Some(&p) = self.set.get(self.chosen) else {
+            return;
+        };
+        if rule == self.rule {
+            return;
+        }
+        self.rule = rule;
+        self.follows = false;
+        if rule != Rule::Free {
+            (self.set, self.chosen) = lay(rule, rule.home(), p);
+        }
+    }
+
+    /// Point `i` becomes `p`; with a rule, the others go with it.
+    fn put(&mut self, i: usize, p: Swatch) {
+        if i >= self.set.len() {
+            return;
+        }
+        self.follows = false;
+        if self.rule == Rule::Free {
+            self.set[i] = p;
+            self.chosen = i;
+        } else {
+            (self.set, self.chosen) = lay(self.rule, i, p);
+        }
+    }
+
+    /// Follows the selection or the drawing.
+    fn gather_from(&mut self, app: &AppState) {
+        if !self.follows {
+            return;
+        }
+        let selection = self.from == Source::Selection;
         let (items, areas) = match selection {
             true => (
                 app.selection.items.iter().collect(),
@@ -384,29 +421,384 @@ impl Maker {
             .seen
             .as_ref()
             .is_none_or(|(was, _)| was.1 != selection || (*was != now && !app.tools.dragging));
-        if stale {
-            self.seen = Some((now, gather(&colours_seen(app, selection))));
+        if !stale {
+            return;
         }
-        let (_, got) = self.seen.as_ref()?;
-        if got.colours.is_empty() {
-            ui.weak(match selection {
-                true => "Nothing selected shows a colour.",
-                false => "The drawing shows no colour.",
+        let got = gather(&colours_seen(app, selection));
+        self.set = got.colours.iter().map(|&c| Swatch::typed(c, 0.0)).collect();
+        self.chosen = 0;
+        self.rule = Rule::Free;
+        self.seen = Some((now, got));
+    }
+
+    /// The name the scheme gets if none is typed.
+    fn offered(&self) -> &'static str {
+        match self.from {
+            Source::Selection => "Selection",
+            Source::Drawing => "Drawing",
+            Source::Colour if self.rule == Rule::Free => "Scheme",
+            Source::Colour => self.rule.name(),
+        }
+    }
+
+    fn made(&self) -> Made {
+        let typed = self.name.as_deref().map(clean).unwrap_or_default();
+        Made {
+            name: match typed.is_empty() {
+                true => self.offered().to_owned(),
+                false => typed,
+            },
+            colours: self
+                .set
+                .iter()
+                .map(|p| LibColour {
+                    name: String::new(),
+                    rgb: p.rgb,
+                })
+                .collect(),
+        }
+    }
+
+    /// The points the wheel shows, by their place in the set.
+    fn shown(&self) -> Vec<usize> {
+        if self.rule == Rule::LightToDark {
+            return vec![self.chosen];
+        }
+        let mut shown: Vec<usize> = (0..self.set.len().min(OWN)).collect();
+        if self.chosen >= OWN {
+            shown.push(self.chosen);
+        }
+        shown
+    }
+
+    /// The window's contents; `Some` once it is to be saved or closed.
+    pub fn ui(&mut self, ui: &mut Ui, app: &AppState, room: bool) -> Option<Done> {
+        leaves_its_box(ui);
+        self.other_drawing(app.doc.generation);
+        let tall = ui.available_height();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::follow_focus_in(ui, |ui| self.panel(ui, app, room, tall))
+            })
+            .inner
+    }
+
+    /// New or Open: what came from the last drawing is gathered again.
+    fn other_drawing(&mut self, drawing: u64) {
+        if self
+            .drawing
+            .replace(drawing)
+            .is_some_and(|was| was != drawing)
+            && self.from != Source::Colour
+        {
+            self.follows = true;
+            self.seen = None;
+        }
+    }
+
+    fn panel(&mut self, ui: &mut Ui, app: &AppState, room: bool, tall: f32) -> Option<Done> {
+        let top = ui.cursor().top();
+        self.choices_ui(ui);
+        self.gather_from(app);
+        let was = self.clone_set();
+        if self.set.is_empty() {
+            ui.add_space(4.0);
+            ui.weak(match self.from {
+                Source::Selection => "Nothing selected shows a colour.",
+                _ => "The drawing shows no colour.",
             });
-            return None;
+            return ui.button("Cancel").clicked().then_some(Done::Cancel);
         }
-        preview(ui, &got.colours);
-        if got.joined > 0 {
-            ui.weak(format!("Near-identical colours joined: {}.", got.joined));
+        // The wheel takes the height the rest leaves it.
+        let side = self.rest.map_or(colour_wheel::SIZE, |rest| {
+            (tall - rest).clamp(colour_wheel::LEAST, colour_wheel::MOST)
+        });
+        let side = side.min(ui.available_width()).max(colour_wheel::LEAST);
+        let turned = self.wheel_ui(ui, side);
+        let lightness = self.slider_ui(ui);
+        self.notes_ui(ui);
+        let (typed, picked) = self.squares_ui(ui);
+        // The boxes first: a value left in one by this very press was typed
+        // before the press did anything.
+        if let Some((i, rgb)) = typed {
+            let was = self.set.get(i).map_or(0.0, |p| p.h);
+            self.put(i, Swatch::typed(rgb, was));
         }
-        if got.cut > 0 {
+        if let Some(l) = lightness
+            && let Some(&p) = self.set.get(self.chosen)
+        {
+            self.put(self.chosen, Swatch::at(p.h, p.s, l));
+        }
+        if let Some((point, to)) = turned {
+            match (to, self.set.get(point).copied()) {
+                (Some((h, s)), Some(p)) => self.put(point, Swatch::at(h, s, p.l)),
+                _ if self.rule != Rule::LightToDark => self.chosen = point,
+                _ => {}
+            }
+        }
+        if let Some(i) = picked
+            && self.rule != Rule::LightToDark
+        {
+            self.chosen = i.min(self.set.len().saturating_sub(1));
+        }
+        // The wheel was drawn before what this frame changed.
+        if was != self.clone_set() {
+            ui.ctx().request_repaint();
+        }
+        let done = self.end_ui(ui, room);
+        let rest = ui.min_rect().bottom() - top - side;
+        if self.rest.is_none_or(|was| (was - rest).abs() > 0.5) {
+            self.rest = Some(rest);
+            ui.ctx().request_repaint();
+        }
+        done
+    }
+
+    /// The chosen point and its colour, to tell whether a frame changed them.
+    fn clone_set(&self) -> (usize, Option<Swatch>, usize) {
+        (
+            self.chosen,
+            self.set.get(self.chosen).copied(),
+            self.set.len(),
+        )
+    }
+
+    fn choices_ui(&mut self, ui: &mut Ui) {
+        let (mut from, mut rule) = (None, None);
+        ui.columns(2, |cols| {
+            let ui = &mut cols[0];
+            let label = ui.label("Start from");
+            let now = SOURCES.iter().find(|(_, s)| *s == self.from);
+            let combo = ComboBox::from_id_salt("locus.colours.from")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(now.map_or("", |(name, _)| name));
+            theme::pick_one(combo, ui, |ui| {
+                for (name, source) in SOURCES {
+                    // Taking the same one again follows it afresh.
+                    if ui.selectable_label(source == self.from, name).clicked() {
+                        from = Some(source);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+            let ui = &mut cols[1];
+            let label = ui.label("Rule");
+            ui.add_enabled_ui(!self.set.is_empty(), |ui| {
+                let combo = ComboBox::from_id_salt("locus.colours.rule")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(self.rule.name());
+                theme::pick_one(combo, ui, |ui| {
+                    for (name, r) in RULES {
+                        if ui.selectable_label(r == self.rule, name).clicked() {
+                            rule = Some(r);
+                        }
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            });
+        });
+        if let Some(from) = from {
+            self.start_from(from);
+        }
+        if let Some(rule) = rule {
+            self.set_rule(rule);
+        }
+    }
+
+    /// The point chosen or moved, by its place in the set.
+    fn wheel_ui(&mut self, ui: &mut Ui, side: f32) -> Option<(usize, Option<(f64, f64)>)> {
+        let shown = self.shown();
+        let dots: Vec<Dot> = shown
+            .iter()
+            .filter_map(|&i| self.set.get(i))
+            .map(|p| Dot {
+                hue: p.h,
+                strength: p.s,
+                colour: p.rgb,
+            })
+            .collect();
+        let chosen = shown.iter().position(|&i| i == self.chosen).unwrap_or(0);
+        let (resp, turned) = ui
+            .vertical_centered(|ui| self.wheel.ui(ui, &dots, chosen, side))
+            .inner;
+        if let Some(p) = self.set.get(self.chosen) {
+            let said = format!(
+                "Colour wheel. Point {} of {}, {}, hue {:.0} degrees, strength {:.0}%",
+                self.chosen + 1,
+                self.set.len(),
+                theme::hex(p.rgb),
+                p.h,
+                p.s * 100.0
+            );
+            let on = ui.is_enabled();
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, on, said.clone()));
+            theme::named(resp, &said);
+        }
+        let Turned { point, to } = turned?;
+        shown.get(point).map(|&i| (i, to))
+    }
+
+    /// Dark to Light; the new lightness once it is moved.
+    fn slider_ui(&self, ui: &mut Ui) -> Option<f64> {
+        let mut l = self.set.get(self.chosen)?.l;
+        let mut moved = false;
+        ui.add_enabled_ui(self.rule != Rule::LightToDark, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Dark");
+                ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(60.0);
+                let resp =
+                    theme::slider(ui, egui::Slider::new(&mut l, 0.0..=1.0).show_value(false));
+                moved = resp.changed();
+                theme::named(resp, "Lightness");
+                ui.label("Light");
+            });
+        });
+        moved.then_some(l)
+    }
+
+    fn notes_ui(&self, ui: &mut Ui) {
+        let turning = !matches!(self.rule, Rule::Free | Rule::LightToDark);
+        if turning && self.colour().is_some_and(is_grey) {
+            ui.weak(NO_HUE);
+        }
+        if self.from != Source::Colour
+            && self.rule == Rule::Free
+            && let Some((_, got)) = &self.seen
+        {
+            if got.joined > 0 {
+                ui.weak(format!("Near-identical colours joined: {}.", got.joined));
+            }
+            if got.cut > 0 {
+                ui.weak(format!(
+                    "A scheme holds {MAX_SCHEME_COLOURS}: the {} least used are left out.",
+                    got.cut
+                ));
+            }
+        }
+        if self.set.len() > OWN {
             ui.weak(format!(
-                "A scheme holds {MAX_SCHEME_COLOURS}: the {} least used are left out.",
-                got.cut
+                "The wheel shows the {OWN} most used of {} colours.",
+                self.set.len()
             ));
         }
-        let name = if selection { "Selection" } else { "Drawing" };
-        save(ui, room, "these colours").then(|| Made::new(name, &got.colours))
+    }
+
+    /// The colours as squares, with a hex box each, or one box for the
+    /// chosen one where there are many. What was typed, and what was clicked.
+    fn squares_ui(&self, ui: &mut Ui) -> (Option<(usize, [u8; 3])>, Option<usize>) {
+        let (mut typed, mut picked) = (None, None);
+        let many = self.set.len() > OWN;
+        let size = if many { 18.0 } else { 28.0 };
+        let mut square = |ui: &mut Ui, i: usize, p: &Swatch| {
+            let id = egui::Id::unique(("locus.colours.made", i));
+            let colour = LibColour {
+                name: String::new(),
+                rgb: p.rgb,
+            };
+            let on = i == self.chosen;
+            let tile = theme::colour_tile(ui, id, &colour, size, on);
+            if on {
+                // Not by colour alone: the chosen one has a second ring.
+                let ring = egui::Stroke::new(1.5, ui.visuals().text_color());
+                ui.painter()
+                    .rect_stroke(tile.rect.expand(1.5), 5, ring, egui::StrokeKind::Outside);
+            }
+            let chosen = if on { ", chosen" } else { "" };
+            let said = format!("Colour {}, {}{chosen}", i + 1, theme::hex(p.rgb));
+            if theme::named(tile, &said).clicked() {
+                picked = Some(i);
+            }
+        };
+        let mut field = |ui: &mut Ui, i: usize, p: &Swatch| {
+            let mut rgb = p.rgb;
+            let hex = ui.push_id(("locus.colours.hex", many, i), |ui| hex_box(ui, &mut rgb));
+            let name = match many {
+                true => "Hex of the chosen colour".to_owned(),
+                false => format!("Hex of colour {}", i + 1),
+            };
+            theme::named(hex.inner, &name);
+            if rgb != p.rgb {
+                typed = Some((i, rgb));
+            }
+        };
+        ui.add_space(4.0);
+        if many {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for (i, p) in self.set.iter().enumerate() {
+                    square(ui, i, p);
+                }
+            });
+            // One box, whichever colour is chosen: what is typed goes to
+            // the colour it was typed for, as the choice changes after.
+            if let Some(p) = self.set.get(self.chosen) {
+                field(ui, self.chosen, p);
+            }
+        } else {
+            const CELL: f32 = 72.0;
+            let gap = ui.spacing().item_spacing.x;
+            let across = (((ui.available_width() + gap) / (CELL + gap)) as usize).max(1);
+            let shade = self.rule == Rule::LightToDark;
+            for (row, set) in self.set.chunks(across).enumerate() {
+                ui.horizontal_top(|ui| {
+                    for (n, p) in set.iter().enumerate() {
+                        let i = row * across + n;
+                        ui.vertical(|ui| {
+                            ui.set_width(CELL);
+                            square(ui, i, p);
+                            // Light to dark has one start colour; the other
+                            // shades follow from it.
+                            if shade && i != self.chosen {
+                                ui.monospace(theme::hex(p.rgb));
+                            } else {
+                                field(ui, i, p);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        (typed, picked)
+    }
+
+    fn end_ui(&mut self, ui: &mut Ui, room: bool) -> Option<Done> {
+        let mut done = None;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let label = ui.label("Name");
+            let mut name = self
+                .name
+                .clone()
+                .unwrap_or_else(|| self.offered().to_owned());
+            let field = ui.add(
+                TextEdit::singleline(&mut name)
+                    .char_limit(MAX_NAME)
+                    .desired_width(f32::INFINITY),
+            );
+            if field.changed() {
+                self.name = Some(name);
+            }
+            theme::named(field.labelled_by(label.id), "Scheme name");
+        });
+        ui.horizontal_wrapped(|ui| {
+            let save = egui::Button::new(RichText::new("Save scheme"));
+            if ui
+                .add_enabled(room, save)
+                .on_disabled_hover_text("There is no room for another scheme")
+                .clicked()
+            {
+                done = Some(Done::Save(self.made()));
+            }
+            if ui.button("Cancel").clicked() {
+                done = Some(Done::Cancel);
+            }
+        });
+        done
     }
 }
 
@@ -417,42 +809,111 @@ mod tests {
     use crate::testutil::Cleared as _;
     use crate::tool::ToolEvent;
     use crate::tools::{Pick, Tool};
+    use crate::views::colour_wheel::{past_rim, point_in};
     use locus_doc::Command;
     use locus_geom::Vec2;
 
     const RED: [u8; 3] = [255, 0, 0];
 
+    fn rgbs(rule: Rule, base: [u8; 3]) -> Vec<[u8; 3]> {
+        let (set, _) = lay(rule, rule.home(), Swatch::typed(base, 0.0));
+        set.iter().map(|p| p.rgb).collect()
+    }
+
     #[test]
-    fn harmonies_turn_the_hue_and_keep_the_base() {
+    fn rules_turn_the_hue_and_keep_the_base() {
+        assert_eq!(rgbs(Rule::Opposite, RED), [RED, [0, 255, 255]]);
+        assert_eq!(rgbs(Rule::Three, RED), [RED, [0, 255, 0], [0, 0, 255]]);
         assert_eq!(
-            harmony(RED, Harmony::Opposite).unwrap(),
-            [RED, [0, 255, 255]]
-        );
-        assert_eq!(
-            harmony(RED, Harmony::Three).unwrap(),
-            [RED, [0, 255, 0], [0, 0, 255]]
-        );
-        assert_eq!(
-            harmony(RED, Harmony::Neighbours).unwrap(),
+            rgbs(Rule::Neighbours, RED),
             [[255, 0, 128], RED, [255, 128, 0]]
         );
-        assert_eq!(harmony(RED, Harmony::Four).unwrap().len(), 4);
-        let shades = harmony(RED, Harmony::LightToDark).unwrap();
+        assert_eq!(rgbs(Rule::Four, RED).len(), 4);
+        let shades = rgbs(Rule::LightToDark, RED);
         assert_eq!(shades.len(), 5);
         assert_eq!(shades[2], RED);
         assert!(shades.windows(2).all(|w| to_hsl(w[0]).2 > to_hsl(w[1]).2));
     }
 
+    /// #1085: whichever point is moved, the others stand at the rule's turns
+    /// from it, with its strength and lightness.
     #[test]
-    fn a_grey_has_only_light_to_dark() {
-        for base in [[0, 0, 0], [255, 255, 255], [128, 130, 127]] {
-            for (_, kind) in HARMONIES {
-                let got = harmony(base, kind);
-                assert_eq!(got.is_some(), kind == Harmony::LightToDark, "{base:?}");
+    fn every_rule_holds_for_every_point_moved() {
+        for (_, rule) in RULES {
+            if matches!(rule, Rule::Free | Rule::LightToDark) {
+                continue;
             }
-            let shades = harmony(base, Harmony::LightToDark).unwrap();
-            assert!(shades.contains(&base), "{base:?}");
+            let turns = rule.turns();
+            for at in 0..turns.len() {
+                let mut m = Maker::new([31, 111, 209]);
+                m.set_rule(rule);
+                let p = Swatch::at(77.0, 0.6, 0.4);
+                m.put(at, p);
+                assert_eq!(m.set[at], p, "{rule:?} {at}");
+                for (i, q) in m.set.iter().enumerate() {
+                    let want = (77.0 + turns[i] - turns[at]).rem_euclid(360.0);
+                    assert!((q.h - want).abs() < 1e-9, "{rule:?} {at} {i}");
+                    assert_eq!((q.s, q.l), (0.6, 0.4), "{rule:?} {at} {i}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn once_round_the_wheel_gives_the_same_colours() {
+        let mut m = Maker::new([200, 120, 40]);
+        let before: Vec<_> = m.set.iter().map(|p| p.rgb).collect();
+        for _ in 0..360 {
+            let p = m.set[1];
+            m.put(1, Swatch::at(p.h + 1.0, p.s, p.l));
+        }
+        assert_eq!(m.set.iter().map(|p| p.rgb).collect::<Vec<_>>(), before);
+    }
+
+    /// #1085: black, white and grey don't turn the hue to red.
+    #[test]
+    fn greys_keep_the_hue_they_had() {
+        let mut m = Maker::new([0, 0, 255]);
+        for l in [0.0, 1.0] {
+            let p = m.set[0];
+            m.put(0, Swatch::at(p.h, p.s, l));
+            assert_eq!(m.set[0].h, 240.0);
+            m.put(0, Swatch::at(p.h, p.s, 0.5));
+            assert_eq!(m.set[0].rgb, [0, 0, 255]);
+        }
+        for grey in [[0, 0, 0], [255, 255, 255], [128, 128, 128]] {
+            m.put(0, Swatch::typed(grey, m.set[0].h));
+            assert_eq!(m.set[0].rgb, grey, "typed as given");
+            assert_eq!(m.set[0].h, 240.0);
+            // With a rule, every point is the same grey.
+            assert!(m.set.iter().all(|p| p.rgb == grey), "{:?}", m.set);
+        }
+    }
+
+    #[test]
+    fn a_typed_colour_comes_back_as_typed() {
+        let mut m = Maker::new(RED);
+        for (_, rule) in RULES {
+            m.set_rule(rule);
+            for rgb in [[1, 2, 3], [254, 1, 128], [127, 128, 127], [250, 251, 249]] {
+                let i = m.chosen;
+                let was = m.set[i].h;
+                m.put(i, Swatch::typed(rgb, was));
+                assert_eq!(m.set[m.chosen].rgb, rgb, "{rule:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn changing_the_rule_starts_from_the_chosen_colour() {
+        let mut m = Maker::new(RED);
+        m.chosen = 2;
+        m.set_rule(Rule::Neighbours);
+        assert_eq!((m.chosen, m.set[1].rgb), (1, [0, 0, 255]));
+        m.set_rule(Rule::Free);
+        let before = m.set.clone();
+        m.put(0, Swatch::at(10.0, 1.0, 0.5));
+        assert_eq!(&m.set[1..], &before[1..], "only the one moved");
     }
 
     #[test]
@@ -565,23 +1026,390 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_maker_draws_each_source() {
-        let app = AppState::default();
-        let mut m = Maker::default();
-        let ctx = egui::Context::default();
-        for (from, base) in [
-            (Source::Colour, RED),
-            (Source::Colour, [0, 0, 0]),
-            (Source::Selection, RED),
-            (Source::Drawing, RED),
-        ] {
-            (m.from, m.base) = (from, base);
-            let _ = ctx
-                .run_ui(egui::RawInput::default(), |ui| {
-                    assert!(m.ui(ui, &app, true).is_none());
+    /// The panel alone on a screen, driven by pointer and keys.
+    struct Bench {
+        ctx: egui::Context,
+        maker: Maker,
+        app: AppState,
+        done: Option<Done>,
+        clock: f64,
+        size: egui::Vec2,
+    }
+
+    impl Bench {
+        fn new(maker: Maker, app: AppState) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut bench = Self {
+                ctx,
+                maker,
+                app,
+                done: None,
+                clock: 0.0,
+                size: egui::vec2(320.0, 1400.0),
+            };
+            bench.settle();
+            bench
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.clock += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.clock),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            self.ctx
+                .run_ui(input, |ui| {
+                    if let Some(done) = self.maker.ui(ui, &self.app, true) {
+                        self.done = Some(done);
+                    }
                 })
-                .cleared();
+                .cleared()
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+        }
+
+        /// Where the control a screen reader calls `name…` is.
+        fn find(&mut self, name: &str) -> Option<egui::Rect> {
+            let out = self.frame(Vec::new());
+            let tree = out.platform_output.accesskit_update.unwrap();
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.label().is_some_and(|l| l.starts_with(name)))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| {
+                    egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+        }
+
+        fn rect(&mut self, name: &str) -> egui::Rect {
+            self.find(name).unwrap_or_else(|| panic!("no {name}"))
+        }
+
+        fn button(&mut self, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+
+        fn down(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.button(pos, egui::PointerButton::Primary, true);
+        }
+
+        fn move_to(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(Vec::new());
+        }
+
+        fn up(&mut self, pos: egui::Pos2) {
+            self.button(pos, egui::PointerButton::Primary, false);
+            self.settle();
+        }
+
+        fn click(&mut self, name: &str) {
+            let at = self.rect(name).center();
+            self.down(at);
+            self.up(at);
+        }
+
+        fn hues(&self) -> Vec<f64> {
+            self.maker.set.iter().map(|p| p.h.round()).collect()
+        }
+    }
+
+    #[test]
+    fn a_point_is_dragged_and_only_its_own_release_ends_it() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        let wheel = b.rect("Colour wheel");
+        let (from, to) = (point_in(wheel, 0.0, 1.0), point_in(wheel, 90.0, 0.5));
+        b.down(from);
+        assert_eq!(
+            b.hues(),
+            [0.0, 120.0, 240.0],
+            "a press on a point moves nothing"
+        );
+        b.move_to(point_in(wheel, 45.0, 0.8));
+        // Another button pressed and let go in the middle of the drag.
+        for pressed in [true, false] {
+            b.button(to, egui::PointerButton::Middle, pressed);
+        }
+        assert!(b.maker.wheel.dragging());
+        b.move_to(to);
+        assert_eq!(b.hues(), [90.0, 210.0, 330.0]);
+        assert!(
+            (b.maker.set[0].s - 0.5).abs() < 0.02,
+            "{:?}",
+            b.maker.set[0]
+        );
+        // Past the rim it stays at the rim, and a release out there ends it.
+        let out = past_rim(wheel, 180.0);
+        b.move_to(out);
+        assert_eq!(b.maker.set[0].s, 1.0);
+        let off = egui::pos2(900.0, 900.0);
+        b.move_to(off);
+        b.up(off);
+        assert!(!b.maker.wheel.dragging());
+        let left = b.hues();
+        b.move_to(from);
+        assert_eq!(b.hues(), left, "nothing follows after the release");
+    }
+
+    #[test]
+    fn a_press_away_from_the_points_takes_the_chosen_one_there() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        let wheel = b.rect("Colour wheel");
+        let at = point_in(wheel, 60.0, 0.6);
+        b.down(at);
+        b.up(at);
+        assert_eq!(b.hues(), [60.0, 180.0, 300.0]);
+        // The corners round the disc do nothing.
+        let corner = wheel.left_top() + egui::vec2(2.0, 2.0);
+        b.down(corner);
+        b.up(corner);
+        assert_eq!(b.hues(), [60.0, 180.0, 300.0]);
+    }
+
+    #[test]
+    fn the_wheels_arrows_turn_and_strengthen() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        let wheel = b.rect("Colour wheel");
+        let at = point_in(wheel, 0.0, 1.0);
+        b.down(at);
+        b.up(at);
+        for (key, modifiers) in [
+            (egui::Key::ArrowRight, egui::Modifiers::NONE),
+            (egui::Key::ArrowRight, egui::Modifiers::SHIFT),
+            (egui::Key::ArrowDown, egui::Modifiers::SHIFT),
+        ] {
+            b.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            b.settle();
+        }
+        assert_eq!(b.hues(), [16.0, 136.0, 256.0]);
+        assert!((b.maker.set[0].s - 0.9).abs() < 1e-9);
+    }
+
+    /// #1085: one click on Save takes a hex value that wasn't finished.
+    #[test]
+    fn save_takes_the_value_left_in_a_hex_box() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        b.click("Hex of colour 2");
+        b.frame(vec![egui::Event::Text("#fa0".to_owned())]);
+        assert_eq!(b.maker.set[1].rgb, [0, 255, 0], "three digits wait");
+        b.click("Save scheme");
+        let Some(Done::Save(made)) = b.done.take() else {
+            panic!("nothing saved");
+        };
+        assert_eq!(made.name, "Three spaced");
+        assert_eq!(made.colours[1].rgb, [0xff, 0xaa, 0x00]);
+    }
+
+    /// A drawing with `n` filled squares, each its own colour.
+    fn squares(n: u8, step: u8) -> AppState {
+        let mut app = AppState::default();
+        for i in 0..n {
+            let x = f64::from(i) * 20.0;
+            draw(&mut app, (x, 0.0), (x + 10.0, 10.0));
+        }
+        app.rebuild();
+        for i in 0..n {
+            let region = app
+                .region_at(Vec2::new(f64::from(i) * 20.0 + 5.0, 5.0))
+                .unwrap();
+            assert!(app.apply_reporting(&Command::SetRegionFill {
+                regions: vec![region],
+                fill: Some(locus_doc::region_fill::RegionFill::colour([
+                    255,
+                    i * step,
+                    0
+                ])),
+            }));
+            app.rebuild();
+        }
+        app
+    }
+
+    #[test]
+    fn the_drawing_fills_the_wheel_until_a_point_is_moved() {
+        let mut m = Maker::new(RED);
+        m.start_from(Source::Drawing);
+        let mut b = Bench::new(m, squares(3, 40));
+        let found = b.maker.set.len();
+        assert!(found >= 3 && b.maker.follows);
+        assert_eq!(b.maker.rule, Rule::Free);
+        let wheel = b.rect("Colour wheel");
+        let at = point_in(wheel, 200.0, 0.4);
+        b.down(at);
+        b.up(at);
+        assert!(!b.maker.follows);
+        assert_eq!(b.maker.set.len(), found);
+        assert_eq!(b.maker.offered(), "Drawing");
+        b.click("Save scheme");
+        assert!(matches!(b.done, Some(Done::Save(m)) if m.colours.len() == found));
+    }
+
+    #[test]
+    fn an_empty_selection_offers_no_save() {
+        let mut m = Maker::new(RED);
+        m.start_from(Source::Selection);
+        let mut b = Bench::new(m, AppState::default());
+        assert!(b.find("Save scheme").is_none());
+        assert!(b.find("Colour wheel").is_none());
+        b.click("Cancel");
+        assert!(matches!(b.done, Some(Done::Cancel)));
+    }
+
+    /// `n` colours, none near another, as if gathered.
+    fn many(n: usize) -> Maker {
+        let mut m = Maker::new(RED);
+        m.rule = Rule::Free;
+        m.set = (0..n)
+            .map(|i| Swatch::typed([(i % 16) as u8 * 16, (i / 16) as u8 * 16, 90], 0.0))
+            .collect();
+        m.chosen = 0;
+        m
+    }
+
+    #[test]
+    fn over_sixteen_colours_show_one_hex_box_and_are_all_saved() {
+        for n in [17, 256] {
+            let mut b = Bench::new(many(n), AppState::default());
+            assert_eq!(b.maker.shown().len(), 16, "{n}");
+            assert!(b.find("Hex of colour 1").is_none());
+            assert!(b.find("Hex of the chosen colour").is_some());
+            b.click("Colour 17, ");
+            assert_eq!(b.maker.chosen, 16);
+            assert_eq!(b.maker.shown().len(), 17, "the chosen one too");
+            b.click("Save scheme");
+            assert!(matches!(&b.done, Some(Done::Save(m)) if m.colours.len() == n));
+        }
+    }
+
+    /// A value typed for one colour goes to it, though the press that ends
+    /// the typing chooses another.
+    #[test]
+    fn a_value_typed_goes_to_the_colour_it_was_typed_for() {
+        let mut b = Bench::new(many(20), AppState::default());
+        b.click("Hex of the chosen colour");
+        b.frame(vec![egui::Event::Text("#fa0".to_owned())]);
+        b.click("Colour 3, ");
+        assert_eq!(b.maker.set[0].rgb, [0xff, 0xaa, 0x00]);
+        assert_eq!(b.maker.chosen, 2);
+        assert_eq!(b.maker.set[2].rgb, [32, 0, 90]);
+    }
+
+    /// #1085: New or Open with the window open gathers the colours again.
+    #[test]
+    fn another_drawing_is_gathered_again() {
+        let mut m = Maker::new(RED);
+        m.start_from(Source::Drawing);
+        let mut b = Bench::new(m, squares(3, 40));
+        let p = b.maker.set[0];
+        b.maker.put(0, p);
+        assert!(!b.maker.follows);
+        b.app.load(locus_doc::Document::new());
+        b.app.rebuild();
+        b.settle();
+        assert!(
+            b.maker.follows && b.maker.set.is_empty(),
+            "{:?}",
+            b.maker.set
+        );
+        // A colour of one's own is not the drawing's: it stays.
+        let mut b = Bench::new(Maker::new(RED), squares(1, 40));
+        b.app.load(locus_doc::Document::new());
+        b.settle();
+        assert_eq!(b.maker.set.len(), 3);
+    }
+
+    #[test]
+    fn a_short_window_makes_the_wheel_smaller_before_it_scrolls() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        let side = |b: &mut Bench| b.rect("Colour wheel").width();
+        b.size = egui::vec2(440.0, 540.0);
+        b.settle();
+        let opened = side(&mut b);
+        assert!(opened >= 220.0, "{opened}");
+        assert!(b.rect("Save scheme").max.y <= 540.0);
+        b.size.y = 440.0;
+        b.settle();
+        assert!(side(&mut b) < opened);
+        assert!(b.rect("Save scheme").max.y <= 440.0);
+        b.size.y = 800.0;
+        b.settle();
+        assert!(side(&mut b) > opened);
+    }
+
+    /// #1081's rule in the window: a value left in a box stays when another
+    /// window is used.
+    #[test]
+    fn a_typed_value_stays_when_another_window_is_clicked() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        b.ctx.set_embed_viewports(false);
+        b.click("Hex of colour 1");
+        b.frame(vec![egui::Event::Text("#fa0".to_owned())]);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, b.size)),
+            focused: false,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(false);
+        let _ = b
+            .ctx
+            .run_ui(input, |ui| {
+                b.maker.ui(ui, &b.app, true);
+            })
+            .cleared();
+        assert_eq!(b.maker.set[0].rgb, [0xff, 0xaa, 0x00]);
+    }
+
+    /// Not a test: a frame of the panel with a full scheme. Run in release
+    /// with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stdout)]
+    fn time_a_full_panel() {
+        for n in [3, 256] {
+            let mut b = Bench::new(many(n), AppState::default());
+            let mut ms: Vec<f64> = (0..101)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let out = b.frame(Vec::new());
+                    std::hint::black_box(b.ctx.tessellate(out.shapes, 1.0));
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "panel of {n}: median {:.2} ms, worst {:.2} ms",
+                ms[50], ms[100]
+            );
         }
     }
 }
