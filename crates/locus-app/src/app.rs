@@ -2925,16 +2925,16 @@ mod clicks {
         assert_eq!(steps(&rig), before + 1);
     }
 
-    /// #1070: Esc in the box still puts the old colour back, and nothing is
-    /// left to apply.
+    /// #1070 leaves Esc as it was: it shuts the colour pop-up before the box
+    /// sees it, and the typed colour stays (#1073).
     #[test]
-    fn esc_in_the_hex_box_holds_nothing() {
+    fn esc_shuts_the_colour_pop_up_and_the_typed_colour_stays() {
         let (mut rig, keys, before) = held_fill();
         rig.key(egui::Key::Escape, Modifiers::NONE);
         let at = empty_canvas(&rig);
         rig.click(at);
-        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK));
-        assert_eq!(steps(&rig), before);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(steps(&rig), before + 1);
         assert!(rig.app.state.tools.held.is_empty());
     }
 
