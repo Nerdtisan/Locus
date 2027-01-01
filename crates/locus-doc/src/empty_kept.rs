@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use locus_geom::Aabb;
+use locus_geom::{Aabb, Vec2};
 use locus_region::{Curve, Region, RegionKey, Shape};
 
 use crate::command::Patch;
@@ -40,7 +40,25 @@ struct Filled {
 }
 
 /// The pieces that must be given "no fill" after the applied patches `step`.
+/// The patches are taken back and put on again; `doc` is left as it was.
 pub(crate) fn kept_empty(
+    doc: &mut Document,
+    step: &[Patch],
+    cache: &mut RegionCache,
+) -> Vec<(RegionKey, RegionFill)> {
+    #[cfg(test)]
+    let whole = tests::WHOLE
+        .get()
+        .then(|| crate::file::save(doc).unwrap_or_default());
+    let out = judge(doc, step, cache);
+    #[cfg(test)]
+    if let Some(whole) = whole {
+        assert_eq!(crate::file::save(doc).unwrap_or_default(), whole);
+    }
+    out
+}
+
+fn judge(
     doc: &mut Document,
     step: &[Patch],
     cache: &mut RegionCache,
@@ -121,44 +139,26 @@ pub(crate) fn kept_empty(
         return Vec::new();
     }
 
+    let around: Vec<Aabb> = filled.iter().map(|f| f.around).collect();
     let after = regions_among(doc, close.into_iter().map(|c| c.0).collect());
-    let live: BTreeSet<&RegionKey> = after.iter().map(|r| &r.key).collect();
-    let split: Vec<&Filled> = filled.iter().filter(|f| !live.contains(&f.key)).collect();
-    if split.is_empty() {
+    if painted_pieces(doc, &after, &filled, &candidates).is_empty() {
         return Vec::new();
     }
-    let fills = painting(doc, &after, &candidates);
-    // The painted pieces of split fills, each with points inside it.
-    let pieces: Vec<_> = after
-        .iter()
-        .zip(&fills)
-        .filter(|(r, fill)| {
-            fill.as_ref().is_some_and(|f| f.painted().is_some())
-                && !doc.region_fills.contains_key(&r.key)
-        })
-        .filter_map(|(r, _)| {
-            let layer = layer_of(doc, r);
-            // One point would not do: a hole broken open makes one piece of
-            // the hole and what was round it.
-            let points = inner_points(r);
-            let inside = !points.is_empty()
-                && points.iter().all(|&p| {
-                    split
-                        .iter()
-                        .any(|f| f.layer == layer && f.outline.contains(p))
-                });
-            inside.then_some((r, layer, points))
-        })
-        .collect();
+    // A key numbers the areas with the same sides among the curves looked
+    // at, so the drawing as it is must be searched as widely as the drawing
+    // as it was, or one area goes by two keys (#1071).
+    let after = regions_among(doc, spanning(now, &around));
+    let pieces = painted_pieces(doc, &after, &filled, &candidates);
     if pieces.is_empty() {
         return Vec::new();
     }
 
     // What was where each piece is.
-    let around: Vec<Aabb> = filled.iter().map(|f| f.around).collect();
     for p in step.iter().rev() {
         p.set(doc, false);
     }
+    #[cfg(test)]
+    tests::WIDER.set(tests::WIDER.get() + 1);
     let before = regions_among(doc, spanning(was, &around));
     let painted = painting(doc, &before, &candidates);
     // Read now: the edit may delete the curves that say a layer.
@@ -178,12 +178,47 @@ pub(crate) fn kept_empty(
                         .zip(&painted)
                         .zip(&layers)
                         .find(|((b, _), l)| *l == layer && b.contains(p))
-                        .is_some_and(|((_, f), _)| {
-                            f.as_ref().is_none_or(|f| f.painted().is_none())
-                        })
+                        .is_some_and(|((_, f), _)| f.as_ref().is_none_or(|f| f.painted().is_none()))
                 })
         })
         .map(|(r, _, _)| (r.key.clone(), RegionFill::unfilled()))
+        .collect()
+}
+
+/// The painted pieces of the fills that no longer have an area of their own
+/// among `after`, each with points inside it.
+fn painted_pieces<'a>(
+    doc: &Document,
+    after: &'a [Region],
+    filled: &[Filled],
+    candidates: &BTreeSet<RegionKey>,
+) -> Vec<(&'a Region, Option<LayerId>, Vec<Vec2>)> {
+    let live: BTreeSet<&RegionKey> = after.iter().map(|r| &r.key).collect();
+    let split: Vec<&Filled> = filled.iter().filter(|f| !live.contains(&f.key)).collect();
+    if split.is_empty() {
+        return Vec::new();
+    }
+    let fills = painting(doc, after, candidates);
+    after
+        .iter()
+        .zip(&fills)
+        .filter(|(r, fill)| {
+            fill.as_ref().is_some_and(|f| f.painted().is_some())
+                && !doc.region_fills.contains_key(&r.key)
+        })
+        .filter_map(|(r, _)| {
+            let layer = layer_of(doc, r);
+            // One point would not do: a hole broken open makes one piece of
+            // the hole and what was round it.
+            let points = inner_points(r);
+            let inside = !points.is_empty()
+                && points.iter().all(|&p| {
+                    split
+                        .iter()
+                        .any(|f| f.layer == layer && f.outline.contains(p))
+                });
+            inside.then_some((r, layer, points))
+        })
         .collect()
 }
 
@@ -432,6 +467,10 @@ mod tests {
     thread_local! {
         /// Look at every painted fill and search whatever the edit changed.
         pub(super) static BROAD: Cell<bool> = const { Cell::new(false) };
+        /// Check that the search leaves the file it would save as it was.
+        pub(super) static WHOLE: Cell<bool> = const { Cell::new(false) };
+        /// How often the drawing as it was has been searched wider.
+        pub(super) static WIDER: Cell<usize> = const { Cell::new(0) };
     }
 
     /// What the random edits do, and each must be seen to happen.
@@ -723,6 +762,8 @@ mod tests {
     fn a_drag_over_a_triangle_reaching_outside_keeps_their_overlap_empty() {
         let edit = |kind, a, b, which| Edit { kind, a, b, which };
         let mut s = start();
+        WHOLE.set(true);
+        WIDER.set(0);
         for e in [
             edit(3, (1, 0), (0, 0), 26),
             edit(8, (13, 0), (0, 0), 8),
@@ -731,6 +772,8 @@ mod tests {
         ] {
             run(&mut s, e);
         }
+        assert!(WIDER.get() > 0);
+        WHOLE.set(false);
         assert_eq!(stored(&s, &[43, 46, 50, 51]), Some(&RegionFill::unfilled()));
     }
 
@@ -745,13 +788,20 @@ mod tests {
         assert!(joined(&mut s, layer, &corners(4.0, 34.0, 20.0, 12.0)));
         assert!(fill(&mut s, Vec2::new(14.0, 40.0)));
         let from = Vec2::new(4.0, 34.0);
-        let mut ids = s.document().entities().iter().map(|(id, _)| id);
-        let corner = ids
+        let corner = s
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
             .find(|&id| s.document().point_pos(id) == Some(from))
             .unwrap();
+        WHOLE.set(true);
+        WIDER.set(0);
         s.begin_drag(corner).unwrap();
         s.drag_to(Vec2::ZERO).unwrap();
         s.end_drag().unwrap();
+        assert!(WIDER.get() > 0);
+        WHOLE.set(false);
         let overlap = Vec2::new(3.0, 7.5);
         let key = s
             .regions()
@@ -763,6 +813,31 @@ mod tests {
             s.document().region_fills.get(&key),
             Some(&RegionFill::unfilled())
         );
+    }
+
+    /// #1071, as the random test found it: the pieces of an area must go by
+    /// the same keys before and after.
+    #[test]
+    fn an_area_goes_by_one_key_before_and_after() {
+        let edit = |kind, a, b, which| Edit { kind, a, b, which };
+        let (mut narrow, mut broad) = (start(), start());
+        for e in [
+            edit(9, (4, 0), (0, 0), 0),
+            edit(10, (16, 9), (0, 4), 187),
+            edit(0, (-1, 6), (-1, 0), 0),
+            edit(8, (-1, 4), (0, 0), 208),
+            edit(0, (0, 0), (0, 1), 0),
+            edit(10, (11, 1), (0, 4), 19),
+            edit(14, (0, 0), (0, 0), 84),
+            edit(3, (0, 5), (0, 0), 9),
+            edit(12, (0, 0), (0, 0), 172),
+        ] {
+            run(&mut narrow, e);
+            BROAD.set(true);
+            run(&mut broad, e);
+            BROAD.set(false);
+            assert_eq!(saved(&narrow), saved(&broad), "after {e:?}");
+        }
     }
 
     /// Starting from what an edit changed finds what looking at every fill
