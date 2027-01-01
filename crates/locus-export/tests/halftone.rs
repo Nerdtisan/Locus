@@ -64,6 +64,73 @@ fn set_operation(ed: &mut Editor, op: Operation) {
     .unwrap();
 }
 
+fn for_machine(ed: &Editor, id: &str) -> locus_export::Prepared {
+    let p = locus_export::profile::find(id, &[]).unwrap();
+    locus_export::prepare_for(ed.document(), false, Some(&p))
+}
+
+/// #1078: a machine whose file keeps colours keeps halftones, the same dots
+/// as with no machine.
+#[test]
+fn a_cutters_and_a_lasers_svg_have_the_dots() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let plain = locus_export::prepare_for(ed.document(), false, None).model;
+    for id in ["cricut", "lightburn", "silhouette-designer-plus"] {
+        let made = for_machine(&ed, id);
+        assert_eq!(made.model.fills, plain.fills, "{id}");
+        assert!(made.model.halftones_dropped.is_empty(), "{id}");
+        assert!(text(to_svg_model(&made.model)).contains("#c80000"), "{id}");
+    }
+}
+
+#[test]
+fn the_cricut_halftone_matches_its_golden() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(4.0));
+    let got = text(to_svg_model(&for_machine(&ed, "cricut").model)).replace("\r\n", "\n");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cricut_halftone.svg");
+    if std::env::var_os("LOCUS_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(got, want);
+}
+
+/// A format of lines only still says it can't have them.
+#[test]
+fn a_cutters_dxf_leaves_the_dots_out_and_says_so() {
+    let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let made = for_machine(&ed, "silhouette-basic-12");
+    assert_eq!(made.model.lost_halftones("dxf", None).len(), 1);
+    assert!(made.model.fills.iter().all(|f| f.halftone.is_none()));
+}
+
+/// With its outline switched off, a halftone's dots still go out.
+#[test]
+fn a_halftone_with_no_stroke_still_goes_to_a_cutter() {
+    let mut ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(2.0));
+    let ids: Vec<_> = ed.document().entities().iter().map(|(id, _)| id).collect();
+    ed.apply(&Command::SetStyle {
+        entities: ids,
+        patch: locus_doc::StylePatch {
+            stroke_on: Some(false),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let made = for_machine(&ed, "cricut");
+    assert!(
+        made.model
+            .fills
+            .iter()
+            .any(|f| !f.filled_paths().is_empty())
+    );
+    let said: Vec<_> = made.report.issues.iter().map(|i| &i.message).collect();
+    assert!(!said.iter().any(|m| m.contains("othing")), "{said:?}");
+}
+
 fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -140,10 +207,18 @@ fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
             Default::default(),
             LeaveOut::AtTheEdge,
         );
-        if profile.is_machine() || !profile.keeps_fills() {
+        // A pen plotter draws the dots (#1043).
+        let drawn = profile.plot_pen().is_some();
+        // A file that keeps colours has them (#1078).
+        if !drawn && profile.keeps_fills() {
+            assert_eq!(lost(&prepared.model, "svg"), 0, "{}", profile.id);
+            assert!(
+                text(to_svg_model(&prepared.model)).contains("#c80000"),
+                "{}",
+                profile.id
+            );
+        } else {
             assert!(prepared.model.fills.is_empty(), "{}", profile.id);
-            // A pen plotter draws the dots (#1043).
-            let drawn = profile.plot_pen().is_some();
             assert_eq!(
                 lost(&prepared.model, "svg"),
                 usize::from(!drawn),
