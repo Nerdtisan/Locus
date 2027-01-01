@@ -651,8 +651,8 @@ impl Maker {
             ui.horizontal(|ui| {
                 ui.label("Dark");
                 ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(60.0);
-                let slider = egui::Slider::new(&mut l, 0.0..=1.0).show_value(false);
-                let resp = theme::slider(ui, slider);
+                let resp =
+                    theme::slider(ui, egui::Slider::new(&mut l, 0.0..=1.0).show_value(false));
                 moved = resp.changed();
                 theme::named(resp, "Lightness");
                 ui.label("Light");
