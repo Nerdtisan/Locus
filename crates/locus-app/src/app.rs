@@ -3332,6 +3332,53 @@ mod clicks {
         }
     }
 
+    /// #1070, #623: a scheme colour clicked while a Hex value is typed goes
+    /// on top of it: the typed colour first, each once, to the selected shape.
+    #[test]
+    fn a_scheme_colour_clicked_with_a_typed_one_held_wins() {
+        const PICKED: [u8; 3] = [0x2e, 0x9e, 0x44];
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .settings
+            .library
+            .schemes
+            .push(locus_export::library::LibScheme {
+                uid: 1,
+                name: "Greens".to_owned(),
+                colours: vec![locus_export::library::LibColour {
+                    name: String::new(),
+                    rgb: PICKED,
+                }],
+            });
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..8 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        type_colour(&mut rig, "Fill colour");
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not applied yet");
+        let tile = control(&mut rig, "Colour 1, #2e9e44");
+        assert!(
+            !matches!(rig.ctx.layer_id_at(tile), Some(l) if l.order == egui::Order::Foreground),
+            "the colour pop-up covers the tile"
+        );
+        rig.click(tile);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(PICKED));
+        assert_eq!(fill_of(&rig, &keys[1]), Some(BLACK));
+        assert_eq!(steps(&rig), before + 2);
+        rig.app.state.undo();
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+    }
+
     /// #891: at half width the Select tool's line is a whole sentence.
     #[test]
     fn the_select_hint_is_whole_at_half_width() {

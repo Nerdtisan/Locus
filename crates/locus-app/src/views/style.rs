@@ -1466,6 +1466,9 @@ impl AppState {
     /// (SPEC §11). With nothing selected an outline colour becomes the
     /// current style's.
     pub(crate) fn apply_scheme_colour(&mut self, rgb: [u8; 3], stroke: bool) {
+        // A typed value not yet applied came first (#1070): left waiting, it
+        // would go on top of this colour.
+        self.flush_held_edits();
         let doc = self.doc.sketcher.document();
         let mut ids = styled(doc, &self.selected());
         if stroke {
