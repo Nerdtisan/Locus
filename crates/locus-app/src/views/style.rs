@@ -6,7 +6,9 @@
 //!
 //! Edits to the selection are held until the pointer is released and no
 //! field has focus, then applied as one `SetStyle` command, so dragging a
-//! value or a colour is one undo step (SPEC §11). A mixed selection shows
+//! value or a colour is one undo step (SPEC §11). An edit still held when the
+//! selection moves on, or when the drawing is saved, exported or undone, is
+//! applied to what it was made on (#1070). A mixed selection shows
 //! "—" for a field its objects don't share; editing it sets that field on
 //! all of them and leaves the others alone.
 
@@ -338,9 +340,84 @@ fn on_machine_layer(doc: &Document, ids: &[EntityId]) -> bool {
     })
 }
 
-pub(crate) const PENDING: &str = "locus.style.pending";
-/// A held edit of boolean results' outline style (#602).
-const RESULT_PENDING: &str = "locus.result_style.pending";
+/// Inspector edits not yet applied, each with what it was made on (#1070):
+/// they outlast the selection, and go with the drawing.
+#[derive(Debug, Default)]
+pub(crate) struct HeldEdits {
+    /// Line style of selected curves.
+    style: Option<(Vec<EntityId>, StylePatch)>,
+    /// Outline style of boolean results (#602).
+    outline: Option<(Vec<locus_doc::BooleanId>, StylePatch)>,
+    /// Fill of selected regions (#451).
+    fill: Option<(Vec<RegionKey>, FillPatch)>,
+    /// When the recovery copy found the newest held edit waiting, in egui's
+    /// time; `None` again once a held edit changes.
+    since: Option<f64>,
+}
+
+/// Seconds a held edit waits, unchanged, before the recovery copy and the
+/// autosave take it (#1070).
+const HELD_WAIT: f64 = 5.0;
+
+impl HeldEdits {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.style.is_none() && self.outline.is_none() && self.fill.is_none()
+    }
+
+    /// The line style held for exactly `ids`, for the canvas to preview.
+    pub(crate) fn style_for(&self, ids: &[EntityId]) -> Option<&StylePatch> {
+        self.style
+            .as_ref()
+            .filter(|(of, _)| of == ids)
+            .map(|(_, p)| p)
+    }
+}
+
+/// An edit and what it was made on.
+type Held<K, P> = Option<(Vec<K>, P)>;
+
+/// The edit held in `slot` for `ids`, or none of one.
+fn held_for<K: PartialEq, P: Clone + Default>(slot: &Held<K, P>, ids: &[K]) -> P {
+    slot.as_ref()
+        .filter(|(of, _)| of == ids)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default()
+}
+
+/// Holds `pending` for `ids` in `slot`, and says what to apply now: first
+/// another selection's edit that this one would replace, then this one once
+/// `settled`. With nothing pending another selection's edit is left for
+/// [`AppState::flush_left_edits`], never dropped (#1070).
+fn hold<K: PartialEq, P: PartialEq>(
+    ctx: &egui::Context,
+    since: &mut Option<f64>,
+    slot: &mut Held<K, P>,
+    ids: Vec<K>,
+    pending: Option<P>,
+    settled: bool,
+) -> [Held<K, P>; 2] {
+    let theirs = slot.as_ref().is_some_and(|(of, _)| *of != ids);
+    let Some(pending) = pending else {
+        if theirs {
+            ctx.request_repaint();
+        } else {
+            *slot = None;
+        }
+        return [None, None];
+    };
+    let first = if theirs { slot.take() } else { None };
+    if settled {
+        *slot = None;
+        [first, Some((ids, pending))]
+    } else {
+        // The wait starts again with each change.
+        if !matches!(slot, Some((of, p)) if *of == ids && *p == pending) {
+            *since = None;
+        }
+        *slot = Some((ids, pending));
+        [first, None]
+    }
+}
 
 /// Whose line settings a selection of curves stands for (#878). With Keep
 /// sources off a joined shape draws its outline itself, not its sources.
@@ -455,13 +532,8 @@ impl AppState {
         let (reaches, split, overlaps) = self.path_facts(&own);
         let doc = self.doc.sketcher.document();
         let keeps = doc.keeps_overlaps();
-        let key = egui::Id::unique(PENDING);
         // A held edit only belongs to the selection it was made on.
-        let mut pending: StylePatch = ui
-            .data(|d| d.get_temp::<(Vec<EntityId>, StylePatch)>(key))
-            .filter(|(sel, _)| *sel == ids)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
+        let mut pending: StylePatch = held_for(&self.tools.held.style, &ids);
         let shown = Shared::of(&styles).with(&pending);
         let size = self.brush_size_target();
         let ask = super::brush_ui::row(ui, doc, &shown, size.as_ref(), Some(edit_all));
@@ -567,13 +639,17 @@ impl AppState {
         if let Some(preset) = scaled {
             self.apply_scaled_strokes(&ids, &preset);
         }
-        if !pending.is_empty() && settled {
-            ui.data_mut(|d| d.remove::<(Vec<EntityId>, StylePatch)>(key));
-            self.apply_style_patch(&ids, pending);
-        } else if pending.is_empty() {
-            ui.data_mut(|d| d.remove::<(Vec<EntityId>, StylePatch)>(key));
-        } else {
-            ui.data_mut(|d| d.insert_temp(key, (ids, pending)));
+        let pending = (!pending.is_empty()).then_some(pending);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.style,
+            ids,
+            pending,
+            settled,
+        );
+        for (ids, patch) in now.into_iter().flatten() {
+            self.apply_held_style(ids, patch);
         }
         if let Some((id, v)) = switch {
             self.apply_reporting(&Command::SetLayerProps {
@@ -590,6 +666,17 @@ impl AppState {
     /// results among the selected regions, with the same fields as an
     /// object's style, held until settled like them, then one undo step.
     pub(crate) fn result_style_ui(&mut self, ui: &mut Ui, lib: &mut Library) {
+        let ids = self.selected_results();
+        if ids.is_empty() {
+            return;
+        }
+        ui.separator();
+        crate::views::properties::section(ui, "Outline", |_| {});
+        self.outline_fields(ui, &ids, lib);
+    }
+
+    /// The boolean results among the selected regions.
+    fn selected_results(&self) -> Vec<locus_doc::BooleanId> {
         let doc = self.doc.sketcher.document();
         let mut ids: Vec<locus_doc::BooleanId> = self
             .selection
@@ -599,12 +686,7 @@ impl AppState {
             .filter_map(|k| locus_doc::boolean::result_of(doc, k))
             .collect();
         ids.dedup();
-        if ids.is_empty() {
-            return;
-        }
-        ui.separator();
-        crate::views::properties::section(ui, "Outline", |_| {});
-        self.outline_fields(ui, &ids, lib);
+        ids
     }
 
     /// The fields of the outline of booleans `ids`' results.
@@ -629,12 +711,7 @@ impl AppState {
             .and_then(|l| doc.layer(l))
             .map_or([0, 0, 0], |l| l.colour);
         let ids = ids.to_vec();
-        let key = egui::Id::unique(RESULT_PENDING);
-        let mut pending: StylePatch = ui
-            .data(|d| d.get_temp::<(Vec<locus_doc::BooleanId>, StylePatch)>(key))
-            .filter(|(sel, _)| *sel == ids)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
+        let mut pending: StylePatch = held_for(&self.tools.held.outline, &ids);
         let mut scaled = None;
         let shown = Shared::of(&styles).with(&pending);
         let edit = fields(ui, shown, layer_colour, lib, &mut scaled);
@@ -643,13 +720,148 @@ impl AppState {
             self.apply_result_styles(&ids, |s| scaled_patch(&preset, s));
         }
         let settled = settled(ui, self.view.canvas_id);
-        if !pending.is_empty() && settled {
-            ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
-            self.apply_result_style(&ids, pending);
-        } else if pending.is_empty() {
-            ui.data_mut(|d| d.remove::<(Vec<locus_doc::BooleanId>, StylePatch)>(key));
+        let pending = (!pending.is_empty()).then_some(pending);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.outline,
+            ids,
+            pending,
+            settled,
+        );
+        for (ids, patch) in now.into_iter().flatten() {
+            self.apply_held_outline(ids, patch);
+        }
+    }
+
+    /// Apply every held edit to what it was made on (#1070): before a save,
+    /// an export, closing or a step through the history.
+    pub(crate) fn flush_held_edits(&mut self) {
+        let held = std::mem::take(&mut self.tools.held);
+        if let Some((ids, patch)) = held.style {
+            self.apply_held_style(ids, patch);
+        }
+        if let Some((ids, patch)) = held.outline {
+            self.apply_held_outline(ids, patch);
+        }
+        if let Some((keys, patch)) = held.fill {
+            self.apply_held_fill(keys, patch);
+        }
+    }
+
+    /// A held edit is in the recovery copy and the autosave too (#1070):
+    /// applied once it has waited [`HELD_WAIT`] unchanged, never under a drag.
+    pub(crate) fn flush_waiting_edits(&mut self, ctx: &egui::Context) {
+        if self.tools.held.is_empty() {
+            self.tools.held.since = None;
+            return;
+        }
+        let (now, down) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        let waited = now - *self.tools.held.since.get_or_insert(now);
+        if !down && waited >= HELD_WAIT {
+            self.flush_held_edits();
         } else {
-            ui.data_mut(|d| d.insert_temp(key, (ids, pending)));
+            let left = (HELD_WAIT - waited).max(0.5);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+
+    /// Apply the held edits whose selection has moved on (#1070), once the
+    /// pointer is up. Called once a frame, ahead of the panes.
+    pub(crate) fn flush_left_edits(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let doc = self.doc.sketcher.document();
+        let style_left = self
+            .tools
+            .held
+            .style
+            .as_ref()
+            .is_some_and(|(of, _)| *of != styled(doc, &self.selected()));
+        if style_left && let Some((ids, patch)) = self.tools.held.style.take() {
+            self.apply_held_style(ids, patch);
+        }
+        // Held for selected regions, or for curves that form an outline.
+        let outline_left = self.tools.held.outline.as_ref().is_some_and(|(of, _)| {
+            let doc = self.doc.sketcher.document();
+            *of != self.selected_results()
+                && *of != self.line_targets(&styled(doc, &self.selected())).joined
+        });
+        if outline_left && let Some((ids, patch)) = self.tools.held.outline.take() {
+            self.apply_held_outline(ids, patch);
+        }
+        let fill_left = self
+            .tools
+            .held
+            .fill
+            .as_ref()
+            .is_some_and(|(of, _)| !of.iter().eq(self.selection.regions.selected.iter()));
+        if fill_left && let Some((keys, patch)) = self.tools.held.fill.take() {
+            self.apply_held_fill(keys, patch);
+        }
+    }
+
+    /// A held line style, on those of `ids` that still exist.
+    fn apply_held_style(&mut self, mut ids: Vec<EntityId>, patch: StylePatch) {
+        let doc = self.doc.sketcher.document();
+        ids.retain(|id| doc.entity(*id).is_some());
+        if !ids.is_empty() {
+            self.apply_style_patch(&ids, patch);
+        }
+    }
+
+    /// A held outline style, on those of the booleans `ids` that still exist.
+    fn apply_held_outline(&mut self, mut ids: Vec<locus_doc::BooleanId>, patch: StylePatch) {
+        let doc = self.doc.sketcher.document();
+        ids.retain(|id| doc.boolean(*id).is_some());
+        if !ids.is_empty() {
+            self.apply_result_style(&ids, patch);
+        }
+    }
+
+    /// A held fill, on those of the regions `keys` that still exist, as one
+    /// undo step.
+    fn apply_held_fill(&mut self, mut keys: Vec<RegionKey>, patch: FillPatch) {
+        // A region on a hidden layer isn't worked out, but its fill is there.
+        let doc = self.doc.sketcher.document();
+        keys.retain(|k| self.region(k).is_some() || doc.region_fill(k).is_some());
+        let Some(first) = keys.first() else {
+            return;
+        };
+        let fallback = self.region_layer_colour(first);
+        let doc = self.doc.sketcher.document();
+        let commands: Vec<Command> = keys
+            .iter()
+            .filter_map(|k| {
+                // What the region shows (#457): stored, or kept from a split.
+                let stored = doc.region_fill(k).cloned();
+                let shown = match self.region(k) {
+                    Some(_) => self.resolved_fill(k),
+                    None => stored.clone(),
+                };
+                let mut next = patch.apply(shown.clone(), fallback);
+                // Removing an inherited fill stores "no fill", or the split
+                // region's fill would show through again (#457).
+                if next.is_none() && shown.is_some() && stored.is_none() {
+                    next = Some(RegionFill {
+                        fill: Fill::None,
+                        opacity: 1.0,
+                        gradient: None,
+                        halftone: None,
+                    });
+                }
+                (next != stored).then(|| Command::SetRegionFill {
+                    regions: vec![k.clone()],
+                    fill: next,
+                })
+            })
+            .collect();
+        if !commands.is_empty() {
+            self.apply_reporting(&Command::Compound {
+                label: "Fill region".to_owned(),
+                commands,
+            });
         }
     }
 
@@ -887,12 +1099,7 @@ impl AppState {
             keys.iter().map(|k| doc.region_fill(k).cloned()).collect();
         let fallback = self.region_layer_colour(&keys[0]);
         let regions = keys.clone();
-        let key = egui::Id::unique(REGION_PENDING);
-        let mut pending: FillPatch = ui
-            .data(|d| d.get_temp::<(Vec<RegionKey>, FillPatch)>(key))
-            .filter(|(sel, _)| *sel == keys)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
+        let mut pending: FillPatch = held_for(&self.tools.held.fill, &keys);
         let shown: Vec<Option<RegionFill>> = fills
             .iter()
             .map(|f| pending.apply(f.clone(), fallback))
@@ -1126,66 +1333,49 @@ impl AppState {
             .is_some_and(|g| g.chosen() == Some(crate::views::gradient_ui::Type::Halftone));
         if chosen {
             edit.start = self.fitting_halftone(&keys, &shown);
-            let note = edit.start.as_ref().map(|h| (keys.clone(), h.spacing));
+            let drawing = self.doc.generation;
+            let note = edit
+                .start
+                .as_ref()
+                .map(|h| (drawing, keys.clone(), h.spacing));
             ui.data_mut(|d| match note {
                 Some(note) => {
                     d.insert_temp(egui::Id::unique(FITTED), note);
                 }
-                None => d.remove::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)),
+                None => d.remove::<(u64, Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)),
             });
         }
         // Said while the fill keeps the spacing it was given.
         let fitted = ui
-            .data(|d| d.get_temp::<(Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)))
-            .filter(|(of, mm)| {
+            .data(|d| d.get_temp::<(u64, Vec<RegionKey>, f64)>(egui::Id::unique(FITTED)))
+            .filter(|(drawing, of, mm)| {
                 // (Or still stored: a box mid-drag takes no line away.)
-                *of == keys
+                *drawing == self.doc.generation
+                    && *of == keys
                     && shown.iter().chain(&stored).flatten().any(|f| {
                         f.halftone
                             .as_ref()
                             .is_some_and(|h| h.spacing.to_bits() == mm.to_bits())
                     })
             });
-        if let Some((_, mm)) = fitted {
+        if let Some((_, _, mm)) = fitted {
             let line = format!("Spacing set to {mm:.1} mm so the dots fit this large shape.");
             crate::views::gradient_ui::wrapped(ui, egui::RichText::new(line).weak());
         }
         pending.merge(edit);
         self.preview_held_halftones(ui, &keys, &fills, &pending, fallback);
         let settled = settled(ui, self.view.canvas_id);
-        if pending != FillPatch::default() && settled {
-            ui.data_mut(|d| d.remove::<(Vec<RegionKey>, FillPatch)>(key));
-            let commands: Vec<Command> = keys
-                .iter()
-                .zip(fills.iter().zip(&stored))
-                .filter_map(|(k, (shown, stored))| {
-                    let mut next = pending.apply(shown.clone(), fallback);
-                    // Removing an inherited fill stores "no fill", or the
-                    // split region's fill would show through again (#457).
-                    if next.is_none() && shown.is_some() && stored.is_none() {
-                        next = Some(RegionFill {
-                            fill: Fill::None,
-                            opacity: 1.0,
-                            gradient: None,
-                            halftone: None,
-                        });
-                    }
-                    (next != *stored).then(|| Command::SetRegionFill {
-                        regions: vec![k.clone()],
-                        fill: next,
-                    })
-                })
-                .collect();
-            if !commands.is_empty() {
-                self.apply_reporting(&Command::Compound {
-                    label: "Fill region".to_owned(),
-                    commands,
-                });
-            }
-        } else if pending == FillPatch::default() {
-            ui.data_mut(|d| d.remove::<(Vec<RegionKey>, FillPatch)>(key));
-        } else {
-            ui.data_mut(|d| d.insert_temp(key, (keys, pending)));
+        let pending = (pending != FillPatch::default()).then_some(pending);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.fill,
+            keys,
+            pending,
+            settled,
+        );
+        for (keys, patch) in now.into_iter().flatten() {
+            self.apply_held_fill(keys, patch);
         }
         if let Some(what) = expand {
             self.expand_gradients(&regions, what);
@@ -1247,8 +1437,6 @@ pub(crate) fn settled(ui: &Ui, canvas: Option<egui::Id>) -> bool {
     !ui.input(|i| i.pointer.any_down())
         && ui.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
 }
-
-const REGION_PENDING: &str = "locus.region_fill.pending";
 
 /// The most dots made anew on each step of a drag; over this they are made
 /// when it ends. About 14 ms of a frame.
