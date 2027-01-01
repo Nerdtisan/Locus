@@ -14,7 +14,9 @@
 use crate::settings::{Settings, Units};
 use crate::state::AppState;
 use crate::view::View;
-use crate::views::canvas::{LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, draw_band, path_shape};
+use crate::views::canvas::{
+    FILLS_UNSEEN, LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, draw_band, path_shape,
+};
 use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, vec2};
 use locus_doc::{Command, OperationKind};
 use locus_export::profile::{Bed, Origin};
@@ -37,6 +39,8 @@ pub struct BedView {
     /// Where the bed was last drawn, for the Fit buttons. A zoomed view is
     /// kept at the same zoom as this grows or shrinks (#559).
     rect: Option<Rect>,
+    /// Say under the bed that the file has fills it doesn't show (#1078).
+    pub(crate) fills_unseen: bool,
 }
 
 /// How far the view zooms: out to a quarter of, and in to 400 times, the
@@ -601,6 +605,7 @@ pub fn placement_ui(
         if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, vec2(w, h)) {
             next = Some(Some(o));
         }
+        fills_note(ui, st);
     }
     zoom_row(ui, st, bed, paths);
     if let Some(n) = placement_controls(ui, st, app, units, bed, paths, offset) {
@@ -608,14 +613,28 @@ pub fn placement_ui(
     }
     if let BedLayout::Fill(height) = layout {
         let used = ui.cursor().top() - top;
-        let h = (height - used - ui.spacing().item_spacing.y).max(MIN_FILL);
+        // (Two lines of text for the note, which wraps in a narrow window.)
+        let note = if st.fills_unseen {
+            2.0 * ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
+        let h = (height - used - note - ui.spacing().item_spacing.y).max(MIN_FILL);
         if let Some(o) = bed_canvas(ui, st, bed, paths, offset, widths, vec2(w, h)) {
             next = Some(Some(o));
         }
+        fills_note(ui, st);
     }
     match next {
         Some(offset) => app.apply_reporting(&Command::SetPlacement { offset }),
         None => false,
+    }
+}
+
+/// The weak line under the bed picture (#1078).
+fn fills_note(ui: &mut Ui, st: &BedView) {
+    if st.fills_unseen {
+        ui.weak(FILLS_UNSEEN);
     }
 }
 
@@ -774,9 +793,16 @@ impl MachinePanel {
                     ));
                     let paths = app.view.machine.clone();
                     let offset = app.view.machine_offset;
+                    self.view.fills_unseen = app.view.machine_fills_unseen;
                     // Centre and Fit work from the preview's paths, so
                     // not while those are out of date (#932).
                     ui.add_enabled_ui(!app.view.machine_updating, |ui| {
+                        // Room under the picture for the buttons, and the note.
+                        let under = if self.view.fills_unseen {
+                            150.0
+                        } else {
+                            114.0
+                        };
                         placement_ui(
                             ui,
                             &mut self.view,
@@ -785,7 +811,7 @@ impl MachinePanel {
                             &bed,
                             &paths,
                             offset,
-                            BedLayout::Under(ui.available_height().max(160.0) - 114.0),
+                            BedLayout::Under(ui.available_height().max(160.0) - under),
                         );
                     });
                 }

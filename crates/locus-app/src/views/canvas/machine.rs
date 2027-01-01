@@ -259,6 +259,24 @@ pub(crate) struct Preview {
     offset: Vec2,
     /// Draw lines with a part a fill above hides, left out or not (#958).
     covered: usize,
+    /// The file has fills that this picture, of lines only, doesn't show
+    /// (#1078).
+    fills_unseen: bool,
+}
+
+/// Said under a bed picture whose file has fills it doesn't show (#1078).
+pub(crate) const FILLS_UNSEEN: &str =
+    "Colours and halftones are in the file; this picture shows lines only.";
+
+/// Does a file for `profile`'s machine have fills the bed picture leaves out?
+/// A pen plotter's dots are lines, and drawn; a format of lines only has no
+/// fills. A fill left out for its layer or its dots' limit doesn't count.
+pub(crate) fn fills_unseen(profile: Option<&MachineProfile>, model: &ExportModel) -> bool {
+    profile.is_some_and(|p| {
+        p.is_machine()
+            && p.machine != locus_export::profile::MachineKind::Plotter
+            && p.keeps_fills()
+    }) && model.fills.iter().any(|f| !f.filled_paths().is_empty())
 }
 
 /// The tick box of the Export window and the Machine preview pane (#877,
@@ -292,6 +310,7 @@ pub(crate) fn preview_of(
         notes: said,
         offset: locus_export::prepare::placement(doc, profile).map_or(Vec2::ZERO, |(o, _)| o),
         covered: prepared.covered,
+        fills_unseen: fills_unseen(profile, &prepared.model),
     }
 }
 
@@ -646,6 +665,7 @@ impl AppState {
         self.view.machine_notes = Vec::new();
         self.view.machine_offset = Vec2::ZERO;
         self.view.machine_covered = 0;
+        self.view.machine_fills_unseen = false;
     }
 
     /// Show `preview`, made from the drawing, the preview's profile and the
@@ -659,6 +679,7 @@ impl AppState {
             self.view.machine_notes.clone_from(&preview.notes);
             self.view.machine_offset = preview.offset;
             self.view.machine_covered = preview.covered;
+            self.view.machine_fills_unseen = preview.fills_unseen;
         }
     }
 

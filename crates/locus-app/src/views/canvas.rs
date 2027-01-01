@@ -80,8 +80,8 @@ pub(crate) use halftone_draw::HalftoneLive;
 #[cfg(test)]
 pub(crate) use machine::preview_model;
 pub(crate) use machine::{
-    LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, Preview, UPDATING, hatch_ignored, legend,
-    paths as machine_paths, preview_of,
+    FILLS_UNSEEN, LEAVE_OUT, LEAVE_OUT_TIP, MachinePath, Preview, UPDATING, fills_unseen,
+    hatch_ignored, legend, paths as machine_paths, preview_of,
 };
 pub(crate) use manipulator::moved_shape;
 pub(crate) use mirror_tool::MirrorDraft;
