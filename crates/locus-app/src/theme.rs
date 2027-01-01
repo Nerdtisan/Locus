@@ -1664,6 +1664,7 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
                 resp.mark_changed();
             }
             tab_into(ui);
+            crate::dialog::note_inspector_box(ui);
         });
     if ui.is_rect_visible(rect) {
         let t = tokens(ui);

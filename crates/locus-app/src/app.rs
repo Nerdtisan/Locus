@@ -173,13 +173,8 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
-        // A box is left as soon as the button goes down elsewhere, while it
-        // is still drawn: a typed number is taken before the click changes
-        // the selection (#1070).
-        cc.egui_ctx.options_mut(|o| {
-            o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
-        });
         cc.egui_ctx.add_plugin(crate::dialog::HeldInput);
+        cc.egui_ctx.add_plugin(crate::dialog::LeaveBox::default());
         let mut settings = Settings::load(cc.storage);
         let registry = Registry::default();
         // Gradients, brushes, machine profiles and toolbar pins live in the
@@ -529,6 +524,7 @@ impl App {
                 ctx.show_viewport_immediate(id, builder, |ui, _class| {
                     crate::dialog::note_focus(ui.ctx());
                     crate::dialog::come_to_front(ui.ctx(), id, hidden);
+                    crate::dialog::leave_inspector_box(ui.ctx());
                     let mut dock_it = false;
                     egui::Panel::top("pane-window-bar").show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1242,17 +1238,13 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         };
         if self.drawing_had_keys
             && ctx.memory(|m| m.focused()).is_none()
-            && ctx.input(|i| i.pointer.any_released())
+            && ctx.input(|i| i.pointer.any_click())
             && !egui::Popup::is_any_open(ctx)
             && !crate::dialog::modal_open(ctx)
         {
             ctx.memory_mut(|m| m.request_focus(canvas));
         }
-        // The keyboard is left on the press (#1070), so what the drawing had
-        // is remembered until the button is up again, click or drag.
-        if !ctx.input(|i| i.pointer.any_down()) {
-            self.drawing_had_keys = ctx.memory(|m| m.has_focus(canvas));
-        }
+        self.drawing_had_keys = ctx.memory(|m| m.has_focus(canvas));
     }
 
     /// Every shortcut, from the registry's key map (design §7.1). Plain
@@ -1456,8 +1448,11 @@ impl Viewer<'_> {
                     .ui(ui, self.state, self.settings, self.doc_name);
             }
             Tab::Inspector => {
+                crate::dialog::inspecting(ui.ctx(), true);
                 self.plugins.properties_ui(ui, self.state);
                 self.state.properties_ui(ui, self.settings);
+                crate::dialog::note_inspector_box(ui);
+                crate::dialog::inspecting(ui.ctx(), false);
             }
             Tab::Palette => {
                 let mut cx = Cx {
@@ -1644,6 +1639,9 @@ impl eframe::App for App {
         crate::dialog::hold_for_new_window(ui.ctx());
         // An open list takes Esc (#854).
         crate::theme::esc_shuts_popups(ui.ctx());
+        // An Inspector box is left on the press, before the panes, so that it
+        // is drawn once more and gives what was typed in it (#1070).
+        crate::dialog::leave_inspector_box(ui.ctx());
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
         // An Inspector edit whose selection has moved on (#1070).
@@ -3264,43 +3262,37 @@ mod clicks {
         assert_eq!(width, Some(2.0));
     }
 
-    /// #1070: a parameter renamed by the press on a delete button moves its
-    /// row; the release then deletes nothing.
+    /// #1070: the dimension box is not the Inspector's, and a drag on the
+    /// drawing does to it what it did before: the drawing takes the
+    /// keyboard, and the box closes.
     #[test]
-    fn a_rename_taken_on_the_press_deletes_no_other_parameter() {
-        let mut rig = Rig::new();
-        rig.app.state.load(locus_doc::Document::new());
-        for name in ["a", "b"] {
-            rig.app
-                .state
-                .apply_reporting(&locus_doc::Command::SetParameter {
-                    name: name.to_owned(),
-                    expr: "1".to_owned(),
-                });
+    fn a_drag_on_the_drawing_treats_the_dimension_box_as_before() {
+        for button in [PointerButton::Middle, PointerButton::Primary] {
+            let (mut rig, _) = two_squares();
+            let id = locus_doc::EntityId::new(rig.app.state.regions()[0].outer.edges[0].source);
+            rig.app.state.select_entities(&[id]);
+            rig.app.state.start_dimension(crate::settings::Units::Mm);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.app.state.tools.dim_edit.is_some());
+            let from = empty_canvas(&rig);
+            let to = from + vec2(60.0, -40.0);
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![press(from, true)]);
+            rig.frame(vec![Event::PointerMoved(to)]);
+            rig.frame(vec![press(to, false)]);
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.app.state.tools.dim_edit.is_none(), "{button:?}");
         }
-        rig.app.toggle_tab(crate::layout::Tab::Parameters);
-        for _ in 0..6 {
-            rig.frame(Vec::new());
-        }
-        let field = control(&mut rig, "Parameter a, name");
-        rig.click(field);
-        rig.key(egui::Key::A, Modifiers::COMMAND);
-        rig.frame(vec![Event::Text("c".to_owned())]);
-        rig.ctx.enable_accesskit();
-        let out = rig.frame(Vec::new());
-        let tree = out.platform_output.accesskit_update.unwrap();
-        #[allow(clippy::cast_possible_truncation)]
-        let first = tree
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.label() == Some("✖"))
-            .filter_map(|(_, n)| n.bounds())
-            .map(|b| pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32))
-            .min_by(|a, b| a.y.total_cmp(&b.y))
-            .unwrap();
-        rig.click(first);
-        let names: Vec<&String> = rig.app.state.document().parameters().keys().collect();
-        assert_eq!(names, ["b", "c"]);
     }
 
     /// #891: at half width the Select tool's line is a whole sentence.

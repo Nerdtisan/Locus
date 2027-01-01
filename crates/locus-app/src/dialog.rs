@@ -1066,6 +1066,116 @@ fn question_drawn(ctx: &Context) -> bool {
     })
 }
 
+/// Which window's Inspector box has the keyboard, and where it is drawn.
+fn box_id(viewport: egui::ViewportId) -> Id {
+    Id::unique(("locus-inspector-box", viewport))
+}
+
+const INSPECTING: &str = "locus-inspecting";
+const RELEASE_HELD: &str = "locus-release-held";
+
+/// Said around the Inspector's drawing, so that a window it opens (a colour
+/// picker) knows its boxes are the Inspector's too.
+pub(crate) fn inspecting(ctx: &Context, now: bool) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(INSPECTING), now));
+}
+
+/// Call once the Inspector, or a window it opened, is drawn into `ui`: a
+/// box in it that has the keyboard is remembered for the next frame.
+pub(crate) fn note_inspector_box(ui: &egui::Ui) {
+    let ctx = ui.ctx();
+    if ctx.data(|d| d.get_temp::<bool>(Id::unique(INSPECTING))) != Some(true) {
+        return;
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let Some(r) = ctx.read_response(focused) else {
+        return;
+    };
+    if r.layer_id == ui.layer_id() && ui.clip_rect().intersects(r.interact_rect) {
+        let key = box_id(ctx.viewport_id());
+        ctx.data_mut(|d| d.insert_temp(key, (focused, r.interact_rect)));
+    }
+}
+
+/// Where the primary button goes down in `events`, if away from `rect`.
+fn pressed_away(events: &[egui::Event], rect: egui::Rect) -> Option<usize> {
+    events.iter().position(|e| {
+        matches!(
+            e,
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                pos,
+                ..
+            } if !rect.contains(*pos)
+        )
+    })
+}
+
+/// A typed edit is applied to what it was typed for (#1070). An Inspector
+/// box takes its text only while it is drawn, and egui leaves a box on the
+/// click, when the selection may already have moved on. So these boxes, and
+/// no others, are left on the press. Call in each window before its panes.
+pub(crate) fn leave_inspector_box(ctx: &Context) {
+    if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(RELEASE_HELD))) == Some(true) {
+        ctx.request_repaint();
+    }
+    let key = box_id(ctx.viewport_id());
+    let Some((id, rect)) = ctx.data_mut(|d| d.remove_temp::<(Id, egui::Rect)>(key)) else {
+        return;
+    };
+    if ctx.input(|i| pressed_away(&i.events, rect).is_some()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+/// A tap can bring its press and its release in one frame, and the drawing
+/// would act on the click before the Inspector is drawn. While an Inspector
+/// box has the keyboard, such a release waits for the next frame.
+#[derive(Default)]
+pub(crate) struct LeaveBox {
+    held: std::collections::HashMap<egui::ViewportId, Vec<egui::Event>>,
+}
+
+impl egui::plugin::Plugin for LeaveBox {
+    fn debug_name(&self) -> &'static str {
+        "locus-leave-box"
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        let viewport = input.viewport_id;
+        if let Some(mut held) = self.held.remove(&viewport) {
+            held.append(&mut input.events);
+            input.events = held;
+            return;
+        }
+        let noted = ctx.data(|d| d.get_temp::<(Id, egui::Rect)>(box_id(viewport)));
+        let Some((_, rect)) = noted else {
+            return;
+        };
+        let Some(press) = pressed_away(&input.events, rect) else {
+            return;
+        };
+        let release = input.events.iter().skip(press + 1).position(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                }
+            )
+        });
+        if let Some(after) = release {
+            let rest = input.events.split_off(press + 1 + after);
+            self.held.insert(viewport, rest);
+            ctx.data_mut(|d| d.insert_temp(Id::unique(RELEASE_HELD), true));
+        }
+    }
+}
+
 const HELD: &str = "locus-input-held";
 
 /// While a drawing is being opened nothing takes input (#1041), and nothing

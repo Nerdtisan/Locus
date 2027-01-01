@@ -38,67 +38,63 @@ impl ParametersView {
                 ui.weak("No parameters yet.");
             }
             for (name, p) in doc.parameters() {
-                // Rows are known by name: a rename taken on the press (#1070)
-                // reorders them, and the release must not act on another row.
-                ui.push_id(name, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut field = |ui: &mut Ui, which: u8, current: &str, width: f32| {
-                            let key = (name.clone(), which);
-                            let mut text = st
-                                .drafts
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_else(|| current.to_owned());
-                            let r = ui.add(TextEdit::singleline(&mut text).desired_width(width));
-                            let part = if which == 0 { "name" } else { "value" };
-                            let r = crate::theme::named(r, &format!("Parameter {name}, {part}"));
-                            if r.has_focus() || r.changed() {
-                                st.drafts.insert(key.clone(), text.clone());
-                            }
-                            // A value (not a name) can be dragged: one edit (#588).
-                            let drag = (which == 1)
-                                .then(|| {
-                                    let step = DragStep::length(crate::settings::Units::Mm, -1e6);
-                                    crate::theme::drag_text(ui, &r, &mut text, step)
-                                })
-                                .flatten();
-                            if let Some(Edit::Live(_)) = drag {
-                                st.drafts.insert(key.clone(), text.clone());
-                            }
-                            if r.lost_focus() || matches!(drag, Some(Edit::Done(_))) {
-                                st.drafts.remove(&key);
-                                // Esc puts it back as it was (#517).
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    return None;
-                                }
-                                if text != current {
-                                    return Some(text);
-                                }
-                            }
-                            None
-                        };
-                        if let Some(to) = field(ui, 0, name, 90.0) {
-                            cmds.push(Command::RenameParameter {
-                                from: name.clone(),
-                                to,
-                            });
+                ui.horizontal(|ui| {
+                    let mut field = |ui: &mut Ui, which: u8, current: &str, width: f32| {
+                        let key = (name.clone(), which);
+                        let mut text = st
+                            .drafts
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_else(|| current.to_owned());
+                        let r = ui.add(TextEdit::singleline(&mut text).desired_width(width));
+                        let part = if which == 0 { "name" } else { "value" };
+                        let r = crate::theme::named(r, &format!("Parameter {name}, {part}"));
+                        if r.has_focus() || r.changed() {
+                            st.drafts.insert(key.clone(), text.clone());
                         }
-                        ui.label("=");
-                        if let Some(expr) = field(ui, 1, &p.expr, 140.0) {
-                            cmds.push(Command::SetParameter {
-                                name: name.clone(),
-                                expr,
-                            });
+                        // A value (not a name) can be dragged: one edit (#588).
+                        let drag = (which == 1)
+                            .then(|| {
+                                let step = DragStep::length(crate::settings::Units::Mm, -1e6);
+                                crate::theme::drag_text(ui, &r, &mut text, step)
+                            })
+                            .flatten();
+                        if let Some(Edit::Live(_)) = drag {
+                            st.drafts.insert(key.clone(), text.clone());
                         }
-                        ui.weak(format!("→ {}", trimmed(p.value)));
-                        if ui
-                            .small_button("✖")
-                            .on_hover_text("Delete (refused while in use)")
-                            .clicked()
-                        {
-                            cmds.push(Command::RemoveParameter { name: name.clone() });
+                        if r.lost_focus() || matches!(drag, Some(Edit::Done(_))) {
+                            st.drafts.remove(&key);
+                            // Esc puts it back as it was (#517).
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                return None;
+                            }
+                            if text != current {
+                                return Some(text);
+                            }
                         }
-                    });
+                        None
+                    };
+                    if let Some(to) = field(ui, 0, name, 90.0) {
+                        cmds.push(Command::RenameParameter {
+                            from: name.clone(),
+                            to,
+                        });
+                    }
+                    ui.label("=");
+                    if let Some(expr) = field(ui, 1, &p.expr, 140.0) {
+                        cmds.push(Command::SetParameter {
+                            name: name.clone(),
+                            expr,
+                        });
+                    }
+                    ui.weak(format!("→ {}", trimmed(p.value)));
+                    if ui
+                        .small_button("✖")
+                        .on_hover_text("Delete (refused while in use)")
+                        .clicked()
+                    {
+                        cmds.push(Command::RemoveParameter { name: name.clone() });
+                    }
                 });
             }
             ui.separator();
