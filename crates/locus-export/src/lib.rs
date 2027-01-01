@@ -23,6 +23,7 @@ pub mod gradient_hatch;
 pub mod halftone;
 pub mod layers;
 pub mod library;
+pub(crate) mod marks;
 pub mod ops;
 pub mod order;
 pub mod overlap;
@@ -44,12 +45,13 @@ pub use exporter::{
 };
 pub use fix::{Fix, FixKind, autofix};
 pub use layers::{LayerFile, file_names, split_layers};
+pub use marks::{DotBudget, MANY_CUT, cut_dots, dot_note, over_words};
 pub use ops::apply_operations;
 pub use order::{order, travel_length};
 pub use pdf::{to_pdf, to_pdf_model, to_pdf_model_compressed};
 pub use pipeline::{
-    ExportFill, ExportLayer, ExportModel, ExportPath, GradientsAs, HoleNote, LeftOutNote, LostFill,
-    PathSeg, Shape, chain, collect, engraves_hatch, no_hatch_settings_note,
+    DotNote, ExportFill, ExportLayer, ExportModel, ExportPath, GradientsAs, HoleNote, LeftOutNote,
+    LostFill, PathSeg, Shape, chain, collect, engraves_hatch, no_hatch_settings_note,
 };
 pub use png::{Background, PngExporter, PngOptions, Resolution, to_png_model};
 pub use prepare::{Prepared, prepare, prepare_export, prepare_for, prepare_with, stops_export};

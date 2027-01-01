@@ -93,6 +93,12 @@ pub(super) mod test_hooks {
         pub(in crate::views::canvas) static SLOW_MS: Cell<f64> = const { Cell::new(f64::MAX) };
         /// How many times a region's dots have been made.
         pub(in crate::views::canvas) static MADE: Cell<usize> = const { Cell::new(0) };
+        /// A small number of cut dots to check one by one.
+        pub(in crate::views::canvas) static MANY_CUT: Cell<Option<usize>> =
+            const { Cell::new(None) };
+        /// A small line limit for the dots' counts.
+        pub(in crate::views::canvas) static MARK_LIMIT: Cell<Option<usize>> =
+            const { Cell::new(None) };
     }
 }
 
@@ -349,6 +355,107 @@ impl AppState {
         (counts, false)
     }
 
+    /// What a pen or an engraver does with the dots of the regions `keys`,
+    /// for the lines beside the fill (#1043). `pen` is a plotter's. While
+    /// dots are held through a drag, the last said, and `true`, as for
+    /// [`Self::hole_counts`].
+    pub(crate) fn mark_counts(
+        &self,
+        ctx: &egui::Context,
+        keys: &[RegionKey],
+        pen: Option<f64>,
+    ) -> (Option<MarkCounts>, bool) {
+        let shown = self.halftones(ctx);
+        let id = egui::Id::unique("locus.halftone.marks");
+        let last = ctx.data(|d| d.get_temp::<Arc<(MarkStamp, Option<MarkCounts>)>>(id));
+        if shown.by_key.values().any(|s| s.held) {
+            let of = |k: &MarkStamp| k.0.2 == keys && k.1 == pen.map(f64::to_bits);
+            return (last.filter(|k| of(&k.0)).and_then(|k| k.1), true);
+        }
+        let stamp = (
+            (shown.stamp, shown.preview.clone(), keys.to_vec()),
+            pen.map(f64::to_bits),
+        );
+        if let Some(kept) = last
+            && kept.0 == stamp
+        {
+            return (kept.1, false);
+        }
+        let doc = self.doc.sketcher.document();
+        let mut counts: Option<MarkCounts> = None;
+        // One budget for the selection; the job's own is the last word.
+        let mut left = mark_budget();
+        let mut seen = std::collections::BTreeSet::new();
+        // Each selected region's dots, once, with its layer.
+        let mut marked = Vec::new();
+        for k in keys {
+            let key = self.piece_key(k);
+            let Some(s) = shown.by_key.get(&key) else {
+                continue;
+            };
+            let Some(layer) = self
+                .region(k)
+                .and_then(|r| locus_doc::regions::layer_of(doc, r))
+                .and_then(|l| doc.layer(l))
+            else {
+                continue;
+            };
+            if !seen.insert(key) || s.refused.is_some() {
+                continue;
+            }
+            let Ok(made) = &s.dots.made else {
+                continue;
+            };
+            marked.push((made, layer));
+        }
+        // With many cut dots, checking each would hold up the window.
+        let cut: usize = marked
+            .iter()
+            .map(|(made, _)| locus_export::cut_dots(made))
+            .sum();
+        let rough = cut > many_cut();
+        for (made, layer) in marked {
+            let Some(note) = locus_export::dot_note(
+                made,
+                layer.operation,
+                layer.plot_fill,
+                pen,
+                &mut left,
+                rough,
+            ) else {
+                continue;
+            };
+            let c = counts.get_or_insert_default();
+            let n = if note.pen {
+                c.outlines |= layer.plot_fill != locus_doc::PlotFill::OutlineHatch;
+                &mut c.drawn
+            } else {
+                &mut c.engraved
+            };
+            n[usize::from(note.lines)] += note.dots;
+            if note.over && note.pen {
+                c.over_pen = Some(note.lines);
+            }
+            c.over_engrave |= note.over && !note.pen;
+            if !rough {
+                c.touched += note.touched;
+                c.single += note.single;
+            } else if note.dots > 0 {
+                // (Dots left out over a limit have nothing to check.)
+                let u = c.unchecked.get_or_insert(Unchecked {
+                    lines: true,
+                    ..Unchecked::default()
+                });
+                // A pen may touch a dot; an engraver's hatch may miss one.
+                u.pen |= pen.is_some();
+                u.engraved |= !note.pen;
+                u.lines &= note.lines;
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(id, Arc::new((stamp, counts))));
+        (counts, false)
+    }
+
     fn make_halftones(
         &self,
         stamp: u64,
@@ -434,6 +541,108 @@ impl AppState {
 }
 
 type HoleStamp = (u64, Vec<(RegionKey, Halftone)>, Vec<RegionKey>);
+
+type MarkStamp = (HoleStamp, Option<u64>);
+
+/// The dots of the selected halftones that a pen draws or an engraver marks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MarkCounts {
+    /// Dots, then lines.
+    pub drawn: [usize; 2],
+    pub engraved: [usize; 2],
+    /// No wider than the pen: one touch each.
+    pub touched: usize,
+    /// No hatch line crosses them: one line each.
+    pub single: usize,
+    /// A plotter layer that draws outlines only.
+    pub outlines: bool,
+    /// Over a pen's limit, for lines (`true`) or dots.
+    pub over_pen: Option<bool>,
+    pub over_engrave: bool,
+    /// Too many cut dots to say which are touched or single.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// What wasn't checked, one dot at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Unchecked {
+    pub pen: bool,
+    pub engraved: bool,
+    /// All of them lines.
+    pub lines: bool,
+}
+
+impl MarkCounts {
+    /// The lines said under the fields.
+    pub(crate) fn said(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (n, to) in [(self.drawn, "draw"), (self.engraved, "engrave")] {
+            for (n, one) in n.into_iter().zip(["dot", "line"]) {
+                if n > 0 {
+                    let s = if n == 1 { "" } else { "s" };
+                    out.push(format!("{n} {one}{s} to {to}."));
+                }
+            }
+        }
+        if self.touched > 0 {
+            out.push(format!(
+                "{} no wider than the pen: drawn one pen wide, wider than shown.",
+                self.touched
+            ));
+        }
+        if self.single > 0 {
+            out.push(format!("{} engraved as one line.", self.single));
+        }
+        if let Some(u) = self.unchecked {
+            let what = if u.lines { "lines" } else { "dots" };
+            let says = match (u.pen, u.engraved) {
+                (true, false) => "drawn wider than shown",
+                (false, _) => "engraved as one line",
+                (true, true) => "drawn wider than shown or engraved as one line",
+            };
+            out.push(format!(
+                "Too many cut {what} to check here. The Export window says how many are {says}."
+            ));
+        }
+        out
+    }
+
+    /// The file's own warnings, for what is over a limit.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let pen = self
+            .over_pen
+            .map(|lines| locus_export::over_words(true, if lines { "lines" } else { "dots" }));
+        let engrave = self
+            .over_engrave
+            .then(|| locus_export::over_words(false, "dots"));
+        pen.into_iter()
+            .chain(engrave)
+            .map(|w| {
+                let mut letters = w.chars();
+                let first = letters.next().map(|c| c.to_ascii_uppercase());
+                format!("{}.", first.into_iter().chain(letters).collect::<String>())
+            })
+            .collect()
+    }
+}
+
+/// The most cut dots checked one by one.
+fn many_cut() -> usize {
+    #[cfg(test)]
+    if let Some(n) = test_hooks::MANY_CUT.get() {
+        return n;
+    }
+    locus_export::MANY_CUT
+}
+
+/// The lines the selection's dots may take.
+fn mark_budget() -> locus_export::DotBudget {
+    #[cfg(test)]
+    if let Some(n) = test_hooks::MARK_LIMIT.get() {
+        return locus_export::DotBudget { pen: n, engrave: n };
+    }
+    locus_export::DotBudget::default()
+}
 
 /// The holes of the selected halftones.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

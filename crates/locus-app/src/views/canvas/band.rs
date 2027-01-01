@@ -6,7 +6,7 @@
 //! into pixel rows, and each row's spans are merged before drawing: every
 //! point is covered once, whatever the path does.
 
-use egui::{Color32, Mesh, Painter, Pos2, Rect, pos2};
+use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, pos2};
 use locus_geom::Vec2;
 use locus_stroke::{Chain, Limits, LineStyle, raw_mesh};
 
@@ -30,6 +30,19 @@ pub(crate) fn thin(pts: &[Pos2]) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// What draws the path `pts` with `stroke`. A mark too small for [`thin`] to
+/// keep two of its points (a pen's touch, a tiny ring) is a dot as wide as
+/// the line: egui draws nothing for a line of one point. Points that aren't
+/// numbers draw no dot.
+pub(crate) fn path_shape(pts: &[Pos2], stroke: Stroke) -> Option<Shape> {
+    let thinned = thin(pts);
+    if let [p] = thinned[..] {
+        let real = pts.iter().all(|q| q.is_finite());
+        return real.then(|| Shape::circle_filled(p, stroke.width / 2.0, stroke.color));
+    }
+    (!thinned.is_empty()).then(|| Shape::line(thinned, stroke))
 }
 
 /// The stroke of `chain`, `width` mm wide with `line`'s cap and join, as
@@ -358,6 +371,71 @@ mod tests {
         let t = thin(&pts);
         assert!(t.len() < 400 && t.first() == pts.first() && t.last() == pts.last());
         assert_eq!(thin(&pts[..1]).len(), 1);
+    }
+
+    #[test]
+    fn a_path_too_small_for_a_line_is_a_dot() {
+        let stroke = Stroke::new(1.5, Color32::RED);
+        let dot = Some(Shape::circle_filled(pos2(3.0, 4.0), 0.75, Color32::RED));
+        let touch = [pos2(3.0, 4.0), pos2(3.025, 4.0)];
+        assert_eq!(path_shape(&touch, stroke), dot);
+        assert_eq!(path_shape(&touch[..1], stroke), dot);
+        let path = [
+            pos2(0.0, 0.0),
+            pos2(0.1, 0.0),
+            pos2(5.0, 0.0),
+            pos2(5.0, 5.0),
+        ];
+        assert_eq!(
+            path_shape(&path, stroke),
+            Some(Shape::line(thin(&path), stroke))
+        );
+        assert_eq!(path_shape(&[], stroke), None);
+        let nan = pos2(f32::NAN, f32::NAN);
+        for bad in [[nan, nan], [nan, touch[0]], [touch[0], nan]] {
+            assert_eq!(path_shape(&bad, stroke), None, "{bad:?}");
+        }
+    }
+
+    /// How a frame of single dots compares with one of small rings.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn dot_timing() {
+        let stroke = Stroke::new(1.25, Color32::RED);
+        for (name, radius) in [("dots", 0.1_f32), ("rings", 1.0)] {
+            let shapes: Vec<Shape> = (0..50_000_u16)
+                .filter_map(|i| {
+                    let at = pos2(f32::from(i % 250) * 4.0, f32::from(i / 250) * 4.0);
+                    let ring: Vec<Pos2> = (0..=16_u8)
+                        .map(|k| {
+                            let a = f32::from(k) * core::f32::consts::TAU / 16.0;
+                            at + radius * egui::vec2(a.cos(), a.sin())
+                        })
+                        .collect();
+                    path_shape(&ring, stroke)
+                })
+                .collect();
+            let ctx = egui::Context::default();
+            let frame = |shapes: Vec<Shape>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 1000.0))),
+                    ..egui::RawInput::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    ui.painter().extend(shapes.iter().cloned());
+                });
+                let ppp = out.pixels_per_point;
+                let meshes = ctx.tessellate(out.shapes.clone(), ppp);
+                let _ = crate::testutil::Cleared::cleared(out);
+                meshes.len()
+            };
+            // The first frame builds the font atlas the dots come from.
+            frame(Vec::new());
+            let n = shapes.len();
+            let t = std::time::Instant::now();
+            frame(shapes);
+            println!("{n} {name}: {:?}", t.elapsed());
+        }
     }
 
     #[test]
