@@ -1128,7 +1128,8 @@ pub(crate) fn inspected(ctx: &Context) {
     };
     let areas = [on.pane.1, on.window.map_or(egui::Rect::NOTHING, |w| w.1)];
     let key = Id::unique((AREAS, ctx.viewport_id()));
-    ctx.data_mut(|d| d.insert_temp(key, areas));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(key, (pass, areas)));
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
@@ -1187,8 +1188,13 @@ pub(crate) fn acts_outside_a_box(ctx: &Context) -> bool {
         return false;
     }
     let key = Id::unique((AREAS, ctx.viewport_id()));
-    let areas = ctx.data(|d| d.get_temp::<[egui::Rect; 2]>(key));
-    let areas = areas.unwrap_or([egui::Rect::NOTHING; 2]);
+    // Only where the last pass drew the Inspector: once it is in its own
+    // window, its old place is the drawing's or another panel's (#1081).
+    let last = ctx.cumulative_pass_nr().checked_sub(1);
+    let areas = ctx
+        .data(|d| d.get_temp::<(u64, [egui::Rect; 2])>(key))
+        .filter(|(pass, _)| Some(*pass) == last)
+        .map_or([egui::Rect::NOTHING; 2], |(_, areas)| areas);
     ctx.input(|i| {
         pressed_away(&i.events, areas).is_some()
             || i.events.iter().any(|e| {
