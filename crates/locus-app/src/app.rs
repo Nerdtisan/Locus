@@ -3345,9 +3345,6 @@ mod clicks {
     fn a_scheme_colour_clicked_with_a_typed_one_held_wins() {
         const PICKED: [u8; 3] = [0x2e, 0x9e, 0x44];
         let (mut rig, keys) = two_squares();
-        // The test apps share one library file, which would list another
-        // test's scheme first: this one has none.
-        rig.app.library = crate::library_store::LibraryState::start(None, &mut rig.app.settings, None);
         rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
             uid: 1,
             name: "Greens".to_owned(),
