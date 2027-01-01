@@ -538,6 +538,33 @@ mod tests {
         assert!(seen.contains_key(&BLUE), "{seen:?}");
     }
 
+    /// Not a test: what gathering the drawing's colours costs on the large
+    /// example. Run in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    #[allow(clippy::print_stdout)]
+    fn time_colours_seen() {
+        let mut app = AppState::default();
+        app.load(crate::demo::stress(5000));
+        app.rebuild();
+        let mut ms: Vec<f64> = (0..15)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let seen = std::hint::black_box(colours_seen(&app, false));
+                assert!(!seen.is_empty());
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!(
+            "colours_seen: {} entities, {} regions, median {:.1} ms, worst {:.1} ms",
+            app.document().entities().len(),
+            app.regions().len(),
+            ms[7],
+            ms[14]
+        );
+    }
+
     #[test]
     fn the_maker_draws_each_source() {
         let app = AppState::default();

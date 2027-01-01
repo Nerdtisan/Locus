@@ -227,9 +227,13 @@ impl ColoursView {
                 ui.label(RichText::new("SCHEMES").small().strong());
                 let open = self.maker.is_some();
                 let text = RichText::new("Make a scheme…").small();
-                if ui
+                let button = ui
                     .add(egui::Button::selectable(open, text).small())
-                    .on_hover_text("From a colour, the selection or the whole drawing")
+                    .on_hover_text("From a colour, the selection or the whole drawing");
+                // Drawn as low as the heading, taken a little above and below.
+                let reach = button.rect.expand2(egui::vec2(0.0, 4.0));
+                if ui
+                    .interact(reach, button.id, egui::Sense::click())
                     .clicked()
                 {
                     todo = Some(Do::Make);

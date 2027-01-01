@@ -9936,6 +9936,28 @@ mod clicks {
         }
     }
 
+    /// #623: "Make a scheme" is drawn no taller than its heading, and is
+    /// clicked a little above and below that too.
+    #[test]
+    fn make_a_scheme_is_clicked_beyond_its_low_drawing() {
+        let mut rig = Rig::new();
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let shut = |rig: &Rig| rig.find_like("From the drawing").is_empty();
+        let (_, drawn) = rig.find_like("Make a scheme")[0].clone();
+        assert!(shut(&rig));
+        for at in [
+            drawn.center_top() - vec2(0.0, 3.0),
+            drawn.center_bottom() + vec2(0.0, 3.0),
+        ] {
+            let was = shut(&rig);
+            rig.click(at);
+            assert_ne!(shut(&rig), was, "{at:?} outside {drawn:?}");
+        }
+    }
+
     /// #642: a quick Shift+click on a scheme colour (the key down and up in
     /// the one frame that holds the click) still outlines, and a quick plain
     /// click still fills: the click's own modifiers decide, not the frame's.
