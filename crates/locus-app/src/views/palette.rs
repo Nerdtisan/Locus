@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The sketch palette pane (M5 design §2, #331): Linetype Normal |
 //! Construction, the active tool's options, then tick boxes in two columns,
-//! the "Show ..." ones together in the second (#1077). Every control is a registry toggle, so the palette, the View
-//! menu and the navigation bar can't disagree (design §2.4, §7.1).
+//! the "Show ..." ones together in the second (#1077). Every control is a
+//! registry toggle, so the palette, the View menu and the navigation bar
+//! can't disagree (design §2.4, §7.1).
 
 use crate::actions::{Cx, Registry};
 use crate::views::canvas::dialog;
