@@ -912,6 +912,10 @@ impl FileIo {
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)),
             )
         });
+        // Ctrl+S from inside a box saves what was typed there (#1070).
+        if (open || save_as || save) && !self.is_opening() {
+            canvas.flush_held_edits();
+        }
         if open {
             self.request(ctx, canvas, Action::OpenDialog);
         }
@@ -974,6 +978,12 @@ impl FileIo {
     /// File ▸ Save As… from the command search (#946).
     pub fn save_as(&mut self, canvas: &AppState) {
         self.save(canvas, true);
+    }
+
+    /// Give the drawing a file, so a test's Ctrl+S needs no dialog.
+    #[cfg(test)]
+    pub(crate) fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
     }
 
     /// OUTPUT ▸ Export PNG… and File ▸ Export ▸ PNG image… (#332).
@@ -1104,10 +1114,12 @@ impl FileIo {
         }
         ui.separator();
         if ui.button("Save").clicked() {
+            canvas.flush_held_edits();
             self.save(canvas, false);
             ui.close();
         }
         if ui.button("Save As…").clicked() {
+            canvas.flush_held_edits();
             self.save(canvas, true);
             ui.close();
         }
@@ -1138,6 +1150,7 @@ impl FileIo {
                 )
                 .clicked()
             {
+                canvas.flush_held_edits();
                 self.begin_profile_export(canvas, settings);
                 ui.close();
             }
@@ -1159,6 +1172,7 @@ impl FileIo {
                 .collect();
             for (id, name) in formats {
                 if ui.button(format!("{name}…")).clicked() {
+                    canvas.flush_held_edits();
                     self.begin_export(&id, canvas, settings);
                     ui.close();
                 }
@@ -1186,6 +1200,8 @@ impl FileIo {
             }
             return;
         }
+        // An edit still held counts as a change, and goes with it (#1070).
+        canvas.flush_held_edits();
         if self.dirty(canvas) {
             self.pending = Some(action);
             self.pending_front = true;
@@ -1828,6 +1844,14 @@ impl FileIo {
         settings: &mut Settings,
         size: [f32; 2],
     ) {
+        // A click in the Export window takes the keyboard from an Inspector box
+        // and is handled before the Inspector: its edit goes first (#1070).
+        if self.export.is_some()
+            && ctx.input(|i| i.pointer.any_released())
+            && crate::views::style::left_box(ctx, canvas.view.canvas_id)
+        {
+            canvas.flush_held_edits();
+        }
         self.advance(canvas, settings);
         self.update_preview(canvas);
         self.export_wait_message(ctx);

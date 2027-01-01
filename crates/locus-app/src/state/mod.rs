@@ -124,6 +124,8 @@ impl AppState {
     fn load_sketcher(&mut self, sketcher: Sketcher, scene: Option<Scene>) {
         // Whatever was being placed goes with the drawing it was in.
         self.tools.placing = None;
+        // Held edits were made on the drawing that is going (#1070).
+        self.tools.held = Default::default();
         self.doc.sketcher = sketcher;
         self.doc
             .sketcher
@@ -1075,6 +1077,8 @@ impl AppState {
             self.say_history(history_said("Undid", &label, left, "undo"));
             return Some(label);
         }
+        // An edit still held is the last one made: it is what is undone.
+        self.flush_held_edits();
         // A half-drawn shape may refer to what was just undone.
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.undo() else {
@@ -1089,6 +1093,7 @@ impl AppState {
 
     pub fn redo(&mut self) -> Option<String> {
         self.accept_place();
+        self.flush_held_edits();
         self.tools.host.tool_mut().reset();
         let Ok(label) = self.doc.sketcher.redo() else {
             self.say_history("Nothing to redo".to_owned());
@@ -1103,6 +1108,7 @@ impl AppState {
     /// Jump to step `step` of the history (#446): one batch, one re-solve.
     pub fn history_go(&mut self, step: usize) {
         self.accept_place();
+        self.flush_held_edits();
         self.tools.host.tool_mut().reset();
         match self.doc.sketcher.go_to(step) {
             Ok(0) => {}

@@ -595,6 +595,19 @@ impl App {
             }
             // A file is saved, exported or inserted as it is shown (#942).
             self.state.accept_place();
+            // With the edit still in its box (#1070).
+            if matches!(
+                req,
+                Shell::New
+                    | Shell::Open
+                    | Shell::Save
+                    | Shell::SaveAs
+                    | Shell::Export
+                    | Shell::ExportPng
+            ) && !self.files.is_opening()
+            {
+                self.state.flush_held_edits();
+            }
             match req {
                 Shell::ToggleShortcuts => self.toggle_tab(Tab::Shortcuts),
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1601,6 +1614,10 @@ impl eframe::App for App {
         {
             if ctx.input(|i| i.raw.viewport().close_requested()) {
                 self.state.accept_place();
+                // The question must see an edit still held (#1070).
+                if !self.files.is_opening() {
+                    self.state.flush_held_edits();
+                }
             }
             self.files.close_requested(ctx, &self.state);
             self.files.recovery_tick(ctx, &mut self.state);
@@ -1619,6 +1636,10 @@ impl eframe::App for App {
         crate::theme::esc_shuts_popups(ui.ctx());
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
+        // An Inspector edit whose selection has moved on (#1070).
+        if !self.files.is_opening() {
+            self.state.flush_left_edits(ui.ctx());
+        }
         crate::theme::set_units(ui.ctx(), self.settings.units);
         crate::theme::set_picker_scheme(ui.ctx(), crate::views::colours::chosen(&self.settings));
         #[cfg(not(target_arch = "wasm32"))]
@@ -2691,6 +2712,276 @@ mod clicks {
     use crate::tools::{Pick, Tool};
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     use locus_geom::Vec2;
+
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const TYPED: [u8; 3] = [0xd0, 0x30, 0x30];
+
+    /// The middle of the control a screen reader calls `name` (#1070).
+    fn control(rig: &mut Rig, name: &str) -> Pos2 {
+        rig.ctx.enable_accesskit();
+        let _ = rig.frame(Vec::new());
+        let out = rig.frame(Vec::new());
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("no {name}"));
+        #[allow(clippy::cast_possible_truncation)]
+        pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32)
+    }
+
+    fn on_canvas(rig: &Rig, x: f64, y: f64) -> Pos2 {
+        let view = &rig.app.state.view;
+        let p = view.camera.to_screen(Vec2::new(x, y), view.rect);
+        assert!(view.rect.contains(p), "({x}, {y}) is off the canvas: {p:?}");
+        p
+    }
+
+    /// A part of the canvas with nothing drawn on it.
+    fn empty_canvas(rig: &Rig) -> Pos2 {
+        rig.app.state.view.rect.left_bottom() + vec2(30.0, -30.0)
+    }
+
+    /// Two black-filled squares, side by side, and their regions' keys.
+    fn two_squares() -> (Rig, [locus_region::RegionKey; 2]) {
+        use locus_doc::region_fill::RegionFill;
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (20.0, 20.0), (30.0, 0.0), (50.0, 20.0)] {
+            rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(Vec2::new(p.0, p.1))),
+                None,
+                Units::Mm,
+            );
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let keys = [(10.0, 10.0), (40.0, 10.0)].map(|(x, y)| {
+            rig.app
+                .state
+                .region_at(Vec2::new(x, y))
+                .unwrap()
+        });
+        for k in &keys {
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::SetRegionFill {
+                    regions: vec![k.clone()],
+                    fill: Some(RegionFill {
+                        fill: locus_doc::Fill::Colour(BLACK),
+                        opacity: 1.0,
+                        gradient: None,
+                        halftone: None,
+                    }),
+                });
+        }
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        (rig, keys)
+    }
+
+    fn fill_of(rig: &Rig, key: &locus_region::RegionKey) -> Option<[u8; 3]> {
+        let doc = rig.app.state.document();
+        doc.region_fill(key).and_then(locus_doc::region_fill::RegionFill::painted)
+    }
+
+    fn steps(rig: &Rig) -> usize {
+        rig.app.state.doc.sketcher.editor().undo_len()
+    }
+
+    /// Opens the colour well `well` and types #d03030 in its Hex box,
+    /// without Enter.
+    fn type_colour(rig: &mut Rig, well: &str) {
+        let at = control(rig, well);
+        rig.click(at);
+        let hex = control(rig, "Hex colour code");
+        rig.click(hex);
+        rig.frame(vec![Event::Text("d03030".to_owned())]);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+    }
+
+    /// Region A selected, its Fill colour typed and not yet applied.
+    fn held_fill() -> (Rig, [locus_region::RegionKey; 2], usize) {
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        type_colour(&mut rig, "Fill colour");
+        assert!(!rig.app.state.tools.held.is_empty(), "held in the box");
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not applied yet");
+        (rig, keys, before)
+    }
+
+    /// #1070: a colour typed and left by a click on the empty canvas goes to
+    /// the region it was typed for, as one undo step.
+    #[test]
+    fn a_typed_fill_colour_survives_a_click_on_the_empty_canvas() {
+        let (mut rig, keys, before) = held_fill();
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        assert!(rig.app.state.selection.regions.selected.is_empty());
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(fill_of(&rig, &keys[1]), Some(BLACK));
+        assert_eq!(steps(&rig), before + 1, "one undo step");
+        assert!(rig.app.state.tools.held.is_empty());
+    }
+
+    /// #1070: a click on another region gives the first the colour and leaves
+    /// the second alone.
+    #[test]
+    fn a_typed_fill_colour_does_not_follow_the_click_to_another_region() {
+        let (mut rig, keys, before) = held_fill();
+        let at = on_canvas(&rig, 40.0, 10.0);
+        rig.click(at);
+        assert!(rig.app.state.selection.regions.selected.contains(&keys[1]));
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(fill_of(&rig, &keys[1]), Some(BLACK));
+        assert_eq!(steps(&rig), before + 1);
+    }
+
+    /// #1070: the same for an object's stroke.
+    #[test]
+    fn a_typed_stroke_colour_survives_a_click_on_the_empty_canvas() {
+        let (mut rig, _) = two_squares();
+        let edge = rig.app.state.regions()[0].outer.edges[0].source;
+        let id = locus_doc::EntityId::new(edge);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let stroke = |rig: &Rig| {
+            rig.app
+                .state
+                .document()
+                .entity(id)
+                .map(|e| e.style.stroke)
+        };
+        let was = stroke(&rig);
+        let before = steps(&rig);
+        type_colour(&mut rig, "Stroke colour");
+        assert_eq!(stroke(&rig), was, "not applied yet");
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        assert_eq!(stroke(&rig), Some(locus_doc::Stroke::Colour(TYPED)));
+        assert_eq!(steps(&rig), before + 1);
+    }
+
+    /// #1070: the same for a gradient stop.
+    #[test]
+    fn a_typed_stop_colour_survives_a_click_on_the_empty_canvas() {
+        use locus_doc::region_fill::RegionFill;
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![keys[0].clone()],
+                fill: Some(RegionFill {
+                    fill: locus_doc::Fill::Colour(BLACK),
+                    opacity: 1.0,
+                    gradient: Some(Box::new(locus_doc::gradient::Gradient::linear_from(BLACK))),
+                    halftone: None,
+                }),
+            });
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        type_colour(&mut rig, "Stop 1 colour");
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        let stop = rig
+            .app
+            .state
+            .document()
+            .region_fill(&keys[0])
+            .and_then(|f| f.gradient.as_ref())
+            .map(|g| g.stops[0].colour);
+        assert_eq!(stop, Some(TYPED));
+        assert_eq!(steps(&rig), before + 1);
+    }
+
+    /// #1070: Esc in the box still puts the old colour back, and nothing is
+    /// left to apply.
+    #[test]
+    fn esc_in_the_hex_box_holds_nothing() {
+        let (mut rig, keys, before) = held_fill();
+        rig.key(egui::Key::Escape, Modifiers::NONE);
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK));
+        assert_eq!(steps(&rig), before);
+        assert!(rig.app.state.tools.held.is_empty());
+    }
+
+    /// #1070: Ctrl+S from inside the box saves what was typed.
+    #[test]
+    fn saving_from_the_hex_box_writes_the_typed_colour() {
+        let (mut rig, keys, _) = held_fill();
+        let path = std::env::temp_dir().join(format!("locus-1070-{}.lcs", std::process::id()));
+        rig.app.files.set_path(path.clone());
+        rig.key(egui::Key::S, Modifiers::COMMAND);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let saved = locus_doc::file::load(&text).unwrap();
+        assert_eq!(
+            saved.region_fill(&keys[0]).and_then(locus_doc::region_fill::RegionFill::painted),
+            Some(TYPED)
+        );
+    }
+
+    /// #1070: a held edit counts as a change, so New asks first; the new
+    /// drawing starts with none.
+    #[test]
+    fn new_asks_about_a_held_edit_and_starts_with_none() {
+        let (mut rig, keys, _) = held_fill();
+        rig.app.state.view.shell.push(crate::actions::Shell::New);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED), "applied, then asked");
+        let leave = control(&mut rig, "Don't save");
+        rig.click(leave);
+        assert!(rig.app.state.document().entities().is_empty());
+        assert!(rig.app.state.tools.held.is_empty());
+    }
+
+    /// #1070: a drawing loaded over a held edit doesn't get it.
+    #[test]
+    fn loading_a_drawing_drops_a_held_edit() {
+        let (mut rig, _, _) = held_fill();
+        rig.app.state.load(locus_doc::Document::new());
+        assert!(rig.app.state.tools.held.is_empty());
+    }
+
+    /// #1070: Undo with an edit held applies it and takes it back; Redo
+    /// brings it.
+    #[test]
+    fn undo_with_an_edit_held_takes_that_edit_back() {
+        let (mut rig, keys, before) = held_fill();
+        rig.app.state.undo();
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK));
+        assert_eq!(steps(&rig), before);
+        rig.app.state.redo();
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+    }
 
     /// #891: at half width the Select tool's line is a whole sentence.
     #[test]
