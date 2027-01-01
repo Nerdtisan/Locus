@@ -9936,26 +9936,77 @@ mod clicks {
         }
     }
 
-    /// #623: "Make a scheme" is drawn no taller than its heading, and is
-    /// clicked a little above and below that too.
+    /// #1085: the panel opens from the heading's line, has the pane to
+    /// itself, and only Save writes the library. The drawing never changes.
     #[test]
-    fn make_a_scheme_is_clicked_beyond_its_low_drawing() {
+    fn the_scheme_wheel_saves_to_the_library_alone() {
+        for save in [false, true] {
+            let mut rig = Rig::new();
+            // Tall enough for the whole panel in the docked pane.
+            rig.size = vec2(1456.0, 2600.0);
+            rig.app.settings.library.schemes = Vec::new();
+            rig.app.toggle_tab(crate::layout::Tab::Colours);
+            for _ in 0..6 {
+                rig.frame(Vec::new());
+            }
+            let scene = rig.app.state.doc.scene_stamp;
+            let open = control(&mut rig, "Make a scheme…");
+            rig.click(open);
+            let end = control(&mut rig, if save { "Save scheme" } else { "Cancel" });
+            assert!(
+                rig.find_like("Make a scheme…").is_empty(),
+                "the list is hidden"
+            );
+            rig.click(end);
+            let made = &rig.app.settings.library.schemes;
+            assert_eq!(made.len(), usize::from(save));
+            if save {
+                assert_eq!(made[0].name, "Three spaced");
+                assert_eq!(made[0].colours.len(), 3);
+            }
+            assert!(
+                !rig.find_like("Make a scheme…").is_empty(),
+                "back to the list"
+            );
+            assert_eq!(rig.app.state.doc.scene_stamp, scene);
+        }
+    }
+
+    /// #1085: the arrows on the wheel turn a colour, and nudge nothing.
+    #[test]
+    fn arrows_on_the_scheme_wheel_leave_the_selection_where_it_is() {
         let mut rig = Rig::new();
+        rig.size = vec2(1456.0, 1400.0);
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
+            rig.app
+                .state
+                .tool_event(ToolEvent::Click(Pick::free(p)), None, Units::Mm);
+        }
+        rig.app.state.set_tool(Tool::Select);
+        rig.app.state.rebuild();
+        let first = rig.app.state.document().entities().iter().next().unwrap().0;
+        rig.app.state.selection.items.set_all([first]);
         rig.app.toggle_tab(crate::layout::Tab::Colours);
         for _ in 0..6 {
             rig.frame(Vec::new());
         }
-        let shut = |rig: &Rig| rig.find_like("From the drawing").is_empty();
-        let (_, drawn) = rig.find_like("Make a scheme")[0].clone();
-        assert!(shut(&rig));
-        for at in [
-            drawn.center_top() - vec2(0.0, 3.0),
-            drawn.center_bottom() + vec2(0.0, 3.0),
-        ] {
-            let was = shut(&rig);
-            rig.click(at);
-            assert_ne!(shut(&rig), was, "{at:?} outside {drawn:?}");
+        let open = control(&mut rig, "Make a scheme…");
+        rig.click(open);
+        let scene = rig.app.state.doc.scene_stamp;
+        // The middle of the disc: no point there.
+        let wheel = rig.find_like("Colour wheel")[0].1;
+        rig.click(wheel.center());
+        for key in [egui::Key::ArrowLeft, egui::Key::ArrowUp, egui::Key::ArrowUp] {
+            rig.key(key, Modifiers::NONE);
         }
+        assert_eq!(rig.app.state.doc.scene_stamp, scene);
+        assert!(
+            rig.focused().starts_with("Colour wheel"),
+            "{}",
+            rig.focused()
+        );
     }
 
     /// #642: a quick Shift+click on a scheme colour (the key down and up in

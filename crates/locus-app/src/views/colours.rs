@@ -10,7 +10,7 @@
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::theme;
-use crate::views::colours_make::{Made, Maker};
+use crate::views::colours_make::{Done, Made, Maker, START};
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 use locus_export::library::{
     LibColour, LibScheme, Library, MAX_NAME, MAX_SCHEME_COLOURS, MAX_SCHEMES,
@@ -56,8 +56,11 @@ pub struct ColoursView {
     draft: Option<Draft>,
     /// The scheme that asked to be deleted.
     confirm: Option<u64>,
-    /// "Make a scheme" (#623), while it is open.
+    /// "Make a scheme" (#623, #1085), while it is open. It has the pane to
+    /// itself.
     maker: Option<Maker>,
+    /// The colour the maker was last left on.
+    last: Option<[u8; 3]>,
 }
 
 /// What a button asks for, done after the pane is drawn.
@@ -70,20 +73,23 @@ enum Do {
     Ask,
     Delete,
     Keep,
-    /// Opens or shuts "Make a scheme".
+    /// Opens "Make a scheme".
     Make,
 }
 
 impl ColoursView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         let mut todo = None;
-        let mut made = None;
+        let mut done = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::theme::follow_focus_in(ui, |ui| {
+                    if self.maker.is_some() {
+                        done = self.make_ui(ui, app, settings);
+                        return;
+                    }
                     todo = self.schemes_ui(ui, settings);
-                    made = self.make_ui(ui, app, settings);
                     if let Some(s) = chosen(settings) {
                         self.follow(s);
                         ui.separator();
@@ -100,22 +106,29 @@ impl ColoursView {
             });
         let settled = crate::views::style::settled(ui, app.view.canvas_id)
             && !egui::Popup::is_any_open(ui.ctx());
-        if settled || todo.is_some() || made.is_some() {
+        if settled || todo.is_some() {
             self.commit(&mut settings.library);
         }
         if let Some(todo) = todo {
             self.act(todo, settings);
         }
-        if let Some(made) = made {
-            self.keep(made, settings);
+        match done {
+            Some(Done::Save(made)) => self.keep(made, settings),
+            Some(Done::Cancel) => self.close_maker(),
+            None => {}
         }
     }
 
     /// "Make a scheme", while it is open.
-    fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Made> {
+    fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Done> {
         let room = settings.library.schemes.len() < MAX_SCHEMES;
-        let maker = self.maker.as_mut()?;
-        ui.group(|ui| maker.ui(ui, app, room)).inner
+        self.maker.as_mut()?.ui(ui, app, room)
+    }
+
+    fn close_maker(&mut self) {
+        if let Some(colour) = self.maker.take().and_then(|m| m.colour()) {
+            self.last = Some(colour);
+        }
     }
 
     /// Saves what was made as an ordinary scheme, and shows it.
@@ -127,11 +140,11 @@ impl ColoursView {
         let uid = next_uid(list);
         list.push(LibScheme {
             uid,
-            name: free_name(made.name, list),
+            name: free_name(&made.name, list),
             colours: made.colours,
         });
         settings.scheme = Some(uid);
-        self.maker = None;
+        self.close_maker();
     }
 
     /// Takes `stored` for editing, unless it is being edited already. A
@@ -210,30 +223,27 @@ impl ColoursView {
                     settings.scheme = list.get(i).or_else(|| list.last()).map(|s| s.uid);
                 }
             }
-            Do::Make => self.maker = self.maker.is_none().then(Maker::default),
+            Do::Make => {
+                self.maker = Some(Maker::new(self.last.unwrap_or(START)));
+                // The list and its editor are out of sight from here.
+                self.draft = None;
+            }
             Do::New | Do::Duplicate | Do::Keep => {}
         }
     }
 
     fn schemes_ui(&self, ui: &mut Ui, settings: &Settings) -> Option<Do> {
         let mut todo = None;
-        // On the heading's line: a row of its own would push the colours out
-        // of a short pane.
+        // On the heading's line: in the row under the list it wraps in the
+        // docked pane, and pushes the colours out of a short one.
         ui.scope(|ui| {
-            // No taller than the heading alone; set before the row, which
-            // takes its height as it starts.
+            // Set before the row, which takes its height as it starts.
             ui.spacing_mut().interact_size.y = 0.0;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("SCHEMES").small().strong());
-                let open = self.maker.is_some();
-                let text = RichText::new("Make a scheme…").small();
-                let button = ui
-                    .add(egui::Button::selectable(open, text).small())
-                    .on_hover_text("From a colour, the selection or the whole drawing");
-                // Drawn as low as the heading, taken a little above and below.
-                let reach = button.rect.expand2(egui::vec2(0.0, 4.0));
                 if ui
-                    .interact(reach, button.id, egui::Sense::click())
+                    .add(egui::Button::new("Make a scheme…").small())
+                    .on_hover_text("From a colour, the selection or the whole drawing")
                     .clicked()
                 {
                     todo = Some(Do::Make);
@@ -320,7 +330,6 @@ impl ColoursView {
             );
             theme::named(name, "Scheme name");
         });
-        ui.add_space(4.0);
         if s.colours.is_empty() {
             ui.weak("No colours yet.");
         } else {
@@ -527,7 +536,7 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 }
 
 /// A typed name as the library takes it.
-fn clean(name: &str) -> String {
+pub(super) fn clean(name: &str) -> String {
     let kept: String = name
         .chars()
         .filter(|c| !c.is_control())
@@ -644,7 +653,7 @@ mod tests {
             rgb: [1, 2, 3],
         };
         let made = Made {
-            name: "Opposite",
+            name: "Opposite".to_owned(),
             colours: vec![colour.clone()],
         };
         v.keep(made, &mut s);

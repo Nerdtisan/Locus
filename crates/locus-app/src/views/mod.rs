@@ -9,6 +9,7 @@ pub mod browser;
 pub(crate) mod brush_ui;
 pub mod brushes;
 pub mod canvas;
+mod colour_wheel;
 pub mod colours;
 mod colours_make;
 pub mod constraints;
