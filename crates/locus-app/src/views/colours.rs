@@ -70,6 +70,8 @@ enum Do {
     Ask,
     Delete,
     Keep,
+    /// Opens or shuts "Make a scheme".
+    Make,
 }
 
 impl ColoursView {
@@ -109,14 +111,8 @@ impl ColoursView {
         }
     }
 
+    /// "Make a scheme", while it is open.
     fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Made> {
-        let open = self.maker.is_some();
-        let toggle = ui
-            .selectable_label(open, "Make a scheme…")
-            .on_hover_text("From a colour, the selection or the whole drawing");
-        if toggle.clicked() {
-            self.maker = (!open).then(Maker::default);
-        }
         let room = settings.library.schemes.len() < MAX_SCHEMES;
         let maker = self.maker.as_mut()?;
         ui.group(|ui| maker.ui(ui, app, room)).inner
@@ -214,13 +210,32 @@ impl ColoursView {
                     settings.scheme = list.get(i).or_else(|| list.last()).map(|s| s.uid);
                 }
             }
+            Do::Make => self.maker = self.maker.is_none().then(Maker::default),
             Do::New | Do::Duplicate | Do::Keep => {}
         }
     }
 
     fn schemes_ui(&self, ui: &mut Ui, settings: &Settings) -> Option<Do> {
         let mut todo = None;
-        ui.label(RichText::new("SCHEMES").small().strong());
+        // On the heading's line: a row of its own would push the colours out
+        // of a short pane.
+        ui.scope(|ui| {
+            // No taller than the heading alone; set before the row, which
+            // takes its height as it starts.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SCHEMES").small().strong());
+                let open = self.maker.is_some();
+                let text = RichText::new("Make a scheme…").small();
+                if ui
+                    .add(egui::Button::selectable(open, text).small())
+                    .on_hover_text("From a colour, the selection or the whole drawing")
+                    .clicked()
+                {
+                    todo = Some(Do::Make);
+                }
+            });
+        });
         let all = &settings.library.schemes;
         let on = chosen(settings).map(|s| s.uid);
         for s in all {

@@ -2990,8 +2990,11 @@ mod clicks {
                 *seen.borrow_mut() = found.collect();
             }
         });
-        rig.app
-            .undock(crate::layout::Tab::Inspector, Pos2::ZERO, vec2(640.0, 700.0));
+        rig.app.undock(
+            crate::layout::Tab::Inspector,
+            Pos2::ZERO,
+            vec2(640.0, 700.0),
+        );
         rig.focused = false;
         for _ in 0..4 {
             rig.frame(Vec::new());

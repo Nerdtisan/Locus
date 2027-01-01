@@ -165,7 +165,11 @@ pub(super) fn colours_seen(app: &AppState, selection: bool) -> BTreeMap<[u8; 3],
         let mut by_layer = false;
         for path in &layer.paths {
             let sources = |id: EntityId| {
-                wanted(id) || model.results.get(&id).is_some_and(|s| s.iter().any(|&i| wanted(i)))
+                wanted(id)
+                    || model
+                        .results
+                        .get(&id)
+                        .is_some_and(|s| s.iter().any(|&i| wanted(i)))
             };
             if !path.segs.iter().any(|s| sources(s.entity)) {
                 continue;
@@ -225,9 +229,8 @@ pub(super) fn colours_seen(app: &AppState, selection: bool) -> BTreeMap<[u8; 3],
             .and_then(|l| doc.layer(l))
             .is_some_and(|l| l.visible);
         let outline = || region.outer.edges.iter().map(|e| EntityId::new(e.source));
-        let picked_too = !selection
-            || areas.contains(&region.key)
-            || outline().all(|id| picked.contains(&id));
+        let picked_too =
+            !selection || areas.contains(&region.key) || outline().all(|id| picked.contains(&id));
         if !shown || !picked_too {
             continue;
         }
@@ -361,7 +364,13 @@ impl Maker {
         made
     }
 
-    fn seen_ui(&mut self, ui: &mut Ui, app: &AppState, room: bool, selection: bool) -> Option<Made> {
+    fn seen_ui(
+        &mut self,
+        ui: &mut Ui,
+        app: &AppState,
+        room: bool,
+        selection: bool,
+    ) -> Option<Made> {
         let (items, areas) = match selection {
             true => (
                 app.selection.items.iter().collect(),
@@ -371,9 +380,10 @@ impl Maker {
         };
         let now: Seen = (app.doc.scene_stamp, selection, items, areas);
         // A drag changes the drawing every frame: gather once, after it.
-        let stale = self.seen.as_ref().is_none_or(|(was, _)| {
-            was.1 != selection || (*was != now && !app.tools.dragging)
-        });
+        let stale = self
+            .seen
+            .as_ref()
+            .is_none_or(|(was, _)| was.1 != selection || (*was != now && !app.tools.dragging));
         if stale {
             self.seen = Some((now, gather(&colours_seen(app, selection))));
         }
@@ -521,13 +531,16 @@ mod tests {
         }
         app.selection.regions.selected.clear();
         let seen = colours_seen(&app, false);
-        assert!(!seen.contains_key(&RED) && !seen.contains_key(&GREEN), "{seen:?}");
+        assert!(
+            !seen.contains_key(&RED) && !seen.contains_key(&GREEN),
+            "{seen:?}"
+        );
         assert!(seen.contains_key(&BLUE), "{seen:?}");
     }
 
     #[test]
     fn the_maker_draws_each_source() {
-        let mut app = AppState::default();
+        let app = AppState::default();
         let mut m = Maker::default();
         let ctx = egui::Context::default();
         for (from, base) in [
