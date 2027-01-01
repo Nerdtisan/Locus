@@ -1219,7 +1219,7 @@ impl ExportModel {
                     entities: outlines(id),
                     message: format!(
                         "{n} {areas} on {} {have} in the file. Halftones go out in SVG, PDF \
-                         and PNG only, and not with a machine chosen.",
+                         and PNG, and a pen plotter draws their dots.",
                         l.name
                     ),
                 })

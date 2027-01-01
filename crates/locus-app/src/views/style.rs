@@ -907,7 +907,12 @@ impl AppState {
             (None, false)
         };
         // And what a pen or an engraver does with them.
-        let pen = crate::views::machine_profile::current(doc, settings).and_then(|p| p.plot_pen());
+        let machine = crate::views::machine_profile::current(doc, settings);
+        let pen = machine.as_ref().and_then(|p| p.plot_pen());
+        // #1078: a machine's file of lines only has no dots, except a pen's.
+        let lines_only = machine
+            .as_ref()
+            .filter(|p| !p.keeps_fills() && p.plot_pen().is_none());
         let (marks, marks_held) = if halftoned {
             self.mark_counts(ui.ctx(), &keys, pen)
         } else {
@@ -942,6 +947,12 @@ impl AppState {
                 // What is cut is said below, once for all of them.
                 Some(h) if h.cut_holes => None,
                 Some(_) => Some((HALFTONE_OUTLINE_ONLY.to_owned(), true)),
+                None if f.halftone.is_some()
+                    && layer.operation == locus_doc::Operation::Draw
+                    && lines_only.is_some() =>
+                {
+                    lines_only.map(|p| (halftone_not_in(&p.format), true))
+                }
                 // Engraved dots are said below, like holes.
                 None if f.halftone.is_some() && locus_export::engraves_hatch(&layer.operation) => {
                     None
@@ -1498,6 +1509,15 @@ impl FillPatch {
 /// Beside Fill for a halftone on a layer that could cut it, box off (#1043).
 const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out as holes to \
      cut the dots, or change the layer to Draw to export the colour.";
+/// Beside a Draw layer's halftone for a machine whose format has no fills
+/// (#1078).
+fn halftone_not_in(format: &str) -> String {
+    format!(
+        "{} files hold lines only, so these dots won't be in the file.",
+        format.to_uppercase()
+    )
+}
+
 /// Where the panel remembers the spacing a new halftone was given (#1055).
 const FITTED: &str = "locus.halftone.fitted";
 /// What a pen or an engraver does with the dots, or the lines (#1043).
