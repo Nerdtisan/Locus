@@ -10,6 +10,7 @@
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::theme;
+use crate::views::colours_make::{Made, Maker};
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 use locus_export::library::{
     LibColour, LibScheme, Library, MAX_NAME, MAX_SCHEME_COLOURS, MAX_SCHEMES,
@@ -55,6 +56,8 @@ pub struct ColoursView {
     draft: Option<Draft>,
     /// The scheme that asked to be deleted.
     confirm: Option<u64>,
+    /// "Make a scheme" (#623), while it is open.
+    maker: Option<Maker>,
 }
 
 /// What a button asks for, done after the pane is drawn.
@@ -67,16 +70,20 @@ enum Do {
     Ask,
     Delete,
     Keep,
+    /// Opens or shuts "Make a scheme".
+    Make,
 }
 
 impl ColoursView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         let mut todo = None;
+        let mut made = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::theme::follow_focus_in(ui, |ui| {
                     todo = self.schemes_ui(ui, settings);
+                    made = self.make_ui(ui, app, settings);
                     if let Some(s) = chosen(settings) {
                         self.follow(s);
                         ui.separator();
@@ -93,12 +100,38 @@ impl ColoursView {
             });
         let settled = crate::views::style::settled(ui, app.view.canvas_id)
             && !egui::Popup::is_any_open(ui.ctx());
-        if settled || todo.is_some() {
+        if settled || todo.is_some() || made.is_some() {
             self.commit(&mut settings.library);
         }
         if let Some(todo) = todo {
             self.act(todo, settings);
         }
+        if let Some(made) = made {
+            self.keep(made, settings);
+        }
+    }
+
+    /// "Make a scheme", while it is open.
+    fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Made> {
+        let room = settings.library.schemes.len() < MAX_SCHEMES;
+        let maker = self.maker.as_mut()?;
+        ui.group(|ui| maker.ui(ui, app, room)).inner
+    }
+
+    /// Saves what was made as an ordinary scheme, and shows it.
+    fn keep(&mut self, made: Made, settings: &mut Settings) {
+        let list = &mut settings.library.schemes;
+        if list.len() >= MAX_SCHEMES {
+            return;
+        }
+        let uid = next_uid(list);
+        list.push(LibScheme {
+            uid,
+            name: free_name(made.name, list),
+            colours: made.colours,
+        });
+        settings.scheme = Some(uid);
+        self.maker = None;
     }
 
     /// Takes `stored` for editing, unless it is being edited already. A
@@ -177,13 +210,36 @@ impl ColoursView {
                     settings.scheme = list.get(i).or_else(|| list.last()).map(|s| s.uid);
                 }
             }
+            Do::Make => self.maker = self.maker.is_none().then(Maker::default),
             Do::New | Do::Duplicate | Do::Keep => {}
         }
     }
 
     fn schemes_ui(&self, ui: &mut Ui, settings: &Settings) -> Option<Do> {
         let mut todo = None;
-        ui.label(RichText::new("SCHEMES").small().strong());
+        // On the heading's line: a row of its own would push the colours out
+        // of a short pane.
+        ui.scope(|ui| {
+            // No taller than the heading alone; set before the row, which
+            // takes its height as it starts.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SCHEMES").small().strong());
+                let open = self.maker.is_some();
+                let text = RichText::new("Make a scheme…").small();
+                let button = ui
+                    .add(egui::Button::selectable(open, text).small())
+                    .on_hover_text("From a colour, the selection or the whole drawing");
+                // Drawn as low as the heading, taken a little above and below.
+                let reach = button.rect.expand2(egui::vec2(0.0, 4.0));
+                if ui
+                    .interact(reach, button.id, egui::Sense::click())
+                    .clicked()
+                {
+                    todo = Some(Do::Make);
+                }
+            });
+        });
         let all = &settings.library.schemes;
         let on = chosen(settings).map(|s| s.uid);
         for s in all {
@@ -353,6 +409,18 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     // egui drops the keyboard on Esc before the frame runs, so "had it a
     // frame ago" is how the box knows Esc was pressed in it.
     let had_before = ui.data(|d| d.get_temp::<bool>(id.with("had")).unwrap_or(false));
+    // A colour that is neither what the box was given last time nor what it
+    // gave back was changed by something else (a click in another window, an
+    // undo): what was typed is spent, and must not go on again when the box
+    // is left (#1081). Typing that the caller takes, holds or only previews
+    // comes back as one of the two.
+    let (seen, came) = (id.with("seen"), *rgb);
+    if ui
+        .data(|d| d.get_temp::<([u8; 3], [u8; 3])>(seen))
+        .is_some_and(|(given, gave)| came != given && came != gave)
+    {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+    }
     // What was typed, kept to judge when the box is left (it is dropped then).
     let typed = ui.data(|d| d.get_temp::<String>(id));
     if !focused {
@@ -434,6 +502,7 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
+    ui.data_mut(|d| d.insert_temp(seen, (came, *rgb)));
     theme::named(r, "Hex colour code")
 }
 
@@ -561,6 +630,27 @@ mod tests {
         v.act(Do::Delete, &mut s);
         assert_eq!(names(&s), ["Scheme", "Scheme 2"]);
         assert_eq!(chosen(&s).unwrap().name, "Scheme 2");
+    }
+
+    #[test]
+    fn a_made_scheme_is_saved_under_a_free_name_and_shown() {
+        let mut v = ColoursView {
+            maker: Some(Maker::default()),
+            ..ColoursView::default()
+        };
+        let mut s = settings_with(&["Opposite"]);
+        let colour = LibColour {
+            name: String::new(),
+            rgb: [1, 2, 3],
+        };
+        let made = Made {
+            name: "Opposite",
+            colours: vec![colour.clone()],
+        };
+        v.keep(made, &mut s);
+        assert_eq!(names(&s), ["Opposite", "Opposite 2"]);
+        assert_eq!(chosen(&s).unwrap().colours, [colour]);
+        assert!(v.maker.is_none());
     }
 
     #[test]
@@ -819,6 +909,35 @@ mod tests {
         };
         run(&ctx, vec![enter], &mut rgb);
         assert_eq!(rgb, [0xff, 0xaa, 0x00]);
+    }
+
+    /// #1081: a caller that doesn't keep the colour while it is typed (a
+    /// preview, a value held elsewhere) doesn't lose the box its text.
+    #[test]
+    fn typing_the_caller_does_not_keep_stays_in_the_box() {
+        let (ctx, run) = typing_rig();
+        const OLD: [u8; 3] = [183, 65, 14];
+        let mut rgb = OLD;
+        let id = run(&ctx, Vec::new(), &mut rgb);
+        ctx.memory_mut(|m| m.request_focus(id));
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, Vec::new(), &mut rgb);
+        run(&ctx, vec![egui::Event::Text("00ff00".into())], &mut rgb);
+        assert_eq!(rgb, [0, 255, 0]);
+        for _ in 0..3 {
+            rgb = OLD;
+            run(&ctx, Vec::new(), &mut rgb);
+        }
+        rgb = OLD;
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&ctx, vec![enter], &mut rgb);
+        assert_eq!(rgb, [0, 255, 0]);
     }
 
     /// #808: Esc in the box puts back the colour from before typing and
