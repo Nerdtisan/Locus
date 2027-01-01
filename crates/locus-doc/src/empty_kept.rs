@@ -143,7 +143,9 @@ fn judge(
 
     let around: Vec<Aabb> = filled.iter().map(|f| f.around).collect();
     let after = regions_among(doc, close.into_iter().map(|c| c.0).collect());
-    if painted_pieces(doc, &after, &filled, &candidates).is_empty() {
+    // No pieces or colours are read here: among only these curves another
+    // area can go by a fill's key, and take its colour.
+    if split_fills(&after, &filled).is_empty() {
         return Vec::new();
     }
     // A key numbers the areas with the same sides among the curves looked
@@ -185,9 +187,7 @@ fn judge(
                         .zip(&layers)
                         .find(|((b, _), l)| *l == layer && b.contains(p))
                         .is_some_and(|((_, f), _)| f.as_ref().is_none_or(|f| f.painted().is_none()))
-                        && !results
-                            .iter()
-                            .any(|(r, l)| l == layer && r.contains(p))
+                        && !results.iter().any(|(r, l)| l == layer && r.contains(p))
                 })
         })
         .map(|(r, _, _)| (r.key.clone(), RegionFill::unfilled()))
@@ -216,6 +216,24 @@ fn painted_results(doc: &Document, cache: &mut RegionCache) -> Vec<(Region, Opti
         .collect()
 }
 
+/// The fills whose area `after` no longer has.
+fn split_fills<'a>(after: &[Region], filled: &'a [Filled]) -> Vec<&'a Filled> {
+    // A key numbers the areas with the same sides among the curves searched,
+    // so another of them may go by a split fill's key (#1071): the area must
+    // also still be where the fill was. A wrong "split" only costs the wider
+    // look.
+    let live: BTreeMap<&RegionKey, Option<Aabb>> =
+        after.iter().map(|r| (&r.key, r.outer.bbox())).collect();
+    filled
+        .iter()
+        .filter(|f| {
+            !live.get(&f.key).copied().flatten().is_some_and(|b| {
+                (b.min - f.around.min).length() <= NEAR && (b.max - f.around.max).length() <= NEAR
+            })
+        })
+        .collect()
+}
+
 /// The painted pieces of the fills that no longer have an area of their own
 /// among `after`, each with points inside it.
 fn painted_pieces<'a>(
@@ -224,8 +242,7 @@ fn painted_pieces<'a>(
     filled: &[Filled],
     candidates: &BTreeSet<RegionKey>,
 ) -> Vec<(&'a Region, Option<LayerId>, Vec<Vec2>)> {
-    let live: BTreeSet<&RegionKey> = after.iter().map(|r| &r.key).collect();
-    let split: Vec<&Filled> = filled.iter().filter(|f| !live.contains(&f.key)).collect();
+    let split = split_fills(after, filled);
     if split.is_empty() {
         return Vec::new();
     }
@@ -868,6 +885,49 @@ mod tests {
             run(&mut broad, e);
             BROAD.set(false);
             assert_eq!(saved(&narrow), saved(&broad), "after {e:?}");
+        }
+    }
+
+    /// #1071: an area on the far side of a diameter has the same sides, and
+    /// takes the filled half's key where only the curves near the fill are
+    /// looked at.
+    #[test]
+    fn a_split_fill_is_not_taken_for_its_other_half() {
+        let mut s = Sketcher::new(Document::new());
+        let layer = Document::default_layer();
+        assert!(circle(&mut s, layer, Vec2::ZERO, 50.0));
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, 0.0),
+            Vec2::new(60.0, 0.0)
+        ));
+        // The other half is split first, so the filled one is the only area
+        // with these sides.
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, 25.0),
+            Vec2::new(60.0, 25.0)
+        ));
+        assert!(circle(&mut s, layer, Vec2::new(0.0, -25.0), 5.0));
+        assert!(fill(&mut s, Vec2::new(30.0, -10.0)));
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, -25.0),
+            Vec2::new(60.0, -25.0)
+        ));
+        let regions = s.regions();
+        for p in [Vec2::new(0.0, -22.0), Vec2::new(0.0, -28.0)] {
+            let r = regions.iter().find(|r| r.contains(p)).unwrap();
+            assert_eq!(
+                s.document().region_fills.get(&r.key),
+                Some(&RegionFill::unfilled()),
+                "({}, {})",
+                p.x,
+                p.y
+            );
         }
     }
 
