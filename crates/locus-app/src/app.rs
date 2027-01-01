@@ -2847,7 +2847,16 @@ mod clicks {
     #[test]
     fn a_typed_fill_colour_does_not_follow_the_click_to_another_region() {
         let (mut rig, keys, before) = held_fill();
-        let at = on_canvas(&rig, 40.0, 10.0);
+        // A spot in the second region the colour pop-up doesn't cover.
+        let drawing = rig.app.state.view.canvas_id.unwrap();
+        let drawn_on = rig
+            .ctx
+            .viewport(|v| v.prev_pass.widgets.get(drawing).unwrap().layer_id);
+        let at = (31..50)
+            .flat_map(|x| (1..20).map(move |y| (f64::from(x), f64::from(y))))
+            .map(|(x, y)| on_canvas(&rig, x, y))
+            .find(|&p| rig.ctx.layer_id_at(p) == Some(drawn_on))
+            .unwrap();
         rig.click(at);
         assert!(rig.app.state.selection.regions.selected.contains(&keys[1]));
         assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
@@ -3182,8 +3191,25 @@ mod clicks {
         type_colour(&mut rig, "Fill colour");
         assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not applied yet");
         let _ = crate::file_io::FileIo::test_exported();
-        let button = control(&mut rig, "Export…");
-        rig.click(button);
+        // The pop-up lies over the button, so press it as a screen reader
+        // does, with the box still holding the keyboard.
+        rig.ctx.enable_accesskit();
+        let out = rig.frame(Vec::new());
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Export…"))
+            .unwrap()
+            .0;
+        rig.frame(vec![Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: button,
+                data: None,
+            },
+        )]);
         for _ in 0..8 {
             rig.frame(Vec::new());
         }
