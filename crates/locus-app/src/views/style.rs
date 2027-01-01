@@ -350,10 +350,11 @@ pub(crate) struct HeldEdits {
     outline: Option<(Vec<locus_doc::BooleanId>, StylePatch)>,
     /// Fill of selected regions (#451).
     fill: Option<(Vec<RegionKey>, FillPatch)>,
+    /// When the recovery copy first found an edit waiting, in egui's time.
+    since: Option<f64>,
 }
 
 impl HeldEdits {
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.style.is_none() && self.outline.is_none() && self.fill.is_none()
     }
@@ -721,6 +722,23 @@ impl AppState {
         }
         if let Some((keys, patch)) = held.fill {
             self.apply_held_fill(keys, patch);
+        }
+    }
+
+    /// A held edit is in the recovery copy and the autosave too (#1070):
+    /// applied once it has waited `after` seconds, never under a drag.
+    pub(crate) fn flush_waiting_edits(&mut self, ctx: &egui::Context, after: f64) {
+        if self.tools.held.is_empty() {
+            self.tools.held.since = None;
+            return;
+        }
+        let (now, down) = ctx.input(|i| (i.time, i.pointer.any_down()));
+        let waited = now - *self.tools.held.since.get_or_insert(now);
+        if !down && waited >= after {
+            self.flush_held_edits();
+        } else {
+            let left = (after - waited).max(0.5);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
 

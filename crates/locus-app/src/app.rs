@@ -2983,6 +2983,21 @@ mod clicks {
         assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
     }
 
+    /// #1070: the recovery copy and the autosave get a held edit, once it
+    /// has waited a moment.
+    #[test]
+    fn a_held_edit_left_waiting_is_applied_for_the_recovery_copy() {
+        let (mut rig, keys, before) = held_fill();
+        let ctx = rig.ctx.clone();
+        rig.app.state.flush_waiting_edits(&ctx, 5.0);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not straight away");
+        rig.clock += 10.0;
+        rig.frame(Vec::new());
+        rig.app.state.flush_waiting_edits(&ctx, 5.0);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(steps(&rig), before + 1);
+    }
+
     /// #891: at half width the Select tool's line is a whole sentence.
     #[test]
     fn the_select_hint_is_whole_at_half_width() {

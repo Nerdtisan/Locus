@@ -25,7 +25,7 @@ extern "C" {
 }
 
 /// Wait this long after the last change before writing the autosave (seconds).
-const AUTOSAVE_DELAY: f64 = 1.0;
+pub(super) const AUTOSAVE_DELAY: f64 = 1.0;
 /// Back-off after a failed autosave write.
 const AUTOSAVE_RETRY: f64 = 10.0;
 

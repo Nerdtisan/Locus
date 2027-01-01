@@ -556,6 +556,10 @@ impl FileIo {
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };
+        // Before the drawing is looked at, so the copy has it (#1070).
+        if self.opening.is_none() {
+            canvas.flush_waiting_edits(ctx, recovery::QUIET);
+        }
         let now = ctx.input(|i| i.time);
         let holding = ctx.input(|i| i.pointer.any_down());
         let seen = (canvas.doc.generation, canvas.doc.scene_stamp);
@@ -2317,6 +2321,7 @@ impl FileIo {
         }
         // Not over the stored copy while it is being restored (#1041).
         if !self.is_opening() {
+            canvas.flush_waiting_edits(ctx, web::AUTOSAVE_DELAY);
             self.web.tick_autosave(now, canvas.document());
         }
     }
