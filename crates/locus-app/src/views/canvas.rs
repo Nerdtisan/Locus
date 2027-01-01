@@ -516,7 +516,7 @@ impl AppState {
         self.draw_regions(&painter, rect, dark);
         self.draw_bed(&painter, rect, dark, settings);
         self.draw_stroke_preview(&frame);
-        self.draw_stroke_guides(&frame, ui.ctx());
+        self.draw_stroke_guides(&frame);
         let dragged_away = self.flag_hidden();
         let emphasis = |item: &crate::scene::Item| {
             if item.asleep || dragged_away.contains(&item.id) {
