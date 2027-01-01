@@ -2945,6 +2945,148 @@ mod clicks {
         assert!(rig.app.state.tools.held.is_empty());
     }
 
+    /// Region A selected, the Inspector in its own window with #d03030 to be
+    /// typed in its Fill Hex box; and the queue of that window's input.
+    fn floating_hex_box() -> (
+        Rig,
+        [locus_region::RegionKey; 2],
+        std::rc::Rc<std::cell::RefCell<Vec<Event>>>,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        rig.ctx.set_embed_viewports(false);
+        rig.ctx.enable_accesskit();
+        let sent: Rc<RefCell<Vec<Event>>> = Rc::default();
+        let tree: Rc<RefCell<Vec<(String, Pos2)>>> = Rc::default();
+        let (queue, seen) = (sent.clone(), tree.clone());
+        egui::Context::set_immediate_viewport_renderer(move |ctx, window| {
+            let id = window.ids.this;
+            let mut show = window.viewport_ui_cb;
+            let input = egui::RawInput {
+                viewport_id: id,
+                viewports: std::iter::once((id, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 700.0))),
+                focused: true,
+                events: queue.borrow_mut().drain(..).collect(),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(ui)).cleared();
+            if let Some(update) = out.platform_output.accesskit_update {
+                #[allow(clippy::cast_possible_truncation)]
+                let found = update.nodes.iter().filter_map(|(_, n)| {
+                    let b = n.bounds()?;
+                    let at = pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32);
+                    Some((n.label()?.to_owned(), at))
+                });
+                *seen.borrow_mut() = found.collect();
+            }
+        });
+        rig.app
+            .undock(crate::layout::Tab::Inspector, Pos2::ZERO, vec2(640.0, 700.0));
+        rig.focused = false;
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        for name in ["Fill colour", "Hex colour code"] {
+            let at = tree
+                .borrow()
+                .iter()
+                .find(|(l, _)| l == name)
+                .map(|(_, at)| *at)
+                .unwrap_or_else(|| panic!("no {name}"));
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for event in [Event::PointerMoved(at), button(true), button(false)] {
+                sent.borrow_mut().push(event);
+                rig.frame(Vec::new());
+            }
+            for _ in 0..3 {
+                rig.frame(Vec::new());
+            }
+        }
+        (rig, keys, sent)
+    }
+
+    /// #1070: typed in the Inspector's own window, then a click on the empty
+    /// canvas of the main one.
+    #[test]
+    fn a_colour_typed_in_the_floating_inspector_survives_a_main_window_click() {
+        let (mut rig, keys, sent) = floating_hex_box();
+        sent.borrow_mut().push(Event::Text("d03030".to_owned()));
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        assert!(!rig.app.state.tools.held.is_empty(), "held in the box");
+        rig.focused = true;
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+    }
+
+    /// The same with no frame between: the text still waits for its window
+    /// when the main window gets the press.
+    #[test]
+    fn a_colour_typed_in_the_floating_inspector_is_not_overtaken_by_a_main_click() {
+        let (mut rig, keys, sent) = floating_hex_box();
+        let at = empty_canvas(&rig);
+        rig.focused = true;
+        rig.frame(vec![Event::PointerMoved(at)]);
+        sent.borrow_mut().push(Event::Text("d03030".to_owned()));
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![button(true), button(false)]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+    }
+
+    /// The main window still counts where the docked Inspector was as the
+    /// Inspector: a Colours tile there must still go on top of a typed colour.
+    #[test]
+    fn a_scheme_colour_wins_over_one_typed_in_the_floating_inspector() {
+        const PICKED: [u8; 3] = [0x2e, 0x9e, 0x44];
+        let (mut rig, keys, sent) = floating_hex_box();
+        rig.app.settings.library.schemes = vec![locus_export::library::LibScheme {
+            uid: 1,
+            name: "Greens".to_owned(),
+            colours: vec![locus_export::library::LibColour {
+                name: String::new(),
+                rgb: PICKED,
+            }],
+        }];
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        sent.borrow_mut().push(Event::Text("d03030".to_owned()));
+        rig.focused = true;
+        for _ in 0..8 {
+            rig.frame(Vec::new());
+        }
+        assert!(!rig.app.state.tools.held.is_empty(), "held in the box");
+        let tile = control(&mut rig, "Colour 1, #2e9e44");
+        rig.click(tile);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(PICKED));
+    }
+
     /// #1070: Ctrl+S from inside the box saves what was typed.
     #[test]
     fn saving_from_the_hex_box_writes_the_typed_colour() {
