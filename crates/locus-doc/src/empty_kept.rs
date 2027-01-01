@@ -19,12 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use locus_geom::{Aabb, Vec2};
 use locus_region::{Curve, Region, RegionKey, Shape};
 
+use crate::boolean::result_of;
 use crate::command::Patch;
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::region_fill::{RegionFill, inner_points, resolve, resolve_without};
 use crate::regions::{
     RegionCache, layer_of, rebuild, region_curves_of, region_curves_with, regions_among,
+    regions_with,
 };
 use crate::{EntityId, LayerId};
 
@@ -163,6 +165,10 @@ fn judge(
     let painted = painting(doc, &before, &candidates);
     // Read now: the edit may delete the curves that say a layer.
     let layers: Vec<_> = before.iter().map(|r| layer_of(doc, r)).collect();
+    // A joined shape paints over its sources, which have no colour of their
+    // own: what it showed was not empty. Its area is no curve's, so only the
+    // whole drawing says where it was.
+    let results = painted_results(doc, cache);
     for p in step {
         p.set(doc, true);
     }
@@ -179,9 +185,34 @@ fn judge(
                         .zip(&layers)
                         .find(|((b, _), l)| *l == layer && b.contains(p))
                         .is_some_and(|((_, f), _)| f.as_ref().is_none_or(|f| f.painted().is_none()))
+                        && !results
+                            .iter()
+                            .any(|(r, l)| l == layer && r.contains(p))
                 })
         })
         .map(|(r, _, _)| (r.key.clone(), RegionFill::unfilled()))
+        .collect()
+}
+
+/// Where joined shapes show a colour, each with its layer. Empty, and
+/// nothing searched, while no joined shape has one.
+fn painted_results(doc: &Document, cache: &mut RegionCache) -> Vec<(Region, Option<LayerId>)> {
+    let painted: BTreeSet<&RegionKey> = doc
+        .region_fills
+        .iter()
+        .filter(|(k, f)| result_of(doc, k).is_some() && f.painted().is_some())
+        .map(|(k, _)| k)
+        .collect();
+    if painted.is_empty() {
+        return Vec::new();
+    }
+    regions_with(doc, cache)
+        .into_iter()
+        .filter(|r| painted.contains(&r.key))
+        .map(|r| {
+            let layer = layer_of(doc, &r);
+            (r, layer)
+        })
         .collect()
 }
 
