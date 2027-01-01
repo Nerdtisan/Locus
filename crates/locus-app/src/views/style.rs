@@ -643,7 +643,11 @@ impl AppState {
         let now = hold(
             ui.ctx(),
             &mut self.tools.held.since,
-            &mut self.tools.held.style, ids, pending, settled);
+            &mut self.tools.held.style,
+            ids,
+            pending,
+            settled,
+        );
         for (ids, patch) in now.into_iter().flatten() {
             self.apply_held_style(ids, patch);
         }
@@ -720,7 +724,11 @@ impl AppState {
         let now = hold(
             ui.ctx(),
             &mut self.tools.held.since,
-            &mut self.tools.held.outline, ids, pending, settled);
+            &mut self.tools.held.outline,
+            ids,
+            pending,
+            settled,
+        );
         for (ids, patch) in now.into_iter().flatten() {
             self.apply_held_outline(ids, patch);
         }
@@ -1320,7 +1328,11 @@ impl AppState {
         let now = hold(
             ui.ctx(),
             &mut self.tools.held.since,
-            &mut self.tools.held.fill, keys, pending, settled);
+            &mut self.tools.held.fill,
+            keys,
+            pending,
+            settled,
+        );
         for (keys, patch) in now.into_iter().flatten() {
             self.apply_held_fill(keys, patch);
         }
@@ -1384,7 +1396,6 @@ pub(crate) fn settled(ui: &Ui, canvas: Option<egui::Id>) -> bool {
     !ui.input(|i| i.pointer.any_down())
         && ui.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
 }
-
 
 /// The most dots made anew on each step of a drag; over this they are made
 /// when it ends. About 14 ms of a frame.

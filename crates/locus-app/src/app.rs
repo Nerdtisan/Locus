@@ -2765,12 +2765,8 @@ mod clicks {
             );
         }
         rig.app.state.set_tool(Tool::Select);
-        let keys = [(10.0, 10.0), (40.0, 10.0)].map(|(x, y)| {
-            rig.app
-                .state
-                .region_at(Vec2::new(x, y))
-                .unwrap()
-        });
+        let keys = [(10.0, 10.0), (40.0, 10.0)]
+            .map(|(x, y)| rig.app.state.region_at(Vec2::new(x, y)).unwrap());
         for k in &keys {
             rig.app
                 .state
@@ -2792,7 +2788,8 @@ mod clicks {
 
     fn fill_of(rig: &Rig, key: &locus_region::RegionKey) -> Option<[u8; 3]> {
         let doc = rig.app.state.document();
-        doc.region_fill(key).and_then(locus_doc::region_fill::RegionFill::painted)
+        doc.region_fill(key)
+            .and_then(locus_doc::region_fill::RegionFill::painted)
     }
 
     fn steps(rig: &Rig) -> usize {
@@ -2868,13 +2865,7 @@ mod clicks {
         for _ in 0..4 {
             rig.frame(Vec::new());
         }
-        let stroke = |rig: &Rig| {
-            rig.app
-                .state
-                .document()
-                .entity(id)
-                .map(|e| e.style.stroke)
-        };
+        let stroke = |rig: &Rig| rig.app.state.document().entity(id).map(|e| e.style.stroke);
         let was = stroke(&rig);
         let before = steps(&rig);
         type_colour(&mut rig, "Stroke colour");
@@ -2949,7 +2940,9 @@ mod clicks {
         let _ = std::fs::remove_file(&path);
         let saved = locus_doc::file::load(&text).unwrap();
         assert_eq!(
-            saved.region_fill(&keys[0]).and_then(locus_doc::region_fill::RegionFill::painted),
+            saved
+                .region_fill(&keys[0])
+                .and_then(locus_doc::region_fill::RegionFill::painted),
             Some(TYPED)
         );
     }
@@ -3030,12 +3023,7 @@ mod clicks {
         rig.frame(vec![Event::Text("2".to_owned())]);
         let at = empty_canvas(&rig);
         rig.click(at);
-        let width = rig
-            .app
-            .state
-            .document()
-            .entity(id)
-            .map(|e| e.style.width);
+        let width = rig.app.state.document().entity(id).map(|e| e.style.width);
         assert_eq!(width, Some(2.0));
         assert_eq!(steps(&rig), before + 1);
     }
@@ -3252,12 +3240,7 @@ mod clicks {
         for _ in 0..4 {
             rig.frame(Vec::new());
         }
-        let width = rig
-            .app
-            .state
-            .document()
-            .entity(id)
-            .map(|e| e.style.width);
+        let width = rig.app.state.document().entity(id).map(|e| e.style.width);
         assert_eq!(width, Some(2.0));
     }
 

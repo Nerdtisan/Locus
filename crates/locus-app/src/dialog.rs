@@ -1090,6 +1090,13 @@ struct Noted {
 const INSPECTING: &str = "locus-inspecting";
 const RELEASE_HELD: &str = "locus-release-held";
 
+/// What was noted under `id`, which is then forgotten.
+fn take<T: Clone + Send + Sync + 'static>(data: &mut egui::util::IdTypeMap, id: Id) -> Option<T> {
+    let found = data.get_temp::<T>(id);
+    data.remove::<T>(id);
+    found
+}
+
 /// Call before the Inspector is drawn into `ui`; [`inspected`] after.
 pub(crate) fn inspecting(ui: &egui::Ui) {
     let on = Inspector {
@@ -1115,7 +1122,7 @@ pub(crate) fn note_colour_window(window: &egui::Response) {
 /// The Inspector is drawn: a box in it that has the keyboard is remembered
 /// for the next frame.
 pub(crate) fn inspected(ctx: &Context) {
-    let Some(on) = ctx.data_mut(|d| d.remove_temp::<Inspector>(Id::unique(INSPECTING))) else {
+    let Some(on) = ctx.data_mut(|d| take::<Inspector>(d, Id::unique(INSPECTING))) else {
         return;
     };
     let Some(id) = ctx.memory(|m| m.focused()) else {
@@ -1163,7 +1170,7 @@ pub(crate) fn leave_inspector_box(ctx: &Context) {
         ctx.request_repaint();
     }
     let key = box_id(ctx.viewport_id());
-    let Some(noted) = ctx.data_mut(|d| d.remove_temp::<Noted>(key)) else {
+    let Some(noted) = ctx.data_mut(|d| take::<Noted>(d, key)) else {
         return;
     };
     if ctx.input(|i| pressed_away(&i.events, noted.areas).is_some()) {
