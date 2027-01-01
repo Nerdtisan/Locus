@@ -151,23 +151,30 @@ fn a_cover_hides_the_line_below_and_keeps_its_own() {
     assert_eq!(pdf(&ed), plain_pdf);
 }
 
+/// A hidden layer that is exported still writes its own fill (#1064).
 #[test]
 fn a_hidden_or_unexported_cover_covers_nothing() {
-    for props in [
-        LayerProps {
-            visible: Some(false),
-            ..Default::default()
-        },
-        LayerProps {
-            export_enabled: Some(false),
-            ..Default::default()
-        },
+    for (props, written) in [
+        (
+            LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            LayerProps {
+                export_enabled: Some(false),
+                ..Default::default()
+            },
+            false,
+        ),
     ] {
         let (mut ed, top) = doc();
         cover(&mut ed, top);
         set(&mut ed, top, props);
         assert_eq!(under(&ed), WHITE_PAGE);
-        assert!(!svg(&ed).contains("#00ffff"), "its fill is not written");
+        assert_eq!(svg(&ed).contains("#00ffff"), written, "its own fill");
     }
 }
 

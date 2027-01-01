@@ -87,6 +87,67 @@ fn export_svg_matches_golden() {
     assert_eq!(got, golden);
 }
 
+/// #1064: a hidden layer goes out from the CLI as the app writes it, its
+/// fill with it.
+#[test]
+fn a_hidden_layers_fill_is_exported_as_the_app_writes_it() {
+    use locus_doc::{Command, Document, Editor, Geom, LayerProps};
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Command::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let center = add(Geom::Point {
+        pos: locus_geom::Vec2::ZERO,
+    });
+    add(Geom::Circle {
+        center,
+        radius: 5.0,
+    });
+    let regions = locus_doc::regions::regions(ed.document());
+    ed.apply(&Command::SetRegionFill {
+        regions: regions.into_iter().map(|r| r.key).collect(),
+        fill: Some(locus_doc::region_fill::RegionFill::colour([200, 0, 0])),
+    })
+    .unwrap();
+    ed.apply(&Command::SetLayerProps {
+        id: Document::default_layer(),
+        props: LayerProps {
+            visible: Some(false),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let input = scratch("hidden-fill.lcs");
+    std::fs::write(&input, locus_doc::file::save(ed.document()).unwrap()).unwrap();
+    let out_path = scratch("hidden-fill.svg");
+    let out = cli(&[
+        s("export"),
+        input.as_os_str(),
+        s("--format"),
+        s("svg"),
+        s("--out"),
+        out_path.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let app = locus_export::prepare(ed.document(), false).model;
+    assert!(!app.fills.is_empty());
+    assert_eq!(
+        std::fs::read(&out_path).unwrap(),
+        locus_export::to_svg_model(&app)
+    );
+}
+
 /// #883: the export of a joined shape with holes is as it was when holes
 /// already cut were still subtracted.
 #[test]

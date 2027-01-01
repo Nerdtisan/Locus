@@ -148,6 +148,11 @@ impl Store for WebStore {
 /// The platform's store, if there is somewhere to keep the library.
 #[must_use]
 pub fn platform_store() -> Option<Box<dyn Store>> {
+    // Test apps run side by side in one data folder: none shares its file.
+    // A test about the file gives a store of its own.
+    if cfg!(test) {
+        return None;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         FileStore::in_data_folder().map(|s| Box::new(s) as Box<dyn Store>)

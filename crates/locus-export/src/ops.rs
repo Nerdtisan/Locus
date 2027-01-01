@@ -530,9 +530,9 @@ fn beside_results(q: &ExportPath, under: &[(BTreeSet<EntityId>, Area)]) -> Vec<L
 /// of outlines hold it, so holes stay empty, islands in holes are engraved
 /// again and two crossing shapes leave their overlap empty (LightBurn's
 /// default). **Union**: a point inside any outline is engraved.
-struct Fillable {
-    area: Area,
-    overlap: Overlap,
+pub(crate) struct Fillable {
+    pub(crate) area: Area,
+    pub(crate) overlap: Overlap,
 }
 
 impl Fillable {
@@ -570,7 +570,7 @@ pub const MAX_RINGS: usize = 2_000;
 
 /// Offset fill (#455): the area's boundary moved inward by `spacing`, then
 /// `2·spacing`, … until nothing is left, each ring a closed path.
-fn rings(area: &Area, spacing: f64) -> Vec<ExportPath> {
+pub(crate) fn rings(area: &Area, spacing: f64) -> Vec<ExportPath> {
     let mut out = Vec::new();
     for k in 1..=MAX_RINGS {
         #[allow(clippy::cast_precision_loss)]
@@ -672,7 +672,7 @@ fn outside(paths: Vec<ExportPath>, areas: &[GradientArea]) -> Vec<ExportPath> {
     out
 }
 
-fn scan(shape: &Fillable, spacing: f64, angle: f64) -> Vec<ExportPath> {
+pub(crate) fn scan(shape: &Fillable, spacing: f64, angle: f64) -> Vec<ExportPath> {
     let area = &shape.area;
     let dir = Vec2::from_angle(angle);
     let nrm = dir.perp();

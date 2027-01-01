@@ -120,7 +120,11 @@ pub fn prepare_export(
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
-    // No machine's file takes a halftone yet (#1043, build 2).
+    // A pen plotter draws the dots (#1043); no other machine's Draw layer
+    // takes a halftone yet.
+    if plotter {
+        model.pen_halftones();
+    }
     if machine.is_some() || plotter || profile.is_some_and(|p| !p.keeps_fills()) {
         model.drop_halftones();
     }
@@ -153,6 +157,8 @@ pub fn prepare_export(
     // SPEC §8: operation transforms before validation, so what is checked
     // is what will be cut.
     apply_operations(&mut model);
+    // Halftone dots as a pen or an engraver marks them (#1043).
+    crate::marks::mark_dots(&mut model, profile.and_then(MachineProfile::plot_pen));
     // The job placed on the bed (SPEC §7, #443), before the bed check.
     if let Some((offset, bed)) = placement(doc, profile) {
         model.translate(offset);
@@ -230,6 +236,7 @@ pub fn prepare_export(
         report.issues.retain(|i| i.kind != IssueKind::CoveredLines);
     }
     hole_issues(&model, &mut report.issues);
+    dot_issues(&model, &mut report.issues);
     order(&mut model);
     model.place_holes();
     Prepared {
@@ -306,6 +313,7 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
     let all: usize = model
         .layers
         .iter()
+        .filter(|l| !l.hole_notes.is_empty())
         .flat_map(|l| &l.holes)
         .map(Vec::len)
         .sum();
@@ -398,6 +406,73 @@ fn hole_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
                     }
                 ),
             );
+        }
+    }
+}
+
+/// What the file does with the dots of halftones it draws or engraves
+/// (#1043), by layer.
+fn dot_issues(model: &ExportModel, issues: &mut Vec<Issue>) {
+    for l in &model.layers {
+        if l.dot_notes.is_empty() {
+            continue;
+        }
+        let mut say = |severity, message| {
+            issues.push(Issue {
+                severity,
+                kind: IssueKind::HalftoneMarks,
+                layer: l.id,
+                entities: l
+                    .dot_notes
+                    .iter()
+                    .flat_map(|n| n.entities.iter().copied())
+                    .collect(),
+                message,
+            });
+        };
+        let kind = match (
+            l.dot_notes.iter().any(|n| n.lines),
+            l.dot_notes.iter().any(|n| !n.lines),
+        ) {
+            (true, false) => "lines",
+            (true, true) => "dots and lines",
+            _ => "dots",
+        };
+        // "3 halftone lines"; of both kinds, one of either is a dot.
+        let dots = |n: usize| match (n, kind) {
+            (1, "lines") => "line",
+            (1, _) => "dot",
+            _ => kind,
+        };
+        if l.dot_notes.iter().any(|n| !n.pen) {
+            say(
+                Severity::Info,
+                format!("halftone: only the {kind} are engraved"),
+            );
+        }
+        let touched: usize = l.dot_notes.iter().map(|n| n.touched).sum();
+        if touched > 0 {
+            say(
+                Severity::Info,
+                format!(
+                    "{touched} halftone {} no wider than the pen: drawn one pen wide, wider than \
+                     shown",
+                    dots(touched)
+                ),
+            );
+        }
+        let single: usize = l.dot_notes.iter().map(|n| n.single).sum();
+        if single > 0 {
+            say(
+                Severity::Info,
+                format!("{single} halftone {} engraved as one line", dots(single)),
+            );
+        }
+        if l.dot_notes.iter().any(|n| n.over && n.pen) {
+            say(Severity::Warning, crate::marks::over_words(true, kind));
+        }
+        if l.dot_notes.iter().any(|n| n.over && !n.pen) {
+            say(Severity::Warning, crate::marks::over_words(false, kind));
         }
     }
 }
@@ -649,5 +724,105 @@ mod tests {
             let want = if dashed { -10.0 } else { 1.0 };
             assert!((start.x - want).abs() < 1e-9, "dashed {dashed}: {start:?}");
         }
+    }
+
+    /// A halftone disc of radius 10 on the default layer, set to `op`.
+    #[allow(clippy::unwrap_used)]
+    fn halftone_disc(op: locus_doc::Operation) -> Document {
+        use locus_doc::halftone::{Halftone, Tone};
+        use locus_doc::region_fill::RegionFill;
+        use locus_doc::{Command, Editor, Geom, LayerProps};
+        use locus_geom::Vec2;
+        let mut ed = Editor::new(Document::new());
+        let layer = Document::default_layer();
+        let add = |ed: &mut Editor, geom| {
+            ed.apply(&Command::AddEntity {
+                layer,
+                construction: false,
+                style: Default::default(),
+                geom,
+            })
+            .unwrap()
+            .entities[0]
+        };
+        let center = add(&mut ed, Geom::Point { pos: Vec2::ZERO });
+        add(
+            &mut ed,
+            Geom::Circle {
+                center,
+                radius: 10.0,
+            },
+        );
+        let regions = locus_doc::regions::regions(ed.document())
+            .iter()
+            .map(|r| r.key.clone())
+            .collect();
+        ed.apply(&Command::SetRegionFill {
+            regions,
+            fill: Some(RegionFill {
+                halftone: Some(Box::new(Halftone {
+                    tone: Tone::Even,
+                    angle: 0.0,
+                    spacing: 2.0,
+                    smallest: 0.0,
+                    largest: 1.6,
+                    ..Halftone::default()
+                })),
+                ..RegionFill::colour([0, 0, 0])
+            }),
+        })
+        .unwrap();
+        ed.apply(&Command::SetLayerProps {
+            id: layer,
+            props: LayerProps {
+                operation: Some(op),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        ed.document().clone()
+    }
+
+    /// What the dots of `model` are reported as, under a budget of `lines`.
+    fn marked_within(mut model: ExportModel, pen: Option<f64>, lines: usize) -> Vec<Issue> {
+        let left = crate::marks::DotBudget {
+            pen: lines,
+            engrave: lines,
+        };
+        crate::marks::mark_dots_within(&mut model, pen, left);
+        let mut issues = Vec::new();
+        dot_issues(&model, &mut issues);
+        issues
+    }
+
+    /// #1043: over the engraver's limit the dots are left out, and said so.
+    #[test]
+    fn an_engraved_halftone_over_the_limit_is_warned_of() {
+        let doc = halftone_disc(locus_doc::Operation::Engrave(Default::default()));
+        let (model, _) = crate::pipeline::collect_searched(&doc);
+        let issues = marked_within(model, None, 3);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message == crate::marks::over_words(false, "dots")),
+            "{issues:?}"
+        );
+    }
+
+    /// #1043: outlines alone take no fill lines, a cut dot's included.
+    #[test]
+    fn a_pen_drawing_outlines_only_is_never_over_the_limit() {
+        let doc = halftone_disc(locus_doc::Operation::Draw);
+        let (mut model, _) = crate::pipeline::collect_searched(&doc);
+        for l in &mut model.layers {
+            l.plot_fill = locus_doc::PlotFill::Outline;
+        }
+        model.pen_halftones();
+        assert!(model.layers.iter().any(|l| !l.dot_fills.is_empty()));
+        let issues = marked_within(model, Some(0.4), 0);
+        assert!(
+            !issues.iter().any(|i| i.message.contains("too many")),
+            "{issues:?}"
+        );
     }
 }

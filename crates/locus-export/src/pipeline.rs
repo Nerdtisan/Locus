@@ -334,6 +334,13 @@ pub struct ExportLayer {
     pub holes: Vec<Vec<ExportPath>>,
     /// What became of each region's dots.
     pub hole_notes: Vec<HoleNote>,
+    /// Draw and Engrave layers: each region's halftone dots, until
+    /// [`crate::marks::mark_dots`] turns them into what the machine does
+    /// with them. Its marks join `holes`, which keeps them away from the
+    /// checks, the joining and the cutting order.
+    pub dot_fills: Vec<DotFill>,
+    /// What became of those dots.
+    pub dot_notes: Vec<DotNote>,
     /// Draw layers: each curve of a group of strokes painted as one, with
     /// the group's id (#619, [`Document::merged_strokes`]).
     pub merged: BTreeMap<EntityId, EntityId>,
@@ -383,6 +390,8 @@ impl ExportLayer {
             hidden_loops: Vec::new(),
             holes: Vec::new(),
             hole_notes: Vec::new(),
+            dot_fills: Vec::new(),
+            dot_notes: Vec::new(),
             merged: BTreeMap::new(),
             empty_intersects: Vec::new(),
             old_booleans: Vec::new(),
@@ -998,6 +1007,8 @@ impl ExportModel {
                         .is_some_and(|s| kept(&s.entity))
                 });
                 out.hole_notes.retain(|n| n.entities.iter().any(&kept));
+                out.dot_fills.retain(|d| d.entities.iter().all(&kept));
+                out.dot_notes.retain(|n| n.entities.iter().any(&kept));
                 out.degenerate.retain(|e| keep.contains(e));
                 for u in &mut out.unstroked {
                     u.entities.retain(&kept);
@@ -1088,8 +1099,21 @@ impl ExportModel {
         }
     }
 
+    /// A pen plotter draws its Draw layers' dots with the pen (#1043), so
+    /// they are not fills of the file, and not missing from it.
+    pub fn pen_halftones(&mut self) {
+        let drawn: BTreeSet<LayerId> = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.operation, Operation::Draw))
+            .map(|l| l.id)
+            .collect();
+        self.fills
+            .retain(|f| f.halftone.is_none() || !drawn.contains(&f.layer));
+    }
+
     /// Take the halftone fills out, for a file that can't have them yet
-    /// (#1043, build 2), remembering them so the export says so.
+    /// (#1043), remembering them so the export says so.
     pub fn drop_halftones(&mut self) {
         let dropped = &mut self.halftones_dropped;
         self.fills.retain(|f| {
@@ -1521,9 +1545,12 @@ pub fn collect(doc: &Document) -> ExportModel {
 /// [`collect`], with the regions it searched the whole drawing for when it
 /// needed any (#811).
 pub(crate) fn collect_searched(doc: &Document) -> (ExportModel, Option<Vec<locus_region::Region>>) {
+    // A hidden layer that is exported is read as a shown one (#1064). The
+    // regions of that copy aren't the drawing's, so aren't handed back.
+    let shown = locus_doc::for_export::for_export(doc);
     let searched = OnceCell::new();
-    let model = collect_by(doc, None, &searched);
-    (model, searched.into_inner())
+    let model = collect_by(shown.as_ref().unwrap_or(doc), None, &searched);
+    (model, searched.into_inner().filter(|_| shown.is_none()))
 }
 
 /// The visible layers as the canvas draws them (#459): whatever their
@@ -2398,7 +2425,7 @@ pub fn result_paths(
 
 /// A region loop as a closed export path (#451). Region arcs carry a signed
 /// sweep; a clockwise one is the counter-clockwise arc travelled backwards.
-fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
+pub(crate) fn loop_path(l: &locus_region::Loop) -> Option<ExportPath> {
     let segs: Vec<PathSeg> = l
         .edges
         .iter()
@@ -2459,6 +2486,48 @@ pub struct LeftOutNote {
     /// The outlines of the areas concerned.
     pub entities: Vec<EntityId>,
     pub message: String,
+}
+
+/// One region's halftone dots, for a layer that draws or engraves them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DotFill {
+    /// The region's outline.
+    pub entities: Vec<EntityId>,
+    /// The fill's colour.
+    pub colour: [u8; 3],
+    /// Grid rows of dots. A line pattern's row is its strips.
+    pub rows: Vec<Vec<Dot>>,
+    /// A line pattern, so the words say lines.
+    pub lines: bool,
+}
+
+/// One dot, or one strip of a line pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dot {
+    /// What is painted: more than one loop when the outline splits it, or
+    /// a region's hole lies inside it.
+    pub loops: Vec<locus_region::Loop>,
+    /// A strip's middle and its width along it, before the outline cuts it.
+    pub spine: Vec<(Vec2, f64)>,
+}
+
+/// What became of one region's dots on a layer that draws or engraves them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DotNote {
+    /// The region's outline.
+    pub entities: Vec<EntityId>,
+    /// Drawn with a pen, else engraved.
+    pub pen: bool,
+    /// A line pattern: the counts are of lines.
+    pub lines: bool,
+    /// Dots (or strips) marked.
+    pub dots: usize,
+    /// No wider than the pen: one touch.
+    pub touched: usize,
+    /// No hatch line crosses them: one line through the middle.
+    pub single: usize,
+    /// Too many lines to fill: outlines only (a pen), or left out (engrave).
+    pub over: bool,
 }
 
 /// What became of one region's dots on a layer that cuts them as holes.
@@ -2632,6 +2701,22 @@ fn collect_fills(
                 }
             };
             if matches!(l.operation, Operation::Engrave(_)) {
+                // Only the dots are engraved, not the area (#1043). A
+                // refused halftone, reported already, engraves nothing.
+                if halftone {
+                    if engraves_hatch(&l.operation) {
+                        if let Some(d) = dots.remove(&i) {
+                            l.dot_fills.push(dot_fill(&d, &paths, colour));
+                        }
+                        l.gradient_areas.push(crate::gradient_hatch::GradientArea {
+                            loops: area.loops,
+                            hatch: Vec::new(),
+                        });
+                    } else {
+                        lose(unwritten, &paths);
+                    }
+                    return None;
+                }
                 let engraved =
                     engraves_hatch(&l.operation) && hatch.as_ref().is_some_and(|h| !h.is_empty());
                 if let Some(hatch) = hatch {
@@ -2666,6 +2751,12 @@ fn collect_fills(
                 .gradient
                 .as_deref()
                 .and_then(|g| locus_doc::gradient::region_frame(r, g).map(|f| (g.clone(), f)));
+            // For a pen plotter, which draws them.
+            if matches!(l.operation, Operation::Draw)
+                && let Some(d) = dots.get(&i)
+            {
+                l.dot_fills.push(dot_fill(d, &paths, colour));
+            }
             Some(ExportFill {
                 layer,
                 paths,
@@ -2673,13 +2764,45 @@ fn collect_fills(
                 opacity: fill.opacity.clamp(0.0, 1.0),
                 gradient,
                 hatch: hatch.unwrap_or_default(),
-                halftone: fill
-                    .halftone
-                    .is_some()
-                    .then(|| dots.remove(&i).unwrap_or_default()),
+                halftone: fill.halftone.is_some().then(|| {
+                    let d = dots.remove(&i).unwrap_or_default();
+                    d.loops.iter().filter_map(loop_path).collect()
+                }),
             })
         })
         .collect()
+}
+
+/// A region's dots, row by row.
+pub(crate) fn dot_fill(
+    dots: &crate::halftone::Dots,
+    outline: &[ExportPath],
+    colour: [u8; 3],
+) -> DotFill {
+    let dot = |k: usize| {
+        let from = k.checked_sub(1).and_then(|k| dots.ends.get(k));
+        Dot {
+            loops: dots.loops[from.copied().unwrap_or(0)..dots.ends[k]].to_vec(),
+            spine: dots.spines.get(k).cloned().unwrap_or_default(),
+        }
+    };
+    let mut from = 0;
+    let rows = dots
+        .rows
+        .iter()
+        .map(|&to| {
+            let row = (from..to).map(dot).collect::<Vec<_>>();
+            from = to;
+            row
+        })
+        .filter(|row| !row.is_empty())
+        .collect();
+    DotFill {
+        entities: outline.iter().flat_map(ExportPath::entities).collect(),
+        colour,
+        rows,
+        lines: !dots.spines.is_empty(),
+    }
 }
 
 /// Cut a region's halftone out of a Cut or Drag knife layer as holes.
@@ -2794,7 +2917,7 @@ fn halftone_paths(
     knocked: &[Option<locus_region::Area>],
     replaced: &locus_doc::boolean::Replaced,
     over: &mut Vec<(LayerId, Vec<EntityId>, crate::halftone::Refused)>,
-) -> BTreeMap<usize, Vec<ExportPath>> {
+) -> BTreeMap<usize, crate::halftone::Dots> {
     let areas = crate::halftone::painted(doc, regions, fills, knocked, replaced);
     let made: Vec<_> = areas
         .iter()
@@ -2813,7 +2936,7 @@ fn halftone_paths(
         .filter_map(|((a, made), refused)| {
             let refused = match made {
                 Ok(d) if refused.is_none() => {
-                    return Some((a.region, d.loops.iter().filter_map(loop_path).collect()));
+                    return Some((a.region, d));
                 }
                 Ok(_) => refused.map(crate::halftone::Refused::TooMany),
                 Err(e) => Some(e),
