@@ -797,6 +797,12 @@ impl MachinePanel {
                     // Centre and Fit work from the preview's paths, so
                     // not while those are out of date (#932).
                     ui.add_enabled_ui(!app.view.machine_updating, |ui| {
+                        // Room under the picture for the buttons, and the note.
+                        let under = if self.view.fills_unseen {
+                            150.0
+                        } else {
+                            114.0
+                        };
                         placement_ui(
                             ui,
                             &mut self.view,
@@ -805,10 +811,7 @@ impl MachinePanel {
                             &bed,
                             &paths,
                             offset,
-                            BedLayout::Under(
-                                ui.available_height().max(160.0)
-                                    - if self.view.fills_unseen { 150.0 } else { 114.0 },
-                            ),
+                            BedLayout::Under(ui.available_height().max(160.0) - under),
                         );
                     });
                 }

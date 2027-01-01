@@ -87,12 +87,14 @@ fn a_cutters_and_a_lasers_svg_have_the_dots() {
 fn the_cricut_halftone_matches_its_golden() {
     let ed = circle(10.0, Vec2::new(0.0, 0.0), halftone(4.0));
     let got = text(to_svg_model(&for_machine(&ed, "cricut").model)).replace("\r\n", "\n");
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/cricut_halftone.svg");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cricut_halftone.svg");
     if std::env::var_os("LOCUS_UPDATE_GOLDEN").is_some() {
         std::fs::write(&path, &got).unwrap();
     }
-    let want = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let want = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
     assert_eq!(got, want);
 }
 
@@ -119,7 +121,12 @@ fn a_halftone_with_no_stroke_still_goes_to_a_cutter() {
     })
     .unwrap();
     let made = for_machine(&ed, "cricut");
-    assert!(made.model.fills.iter().any(|f| !f.filled_paths().is_empty()));
+    assert!(
+        made.model
+            .fills
+            .iter()
+            .any(|f| !f.filled_paths().is_empty())
+    );
     let said: Vec<_> = made.report.issues.iter().map(|i| &i.message).collect();
     assert!(!said.iter().any(|m| m.contains("othing")), "{said:?}");
 }
@@ -200,10 +207,18 @@ fn a_file_that_cannot_have_a_halftone_says_so_and_never_fills_it() {
             Default::default(),
             LeaveOut::AtTheEdge,
         );
-        if profile.is_machine() || !profile.keeps_fills() {
+        // A pen plotter draws the dots (#1043).
+        let drawn = profile.plot_pen().is_some();
+        // A file that keeps colours has them (#1078).
+        if !drawn && profile.keeps_fills() {
+            assert_eq!(lost(&prepared.model, "svg"), 0, "{}", profile.id);
+            assert!(
+                text(to_svg_model(&prepared.model)).contains("#c80000"),
+                "{}",
+                profile.id
+            );
+        } else {
             assert!(prepared.model.fills.is_empty(), "{}", profile.id);
-            // A pen plotter draws the dots (#1043).
-            let drawn = profile.plot_pen().is_some();
             assert_eq!(
                 lost(&prepared.model, "svg"),
                 usize::from(!drawn),
