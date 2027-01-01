@@ -556,6 +556,10 @@ impl FileIo {
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };
+        // Before the drawing is looked at, so the copy has it (#1070).
+        if self.opening.is_none() {
+            canvas.flush_waiting_edits(ctx);
+        }
         let now = ctx.input(|i| i.time);
         let holding = ctx.input(|i| i.pointer.any_down());
         let seen = (canvas.doc.generation, canvas.doc.scene_stamp);
@@ -912,6 +916,10 @@ impl FileIo {
                 i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::S)),
             )
         });
+        // Ctrl+S from inside a box saves what was typed there (#1070).
+        if (open || save_as || save) && !self.is_opening() {
+            canvas.flush_held_edits();
+        }
         if open {
             self.request(ctx, canvas, Action::OpenDialog);
         }
@@ -974,6 +982,18 @@ impl FileIo {
     /// File ▸ Save As… from the command search (#946).
     pub fn save_as(&mut self, canvas: &AppState) {
         self.save(canvas, true);
+    }
+
+    /// What exports have written since last asked, on this thread.
+    #[cfg(test)]
+    pub(crate) fn test_exported() -> Vec<(String, Vec<u8>)> {
+        background::SAVED.take()
+    }
+
+    /// Give the drawing a file, so a test's Ctrl+S needs no dialog.
+    #[cfg(test)]
+    pub(crate) fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
     }
 
     /// OUTPUT ▸ Export PNG… and File ▸ Export ▸ PNG image… (#332).
@@ -1104,10 +1124,12 @@ impl FileIo {
         }
         ui.separator();
         if ui.button("Save").clicked() {
+            canvas.flush_held_edits();
             self.save(canvas, false);
             ui.close();
         }
         if ui.button("Save As…").clicked() {
+            canvas.flush_held_edits();
             self.save(canvas, true);
             ui.close();
         }
@@ -1138,6 +1160,7 @@ impl FileIo {
                 )
                 .clicked()
             {
+                canvas.flush_held_edits();
                 self.begin_profile_export(canvas, settings);
                 ui.close();
             }
@@ -1159,6 +1182,7 @@ impl FileIo {
                 .collect();
             for (id, name) in formats {
                 if ui.button(format!("{name}…")).clicked() {
+                    canvas.flush_held_edits();
                     self.begin_export(&id, canvas, settings);
                     ui.close();
                 }
@@ -1186,6 +1210,8 @@ impl FileIo {
             }
             return;
         }
+        // An edit still held counts as a change, and goes with it (#1070).
+        canvas.flush_held_edits();
         if self.dirty(canvas) {
             self.pending = Some(action);
             self.pending_front = true;
@@ -2204,6 +2230,9 @@ impl FileIo {
             // Another "Gradients as" choice is seen by what is asked for.
             Some(Do::Regrade) | None => {}
             Some(Do::Export) => {
+                // The one place an export starts from this window, by button
+                // or Enter: an Inspector edit still held is in it (#1070).
+                canvas.flush_held_edits();
                 let format = panel.format.clone();
                 let selection = (format == "png" && self.png_selection)
                     .then(|| canvas.selected().into_iter().collect());
@@ -2298,6 +2327,7 @@ impl FileIo {
         }
         // Not over the stored copy while it is being restored (#1041).
         if !self.is_opening() {
+            canvas.flush_waiting_edits(ctx);
             self.web.tick_autosave(now, canvas.document());
         }
     }

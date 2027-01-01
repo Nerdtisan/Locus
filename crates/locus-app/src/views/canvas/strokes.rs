@@ -749,17 +749,12 @@ impl crate::state::AppState {
     /// Draw the selection's extra-stroke guides (#429): thin dashed lines in
     /// the selection colour along each extra stroke's path, following any
     /// Inspector edit live.
-    pub(crate) fn draw_stroke_guides(&self, frame: &crate::render::Frame<'_>, ctx: &egui::Context) {
+    pub(crate) fn draw_stroke_guides(&self, frame: &crate::render::Frame<'_>) {
         let ids: Vec<locus_doc::EntityId> = self.selection.items.iter().collect();
         if ids.is_empty() {
             return;
         }
-        let pending: Option<(Vec<locus_doc::EntityId>, locus_doc::StylePatch)> =
-            ctx.data(|d| d.get_temp(egui::Id::unique(crate::views::style::PENDING)));
-        let patch = pending
-            .as_ref()
-            .filter(|(sel, _)| *sel == ids)
-            .map(|(_, p)| p);
+        let patch = self.tools.held.style_for(&ids);
         let doc = self.doc.sketcher.document();
         let stroke = egui::Stroke::new(1.0, frame.pal.selected);
         for pts in guides(doc, &ids, patch) {

@@ -41,6 +41,8 @@ pub struct DimEdit {
 }
 
 pub struct ToolState {
+    /// Inspector edits waiting to be applied (#1070).
+    pub(crate) held: crate::views::style::HeldEdits,
     /// The active tool (design §7.2): Select, a drawing tool or a modify tool.
     pub(crate) host: ToolHost,
     /// Pen tool: where the button went down and where the pointer is now
@@ -141,6 +143,7 @@ pub struct ToolState {
 impl Default for ToolState {
     fn default() -> Self {
         Self {
+            held: Default::default(),
             host: ToolHost::default(),
             hover_for: None,
             pen: None,
