@@ -9,8 +9,10 @@
 //! A brush stroke mustn't wait for this (#795), so it starts from what the
 //! edit changed: only the fills about that are looked at, only the curves
 //! about those are searched, and nothing is when the changed curves bound
-//! no area and touch nothing. The tests compare this with looking at every
-//! fill.
+//! no area and touch nothing. An area as it was may reach well past the
+//! fill that now covers it, so the drawing as it was is searched wider
+//! ([`spanning`]), and only once there is a piece to judge. The tests
+//! compare this with looking at every fill.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,81 +90,144 @@ pub(crate) fn kept_empty(
     if filled.is_empty() {
         return Vec::new();
     }
-    let about = |doc: &Document, curves: Vec<Curve>| -> Vec<(Curve, Option<LayerId>)> {
+    let about = |doc: &Document, curves: &[Curve]| -> Vec<(Curve, Option<LayerId>)> {
         curves
-            .into_iter()
+            .iter()
             .filter(|c| {
                 let b = bbox(c);
                 filled.iter().any(|f| near(b, f.around))
             })
             .map(|c| {
                 let layer = doc.entity(EntityId::new(c.key)).map(|e| e.layer);
-                (c, layer)
+                (*c, layer)
             })
             .collect()
     };
-    let now = about(doc, now);
+    let close = about(doc, &now);
 
     // The drawing as it was: taken back, read and put on again.
     for p in step.iter().rev() {
         p.set(doc, false);
     }
     let was = region_curves_with(doc, cache);
-    let was = about(doc, was);
-    let layers = step
-        .iter()
-        .any(|p| matches!(p, Patch::Layer { .. } | Patch::LayersInteract { .. }));
-    let before = (layers || was != now).then(|| {
-        let regions = regions_among(doc, was.into_iter().map(|c| c.0).collect());
-        let fills = painting(doc, &regions, &candidates);
-        // Read now: the edit may delete the curves that say a layer.
-        let layers: Vec<_> = regions.iter().map(|r| layer_of(doc, r)).collect();
-        (regions, fills, layers)
-    });
+    let close_was = about(doc, &was);
     for p in step {
         p.set(doc, true);
     }
-    let Some((before, painted, layers)) = before else {
+    let layers = step
+        .iter()
+        .any(|p| matches!(p, Patch::Layer { .. } | Patch::LayersInteract { .. }));
+    if !layers && close_was == close {
         return Vec::new();
-    };
+    }
 
-    let after = regions_among(doc, now.into_iter().map(|c| c.0).collect());
+    let after = regions_among(doc, close.into_iter().map(|c| c.0).collect());
     let live: BTreeSet<&RegionKey> = after.iter().map(|r| &r.key).collect();
     let split: Vec<&Filled> = filled.iter().filter(|f| !live.contains(&f.key)).collect();
     if split.is_empty() {
         return Vec::new();
     }
-    let had: BTreeSet<&RegionKey> = before.iter().map(|r| &r.key).collect();
     let fills = painting(doc, &after, &candidates);
-    after
+    // The painted pieces of split fills, each with points inside it.
+    let pieces: Vec<_> = after
         .iter()
         .zip(&fills)
         .filter(|(r, fill)| {
             fill.as_ref().is_some_and(|f| f.painted().is_some())
-                && !had.contains(&r.key)
                 && !doc.region_fills.contains_key(&r.key)
         })
-        .filter(|(r, _)| {
+        .filter_map(|(r, _)| {
             let layer = layer_of(doc, r);
-            // Every side of it was empty. One point would not do: a hole
-            // broken open makes one piece of the hole and what was round it.
+            // One point would not do: a hole broken open makes one piece of
+            // the hole and what was round it.
             let points = inner_points(r);
-            !points.is_empty()
+            let inside = !points.is_empty()
                 && points.iter().all(|&p| {
                     split
                         .iter()
                         .any(|f| f.layer == layer && f.outline.contains(p))
-                        && before
-                            .iter()
-                            .zip(&painted)
-                            .zip(&layers)
-                            .find(|((b, _), l)| **l == layer && b.contains(p))
-                            .is_some_and(|((_, f), _)| {
-                                f.as_ref().is_none_or(|f| f.painted().is_none())
-                            })
+                });
+            inside.then_some((r, layer, points))
+        })
+        .collect();
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+
+    // What was where each piece is.
+    let around: Vec<Aabb> = filled.iter().map(|f| f.around).collect();
+    for p in step.iter().rev() {
+        p.set(doc, false);
+    }
+    let before = regions_among(doc, spanning(was, &around));
+    let painted = painting(doc, &before, &candidates);
+    // Read now: the edit may delete the curves that say a layer.
+    let layers: Vec<_> = before.iter().map(|r| layer_of(doc, r)).collect();
+    for p in step {
+        p.set(doc, true);
+    }
+    let had: BTreeSet<&RegionKey> = before.iter().map(|r| &r.key).collect();
+    pieces
+        .into_iter()
+        .filter(|(r, layer, points)| {
+            // Every side of it was empty.
+            !had.contains(&r.key)
+                && points.iter().all(|&p| {
+                    before
+                        .iter()
+                        .zip(&painted)
+                        .zip(&layers)
+                        .find(|((b, _), l)| *l == layer && b.contains(p))
+                        .is_some_and(|((_, f), _)| {
+                            f.as_ref().is_none_or(|f| f.painted().is_none())
+                        })
                 })
         })
-        .map(|(r, _)| (r.key.clone(), RegionFill::unfilled()))
+        .map(|(r, _, _)| (r.key.clone(), RegionFill::unfilled()))
+        .collect()
+}
+
+/// The curves that can bound an area holding a point of one of `boxes`.
+/// Curves that meet, however far they go, count together: together they
+/// span every area they close, though none of them need come near the box
+/// that is inside it (#1071).
+fn spanning(curves: Vec<Curve>, boxes: &[Aabb]) -> Vec<Curve> {
+    fn root(of: &mut [usize], mut i: usize) -> usize {
+        while of[i] != i {
+            of[i] = of[of[i]];
+            i = of[i];
+        }
+        i
+    }
+    let places: Vec<Aabb> = curves.iter().map(bbox).collect();
+    let mut order: Vec<usize> = (0..curves.len()).collect();
+    order.sort_by(|&a, &b| places[a].min.x.total_cmp(&places[b].min.x));
+    let mut of: Vec<usize> = (0..curves.len()).collect();
+    // Swept from the left: only the boxes still open can meet the next.
+    let mut open: Vec<usize> = Vec::new();
+    for i in order {
+        open.retain(|&j| places[j].max.x + NEAR >= places[i].min.x);
+        for &j in &open {
+            if near(places[i], places[j]) {
+                let (a, b) = (root(&mut of, i), root(&mut of, j));
+                of[a] = b;
+            }
+        }
+        open.push(i);
+    }
+    let mut span = places.clone();
+    for (i, place) in places.iter().enumerate() {
+        let r = root(&mut of, i);
+        span[r] = span[r].union(*place);
+    }
+    curves
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let r = root(&mut of, *i);
+            boxes.iter().any(|&b| near(span[r], b))
+        })
+        .map(|(_, c)| c)
         .collect()
 }
 
