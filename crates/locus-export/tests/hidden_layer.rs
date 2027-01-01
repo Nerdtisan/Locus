@@ -12,7 +12,7 @@ use locus_doc::{
     Boolean, Command, Compensation, CutParams, Document, Editor, EngraveMode, EngraveParams, Geom,
     LayerId, LayerProps, Operation,
 };
-use locus_export::{prepare, to_dxf_model, to_pdf_model, to_svg_model};
+use locus_export::{prepare, prepare_for, to_dxf_model, to_pdf_model, to_svg_model};
 use locus_geom::Vec2;
 use locus_region::{BoolOp, RegionKey};
 
@@ -455,4 +455,46 @@ fn a_hidden_layer_knocks_out_another_hidden_one_as_when_shown() {
     hide(&mut ed, b);
     hide(&mut ed, a);
     assert!(written(&ed) == shown);
+}
+
+/// #1043 with #1064: a halftone on a hidden, exported layer is drawn by a pen
+/// and engraved as when shown.
+#[test]
+fn a_hidden_halftone_is_drawn_and_engraved_as_when_shown() {
+    let engrave = Operation::Engrave(EngraveParams {
+        mode: EngraveMode::Fill,
+        hatch_spacing: 0.2,
+        ..EngraveParams::default()
+    });
+    for (op, profile) in [(None, "hpgl"), (Some(engrave), "lightburn")] {
+        let fill = RegionFill {
+            halftone: Some(Box::new(Halftone {
+                tone: Tone::Even,
+                spacing: 2.0,
+                smallest: 0.0,
+                largest: 1.0,
+                ..Halftone::default()
+            })),
+            ..RegionFill::colour([200, 0, 0])
+        };
+        let mut ed = filled(fill, op);
+        let machine = locus_export::profile::find(profile, &[]).unwrap();
+        let marks = |ed: &Editor| {
+            let m = prepare_for(ed.document(), false, Some(&machine)).model;
+            let paths: Vec<_> = m.layers.iter().map(|l| l.paths.clone()).collect();
+            let holes: Vec<_> = m.layers.iter().map(|l| l.holes.clone()).collect();
+            let notes: Vec<_> = m.layers.iter().map(|l| l.dot_notes.clone()).collect();
+            (paths, holes, notes)
+        };
+        let shown = marks(&ed);
+        assert!(shown.2.iter().flatten().any(|n| n.dots > 0), "{profile}");
+        set_layer(
+            &mut ed,
+            LayerProps {
+                visible: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(marks(&ed) == shown, "{profile}");
+    }
 }

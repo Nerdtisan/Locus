@@ -65,7 +65,7 @@ mod text_dialog;
 mod width_panel;
 mod width_tool;
 
-pub(crate) use band::{draw as draw_band, thin};
+pub(crate) use band::{draw as draw_band, path_shape};
 pub(crate) use blend_gpu::GpuBlend;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use blend_gpu::check::run as gpu_check;

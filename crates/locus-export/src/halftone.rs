@@ -106,6 +106,11 @@ pub struct Dots {
     pub ends: Vec<usize>,
     /// How many dots, for the limits.
     pub count: usize,
+    /// Where each grid row ends in `ends`, so a machine can go back and forth.
+    pub rows: Vec<usize>,
+    /// A line pattern: the middle of each strip in `ends`, as points and the
+    /// strip's width at each, straight between them. Empty for dots.
+    pub spines: Vec<Vec<(Vec2, f64)>>,
 }
 
 /// The grid: page = origin + x·gx + y·gy.
@@ -990,6 +995,7 @@ pub fn dots(area: &Area, h: &Halftone, frame: &Frame) -> Result<Dots, Refused> {
                 return Err(too_many(all, s, MAX_HALFTONE_DOTS).into());
             }
         }
+        out.rows.push(out.ends.len());
     }
     out.count = counted;
     Ok(out)
@@ -1002,6 +1008,17 @@ fn row_of(part: &Area, grid: &Grid, y: f64) -> Option<Area> {
     let sides = [(grid.gy, at - reach), (grid.gy * -1.0, -(at + reach))];
     clip::keep(part, &sides, grid.s * 0.0137)
 }
+
+/// What of a cut strip lies between `a` and `b`, two points along its
+/// middle: the straight-line clip, and `None` where only `boolean` can tell.
+pub(crate) fn between(piece: &Area, a: Vec2, b: Vec2) -> Option<Area> {
+    let along = (b - a).normalized(1e-9)?;
+    let sides = [(along, along.dot(a)), (along * -1.0, -along.dot(b))];
+    clip::keep(piece, &sides, TOUCH_NUDGE)
+}
+
+/// How far a side of [`between`] that can't be cut along is moved, mm.
+const TOUCH_NUDGE: f64 = 1e-3;
 
 /// The line pattern as slots: each row's strip, cut to the area drawn in by
 /// `rule.gap`, so a solid rim is left round the outline and every hole.
@@ -1198,10 +1215,16 @@ fn lines(
                 );
                 if keep_wide(cut, &mut out.loops) {
                     out.ends.push(out.loops.len());
+                    out.spines.push(
+                        run.iter()
+                            .map(|&(x, w)| (grid.page(x, y), 2.0 * w))
+                            .collect(),
+                    );
                 }
             }
             run.clear();
         }
+        out.rows.push(out.ends.len());
     }
     out.count = counted;
     Ok(out)

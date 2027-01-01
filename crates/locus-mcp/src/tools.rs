@@ -675,6 +675,7 @@ fn issue_kind(k: locus_export::IssueKind) -> &'static str {
         K::GradientHatch => "gradient_hatch",
         K::HalftoneDots => "halftone_dots",
         K::HalftoneHoles => "halftone_holes",
+        K::HalftoneMarks => "halftone_marks",
         K::HiddenStroke => "hidden_stroke",
         K::EmptyIntersect => "empty_intersect",
         K::OldBoolean => "old_boolean",

@@ -1107,8 +1107,16 @@ impl AppState {
         let mut edit = region_fields(ui, &shown, fallback);
         // #1043: what the holes of the selected halftones come to.
         // Held through a drag, the lines stay as they were, greyed (#1055).
-        let (counts, held) = if shown.iter().flatten().any(|f| f.halftone.is_some()) {
+        let halftoned = shown.iter().flatten().any(|f| f.halftone.is_some());
+        let (counts, held) = if halftoned {
             self.hole_counts(ui.ctx(), &keys)
+        } else {
+            (None, false)
+        };
+        // And what a pen or an engraver does with them.
+        let pen = crate::views::machine_profile::current(doc, settings).and_then(|p| p.plot_pen());
+        let (marks, marks_held) = if halftoned {
+            self.mark_counts(ui.ctx(), &keys, pen)
         } else {
             (None, false)
         };
@@ -1141,6 +1149,10 @@ impl AppState {
                 // What is cut is said below, once for all of them.
                 Some(h) if h.cut_holes => None,
                 Some(_) => Some((HALFTONE_OUTLINE_ONLY.to_owned(), true)),
+                // Engraved dots are said below, like holes.
+                None if f.halftone.is_some() && locus_export::engraves_hatch(&layer.operation) => {
+                    None
+                }
                 None => screen_only_note(&layer.operation, hatched).map(|n| (n, true)),
             };
             if let Some(note) = note
@@ -1157,15 +1169,38 @@ impl AppState {
                 }
             }
         }
+        if let Some(m) = marks {
+            let drawn = if m.outlines {
+                [DOTS_OUTLINED, LINES_OUTLINED]
+            } else {
+                [DOTS_DRAWN, LINES_DRAWN]
+            };
+            let said = drawn.into_iter().zip(m.drawn);
+            let engraved = [DOTS_ENGRAVED, LINES_ENGRAVED].into_iter().zip(m.engraved);
+            for (note, some) in said.chain(engraved) {
+                if some > 0 {
+                    notes.push((note.to_owned(), false));
+                }
+            }
+        }
         // A scope is one widget however many notes it holds, so those after
         // it keep their ids and the keyboard its place (#854).
         ui.scope(|ui| {
             for (note, warn) in notes {
                 let of_counts = note == HOLES_CUT || note == SLOTS_CUT;
+                let of_marks = [
+                    DOTS_DRAWN,
+                    DOTS_OUTLINED,
+                    DOTS_ENGRAVED,
+                    LINES_DRAWN,
+                    LINES_OUTLINED,
+                    LINES_ENGRAVED,
+                ]
+                .contains(&note.as_str());
                 let text = egui::RichText::new(note);
                 let text = if warn {
                     text.color(ui.visuals().warn_fg_color)
-                } else if held && of_counts {
+                } else if (held && of_counts) || (marks_held && of_marks) {
                     text.color(grey)
                 } else {
                     text
@@ -1182,12 +1217,18 @@ impl AppState {
         // region's own gradient.
         edit.gradient = crate::views::gradient_ui::fields(ui, &shown, fallback);
         edit.halftone = crate::views::halftone_ui::fields(ui, &shown, &keys);
-        if let Some(counts) = counts {
-            for line in counts.said() {
+        let over = marks.map(|m| m.warnings()).unwrap_or_default();
+        let said = counts.map(|c| (c.said(), held)).into_iter();
+        for (lines, held) in said.chain(marks.map(|m| (m.said(), marks_held))) {
+            for line in lines {
                 let text = egui::RichText::new(line).weak();
                 let text = if held { text.color(grey) } else { text };
                 crate::views::gradient_ui::wrapped(ui, text);
             }
+        }
+        for line in over {
+            let text = egui::RichText::new(line).color(ui.visuals().warn_fg_color);
+            crate::views::gradient_ui::wrapped(ui, text);
         }
         // Never silent (#1043): dots over a limit aren't drawn or exported.
         // (Asked only for a halftone: it needs the regions worked out.)
@@ -1647,6 +1688,13 @@ const HALFTONE_OUTLINE_ONLY: &str = "Only the outline is cut. Tick Cut dots out 
      cut the dots, or change the layer to Draw to export the colour.";
 /// Where the panel remembers the spacing a new halftone was given (#1055).
 const FITTED: &str = "locus.halftone.fitted";
+/// What a pen or an engraver does with the dots, or the lines (#1043).
+const DOTS_DRAWN: &str = "The dots are drawn with the pen.";
+const DOTS_OUTLINED: &str = "Each dot's outline is drawn with the pen.";
+const DOTS_ENGRAVED: &str = "The dots are engraved. Their colour isn't exported.";
+const LINES_DRAWN: &str = "The lines are drawn with the pen.";
+const LINES_OUTLINED: &str = "Each line's outline is drawn with the pen.";
+const LINES_ENGRAVED: &str = "The lines are engraved. Their colour isn't exported.";
 /// The same with the box ticked, and there are holes, or slots.
 const HOLES_CUT: &str = "The dots are cut out as holes. Their colour isn't exported.";
 const SLOTS_CUT: &str = "The lines are cut out as slots. Their colour isn't exported.";
