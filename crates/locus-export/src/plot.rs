@@ -82,10 +82,10 @@ pub fn plot_strokes(model: &mut ExportModel, pen: f64) -> Vec<(LayerId, EntityId
     unfilled
 }
 
-struct Plotted {
-    lines: Vec<ExportPath>,
+pub(crate) struct Plotted {
+    pub(crate) lines: Vec<ExportPath>,
     /// `None` when there would be too many.
-    hatch: Option<Vec<ExportPath>>,
+    pub(crate) hatch: Option<Vec<ExportPath>>,
 }
 
 /// `path` as a pen draws it: outline, hatch, and the path itself where the
@@ -152,11 +152,11 @@ fn stroke(path: &ExportPath, paint: &Paint, pen: f64, fill: bool) -> Option<Plot
 }
 
 /// What is drawn, and with which pen.
-struct Job<'a> {
-    entity: EntityId,
-    pen: f64,
-    fill: bool,
-    paint: &'a Paint,
+pub(crate) struct Job<'a> {
+    pub(crate) entity: EntityId,
+    pub(crate) pen: f64,
+    pub(crate) fill: bool,
+    pub(crate) paint: &'a Paint,
 }
 
 impl Job<'_> {
@@ -171,7 +171,12 @@ impl Job<'_> {
 
     /// `area` as outline and hatch, with `thin` drawn where they leave it
     /// bare; `traced` when that is the shape's own edge.
-    fn area(&self, area: &Area, thin: Option<Vec<Chain>>, traced: bool) -> Option<Plotted> {
+    pub(crate) fn area(
+        &self,
+        area: &Area,
+        thin: Option<Vec<Chain>>,
+        traced: bool,
+    ) -> Option<Plotted> {
         let pen = self.pen;
         let inset = locus_region::offset(area, -pen / 2.0, Join::Round);
         let mut lines: Vec<ExportPath> = inset

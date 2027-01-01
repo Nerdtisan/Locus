@@ -317,3 +317,74 @@ fn validator_plugin_findings_join_validate_and_block_export() {
     assert_eq!(export(&["--force".as_ref()]).status.code(), Some(0));
     assert!(svg.exists());
 }
+
+/// A halftone dot narrower than the pen is one touch, through the whole
+/// pipeline to the HPGL plugin (#1043).
+#[test]
+fn hpgl_plots_each_small_halftone_dot_as_a_touch() {
+    use locus_doc::halftone::{Halftone, Tone};
+    use locus_doc::region_fill::RegionFill;
+    use locus_doc::{Command as Edit, Document, Editor, Geom};
+
+    let Some(hpgl) = packed("hpgl") else {
+        return;
+    };
+    let mut ed = Editor::new(Document::new());
+    let mut add = |geom| {
+        ed.apply(&Edit::AddEntity {
+            layer: Document::default_layer(),
+            construction: false,
+            style: Default::default(),
+            geom,
+        })
+        .unwrap()
+        .entities[0]
+    };
+    let center = add(Geom::Point {
+        pos: locus_geom::Vec2::new(20.0, 20.0),
+    });
+    add(Geom::Circle {
+        center,
+        radius: 10.0,
+    });
+    let regions = locus_doc::regions::regions(ed.document())
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    ed.apply(&Edit::SetRegionFill {
+        regions,
+        fill: Some(RegionFill {
+            halftone: Some(Box::new(Halftone {
+                tone: Tone::Even,
+                angle: 0.0,
+                spacing: 1.0,
+                smallest: 0.0,
+                largest: 0.3,
+                ..Halftone::default()
+            })),
+            ..RegionFill::colour([200, 0, 0])
+        }),
+    })
+    .unwrap();
+    let input = scratch("dots.locus");
+    std::fs::write(&input, locus_doc::file::save(ed.document()).unwrap()).unwrap();
+    let out_file = scratch("dots.plt");
+    let out = cli(&[
+        "export".as_ref(),
+        input.as_os_str(),
+        "--profile".as_ref(),
+        "hpgl".as_ref(),
+        "--plugin".as_ref(),
+        hpgl.as_os_str(),
+        "--out".as_ref(),
+        out_file.as_os_str(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&out_file).unwrap();
+    // The outline, and about 310 dots.
+    assert!(text.matches("PD;").count() > 250);
+}
