@@ -646,6 +646,60 @@ mod tests {
         crate::file::save(s.document()).unwrap()
     }
 
+    /// The stored fill of the area bounded by the curves `bounds`.
+    fn stored<'a>(s: &'a Sketcher, bounds: &[u64]) -> Option<&'a RegionFill> {
+        let mut fills = s.document().region_fills.iter();
+        fills.find(|(k, _)| k.bounds == bounds).map(|(_, f)| f)
+    }
+
+    /// #1071, as the random test found it: a corner dragged over an empty
+    /// triangle, one side of which is outside the dragged square's box.
+    #[test]
+    fn a_drag_over_a_triangle_reaching_outside_keeps_their_overlap_empty() {
+        let edit = |kind, a, b, which| Edit { kind, a, b, which };
+        let mut s = start();
+        for e in [
+            edit(3, (1, 0), (0, 0), 26),
+            edit(8, (13, 0), (0, 0), 8),
+            edit(7, (13, 0), (0, 4), 61),
+            edit(8, (0, 0), (0, 0), 125),
+        ] {
+            run(&mut s, e);
+        }
+        assert_eq!(stored(&s, &[43, 46, 50, 51]), Some(&RegionFill::unfilled()));
+    }
+
+    /// #1071 with nothing else filled: the side that closes the empty area
+    /// is nowhere near the filled square.
+    #[test]
+    fn an_empty_area_closed_away_from_the_fill_stays_empty() {
+        let mut s = Sketcher::new(Document::new());
+        let layer = Document::default_layer();
+        let triangle = [(26.0, 0.0), (0.0, 8.0), (26.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
+        assert!(joined(&mut s, layer, &triangle));
+        assert!(joined(&mut s, layer, &corners(4.0, 34.0, 20.0, 12.0)));
+        assert!(fill(&mut s, Vec2::new(14.0, 40.0)));
+        let from = Vec2::new(4.0, 34.0);
+        let mut ids = s.document().entities().iter().map(|(id, _)| id);
+        let corner = ids
+            .find(|&id| s.document().point_pos(id) == Some(from))
+            .unwrap();
+        s.begin_drag(corner).unwrap();
+        s.drag_to(Vec2::ZERO).unwrap();
+        s.end_drag().unwrap();
+        let overlap = Vec2::new(3.0, 7.5);
+        let key = s
+            .regions()
+            .iter()
+            .find(|r| r.contains(overlap))
+            .map(|r| r.key.clone())
+            .unwrap();
+        assert_eq!(
+            s.document().region_fills.get(&key),
+            Some(&RegionFill::unfilled())
+        );
+    }
+
     /// Starting from what an edit changed finds what looking at every fill
     /// does.
     #[test]
