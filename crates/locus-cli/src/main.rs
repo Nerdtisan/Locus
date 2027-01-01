@@ -206,7 +206,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             for (id, n) in prepared.model.lost_halftones(&format, None) {
                 eprintln!(
                     "warning: {n} halftone area(s) on layer {id} left out: halftones go out in \
-                     SVG, PDF and PNG only, and not with a machine profile"
+                     SVG, PDF and PNG, and from a pen plotter's profile"
                 );
             }
             for (.., e) in &prepared.model.too_many_dots {

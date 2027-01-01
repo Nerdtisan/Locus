@@ -2186,6 +2186,11 @@ impl FileIo {
                                     // are made.
                                     if let Some(s) = &shown {
                                         panel.drawn = s.paths().clone();
+                                        self.bed_view.fills_unseen =
+                                            crate::views::canvas::fills_unseen(
+                                                panel.profile.as_ref(),
+                                                &s.model,
+                                            );
                                     }
                                     let paths = panel.drawn.clone();
                                     let offset = locus_export::prepare::placement(

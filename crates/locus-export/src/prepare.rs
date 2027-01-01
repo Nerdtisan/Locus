@@ -120,12 +120,12 @@ pub fn prepare_export(
     // (#436, ADR 0019 decision 4). So is one set to lines in every format
     // (#599).
     let plotter = profile.is_some_and(|p| p.machine == MachineKind::Plotter);
-    // A pen plotter draws the dots (#1043); no other machine's Draw layer
-    // takes a halftone yet.
+    // A pen plotter draws the dots (#1043). Any other file that keeps a Draw
+    // layer's colours keeps its halftones too (#1078).
     if plotter {
         model.pen_halftones();
     }
-    if machine.is_some() || plotter || profile.is_some_and(|p| !p.keeps_fills()) {
+    if plotter || profile.is_some_and(|p| !p.keeps_fills()) {
         model.drop_halftones();
     }
     let gradient_fills = model.fills.iter().filter(|f| f.gradient.is_some()).count();
