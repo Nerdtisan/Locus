@@ -1448,11 +1448,10 @@ impl Viewer<'_> {
                     .ui(ui, self.state, self.settings, self.doc_name);
             }
             Tab::Inspector => {
-                crate::dialog::inspecting(ui.ctx(), true);
+                crate::dialog::inspecting(ui);
                 self.plugins.properties_ui(ui, self.state);
                 self.state.properties_ui(ui, self.settings);
-                crate::dialog::note_inspector_box(ui);
-                crate::dialog::inspecting(ui.ctx(), false);
+                crate::dialog::inspected(ui.ctx());
             }
             Tab::Palette => {
                 let mut cx = Cx {
@@ -3260,6 +3259,35 @@ mod clicks {
             .entity(id)
             .map(|e| e.style.width);
         assert_eq!(width, Some(2.0));
+    }
+
+    /// #1070: within the Inspector a typed box is left as before, on the
+    /// click: the number and what was clicked both take.
+    #[test]
+    fn a_typed_width_and_a_tick_in_the_inspector_both_take() {
+        let (mut rig, _) = two_squares();
+        let id = locus_doc::EntityId::new(rig.app.state.regions()[0].outer.edges[0].source);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        let at = control(&mut rig, "Width");
+        rig.click(at);
+        rig.frame(vec![Event::Text("2".to_owned())]);
+        let tick = control(&mut rig, "Show outline");
+        rig.click(tick);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let style = rig
+            .app
+            .state
+            .document()
+            .entity(id)
+            .map(|e| (e.style.width, e.style.stroke_off));
+        assert_eq!(style, Some((2.0, true)));
+        assert!((1..=2).contains(&(steps(&rig) - before)));
     }
 
     /// #1070: the dimension box is not the Inspector's, and a drag on the

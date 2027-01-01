@@ -1653,7 +1653,7 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
         info.current_text_value = Some(hex(*srgb));
         info
     });
-    egui::Popup::menu(&resp)
+    let window = egui::Popup::menu(&resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.spacing_mut().slider_width = 275.0;
@@ -1664,8 +1664,10 @@ pub fn swatch_sized(ui: &mut Ui, srgb: &mut [u8; 3], size: f32) -> Response {
                 resp.mark_changed();
             }
             tab_into(ui);
-            crate::dialog::note_inspector_box(ui);
         });
+    if let Some(window) = window {
+        crate::dialog::note_colour_window(&window.response);
+    }
     if ui.is_rect_visible(rect) {
         let t = tokens(ui);
         let p = ui.painter();

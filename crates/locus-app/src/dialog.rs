@@ -1066,41 +1066,79 @@ fn question_drawn(ctx: &Context) -> bool {
     })
 }
 
-/// Which window's Inspector box has the keyboard, and where it is drawn.
+/// Which window's Inspector box has the keyboard, and what counts as the
+/// Inspector around it.
 fn box_id(viewport: egui::ViewportId) -> Id {
     Id::unique(("locus-inspector-box", viewport))
+}
+
+/// The Inspector on show, and the colour window opened from it.
+#[derive(Clone, Copy)]
+struct Inspector {
+    pane: (egui::LayerId, egui::Rect),
+    window: Option<(egui::LayerId, egui::Rect)>,
+}
+
+/// A box with the keyboard, and where a press leaves it for egui to deal
+/// with: on the Inspector's pane or its colour window.
+#[derive(Clone, Copy)]
+struct Noted {
+    id: Id,
+    areas: [egui::Rect; 2],
 }
 
 const INSPECTING: &str = "locus-inspecting";
 const RELEASE_HELD: &str = "locus-release-held";
 
-/// Said around the Inspector's drawing, so that a window it opens (a colour
-/// picker) knows its boxes are the Inspector's too.
-pub(crate) fn inspecting(ctx: &Context, now: bool) {
-    ctx.data_mut(|d| d.insert_temp(Id::unique(INSPECTING), now));
+/// Call before the Inspector is drawn into `ui`; [`inspected`] after.
+pub(crate) fn inspecting(ui: &egui::Ui) {
+    let on = Inspector {
+        pane: (ui.layer_id(), ui.clip_rect()),
+        window: None,
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::unique(INSPECTING), on));
 }
 
-/// Call once the Inspector, or a window it opened, is drawn into `ui`: a
-/// box in it that has the keyboard is remembered for the next frame.
-pub(crate) fn note_inspector_box(ui: &egui::Ui) {
-    let ctx = ui.ctx();
-    if ctx.data(|d| d.get_temp::<bool>(Id::unique(INSPECTING))) != Some(true) {
-        return;
-    }
-    let Some(focused) = ctx.memory(|m| m.focused()) else {
+/// Call with a colour window just drawn: the Inspector's, if it is the
+/// Inspector that is drawing.
+pub(crate) fn note_colour_window(window: &egui::Response) {
+    let key = Id::unique(INSPECTING);
+    window.ctx.data_mut(|d| {
+        if let Some(mut on) = d.get_temp::<Inspector>(key) {
+            on.window = Some((window.layer_id, window.rect));
+            d.insert_temp(key, on);
+        }
+    });
+}
+
+/// The Inspector is drawn: a box in it that has the keyboard is remembered
+/// for the next frame.
+pub(crate) fn inspected(ctx: &Context) {
+    let Some(on) = ctx.data_mut(|d| d.remove_temp::<Inspector>(Id::unique(INSPECTING))) else {
         return;
     };
-    let Some(r) = ctx.read_response(focused) else {
+    let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
-    if r.layer_id == ui.layer_id() && ui.clip_rect().intersects(r.interact_rect) {
+    let Some(r) = ctx.read_response(id) else {
+        return;
+    };
+    let within = |(layer, rect): (egui::LayerId, egui::Rect)| {
+        r.layer_id == layer && rect.intersects(r.interact_rect)
+    };
+    if within(on.pane) || on.window.is_some_and(within) {
+        let noted = Noted {
+            id,
+            areas: [on.pane.1, on.window.map_or(egui::Rect::NOTHING, |w| w.1)],
+        };
         let key = box_id(ctx.viewport_id());
-        ctx.data_mut(|d| d.insert_temp(key, (focused, r.interact_rect)));
+        ctx.data_mut(|d| d.insert_temp(key, noted));
     }
 }
 
-/// Where the primary button goes down in `events`, if away from `rect`.
-fn pressed_away(events: &[egui::Event], rect: egui::Rect) -> Option<usize> {
+/// Where the primary button goes down in `events`, if outside both `areas`.
+fn pressed_away(events: &[egui::Event], areas: [egui::Rect; 2]) -> Option<usize> {
     events.iter().position(|e| {
         matches!(
             e,
@@ -1109,25 +1147,27 @@ fn pressed_away(events: &[egui::Event], rect: egui::Rect) -> Option<usize> {
                 pressed: true,
                 pos,
                 ..
-            } if !rect.contains(*pos)
+            } if !areas.iter().any(|a| a.contains(*pos))
         )
     })
 }
 
 /// A typed edit is applied to what it was typed for (#1070). An Inspector
 /// box takes its text only while it is drawn, and egui leaves a box on the
-/// click, when the selection may already have moved on. So these boxes, and
-/// no others, are left on the press. Call in each window before its panes.
+/// click, when a click elsewhere may already have moved the selection. So
+/// for a press outside the Inspector, these boxes are left on the press.
+/// Within it the box is still drawn on the click. Call in each window
+/// before its panes.
 pub(crate) fn leave_inspector_box(ctx: &Context) {
     if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(RELEASE_HELD))) == Some(true) {
         ctx.request_repaint();
     }
     let key = box_id(ctx.viewport_id());
-    let Some((id, rect)) = ctx.data_mut(|d| d.remove_temp::<(Id, egui::Rect)>(key)) else {
+    let Some(noted) = ctx.data_mut(|d| d.remove_temp::<Noted>(key)) else {
         return;
     };
-    if ctx.input(|i| pressed_away(&i.events, rect).is_some()) {
-        ctx.memory_mut(|m| m.surrender_focus(id));
+    if ctx.input(|i| pressed_away(&i.events, noted.areas).is_some()) {
+        ctx.memory_mut(|m| m.surrender_focus(noted.id));
     }
 }
 
@@ -1151,11 +1191,10 @@ impl egui::plugin::Plugin for LeaveBox {
             input.events = held;
             return;
         }
-        let noted = ctx.data(|d| d.get_temp::<(Id, egui::Rect)>(box_id(viewport)));
-        let Some((_, rect)) = noted else {
+        let Some(noted) = ctx.data(|d| d.get_temp::<Noted>(box_id(viewport))) else {
             return;
         };
-        let Some(press) = pressed_away(&input.events, rect) else {
+        let Some(press) = pressed_away(&input.events, noted.areas) else {
             return;
         };
         let release = input.events.iter().skip(press + 1).position(|e| {
