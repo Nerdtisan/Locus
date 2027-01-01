@@ -9,9 +9,10 @@ use crate::theme;
 use crate::views::canvas::left_held;
 use egui::{Color32, Pos2, Stroke, Ui, Vec2, pos2};
 
-/// The wheel's width where there is room, and its least.
-const SIZE: f32 = 240.0;
-const LEAST: f32 = 120.0;
+/// The wheel's width as the window opens, and its least and most.
+pub(super) const SIZE: f32 = 240.0;
+pub(super) const LEAST: f32 = 140.0;
+pub(super) const MOST: f32 = 420.0;
 /// A point's radius, and the chosen one's.
 const POINT: f32 = 7.0;
 const CHOSEN: f32 = 10.0;
@@ -145,20 +146,16 @@ impl Wheel {
         self.grab.is_some()
     }
 
-    /// Draws the wheel with `dots`, `chosen` of them larger. The response is
-    /// for the caller to name.
+    /// Draws the wheel, `side` across or as the width allows, with `dots`,
+    /// `chosen` of them larger. The response is for the caller to name.
     pub fn ui(
         &mut self,
         ui: &mut Ui,
         dots: &[Dot],
         chosen: usize,
+        side: f32,
     ) -> (egui::Response, Option<Turned>) {
-        // Smaller in a narrow pane, and in a short one, so that it can be
-        // brought into view whole.
-        let side = ui
-            .available_width()
-            .min(ui.clip_rect().height())
-            .clamp(LEAST, SIZE);
+        let side = side.min(ui.available_width()).max(LEAST);
         let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::click_and_drag());
         let (centre, radius) = (rect.center(), side / 2.0 - MARGIN);
         let mut out = self.pointer(ui, &resp, centre, radius, dots, chosen);

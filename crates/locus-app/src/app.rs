@@ -1722,6 +1722,9 @@ impl eframe::App for App {
         }
         self.shell_requests(ui.ctx());
         self.state.trace_dialog(ui.ctx());
+        self.panes
+            .colours
+            .maker_window(ui.ctx(), &self.state, &mut self.settings);
         let info = crate::views::preferences::LibraryInfo {
             can_undo: self.library_io.can_undo(&self.settings),
             #[cfg(not(target_arch = "wasm32"))]
@@ -9936,38 +9939,55 @@ mod clicks {
         }
     }
 
-    /// #1085: the panel opens from the heading's line, has the pane to
-    /// itself, and only Save writes the library. The drawing never changes.
+    /// A rig with the Colours pane on show and no schemes.
+    fn colours_rig() -> Rig {
+        let mut rig = Rig::new();
+        rig.app.settings.library.schemes = Vec::new();
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        rig
+    }
+
+    fn open_scheme_window(rig: &mut Rig) {
+        let open = control(rig, "Make a scheme…");
+        rig.click(open);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert!(!rig.find_like("Colour wheel").is_empty(), "no window");
+    }
+
+    /// #1085: the maker is a window of its own over an unchanged pane. Only
+    /// Save writes the library; the drawing never changes.
     #[test]
     fn the_scheme_wheel_saves_to_the_library_alone() {
-        for save in [false, true] {
-            let mut rig = Rig::new();
-            // Tall enough for the whole panel in the docked pane.
-            rig.size = vec2(1456.0, 2600.0);
-            rig.app.settings.library.schemes = Vec::new();
-            rig.app.toggle_tab(crate::layout::Tab::Colours);
-            for _ in 0..6 {
-                rig.frame(Vec::new());
-            }
+        for end in ["Save scheme", "Cancel", "Esc"] {
+            let mut rig = colours_rig();
             let scene = rig.app.state.doc.scene_stamp;
+            open_scheme_window(&mut rig);
+            // The pane is as it was, and the button keeps the one window.
             let open = control(&mut rig, "Make a scheme…");
             rig.click(open);
-            let end = control(&mut rig, if save { "Save scheme" } else { "Cancel" });
-            assert!(
-                rig.find_like("Make a scheme…").is_empty(),
-                "the list is hidden"
-            );
-            rig.click(end);
-            let made = &rig.app.settings.library.schemes;
-            assert_eq!(made.len(), usize::from(save));
-            if save {
-                assert_eq!(made[0].name, "Three spaced");
-                assert_eq!(made[0].colours.len(), 3);
+            assert_eq!(rig.find_like("Colour wheel").len(), 1);
+            if end == "Esc" {
+                rig.key(egui::Key::Escape, Modifiers::NONE);
+            } else {
+                let at = control(&mut rig, end);
+                rig.click(at);
             }
-            assert!(
-                !rig.find_like("Make a scheme…").is_empty(),
-                "back to the list"
-            );
+            for _ in 0..4 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.find_like("Colour wheel").is_empty(), "{end}");
+            let made = &rig.app.settings.library.schemes;
+            assert_eq!(made.len(), usize::from(end == "Save scheme"), "{end}");
+            if let Some(scheme) = made.first() {
+                assert_eq!(scheme.name, "Three spaced");
+                assert_eq!(scheme.colours.len(), 3);
+                assert_eq!(rig.app.settings.scheme, Some(scheme.uid), "chosen");
+            }
             assert_eq!(rig.app.state.doc.scene_stamp, scene);
         }
     }
@@ -9976,7 +9996,6 @@ mod clicks {
     #[test]
     fn arrows_on_the_scheme_wheel_leave_the_selection_where_it_is() {
         let mut rig = Rig::new();
-        rig.size = vec2(1456.0, 1400.0);
         rig.app.state.load(locus_doc::Document::new());
         rig.app.state.set_tool(Tool::RectCorner);
         for p in [Vec2::new(0.0, 0.0), Vec2::new(60.0, 40.0)] {
@@ -9992,8 +10011,7 @@ mod clicks {
         for _ in 0..6 {
             rig.frame(Vec::new());
         }
-        let open = control(&mut rig, "Make a scheme…");
-        rig.click(open);
+        open_scheme_window(&mut rig);
         let scene = rig.app.state.doc.scene_stamp;
         // The middle of the disc: no point there.
         let wheel = rig.find_like("Colour wheel")[0].1;

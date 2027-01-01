@@ -6,7 +6,7 @@
 
 use crate::state::AppState;
 use crate::theme;
-use crate::views::colour_wheel::{Dot, Turned, Wheel, from_hsl, to_hsl};
+use crate::views::colour_wheel::{self, Dot, Turned, Wheel, from_hsl, to_hsl};
 use crate::views::colours::{clean, hex_box};
 use egui::{ComboBox, RichText, TextEdit, Ui};
 use locus_doc::style::Stroke;
@@ -132,6 +132,19 @@ pub(super) fn lay(rule: Rule, at: usize, p: Swatch) -> (Vec<Swatch>, usize) {
         false => Swatch::at(p.h + turn - turns[at], p.s, p.l),
     };
     (turns.iter().enumerate().map(one).collect(), at)
+}
+
+/// A click in another window keeps what was typed in a box here, as in the
+/// floating Inspector (#1081): the box is left, and gives its value, before
+/// the click can change what it shows.
+fn leaves_its_box(ui: &Ui) {
+    let away = !ui.ctx().embed_viewports() && ui.input(|i| i.viewport().focused == Some(false));
+    if away
+        && ui.ctx().text_edit_focused()
+        && let Some(id) = ui.memory(|m| m.focused())
+    {
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
 }
 
 fn is_grey(rgb: [u8; 3]) -> bool {
@@ -283,7 +296,7 @@ const SOURCES: [(&str, Source); 3] = [
     ("The drawing", Source::Drawing),
 ];
 
-/// The "Make a scheme" panel of the Colours pane, while it is open.
+/// The "Make a scheme" window's contents, while it is open.
 #[derive(Debug)]
 pub(super) struct Maker {
     from: Source,
@@ -299,6 +312,10 @@ pub(super) struct Maker {
     /// The name typed, if one was.
     name: Option<String>,
     wheel: Wheel,
+    /// The drawing last seen, to know when another takes its place.
+    drawing: Option<u64>,
+    /// The height of everything but the wheel, as last drawn.
+    rest: Option<f32>,
 }
 
 type Seen = (u64, bool, Vec<EntityId>, BTreeSet<RegionKey>);
@@ -336,6 +353,8 @@ impl Maker {
             seen: None,
             name: None,
             wheel: Wheel::default(),
+            drawing: None,
+            rest: None,
         }
     }
 
@@ -452,8 +471,34 @@ impl Maker {
         shown
     }
 
-    /// The panel; `Some` once it is to be saved or closed.
+    /// The window's contents; `Some` once it is to be saved or closed.
     pub fn ui(&mut self, ui: &mut Ui, app: &AppState, room: bool) -> Option<Done> {
+        leaves_its_box(ui);
+        self.other_drawing(app.doc.generation);
+        let tall = ui.available_height();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::follow_focus_in(ui, |ui| self.panel(ui, app, room, tall))
+            })
+            .inner
+    }
+
+    /// New or Open: what came from the last drawing is gathered again.
+    fn other_drawing(&mut self, drawing: u64) {
+        if self
+            .drawing
+            .replace(drawing)
+            .is_some_and(|was| was != drawing)
+            && self.from != Source::Colour
+        {
+            self.follows = true;
+            self.seen = None;
+        }
+    }
+
+    fn panel(&mut self, ui: &mut Ui, app: &AppState, room: bool, tall: f32) -> Option<Done> {
+        let top = ui.cursor().top();
         self.choices_ui(ui);
         self.gather_from(app);
         let was = self.clone_set();
@@ -465,7 +510,12 @@ impl Maker {
             });
             return ui.button("Cancel").clicked().then_some(Done::Cancel);
         }
-        let turned = self.wheel_ui(ui);
+        // The wheel takes the height the rest leaves it.
+        let side = self.rest.map_or(colour_wheel::SIZE, |rest| {
+            (tall - rest).clamp(colour_wheel::LEAST, colour_wheel::MOST)
+        });
+        let side = side.min(ui.available_width()).max(colour_wheel::LEAST);
+        let turned = self.wheel_ui(ui, side);
         let lightness = self.slider_ui(ui);
         self.notes_ui(ui);
         let (typed, picked) = self.squares_ui(ui);
@@ -496,7 +546,13 @@ impl Maker {
         if was != self.clone_set() {
             ui.ctx().request_repaint();
         }
-        self.end_ui(ui, room)
+        let done = self.end_ui(ui, room);
+        let rest = ui.min_rect().bottom() - top - side;
+        if self.rest.is_none_or(|was| (was - rest).abs() > 0.5) {
+            self.rest = Some(rest);
+            ui.ctx().request_repaint();
+        }
+        done
     }
 
     /// The chosen point and its colour, to tell whether a frame changed them.
@@ -555,7 +611,7 @@ impl Maker {
     }
 
     /// The point chosen or moved, by its place in the set.
-    fn wheel_ui(&mut self, ui: &mut Ui) -> Option<(usize, Option<(f64, f64)>)> {
+    fn wheel_ui(&mut self, ui: &mut Ui, side: f32) -> Option<(usize, Option<(f64, f64)>)> {
         let shown = self.shown();
         let dots: Vec<Dot> = shown
             .iter()
@@ -568,7 +624,7 @@ impl Maker {
             .collect();
         let chosen = shown.iter().position(|&i| i == self.chosen).unwrap_or(0);
         let (resp, turned) = ui
-            .vertical_centered(|ui| self.wheel.ui(ui, &dots, chosen))
+            .vertical_centered(|ui| self.wheel.ui(ui, &dots, chosen, side))
             .inner;
         if let Some(p) = self.set.get(self.chosen) {
             let said = format!(
@@ -1007,11 +1063,9 @@ mod tests {
             };
             self.ctx
                 .run_ui(input, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if let Some(done) = self.maker.ui(ui, &self.app, true) {
-                            self.done = Some(done);
-                        }
-                    });
+                    if let Some(done) = self.maker.ui(ui, &self.app, true) {
+                        self.done = Some(done);
+                    }
                 })
                 .cleared()
         }
@@ -1264,6 +1318,75 @@ mod tests {
         assert_eq!(b.maker.set[0].rgb, [0xff, 0xaa, 0x00]);
         assert_eq!(b.maker.chosen, 2);
         assert_eq!(b.maker.set[2].rgb, [32, 0, 90]);
+    }
+
+    /// #1085: New or Open with the window open gathers the colours again.
+    #[test]
+    fn another_drawing_is_gathered_again() {
+        let mut m = Maker::new(RED);
+        m.start_from(Source::Drawing);
+        let mut b = Bench::new(m, squares(3, 40));
+        let p = b.maker.set[0];
+        b.maker.put(0, p);
+        assert!(!b.maker.follows);
+        b.app.load(locus_doc::Document::new());
+        b.app.rebuild();
+        b.settle();
+        assert!(
+            b.maker.follows && b.maker.set.is_empty(),
+            "{:?}",
+            b.maker.set
+        );
+        // A colour of one's own is not the drawing's: it stays.
+        let mut b = Bench::new(Maker::new(RED), squares(1, 40));
+        b.app.load(locus_doc::Document::new());
+        b.settle();
+        assert_eq!(b.maker.set.len(), 3);
+    }
+
+    #[test]
+    fn a_short_window_makes_the_wheel_smaller_before_it_scrolls() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        let side = |b: &mut Bench| b.rect("Colour wheel").width();
+        b.size = egui::vec2(440.0, 540.0);
+        b.settle();
+        let opened = side(&mut b);
+        assert!(opened >= 220.0, "{opened}");
+        assert!(b.rect("Save scheme").max.y <= 540.0);
+        b.size.y = 440.0;
+        b.settle();
+        assert!(side(&mut b) < opened);
+        assert!(b.rect("Save scheme").max.y <= 440.0);
+        b.size.y = 800.0;
+        b.settle();
+        assert!(side(&mut b) > opened);
+    }
+
+    /// #1081's rule in the window: a value left in a box stays when another
+    /// window is used.
+    #[test]
+    fn a_typed_value_stays_when_another_window_is_clicked() {
+        let mut b = Bench::new(Maker::new(RED), AppState::default());
+        b.ctx.set_embed_viewports(false);
+        b.click("Hex of colour 1");
+        b.frame(vec![egui::Event::Text("#fa0".to_owned())]);
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, b.size)),
+            focused: false,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .focused = Some(false);
+        let _ = b
+            .ctx
+            .run_ui(input, |ui| {
+                b.maker.ui(ui, &b.app, true);
+            })
+            .cleared();
+        assert_eq!(b.maker.set[0].rgb, [0xff, 0xaa, 0x00]);
     }
 
     /// Not a test: a frame of the panel with a full scheme. Run in release

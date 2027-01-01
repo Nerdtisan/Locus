@@ -56,9 +56,10 @@ pub struct ColoursView {
     draft: Option<Draft>,
     /// The scheme that asked to be deleted.
     confirm: Option<u64>,
-    /// "Make a scheme" (#623, #1085), while it is open. It has the pane to
-    /// itself.
+    /// "Make a scheme" (#623, #1085), while its window is open.
     maker: Option<Maker>,
+    /// The window was just asked for: it comes to the front.
+    front: bool,
     /// The colour the maker was last left on.
     last: Option<[u8; 3]>,
 }
@@ -80,15 +81,10 @@ enum Do {
 impl ColoursView {
     pub fn ui(&mut self, ui: &mut Ui, app: &mut AppState, settings: &mut Settings) {
         let mut todo = None;
-        let mut done = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::theme::follow_focus_in(ui, |ui| {
-                    if self.maker.is_some() {
-                        done = self.make_ui(ui, app, settings);
-                        return;
-                    }
                     todo = self.schemes_ui(ui, settings);
                     if let Some(s) = chosen(settings) {
                         self.follow(s);
@@ -112,17 +108,38 @@ impl ColoursView {
         if let Some(todo) = todo {
             self.act(todo, settings);
         }
+    }
+
+    /// The "Make a scheme" window, while it is open. Not modal: the drawing
+    /// is clicked to choose what "The selection" shows.
+    pub fn maker_window(&mut self, ctx: &egui::Context, app: &AppState, settings: &mut Settings) {
+        let room = settings.library.schemes.len() < MAX_SCHEMES;
+        let front = std::mem::take(&mut self.front);
+        let Some(maker) = &mut self.maker else {
+            return;
+        };
+        let (mut open, mut done) = (true, None);
+        crate::dialog::Dialog::new("Make a scheme")
+            // Nothing to keep clear of: it opens where it was last left.
+            .beside(egui::Rect::NOTHING)
+            .front(front)
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([440.0, 540.0])
+            .min_size([300.0, 260.0])
+            .show(ctx, |ui| {
+                done = maker.ui(ui, app, room);
+                // After the boxes, which take an Esc of their own.
+                if done.is_none() && crate::dialog::closes(ui) {
+                    done = Some(Done::Cancel);
+                }
+            });
         match done {
             Some(Done::Save(made)) => self.keep(made, settings),
             Some(Done::Cancel) => self.close_maker(),
+            None if !open => self.close_maker(),
             None => {}
         }
-    }
-
-    /// "Make a scheme", while it is open.
-    fn make_ui(&mut self, ui: &mut Ui, app: &AppState, settings: &Settings) -> Option<Done> {
-        let room = settings.library.schemes.len() < MAX_SCHEMES;
-        self.maker.as_mut()?.ui(ui, app, room)
     }
 
     fn close_maker(&mut self) {
@@ -224,9 +241,9 @@ impl ColoursView {
                 }
             }
             Do::Make => {
-                self.maker = Some(Maker::new(self.last.unwrap_or(START)));
-                // The list and its editor are out of sight from here.
-                self.draft = None;
+                let last = self.last.unwrap_or(START);
+                self.maker.get_or_insert_with(|| Maker::new(last));
+                self.front = true;
             }
             Do::New | Do::Duplicate | Do::Keep => {}
         }
