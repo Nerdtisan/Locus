@@ -3085,6 +3085,19 @@ mod clicks {
             rig.frame(Vec::new());
         }
         assert_eq!(fill_of(&rig, &keys[0]), Some(PICKED));
+        // And stays on top when the box, still open in its window, is left.
+        sent.borrow_mut().push(Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        rig.focused = false;
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(PICKED));
     }
 
     /// #1070: Ctrl+S from inside the box saves what was typed.

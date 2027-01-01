@@ -390,6 +390,13 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     // egui drops the keyboard on Esc before the frame runs, so "had it a
     // frame ago" is how the box knows Esc was pressed in it.
     let had_before = ui.data(|d| d.get_temp::<bool>(id.with("had")).unwrap_or(false));
+    // The colour has changed since the box was last drawn, and not by typing
+    // here (a click in another window, an undo): what was typed is spent, and
+    // must not go on again when the box is left (#1081).
+    let shown = id.with("shown");
+    if ui.data(|d| d.get_temp::<[u8; 3]>(shown)).is_some_and(|was| was != *rgb) {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+    }
     // What was typed, kept to judge when the box is left (it is dropped then).
     let typed = ui.data(|d| d.get_temp::<String>(id));
     if !focused {
@@ -471,6 +478,7 @@ pub(crate) fn hex_box(ui: &mut Ui, rgb: &mut [u8; 3]) -> egui::Response {
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
+    ui.data_mut(|d| d.insert_temp(shown, *rgb));
     theme::named(r, "Hex colour code")
 }
 
