@@ -1521,9 +1521,12 @@ pub fn collect(doc: &Document) -> ExportModel {
 /// [`collect`], with the regions it searched the whole drawing for when it
 /// needed any (#811).
 pub(crate) fn collect_searched(doc: &Document) -> (ExportModel, Option<Vec<locus_region::Region>>) {
+    // A hidden layer that is exported is read as a shown one (#1064). The
+    // regions of that copy aren't the drawing's, so aren't handed back.
+    let shown = locus_doc::for_export::for_export(doc);
     let searched = OnceCell::new();
-    let model = collect_by(doc, None, &searched);
-    (model, searched.into_inner())
+    let model = collect_by(shown.as_ref().unwrap_or(doc), None, &searched);
+    (model, searched.into_inner().filter(|_| shown.is_none()))
 }
 
 /// The visible layers as the canvas draws them (#459): whatever their
