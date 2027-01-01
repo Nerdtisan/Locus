@@ -1638,9 +1638,16 @@ impl eframe::App for App {
         crate::dialog::hold_for_new_window(ui.ctx());
         // An open list takes Esc (#854).
         crate::theme::esc_shuts_popups(ui.ctx());
-        // An Inspector box is left on the press, before the panes, so that it
-        // is drawn once more and gives what was typed in it (#1070).
+        // An Inspector box that a press leaves is drawn once before the press
+        // arrives, and gives what was typed in it (#1070).
         crate::dialog::leave_inspector_box(ui.ctx());
+        // A value still held goes on before what is done now (#1070).
+        if !self.files.is_opening()
+            && !self.state.tools.held.is_empty()
+            && crate::dialog::acts_outside_a_box(ui.ctx())
+        {
+            self.state.flush_held_edits();
+        }
         // Regions a painted stroke left to be worked out, after the pause (#795).
         self.state.drive_regions(ui.ctx());
         // An Inspector edit whose selection has moved on (#1070).
@@ -3330,6 +3337,162 @@ mod clicks {
             }
             assert!(rig.app.state.tools.dim_edit.is_none(), "{button:?}");
         }
+    }
+
+    /// #1070, #623: a scheme colour clicked while a Hex value is typed goes
+    /// on top of it: the typed colour first, each once, to the selected shape.
+    #[test]
+    fn a_scheme_colour_clicked_with_a_typed_one_held_wins() {
+        const PICKED: [u8; 3] = [0x2e, 0x9e, 0x44];
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .settings
+            .library
+            .schemes
+            .push(locus_export::library::LibScheme {
+                uid: 1,
+                name: "Greens".to_owned(),
+                colours: vec![locus_export::library::LibColour {
+                    name: String::new(),
+                    rgb: PICKED,
+                }],
+            });
+        rig.app.toggle_tab(crate::layout::Tab::Colours);
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..8 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        type_colour(&mut rig, "Fill colour");
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not applied yet");
+        let tile = control(&mut rig, "Colour 1, #2e9e44");
+        assert!(
+            !matches!(rig.ctx.layer_id_at(tile), Some(l) if l.order == egui::Order::Foreground),
+            "the colour pop-up covers the tile"
+        );
+        rig.click(tile);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(fill_of(&rig, &keys[0]), Some(PICKED));
+        assert_eq!(fill_of(&rig, &keys[1]), Some(BLACK));
+        assert_eq!(steps(&rig), before + 2);
+        rig.app.state.undo();
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+    }
+
+    /// #1070: a typed stop colour goes on before a gradient handle is dragged,
+    /// so the drag keeps it and is its own step.
+    #[test]
+    fn a_typed_stop_colour_goes_on_before_a_handle_is_dragged() {
+        use locus_doc::region_fill::RegionFill;
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::SetRegionFill {
+                regions: vec![keys[0].clone()],
+                fill: Some(RegionFill {
+                    fill: locus_doc::Fill::Colour(BLACK),
+                    opacity: 1.0,
+                    gradient: Some(Box::new(locus_doc::gradient::Gradient::linear_from(BLACK))),
+                    halftone: None,
+                }),
+            });
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let gradient = |rig: &Rig| {
+            let fill = rig.app.state.document().region_fill(&keys[0]);
+            fill.and_then(|f| f.gradient.clone()).unwrap()
+        };
+        let was = gradient(&rig);
+        let before = steps(&rig);
+        type_colour(&mut rig, "Stop 1 colour");
+        // The linear gradient's far end, on the square's right side.
+        let (from, to) = (on_canvas(&rig, 20.0, 10.0), on_canvas(&rig, 20.0, 18.0));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(from)]);
+        rig.frame(vec![button(from, true)]);
+        rig.frame(vec![Event::PointerMoved(to)]);
+        rig.frame(vec![button(to, false)]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(gradient(&rig).stops[0].colour, TYPED);
+        assert_ne!(gradient(&rig).to, was.to, "the handle moved");
+        assert_eq!(steps(&rig), before + 2);
+        rig.app.state.undo();
+        assert_eq!(gradient(&rig).stops[0].colour, TYPED);
+        assert_eq!(gradient(&rig).to, was.to);
+    }
+
+    /// #1070: Delete with a typed colour still in its box: the colour first,
+    /// so Undo brings the line back with it.
+    #[test]
+    fn a_typed_stroke_colour_goes_on_before_delete() {
+        let (mut rig, _) = two_squares();
+        let edge = rig.app.state.regions()[0].outer.edges[0].source;
+        let id = locus_doc::EntityId::new(edge);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        type_colour(&mut rig, "Stroke colour");
+        // The ribbon's MODIFY list, which the pop-up doesn't cover.
+        let menu = control(&mut rig, "Modify group");
+        rig.click(menu);
+        // Its name ends with the shortcut.
+        let out = rig.frame(Vec::new());
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Delete")))
+            .unwrap();
+        let b = node.bounds().unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let item = pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32);
+        rig.click(item);
+        assert!(rig.app.state.document().entity(id).is_none(), "deleted");
+        rig.app.state.undo();
+        let line = rig.app.state.document().entity(id).unwrap();
+        assert_eq!(line.style.stroke, locus_doc::Stroke::Colour(TYPED));
+    }
+
+    /// #1070: a key pressed with the keyboard off the box (Tab has moved it
+    /// on) applies what is still held before the key does anything.
+    #[test]
+    fn a_key_with_no_box_typing_applies_the_held_colour() {
+        let (mut rig, _) = two_squares();
+        let edge = rig.app.state.regions()[0].outer.edges[0].source;
+        let id = locus_doc::EntityId::new(edge);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        type_colour(&mut rig, "Stroke colour");
+        rig.key(egui::Key::Tab, Modifiers::NONE);
+        assert!(!rig.app.state.tools.held.is_empty(), "still held");
+        rig.key(egui::Key::Delete, Modifiers::NONE);
+        assert!(rig.app.state.tools.held.is_empty());
+        let line = rig.app.state.document().entity(id).unwrap();
+        assert_eq!(line.style.stroke, locus_doc::Stroke::Colour(TYPED));
     }
 
     /// #891: at half width the Select tool's line is a whole sentence.
