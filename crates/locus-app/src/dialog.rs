@@ -1090,6 +1090,7 @@ struct Noted {
 const INSPECTING: &str = "locus-inspecting";
 const LEAVING: &str = "locus-leaving-box";
 const AREAS: &str = "locus-inspector-areas";
+const FLOATING: &str = "locus-inspector-box-floating";
 
 /// What was noted under `id`, which is then forgotten.
 fn take<T: Clone + Send + Sync + 'static>(data: &mut egui::util::IdTypeMap, id: Id) -> Option<T> {
@@ -1143,6 +1144,10 @@ pub(crate) fn inspected(ctx: &Context) {
         let noted = Noted { id, areas };
         let key = box_id(ctx.viewport_id());
         ctx.data_mut(|d| d.insert_temp(key, noted));
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+            ctx.data_mut(|d| d.insert_temp(Id::unique(FLOATING), pass));
+        }
     }
 }
 
@@ -1170,13 +1175,15 @@ fn pressed_away(events: &[egui::Event], areas: [egui::Rect; 2]) -> Option<usize>
 pub(crate) fn leave_inspector_box(ctx: &Context) {
     let key = Id::unique((LEAVING, ctx.viewport_id()));
     let leaving = ctx.data_mut(|d| take::<bool>(d, key)).is_some();
+    if leaving {
+        ctx.request_repaint();
+    }
     let key = box_id(ctx.viewport_id());
     let Some(noted) = ctx.data_mut(|d| take::<Noted>(d, key)) else {
         return;
     };
     if leaving {
         ctx.memory_mut(|m| m.surrender_focus(noted.id));
-        ctx.request_repaint();
     }
 }
 
@@ -1208,6 +1215,16 @@ pub(crate) fn acts_outside_a_box(ctx: &Context) -> bool {
     })
 }
 
+/// A box in the Inspector's own window had the keyboard on the main window's
+/// last pass.
+fn floating_box(ctx: &Context) -> bool {
+    let last = ctx
+        .cumulative_pass_nr_for(egui::ViewportId::ROOT)
+        .checked_sub(1);
+    let pass = ctx.data(|d| d.get_temp::<u64>(Id::unique(FLOATING)));
+    pass.is_some() && pass == last
+}
+
 /// Holds a press that leaves an Inspector box, with what follows it, for the
 /// next frame.
 #[derive(Default)]
@@ -1227,10 +1244,17 @@ impl egui::plugin::Plugin for LeaveBox {
             input.events = held;
             return;
         }
-        let Some(noted) = ctx.data(|d| d.get_temp::<Noted>(box_id(viewport))) else {
-            return;
+        let areas = match ctx.data(|d| d.get_temp::<Noted>(box_id(viewport))) {
+            Some(noted) => noted.areas,
+            // A box in the Inspector's own window may still have text to
+            // read, which it does on this pass (#1081). The press waits one
+            // pass, whether or not that window is painted.
+            None if viewport == egui::ViewportId::ROOT && floating_box(ctx) => {
+                [egui::Rect::NOTHING; 2]
+            }
+            None => return,
         };
-        if let Some(press) = pressed_away(&input.events, noted.areas) {
+        if let Some(press) = pressed_away(&input.events, areas) {
             self.held.insert(viewport, input.events.split_off(press));
             ctx.data_mut(|d| d.insert_temp(Id::unique((LEAVING, viewport)), true));
         }
