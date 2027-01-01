@@ -9,20 +9,24 @@
 //! A brush stroke mustn't wait for this (#795), so it starts from what the
 //! edit changed: only the fills about that are looked at, only the curves
 //! about those are searched, and nothing is when the changed curves bound
-//! no area and touch nothing. The tests compare this with looking at every
-//! fill.
+//! no area and touch nothing. An area as it was may reach well past the
+//! fill that now covers it, so the drawing as it was is searched wider
+//! ([`spanning`]), and only once there is a piece to judge. The tests
+//! compare this with looking at every fill.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use locus_geom::Aabb;
+use locus_geom::{Aabb, Vec2};
 use locus_region::{Curve, Region, RegionKey, Shape};
 
+use crate::boolean::result_of;
 use crate::command::Patch;
 use crate::document::Document;
 use crate::entity::Geom;
 use crate::region_fill::{RegionFill, inner_points, resolve, resolve_without};
 use crate::regions::{
     RegionCache, layer_of, rebuild, region_curves_of, region_curves_with, regions_among,
+    regions_with,
 };
 use crate::{EntityId, LayerId};
 
@@ -38,7 +42,25 @@ struct Filled {
 }
 
 /// The pieces that must be given "no fill" after the applied patches `step`.
+/// The patches are taken back and put on again; `doc` is left as it was.
 pub(crate) fn kept_empty(
+    doc: &mut Document,
+    step: &[Patch],
+    cache: &mut RegionCache,
+) -> Vec<(RegionKey, RegionFill)> {
+    #[cfg(test)]
+    let whole = tests::WHOLE
+        .get()
+        .then(|| crate::file::save(doc).unwrap_or_default());
+    let out = judge(doc, step, cache);
+    #[cfg(test)]
+    if let Some(whole) = whole {
+        assert_eq!(crate::file::save(doc).unwrap_or_default(), whole);
+    }
+    out
+}
+
+fn judge(
     doc: &mut Document,
     step: &[Patch],
     cache: &mut RegionCache,
@@ -88,81 +110,207 @@ pub(crate) fn kept_empty(
     if filled.is_empty() {
         return Vec::new();
     }
-    let about = |doc: &Document, curves: Vec<Curve>| -> Vec<(Curve, Option<LayerId>)> {
+    let about = |doc: &Document, curves: &[Curve]| -> Vec<(Curve, Option<LayerId>)> {
         curves
-            .into_iter()
+            .iter()
             .filter(|c| {
                 let b = bbox(c);
                 filled.iter().any(|f| near(b, f.around))
             })
             .map(|c| {
                 let layer = doc.entity(EntityId::new(c.key)).map(|e| e.layer);
-                (c, layer)
+                (*c, layer)
             })
             .collect()
     };
-    let now = about(doc, now);
+    let close = about(doc, &now);
 
     // The drawing as it was: taken back, read and put on again.
     for p in step.iter().rev() {
         p.set(doc, false);
     }
     let was = region_curves_with(doc, cache);
-    let was = about(doc, was);
-    let layers = step
-        .iter()
-        .any(|p| matches!(p, Patch::Layer { .. } | Patch::LayersInteract { .. }));
-    let before = (layers || was != now).then(|| {
-        let regions = regions_among(doc, was.into_iter().map(|c| c.0).collect());
-        let fills = painting(doc, &regions, &candidates);
-        // Read now: the edit may delete the curves that say a layer.
-        let layers: Vec<_> = regions.iter().map(|r| layer_of(doc, r)).collect();
-        (regions, fills, layers)
-    });
+    let close_was = about(doc, &was);
     for p in step {
         p.set(doc, true);
     }
-    let Some((before, painted, layers)) = before else {
+    let layers = step
+        .iter()
+        .any(|p| matches!(p, Patch::Layer { .. } | Patch::LayersInteract { .. }));
+    if !layers && close_was == close {
         return Vec::new();
-    };
+    }
 
-    let after = regions_among(doc, now.into_iter().map(|c| c.0).collect());
-    let live: BTreeSet<&RegionKey> = after.iter().map(|r| &r.key).collect();
-    let split: Vec<&Filled> = filled.iter().filter(|f| !live.contains(&f.key)).collect();
+    let around: Vec<Aabb> = filled.iter().map(|f| f.around).collect();
+    let after = regions_among(doc, close.into_iter().map(|c| c.0).collect());
+    // No pieces or colours are read here: among only these curves another
+    // area can go by a fill's key, and take its colour.
+    if split_fills(&after, &filled).is_empty() {
+        return Vec::new();
+    }
+    // A key numbers the areas with the same sides among the curves looked
+    // at, so the drawing as it is must be searched as widely as the drawing
+    // as it was, or one area goes by two keys (#1071).
+    let after = regions_among(doc, spanning(now, &around));
+    let pieces = painted_pieces(doc, &after, &filled, &candidates);
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+
+    // What was where each piece is.
+    for p in step.iter().rev() {
+        p.set(doc, false);
+    }
+    #[cfg(test)]
+    tests::WIDER.set(tests::WIDER.get() + 1);
+    let before = regions_among(doc, spanning(was, &around));
+    let painted = painting(doc, &before, &candidates);
+    // Read now: the edit may delete the curves that say a layer.
+    let layers: Vec<_> = before.iter().map(|r| layer_of(doc, r)).collect();
+    // A joined shape paints over its sources, which have no colour of their
+    // own: what it showed was not empty. Its area is no curve's, so only the
+    // whole drawing says where it was.
+    let results = painted_results(doc, cache);
+    for p in step {
+        p.set(doc, true);
+    }
+    let had: BTreeSet<&RegionKey> = before.iter().map(|r| &r.key).collect();
+    pieces
+        .into_iter()
+        .filter(|(r, layer, points)| {
+            // Every side of it was empty.
+            !had.contains(&r.key)
+                && points.iter().all(|&p| {
+                    before
+                        .iter()
+                        .zip(&painted)
+                        .zip(&layers)
+                        .find(|((b, _), l)| *l == layer && b.contains(p))
+                        .is_some_and(|((_, f), _)| f.as_ref().is_none_or(|f| f.painted().is_none()))
+                        && !results.iter().any(|(r, l)| l == layer && r.contains(p))
+                })
+        })
+        .map(|(r, _, _)| (r.key.clone(), RegionFill::unfilled()))
+        .collect()
+}
+
+/// Where joined shapes show a colour, each with its layer. Empty, and
+/// nothing searched, while no joined shape has one.
+fn painted_results(doc: &Document, cache: &mut RegionCache) -> Vec<(Region, Option<LayerId>)> {
+    let painted: BTreeSet<&RegionKey> = doc
+        .region_fills
+        .iter()
+        .filter(|(k, f)| result_of(doc, k).is_some() && f.painted().is_some())
+        .map(|(k, _)| k)
+        .collect();
+    if painted.is_empty() {
+        return Vec::new();
+    }
+    regions_with(doc, cache)
+        .into_iter()
+        .filter(|r| painted.contains(&r.key))
+        .map(|r| {
+            let layer = layer_of(doc, &r);
+            (r, layer)
+        })
+        .collect()
+}
+
+/// The fills whose area `after` no longer has.
+fn split_fills<'a>(after: &[Region], filled: &'a [Filled]) -> Vec<&'a Filled> {
+    // A key numbers the areas with the same sides among the curves searched,
+    // so another of them may go by a split fill's key (#1071): the area must
+    // also still be where the fill was. A wrong "split" only costs the wider
+    // look.
+    let live: BTreeMap<&RegionKey, Option<Aabb>> =
+        after.iter().map(|r| (&r.key, r.outer.bbox())).collect();
+    filled
+        .iter()
+        .filter(|f| {
+            !live.get(&f.key).copied().flatten().is_some_and(|b| {
+                (b.min - f.around.min).length() <= NEAR && (b.max - f.around.max).length() <= NEAR
+            })
+        })
+        .collect()
+}
+
+/// The painted pieces of the fills that no longer have an area of their own
+/// among `after`, each with points inside it.
+fn painted_pieces<'a>(
+    doc: &Document,
+    after: &'a [Region],
+    filled: &[Filled],
+    candidates: &BTreeSet<RegionKey>,
+) -> Vec<(&'a Region, Option<LayerId>, Vec<Vec2>)> {
+    let split = split_fills(after, filled);
     if split.is_empty() {
         return Vec::new();
     }
-    let had: BTreeSet<&RegionKey> = before.iter().map(|r| &r.key).collect();
-    let fills = painting(doc, &after, &candidates);
+    let fills = painting(doc, after, candidates);
     after
         .iter()
         .zip(&fills)
         .filter(|(r, fill)| {
             fill.as_ref().is_some_and(|f| f.painted().is_some())
-                && !had.contains(&r.key)
                 && !doc.region_fills.contains_key(&r.key)
         })
-        .filter(|(r, _)| {
+        .filter_map(|(r, _)| {
             let layer = layer_of(doc, r);
-            // Every side of it was empty. One point would not do: a hole
-            // broken open makes one piece of the hole and what was round it.
+            // One point would not do: a hole broken open makes one piece of
+            // the hole and what was round it.
             let points = inner_points(r);
-            !points.is_empty()
+            let inside = !points.is_empty()
                 && points.iter().all(|&p| {
                     split
                         .iter()
                         .any(|f| f.layer == layer && f.outline.contains(p))
-                        && before
-                            .iter()
-                            .zip(&painted)
-                            .zip(&layers)
-                            .find(|((b, _), l)| **l == layer && b.contains(p))
-                            .is_some_and(|((_, f), _)| {
-                                f.as_ref().is_none_or(|f| f.painted().is_none())
-                            })
-                })
+                });
+            inside.then_some((r, layer, points))
         })
-        .map(|(r, _)| (r.key.clone(), RegionFill::unfilled()))
+        .collect()
+}
+
+/// The curves that can bound an area holding a point of one of `boxes`.
+/// Curves that meet, however far they go, count together: together they
+/// span every area they close, though none of them need come near the box
+/// that is inside it (#1071).
+fn spanning(curves: Vec<Curve>, boxes: &[Aabb]) -> Vec<Curve> {
+    fn root(of: &mut [usize], mut i: usize) -> usize {
+        while of[i] != i {
+            of[i] = of[of[i]];
+            i = of[i];
+        }
+        i
+    }
+    let places: Vec<Aabb> = curves.iter().map(bbox).collect();
+    let mut order: Vec<usize> = (0..curves.len()).collect();
+    order.sort_by(|&a, &b| places[a].min.x.total_cmp(&places[b].min.x));
+    let mut of: Vec<usize> = (0..curves.len()).collect();
+    // Swept from the left: only the boxes still open can meet the next.
+    let mut open: Vec<usize> = Vec::new();
+    for i in order {
+        open.retain(|&j| places[j].max.x + NEAR >= places[i].min.x);
+        for &j in &open {
+            if near(places[i], places[j]) {
+                let (a, b) = (root(&mut of, i), root(&mut of, j));
+                of[a] = b;
+            }
+        }
+        open.push(i);
+    }
+    let mut span = places.clone();
+    for (i, place) in places.iter().enumerate() {
+        let r = root(&mut of, i);
+        span[r] = span[r].union(*place);
+    }
+    curves
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let r = root(&mut of, *i);
+            boxes.iter().any(|&b| near(span[r], b))
+        })
+        .map(|(_, c)| c)
         .collect()
 }
 
@@ -367,6 +515,10 @@ mod tests {
     thread_local! {
         /// Look at every painted fill and search whatever the edit changed.
         pub(super) static BROAD: Cell<bool> = const { Cell::new(false) };
+        /// Check that the search leaves the file it would save as it was.
+        pub(super) static WHOLE: Cell<bool> = const { Cell::new(false) };
+        /// How often the drawing as it was has been searched wider.
+        pub(super) static WIDER: Cell<usize> = const { Cell::new(0) };
     }
 
     /// What the random edits do, and each must be seen to happen.
@@ -644,6 +796,139 @@ mod tests {
 
     fn saved(s: &Sketcher) -> String {
         crate::file::save(s.document()).unwrap()
+    }
+
+    /// The stored fill of the area bounded by the curves `bounds`.
+    fn stored<'a>(s: &'a Sketcher, bounds: &[u64]) -> Option<&'a RegionFill> {
+        let mut fills = s.document().region_fills.iter();
+        fills.find(|(k, _)| k.bounds == bounds).map(|(_, f)| f)
+    }
+
+    /// #1071, as the random test found it: a corner dragged over an empty
+    /// triangle, one side of which is outside the dragged square's box.
+    #[test]
+    fn a_drag_over_a_triangle_reaching_outside_keeps_their_overlap_empty() {
+        let edit = |kind, a, b, which| Edit { kind, a, b, which };
+        let mut s = start();
+        WHOLE.set(true);
+        WIDER.set(0);
+        for e in [
+            edit(3, (1, 0), (0, 0), 26),
+            edit(8, (13, 0), (0, 0), 8),
+            edit(7, (13, 0), (0, 4), 61),
+            edit(8, (0, 0), (0, 0), 125),
+        ] {
+            run(&mut s, e);
+        }
+        assert!(WIDER.get() > 0);
+        WHOLE.set(false);
+        assert_eq!(stored(&s, &[43, 46, 50, 51]), Some(&RegionFill::unfilled()));
+    }
+
+    /// #1071 with nothing else filled: the side that closes the empty area
+    /// is nowhere near the filled square.
+    #[test]
+    fn an_empty_area_closed_away_from_the_fill_stays_empty() {
+        let mut s = Sketcher::new(Document::new());
+        let layer = Document::default_layer();
+        let triangle = [(26.0, 0.0), (0.0, 8.0), (26.0, 8.0)].map(|(x, y)| Vec2::new(x, y));
+        assert!(joined(&mut s, layer, &triangle));
+        assert!(joined(&mut s, layer, &corners(4.0, 34.0, 20.0, 12.0)));
+        assert!(fill(&mut s, Vec2::new(14.0, 40.0)));
+        let from = Vec2::new(4.0, 34.0);
+        let corner = s
+            .document()
+            .entities()
+            .iter()
+            .map(|(id, _)| id)
+            .find(|&id| s.document().point_pos(id) == Some(from))
+            .unwrap();
+        WHOLE.set(true);
+        WIDER.set(0);
+        s.begin_drag(corner).unwrap();
+        s.drag_to(Vec2::ZERO).unwrap();
+        s.end_drag().unwrap();
+        assert!(WIDER.get() > 0);
+        WHOLE.set(false);
+        let overlap = Vec2::new(3.0, 7.5);
+        let key = s
+            .regions()
+            .iter()
+            .find(|r| r.contains(overlap))
+            .map(|r| r.key.clone())
+            .unwrap();
+        assert_eq!(
+            s.document().region_fills.get(&key),
+            Some(&RegionFill::unfilled())
+        );
+    }
+
+    /// #1071, as the random test found it: the pieces of an area must go by
+    /// the same keys before and after.
+    #[test]
+    fn an_area_goes_by_one_key_before_and_after() {
+        let edit = |kind, a, b, which| Edit { kind, a, b, which };
+        let (mut narrow, mut broad) = (start(), start());
+        for e in [
+            edit(9, (4, 0), (0, 0), 0),
+            edit(10, (16, 9), (0, 4), 187),
+            edit(0, (-1, 6), (-1, 0), 0),
+            edit(8, (-1, 4), (0, 0), 208),
+            edit(0, (0, 0), (0, 1), 0),
+            edit(10, (11, 1), (0, 4), 19),
+            edit(14, (0, 0), (0, 0), 84),
+            edit(3, (0, 5), (0, 0), 9),
+            edit(12, (0, 0), (0, 0), 172),
+        ] {
+            run(&mut narrow, e);
+            BROAD.set(true);
+            run(&mut broad, e);
+            BROAD.set(false);
+            assert_eq!(saved(&narrow), saved(&broad), "after {e:?}");
+        }
+    }
+
+    /// #1071: an area on the far side of a diameter has the same sides, and
+    /// takes the filled half's key where only the curves near the fill are
+    /// looked at.
+    #[test]
+    fn a_split_fill_is_not_taken_for_its_other_half() {
+        let mut s = Sketcher::new(Document::new());
+        let layer = Document::default_layer();
+        assert!(circle(&mut s, layer, Vec2::ZERO, 50.0));
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, 0.0),
+            Vec2::new(60.0, 0.0)
+        ));
+        // The other half is split first, so the filled one is the only area
+        // with these sides.
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, 25.0),
+            Vec2::new(60.0, 25.0)
+        ));
+        assert!(circle(&mut s, layer, Vec2::new(0.0, -25.0), 5.0));
+        assert!(fill(&mut s, Vec2::new(30.0, -10.0)));
+        assert!(line(
+            &mut s,
+            layer,
+            Vec2::new(-60.0, -25.0),
+            Vec2::new(60.0, -25.0)
+        ));
+        let regions = s.regions();
+        for p in [Vec2::new(0.0, -22.0), Vec2::new(0.0, -28.0)] {
+            let r = regions.iter().find(|r| r.contains(p)).unwrap();
+            assert_eq!(
+                s.document().region_fills.get(&r.key),
+                Some(&RegionFill::unfilled()),
+                "({}, {})",
+                p.x,
+                p.y
+            );
+        }
     }
 
     /// Starting from what an edit changed finds what looking at every fill
