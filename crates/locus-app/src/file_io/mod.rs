@@ -558,7 +558,7 @@ impl FileIo {
         };
         // Before the drawing is looked at, so the copy has it (#1070).
         if self.opening.is_none() {
-            canvas.flush_waiting_edits(ctx, recovery::QUIET);
+            canvas.flush_waiting_edits(ctx);
         }
         let now = ctx.input(|i| i.time);
         let holding = ctx.input(|i| i.pointer.any_down());
@@ -982,6 +982,12 @@ impl FileIo {
     /// File ▸ Save As… from the command search (#946).
     pub fn save_as(&mut self, canvas: &AppState) {
         self.save(canvas, true);
+    }
+
+    /// What exports have written since last asked, on this thread.
+    #[cfg(test)]
+    pub(crate) fn test_exported() -> Vec<(String, Vec<u8>)> {
+        background::SAVED.take()
     }
 
     /// Give the drawing a file, so a test's Ctrl+S needs no dialog.
@@ -1848,14 +1854,6 @@ impl FileIo {
         settings: &mut Settings,
         size: [f32; 2],
     ) {
-        // A click in the Export window takes the keyboard from an Inspector box
-        // and is handled before the Inspector: its edit goes first (#1070).
-        if self.export.is_some()
-            && ctx.input(|i| i.pointer.any_released())
-            && crate::views::style::left_box(ctx, canvas.view.canvas_id)
-        {
-            canvas.flush_held_edits();
-        }
         self.advance(canvas, settings);
         self.update_preview(canvas);
         self.export_wait_message(ctx);
@@ -2227,6 +2225,9 @@ impl FileIo {
             // Another "Gradients as" choice is seen by what is asked for.
             Some(Do::Regrade) | None => {}
             Some(Do::Export) => {
+                // The one place an export starts from this window, by button
+                // or Enter: an Inspector edit still held is in it (#1070).
+                canvas.flush_held_edits();
                 let format = panel.format.clone();
                 let selection = (format == "png" && self.png_selection)
                     .then(|| canvas.selected().into_iter().collect());
@@ -2321,7 +2322,7 @@ impl FileIo {
         }
         // Not over the stored copy while it is being restored (#1041).
         if !self.is_opening() {
-            canvas.flush_waiting_edits(ctx, web::AUTOSAVE_DELAY);
+            canvas.flush_waiting_edits(ctx);
             self.web.tick_autosave(now, canvas.document());
         }
     }

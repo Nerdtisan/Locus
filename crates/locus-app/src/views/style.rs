@@ -350,9 +350,14 @@ pub(crate) struct HeldEdits {
     outline: Option<(Vec<locus_doc::BooleanId>, StylePatch)>,
     /// Fill of selected regions (#451).
     fill: Option<(Vec<RegionKey>, FillPatch)>,
-    /// When the recovery copy first found an edit waiting, in egui's time.
+    /// When the recovery copy found the newest held edit waiting, in egui's
+    /// time; `None` again once a held edit changes.
     since: Option<f64>,
 }
+
+/// Seconds a held edit waits, unchanged, before the recovery copy and the
+/// autosave take it (#1070).
+const HELD_WAIT: f64 = 5.0;
 
 impl HeldEdits {
     pub(crate) fn is_empty(&self) -> bool {
@@ -383,8 +388,9 @@ fn held_for<K: PartialEq, P: Clone + Default>(slot: &Held<K, P>, ids: &[K]) -> P
 /// another selection's edit that this one would replace, then this one once
 /// `settled`. With nothing pending another selection's edit is left for
 /// [`AppState::flush_left_edits`], never dropped (#1070).
-fn hold<K: PartialEq, P>(
+fn hold<K: PartialEq, P: PartialEq>(
     ctx: &egui::Context,
+    since: &mut Option<f64>,
     slot: &mut Held<K, P>,
     ids: Vec<K>,
     pending: Option<P>,
@@ -404,6 +410,10 @@ fn hold<K: PartialEq, P>(
         *slot = None;
         [first, Some((ids, pending))]
     } else {
+        // The wait starts again with each change.
+        if !matches!(slot, Some((of, p)) if *of == ids && *p == pending) {
+            *since = None;
+        }
         *slot = Some((ids, pending));
         [first, None]
     }
@@ -630,7 +640,10 @@ impl AppState {
             self.apply_scaled_strokes(&ids, &preset);
         }
         let pending = (!pending.is_empty()).then_some(pending);
-        let now = hold(ui.ctx(), &mut self.tools.held.style, ids, pending, settled);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.style, ids, pending, settled);
         for (ids, patch) in now.into_iter().flatten() {
             self.apply_held_style(ids, patch);
         }
@@ -704,7 +717,10 @@ impl AppState {
         }
         let settled = settled(ui, self.view.canvas_id);
         let pending = (!pending.is_empty()).then_some(pending);
-        let now = hold(ui.ctx(), &mut self.tools.held.outline, ids, pending, settled);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.outline, ids, pending, settled);
         for (ids, patch) in now.into_iter().flatten() {
             self.apply_held_outline(ids, patch);
         }
@@ -726,18 +742,18 @@ impl AppState {
     }
 
     /// A held edit is in the recovery copy and the autosave too (#1070):
-    /// applied once it has waited `after` seconds, never under a drag.
-    pub(crate) fn flush_waiting_edits(&mut self, ctx: &egui::Context, after: f64) {
+    /// applied once it has waited [`HELD_WAIT`] unchanged, never under a drag.
+    pub(crate) fn flush_waiting_edits(&mut self, ctx: &egui::Context) {
         if self.tools.held.is_empty() {
             self.tools.held.since = None;
             return;
         }
         let (now, down) = ctx.input(|i| (i.time, i.pointer.any_down()));
         let waited = now - *self.tools.held.since.get_or_insert(now);
-        if !down && waited >= after {
+        if !down && waited >= HELD_WAIT {
             self.flush_held_edits();
         } else {
-            let left = (after - waited).max(0.5);
+            let left = (HELD_WAIT - waited).max(0.5);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
@@ -799,7 +815,9 @@ impl AppState {
     /// A held fill, on those of the regions `keys` that still exist, as one
     /// undo step.
     fn apply_held_fill(&mut self, mut keys: Vec<RegionKey>, patch: FillPatch) {
-        keys.retain(|k| self.region(k).is_some());
+        // A region on a hidden layer isn't worked out, but its fill is there.
+        let doc = self.doc.sketcher.document();
+        keys.retain(|k| self.region(k).is_some() || doc.region_fill(k).is_some());
         let Some(first) = keys.first() else {
             return;
         };
@@ -809,8 +827,11 @@ impl AppState {
             .iter()
             .filter_map(|k| {
                 // What the region shows (#457): stored, or kept from a split.
-                let shown = self.resolved_fill(k);
                 let stored = doc.region_fill(k).cloned();
+                let shown = match self.region(k) {
+                    Some(_) => self.resolved_fill(k),
+                    None => stored.clone(),
+                };
                 let mut next = patch.apply(shown.clone(), fallback);
                 // Removing an inherited fill stores "no fill", or the split
                 // region's fill would show through again (#457).
@@ -1296,7 +1317,10 @@ impl AppState {
         self.preview_held_halftones(ui, &keys, &fills, &pending, fallback);
         let settled = settled(ui, self.view.canvas_id);
         let pending = (pending != FillPatch::default()).then_some(pending);
-        let now = hold(ui.ctx(), &mut self.tools.held.fill, keys, pending, settled);
+        let now = hold(
+            ui.ctx(),
+            &mut self.tools.held.since,
+            &mut self.tools.held.fill, keys, pending, settled);
         for (keys, patch) in now.into_iter().flatten() {
             self.apply_held_fill(keys, patch);
         }
@@ -1357,13 +1381,8 @@ impl AppState {
 /// the canvas gives it the focus (#642), and a drag doesn't take it away,
 /// so a focused canvas is no edit in progress (#1043).
 pub(crate) fn settled(ui: &Ui, canvas: Option<egui::Id>) -> bool {
-    left_box(ui.ctx(), canvas)
-}
-
-/// The pointer is up and no box has the keyboard.
-pub(crate) fn left_box(ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
-    !ctx.input(|i| i.pointer.any_down())
-        && ctx.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
+    !ui.input(|i| i.pointer.any_down())
+        && ui.memory(|m| m.focused().is_none_or(|f| Some(f) == canvas))
 }
 
 

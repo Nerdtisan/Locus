@@ -34,7 +34,7 @@ pub const FLAG: &str = "--recover";
 /// The folder, in the data folder.
 pub const FOLDER: &str = "recovery";
 /// Write once the drawing has been left alone this long, seconds.
-pub(super) const QUIET: f64 = 5.0;
+const QUIET: f64 = 5.0;
 /// And at least this often while changes keep coming, seconds.
 const AT_LEAST: f64 = 30.0;
 /// A large copy is written less often, so that copies stay under about this

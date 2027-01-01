@@ -173,6 +173,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         crate::theme::install(&cc.egui_ctx);
+        // A box is left as soon as the button goes down elsewhere, while it
+        // is still drawn: a typed number is taken before the click changes
+        // the selection (#1070).
+        cc.egui_ctx.options_mut(|o| {
+            o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
+        });
         cc.egui_ctx.add_plugin(crate::dialog::HeldInput);
         let mut settings = Settings::load(cc.storage);
         let registry = Registry::default();
@@ -2989,13 +2995,235 @@ mod clicks {
     fn a_held_edit_left_waiting_is_applied_for_the_recovery_copy() {
         let (mut rig, keys, before) = held_fill();
         let ctx = rig.ctx.clone();
-        rig.app.state.flush_waiting_edits(&ctx, 5.0);
+        let wait = |rig: &mut Rig, seconds: f64| {
+            rig.clock += seconds;
+            rig.frame(Vec::new());
+            rig.app.state.flush_waiting_edits(&ctx);
+        };
+        wait(&mut rig, 0.0);
         assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not straight away");
-        rig.clock += 10.0;
-        rig.frame(Vec::new());
-        rig.app.state.flush_waiting_edits(&ctx, 5.0);
-        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        // Typing again starts the wait again.
+        wait(&mut rig, 4.0);
+        rig.key(egui::Key::A, Modifiers::COMMAND);
+        rig.frame(vec![Event::Text("30d030".to_owned())]);
+        wait(&mut rig, 0.0);
+        wait(&mut rig, 4.0);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "still typing");
+        wait(&mut rig, 2.0);
+        assert_eq!(fill_of(&rig, &keys[0]), Some([0x30, 0xd0, 0x30]));
+        assert_eq!(steps(&rig), before + 1, "one undo step");
+    }
+
+    /// #1070: a number typed in a box and left by a click on the canvas.
+    #[test]
+    fn a_typed_width_survives_a_click_on_the_empty_canvas() {
+        let (mut rig, _) = two_squares();
+        let id = locus_doc::EntityId::new(rig.app.state.regions()[0].outer.edges[0].source);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        let at = control(&mut rig, "Width");
+        rig.click(at);
+        rig.frame(vec![Event::Text("2".to_owned())]);
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        let width = rig
+            .app
+            .state
+            .document()
+            .entity(id)
+            .map(|e| e.style.width);
+        assert_eq!(width, Some(2.0));
         assert_eq!(steps(&rig), before + 1);
+    }
+
+    /// #1070: the same for a fill's opacity.
+    #[test]
+    fn a_typed_opacity_survives_a_click_on_the_empty_canvas() {
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(&rig);
+        let at = control(&mut rig, "Fill opacity");
+        rig.click(at);
+        rig.frame(vec![Event::Text("40".to_owned())]);
+        let at = empty_canvas(&rig);
+        rig.click(at);
+        let opacity = rig
+            .app
+            .state
+            .document()
+            .region_fill(&keys[0])
+            .map(|f| f.opacity);
+        assert_eq!(opacity, Some(0.4));
+        assert_eq!(steps(&rig), before + 1);
+    }
+
+    /// #1070: hiding the layer with the edit still in its box.
+    #[test]
+    fn a_typed_fill_colour_survives_hiding_its_layer() {
+        let (mut rig, keys, before) = held_fill();
+        let layer = locus_doc::Document::default_layer();
+        let name = rig
+            .app
+            .state
+            .document()
+            .layer(layer)
+            .map(|l| format!("{}: visible", l.name))
+            .unwrap();
+        let eye = control(&mut rig, &name);
+        rig.click(eye);
+        assert!(!rig.app.state.document().layer(layer).unwrap().visible);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(steps(&rig), before + 2, "the eye, and the colour");
+    }
+
+    /// Two overlapping squares joined into one shape.
+    fn joined() -> Rig {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        rig.app.state.set_tool(Tool::RectCorner);
+        for p in [(0.0, 0.0), (20.0, 20.0), (10.0, 10.0), (30.0, 30.0)] {
+            rig.app.state.tool_event(
+                ToolEvent::Click(Pick::free(Vec2::new(p.0, p.1))),
+                None,
+                Units::Mm,
+            );
+        }
+        rig.app.state.set_tool(Tool::Select);
+        let a = rig.app.state.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let b = rig.app.state.region_at(Vec2::new(25.0, 25.0)).unwrap();
+        rig.app.state.selection.regions.selected.insert(a);
+        rig.app.state.start_combine(locus_region::BoolOp::Union);
+        rig.app.state.combine_click(Some(b));
+        rig.app.state.finish_combine();
+        rig.app.state.selection.regions.selected.clear();
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        rig
+    }
+
+    fn outline_of(rig: &Rig) -> Option<locus_doc::Stroke> {
+        let doc = rig.app.state.document();
+        doc.booleans()
+            .values()
+            .next()
+            .and_then(|b| b.result.as_ref())
+            .map(|r| r.style.stroke)
+    }
+
+    fn type_outline_colour_and_leave(rig: &mut Rig) {
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let before = steps(rig);
+        let was = outline_of(rig);
+        type_colour(rig, "Stroke colour");
+        assert_eq!(outline_of(rig), was, "not applied yet");
+        let at = empty_canvas(rig);
+        rig.click(at);
+        assert_eq!(outline_of(rig), Some(locus_doc::Stroke::Colour(TYPED)));
+        assert_eq!(steps(rig), before + 1);
+    }
+
+    /// #1070: a joined shape's outline, by its region.
+    #[test]
+    fn a_typed_outline_colour_survives_with_the_region_selected() {
+        let mut rig = joined();
+        let key = rig.app.state.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        rig.app.state.selection.regions.selected.insert(key);
+        type_outline_colour_and_leave(&mut rig);
+    }
+
+    /// #1070: the same outline, by the lines that form it.
+    #[test]
+    fn a_typed_outline_colour_survives_with_its_lines_selected() {
+        let mut rig = joined();
+        let key = rig.app.state.region_at(Vec2::new(5.0, 5.0)).unwrap();
+        let lines: Vec<locus_doc::EntityId> = rig
+            .app
+            .state
+            .regions()
+            .iter()
+            .find(|r| r.key == key)
+            .unwrap()
+            .outer
+            .edges
+            .iter()
+            .map(|e| locus_doc::EntityId::new(e.source))
+            .collect();
+        rig.app.state.select_entities(&lines);
+        type_outline_colour_and_leave(&mut rig);
+    }
+
+    /// #1070: a colour typed with the Export window open is in the file that
+    /// window's button writes.
+    #[test]
+    fn a_typed_fill_colour_is_in_what_the_export_window_writes() {
+        let (mut rig, keys) = two_squares();
+        rig.app
+            .state
+            .apply_reporting(&locus_doc::Command::SetLayerProps {
+                id: locus_doc::Document::default_layer(),
+                props: locus_doc::LayerProps {
+                    operation: Some(locus_doc::Operation::Draw),
+                    ..locus_doc::LayerProps::default()
+                },
+            });
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        rig.app.state.view.shell.push(crate::actions::Shell::Export);
+        for _ in 0..8 {
+            rig.frame(Vec::new());
+        }
+        type_colour(&mut rig, "Fill colour");
+        assert_eq!(fill_of(&rig, &keys[0]), Some(BLACK), "not applied yet");
+        let _ = crate::file_io::FileIo::test_exported();
+        let button = control(&mut rig, "Export…");
+        rig.click(button);
+        for _ in 0..8 {
+            rig.frame(Vec::new());
+        }
+        let written = crate::file_io::FileIo::test_exported();
+        let svg = String::from_utf8_lossy(&written.first().unwrap().1).to_lowercase();
+        assert!(svg.contains("#d03030"), "{svg}");
+    }
+
+    /// #1070: a jump forward in the History with an edit held ends the redo
+    /// list, and goes nowhere else.
+    #[test]
+    fn a_history_jump_with_an_edit_held_keeps_the_edit() {
+        let (mut rig, keys) = two_squares();
+        let latest = steps(&rig);
+        rig.app.state.undo();
+        rig.app
+            .state
+            .selection
+            .regions
+            .selected
+            .insert(keys[0].clone());
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        type_colour(&mut rig, "Fill colour");
+        rig.app.state.history_go(latest);
+        assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
+        assert_eq!(fill_of(&rig, &keys[1]), None, "the undone fill stays gone");
+        assert_eq!(steps(&rig), latest);
     }
 
     /// #891: at half width the Select tool's line is a whole sentence.

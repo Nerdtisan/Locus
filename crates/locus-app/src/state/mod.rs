@@ -1108,7 +1108,13 @@ impl AppState {
     /// Jump to step `step` of the history (#446): one batch, one re-solve.
     pub fn history_go(&mut self, step: usize) {
         self.accept_place();
+        let at = self.doc.sketcher.editor().undo_len();
         self.flush_held_edits();
+        // A held edit ends the redo list: a later step is no longer there.
+        if step > at && self.doc.sketcher.editor().undo_len() != at {
+            self.say_history("Nothing to redo".to_owned());
+            return;
+        }
         self.tools.host.tool_mut().reset();
         match self.doc.sketcher.go_to(step) {
             Ok(0) => {}
