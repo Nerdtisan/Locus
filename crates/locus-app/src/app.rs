@@ -1242,13 +1242,17 @@ Click to choose another machine", crate::views::machine_profile::summary(p)),
         };
         if self.drawing_had_keys
             && ctx.memory(|m| m.focused()).is_none()
-            && ctx.input(|i| i.pointer.any_click())
+            && ctx.input(|i| i.pointer.any_released())
             && !egui::Popup::is_any_open(ctx)
             && !crate::dialog::modal_open(ctx)
         {
             ctx.memory_mut(|m| m.request_focus(canvas));
         }
-        self.drawing_had_keys = ctx.memory(|m| m.has_focus(canvas));
+        // The keyboard is left on the press (#1070), so what the drawing had
+        // is remembered until the button is up again, click or drag.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.drawing_had_keys = ctx.memory(|m| m.has_focus(canvas));
+        }
     }
 
     /// Every shortcut, from the registry's key map (design §7.1). Plain
@@ -3224,6 +3228,79 @@ mod clicks {
         assert_eq!(fill_of(&rig, &keys[0]), Some(TYPED));
         assert_eq!(fill_of(&rig, &keys[1]), None, "the undone fill stays gone");
         assert_eq!(steps(&rig), latest);
+    }
+
+    /// #1070: a tap, its press and release in one frame (touch, pen), with a
+    /// number typed and not yet taken.
+    #[test]
+    fn a_typed_width_survives_a_tap_on_the_empty_canvas() {
+        let (mut rig, _) = two_squares();
+        let id = locus_doc::EntityId::new(rig.app.state.regions()[0].outer.edges[0].source);
+        rig.app.state.select_entities(&[id]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let at = control(&mut rig, "Width");
+        rig.click(at);
+        rig.frame(vec![Event::Text("2".to_owned())]);
+        let at = empty_canvas(&rig);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(at)]);
+        rig.frame(vec![button(true), button(false)]);
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        let width = rig
+            .app
+            .state
+            .document()
+            .entity(id)
+            .map(|e| e.style.width);
+        assert_eq!(width, Some(2.0));
+    }
+
+    /// #1070: a parameter renamed by the press on a delete button moves its
+    /// row; the release then deletes nothing.
+    #[test]
+    fn a_rename_taken_on_the_press_deletes_no_other_parameter() {
+        let mut rig = Rig::new();
+        rig.app.state.load(locus_doc::Document::new());
+        for name in ["a", "b"] {
+            rig.app
+                .state
+                .apply_reporting(&locus_doc::Command::SetParameter {
+                    name: name.to_owned(),
+                    expr: "1".to_owned(),
+                });
+        }
+        rig.app.toggle_tab(crate::layout::Tab::Parameters);
+        for _ in 0..6 {
+            rig.frame(Vec::new());
+        }
+        let field = control(&mut rig, "Parameter a, name");
+        rig.click(field);
+        rig.key(egui::Key::A, Modifiers::COMMAND);
+        rig.frame(vec![Event::Text("c".to_owned())]);
+        rig.ctx.enable_accesskit();
+        let out = rig.frame(Vec::new());
+        let tree = out.platform_output.accesskit_update.unwrap();
+        #[allow(clippy::cast_possible_truncation)]
+        let first = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some("✖"))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| pos2(b.x0.midpoint(b.x1) as f32, b.y0.midpoint(b.y1) as f32))
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap();
+        rig.click(first);
+        let names: Vec<&String> = rig.app.state.document().parameters().keys().collect();
+        assert_eq!(names, ["b", "c"]);
     }
 
     /// #891: at half width the Select tool's line is a whole sentence.
